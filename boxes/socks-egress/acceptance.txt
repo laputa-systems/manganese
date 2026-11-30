@@ -1,6 +1,6 @@
 version 2
 box socks-egress
-revision 63bda741a48cb7e648f447723dfceadde9bb36b3
+revision bb58b59afcb6b9cc7a80dd5c937aba30dc14118e
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:21200760ddf21ec34d9472a724c0171e5234bf89b99833e7cf281169885485c5
@@ -12,7 +12,7 @@ dependencies cargo-lock sha256:badc750975d3e99d9199651efc9522db966b682458a98f260
 snapshot vendor/smolith tree 943689e61c8fb85e88b379052c46e7402a99cfd0
 run seen exit 0 items 837 837
 run holdout exit 0 items 420 420
-run fuzz exit 0 seed 1796015473323408952 requested 50000 completed 50000
+run fuzz exit 0 seed 1796015865602021230 requested 50000 completed 50000
 level source-harness met
 level frozen-browser pending: a socks-egress-anchor make target would drive the frozen browser through a SOCKS5 sidecar that answers with the corpus's reply codes and malformed replies and compare the bytes it receives and the CDP net errors with the source harness
 level integration pending: make closure has not run
