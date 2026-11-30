@@ -273,13 +273,12 @@ explicitly, so its behavior is unchanged, and `make box BOX=leveldb` still passe
 The consumer is `crates/profile-cookies`, a port of Chromium 156's `SQLitePersistentCookieStore`
 backend (`net/extras/sqlite/sqlite_persistent_cookie_store.cc` and
 `sqlite_persistent_store_backend_base.cc`) onto the accepted sqlite box adapter: its
-`sql::Database` and `sql::MetaTable` port over the Turso fork. `crates/sqlite` is a binary-only box
-crate, so `profile-cookies` compiles `crates/sqlite/src/{database,engine,meta_table,sql_value,
-chromium_config}.rs` unchanged through `#[path]`, with the same `turso_core` features. Neither
-`crates/sqlite` nor `vendor/turso` changed, and the accepted candidate binary is untouched. A
-library target in `crates/sqlite` would replace the `#[path]` includes with an ordinary
-dependency. The store also uses `aes` and `sha2`, which were already in the lockfile through
-`turso_core` and `crates/sqlite`.
+`sql::Database` and `sql::MetaTable` port over the Turso fork. `crates/sqlite` now exposes a
+library target (`src/lib.rs`) with `sqlite::database`, `sqlite::engine`, `sqlite::meta_table` and
+`sqlite::sql_value`; `profile-cookies` depends on it by path and no longer compiles the adapter
+files through `#[path]`. The box binary and the library share those modules, `chromium_config`
+stays private, and the box was re-accepted for the split (receipt revision `eb1d9e3`). The store
+also uses `aes` and `sha2`, which were already in the lockfile.
 
 What the frozen browser writes, observed in its profile and matched by the store:
 
