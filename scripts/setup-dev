@@ -1,6 +1,6 @@
 #!/bin/sh
-# Bootstrap a Manganese campaign host. Supported: Alpine Linux on x86_64 or
-# aarch64. Idempotent; rerun after pulling a change to this script.
+# Bootstrap a Manganese campaign host. Supported: Alpine Linux on x86_64, the
+# campaign target. Idempotent; rerun after pulling a change to this script.
 set -eu
 
 fail() { printf 'setup-dev: %s\n' "$*" >&2; exit 1; }
@@ -12,8 +12,7 @@ fail() { printf 'setup-dev: %s\n' "$*" >&2; exit 1; }
 arch=$(uname -m)
 case $arch in
     x86_64) kache_sha=d61bcc4797ac8826f7e90a4ace1a131354d105e47368e2dbd7d06e9f003b671e engine_sha=60bc9985028db949eb5c017d765453d3927928f3e87074cbcf6c7887ba3d8433 ;;
-    aarch64) kache_sha=4ecb1b5f6223d7806b493d967e1185b2b934e847a16ef65ae6b46545fa7b5055 engine_sha=bae640e26e2bee4fa8f9a1a4d5d41940bbb4cd442bf32a731abdc2c6578b398f ;;
-    *) fail "unsupported architecture $arch" ;;
+    *) fail "unsupported architecture $arch; the campaign target is x86_64-unknown-linux-musl (docs/requirements.md)" ;;
 esac
 
 if [ "$(id -u)" = 0 ]; then

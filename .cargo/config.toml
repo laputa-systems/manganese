@@ -3,6 +3,3 @@
 # only DT_NEEDED entry is musl libc.
 [target.x86_64-unknown-linux-musl]
 rustflags = ["-C", "target-feature=-crt-static", "-C", "link-arg=-fuse-ld=mold", "-L", "native=/usr/local/lib/manganese/static-unwind"]
-
-[target.aarch64-unknown-linux-musl]
-rustflags = ["-C", "target-feature=-crt-static", "-C", "link-arg=-fuse-ld=mold", "-L", "native=/usr/local/lib/manganese/static-unwind"]
