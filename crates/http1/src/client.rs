@@ -10,6 +10,7 @@ use bytes::Bytes;
 use h12tiny_core::io::FuturesIo;
 use http_body::{Body, Frame, SizeHint};
 use hyper::ext::{Http1RequestBody, Http1RequestHead};
+use socks_egress::{ConnectError, Destination};
 
 use crate::net_error::NetError;
 use crate::request::{self, BodyFraming, InvalidRequest, RequestInfo, WireRequest};
@@ -57,6 +58,10 @@ impl PreparedRequest {
         self.wire.wire_bytes()
     }
 
+    pub fn destination(&self) -> Destination {
+        self.url.destination()
+    }
+
     fn hyper_request(&self, misdirection: Misdirection, liveness: Arc<dyn SocketLiveness>, verdict: Arc<ConnectionVerdict>) -> http::Request<RequestBody> {
         let (framing, frames) = match &self.wire.body {
             BodyFraming::Empty => (Http1RequestBody::Empty, VecDeque::new()),
@@ -83,6 +88,7 @@ pub struct Connected<S> {
 
 #[derive(Debug)]
 pub enum SendError {
+    Connect(ConnectError),
     Net(NetError),
     Transport(hyper::Error),
 }
@@ -130,14 +136,15 @@ impl Response {
 
 pub type Spawn<'a> = &'a dyn Fn(Pin<Box<dyn Future<Output = ()>>>);
 
-pub async fn send<S, D>(request: &PreparedRequest, mut dial: D, spawn: Spawn<'_>) -> Result<Response, SendError>
+pub async fn send<S, D, F>(request: &PreparedRequest, mut dial: D, spawn: Spawn<'_>) -> Result<Response, SendError>
 where
     S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + 'static,
-    D: FnMut() -> Connected<S>,
+    D: FnMut(Destination) -> F,
+    F: Future<Output = Result<Connected<S>, ConnectError>>,
 {
     let mut misdirection = Misdirection::Retry;
     loop {
-        let connected = dial();
+        let connected = dial(request.destination()).await.map_err(SendError::Connect)?;
         let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
             .read_buf_exact_size(Some(TRANSPORT_READ_SIZE))
             .handshake::<_, RequestBody>(FuturesIo::new(connected.stream))

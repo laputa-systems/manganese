@@ -1,0 +1,18 @@
+version 2
+box socks-egress
+revision bb58b59afcb6b9cc7a80dd5c937aba30dc14118e
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:21200760ddf21ec34d9472a724c0171e5234bf89b99833e7cf281169885485c5
+corpus sha256:5d857860b312ff1c280ab2e1a3f0292c25b8dea07796a313d369d3adaf4b426f seen 837 holdout 420
+oracle .work/tmp/socks-egress/oracle sha256:9b9865d3dfabc57f2fc626d3d5457a96363c7edc9985304c900e81f3828e26bd
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/socks-egress sha256:856f39b0eb473c34932f09e7b4d9d87727c5054307ff803f39c0238d31b2f87b
+dependencies cargo-lock sha256:badc750975d3e99d9199651efc9522db966b682458a98f260a09a4461e91210b tree sha256:4183141dda89f4de13b31950eac3edb077254e0769a13415cd8743041d3f8022
+snapshot vendor/smolith tree 943689e61c8fb85e88b379052c46e7402a99cfd0
+run seen exit 0 items 837 837
+run holdout exit 0 items 420 420
+run fuzz exit 0 seed 1796015865602021230 requested 50000 completed 50000
+level source-harness met
+level frozen-browser pending: a socks-egress-anchor make target would drive the frozen browser through a SOCKS5 sidecar that answers with the corpus's reply codes and malformed replies and compare the bytes it receives and the CDP net errors with the source harness
+level integration pending: make closure has not run

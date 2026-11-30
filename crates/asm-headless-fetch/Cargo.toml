@@ -8,5 +8,7 @@ publish = false
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 http1 = { path = "../http1" }
+h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
+socks-egress = { path = "../socks-egress" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
 futures-io = "0.3.34"
