@@ -4,31 +4,21 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **State:** resumed 2026-11-29. The kache detour is accepted: the kache roadmap's Chromium build-cache campaign closed with CBC-05 at kache c1607aa (warm `chrome` rebuild 11m20s, every C/C++ and Rust compile a hit; measurements in docs/oracle.md), `oracle/capture/kache.lock` pins c1607aa for the oracle, and `scripts/setup-dev` pins host release a18dd2d4, a descendant that adds only the kache rename, the opt-in `kache cargo-gc` and a macOS test fix. Resume with [Resume: owner reorientation](#resume-owner-reorientation-2026-11-28), which supersedes **Next slice** below; first command `make check lint` on main. Full C/C++ ccache parity (KACH-26) is not part of the detour.
-- **Owner direction, 2026-11-28:** pause Manganese feature work in favor of getting kache fully functional for the Chromium/Manganese build, Rust included (option (a): K1 Chromium gaps + K2 test reliability).
-- **Owner direction, 2026-11-26:** ignore perf gates for this campaign; maximize lanes for feature completion.
-- **Owner steering, 2026-11-26 (review of d5fc446):** keep the three active lanes with their acceptance boundaries; keep the reuse boundary (general mechanisms and fixes in owned projects, Chromium policy in thin Manganese adapters). Queue, in order: (1) DevTools compressed-WebSocket negotiation/message gap plus wiring the existing 100-request `/json/protocol` improvement test into `make accept`; (2) shared fuzz-driver transport repair — bounded writes, peer cleanup, in-flight input preservation, trailing-record rejection — sequenced after the active lanes because `oracle/harness/fuzzdriver.py` and `scripts/accept` are shared; (3) extract one trusted HTTPS fixture from the cert-verify anchor for http1, TLS handshake, HTTP/2 and certificate verification; (4) public-root CT success coverage and implementation; (5) a small `headless-fetch` service assembly and a bidirectional Hydrogen/Manganese profile handoff to drive API extraction; (6) publish outstanding goldens and replay an accepted box on a clean host. Treat the kache work as successful and revisit it only on a concrete regression. Keep partial-scope qualifications visible as the accepted list grows.
-- **Last accepted revision:** 3c0e19b (http2 re-accepted on the integrated tree after compression-misc, gif's standards fixes, structured-data's fixes, tls-handshake, zip, regex, webp, devtools-endpoint's deferred-reply fix, compressed WebSockets, jpeg-encode, public-root CT, media-demux MP3/Ogg and profile-handoff fixes); `make check lint` passes and `make box` passes for jpeg-decode, http1, leveldb, devtools-endpoint, runtime and media-demux on the integrated tree.
-- **Accepted:** P0, M0, M1 (U17 re-accepted under the fixed comparison), `kache-chromium` (99.73% warm hits; measurements in docs/oracle.md), and boxes `zlib`, `brotli`, `zstd`, `png`, `jpeg-decode`, `jpeg-encode`, `webp`, `gif`, `regex`, `zip`, `structured-data`, `tls-handshake`, `compression-misc`, `http2`, `checksums`, `numerics`, `encoding`, `protobuf`, `url`, `devtools-endpoint`, `runtime`, `leveldb`, `http1`, `cert-verify`, and `media-demux` for WAV, FLAC, MP3 and Ogg demuxing (AAC/ADTS and the other formats are compared on the probe result only). Each box's `boxes/<id>/acceptance.txt` records its source-harness, frozen-browser and integration levels; frozen-browser agreement is met for zlib, brotli, zstd, png (narrow corpus), jpeg-decode, jpeg-encode, webp (alpha pixels unchecked because of the browser's color-managed readback), gif (single static frames only; animated frames, timing, screenshots, color management and arm64 are not claimed), regex (flags `d`+`gimsu` and UTF-16 indices only), zip (DEFLATE entry payload bytes through `DecompressionStream('deflate-raw')` only; ZIP structure, path decisions and encryption are source-harness-only), structured-data (strict ASCII-leaning JSON round-trip and simple XML serialization only; leniency bits, JSON error text and XML error detail are source-harness-only), http2 (preface, initial SETTINGS/window, one request's HEADERS priority and HPACK choices, and SETTINGS ACK through verified SOCKS5 TLS only; multiplexing, server push, dynamic flow control, GOAWAY/RST_STREAM, resumption and TLS details in the source harness are not claimed), compression-misc (Snappy LevelDB table blocks only; the census has no LZ4 target or linked codec callsite, so no LZ4 surface is claimed), tls-handshake (the modeled ClientHello subset only; ALPS, trust-anchor IDs, GREASE key-share padding, hello retries, resumption completion and the post-ClientHello handshake are not claimed), devtools-endpoint (the oracle is the frozen browser itself), leveldb, http1, cert-verify and media-demux (WAV, FLAC, MP3, Ogg); integration (arm64, `make closure`) is pending for all. devtools-endpoint now builds from `vendor/smolith` (laputa-systems/smolith 294d6c3, which adds the HTTP/1 wire hooks http1 uses) instead of the a88c056 git rev. http1 has no https evidence: neither harness nor anchor has trusted TLS. leveldb's Snappy output depends on the CPU's hash instructions, an arm64 evidence risk.
-- **SQLite lane `lane/m3-sqlite`** (P01, integrated into main at merge `e4ebf06` on the owner's 2026-11-28 instruction; the worktree `.work/wt/m3-sqlite` and branch `lane/m3-sqlite` were retired after integration): the Turso fork `manganese/chromium-sqlite` was advanced from `02c26e911` to `974eabbb27` with a rename-column view-revalidation fix and a `.sqltest` that fails before and passes after. The lane was integrated by owner direction, before its gate passed. Seen 395/395, holdout 260/260, anchor 20/20 and `make check lint` are green. The retry established the discriminator: both case 3435 and case 1745 hinge on `MetaTable::init`'s internal `CREATE TABLE meta`; in 3435 that transaction commits nested inside still-open caller transactions, so `schema_write_in_txn` must persist, while in 1745 it commits top-level first and the flag leaked into an unrelated rollback. Case 5678 was also misdiagnosed: `ALTER TABLE t RENAME TO t2` leaves view `v` referencing the missing table, so SQLite fails any later rename-column with "error in view v"; a plain WITHOUT ROWID rename succeeds. Three further hypotheses each exposed a new divergence — clearing the flag (seed 4103 case 5958), removing the reset error-code assignment (case 6040), and removing the prepare clear (regressed seen-api-14/28/31/38/49 and holdout-api-30); a fresh random seed diverged at case 3421. `make accept BOX=sqlite` therefore recorded source-harness not met and wrote no receipt. The retry condition and follow-on fuzz work are implemented in six commits ending `fe782c9` (60 lane commits): `schema_write_in_txn` is scoped to the sole writing transaction slot with aggregate readers excluded from rollback aborts; `GetErrorCode()` survives introspection through a separately tracked last engine step error, is restored from a replaced valid statement's last error, and is cleared by a successful prepare or a failed execute; Turso's `avg` now uses SQLite's integer-first accumulator. Sixteen pinned divergences now match (3435, 1745, 5678, 5958, 3421, 2677, 6040, 3, 11, 12035, 1044, 1098, 2914, 1930, 7394, 1823); seed 1 advanced from case 1044 to 15096 of 20000. A post-merge fix in `b56ca2a` restores the caller's `last_insert_rowid` after the adapter's internal `sqlite_sequence` seed write; `ensure_trigger_sequence_rows` had leaked its own rowid into a no-op `INSERT OR IGNORE` (seed 99 case 1823). Seen 395/395, holdout 260/260, anchor 20/20 and `make check lint` remain green on the integrated tree. `make accept BOX=sqlite` is still not met: `make accept BOX=sqlite` was retried with seed 1: source-harness still not met, frozen-browser met, no receipt written; the fuzz lane now completes 17948 of 20000 cases. Three of the gaps were closed in `fcc67ce`: internal meta-table introspection no longer resurrects a stale step error (case 15096), `finalize` reports the finalized statement's own last error, cleared by a later successful step (seed 7 case 4248), and `ALTER TABLE` fails when an existing view is no longer readable, matching SQLite's schema reparse (seed 123 case 1746). `f7585be` further narrowed the view check to `RENAME COLUMN` only, closing seed 1 case 7782 after the broader check regressed it. The post-merge fixes in `0376d50` (EOF cursor position across peer writes) and `51d00ce` (sticky step-error consumption) were followed by `d60619c`, `47f1c4f`, `c879c64` and `f2935dd`, which model reported-failure consumption, reset-time statement errors and the distinction between SQL-executing failures and other operations; `f2935dd` also restricted statement-error consumption to `execute` and `vacuum` so `meta_init` cannot discard a retained error. The remaining cursor divergence came from a failed statement rolling back the WAL and invalidating every registered cursor, ending scans other statements still had open; `2150f6b` saves table-cursor positions with the existing saveAllCursors path before discarding uncommitted pages, and `4ae6cf7` makes that save synchronous because rollback cannot await IO. Both 20000-case seeds then passed: seed 1 in 948.57s and seed 4103 in 898.27s. Seen 395/395, holdout 260/260, anchor 20/20 and `make check lint` remain green. Three divergences on other seeds (stale trigger on `RENAME COLUMN`, vacuum error code, step error code) are documented but outside the two acceptance seeds. both 20000-case seeds passed; `make accept BOX=sqlite` is the remaining step to produce a receipt. The pinned case ids are seed 4103 case 1745 and seed 1 case 5678 (regenerable from the fuzz driver). Owner decisions still in force: FTS3/FTS5 excluded, deleted-hot-journal crash dropped as undefined, REGEXP exact through a pure-Rust backtracking engine.
-- **cert-verify limits:** CT enforcement now includes a pinned real public-root chain with SCTs from known logs (captured from a local browser cache dated 2026-11-21, pinned under `oracle/harness/cert-verify/fixtures/`; no live service was contacted), with success, stale-list, hostname, altered-signature, insufficient-log and TLS-SCT variants; the anchor still uses enterprise-policy fixture roots and cannot cover publicly trusted chains; revocation only through the CRLSet block list; chains that need an ML-DSA signature verified are out of range until a pure-Rust ML-DSA verifier exists; the anchor cannot cover Chrome Root Store chains. Embedded trust data (Chrome Root Store version 40, CT log list, CRLSet SPKIs) is regenerated with `make cert-verify-trust-data`. webpki is consumed as a git rev (26ac739), so a fresh host needs one `cargo fetch` before offline builds.
-- **DevTools compression:** `devtools-endpoint` now negotiates and implements `permessage-deflate` using the accepted zlib fork, with retained and reset context; the 100-request `/json/protocol` improvement assertion is wired into `make accept` and recorded in the receipt. The frozen-browser comparison uses deterministic `Browser.getVersion` replies; compressed replies carrying random target ids are not claimed at that level. Fuzzing exposed a second Chromium parser quirk: a `/devtools/*` reply is dispatched on the UI thread and is dropped when the remaining bytes form an invalid next request, while other paths answer synchronously; the candidate now mirrors that path split and the 20,000-case fuzz passes on fresh seeds.
-- **Headless-fetch witness:** `crates/asm-headless-fetch/` proves endpoint reachability, a controlled HTTP fetch through a local SOCKS5 stub, runtime deadline cancellation reaching the fetch, and clean shutdown (`make assembly A=headless-fetch` 6/6); it is not the full M3 exit, which still needs CDP/NetLog/wire parity and the `socks-egress` box. The relay now has RAII cleanup and cancellation is channel-synchronized with controlled deadlines; both negative controls remain mutation-proven.
-- **Integration resolved:** the integrated media-demux Ogg divergence (seed 1795716203641059976 case 15591) was an Opus pre-skip re-arm after a later chain head; `2e2297a` fixed it and `make accept BOX=media-demux` passed on main at `0d80b22` (766 seen, 432 holdout, 20000 fuzz, 93 anchor cases).
-- **Profile-handoff witness:** `crates/asm-profile-handoff/` proves the frozen browser writes a profile Rust opens, Rust changes/flushes/reopens it, the browser reopens the Rust-written state including non-ASCII text, and an interrupted write recovers for both readers; `make assembly A=profile-handoff` is 5/5. Full `profile-format` still needs the storage service, IndexedDB comparator extraction, cookies/cache/Preferences and arm64 evidence.
-- **Fuzz transport:** `oracle/harness/fuzzdriver.py` and `crates/goldens/src/fuzz.rs` now bound writes, kill the driver's whole process group on any exit path, preserve the in-flight input before cleanup, reject trailing stdout; the three negative controls pass and `make box-fuzz BOX=selftest` runs 10,000 cases clean.
-- **Shared HTTPS fixture:** `oracle/harness/https/` now owns the trust policy, chain generation and SOCKS5 TLS path that the cert-verify anchor used to implement for itself; `make cert-verify-anchor` still agrees 21/21 and `make https-fixture-witness` agrees on a verified navigation in the source harness and the frozen browser. It is the reference fixture for http1 over TLS, TLS-handshake and HTTP/2; those boxes still need their own clients and wire observations.
-- **Media-demux method:** the candidate ports FFmpeg 8.0's demux paths, because exactness needs FFmpeg's own probe and stream-analysis behavior; play's symphonia-core (vendor/symphonia, MPL-2.0, named by decision 16) supplies the FLAC CRCs. The anchor avoids zero-length and short streams whose duration changes race the page's read in the frozen browser; those cases stay compared in the corpus. Hydrogen's FLAC decoding rejects streams without STREAMINFO and frames whose rate or channels differ from it, which the audio-decode box (K09) must account for.
-- **Delegation:** box lanes run as native expert subagents (owner direction 2026-11-25). Worker-tier bridge lanes are unavailable for parser and storage work: OpenCode Go is at its monthly limit and Codex refuses the work as a cybersecurity risk, so worker lanes use native subagents.
-- **Next slice:** all queued M2 leaf boxes and the queued M3 `http2`/`tls-handshake` boxes are accepted. Remaining work is the parked sqlite retry on its stated condition, campaign-wide arm64 evidence and `make closure`, and publication of the newer golden blobs; no new box slice is queued. The O03 rustls-fork browser-profile direction was not implemented: no rustls consumer exists in the tree, so the ClientHello profile stays in a thin Manganese adapter; moving it into the fork needs an owner decision.
-- **Published goldens:** the 88,806 local blobs were published as nine explicit tags `manganese/goldens:2026-11-27-goldens-full-c281747-p1` … `-p9`; `stuff doctor --registry oci` is green at generation `982554bb457a30f2f7d5ee1d`. An earlier single `xargs -s` invocation split the path list into three publish calls and promoted an incomplete tag `2026-11-27-goldens-c281747` (its `-p` successors replace it as the complete set); chunking explicitly avoids that. The first three exit-3 refusals came from a stale local `promoted-generation` (`4b124444…`) against the live `02bfc28c…`; a fresh `STUFF_STATE_HOME`/`STUFF_CACHE_HOME` reads the live generation. Clean-host replays fetched blobs by digest from `https://oci-blobs.17166969.xyz/sha256/` into a fresh `MANGANESE_STORE`: `jpeg-decode` passed 716 seen/571 holdout from the earlier tag, and `http2` passed 300 seen/160 holdout with all 918 blobs fetched from the full set. sqlite's blobs remain local only while the box is parked. `Upstream draft:` issues are owed in the leveldb-rs fork (`manganese/chromium-recovery` now 9c32133) and the Turso fork.
-- **Open obligations:** the x86_64 H2/TLS trust gap is closed: the shared HTTPS fixture now provides verified SOCKS5 TLS captures for cert-verify, tls-handshake and http2; arm64 captures for all three remain open; N3's arm64 inventories need an architecture-parameterization slice first; owned-project fixes are pushed (owner, 2026-11-25): kache to `main` (9631014; the oracle pins binaries from 0174436, byte-identical to the earlier local build), img to `master` (7c3034e adds the pure-Rust `img::jpeg_stream` decoder, f2cf102 applies its standards follow-up, 6867940 adds the encoder, d534b6f adds WebP and 6df34a9 adds the GIF decoder's error docs; see vendor/img/UPSTREAM.md), and fork branches laputa-systems/zlib-rs `manganese/chromium-deflate` cf79d59, laputa-systems/rust-brotli `manganese/box-package` e525445, laputa-systems/zstd-rs `manganese/streaming-output` 7745aae and laputa-systems/leveldb-rs `manganese/chromium-recovery` 9c32133 (both forks created 2026-11-25), laputa-systems/turso `manganese/chromium-sqlite` 974eabbb27 (created 2026-11-26), and laputa-systems/smolith `main` 15bd571. zstd-rs drafts are filed as laputa-systems/zstd-rs#1 to #3 (0086727, 5ce9eb6, f2439b1; each reproduction fails at upstream tip 881ce5d and passes on the fork). d0f7dca needs none: upstream #137 already rejects reserved sequence mode bits. 7745aae (accept empty compressed blocks) is unresolved: stock libzstd 1.5.7 and upstream ruzstd both reject a hand-built frame with an empty compressed block, while the zstd box agrees with Chromium's decoder exactly; at the next zstd oracle build, feed that frame to the oracle and either file the draft or revert the commit with a regression case.
+- **Target:** `x86_64-unknown-linux-musl` only, qualified on native Linux x86-64 against the x86-64 appliance image and kernel ([decision 17](#decisions); requirements manifest version 2). arm64 is outside the campaign.
+- **Milestone:** M3, services on Smolith. Its exit is the `headless-fetch` assembly serving CDP and fetching through a SOCKS5 relay while matching the oracle's CDP, NetLog and wire captures for the same workloads. The current step toward it is R1: a reusable request API that runs HTTP/1 or HTTP/2 over SOCKS5 and verified TLS, with cancellation and cleanup ([Resume](#resume-owner-reorientation-2026-11-28)).
+- **Last integrated accepted revision:** `7889c68`, which accepted sqlite for its declared scope (receipt commit `942f051`). Main is at `aec690c`, where `make check lint` passes. R0 is done on `lane/r0` and waits for integration.
+- **Accepted, for their scope:** 26 boxes, with receipts in `boxes/<id>/acceptance.txt`, and two assembly witnesses, `headless-fetch` (6/6) and `profile-handoff` (5/5). [Sequence](#sequence) gives each one's proof level and limits. No parent capability is complete, and every receipt records integration as pending because `make closure` has not run.
+- **Lanes:** none active. The coordinator owns the shared manifests and lockfiles, `goldens.lock`, `Makefile`, this Status and integration. Box lanes run as native expert subagents (owner, 2026-11-25), because the worker-tier bridge lanes cannot take parser and storage work.
+- **Next:** run `make check lint` on main after integrating `lane/r0`. Then start R1 A, SOCKS egress, as the `socks-egress` box (N02, N03). That lane owns `crates/socks-egress/` and `boxes/socks-egress/`, makes its connector and dialer seam changes in the owned Smolith project, and replaces the in-test SOCKS5 stub in `crates/asm-headless-fetch/`. It develops with `make box BOX=socks-egress` and is promoted with `make accept BOX=socks-egress`. Then `make assembly A=headless-fetch` and `make accept BOX=http1` show that HTTP/1 keeps its qualified wire behavior through the connector. R2 (a storage consumer through `crates/asm-profile-handoff/`) is ready now and disjoint from R1, so it may run beside R1 A. R1 B, C and D follow A, in that order.
+- **External blockers:** none blocks the next slice. The owner-held items are in [Needs environment](#needs-environment): N4, N5, N6 and N8. Under N6, golden blobs recorded after the `manganese/goldens:2026-11-27-goldens-full-c281747-p1` to `-p9` tags, sqlite's included, stay in the local store until a host with `stuff` credentials publishes them.
+- **Open obligations inside the grant:** file the `Upstream draft:` issues owed in the leveldb-rs fork (`manganese/chromium-recovery` 9c32133) and the Turso fork (`manganese/chromium-sqlite` 974eabbb27). At the next zstd oracle build, feed the hand-built empty-compressed-block frame to the oracle, then either file the zstd-rs draft for 7745aae or revert that commit with a regression case.
+- **Evidence and decisions:** receipts are in `boxes/<id>/acceptance.txt`; box, fixture and witness methods are in [the oracle](oracle.md); owner decisions are in [Decisions](#decisions) and [Resume](#resume-owner-reorientation-2026-11-28). Finished review queues, failure chronology, publication incidents and integration narratives are in [the history](history.md).
 
 ## Resume: owner reorientation (2026-11-28)
 
 Owner steering given 2026-11-28, applied as the first work after the kache detour. SQLite is accepted for its declared scope at `7889c68` (receipt `942f051`, `boxes/sqlite/acceptance.txt`; Turso fork `manganese/chromium-sqlite`, snapshot `vendor/turso` tree `f57be745`). Do not replay its retry history or open a generic SQLite-completeness campaign; reopen it only on a regression or a concrete need of a retained consumer.
 
-**R0 — scope amendment and roadmap reconciliation (one bounded slice).**
+**R0 — scope amendment and roadmap reconciliation (one bounded slice). Done 2026-11-30 on `lane/r0`.** The requirements and the appliance contract are at manifest version 2 ([decision 17](#decisions)). The toolchain, `.cargo/config.toml`, `scripts/setup-dev` and `make check` are x86-64 only. The golden-box schema no longer requires an arm64 declaration and accepts the receipted specs' legacy `arm64_evidence` key without reading it. `scripts/accept` writes receipt version 2 with `target x86_64-unknown-linux-musl` and integration still pending on `make closure`. This file now has the new Status and the proof levels in Sequence, and its old narrative is in [the history](history.md). The direction as given:
 
 1. *Linux x86-64 only.* The campaign target is `x86_64-unknown-linux-musl`, qualified on native Linux x86-64 against the existing x86-64 appliance/kernel contract. Arm64 leaves the campaign: not an environment request, acceptance prerequisite or release blocker; reintroducing it needs a new owner decision. This authorizes the narrow amendment of the frozen `docs/requirements.md` and `docs/appliance-contract.md`: bump the requirements manifest to the next version after whatever is current, record the decision, regenerate `docs/FROZEN.sha256` through the documented mechanism. Make it consistent across requirements (target, build, qualification, definition of done), the appliance contract (Manganese applicability to the x86-64 appliance), this roadmap (goal, status, sequence, environment requests, acceptance, execution boundary), `docs/oracle.md`, `docs/development.md`, `rust-toolchain.toml`, first-party target configuration and setup/build commands, the golden-box schema and policy tests (the mandatory `arm64_evidence` declaration), and `scripts/accept` plus any report that turns missing arm64 evidence into a pending obligation. Use existing mechanisms; no target-matrix framework. New receipts state x86-64 applicability; removing arm64 must not mark integration or `make closure` passed. Preserve frozen archives, source-oracle inputs, captures, old receipts and vendored portable ARM code with their provenance; do not refreeze Chromium. The x86-64 persona is unchanged: reuse unchanged golden blobs with explicit provenance and regenerate evidence only when its inputs, behavior or applicability change.
 2. *Product goal unchanged.* One x86-64 Rust ELF with embedded immutable resources, musl as sole runtime library, the declared toolchain boundary and the musl-dynamic PIE contract (direct and via the musl loader); Cargo-only final builds from pinned vendored inputs; genuine headed and headless operation; retained Blink, layout, V8, inspector, GC/JIT, software graphics, media, CDP and extensions; isolated browser roles, sandboxing, site isolation and existing process/security boundaries; x86-64 persona exactness under the recorded CPU/dispatch conditions; Hydrogen-compatible profiles with bidirectional reopening; existing appliance interfaces and host-owned DNS/egress. Supervisor, compositor, host resolver, VMM and kernel stay environment; QUIC/H3 and conditional transports keep their exclusions. Implementation order and V8-last stay.
@@ -36,7 +26,7 @@ Owner steering given 2026-11-28, applied as the first work after the kache detou
 
 **R1 — real x86-64 network-service consumer**, extending `crates/asm-headless-fetch/` toward a reusable API: request + cancellation → SOCKS5 → verified TLS for HTTPS → HTTP/1 or HTTP/2 by ALPN → real headers/body or typed failure → clean cancellation and shutdown, on controlled local fixtures and frozen workloads with `oracle/harness/https/` as reference. In order:
 - *A. SOCKS egress:* async fallible connector through Smolith's connector/dialer seams; hostnames resolved remotely by the relay; no direct fallback and no local DNS, including loopback; refusal, malformed replies, partial I/O, cancellation and cleanup exercised; HTTP/1 integrated through it with its qualified wire behavior preserved.
-- *B. TLS:* the Laputa Rustls, Graviola, webpki and Smolith TLS stack, consuming the cert-verify policy at the verifier boundary. Building this consumer and improving those forks is the intended work, not a new architecture decision (supersedes the O03 note under Next slice). The browser handshake profile runs in the real Rustls path; current ClientHello evidence becomes tests of that engine. Prove verified HTTPS request and body, certificate and handshake failures, fragmentation, cancellation and shutdown; keep tracking the rest of O03.
+- *B. TLS:* the Laputa Rustls, Graviola, webpki and Smolith TLS stack, consuming the cert-verify policy at the verifier boundary. Building this consumer and improving those forks is the intended work, not a new architecture decision (supersedes the O03 note under the former Next slice, now in [the history](history.md#superseded-handoff)). The browser handshake profile runs in the real Rustls path; current ClientHello evidence becomes tests of that engine. Prove verified HTTPS request and body, certificate and handshake failures, fragmentation, cancellation and shutdown; keep tracking the rest of O03.
 - *C. HTTP/2:* Smolith's H2 engine with the qualified profile applied; no second H2 stack. Results come from received frames and protocol state; cover bodies, multiple streams, flow control, cancellation, RST_STREAM, GOAWAY and cleanup against controlled peers, with tests showing that changed peer behavior changes the client outcome. No candidate may copy a fixture's expected result.
 - *D. Assembly:* the assembly harness drives the real API; keep the endpoint/lifecycle witness and its negative controls; implement only CDP the current components support; match declared wire, error, event and lifecycle behavior against the oracle. Exit: reusable H1/H2 over SOCKS/TLS with cancellation and cleanup; then record which M3 obligations remain.
 
@@ -58,7 +48,16 @@ Owner steering given 2026-11-28, applied as the first work after the kache detou
 
 ## Sequence
 
-Every item belongs to the Manganese campaign. Acceptance commands are run on the integrated tree, together with `make check lint`. Items marked *box* own `crates/<id>/` and `boxes/<id>/` and accept with `make box BOX=<id>`. Items marked *asm* own `crates/asm-<id>/` and accept with `make assembly A=<id>`. Both targets come from `m1-workspace`. Every other `make` target an acceptance command names is created by the item that owns it.
+Every item belongs to the Manganese campaign. Acceptance commands are run on the integrated tree, together with `make check lint`. Items marked *box* own `crates/<id>/` and `boxes/<id>/`. They develop in the `make box BOX=<id>` lanes and are promoted by `make accept BOX=<id>`, which runs the aggregate checks (seen, holdout, fuzz at the declared budget, improvements and the anchor) and writes the receipt. Items marked *asm* own `crates/asm-<id>/`; `make assembly A=<id>` proves their named consumer boundary. `make box` and `make assembly` come from `m1-workspace`. `make closure` runs only after the assembled product and archive exist (`m8-closure`). Every other `make` target an acceptance command names is created by the item that owns it.
+
+**Proof levels.** The *Proven* column of the M2 and M3 tables names the highest level an item has reached. It implies nothing above that level:
+
+1. *Evidence:* `make accept` recorded a receipt for the box's declared seam and corpus. That is evidence for a bounded model of the parent behavior, limited as the cell says.
+2. *Implementation:* a reusable crate API that a consumer outside the box adapter calls.
+3. *Assembly:* proof through a consuming assembly (`make assembly A=<id>`) at that assembly's named boundary.
+4. *Complete:* the parent TODO IDs hold in the assembled product. No item is complete yet.
+
+An accepted box stays accepted for its scope, and a partial box never removes its parent requirement. A dash means the item has not started.
 
 **Disjoint sets.** Box and assembly items within one milestone own disjoint directories and run in parallel. These files are shared and coordinator-owned; lanes propose changes to them and the parent merges serially: `Cargo.toml` (workspace members), `Cargo.lock`, `goldens.lock`, `oracle/capture/series`, `Makefile`, and this roadmap's **Status**. Items in P0, M0 and M1 touch shared harness code and run serially unless the table says otherwise.
 
@@ -96,74 +95,76 @@ M0 items may add files under `oracle/frozen/<inventory>/` and extend `oracle/fro
 | `m1-fuzz-lane` | U05 | `crates/goldens/` fuzz runner | `m1-workspace`, `m1-oracle-equivalence` | `make box-fuzz BOX=selftest`: 10 000 differential cases against a prebuilt harness with no divergence, and an injected divergence is reported with a minimized input |
 | `m1-zlib` | Q01 | box `zlib` | `m1-fuzz-lane` | `make box BOX=zlib` (Q01): zlib-rs output matches the oracle's zlib inflate and deflate on the corpus, the holdout set and 10 000 fuzz cases, and the anchor check agrees with `CompressionStream` output from the frozen archive |
 
+`m1-zlib` is at *Evidence* for Q01. Its zlib-rs fork is also linked by `devtools-endpoint` (permessage-deflate) and `zip`, but neither consumer calls the `zlib` crate.
+
 ### M2 — leaf boxes (*box*, parallel)
 
-| ID | TODOs | Registry start |
-|---|---|---|
-| `brotli` | Q02 | Laputa rust-brotli |
-| `zstd` | Q03 | ruzstd |
-| `compression-misc` | Q04 | snap, lz4_flex as the census requires |
-| `structured-data` | Q05 | serde_json, quick-xml |
-| `regex` | Q06 | regex |
-| `numerics` | Q07 | double-conversion port |
-| `checksums` | Q08 | crc32fast, crc32c |
-| `zip` | Q10 | Laputa rawzip |
-| `png` | M03 | img (png 0.18.1) |
-| `jpeg-decode`, `jpeg-encode` | M02 | img, exact with the oracle's libjpeg-turbo |
-| `webp` | M04 | img (image-webp, webpkit) |
-| `gif` | M05 | img |
-| `avif` | M06 | img's AVIF container reader with K08 |
-| `jxl` | M07 (conditional on `m0-probes`) | jxl-oxide |
-| `bmp-ico` | M08 | img |
-| `color` | M10, M11 | skcms port |
-| `font-sanitize` | H05 | OTS and WOFF2 port |
-| `shaping` | H01, H02 | Laputa HarfRust, Fontations |
-| `glyph-outlines` | H03 | Skrifa outlines, hinting and metrics, exact with the oracle's FreeType or Skrifa path |
-| `font-match` | H04, H08 | rust-fontconfig against the frozen configuration |
-| `font-subset` | H06 | write-fonts, skera |
-| `url` | F12 | url, idna |
-| `encoding` | F13 | encoding_rs |
-| `protobuf` | P09 | prost |
-| `cert-verify` | O04, O05 | Laputa webpki |
-| `media-demux` | K02, K03 | play's Symphonia |
-| `video-h264` | K05 | OxideAV H.264 |
-| `video-hevc` | K06 (conditional on `m0-probes`) | removal expected |
-| `video-vpx` | K07 | OxideAV VP8/VP9 |
-| `video-av1` | K08 | rav1d-safe |
-| `audio-decode` | K09, K10 | play's Symphonia, `ruopus`, `rusty-aac` |
-| `audio-dsp` | K11 | Chromium Web Audio DSP port |
-| `yuv` | K12 | libyuv port |
-| `codec-licensing` | K19, K20 | records only |
-| `common-codecs` | B09 | std, existing crates |
-| `native-support` | Q09 | removal of each native support library by consumer |
+| ID | TODOs | Registry start | Proven |
+|---|---|---|---|
+| `brotli` | Q02 | Laputa rust-brotli | Evidence |
+| `zstd` | Q03 | ruzstd | Evidence |
+| `compression-misc` | Q04 | snap, lz4_flex as the census requires | Evidence: Snappy LevelDB table blocks only; the census has no LZ4 target, so no LZ4 surface |
+| `structured-data` | Q05 | serde_json, quick-xml | Evidence: the frozen-browser level covers strict JSON round-trip and simple XML serialization only |
+| `regex` | Q06 | regex | Evidence: the frozen-browser level covers flags `d`+`gimsu` and UTF-16 indices only |
+| `numerics` | Q07 | double-conversion port | Implementation: `structured-data` calls the crate |
+| `checksums` | Q08 | crc32fast, crc32c | Evidence |
+| `zip` | Q10 | Laputa rawzip | Evidence: the frozen-browser level covers DEFLATE entry payloads only; ZIP structure, path decisions and encryption are source-harness only |
+| `png` | M03 | img (png 0.18.1) | Evidence: the frozen-browser level covers a narrow color-neutral corpus |
+| `jpeg-decode`, `jpeg-encode` | M02 | img, exact with the oracle's libjpeg-turbo | Evidence (both boxes) |
+| `webp` | M04 | img (image-webp, webpkit) | Evidence: the frozen-browser level leaves alpha pixels unchecked |
+| `gif` | M05 | img | Evidence: the frozen-browser level covers single static frames only |
+| `avif` | M06 | img's AVIF container reader with K08 | — |
+| `jxl` | M07 (conditional on `m0-probes`) | jxl-oxide | — |
+| `bmp-ico` | M08 | img | — |
+| `color` | M10, M11 | skcms port | — |
+| `font-sanitize` | H05 | OTS and WOFF2 port | — |
+| `shaping` | H01, H02 | Laputa HarfRust, Fontations | — |
+| `glyph-outlines` | H03 | Skrifa outlines, hinting and metrics, exact with the oracle's FreeType or Skrifa path | — |
+| `font-match` | H04, H08 | rust-fontconfig against the frozen configuration | — |
+| `font-subset` | H06 | write-fonts, skera | — |
+| `url` | F12 | url, idna | Evidence |
+| `encoding` | F13 | encoding_rs | Evidence |
+| `protobuf` | P09 | prost | Evidence |
+| `cert-verify` | O04, O05 | Laputa webpki | Evidence: the anchor trusts enterprise-policy roots, revocation is through the CRLSet only, and chains that need ML-DSA are out of range |
+| `media-demux` | K02, K03 | play's Symphonia | Evidence: WAV, FLAC, MP3 and Ogg; other formats are compared on the probe result only |
+| `video-h264` | K05 | OxideAV H.264 | — |
+| `video-hevc` | K06 (conditional on `m0-probes`) | removal expected | — |
+| `video-vpx` | K07 | OxideAV VP8/VP9 | — |
+| `video-av1` | K08 | rav1d-safe | — |
+| `audio-decode` | K09, K10 | play's Symphonia, `ruopus`, `rusty-aac` | — |
+| `audio-dsp` | K11 | Chromium Web Audio DSP port | — |
+| `yuv` | K12 | libyuv port | — |
+| `codec-licensing` | K19, K20 | records only | — |
+| `common-codecs` | B09 | std, existing crates | — |
+| `native-support` | Q09 | removal of each native support library by consumer | — |
 
 ### M3 — services on Smolith (*box* unless marked)
 
-| ID | TODOs | Note |
-|---|---|---|
-| `devtools-endpoint` | S01, S09 | First Smolith slice; survives 100 `/json/protocol` requests (contract 7.3) |
-| `runtime` | B02 | Smolith task runtime with named sequences |
-| `http1` | N04 | Wire-exact with the oracle (F16) |
-| `http2` | N05 | Wire-exact; browser wire profile in Smolith |
-| `tls-handshake` | O01, O02, O03 | ClientHello exact; browser handshake profile in the Laputa rustls fork |
-| `websocket` | N07 | |
-| `socks-egress` | N02, N03 | Contract 6 |
-| `cookies` | N11 | |
-| `http-cache` | N10 | |
-| `net-policy` | N12, N13, N14 | |
-| `fetch` | N09, N15, N16 | |
-| `net-foundation` | N01, N17 | |
-| `sqlite` | P01 | Opens Hydrogen profile databases unchanged (contract 5.3) |
-| `leveldb` | P02 | Same |
-| `storage-service` | P03, P04, P07, P10 | |
-| `profile-format` | P05, P08 | Hydrogen and Manganese reopen each other's profiles |
-| `downloads` | P06 | |
-| `web-crypto` | O06, O08, O09 | |
-| `adblock` | R03, R04 | `adblock.enabled` from Preferences (contract 5.1) |
-| `relay-compat` | S11 | |
-| `services` | D03 | GPU and network stay out of process |
-| `diagnostics` | B10 | |
-| `headless-fetch` (*asm*) | M3 exit | Serves CDP and fetches through a SOCKS5 relay; matches the oracle's CDP, NetLog and wire captures for the same workloads |
+| ID | TODOs | Note | Proven |
+|---|---|---|---|
+| `devtools-endpoint` | S01, S09 | First Smolith slice; survives 100 `/json/protocol` requests (contract 7.3) | Assembly: `headless-fetch` starts the endpoint, gets answers and shuts it down; frozen-browser agreement uses deterministic `Browser.getVersion` replies |
+| `runtime` | B02 | Smolith task runtime with named sequences | Assembly: `headless-fetch` cancels a fetch with a controlled deadline |
+| `http1` | N04 | Wire-exact with the oracle (F16) | Assembly: `headless-fetch` makes a plain-HTTP fetch through an in-test SOCKS5 stub; no HTTPS evidence |
+| `http2` | N05 | Wire-exact; browser wire profile in Smolith | Evidence for the initial profile only: preface, initial SETTINGS and window, one request's HEADERS priority and HPACK choices, and SETTINGS ACK. Not the H2 client or session (R1 C) |
+| `tls-handshake` | O01, O02, O03 | ClientHello exact; browser handshake profile in the Laputa rustls fork | Evidence for the modeled ClientHello profile subset only; not O01 to O03, which need the Rustls client (R1 B) |
+| `websocket` | N07 | | — |
+| `socks-egress` | N02, N03 | Contract 6 | — (R1 A) |
+| `cookies` | N11 | | — |
+| `http-cache` | N10 | | — |
+| `net-policy` | N12, N13, N14 | | — |
+| `fetch` | N09, N15, N16 | | — |
+| `net-foundation` | N01, N17 | | — |
+| `sqlite` | P01 | Opens Hydrogen profile databases unchanged (contract 5.3) | Evidence for the declared scope (accepted at `7889c68`; FTS3/FTS5 excluded); no retained store consumes it yet (R2) |
+| `leveldb` | P02 | Same | Assembly: `profile-handoff` hands Local Storage both ways, which is not every profile-backed store |
+| `storage-service` | P03, P04, P07, P10 | | — |
+| `profile-format` | P05, P08 | Hydrogen and Manganese reopen each other's profiles | — (the `profile-handoff` witness covers Local Storage only) |
+| `downloads` | P06 | | — |
+| `web-crypto` | O06, O08, O09 | | — |
+| `adblock` | R03, R04 | `adblock.enabled` from Preferences (contract 5.1) | — |
+| `relay-compat` | S11 | | — |
+| `services` | D03 | GPU and network stay out of process | — |
+| `diagnostics` | B10 | | — |
+| `headless-fetch` (*asm*) | M3 exit | Serves CDP and fetches through a SOCKS5 relay; matches the oracle's CDP, NetLog and wire captures for the same workloads | Composition witness (`make assembly A=headless-fetch` 6/6), not the M3 exit: CDP, NetLog and wire parity and the `socks-egress` box are still open |
 
 ### M4 — platform, sandbox and IPC (*box* unless marked)
 
@@ -217,7 +218,7 @@ M0 items may add files under `oracle/frozen/<inventory>/` and extend `oracle/fro
 | `v8-runtime` | E02 | Tagged values, objects, shapes and builtins; numeric primitives exact (`Math`, number formatting) |
 | `v8-ignition` | E03 | Interpreter execution, exceptions, interrupts and microtask order on Test262 and mjsunit subsets |
 | `v8-heap` | E06, C04 | Handles, rooting, barriers, weak references, finalization and collection under stress |
-| `v8-baseline` | E04 | Baseline compilation and calling conventions on both ISAs |
+| `v8-baseline` | E04 | Baseline compilation and calling conventions on x86_64 |
 | `v8-optimizing` | E05, E14 | Safepoints, deoptimization, OSR and tier transitions; outputs equal to the interpreter's |
 | `v8-regexp` | E07 | ECMAScript regexp semantics, exact with Irregexp |
 | `v8-wasm` | E08 | Wasm spec tests and the JS/Wasm embedding |
@@ -263,13 +264,13 @@ M0 items may add files under `oracle/frozen/<inventory>/` and extend `oracle/fro
 
 ### Goal
 
-Build the browser that [the requirements](requirements.md) define, prove it against the frozen oracle box by box as [the oracle](oracle.md) describes, and deliver an archive that satisfies [the appliance contract](appliance-contract.md) on both architectures. State: **ready**.
+Build the browser that [the requirements](requirements.md) define, prove it against the frozen oracle box by box as [the oracle](oracle.md) describes, and deliver an `x86_64-unknown-linux-musl` archive that satisfies [the appliance contract](appliance-contract.md) for the x86-64 appliance (decision 17). State: **active**, in M3.
 
 ### Decisions
 
 **Owner, 2026-11-24.**
 
-1. Requirements are frozen at manifest version 1; the oracle is the production package revision 2 archive per architecture (A01).
+1. Requirements are frozen at manifest version 1; the oracle is the production package revision 2 archive per architecture (A01). Manifest version 2 (decision 17) keeps both archives frozen and compares against the x86_64 one.
 2. The project is self-contained: Chromium is only the oracle, and nothing depends on the repositories it was frozen from.
 3. Method: golden boxes and hill-climbing first, bottom-up Rust-only integration last.
 4. Order: tooling and oracle, then leaf libraries, services, platform, graphics, Blink, and V8 last. The V8 inspector and debugger are retained.
@@ -286,6 +287,10 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 15. The campaign runs on an isolated x86_64 Alpine Linux host; the source oracle is x86_64-only.
 16. Dogfood and improve owned projects: kache, Smolith, img (in place of zune and other image crates), play's vendored Symphonia, `ruopus` and `rusty-aac` (in place of upstream Symphonia), stuff, and the Laputa forks.
 
+**Owner, 2026-11-28.**
+
+17. Linux x86-64 only. The campaign target is `x86_64-unknown-linux-musl`, qualified on native Linux x86-64 against the x86-64 appliance image and kernel. arm64 is outside the campaign: it is not an environment request, an acceptance prerequisite or a release blocker, and reintroducing it needs a new owner decision. The requirements and the appliance contract record this at manifest version 2. Frozen archives, source-oracle inputs and captures, existing receipts and vendored portable ARM code keep their provenance, and Chromium is not refrozen. The x86-64 persona is unchanged, so unchanged golden blobs are reused with their provenance.
+
 **Prescribed** (reason; what would reverse it).
 
 - The appliance supervisor and its compositor are environment, not Manganese roles; J05, J06 and J08 are removed. A drop-in replacement cannot fold in the consumer's own processes. Reversed only by an owner decision to change the appliance.
@@ -299,10 +304,10 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 - A box that stays inexact after 3 attempts is parked with its evidence. The comparator is never relaxed; only an owner decision can change a surface's class.
 - Exactness attaches to the observable surface: a box compares exactly only what a page, server or the appliance can observe, and names that surface. The seccomp policy is accepted by its decisions, not its bytes.
 - Golden trust follows U17: the frozen archive is authoritative; a rebuild or capture build earns trust through `m1-oracle-equivalence` and each box's anchor check, and keeps its own identity in receipts.
-- arm64 evidence uses the frozen arm64 archive's public surfaces unless a box names another path; emulated arm64 is never evidence, because the emulated CPU changes SIMD dispatch.
+- Every golden, anchor and receipt applies to `x86_64-unknown-linux-musl` (decision 17). Emulated execution is never evidence, because an emulated CPU changes SIMD dispatch.
 - The improvement clauses (contract 7.3, 8.3) have absolute assertions; every other contract clause is compared with the oracle.
 - Browser performance is measured and logged, never gating, before the optimization phase.
-- Perf gates do not constrain this campaign: `perf-gate-ready` readings never limit lane width or hold work, and lanes stay maximized to finish features (owner, 2026-11-26; feature completion outranks host headroom and timing gates; reversed only by an owner decision restoring the gates).
+- Perf gates do not constrain this campaign: `perf-gate-ready` readings never limit lane width or hold work, and lanes stay maximized to finish features (owner, 2026-11-26; feature completion outranks host headroom and timing gates; reversed only by an owner decision restoring the gates). Correctness failures, hangs, crashes and unusable workflows still gate (owner, 2026-11-28).
 - Every new exact comparison of an internal representation must name the consumer that requires that exactness: a page, a server, an appliance interface, or another implementation reopening a file. Native byte output alone is not a consumer. Already-accepted evidence stays accepted; storage work now favors cross-reader and cross-writer reopen, recovery and semantic evidence over additional CPU-specific reproduction of private database layout (owner, 2026-11-26; reversed only by an owner decision restoring byte-equality scope).
 
 **Delegated** (the executor decides inside the bound and logs only decisions a later slice depends on).
@@ -316,19 +321,16 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 ### Baseline
 
 - **Known red:** none.
-- **Proven at preflight, 2026-11-24, on an Apple Silicon Mac with OrbStack:**
-  - The frozen arm64 archive runs to readiness with a sandboxed renderer (`NoNewPrivs 1`, `Seccomp 2`, own PID namespace) in a pristine Alpine container under the appliance's launch switches: 8.4 s for the whole container run.
-  - The frozen verifier accepts the frozen arm64 archive on Alpine with `python3` and `llvm`: 12.9 s including package installation.
-  - A static-PIE musl binary segfaults under `ld-musl-aarch64.so.1`, which is the evidence behind decision 12.
-- **Loop timings, pristine `alpine:3.24` capsules from a fresh clone, privileged with their own dockerd.** x86_64 is native on the campaign host (32-core Threadripper, Alpine 3.25, 2026-11-25); aarch64 is native on Apple Silicon (2026-11-24):
+- **Preflight on Apple Silicon, 2026-11-24:** moved to [the history](history.md#arm64-preflight-provenance) as provenance; its static-PIE segfault is still the evidence behind decision 12.
+- **Loop timings, pristine `alpine:3.24` capsules from a fresh clone, privileged with their own dockerd.** Native on the campaign host (32-core Threadripper, Alpine 3.25, 2026-11-25):
 
-  | Step | x86_64 | aarch64 |
-  |---|---|---|
-  | `sh scripts/setup-dev`, cold | 15 s | 21 s |
-  | `make check`, cold | 2 s | 2 s |
-  | `make check`, warm | 1 s | 1 s |
-  | `make lint` | 0 s | 0 s |
-  | `sh scripts/setup-dev`, rerun | 0 s | 0 s |
+  | Step | x86_64 |
+  |---|---|
+  | `sh scripts/setup-dev`, cold | 15 s |
+  | `make check`, cold | 2 s |
+  | `make check`, warm | 1 s |
+  | `make lint` | 0 s |
+  | `sh scripts/setup-dev`, rerun | 0 s |
 
   `git status --porcelain` is empty after the gates. Reproduce with a privileged `alpine:3.24` container that clones the repository as a uid 1000 user in the `wheel` and `docker` groups and times each step through `su -l`.
 - **Campaign host, 2026-11-25.** The host is a shared workstation, not a dedicated machine, so `scripts/setup-dev` is not run on it directly: it would replace the host's own kache build (`kache 1.0.0`; the pin is `2.0.0-rc.2`) and rerun `kache init` for the host's other projects. The host instead has the additive parts (`mold`, the static unwinder alias, the pinned toolchain), and `make check lint` passes there in 2 s with the host's kache. The oracle builder image carries the pinned kache release itself.
@@ -339,21 +341,23 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 |---|---|---|---|
 | Frozen requirements intact | `make check` | Every frozen byte matches its manifest and every step prints `ok` | Any manifest mismatch, broken link, or host-capability failure |
 | Oracle runnable | `make oracle-launch ARCH=x86_64 MODE=headless` | Contract 2 to 4 hold for the oracle | Readiness, sandbox or shutdown fails |
-| Each box at parity | `make box BOX=<id>` | Corpus and holdout exact (or within approved tolerance) and fuzz clean | Any golden mismatch, scoreboard regression or fuzz divergence |
-| Each assembly | `make assembly A=<id>` | Its goldens match | Any mismatch |
+| Box development lane | `make box BOX=<id>` (`LANE=holdout`, `make box-fuzz`) | Corpus and holdout exact (or within approved tolerance) and fuzz clean; a development signal, not a promotion | Any golden mismatch, scoreboard regression or fuzz divergence |
+| Box promotion | `make accept BOX=<id>` | Seen, holdout, fuzz at the declared budget, improvements and the anchor all pass, and `boxes/<id>/acceptance.txt` is written for the target with integration pending | Source-harness parity not met or an anchor failed; no receipt is written |
+| Each assembly | `make assembly A=<id>` | Its named consumer boundary holds and its goldens match | Any mismatch or failed negative control |
 | Drop-in archive | `make contract ARCHIVE=<archive>` | Same results as the oracle archive under the same harness | Any contract clause differs outside the expected differences |
 | Persona | `make persona ARCHIVE=<archive>` | No unapproved difference | Any unapproved difference |
-| Closure | `make closure` | Requirements definition-of-done table holds; reproducible digests | Any native implementation object, extra `DT_NEEDED`, hidden subprocess or digest drift |
+| Closure | `make closure`, only after the assembled product and archive (M8) | Requirements definition-of-done table holds; reproducible digests | Any native implementation object, extra `DT_NEEDED`, hidden subprocess or digest drift |
 
 ### Needs environment
 
 | ID | Proof | Command the owner runs |
 |---|---|---|
-| N3 | arm64 parity | On an arm64 Alpine host, or an arm64 Linux VM on Apple Silicon (never emulation): `make oracle-launch ARCH=aarch64`; the M0 inventories against the frozen arm64 archive (`make persona-inventory capability-probes cdp-trace abi-census ARCH=aarch64`); each architecture-sensitive box's arm64 evidence path (oracle, arm64 evidence); and `make contract ARCHIVE=<arm64 manganese archive>` |
-| N4 | Appliance acceptance | Build both production appliance images from the Manganese archive, then run the appliance's interop, profile-mode, audio-worklet, render-pass, egress, adblock and soak suites |
+| N4 | Appliance acceptance | Build the x86_64 production appliance image from the Manganese archive, then run the appliance's interop, profile-mode, audio-worklet, render-pass, egress, adblock and soak suites |
 | N5 | Shadowdriver workloads | Provide `GH_TOKEN` with read access to `joshuarli/shadowdriver` on the campaign host, or run `make contract CLIENTS=shadowdriver` on a host that has it |
 | N6 | Publish corpora and goldens | On a host with `stuff` credentials: `scripts/artifact publish manganese/goldens:<tag> <files>` for the store entries the executor lists |
-| N8 | Appliance-kernel platform check | After `process-host` is accepted: run that assembly under the appliance kernel on both architectures (role launch, sandbox, IPC and shared memory, the census's synchronization and mapping operations, clean shutdown). It is a disposable diagnostic fixture, not a shipped image |
+| N8 | Appliance-kernel platform check | After `process-host` is accepted: run that assembly under the x86_64 appliance kernel (role launch, sandbox, IPC and shared memory, the census's synchronization and mapping operations, clean shutdown). It is a disposable diagnostic fixture, not a shipped image |
+
+N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 
 ### Execution boundary and non-goals
 
@@ -372,11 +376,11 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 - Opening issues, pull requests, comments or reviews in repositories outside the `joshuarli` and `laputa-systems` namespaces.
 - Publishing anywhere other than `manganese/*`.
 - Signing in to real accounts or contacting live services beyond fetching pinned inputs.
-- Changing `docs/requirements.md` or `docs/appliance-contract.md`, apart from Status lines the owner asks for.
+- Changing `docs/requirements.md` or `docs/appliance-contract.md`, apart from Status lines the owner asks for and an amendment an owner decision authorizes with a new manifest version and a regenerated `docs/FROZEN.sha256` (version 2, decision 17).
 - Editing `oracle/build/`, `oracle/frozen/` or `oracle/workloads/` except where an M0 item says so.
 - Patching Chromium to call Manganese code.
 
-**Non-goals.** Browser performance parity, size, startup or energy targets; a general-purpose browser; desktop, PDF or printing; Servo, Boa or interpreter-only substitutes; the appliance's diagnostic image; arm64 builds of the source oracle.
+**Non-goals.** Browser performance parity, size, startup or energy targets; a general-purpose browser; desktop, PDF or printing; Servo, Boa or interpreter-only substitutes; the appliance's diagnostic image; arm64 targets, evidence and builds, including arm64 builds of the source oracle (decision 17).
 
 **Contract changes for the owner.**
 
@@ -386,6 +390,7 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 - `/json/protocol` survives repeated requests.
 - Archive revisions start at 100.
 - The diagnostic image needs its own change (contract, Consumer changes outside scope).
+- Manganese delivers only an x86_64 archive; the aarch64 production image is outside its scope (decision 17).
 
 ### Reference
 
