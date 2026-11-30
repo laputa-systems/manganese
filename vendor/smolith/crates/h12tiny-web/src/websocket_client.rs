@@ -359,6 +359,15 @@ where
     }
 }
 
+impl<T> fmt::Debug for WebSocketClientConnection<T>
+where
+    T: AsyncRead + AsyncWrite,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("WebSocketClientConnection").finish_non_exhaustive()
+    }
+}
+
 /// The response properties a client WebSocket opening handshake validated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebSocketHandshakeOutcome {
