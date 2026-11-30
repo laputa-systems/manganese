@@ -105,12 +105,14 @@ fn describe_or_dash(cookie: Option<&CanonicalCookie>) -> String {
     }
 }
 
+/// One MGB1 record's cookie state, backed by an isolated scratch persistent store.
 pub struct Session {
     jar: Jar,
 }
 
 impl Session {
-    pub fn new() -> Option<Self> {
+    /// Opens a fresh scratch store for one record; returns `None` when the store cannot be created.
+    pub fn try_new() -> Option<Self> {
         let store = crate::store::PersistentStore::open()?;
         Some(Self { jar: Jar::new(store, crate::cookie::WINDOWS_TO_UNIX_EPOCH_MICROS) })
     }
@@ -119,6 +121,7 @@ impl Session {
         self.jar.now()
     }
 
+    /// Executes one MGB1 record and returns the peer's textual response; a malformed record yields `invalid record`.
     pub fn execute(&mut self, input: &[u8]) -> String {
         let mut reader = Reader::new(input);
         if reader.u8() != Some(1) {

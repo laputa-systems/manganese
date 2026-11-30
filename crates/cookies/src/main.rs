@@ -46,7 +46,7 @@ fn main() {
         if !read_exact(&mut stdin, &mut input) {
             std::process::exit(1);
         }
-        let Some(mut session) = Session::new() else {
+        let Some(mut session) = Session::try_new() else {
             eprintln!("cookies: cannot create a scratch cookie store");
             std::process::exit(1);
         };
