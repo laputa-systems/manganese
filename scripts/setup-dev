@@ -11,7 +11,7 @@ fail() { printf 'setup-dev: %s\n' "$*" >&2; exit 1; }
 [ "${ID:-}" = alpine ] || fail "unsupported distribution '${ID:-unknown}'; this bootstrap supports Alpine Linux only"
 arch=$(uname -m)
 case $arch in
-    x86_64) kache_sha=d61bcc4797ac8826f7e90a4ace1a131354d105e47368e2dbd7d06e9f003b671e engine_sha=60bc9985028db949eb5c017d765453d3927928f3e87074cbcf6c7887ba3d8433 ;;
+    x86_64) kache_sha=1528fa01bbd0f452e65eb1daab35d33e7f0d9f76f99c76929ce54a1790884d5a engine_sha=21f501dea4eb525dd264a2f069bea067c4b576c34a1a82a94af90cf9d7149e50 ;;
     *) fail "unsupported architecture $arch; the campaign target is x86_64-unknown-linux-musl (docs/requirements.md)" ;;
 esac
 
@@ -70,7 +70,7 @@ PATH=$cargo_bin:$PATH
 export PATH
 (cd "$root" && rustup toolchain install)
 
-kache_release=release-a18dd2d4b3ef60215cb64f9501c6ab8ed50c0e89
+kache_release=release-4fa9cb64a488daccde6cb203491f2e335a458647
 kache_want=$(printf '%s\n' "$kache_release" | sed 's/^release-//')
 installed_release=$(cat "$cargo_bin/.kache-release" 2>/dev/null || true)
 if [ "$installed_release" != "$kache_want" ] || [ ! -x "$cargo_bin/kache" ] || [ ! -x "$cargo_bin/kache-engine" ]; then
