@@ -148,6 +148,15 @@ pub fn decode(input: &[u8]) -> Option<Record> {
 }
 
 /// Computes `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(
+///     websocket::accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+///     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+/// );
+/// ```
 pub fn accept_key(key: &str) -> String {
     let mut digest = Sha1::new();
     digest.update(key.as_bytes());
@@ -156,6 +165,10 @@ pub fn accept_key(key: &str) -> String {
 }
 
 /// Builds a 16-byte random `Sec-WebSocket-Key`.
+///
+/// # Errors
+///
+/// Returns the operating system random source's error when it cannot fill the nonce.
 pub fn generate_key() -> Result<String, getrandom::Error> {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce)?;
@@ -310,7 +323,9 @@ fn parse_head(data: &[u8], end: End) -> Result<(Response, usize), HeadFailure> {
     Ok((Response { status, headers }, position + 4))
 }
 
-fn parse_extension_header(value: &str) -> Option<Vec<(String, Vec<(String, Option<String>)>)>> {
+type Extension = (String, Vec<(String, Option<String>)>);
+
+fn parse_extension_header(value: &str) -> Option<Vec<Extension>> {
     let bytes = value.as_bytes();
     let mut position = 0;
     let mut extensions = Vec::new();
@@ -1009,7 +1024,7 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
                     pending_done = 0;
                     continue;
                 }
-                if matches!(opcode, 0 | 1 | 2) {
+                if matches!(opcode, 0..=2) {
                     if *opcode == 1 || (*opcode == 0 && channel.sending_text) {
                         let outcome = channel.outgoing.add(payload);
                         if outcome == Validated::Invalid || (outcome == Validated::Midpoint && *fin) {
