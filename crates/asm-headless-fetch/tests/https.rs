@@ -1,8 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
-    Closing, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_https, fixture_tls, https_fetch,
-    https_fetch_through, spawn_relay, Versions,
+    Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
+    https_fetch, https_fetch_through, spawn_relay, Versions,
 };
 use http1::client::SendError;
 use rustls::error::AlertDescription;
@@ -35,7 +35,7 @@ fn fetch_from(origin: HttpsOrigin) -> (HttpsFetch, Relay) {
 
 fn dial_net_error(fetched: &HttpsFetch) -> i32 {
     match &fetched.outcome {
-        Err(SendError::Connect(error)) => error.net_error().expect("a connect failure has a net error"),
+        Err(FetchError::Http1(SendError::Connect(error))) => error.net_error().expect("a connect failure has a net error"),
         other => panic!("the fetch must fail while connecting, got {other:?}"),
     }
 }
@@ -94,7 +94,7 @@ fn certificate_failures_map_to_chromium_net_errors() {
         let fetched = https_fetch_through(relay.address(), relay.counter().clone(), url, &fixture_tls());
         relay.stop_and_join();
         assert_eq!(dial_net_error(&fetched), expected, "{presented:?} for {url}");
-        assert!(matches!(fetched.outcome, Err(SendError::Connect(HttpsDialError::Tls(tls_client::TlsFailure::Certificate(_))))));
+        assert!(matches!(fetched.outcome, Err(FetchError::Http1(SendError::Connect(HttpsDialError::Tls(tls_client::TlsFailure::Certificate(_)))))));
         let details = relay.observations();
         assert!(!details.request_seen.load(Ordering::SeqCst), "no request crosses an unverified connection");
         assert_eq!(*details.tls.client_alert.lock().expect("alert lock"), Some(AlertDescription::CertificateUnknown), "the client rejects with certificate_unknown");
@@ -153,13 +153,18 @@ fn handshake_failures_map_to_chromium_net_errors() {
 }
 
 #[test]
-fn an_origin_that_selects_h2_is_recorded_for_dispatch() {
-    let mut origin = serving(b"h2-origin", Closing::CloseNotify);
+fn an_origin_that_selects_h2_is_served_by_the_http2_client() {
+    let body = b"h2-origin".to_vec();
+    let mut origin = HttpsOrigin::new(OriginScript::H2Respond { body: body.clone(), closing: Closing::CloseNotify });
     origin.alpn = vec![b"h2".to_vec()];
     let (fetched, relay) = fetch_from(origin);
     assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
-    assert!(matches!(fetched.outcome, Err(SendError::Connect(HttpsDialError::UnsupportedProtocol(NextProto::Http2)))));
+    assert_eq!(fetched.outcome.expect("the h2 fetch completes"), body);
     assert_eq!(relay.observations().tls.alpn.lock().expect("alpn lock").as_deref(), Some(&b"h2"[..]));
+    let h2 = &relay.observations().h2;
+    assert_eq!(&h2.preface.lock().expect("preface lock")[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    assert_eq!(*h2.settings.lock().expect("settings lock"), vec![(1, 65_536), (2, 0), (4, 6_291_456), (6, 262_144)]);
+    assert_eq!(relay.counter().active(), 0, "the completed session closed its tunnel");
 }
 
 #[test]
@@ -210,7 +215,21 @@ fn close_notify_before_the_declared_length_is_a_length_mismatch() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nshort".to_vec();
     let (fetched, _) = fetch_from(HttpsOrigin::new(OriginScript::Respond { response, closing: Closing::CloseNotify }));
     match fetched.outcome {
-        Err(SendError::Net(error)) => assert_eq!(error.code(), ERR_CONTENT_LENGTH_MISMATCH),
+        Err(FetchError::Http1(SendError::Net(error))) => assert_eq!(error.code(), ERR_CONTENT_LENGTH_MISMATCH),
         other => panic!("a short body must fail, got {other:?}"),
     }
+}
+
+#[test]
+fn cancellation_during_an_http2_response_resets_the_stream_and_closes_the_tunnel() {
+    let observation = cancel_h2();
+    assert_eq!(observation.outcome, "canceled");
+    assert!(observation.request_seen, "the request reached the origin");
+    assert_eq!(observation.reset, Some((1, 8)), "the client cancels stream 1 with RST_STREAM(CANCEL)");
+    assert_eq!(observation.goaway, Some((0, 0)), "the empty session shuts down with GOAWAY(NO_ERROR)");
+    assert!(observation.connection_completed, "the connection future finishes");
+    assert_eq!(observation.active_connections, 0, "the canceled response dropped its tunnel");
+    assert_eq!(observation.retained_connections, 0, "no connection handle is retained");
+    assert!(observation.peer_closed, "the origin saw the client close");
+    assert!(!observation.relay_timed_out, "the origin did not wait out a leaked socket");
 }
