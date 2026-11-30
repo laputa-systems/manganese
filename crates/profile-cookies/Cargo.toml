@@ -6,5 +6,6 @@ publish = false
 
 [dependencies]
 aes = "0.8"
+manganese-url = { path = "../url" }
 sha2 = "0.10"
 sqlite = { path = "../sqlite" }

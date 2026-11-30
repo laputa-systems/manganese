@@ -6,7 +6,7 @@ use crate::cookie;
 use crate::cookie_crypto::CookieCrypto;
 use crate::cookie_crypto;
 
-pub type RegistrableDomain = fn(&str) -> String;
+pub type RegistrableDomain = fn(&str) -> &str;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredRow {

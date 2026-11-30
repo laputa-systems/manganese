@@ -49,6 +49,13 @@ pub struct StoreConfig {
     pub registrable_domain: RegistrableDomain,
 }
 
+impl StoreConfig {
+    /// A configuration that groups hosts by the URL library's registrable domains.
+    pub fn new(session_cookies: SessionCookies, crypto: Option<CookieCrypto>) -> Self {
+        Self { session_cookies, crypto, registrable_domain: manganese_url::private_domain_and_registry }
+    }
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Directory(io::Error),
@@ -241,7 +248,7 @@ fn read_row(row: &[SqlValue]) -> StoredRow {
 fn cookie_key(host: &[u8], registrable_domain: RegistrableDomain) -> String {
     let host = String::from_utf8_lossy(host);
     let effective = registrable_domain(&host);
-    let effective = if effective.is_empty() { host.into_owned() } else { effective };
+    let effective = if effective.is_empty() { host.into_owned() } else { effective.to_owned() };
     match effective.strip_prefix('.') {
         Some(stripped) => stripped.to_string(),
         None => effective,

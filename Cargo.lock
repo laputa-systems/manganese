@@ -156,6 +156,7 @@ name = "asm-profile-handoff"
 version = "0.1.0"
 dependencies = [
  "leveldb",
+ "manganese-url",
  "profile-cookies",
  "profile-indexeddb",
  "profile-preferences",
@@ -2112,6 +2113,7 @@ name = "profile-cookies"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "manganese-url",
  "sha2 0.10.9",
  "sqlite",
 ]
