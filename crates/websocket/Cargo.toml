@@ -1,0 +1,20 @@
+[package]
+name = "websocket"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "websocket"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+bytes = "1.12.1"
+fastwebsockets = { package = "laputa-fastwebsockets-futures-lite", path = "../../vendor/smolith/crates/laputa-fastwebsockets-futures-lite" }
+futures-lite = { package = "laputa-futures-lite", path = "../../vendor/smolith/crates/futures-lite", features = ["std"] }
+getrandom = { version = "0.4", features = ["std"] }
+sha1 = "0.11"

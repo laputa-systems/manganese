@@ -3259,6 +3259,18 @@ name = "webpkit"
 version = "0.1.0"
 
 [[package]]
+name = "websocket"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "getrandom 0.4.3",
+ "laputa-fastwebsockets-futures-lite",
+ "laputa-futures-lite",
+ "sha1",
+]
+
+[[package]]
 name = "windows"
 version = "0.58.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
