@@ -209,9 +209,10 @@ and the vendored h12tiny-client and laputa-h2-futures-lite crates; `Cargo.toml` 
 
 ## Bidirectional storage witness: `profile-handoff`
 
-`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s eighteen named tests against
+`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against
 the accepted `leveldb` crate, the `profile-cookies` cookie store, the `profile-indexeddb` IndexedDB
-store and the frozen x86_64 archive. `oracle/harness/profile-handoff/session.py` copies a profile
+store, the `profile-preferences` Preferences store and the frozen x86_64 archive.
+`oracle/harness/profile-handoff/session.py` copies a profile
 into or out of an appliance-shaped `Session`, starts the browser with the frozen switches, and runs
 `sidecar.py` through CDP. The `write` and `read` modes navigate to `https://profile.test/` through
 `Fetch.enable` and write or read Local Storage and IndexedDB. The `cookie-write` and `cookie-read`
@@ -220,7 +221,9 @@ the page's `document.cookie`; `cookie-read` copies the closed profile back out s
 what the browser left. The `idb-write`, `idb-read` and `idb-append` modes write, read, or read and
 then extend IndexedDB through the page's API and print one normalized line per database, object
 store, index, record and live index entry, in the order the page's cursors return them;
-`idb-append` copies the closed profile back out. No live service is contacted, every session is
+`idb-append` copies the closed profile back out. The `preferences` mode launches the browser on a
+copied profile and copies the closed profile back out, so the test can inspect what Hydrogen
+rewrote after a Rust edit. No live service is contacted, every session is
 bounded by `Browser.close` plus a 300 s `timeout` wrapper, and the tests run one browser session at
 a time.
 
@@ -492,6 +495,51 @@ wrote: they read a one-record database built from the browser's rows and re-enco
 name key and value byte for byte. They also check the two-byte string padding and Chromium's
 `ComparisonTest` key order. Table pages are not compared.
 
+### Preferences
+
+The consumer is `crates/profile-preferences`, which reads and writes Chromium's `Default/Preferences`
+JSON and exposes the appliance's nested `adblock.enabled` flag (contract 5.1) without collapsing an
+absent or wrongly typed value into `false`. An absent file is an empty object, as the supervisor
+treats it; an existing malformed file is a typed JSON error and is never silently replaced. A save
+serializes the whole document to a hidden sibling, flushes and fsyncs it, renames it over the
+target and fsyncs the directory; a symlink at the target path is replaced rather than followed, and
+the target's mode is kept. Every key and value the reader does not interpret is preserved. The
+accepted JSON stack's object map is sorted, which matches the key order in the Hydrogen-written
+file.
+
+The six cases are:
+
+19. `preference_step1_frozen_browser_writes_preferences_the_rust_reader_opens`: the browser writes
+    the profile; the Rust reader's document equals every key and value of the file, and the
+    unmerged `adblock` flag is `Missing`.
+20. `preference_step2_rust_toggles_saves_and_reopens_the_document`: Rust sets the flag, saves,
+    reloads and sees the flag with every other key and value unchanged, the file mode kept and no
+    temporary sibling; a second toggle to false reopens.
+21. `preference_step3_frozen_browser_reopens_the_rust_written_preferences`: the frozen browser
+    reopens the Rust-written profile, keeps `adblock.enabled: true`, adds and removes no keys, and
+    rewrites five session/bookkeeping values (`in_product_help`, `profile`, `protection`,
+    `schedule_to_flush_to_disk`, `sessions`) among the 28 other keys; Rust then reads the browser's
+    rewrite.
+22. `preference_step4_interrupted_write_preserves_the_original_for_both_readers`: the stopped writer
+    leaves a staged temporary file before the rename; the target still holds the original bytes,
+    the Rust reader still sees `Missing`, and the frozen browser opens the profile with the staged
+    file present.
+23. `preference_negative_control_malformed_and_truncated_files_lose_the_document`: the Rust reader
+    reports a typed JSON error for a malformed and for an in-place-truncated file; the frozen
+    browser opens the malformed profile and replaces it with a clean document, so the control
+    separates Manganese's refusal from Hydrogen's reset.
+24. `preference_negative_control_wrong_types_are_not_coerced`: absent is an empty object, a
+    non-object `adblock` and a non-boolean `enabled` are reported as `WrongType`, and
+    `set_adblock` refuses a non-object instead of discarding it.
+
+The browser-facing evidence is the reopened profile: Hydrogen's own Preferences parser accepts the
+Rust-written file and its rewrite keeps the toggled key, while the five rewritten values show why
+byte equality is not the consumer. The limits: contract 6.4's behavioral check (with the flag true
+a page's `no-cors` fetch of `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js` opens
+no connection, with it false it opens one) needs R03's adblock implementation, so it is not part of
+this witness; the crate reads the whole document into the accepted JSON stack rather than editing
+bytes, so a Preferences file outside JSON is refused rather than repaired.
+
 ### What remains for the full M3 `profile-format` box
 
 - IndexedDB: the store does not revert an uncommitted scope from its undo log, so a profile left
@@ -508,7 +556,7 @@ name key and value byte for byte. They also check the two-byte string padding an
 - The Rust side writes the Local Storage LevelDB and the cookie database directly. The full box
   needs the M3 storage service (P03, P04, P07, P10) and cookie jar (N11) to write through their own
   paths, and a browser-side writer that consumes a Manganese-written profile through them.
-- Contract 5.3 also names service workers, cache, Preferences and signed-in sessions, and contract
+- Contract 5.3 also names service workers, cache and signed-in sessions, and contract
   8.4 names a full profile disk and restart; none of those surfaces are part of this bounded
   witness. The other SQLite stores in a Hydrogen profile (History, Favicons, Top Sites, Shortcuts,
   Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
