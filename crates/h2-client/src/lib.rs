@@ -9,14 +9,14 @@
 //! use h2_client::Client;
 //! use futures_io::{AsyncRead, AsyncWrite};
 //!
-//! async fn open<T: AsyncRead + AsyncWrite + Unpin>(io: T) -> Result<(), h2_client::Error> {
-//!     let (mut client, connection) = h2_client::connect(io).await?;
+//! async fn open<T: AsyncRead + AsyncWrite + Unpin + 'static>(io: T, spawn: impl FnOnce(h2_client::Connection<T>)) -> Result<(), h2_client::Error> {
+//!     let (client, connection) = h2_client::connect(io).await?;
+//!     spawn(connection);
 //!     let request = http::Request::builder().method("GET").uri("https://example.test/").body(()).expect("a request");
 //!     let mut response = client.request(request).await?;
 //!     while let Some(chunk) = response.next_chunk().await {
 //!         let _chunk = chunk?;
 //!     }
-//!     let _ = connection;
 //!     Ok(())
 //! }
 //! ```
@@ -60,6 +60,7 @@ pub struct Error {
 }
 
 impl Error {
+    /// What ended the exchange.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
@@ -69,6 +70,7 @@ impl Error {
         self.reason
     }
 
+    /// The transport failure, when the exchange ended with one.
     pub fn transport(&self) -> Option<&io::Error> {
         self.source.get_io()
     }
@@ -183,10 +185,12 @@ impl fmt::Debug for Response {
 }
 
 impl Response {
+    /// The `:status` pseudo-header value.
     pub fn status(&self) -> u16 {
         self.status
     }
 
+    /// The response's regular headers.
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
     }
