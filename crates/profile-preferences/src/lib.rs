@@ -94,6 +94,17 @@ pub enum Adblock {
     WrongType { field: &'static str, found: ValueKind },
 }
 
+impl fmt::Display for Adblock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => formatter.write_str("missing"),
+            Self::Enabled(true) => formatter.write_str("enabled"),
+            Self::Enabled(false) => formatter.write_str("disabled"),
+            Self::WrongType { field, found } => write!(formatter, "{field} is a JSON {found}, not a boolean"),
+        }
+    }
+}
+
 /// A malformed, non-object or unreadable Preferences document, or a failed save.
 #[derive(Debug)]
 pub enum Error {
@@ -233,9 +244,9 @@ impl Preferences {
         let name = self.path.file_name().and_then(|name| name.to_str()).unwrap_or("Preferences");
         let temporary = directory.join(format!(".{name}.tmp.{}.{}", std::process::id(), TEMPORARY.fetch_add(1, Ordering::Relaxed)));
         let permissions = fs::metadata(&self.path).ok().filter(|metadata| metadata.is_file()).map(|metadata| metadata.permissions());
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(permissions.as_ref().map_or(0o600, |permissions| permissions.mode() & 0o777));
         let staged = match options.open(&temporary) {
             Ok(mut file) => (|| -> io::Result<()> {
