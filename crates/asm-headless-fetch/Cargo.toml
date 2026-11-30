@@ -7,6 +7,8 @@ publish = false
 [dependencies]
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
+h2-client = { path = "../h2-client" }
+http = "1.5.0"
 http1 = { path = "../http1" }
 h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
 socks-egress = { path = "../socks-egress" }

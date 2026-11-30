@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http1::client::{self, Connected, SendError};
+use http1::request_url::RequestUrl;
 use http1::response_reader::ConnectionVerdict;
+use h2_client::{self, Client as H2Client};
 use runtime::Deadline;
 use rustls::crypto::{Credentials, Identity, SingleCredential};
 use rustls::enums::ApplicationProtocol;
@@ -21,7 +23,7 @@ use smol::channel::{self, Sender as AsyncSender};
 use socks_egress::{ConnectError, Destination, SocksConnector, Tunnel};
 use tls_client::{BrowserTls, CertificatePolicy, NextProto, TlsFailure, TlsStream, TrustEntry, TrustKind};
 
-use crate::{ConnectionCounter, RelayObservations, RetainedConnections, TestLiveness, TrackedRelay, TrackedStream, egress, make_request, spawn_relay, RelayMode, OBSERVATION_TIMEOUT, RELAY_POLL_INTERVAL, TRIGGER_ELAPSED};
+use crate::{ConnectionCounter, RelayObservations, RetainedConnections, TestLiveness, TrackedRelay, TrackedStream, USER_AGENT, egress, make_request, spawn_relay, RelayMode, OBSERVATION_TIMEOUT, RELAY_POLL_INTERVAL, TRIGGER_ELAPSED};
 
 pub const HTTPS_URL: &str = "https://verified.https.test/witness";
 pub const ROOT: &[u8] = include_bytes!("../data/root.der");
@@ -32,6 +34,16 @@ const LEAF_KEY: &[u8] = include_bytes!("../data/leaf.key.der");
 const CHROMIUM_PROTOCOLS: [NextProto; 2] = [NextProto::Http2, NextProto::Http11];
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTENT_TYPE_HANDSHAKE: u8 = 22;
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const H2_FRAME_SETTINGS: u8 = 0x4;
+const H2_FRAME_HEADERS: u8 = 0x1;
+const H2_FRAME_DATA: u8 = 0x0;
+const H2_FRAME_RESET: u8 = 0x3;
+const H2_FRAME_GOAWAY: u8 = 0x7;
+const H2_FLAG_ACK: u8 = 0x1;
+const H2_FLAG_END_STREAM: u8 = 0x1;
+const H2_FLAG_END_HEADERS: u8 = 0x4;
+const H2_MAX_FRAME_SIZE: usize = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presented {
@@ -69,6 +81,16 @@ pub enum OriginScript {
     StallHandshake { hello_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallResponse { request_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallBody { partial: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
+    H2Respond { body: Vec<u8>, closing: Closing },
+    H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
+}
+
+#[derive(Debug, Default)]
+pub struct H2Observations {
+    pub preface: Mutex<Vec<u8>>,
+    pub settings: Mutex<Vec<(u16, u32)>>,
+    pub reset: Mutex<Option<(u32, u32)>>,
+    pub goaway: Mutex<Option<(u32, u32)>>,
 }
 
 #[derive(Debug)]
@@ -219,6 +241,115 @@ impl Origin<'_> {
         self.flush(&mut output)
     }
 
+    fn wait_established(&mut self) -> bool {
+        while self.conn.is_handshaking() {
+            if self.process().is_err() {
+                return false;
+            }
+            if self.conn.is_handshaking() && matches!(self.read_more(), Ok(0) | Err(_)) {
+                return false;
+            }
+        }
+        *self.tls.server_name.lock().expect("server name lock") = self.conn.side().server_name().map(|name| name.as_ref().to_owned());
+        *self.tls.alpn.lock().expect("alpn lock") = self.conn.alpn_protocol().map(|protocol| protocol.as_ref().to_vec());
+        true
+    }
+
+    fn fill_plaintext(&mut self) -> io::Result<()> {
+        loop {
+            match self.process() {
+                Ok(peer_closed) => {
+                    if !self.plaintext.is_empty() {
+                        return Ok(());
+                    }
+                    if peer_closed {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+            match self.read_more() {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn take_plaintext(&mut self, buffer: &mut Vec<u8>) {
+        buffer.extend_from_slice(&self.plaintext);
+        self.plaintext.clear();
+    }
+
+    fn read_exact_plain(&mut self, buffer: &mut Vec<u8>, size: usize) -> io::Result<()> {
+        while buffer.len() < size {
+            self.fill_plaintext()?;
+            self.take_plaintext(buffer);
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self, buffer: &mut Vec<u8>) -> io::Result<Option<H2Frame>> {
+        loop {
+            while buffer.len() < 9 {
+                match self.fill_plaintext() {
+                    Ok(()) => self.take_plaintext(buffer),
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof && buffer.is_empty() => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+            let size = usize::from(buffer[0]) << 16 | usize::from(buffer[1]) << 8 | usize::from(buffer[2]);
+            if size > H2_MAX_FRAME_SIZE {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "a frame exceeds the default maximum"));
+            }
+            if buffer.len() < 9 + size {
+                self.fill_plaintext()?;
+                self.take_plaintext(buffer);
+                continue;
+            }
+            let frame = H2Frame {
+                kind: buffer[3],
+                flags: buffer[4],
+                stream: u32::from_be_bytes([buffer[5], buffer[6], buffer[7], buffer[8]]),
+                payload: buffer[9..9 + size].to_vec(),
+            };
+            buffer.drain(..9 + size);
+            return Ok(Some(frame));
+        }
+    }
+
+    fn observe_client_frames(&mut self, observations: &RelayObservations) {
+        let mut buffer = Vec::new();
+        loop {
+            match self.read_frame(&mut buffer) {
+                Ok(Some(frame)) => match frame.kind {
+                    H2_FRAME_RESET if frame.payload.len() >= 4 => {
+                        let code = u32::from_be_bytes([frame.payload[0], frame.payload[1], frame.payload[2], frame.payload[3]]);
+                        *observations.h2.reset.lock().expect("reset lock") = Some((frame.stream, code));
+                    }
+                    H2_FRAME_GOAWAY if frame.payload.len() >= 8 => {
+                        let last = u32::from_be_bytes([frame.payload[0], frame.payload[1], frame.payload[2], frame.payload[3]]);
+                        let code = u32::from_be_bytes([frame.payload[4], frame.payload[5], frame.payload[6], frame.payload[7]]);
+                        *observations.h2.goaway.lock().expect("goaway lock") = Some((last, code));
+                    }
+                    _ => {}
+                },
+                Ok(None) => {
+                    observations.peer_closed.store(true, Ordering::SeqCst);
+                    return;
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    observations.timed_out.store(true, Ordering::SeqCst);
+                    return;
+                }
+                Err(_) => {
+                    observations.peer_closed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+    }
+
     fn observe_client_after_response(&mut self) {
         let mut buffer = [0u8; 4096];
         loop {
@@ -239,6 +370,60 @@ impl Origin<'_> {
             }
         }
     }
+}
+
+struct H2Frame {
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    payload: Vec<u8>,
+}
+
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(9 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    frame.push(kind);
+    frame.push(flags);
+    frame.extend_from_slice(&stream.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn h2_decode_settings(payload: &[u8]) -> Vec<(u16, u32)> {
+    payload
+        .chunks(6)
+        .filter(|entry| entry.len() == 6)
+        .map(|entry| (u16::from_be_bytes([entry[0], entry[1]]), u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]])))
+        .collect()
+}
+
+fn hpack_integer(out: &mut Vec<u8>, value: usize, prefix_bits: u8, prefix: u8) {
+    let limit = (1usize << prefix_bits) - 1;
+    if value < limit {
+        out.push(prefix | value as u8);
+        return;
+    }
+    out.push(prefix | limit as u8);
+    let mut remaining = value - limit;
+    while remaining >= 128 {
+        out.push((remaining as u8 & 0x7f) | 0x80);
+        remaining >>= 7;
+    }
+    out.push(remaining as u8);
+}
+
+fn hpack_string(out: &mut Vec<u8>, value: &[u8]) {
+    hpack_integer(out, value.len(), 7, 0);
+    out.extend_from_slice(value);
+}
+
+fn hpack_header(out: &mut Vec<u8>, name_index: usize, value: &[u8]) {
+    hpack_integer(out, name_index, 4, 0);
+    hpack_string(out, value);
+}
+
+fn hpack_status_ok(out: &mut Vec<u8>) {
+    hpack_integer(out, 8, 7, 0x80);
 }
 
 pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observations: &RelayObservations, stop: &AtomicBool) {
@@ -271,6 +456,13 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     while !bytes.is_empty() {
         server.input.read(&mut bytes).expect("the ClientHello fits the input buffer");
     }
+    match &origin.script {
+        OriginScript::H2Respond { .. } | OriginScript::H2Stall { .. } => {
+            serve_h2(&mut server, origin, observations, stop);
+            return;
+        }
+        _ => {}
+    }
     let Some(request) = server.request() else {
         observations.peer_closed.store(true, Ordering::SeqCst);
         return;
@@ -300,6 +492,67 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             let _ = observed.try_send(());
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
+        OriginScript::H2Respond { .. } | OriginScript::H2Stall { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
+    }
+}
+
+fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayObservations, stop: &AtomicBool) {
+    if !server.wait_established() {
+        observations.peer_closed.store(true, Ordering::SeqCst);
+        return;
+    }
+    let mut buffer = Vec::new();
+    if server.read_exact_plain(&mut buffer, H2_PREFACE.len()).is_err() || buffer[..H2_PREFACE.len()] != *H2_PREFACE {
+        observations.peer_closed.store(true, Ordering::SeqCst);
+        return;
+    }
+    *observations.h2.preface.lock().expect("preface lock") = buffer.drain(..H2_PREFACE.len()).collect();
+    let mut settings = Vec::new();
+    let stream = loop {
+        match server.read_frame(&mut buffer) {
+            Ok(Some(frame)) => {
+                if frame.kind == H2_FRAME_SETTINGS && frame.flags & H2_FLAG_ACK == 0 {
+                    settings = h2_decode_settings(&frame.payload);
+                }
+                if frame.kind == H2_FRAME_HEADERS {
+                    break frame.stream;
+                }
+            }
+            _ => {
+                observations.peer_closed.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    };
+    *observations.h2.settings.lock().expect("settings lock") = settings;
+    observations.request_seen.store(true, Ordering::SeqCst);
+    let mut wire = Vec::new();
+    wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, 0, 0, &[]));
+    wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, &[]));
+    let mut headers = Vec::new();
+    hpack_status_ok(&mut headers);
+    hpack_header(&mut headers, 31, b"text/plain");
+    wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream, &headers));
+    match &origin.script {
+        OriginScript::H2Respond { body, closing } => {
+            wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, stream, body));
+            server.write(&wire).expect("the HTTP/2 origin writes its response");
+            if *closing == Closing::CloseNotify {
+                server.close_notify().expect("the HTTP/2 origin sends close_notify");
+            }
+            observations.server_closed.store(true, Ordering::SeqCst);
+            let _ = server.stream.shutdown(std::net::Shutdown::Write);
+            server.observe_client_frames(observations);
+        }
+        OriginScript::H2Stall { body, request_seen, release, observed } => {
+            wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, 0, stream, body));
+            server.write(&wire).expect("the HTTP/2 origin writes its partial response");
+            let _ = request_seen.try_send(());
+            wait_for_release(release, stop);
+            server.observe_client_frames(observations);
+            let _ = observed.try_send(());
+        }
+        _ => unreachable!("only HTTP/2 scripts reach the HTTP/2 origin"),
     }
 }
 
@@ -311,7 +564,30 @@ pub fn fixture_tls() -> BrowserTls {
 pub enum HttpsDialError {
     Connect(ConnectError),
     Tls(TlsFailure),
-    UnsupportedProtocol(NextProto),
+    Http2(h2_client::Error),
+    ProtocolChanged,
+}
+
+impl std::fmt::Display for HttpsDialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpsDialError::Connect(error) => write!(f, "the SOCKS5 egress failed: {error}"),
+            HttpsDialError::Tls(error) => write!(f, "the TLS handshake failed: {error}"),
+            HttpsDialError::Http2(error) => write!(f, "the HTTP/2 session failed: {error}"),
+            HttpsDialError::ProtocolChanged => f.write_str("the connection negotiated HTTP/2 while the HTTP/1 path was retrying"),
+        }
+    }
+}
+
+impl std::error::Error for HttpsDialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            HttpsDialError::Connect(error) => Some(error),
+            HttpsDialError::Tls(error) => Some(error),
+            HttpsDialError::Http2(error) => Some(error),
+            HttpsDialError::ProtocolChanged => None,
+        }
+    }
 }
 
 impl HttpsDialError {
@@ -320,41 +596,118 @@ impl HttpsDialError {
             HttpsDialError::Connect(error) => Some(error.net_error().code()),
             HttpsDialError::Tls(TlsFailure::Transport(error)) => Some(socks_egress::NetError::from_io(error).code()),
             HttpsDialError::Tls(failure) => failure.net_error(),
-            HttpsDialError::UnsupportedProtocol(_) => None,
+            HttpsDialError::Http2(error) => error.transport().map(|error| socks_egress::NetError::from_io(error).code()),
+            HttpsDialError::ProtocolChanged => None,
         }
     }
 }
 
+/// Why a fetch through the assembly failed.
+#[derive(Debug)]
+pub enum FetchError {
+    Http1(SendError<HttpsDialError>),
+    Http2(h2_client::Error),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::Http1(error) => write!(f, "the HTTP/1 fetch failed: {error:?}"),
+            FetchError::Http2(error) => write!(f, "the HTTP/2 fetch failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FetchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            FetchError::Http1(_) => None,
+            FetchError::Http2(error) => Some(error),
+        }
+    }
+}
+
+impl FetchError {
+    pub fn net_error(&self) -> Option<i32> {
+        match self {
+            FetchError::Http1(SendError::Connect(error)) => error.net_error(),
+            FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
+            FetchError::Http1(SendError::Transport(_)) => None,
+            FetchError::Http2(_) => None,
+        }
+    }
+}
+
+impl From<SendError<HttpsDialError>> for FetchError {
+    fn from(error: SendError<HttpsDialError>) -> Self {
+        FetchError::Http1(error)
+    }
+}
+
+impl From<HttpsDialError> for FetchError {
+    fn from(error: HttpsDialError) -> Self {
+        FetchError::Http1(SendError::Connect(error))
+    }
+}
+
 type HttpsStream = TlsStream<Tunnel<TrackedStream>>;
+
+enum Dialed {
+    Http1(Connected<HttpsStream>),
+    Http2(HttpsStream),
+}
 
 async fn dial_https(
     egress: &SocksConnector<TrackedRelay>,
     tls: &BrowserTls,
     destination: Destination,
     negotiated: &Cell<Option<Option<NextProto>>>,
-) -> Result<Connected<HttpsStream>, HttpsDialError> {
+) -> Result<Dialed, HttpsDialError> {
     let tunnel = egress.connect(&destination).await.map_err(HttpsDialError::Connect)?;
     let stream = tls.connect(tunnel, destination.host(), &CHROMIUM_PROTOCOLS).await.map_err(HttpsDialError::Tls)?;
     let protocol = stream.negotiated_protocol();
     negotiated.set(Some(protocol));
-    if let Some(NextProto::Http2) = protocol {
-        return Err(HttpsDialError::UnsupportedProtocol(NextProto::Http2));
+    match protocol {
+        Some(NextProto::Http2) => Ok(Dialed::Http2(stream)),
+        _ => Ok(Dialed::Http1(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })),
     }
-    Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
+}
+
+fn h2_request(spec: &str) -> http::Request<()> {
+    let url = RequestUrl::parse(spec).expect("a canonical request URL");
+    let scheme = if url.is_cryptographic() { "https" } else { "http" };
+    let target = format!("{scheme}://{}{}", url.host_and_optional_port(), url.path_for_request());
+    http::Request::builder()
+        .method("GET")
+        .version(http::Version::HTTP_2)
+        .uri(target)
+        .header("user-agent", USER_AGENT)
+        .header("accept", "*/*")
+        .body(())
+        .expect("a valid HTTP/2 request")
+}
+
+async fn fetch_h2(client: &H2Client, url: &str) -> Result<Vec<u8>, h2_client::Error> {
+    let mut response = client.request(h2_request(url)).await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.next_chunk().await {
+        body.extend_from_slice(&chunk?);
+    }
+    Ok(body)
 }
 
 #[derive(Debug)]
 pub struct HttpsFetch {
-    pub outcome: Result<Vec<u8>, SendError<HttpsDialError>>,
+    pub outcome: Result<Vec<u8>, FetchError>,
     pub negotiated: Option<Option<NextProto>>,
 }
 
-fn body_error(error: SendError) -> SendError<HttpsDialError> {
-    match error {
+fn body_error(error: SendError) -> FetchError {
+    FetchError::Http1(match error {
         SendError::Connect(error) => SendError::Connect(HttpsDialError::Connect(error)),
         SendError::Net(error) => SendError::Net(error),
         SendError::Transport(error) => SendError::Transport(error),
-    }
+    })
 }
 
 pub fn https_fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, tls: &BrowserTls) -> HttpsFetch {
@@ -371,12 +724,40 @@ pub fn https_fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, u
             handles.borrow_mut().push(exec.spawn(future));
         };
         let outcome = async {
-            let mut response = client::send(&request, |destination| dial_https(&egress, tls, destination, &negotiated), &spawn).await?;
-            let mut body = Vec::new();
-            while let Some(chunk) = response.next_chunk().await {
-                body.extend_from_slice(&chunk.map_err(body_error)?);
+            let dialed = dial_https(&egress, tls, request.destination(), &negotiated).await?;
+            match dialed {
+                Dialed::Http1(connected) => {
+                    let mut first = Some(connected);
+                    let egress = &egress;
+                    let tls = tls;
+                    let negotiated = &negotiated;
+                    let dial = move |destination| {
+                        let first = first.take();
+                        async move {
+                            match first {
+                                Some(connected) => Ok(connected),
+                                None => match dial_https(egress, tls, destination, negotiated).await? {
+                                    Dialed::Http1(connected) => Ok(connected),
+                                    Dialed::Http2(_) => Err(HttpsDialError::ProtocolChanged),
+                                },
+                            }
+                        }
+                    };
+                    let mut response = client::send(&request, dial, &spawn).await?;
+                    let mut body = Vec::new();
+                    while let Some(chunk) = response.next_chunk().await {
+                        body.extend_from_slice(&chunk.map_err(body_error)?);
+                    }
+                    Ok(body)
+                }
+                Dialed::Http2(stream) => {
+                    let (mut client, connection) = h2_client::connect(stream).await.map_err(|error| FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error))))?;
+                    spawn(Box::pin(async move {
+                        let _ = connection.await;
+                    }));
+                    fetch_h2(&client, url).await.map_err(FetchError::Http2)
+                }
             }
-            Ok(body)
         }
         .await;
         retained.release();
@@ -438,7 +819,22 @@ pub fn cancel_https(phase: Phase) -> HttpsCancellation {
             handles.borrow_mut().push(exec.spawn(future));
         };
         let fetch = async {
-            let mut response = match client::send(&request, |destination| dial_https(&egress, &tls, destination, &negotiated), &spawn).await {
+            let egress = &egress;
+            let tls = &tls;
+            let negotiated = &negotiated;
+            let mut response = match client::send(
+                &request,
+                |destination| async move {
+                    match dial_https(egress, tls, destination, negotiated).await {
+                        Ok(Dialed::Http1(connected)) => Ok(connected),
+                        Ok(Dialed::Http2(_)) => Err(HttpsDialError::ProtocolChanged),
+                        Err(error) => Err(error),
+                    }
+                },
+                &spawn,
+            )
+            .await
+            {
                 Ok(response) => response,
                 Err(_) => return "failed",
             };
@@ -474,4 +870,124 @@ pub fn cancel_https(phase: Phase) -> HttpsCancellation {
     let request_seen = relay.observations().request_seen.load(Ordering::SeqCst);
     relay.stop_and_join();
     HttpsCancellation { outcome, active_connections: active, retained_connections: retained_count, peer_closed, relay_timed_out, request_seen }
+}
+
+#[derive(Debug)]
+pub struct H2Cancellation {
+    pub outcome: &'static str,
+    pub active_connections: usize,
+    pub retained_connections: usize,
+    pub peer_closed: bool,
+    pub relay_timed_out: bool,
+    pub request_seen: bool,
+    pub reset: Option<(u32, u32)>,
+    pub goaway: Option<(u32, u32)>,
+    pub connection_completed: bool,
+}
+
+pub fn cancel_h2() -> H2Cancellation {
+    let (request_tx, request_rx) = channel::bounded(1);
+    let (chunk_tx, chunk_rx) = channel::bounded(1);
+    let (observed_tx, observed_rx) = channel::bounded(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let mut origin = HttpsOrigin::new(OriginScript::H2Stall {
+        body: b"partial-body".to_vec(),
+        request_seen: request_tx,
+        release: release_rx,
+        observed: observed_tx,
+    });
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let counter = relay.counter().clone();
+    let retained = RetainedConnections::default();
+    let egress = egress(relay.address(), counter.clone(), &retained);
+    let tls = fixture_tls();
+    let negotiated = Cell::new(None);
+    let (cancel_trigger, deadline) = Deadline::controlled();
+    let executor = smol::LocalExecutor::new();
+    let request = make_request(HTTPS_URL);
+    let (outcome, active, retained_count, connection_completed) = smol::block_on(executor.run(async {
+        let tasks: Rc<std::cell::RefCell<Vec<smol::Task<()>>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let handles = tasks.clone();
+        let exec = &executor;
+        let spawn = move |future: Pin<Box<dyn Future<Output = ()>>>| {
+            handles.borrow_mut().push(exec.spawn(future));
+        };
+        let fetch = async {
+            let Ok(Dialed::Http2(stream)) = dial_https(&egress, &tls, request.destination(), &negotiated).await else {
+                return "failed";
+            };
+            let Ok((mut client, connection)) = h2_client::connect(stream).await else {
+                return "failed";
+            };
+            spawn(Box::pin(async move {
+                let _ = connection.await;
+            }));
+            let Ok(mut response) = client.request(h2_request(HTTPS_URL)).await else {
+                return "failed";
+            };
+            let mut first = true;
+            while let Some(chunk) = response.next_chunk().await {
+                if chunk.is_err() {
+                    return "failed";
+                }
+                if first {
+                    first = false;
+                    let _ = chunk_tx.try_send(());
+                }
+            }
+            "complete"
+        };
+        let cancel = async {
+            let _ = deadline.wait().await;
+            "canceled"
+        };
+        let arm = async {
+            let _ = request_rx.recv().await;
+            let _ = chunk_rx.recv().await;
+            cancel_trigger.fire(TRIGGER_ELAPSED).expect("the controlled trigger is live");
+            let _ = release_tx.try_send(());
+        };
+        let (outcome, ()) = smol::future::zip(smol::future::or(fetch, cancel), arm).await;
+        retained.release();
+        let connection = tasks.borrow_mut().pop();
+        let connection_completed = match connection {
+            Some(task) => smol::future::or(
+                async {
+                    task.await;
+                    true
+                },
+                async {
+                    smol::Timer::after(OBSERVATION_TIMEOUT).await;
+                    false
+                },
+            )
+            .await,
+            None => false,
+        };
+        let observed = smol::future::or(async { observed_rx.recv().await.is_ok() }, async {
+            smol::Timer::after(OBSERVATION_TIMEOUT).await;
+            false
+        })
+        .await;
+        assert!(observed, "the relay completed its final read within the bound");
+        (outcome, counter.active(), retained.len(), connection_completed)
+    }));
+    let peer_closed = relay.observations().peer_closed.load(Ordering::SeqCst);
+    let relay_timed_out = relay.observations().timed_out.load(Ordering::SeqCst);
+    let request_seen = relay.observations().request_seen.load(Ordering::SeqCst);
+    let reset = *relay.observations().h2.reset.lock().expect("reset lock");
+    let goaway = *relay.observations().h2.goaway.lock().expect("goaway lock");
+    relay.stop_and_join();
+    H2Cancellation {
+        outcome,
+        active_connections: active,
+        retained_connections: retained_count,
+        peer_closed,
+        relay_timed_out,
+        request_seen,
+        reset,
+        goaway,
+        connection_completed,
+    }
 }

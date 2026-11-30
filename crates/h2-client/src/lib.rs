@@ -1,0 +1,250 @@
+//! An HTTP/2 request client over Smolith's `h2` engine.
+//!
+//! [`connect`] opens a session with the [`Profile`] Chromium 156 sends,
+//! returns a [`Client`] that opens streams and a [`Connection`] future the
+//! caller drives on its executor. Dropping a [`Response`] before the peer ends
+//! the stream cancels it with `RST_STREAM(CANCEL)`.
+//!
+//! ```no_run
+//! use h2_client::Client;
+//! use futures_io::{AsyncRead, AsyncWrite};
+//!
+//! async fn open<T: AsyncRead + AsyncWrite + Unpin>(io: T) -> Result<(), h2_client::Error> {
+//!     let (mut client, connection) = h2_client::connect(io).await?;
+//!     let request = http::Request::builder().method("GET").uri("https://example.test/").body(()).expect("a request");
+//!     let mut response = client.request(request).await?;
+//!     while let Some(chunk) = response.next_chunk().await {
+//!         let _chunk = chunk?;
+//!     }
+//!     let _ = connection;
+//!     Ok(())
+//! }
+//! ```
+
+use std::fmt;
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use futures_io::{AsyncRead, AsyncWrite};
+use http::{HeaderMap, Request};
+
+mod profile;
+
+pub use crate::profile::Profile;
+
+/// What ended an HTTP/2 exchange.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The peer reset the stream.
+    StreamReset,
+    /// The peer or the engine started a connection shutdown.
+    GoAway,
+    /// The transport ended before the exchange completed.
+    Closed,
+    /// A protocol violation or a request the engine refuses.
+    Protocol,
+    /// Reading or writing the transport failed.
+    Transport,
+}
+
+/// A failed HTTP/2 exchange.
+#[derive(Debug)]
+pub struct Error {
+    kind: ErrorKind,
+    reason: Option<u32>,
+    source: h2::Error,
+}
+
+impl Error {
+    pub fn kind(&self) -> ErrorKind {
+        self.kind
+    }
+
+    /// The `RST_STREAM` or `GOAWAY` error code the peer sent, when it sent one.
+    pub fn reason(&self) -> Option<u32> {
+        self.reason
+    }
+
+    pub fn transport(&self) -> Option<&io::Error> {
+        self.source.get_io()
+    }
+
+    fn classify(source: h2::Error) -> Self {
+        let reason = source.reason().map(u32::from);
+        let kind = if source.is_go_away() {
+            ErrorKind::GoAway
+        } else if source.is_reset() {
+            if source.is_remote() { ErrorKind::StreamReset } else { ErrorKind::Protocol }
+        } else if source.is_io() {
+            match source.get_io().map(io::Error::kind) {
+                Some(io::ErrorKind::UnexpectedEof) | Some(io::ErrorKind::ConnectionReset) | Some(io::ErrorKind::BrokenPipe) => ErrorKind::Closed,
+                _ => ErrorKind::Transport,
+            }
+        } else {
+            ErrorKind::Protocol
+        };
+        Error { kind, reason, source }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the HTTP/2 exchange failed ({:?})", self.kind)?;
+        if let Some(reason) = self.reason {
+            write!(f, " with error code {reason}")?;
+        }
+        write!(f, ": {}", self.source)
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl From<h2::Error> for Error {
+    fn from(source: h2::Error) -> Self {
+        Error::classify(source)
+    }
+}
+
+/// Opens an HTTP/2 session on `io`, which must already carry an established
+/// transport whose ALPN selected `h2`.
+///
+/// # Errors
+///
+/// Returns the engine's failure when the preface or initial SETTINGS cannot be
+/// written.
+pub async fn connect<T>(io: T) -> Result<(Client, Connection<T>), Error>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut builder = h2::client::Builder::new();
+    Profile.apply(&mut builder);
+    let (send, connection) = builder.handshake::<T, Bytes>(io).await?;
+    Ok((Client { send }, Connection { inner: Box::pin(connection) }))
+}
+
+/// Opens streams on one HTTP/2 connection. Clones share the connection.
+pub struct Client {
+    send: h2::client::SendRequest<Bytes>,
+}
+
+impl Clone for Client {
+    fn clone(&self) -> Self {
+        Client { send: self.send.clone() }
+    }
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("h2_client::Client").finish_non_exhaustive()
+    }
+}
+
+impl Client {
+    /// Sends a request without a body and returns the peer's response head.
+    ///
+    /// `request` must carry an absolute URI so the engine can write
+    /// `:scheme`, `:authority` and `:path`. The connection's [`Connection`]
+    /// future must be polled for this to make progress.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the connection cannot open a stream, a peer reset arrives
+    /// before the head, or the connection ends first. See [`Error::kind`].
+    pub async fn request(&self, request: Request<()>) -> Result<Response, Error> {
+        let mut send = self.send.clone().ready().await?;
+        let (response, send_stream) = send.send_request(request, true)?;
+        drop(send_stream);
+        let response = response.await?;
+        let (parts, body) = response.into_parts();
+        Ok(Response { status: parts.status.as_u16(), headers: parts.headers, body, trailers: None })
+    }
+}
+
+/// A response head and its body stream.
+pub struct Response {
+    status: u16,
+    headers: HeaderMap,
+    body: h2::RecvStream,
+    trailers: Option<HeaderMap>,
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("h2_client::Response").field("status", &self.status).field("headers", &self.headers).finish_non_exhaustive()
+    }
+}
+
+impl Response {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// The trailers that followed the body, once [`Self::next_chunk`] returned
+    /// `None`.
+    pub fn trailers(&self) -> Option<&HeaderMap> {
+        self.trailers.as_ref()
+    }
+
+    /// Returns the next body chunk, or `None` after the peer's end of stream.
+    ///
+    /// Each chunk is released back to the connection's flow control before it
+    /// is returned, so a body larger than the stream window keeps arriving.
+    /// Dropping this response before `None` resets the stream.
+    ///
+    /// # Errors
+    ///
+    /// Yields the peer's reset or the connection's end as [`Error`].
+    pub async fn next_chunk(&mut self) -> Option<Result<Bytes, Error>> {
+        match self.body.data().await {
+            Some(Ok(chunk)) => {
+                let size = chunk.len();
+                if let Err(error) = self.body.flow_control().release_capacity(size) {
+                    return Some(Err(error.into()));
+                }
+                Some(Ok(chunk))
+            }
+            Some(Err(error)) => Some(Err(error.into())),
+            None => {
+                match self.body.trailers().await {
+                    Ok(trailers) => self.trailers = trailers,
+                    Err(error) => return Some(Err(error.into())),
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Drives one HTTP/2 connection. Poll it until it completes; a completed
+/// connection has closed its transport.
+pub struct Connection<T> {
+    inner: Pin<Box<h2::client::Connection<T, Bytes>>>,
+}
+
+impl<T> fmt::Debug for Connection<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("h2_client::Connection").finish_non_exhaustive()
+    }
+}
+
+impl<T> Future for Connection<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    type Output = Result<(), Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.as_mut().poll(cx).map_err(Error::classify)
+    }
+}

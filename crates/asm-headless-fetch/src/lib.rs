@@ -30,11 +30,12 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 
 mod https;
 pub use https::{
-    Closing, HTTPS_URL, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, ROOT, TlsObservations, Versions,
-    cancel_https, fixture_tls, https_fetch, https_fetch_through,
+    Closing, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
+    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, fixture_tls, https_fetch, https_fetch_through,
 };
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
+const USER_AGENT: &[u8] = b"manganese-assembly-witness/1";
 const FULL_BODY_LEN: usize = 64;
 const PARTIAL_BODY: &[u8] = b"partial-body";
 const MAX_RETAINED_CONNECTIONS: usize = 8;
@@ -137,6 +138,7 @@ pub struct RelayObservations {
     pub connect_target: Mutex<String>,
     pub request: Mutex<String>,
     pub tls: TlsObservations,
+    pub h2: H2Observations,
 }
 
 #[derive(Debug)]
@@ -366,7 +368,7 @@ pub(crate) fn make_request(url: &str) -> PreparedRequest {
         upload: UploadBody::None,
         caller_headers: Vec::new(),
         referrer: None,
-        user_agent: b"manganese-assembly-witness/1".to_vec(),
+        user_agent: USER_AGENT.to_vec(),
         accept_language: Vec::new(),
         cookie_line: Vec::new(),
     };
