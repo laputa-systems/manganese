@@ -2,6 +2,6 @@
 # from a commit on the owned kache repository's main branch.
 repository https://github.com/joshuarli/kache
 branch main
-commit 017443627f046a2787a6b1b1b329900867e373e3
-3ee6fd4115432fd6ca6f1a2923fd3c2fa2bd66ee8d77b25991385485b8a644e1 kache
-b5d64427046e619324cc3a37fcfc41eb0c56de6cfad823d560cebaa8814b4f94 kache-engine
+commit c1607aacbbd81177fec53731862338dde1206a3f
+562248284f2f812efe9c7548998bf9443aef52ab7b1529c11567c6ed541e5fcb kache
+6d2bb5f2931bdfb18ff34c6c22f6a86149d5ca5262eb3a1aa781e5c4d012400b kache-engine
