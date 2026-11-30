@@ -215,6 +215,15 @@ http2-record:
 http2-anchor:
 	PYTHONPATH=oracle/harness/http2 python3 -B oracle/harness/http2/anchor.py
 
+.PHONY: websocket-harness
+websocket-harness:
+	mkdir -p .work/tmp/websocket
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane -e TMPDIR=/lane/.work/tmp/websocket "$$tag" python3 -B /lane/oracle/harness/websocket/build.py
+
+.PHONY: websocket-record
+websocket-record:
+	PYTHONPATH=oracle/harness/websocket python3 -B oracle/harness/websocket/record.py
+
 .PHONY: media-demux-harness
 media-demux-harness:
 	mkdir -p .work/tmp/media-demux
