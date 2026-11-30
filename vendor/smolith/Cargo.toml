@@ -29,7 +29,9 @@ polling = { package = "laputa-polling", version = "0.3.0", path = "crates/pollin
 smol = { package = "laputa-smol", version = "0.3.0", path = "crates/smol" }
 
 futures-channel = "0.3.34"
+futures-core = { version = "0.3.31", default-features = false }
 futures-io = { version = "0.3.34", default-features = false }
+futures-sink = { version = "0.3", default-features = false }
 futures-rustls = { version = "0.26.0", default-features = false, features = ["tls12"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std"] }
 http = "1.5.0"
