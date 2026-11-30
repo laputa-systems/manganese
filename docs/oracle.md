@@ -368,9 +368,10 @@ are not compared.
 Where the store differs from the backend, or leaves work to other components:
 
 - The registrable domain that groups hosts and validates partition sites is supplied by the
-  caller (`StoreConfig::registrable_domain`, Chromium's `GetDomainAndRegistry`). The witness
-  passes a last-two-labels function that is correct for its `.test` hosts; the product needs the
-  public suffix list owned by the `url` box (F12).
+  caller through `StoreConfig::registrable_domain` (Chromium's `GetDomainAndRegistry`).
+  `StoreConfig::new` supplies `manganese_url::private_domain_and_registry`, the URL box's
+  PSL-backed query, and the profile-handoff witness and the Hydrogen adapter construct their
+  configuration with it; the field stays a `fn(&str) -> &str` so the seam remains injectable.
 - `CanonicalCookie::IsCanonicalForFromStorage` belongs to the cookie jar (N11), so the store does
   not delete non-canonical rows. An out-of-range priority, which Chromium's backend treats as
   unreachable, and non-UTF-8 text fail the row's group instead. Partition sites with a scheme
