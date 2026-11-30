@@ -1,17 +1,3 @@
-#[path = "../../sqlite/src/chromium_config.rs"]
-mod chromium_config;
-#[expect(dead_code, reason = "the accepted sqlite box adapter is shared verbatim and the cookie store calls a subset")]
-#[path = "../../sqlite/src/database.rs"]
-mod database;
-#[path = "../../sqlite/src/engine.rs"]
-mod engine;
-#[expect(dead_code, reason = "the accepted sqlite box adapter is shared verbatim and the cookie store calls a subset")]
-#[path = "../../sqlite/src/meta_table.rs"]
-mod meta_table;
-#[expect(dead_code, reason = "the accepted sqlite box adapter is shared verbatim and the cookie store calls a subset")]
-#[path = "../../sqlite/src/sql_value.rs"]
-mod sql_value;
-
 mod chrome_time;
 mod cookie;
 mod cookie_crypto;

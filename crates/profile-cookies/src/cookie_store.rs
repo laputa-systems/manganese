@@ -9,9 +9,9 @@ use std::time::Duration;
 use crate::cookie::{CanonicalCookie, UniqueKey};
 use crate::cookie_crypto::CookieCrypto;
 use crate::cookie_crypto;
-use crate::database::{Database, DatabaseOptions, StatementId};
-use crate::meta_table::MetaTable;
-use crate::sql_value::SqlValue;
+use sqlite::database::{Database, DatabaseOptions, StatementId};
+use sqlite::meta_table::MetaTable;
+use sqlite::sql_value::SqlValue;
 use crate::stored_row::{RegistrableDomain, RowProblem, StoredRow};
 
 pub const CURRENT_VERSION: i32 = 24;

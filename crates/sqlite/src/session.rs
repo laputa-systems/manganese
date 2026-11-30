@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::database::Database;
-use crate::engine;
-use crate::database::DatabaseOptions;
-use crate::database::StatementId;
-use crate::meta_table::MetaTable;
-use crate::meta_table::MetaValue;
-use crate::sql_value::ColumnType;
-use crate::sql_value::SqlValue;
+use sqlite::database::Database;
+use sqlite::database::DatabaseOptions;
+use sqlite::database::StatementId;
+use sqlite::engine;
+use sqlite::meta_table::MetaTable;
+use sqlite::meta_table::MetaValue;
+use sqlite::sql_value::ColumnType;
+use sqlite::sql_value::SqlValue;
+
 use crate::wire;
 use crate::wire::Reader;
 use crate::wire::Writer;
