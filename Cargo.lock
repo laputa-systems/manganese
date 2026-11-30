@@ -872,8 +872,7 @@ version = "0.1.0"
 [[package]]
 name = "graviola"
 version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc0377ccc5ef095424121430046e475cf06658e23475b1af526655cfad0b86b2"
+source = "git+https://github.com/laputa-systems/graviola?rev=bc43d869c822e7ccc7204c7a2679fb7c55f65c8a#bc43d869c822e7ccc7204c7a2679fb7c55f65c8a"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.3",
@@ -2307,10 +2306,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls"
+version = "0.24.0-dev.3"
+source = "git+https://github.com/laputa-systems/rustls?rev=7163c12aabb799a2c2c8d960c6102a64f684d57e#7163c12aabb799a2c2c8d960c6102a64f684d57e"
+dependencies = [
+ "rustls-pki-types",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rustls-graviola"
+version = "0.4.0"
+source = "git+https://github.com/laputa-systems/graviola?rev=bc43d869c822e7ccc7204c7a2679fb7c55f65c8a#bc43d869c822e7ccc7204c7a2679fb7c55f65c8a"
+dependencies = [
+ "graviola",
+ "rustls",
+]
+
+[[package]]
 name = "rustls-pki-types"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "rustls-webpki"
@@ -2762,8 +2783,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tls-client"
+version = "0.1.0"
+dependencies = [
+ "cert-verify",
+ "futures-io",
+ "laputa-brotli",
+ "rustls",
+ "rustls-graviola",
+]
+
+[[package]]
 name = "tls-handshake"
 version = "0.1.0"
+dependencies = [
+ "tls-client",
+]
 
 [[package]]
 name = "tracing"
