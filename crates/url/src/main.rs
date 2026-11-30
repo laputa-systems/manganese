@@ -1,45 +1,14 @@
-use publicsuffix::{IcannList, List, Psl};
+use manganese_url::{self, RegistryPolicy};
 use std::io::{self, Read, Write};
-use std::sync::OnceLock;
-use url_parser::{Host, Origin, Position, Url};
+use url_parser::{Origin, Position, Url};
 
 mod file_url;
 mod filesystem_url;
 mod host;
 mod setter;
 
-const SUFFIX_DATA: &[u8] = include_bytes!("effective_tld_names.dat");
-
-struct SuffixLists {
-    all: List,
-    icann: IcannList,
-}
-
-fn suffix_lists() -> &'static SuffixLists {
-    static LISTS: OnceLock<SuffixLists> = OnceLock::new();
-    LISTS.get_or_init(|| {
-        let all = List::from_bytes(SUFFIX_DATA).expect("Chromium suffix list must parse");
-        SuffixLists { icann: all.clone().into(), all }
-    })
-}
-
-fn registrable_domain(host: &str, include_private: bool) -> Option<&str> {
-    let ip = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
-    if host.is_empty() || ip.parse::<std::net::IpAddr>().is_ok() || matches!(Host::parse(host), Ok(Host::Ipv4(_) | Host::Ipv6(_))) {
-        return None;
-    }
-    if host.ends_with("..") { return None; }
-    let host = host.trim_start_matches('.');
-    if host.is_empty() {
-        return None;
-    }
-    let lists = suffix_lists();
-    let domain = if include_private {
-        lists.all.domain(host.as_bytes())
-    } else {
-        lists.icann.domain(host.as_bytes())
-    }?;
-    std::str::from_utf8(domain.as_bytes()).ok()
+const fn policy(include_private: bool) -> RegistryPolicy {
+    if include_private { RegistryPolicy::IncludePrivate } else { RegistryPolicy::IcannOnly }
 }
 
 fn take_field<'a>(data: &mut &'a [u8]) -> io::Result<Option<&'a str>> {
@@ -87,16 +56,17 @@ fn site(response: &[u8]) -> io::Result<Option<(String, String)>> {
         value.host_str().unwrap_or("").to_owned()
     } else if let Some((_, host)) = host::parse(origin) { host }
     else { return Ok(None); };
-    let domain = registrable_domain(&host, true).unwrap_or(&host).to_owned();
+    let domain = manganese_url::registrable_domain(&host, RegistryPolicy::IncludePrivate).unwrap_or(&host).to_owned();
     Ok(Some((scheme.to_owned(), domain)))
 }
 
 fn file_response(file: file_url::FileUrl, other: Option<&str>, include_private: bool) -> Vec<u8> {
-    let domain = file.host.as_deref().and_then(|host| registrable_domain(host, include_private));
+    let policy = policy(include_private);
+    let domain = file.host.as_deref().and_then(|host| manganese_url::registrable_domain(host, policy));
     let same = other.and_then(|value| Url::parse(value).ok()).and_then(|value| {
         let other_host = value.host_str()?;
         let host = file.host.as_deref()?;
-        Some(domain.unwrap_or(host) == registrable_domain(other_host, include_private).unwrap_or(other_host))
+        Some(manganese_url::same_domain_or_host(host, other_host, policy))
     });
     let mut output = vec![1, 0];
     for field in [Some(file.spec.as_str()), Some("file"), Some(""), None, file.host.as_deref(), None,
@@ -335,13 +305,11 @@ fn respond(mut request: &[u8]) -> io::Result<Vec<u8>> {
     let special = matches!(parsed.scheme(), "http" | "https" | "ftp" | "ws" | "wss");
     let host_owned = host_override.or_else(|| parsed.host_str().map(|value| if special { value.replace('*', "%2A") } else { value.to_owned() }));
     let host = host_owned.as_deref();
-    let domain = host.and_then(|value| registrable_domain(value, include_private));
+    let domain = host.and_then(|value| manganese_url::registrable_domain(value, policy(include_private)));
     let same = other.and_then(|value| Url::parse(value).ok()).and_then(|value| {
         let other_host = value.host_str()?;
         let this_host = host?;
-        let a = domain.unwrap_or(this_host);
-        let b = registrable_domain(other_host, include_private).unwrap_or(other_host);
-        Some(a == b)
+        Some(manganese_url::same_domain_or_host(this_host, other_host, policy(include_private)))
     });
     let username = parsed.username().replace('\'', "%27");
     let password = parsed.password().map(|value| value.replace('\'', "%27"));
@@ -412,25 +380,7 @@ fn main() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{put_field, registrable_domain, respond, take_field};
-
-    #[test]
-    fn registrable_domains_follow_chromium_suffix_data() {
-        for (host, private, expected) in [
-            ("www.example.co.uk", false, Some("example.co.uk")),
-            ("a.blogspot.com", true, Some("a.blogspot.com")),
-            ("a.blogspot.com", false, Some("blogspot.com")),
-            ("a.b.ck", true, Some("a.b.ck")),
-            ("www.ck", true, Some("www.ck")),
-            ("127.0.0.1", true, None),
-            ("127.1", true, None),
-            ("[::1]", true, None),
-            ("..www.example.com.", true, Some("example.com.")),
-            ("...", true, None),
-        ] {
-            assert_eq!(registrable_domain(host, private), expected, "{host}");
-        }
-    }
+    use super::{put_field, respond, take_field};
 
     #[test]
     fn resolves_relative_url_and_reports_private_domain() {

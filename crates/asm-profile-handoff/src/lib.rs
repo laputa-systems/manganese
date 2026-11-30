@@ -227,17 +227,12 @@ pub fn cookie_db(profile: &Path) -> PathBuf {
     profile.join("Default/Cookies")
 }
 
-pub fn registrable_domain(host: &str) -> String {
-    let host = host.trim_start_matches('.');
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return String::new();
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 { String::new() } else { labels[labels.len() - 2..].join(".") }
-}
-
 pub fn hydrogen_cookie_config(session_cookies: SessionCookies) -> StoreConfig {
-    StoreConfig { session_cookies, crypto: Some(CookieCrypto::posix()), registrable_domain }
+    StoreConfig {
+        session_cookies,
+        crypto: Some(CookieCrypto::posix()),
+        registrable_domain: manganese_url::private_domain_and_registry,
+    }
 }
 
 pub fn open_cookies(profile: &Path, session_cookies: SessionCookies) -> CookieStore {

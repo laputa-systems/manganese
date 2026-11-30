@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 leveldb = { path = "../leveldb" }
+manganese-url = { path = "../url" }
 profile-cookies = { path = "../profile-cookies" }
 profile-indexeddb = { path = "../profile-indexeddb" }
 profile-preferences = { path = "../profile-preferences" }

@@ -20,14 +20,8 @@ const HYDROGEN_SCHEMA: [&str; 3] = [
 const CREATION: i64 = 13_440_000_000_000_000;
 const DAY: i64 = 86_400_000_000;
 
-fn registrable(host: &str) -> String {
-    let host = host.trim_start_matches('.');
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 { String::new() } else { labels[labels.len() - 2..].join(".") }
-}
-
 fn config(session_cookies: SessionCookies) -> StoreConfig {
-    StoreConfig { session_cookies, crypto: Some(CookieCrypto::posix()), registrable_domain: registrable }
+    StoreConfig::new(session_cookies, Some(CookieCrypto::posix()))
 }
 
 fn scratch(name: &str) -> PathBuf {
