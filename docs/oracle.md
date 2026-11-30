@@ -123,30 +123,39 @@ The socks-egress box (N02, N03) compares Chromium's SOCKS5 egress for one destin
 ## Service-assembly witness: `headless-fetch`
 
 `make assembly A=headless-fetch` runs `crates/asm-headless-fetch`'s tests against the accepted
-component crates, with an in-test SOCKS5 stub standing in for transport plumbing. It proves four
-bounded behaviors: the real DevTools endpoint starts and keeps answering; a real `http1` client
-fetch reaches a loopback origin through the SOCKS5 CONNECT path; firing a controlled runtime
-deadline while that fetch is in flight cancels it and releases the retained connection handle; and
-the endpoint listener and relay thread stop without a live child or an open socket. Two negative
-controls fail when the deadline is not raced against the fetch or when the connection handle is not
-released, so the four assertions are sensitive to the wiring. This is a service-assembly witness,
-not the M3 `headless-fetch` exit: CDP, NetLog and wire-capture parity for the frozen workloads is
-still unproved, as is the `socks-egress` box that will replace the in-test stub.
+component crates. An in-test SOCKS5 relay stands in for the appliance's host relay, and the client
+side is the real `socks-egress` connector over loopback TCP. It proves these bounded behaviors: the
+real DevTools endpoint starts and keeps answering; a real `http1` client fetch reaches the relay
+with its destination as a domain name; a fetch to a loopback destination goes to the relay, which
+sees `127.0.0.1` as a domain name, and never touches the origin's own socket; a refusing relay
+fails the fetch with `ERR_PROXY_CONNECTION_FAILED` and no direct attempt; firing a controlled runtime
+deadline during the SOCKS handshake or while the body is in flight cancels the fetch and closes the
+relay connection; and the endpoint listener and relay thread stop without a live child or an open
+socket. Two negative controls fail when the deadline is not raced against the fetch or when the
+connection handle is not released, so the assertions are sensitive to the wiring. This is a
+service-assembly witness, not the M3 `headless-fetch` exit: CDP, NetLog and wire-capture parity for
+the frozen workloads is still unproved.
 
-The witness needed no change to any accepted crate. The APIs it consumed were already public:
+The first witness needed no change to any accepted crate; routing it through `socks-egress` changed
+only `http1`'s dial seam. The APIs it consumes:
 
 - `devtools-endpoint`: `Endpoint::start`, `Endpoint::local_addr`, `launch::config`,
   `launch::registry`, `SequenceIds::new`, and `ProtocolSource::Bytes`. No endpoint API was exposed
   or extracted; shutdown is the existing `Drop` behaviour.
 - `runtime`: `Deadline::controlled`, `DeadlineTrigger::fire` and `Deadline::wait`. The controlled
   deadline was used as published by the runtime box; no cancellation future or task API was added.
-- `http1`: `PreparedRequest::new`, `client::send`, `Connected`, `Response::next_chunk`,
-  `RequestInfo`, `RequestUrl::parse`, `ConnectionVerdict::default` and the public `SocketLiveness`
-  trait. The `Spawn` argument of `client::send` was already the seam that lets an assembly own the
-  connection task; no client API was exposed or extracted, and no box contract was redesigned.
+- `http1`: `PreparedRequest::new`, `client::send`, `SendError::Connect`, `Connected`,
+  `Response::next_chunk`, `RequestInfo`, `RequestUrl::parse`, `ConnectionVerdict::default` and the
+  public `SocketLiveness` trait. The `Spawn` argument of `client::send` is the seam that lets an
+  assembly own the connection task; its dial argument is async and fallible and receives the
+  request's `Destination`, so the assembly can only dial through the egress connector.
+- `socks-egress`: `SocksConnector::new`, `SocksConnector::connect`, the `RelayDialer` trait (the
+  assembly's dialer counts and retains relay sockets), `Tunnel`, `Destination` and
+  `ConnectError::net_error`; the deadline timer is h12tiny-core's `AsyncIoTimer`.
 
-The only shared-file change is the `Cargo.lock` entry for the new assembly crate; `Cargo.toml`
-already includes `crates/*` as workspace members. The parent integrates that lock change serially.
+The shared-file changes are the `Cargo.lock` entries for the assembly, `socks-egress` and the
+vendored h12tiny-client crates; `Cargo.toml` already includes `crates/*` as workspace members. The
+parent integrates lock changes serially.
 
 ## Bidirectional storage witness: `profile-handoff`
 

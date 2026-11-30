@@ -16,7 +16,8 @@ use devtools_endpoint::handler::ProtocolSource;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::SequenceIds;
 use futures_io::{AsyncRead, AsyncWrite};
-use http1::client::{self, Connected, PreparedRequest};
+use h12tiny_core::runtime::AsyncIoTimer;
+use http1::client::{self, Connected, PreparedRequest, SendError};
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use http1::response_reader::ConnectionVerdict;
@@ -24,10 +25,10 @@ use http1::stream_parser::SocketLiveness;
 use runtime::Deadline;
 use smol::channel::{self, Sender as AsyncSender};
 use smol::net::TcpStream as AsyncTcpStream;
-use smol::Task;
+use smol::{Async, Task};
+use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunnel};
 
-const TARGET_HOST: &str = "manganese.invalid";
-const TARGET_PORT: u16 = 8123;
+const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
 const FULL_BODY_LEN: usize = 64;
 const PARTIAL_BODY: &[u8] = b"partial-body";
 const MAX_RETAINED_CONNECTIONS: usize = 8;
@@ -126,6 +127,7 @@ pub struct RelayObservations {
     pub peer_closed: AtomicBool,
     pub server_closed: AtomicBool,
     pub timed_out: AtomicBool,
+    pub connect_address_type: Mutex<Option<u8>>,
     pub connect_target: Mutex<String>,
     pub request: Mutex<String>,
 }
@@ -136,6 +138,10 @@ pub enum RelayMode {
     Stall {
         request_seen: AsyncSender<()>,
         release: SyncReceiver<()>,
+        observed: AsyncSender<()>,
+    },
+    StallHandshake {
+        greeting_seen: AsyncSender<()>,
         observed: AsyncSender<()>,
     },
 }
@@ -229,11 +235,18 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
     assert_eq!(greeting[0], 5, "SOCKS5 greeting");
     let mut methods = vec![0u8; greeting[1] as usize];
     stream.read_exact(&mut methods).expect("SOCKS methods");
+    if let RelayMode::StallHandshake { greeting_seen, observed } = mode {
+        let _ = greeting_seen.try_send(());
+        observe_client_close(stream, observations);
+        let _ = observed.try_send(());
+        return;
+    }
     stream.write_all(&[5, 0]).expect("no-authentication method");
 
     let mut request_head = [0u8; 4];
     stream.read_exact(&mut request_head).expect("a SOCKS CONNECT request");
     assert_eq!(&request_head[..3], &[5, 1, 0], "SOCKS5 CONNECT");
+    *observations.connect_address_type.lock().expect("address type lock") = Some(request_head[3]);
     let (host, port) = match request_head[3] {
         1 => {
             let mut octets = [0u8; 4];
@@ -279,16 +292,21 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
                     Err(RecvTimeoutError::Timeout) => {}
                 }
             }
-            let mut byte = [0u8; 1];
-            match stream.read(&mut byte) {
-                Ok(_) => observations.peer_closed.store(true, Ordering::SeqCst),
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                    observations.timed_out.store(true, Ordering::SeqCst)
-                }
-                Err(_) => observations.peer_closed.store(true, Ordering::SeqCst),
-            }
+            observe_client_close(stream, observations);
             let _ = observed.try_send(());
         }
+        RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
+    }
+}
+
+fn observe_client_close(stream: &mut StdTcpStream, observations: &RelayObservations) {
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Ok(_) => observations.peer_closed.store(true, Ordering::SeqCst),
+        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            observations.timed_out.store(true, Ordering::SeqCst)
+        }
+        Err(_) => observations.peer_closed.store(true, Ordering::SeqCst),
     }
 }
 
@@ -298,31 +316,38 @@ fn read_port(stream: &mut StdTcpStream) -> u16 {
     u16::from_be_bytes(port)
 }
 
-fn dial_relay(address: SocketAddr, counter: Arc<ConnectionCounter>, retained: &RetainedConnections) -> TrackedStream {
-    let mut stream = StdTcpStream::connect(address).expect("the relay accepts a connection");
-    stream.set_read_timeout(Some(Duration::from_millis(1000))).expect("a bounded SOCKS reply");
-    stream.set_write_timeout(Some(Duration::from_millis(1000))).expect("a bounded SOCKS request");
-    stream.write_all(&[5, 1, 0]).expect("the SOCKS greeting");
-    let mut method = [0u8; 2];
-    stream.read_exact(&mut method).expect("the SOCKS method reply");
-    assert_eq!(method, [5, 0], "the relay selects no authentication");
-    let host = TARGET_HOST.as_bytes();
-    let mut connect = vec![5, 1, 0, 3, host.len() as u8];
-    connect.extend_from_slice(host);
-    connect.extend_from_slice(&TARGET_PORT.to_be_bytes());
-    stream.write_all(&connect).expect("the SOCKS CONNECT request");
-    let mut reply = [0u8; 10];
-    stream.read_exact(&mut reply).expect("the SOCKS CONNECT reply");
-    assert_eq!(&reply[..2], &[5, 0], "the relay accepts the CONNECT");
-    retained.retain(&stream);
-    stream.set_nonblocking(true).expect("a nonblocking relay socket");
-    let inner = AsyncTcpStream::try_from(stream).expect("an async relay socket");
-    TrackedStream { inner, _guard: ConnectionGuard::new(counter) }
+struct TrackedRelay {
+    counter: Arc<ConnectionCounter>,
+    retained: RetainedConnections,
 }
 
-fn make_request() -> PreparedRequest {
+impl RelayDialer for TrackedRelay {
+    type Stream = TrackedStream;
+    type Connect = Pin<Box<dyn Future<Output = io::Result<TrackedStream>>>>;
+
+    fn connect(&self, relay: SocketAddr) -> Self::Connect {
+        let counter = self.counter.clone();
+        let retained = self.retained.clone();
+        Box::pin(async move {
+            let stream = Async::<StdTcpStream>::connect(relay).await?;
+            retained.retain(stream.get_ref());
+            Ok(TrackedStream { inner: AsyncTcpStream::from(stream), _guard: ConnectionGuard::new(counter) })
+        })
+    }
+}
+
+fn egress(relay: SocketAddr, counter: Arc<ConnectionCounter>, retained: &RetainedConnections) -> SocksConnector<TrackedRelay> {
+    SocksConnector::new(relay, TrackedRelay { counter, retained: retained.clone() }, Arc::new(AsyncIoTimer))
+}
+
+async fn dial(egress: &SocksConnector<TrackedRelay>, destination: Destination) -> Result<Connected<Tunnel<TrackedStream>>, ConnectError> {
+    let stream = egress.connect(&destination).await?;
+    Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
+}
+
+fn make_request(url: &str) -> PreparedRequest {
     let info = RequestInfo {
-        url: RequestUrl::parse("http://manganese.invalid:8123/witness").expect("a canonical request URL"),
+        url: RequestUrl::parse(url).expect("a canonical request URL"),
         method: b"GET".to_vec(),
         cache_load: CacheLoad::Normal,
         upload: UploadBody::None,
@@ -336,31 +361,34 @@ fn make_request() -> PreparedRequest {
 }
 
 pub fn fetch(relay: &Relay) -> Vec<u8> {
+    fetch_through(relay.address(), relay.counter().clone(), WITNESS_URL).expect("the accepted client completes the fetch")
+}
+
+pub fn fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str) -> Result<Vec<u8>, SendError> {
     let executor = smol::LocalExecutor::new();
-    let request = make_request();
-    let address = relay.address();
-    let counter = relay.counter().clone();
+    let request = make_request(url);
     let retained = RetainedConnections::default();
+    let egress = egress(relay, counter, &retained);
     smol::block_on(executor.run(async {
         let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
         let handles = tasks.clone();
         let exec = &executor;
         let spawn = move |future: Pin<Box<dyn Future<Output = ()>>>| {
-            let task = exec.spawn(async move { future.await });
+            let task = exec.spawn(future);
             handles.borrow_mut().push(task);
         };
-        let mut dial = || {
-            let stream = dial_relay(address, counter.clone(), &retained);
-            Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) }
-        };
-        let mut response = client::send(&request, &mut dial, &spawn).await.expect("the accepted client completes the fetch");
-        let mut body = Vec::new();
-        while let Some(chunk) = response.next_chunk().await {
-            body.extend_from_slice(&chunk.expect("a body chunk"));
+        let outcome = async {
+            let mut response = client::send(&request, |destination| dial(&egress, destination), &spawn).await?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.next_chunk().await {
+                body.extend_from_slice(&chunk?);
+            }
+            Ok(body)
         }
+        .await;
         retained.release();
         tasks.borrow_mut().clear();
-        body
+        outcome
     }))
 }
 
@@ -392,6 +420,60 @@ pub struct CancellationObservation {
     pub request_seen: bool,
 }
 
+#[derive(Debug)]
+pub struct HandshakeCancellation {
+    pub outcome: &'static str,
+    pub active_connections: usize,
+    pub retained_connections: usize,
+    pub peer_closed: bool,
+    pub relay_timed_out: bool,
+}
+
+pub fn cancel_during_handshake() -> HandshakeCancellation {
+    let (greeting_tx, greeting_rx) = channel::bounded(1);
+    let (observed_tx, observed_rx) = channel::bounded(1);
+    let (cancel_trigger, deadline) = Deadline::controlled();
+    let mut relay = spawn_relay(RelayMode::StallHandshake { greeting_seen: greeting_tx, observed: observed_tx });
+    let counter = relay.counter().clone();
+    let retained = RetainedConnections::default();
+    let egress = egress(relay.address(), counter.clone(), &retained);
+    let executor = smol::LocalExecutor::new();
+    let request = make_request(WITNESS_URL);
+    let (outcome, active, retained_count) = smol::block_on(executor.run(async {
+        let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| executor.spawn(future).detach();
+        let fetch = async {
+            match client::send(&request, |destination| dial(&egress, destination), &spawn).await {
+                Ok(_) => "complete",
+                Err(_) => "failed",
+            }
+        };
+        let cancel = async {
+            let _ = deadline.wait().await;
+            "canceled"
+        };
+        let arm = async {
+            let _ = greeting_rx.recv().await;
+            cancel_trigger.fire(TRIGGER_ELAPSED).expect("the controlled trigger is live");
+        };
+        let (outcome, ()) = smol::future::zip(smol::future::or(fetch, cancel), arm).await;
+        retained.release();
+        let observed = smol::future::or(
+            async { observed_rx.recv().await.is_ok() },
+            async {
+                smol::Timer::after(OBSERVATION_TIMEOUT).await;
+                false
+            },
+        )
+        .await;
+        assert!(observed, "the relay completed its final read within the bound");
+        (outcome, counter.active(), retained.len())
+    }));
+    let peer_closed = relay.observations().peer_closed.load(Ordering::SeqCst);
+    let relay_timed_out = relay.observations().timed_out.load(Ordering::SeqCst);
+    relay.stop_and_join();
+    HandshakeCancellation { outcome, active_connections: active, retained_connections: retained_count, peer_closed, relay_timed_out }
+}
+
 pub fn run_cancellation(wiring: CancellationWiring) -> CancellationObservation {
     let progress = Arc::new(AtomicUsize::new(0));
     let (request_seen_tx, request_seen_rx) = channel::bounded(1);
@@ -405,11 +487,11 @@ pub fn run_cancellation(wiring: CancellationWiring) -> CancellationObservation {
         release: release_rx,
         observed: observed_tx,
     });
-    let address = relay.address();
     let counter = relay.counter().clone();
     let retained = RetainedConnections::default();
+    let egress = egress(relay.address(), counter.clone(), &retained);
     let executor = smol::LocalExecutor::new();
-    let request = make_request();
+    let request = make_request(WITNESS_URL);
     let (outcome, active, body_len, retained_count) = smol::block_on(executor.run(async {
         let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
         let handles = tasks.clone();
@@ -418,14 +500,10 @@ pub fn run_cancellation(wiring: CancellationWiring) -> CancellationObservation {
             let task = exec.spawn(async move { future.await });
             handles.borrow_mut().push(task);
         };
-        let mut dial = || {
-            let stream = dial_relay(address, counter.clone(), &retained);
-            Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) }
-        };
         let observed_progress = progress.clone();
         let chunk_signal = first_chunk_tx.clone();
         let fetch = async {
-            let mut response = match client::send(&request, &mut dial, &spawn).await {
+            let mut response = match client::send(&request, |destination| dial(&egress, destination), &spawn).await {
                 Ok(response) => response,
                 Err(_) => return "failed",
             };

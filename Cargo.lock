@@ -139,9 +139,11 @@ version = "0.1.0"
 dependencies = [
  "devtools-endpoint",
  "futures-io",
+ "h12tiny-core",
  "http1",
  "laputa-smol",
  "runtime",
+ "socks-egress",
 ]
 
 [[package]]
