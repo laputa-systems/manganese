@@ -2059,9 +2059,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "sha2 0.10.9",
- "turso_core",
- "turso_parser",
- "turso_sqlite",
+ "sqlite",
 ]
 
 [[package]]

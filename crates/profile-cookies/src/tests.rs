@@ -7,8 +7,8 @@ use crate::cookie_crypto::CookieCrypto;
 use crate::cookie_crypto;
 use crate::cookie_store::{Batch, CommitProblem, CookieStore, LoadProblem, SessionCookies, StoreConfig, StoreError};
 use crate::cookie_store;
-use crate::database::{Database, DatabaseOptions};
-use crate::sql_value::SqlValue;
+use sqlite::database::{Database, DatabaseOptions};
+use sqlite::sql_value::SqlValue;
 use crate::stored_row::{RowProblem, StoredRow};
 
 const HYDROGEN_ELSEWHERE: &str = "763130B9792825587968DD2793B706254CB0F78C4A55BAC61270F9D4943B53BD98351D2D4F8EF1736FD675142F1C171C040365";
