@@ -28,13 +28,19 @@ use smol::net::TcpStream as AsyncTcpStream;
 use smol::{Async, Task};
 use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunnel};
 
+mod https;
+pub use https::{
+    Closing, HTTPS_URL, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, ROOT, TlsObservations, Versions,
+    cancel_https, fixture_tls, https_fetch, https_fetch_through,
+};
+
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
 const FULL_BODY_LEN: usize = 64;
 const PARTIAL_BODY: &[u8] = b"partial-body";
 const MAX_RETAINED_CONNECTIONS: usize = 8;
-const RELAY_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const OBSERVATION_TIMEOUT: Duration = Duration::from_millis(2000);
-const TRIGGER_ELAPSED: Duration = Duration::from_millis(9);
+pub(crate) const RELAY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const OBSERVATION_TIMEOUT: Duration = Duration::from_millis(2000);
+pub(crate) const TRIGGER_ELAPSED: Duration = Duration::from_millis(9);
 
 #[derive(Debug, Default)]
 pub struct ConnectionCounter {
@@ -83,7 +89,7 @@ impl RetainedConnections {
     }
 }
 
-struct TrackedStream {
+pub struct TrackedStream {
     inner: AsyncTcpStream,
     _guard: ConnectionGuard,
 }
@@ -108,7 +114,7 @@ impl AsyncWrite for TrackedStream {
     }
 }
 
-struct TestLiveness;
+pub(crate) struct TestLiveness;
 
 impl SocketLiveness for TestLiveness {
     fn has_undelivered_data(&self) -> bool {
@@ -130,6 +136,7 @@ pub struct RelayObservations {
     pub connect_address_type: Mutex<Option<u8>>,
     pub connect_target: Mutex<String>,
     pub request: Mutex<String>,
+    pub tls: TlsObservations,
 }
 
 #[derive(Debug)]
@@ -144,6 +151,7 @@ pub enum RelayMode {
         greeting_seen: AsyncSender<()>,
         observed: AsyncSender<()>,
     },
+    Https(HttpsOrigin),
 }
 
 #[derive(Debug)]
@@ -265,6 +273,10 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).expect("a SOCKS success reply");
     observations.handshake.store(true, Ordering::SeqCst);
     *observations.connect_target.lock().expect("target lock") = format!("{host}:{port}");
+    if let RelayMode::Https(origin) = mode {
+        https::serve(stream, origin, observations, stop);
+        return;
+    }
 
     let mut buffer = [0u8; 4096];
     let read = stream.read(&mut buffer).expect("an HTTP request through the relay");
@@ -296,10 +308,11 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
             let _ = observed.try_send(());
         }
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
+        RelayMode::Https(_) => unreachable!("the HTTPS origin served the tunnel"),
     }
 }
 
-fn observe_client_close(stream: &mut StdTcpStream, observations: &RelayObservations) {
+pub(crate) fn observe_client_close(stream: &mut StdTcpStream, observations: &RelayObservations) {
     let mut byte = [0u8; 1];
     match stream.read(&mut byte) {
         Ok(_) => observations.peer_closed.store(true, Ordering::SeqCst),
@@ -316,7 +329,7 @@ fn read_port(stream: &mut StdTcpStream) -> u16 {
     u16::from_be_bytes(port)
 }
 
-struct TrackedRelay {
+pub(crate) struct TrackedRelay {
     counter: Arc<ConnectionCounter>,
     retained: RetainedConnections,
 }
@@ -336,7 +349,7 @@ impl RelayDialer for TrackedRelay {
     }
 }
 
-fn egress(relay: SocketAddr, counter: Arc<ConnectionCounter>, retained: &RetainedConnections) -> SocksConnector<TrackedRelay> {
+pub(crate) fn egress(relay: SocketAddr, counter: Arc<ConnectionCounter>, retained: &RetainedConnections) -> SocksConnector<TrackedRelay> {
     SocksConnector::new(relay, TrackedRelay { counter, retained: retained.clone() }, Arc::new(AsyncIoTimer))
 }
 
@@ -345,7 +358,7 @@ async fn dial(egress: &SocksConnector<TrackedRelay>, destination: Destination) -
     Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
 }
 
-fn make_request(url: &str) -> PreparedRequest {
+pub(crate) fn make_request(url: &str) -> PreparedRequest {
     let info = RequestInfo {
         url: RequestUrl::parse(url).expect("a canonical request URL"),
         method: b"GET".to_vec(),

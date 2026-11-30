@@ -1,0 +1,138 @@
+use std::fmt;
+use std::hash::Hasher;
+
+use cert_verify::{Curve, Digest, HandshakeKey, SignatureAlgorithm, TrustEntry, Verifier};
+use rustls::client::danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput};
+use rustls::crypto::{Identity, SignatureScheme, VerifiedIdentity};
+use rustls::error::{CertificateError, Error, OtherError, PeerMisbehaved};
+use rustls::SignerPublicKey;
+
+use crate::policy::VERIFY_SCHEMES;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    Tls12,
+    Tls13,
+}
+
+fn handshake_algorithm(scheme: SignatureScheme, version: Version) -> Option<(SignatureAlgorithm, HandshakeKey)> {
+    let curve = |curve| match version {
+        Version::Tls12 => HandshakeKey::Any,
+        Version::Tls13 => HandshakeKey::Curve(curve),
+    };
+    Some(match scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 => (SignatureAlgorithm::Ecdsa(Digest::Sha256), curve(Curve::P256)),
+        SignatureScheme::ECDSA_NISTP384_SHA384 => (SignatureAlgorithm::Ecdsa(Digest::Sha384), curve(Curve::P384)),
+        SignatureScheme::RSA_PSS_SHA256 => (SignatureAlgorithm::RsaPss(Digest::Sha256), HandshakeKey::Any),
+        SignatureScheme::RSA_PSS_SHA384 => (SignatureAlgorithm::RsaPss(Digest::Sha384), HandshakeKey::Any),
+        SignatureScheme::RSA_PSS_SHA512 => (SignatureAlgorithm::RsaPss(Digest::Sha512), HandshakeKey::Any),
+        SignatureScheme::RSA_PKCS1_SHA256 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha256), HandshakeKey::Any),
+        SignatureScheme::RSA_PKCS1_SHA384 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha384), HandshakeKey::Any),
+        SignatureScheme::RSA_PKCS1_SHA512 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha512), HandshakeKey::Any),
+        SignatureScheme::ML_DSA_44 => (SignatureAlgorithm::MlDsa44, HandshakeKey::Any),
+        SignatureScheme::ML_DSA_65 => (SignatureAlgorithm::MlDsa65, HandshakeKey::Any),
+        SignatureScheme::ML_DSA_87 => (SignatureAlgorithm::MlDsa87, HandshakeKey::Any),
+        _ => return None,
+    })
+}
+
+fn verify_signature(input: &SignatureVerificationInput<'_>, version: Version) -> Result<HandshakeSignatureValid, Error> {
+    let scheme = input.signature.scheme;
+    let Some((algorithm, key)) = VERIFY_SCHEMES.contains(&scheme).then(|| handshake_algorithm(scheme, version)).flatten() else {
+        return Err(PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    };
+    let SignerPublicKey::X509(certificate) = input.signer else {
+        return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
+    };
+    match cert_verify::verify_handshake_signature(certificate, algorithm, key, input.message, input.signature.signature()) {
+        true => Ok(HandshakeSignatureValid::assertion()),
+        false => Err(Error::InvalidCertificate(CertificateError::BadSignature)),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HandshakeVerifier;
+
+impl ServerVerifier for HandshakeVerifier {
+    fn verify_identity<'a>(&self, _identity: &ServerIdentity<'a, '_>) -> Result<VerifiedIdentity<'a>, Error> {
+        Err(Error::General("the server identity is verified for each connection's host".into()))
+    }
+
+    fn verify_tls12_signature(&self, input: &SignatureVerificationInput<'_>) -> Result<HandshakeSignatureValid, Error> {
+        verify_signature(input, Version::Tls12)
+    }
+
+    fn verify_tls13_signature(&self, input: &SignatureVerificationInput<'_>) -> Result<HandshakeSignatureValid, Error> {
+        verify_signature(input, Version::Tls13)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        VERIFY_SCHEMES.to_vec()
+    }
+
+    fn request_ocsp_response(&self) -> bool {
+        true
+    }
+
+    fn request_signed_certificate_timestamps(&self) -> bool {
+        true
+    }
+
+    fn hash_config(&self, _: &mut dyn Hasher) {}
+}
+
+/// The outcome of a failed certificate verification, as `CertVerifyProcBuiltin` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertificateFailure {
+    /// The `ERR_CERT_*` or `ERR_SSL_SERVER_CERT_BAD_FORMAT` net error.
+    pub net_error: i32,
+    /// The `CertStatus` flags behind the error.
+    pub status: u32,
+}
+
+impl fmt::Display for CertificateFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "certificate verification failed with net error {} (status {:#x})", self.net_error, self.status)
+    }
+}
+
+impl std::error::Error for CertificateFailure {}
+
+/// Chromium's certificate policy: the embedded Chrome Root Store, CRLSet and
+/// CT policy, plus the trust a profile or enterprise policy adds.
+pub struct CertificatePolicy {
+    verifier: Verifier,
+    trust: Vec<TrustEntry>,
+}
+
+impl fmt::Debug for CertificatePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertificatePolicy").field("trust_entries", &self.trust.len()).finish_non_exhaustive()
+    }
+}
+
+impl CertificatePolicy {
+    /// Trust the embedded Chrome Root Store and the given additional entries.
+    pub fn new(trust: Vec<TrustEntry>) -> Self {
+        Self { verifier: Verifier::new(cert_verify::load_trust_data()), trust }
+    }
+
+    pub(crate) fn verify(&self, host: &str, identity: &ServerIdentity<'_, '_>) -> Result<VerifiedIdentity<'static>, CertificateFailure> {
+        let Identity::X509(certificates) = identity.identity else {
+            return Err(CertificateFailure { net_error: cert_verify::ERR_SSL_SERVER_CERT_BAD_FORMAT, status: 0 });
+        };
+        let mut chain = Vec::with_capacity(1 + certificates.intermediates.len());
+        chain.push(certificates.end_entity.to_vec());
+        chain.extend(certificates.intermediates.iter().map(|certificate| certificate.to_vec()));
+        let time = identity.now.as_secs() as i64;
+        let outcome = self.verifier.verify(time, host.as_bytes(), &chain, &self.trust, identity.signed_certificate_timestamps, identity.ocsp_response);
+        match outcome.error {
+            cert_verify::OK => Ok(VerifiedIdentity::assertion(identity.identity.clone().into_owned())),
+            net_error => Err(CertificateFailure { net_error, status: outcome.status }),
+        }
+    }
+}
+
+pub(crate) fn rejection(failure: &CertificateFailure) -> Error {
+    Error::InvalidCertificate(CertificateError::Other(OtherError::new(failure.clone())))
+}

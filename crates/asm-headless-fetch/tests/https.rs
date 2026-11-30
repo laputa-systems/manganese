@@ -1,0 +1,216 @@
+use std::sync::atomic::Ordering;
+
+use asm_headless_fetch::{
+    Closing, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_https, fixture_tls, https_fetch,
+    https_fetch_through, spawn_relay, Versions,
+};
+use http1::client::SendError;
+use rustls::error::AlertDescription;
+use tls_client::{NetError, NextProto};
+
+const SOCKS_DOMAIN_ADDRESS: u8 = 3;
+const ERR_CERT_COMMON_NAME_INVALID: i32 = -200;
+const ERR_CERT_DATE_INVALID: i32 = -201;
+const ERR_CERT_AUTHORITY_INVALID: i32 = -202;
+const ERR_CONTENT_LENGTH_MISMATCH: i64 = -354;
+const CHROME_CIPHER_SUITES: [u16; 15] =
+    [0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035];
+
+fn response(body: &[u8]) -> Vec<u8> {
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+fn serving(body: &[u8], closing: Closing) -> HttpsOrigin {
+    HttpsOrigin::new(OriginScript::Respond { response: response(body), closing })
+}
+
+fn fetch_from(origin: HttpsOrigin) -> (HttpsFetch, Relay) {
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let fetched = https_fetch(&relay, &fixture_tls());
+    relay.stop_and_join();
+    (fetched, relay)
+}
+
+fn dial_net_error(fetched: &HttpsFetch) -> i32 {
+    match &fetched.outcome {
+        Err(SendError::Connect(error)) => error.net_error().expect("a connect failure has a net error"),
+        other => panic!("the fetch must fail while connecting, got {other:?}"),
+    }
+}
+
+fn u16_at(data: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([data[at], data[at + 1]])
+}
+
+fn hello_cipher_suites(record: &[u8]) -> Vec<u16> {
+    let body = &record[9..];
+    let mut at = 34;
+    at += 1 + usize::from(body[at]);
+    let size = usize::from(u16_at(body, at));
+    body[at + 2..at + 2 + size].chunks(2).map(|pair| u16_at(pair, 0)).collect()
+}
+
+#[test]
+fn verified_https_fetch_returns_the_body_through_the_relay() {
+    let body = b"delivered-over-verified-tls".to_vec();
+    let (fetched, relay) = fetch_from(serving(&body, Closing::CloseNotify));
+    assert_eq!(fetched.outcome.expect("the verified fetch completes"), body);
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http11)), "ALPN selected HTTP/1.1");
+    let details = relay.observations();
+    assert_eq!(*details.connect_target.lock().expect("target lock"), "verified.https.test:443");
+    assert_eq!(*details.connect_address_type.lock().expect("address type lock"), Some(SOCKS_DOMAIN_ADDRESS));
+    assert_eq!(details.tls.server_name.lock().expect("server name lock").as_deref(), Some("verified.https.test"));
+    assert_eq!(details.tls.alpn.lock().expect("alpn lock").as_deref(), Some(&b"http/1.1"[..]));
+    let request = details.request.lock().expect("request lock").clone();
+    assert!(request.starts_with("GET /witness HTTP/1.1\r\nHost: verified.https.test\r\n"), "{request}");
+    let hello = details.tls.client_hello.lock().expect("hello lock").clone();
+    assert_eq!(&hello[..3], &[0x16, 0x03, 0x01], "the initial ClientHello record carries TLS 1.0's version");
+    let suites = hello_cipher_suites(&hello);
+    assert_eq!(suites[0] & 0x0f0f, 0x0a0a, "a GREASE suite leads");
+    assert_eq!(suites[1..], CHROME_CIPHER_SUITES);
+}
+
+#[test]
+fn verified_https_fetch_completes_over_tls12() {
+    let body = b"tls12".to_vec();
+    let mut origin = serving(&body, Closing::CloseNotify);
+    origin.versions = Versions::Tls12Only;
+    let (fetched, _) = fetch_from(origin);
+    assert_eq!(fetched.outcome.expect("the TLS 1.2 fetch completes"), body);
+}
+
+#[test]
+fn certificate_failures_map_to_chromium_net_errors() {
+    for (presented, url, expected) in [
+        (Presented::Expired, "https://verified.https.test/witness", ERR_CERT_DATE_INVALID),
+        (Presented::Untrusted, "https://verified.https.test/witness", ERR_CERT_AUTHORITY_INVALID),
+        (Presented::Verified, "https://wrong.https.test/witness", ERR_CERT_COMMON_NAME_INVALID),
+    ] {
+        let mut origin = serving(b"never-served", Closing::CloseNotify);
+        origin.presented = presented;
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let fetched = https_fetch_through(relay.address(), relay.counter().clone(), url, &fixture_tls());
+        relay.stop_and_join();
+        assert_eq!(dial_net_error(&fetched), expected, "{presented:?} for {url}");
+        assert!(matches!(fetched.outcome, Err(SendError::Connect(HttpsDialError::Tls(tls_client::TlsFailure::Certificate(_))))));
+        let details = relay.observations();
+        assert!(!details.request_seen.load(Ordering::SeqCst), "no request crosses an unverified connection");
+        assert_eq!(*details.tls.client_alert.lock().expect("alert lock"), Some(AlertDescription::CertificateUnknown), "the client rejects with certificate_unknown");
+        assert_eq!(relay.counter().active(), 0, "the rejected connection is closed");
+    }
+}
+
+#[test]
+fn trust_comes_only_from_the_embedded_store_and_configured_entries() {
+    let mut relay = spawn_relay(RelayMode::Https(serving(b"never-served", Closing::CloseNotify)));
+    let untrusting = tls_client::BrowserTls::new(tls_client::CertificatePolicy::new(Vec::new()));
+    let fetched = https_fetch(&relay, &untrusting);
+    relay.stop_and_join();
+    assert_eq!(dial_net_error(&fetched), ERR_CERT_AUTHORITY_INVALID, "the fixture root is trusted only when configured");
+}
+
+#[test]
+fn an_ip_literal_host_is_sent_no_server_name() {
+    let mut relay = spawn_relay(RelayMode::Https(serving(b"never-served", Closing::CloseNotify)));
+    let fetched = https_fetch_through(relay.address(), relay.counter().clone(), "https://127.0.0.1/witness", &fixture_tls());
+    relay.stop_and_join();
+    assert_eq!(dial_net_error(&fetched), ERR_CERT_COMMON_NAME_INVALID, "the certificate names no IP address");
+    let details = relay.observations();
+    assert_eq!(*details.connect_target.lock().expect("target lock"), "127.0.0.1:443");
+    assert_eq!(*details.connect_address_type.lock().expect("address type lock"), Some(SOCKS_DOMAIN_ADDRESS));
+    assert_eq!(*details.tls.server_name.lock().expect("server name lock"), None, "no server_name for an IP literal");
+}
+
+fn tls12_server_hello_then_handshake_failure() -> Vec<u8> {
+    let mut hello = vec![0x03, 0x03];
+    hello.extend_from_slice(&[0x11; 32]);
+    hello.extend_from_slice(&[0x00, 0xc0, 0x2f, 0x00, 0x00, 0x05, 0xff, 0x01, 0x00, 0x01, 0x00]);
+    let mut message = vec![0x02, 0x00, 0x00, hello.len() as u8];
+    message.extend_from_slice(&hello);
+    let mut answer = vec![0x16, 0x03, 0x03, 0x00, message.len() as u8];
+    answer.extend_from_slice(&message);
+    answer.extend_from_slice(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+    answer
+}
+
+#[test]
+fn handshake_failures_map_to_chromium_net_errors() {
+    for (answer, expected) in [
+        (tls12_server_hello_then_handshake_failure(), NetError::SslProtocolError),
+        (vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28], NetError::SslVersionOrCipherMismatch),
+        (vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x46], NetError::SslVersionOrCipherMismatch),
+        (vec![0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x32], NetError::SslProtocolError),
+        (b"HTTP/1.1 400 Bad Request\r\n\r\n".to_vec(), NetError::SslProtocolError),
+        (Vec::new(), NetError::ConnectionClosed),
+    ] {
+        let (fetched, relay) = fetch_from(HttpsOrigin::new(OriginScript::Answer(answer.clone())));
+        assert_eq!(dial_net_error(&fetched), expected.code(), "answer {answer:02x?}");
+        assert!(relay.observations().peer_closed.load(Ordering::SeqCst), "the client closed the failed connection");
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn an_origin_that_selects_h2_is_recorded_for_dispatch() {
+    let mut origin = serving(b"h2-origin", Closing::CloseNotify);
+    origin.alpn = vec![b"h2".to_vec()];
+    let (fetched, relay) = fetch_from(origin);
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+    assert!(matches!(fetched.outcome, Err(SendError::Connect(HttpsDialError::UnsupportedProtocol(NextProto::Http2)))));
+    assert_eq!(relay.observations().tls.alpn.lock().expect("alpn lock").as_deref(), Some(&b"h2"[..]));
+}
+
+#[test]
+fn fragmented_records_and_segments_reassemble() {
+    let body: Vec<u8> = (0..20_000u32).map(|index| (index % 251) as u8).collect();
+    let mut origin = serving(&body, Closing::CloseNotify);
+    origin.max_fragment_size = Some(64);
+    origin.segment = Some(7);
+    let (fetched, _) = fetch_from(origin);
+    assert_eq!(fetched.outcome.expect("the fragmented fetch completes"), body);
+}
+
+#[test]
+fn cancellation_during_each_tls_phase_closes_the_relay_socket() {
+    for phase in [Phase::TlsHandshake, Phase::ResponseHeaders, Phase::ResponseBody] {
+        let observation = cancel_https(phase);
+        assert_eq!(observation.outcome, "canceled", "{phase:?}");
+        assert_eq!(observation.retained_connections, 0, "{phase:?}");
+        assert_eq!(observation.active_connections, 0, "{phase:?}: the canceled fetch dropped its tunnel");
+        assert!(observation.peer_closed, "{phase:?}: the origin saw the client close");
+        assert!(!observation.relay_timed_out, "{phase:?}: the origin did not wait out a leaked socket");
+        assert_eq!(observation.request_seen, phase != Phase::TlsHandshake, "{phase:?}");
+    }
+}
+
+#[test]
+fn close_notify_ends_the_response_and_the_client_closes_without_one() {
+    let body = b"closed-cleanly".to_vec();
+    let (fetched, relay) = fetch_from(serving(&body, Closing::CloseNotify));
+    assert_eq!(fetched.outcome.expect("the fetch completes"), body);
+    let details = relay.observations();
+    assert!(!details.tls.client_close_notify.load(Ordering::SeqCst), "Chromium disconnects without sending close_notify");
+    assert_eq!(details.tls.client_bytes_after_response.load(Ordering::SeqCst), 0, "the client sent nothing after the response");
+    assert_eq!(relay.counter().active(), 0, "the client closed its tunnel");
+}
+
+#[test]
+fn an_origin_that_truncates_without_close_notify_ends_a_close_delimited_body() {
+    let body = b"close-delimited-body".to_vec();
+    let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(&body);
+    let (fetched, _) = fetch_from(HttpsOrigin::new(OriginScript::Respond { response, closing: Closing::Truncate }));
+    assert_eq!(fetched.outcome.expect("Chromium reads an unclean shutdown as end of stream"), body);
+}
+
+#[test]
+fn close_notify_before_the_declared_length_is_a_length_mismatch() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nshort".to_vec();
+    let (fetched, _) = fetch_from(HttpsOrigin::new(OriginScript::Respond { response, closing: Closing::CloseNotify }));
+    match fetched.outcome {
+        Err(SendError::Net(error)) => assert_eq!(error.code(), ERR_CONTENT_LENGTH_MISMATCH),
+        other => panic!("a short body must fail, got {other:?}"),
+    }
+}

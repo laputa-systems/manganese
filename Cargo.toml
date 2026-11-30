@@ -5,3 +5,6 @@ exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzs
 
 [workspace.package]
 edition = "2024"
+
+[patch.crates-io]
+rustls = { git = "https://github.com/laputa-systems/rustls", rev = "7163c12aabb799a2c2c8d960c6102a64f684d57e" }

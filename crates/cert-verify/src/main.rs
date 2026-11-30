@@ -1,25 +1,11 @@
-mod cert;
-mod chain;
-mod ct;
-mod der;
-mod errors;
-mod hostname;
-mod keys;
-mod names;
-mod path;
-mod signature;
-mod trust;
-mod trust_data;
-mod verify;
-
 use std::io::Read;
 use std::io::Write;
 
-use path::CtCompliance;
-use verify::Outcome;
-use verify::TrustEntry;
-use verify::TrustKind;
-use verify::Verifier;
+use cert_verify::CtCompliance;
+use cert_verify::Outcome;
+use cert_verify::TrustEntry;
+use cert_verify::TrustKind;
+use cert_verify::Verifier;
 
 struct Request {
     time: i64,
@@ -170,7 +156,7 @@ fn compliance_name(compliance: CtCompliance) -> &'static str {
 
 fn render(outcome: &Outcome) -> String {
     let mut out = format!("error {} {}\n", outcome.error, error_name(outcome.error));
-    if outcome.error == verify::ERR_SSL_SERVER_CERT_BAD_FORMAT {
+    if outcome.error == cert_verify::ERR_SSL_SERVER_CERT_BAD_FORMAT {
         return out;
     }
     let names: Vec<&str> = STATUS_NAMES.iter().filter(|(flag, _)| outcome.status & flag != 0).map(|(_, name)| *name).collect();
@@ -181,7 +167,7 @@ fn render(outcome: &Outcome) -> String {
     out += "chain";
     for der in &outcome.chain {
         out += " ";
-        for byte in keys::sha256(der) {
+        for byte in cert_verify::sha256(der) {
             out += &format!("{byte:02x}");
         }
     }
@@ -197,7 +183,7 @@ fn execute(verifier: &Verifier, input: &[u8]) -> String {
 }
 
 fn main() {
-    let verifier = Verifier::new(trust_data::load());
+    let verifier = Verifier::new(cert_verify::load_trust_data());
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     let mut magic = [0u8; 4];
