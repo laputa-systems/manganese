@@ -273,7 +273,6 @@ ordering = "none: synthetic driver"
 oracle_defects = "none: synthetic driver"
 improvements = "none: synthetic driver"
 anchor = "none: synthetic driver"
-arm64_evidence = "harness: synthetic driver"
 holdout_percent = 30
 oracle = "/usr/bin/true"
 candidate = "/usr/bin/true"

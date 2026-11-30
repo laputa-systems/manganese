@@ -143,11 +143,16 @@ fn selftest() -> Result<(), String> {
             original.replace("anchor = \"none: the synthetic reference is not a browser\"", "anchor = \"make selftest\""),
             original.replace("anchor = \"none: the synthetic reference is not a browser\"", "anchor = \"not established\""),
             original.replace("acceptance_cases = 1000", "acceptance_cases = 0"),
-            original.replace("arm64_evidence = \"harness:", "arm64_evidence = \"invalid:"),
             original.replace("varying_relationships = \"none: every output byte is deterministic\"", "varying_relationships = \"timestamp varies\""),
             original.replace("improvements = \"none: no synthetic improvement is required\"", "improvements = \"improvement without an assertion\""),
         ] {
             if Spec::parse(&invalid).is_ok() { return Err("invalid declaration accepted".into()); }
+        }
+        let legacy = format!("{original}\narm64_evidence = \"harness: run the synthetic protocol harness natively on arm64\"\n");
+        match Spec::parse(&legacy) {
+            Ok(spec) if spec.acceptance_facts() == Spec::parse(&original)?.acceptance_facts() => (),
+            Ok(_) => return Err("legacy arm64_evidence changed the acceptance facts".into()),
+            Err(e) => return Err(format!("legacy arm64_evidence rejected: {e}")),
         }
         Ok(())
     })());

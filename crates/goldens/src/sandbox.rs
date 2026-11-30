@@ -3,8 +3,8 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-compile_error!("L0 isolation requires Linux on x86_64 or aarch64");
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+compile_error!("L0 isolation requires Linux on x86_64");
 
 unsafe extern "C" {
     fn syscall(number: i64, ...) -> i64;

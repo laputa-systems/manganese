@@ -24,14 +24,6 @@ pub enum Anchor {
 }
 
 #[derive(Debug)]
-pub enum Arm64Evidence {
-    Captures(String),
-    PublicApi(String),
-    Harness(String),
-    Assembly(String),
-}
-
-#[derive(Debug)]
 pub enum Fuzz { Bytes { max_len: usize }, Corpus { seeds: Vec<String>, max_len: usize }, Driver { program: String } }
 
 #[derive(Debug)]
@@ -50,7 +42,6 @@ pub struct Spec {
     pub(crate) defects: Declaration,
     pub(crate) improvements: Declaration,
     pub(crate) anchor: Anchor,
-    pub(crate) arm64: Arm64Evidence,
     pub(crate) holdout_percent: u8,
     pub(crate) oracle: String,
     pub(crate) candidate: String,
@@ -88,6 +79,11 @@ fn anchor(value: &str) -> Result<Anchor, String> {
 
 enum RawValue { String(String), Integer(String) }
 
+/// Specs accepted before requirements manifest version 2 declare an arm64 evidence path. Their
+/// receipts bind the spec bytes, so the key stays readable; arm64 is outside the campaign and the
+/// value is ignored.
+const LEGACY_ARM64_EVIDENCE: &str = "arm64_evidence";
+
 impl Spec {
     pub fn seam(&self) -> &str { &self.seam }
     pub fn streaming(&self) -> &Declaration { &self.streaming }
@@ -111,15 +107,8 @@ impl Spec {
             Anchor::Pending { reason } => format!("pending {reason}"),
             Anchor::None { reason } => format!("none {reason}"),
         };
-        let arm64 = match &self.arm64 {
-            Arm64Evidence::Captures(d) => format!("captures: {d}"),
-            Arm64Evidence::PublicApi(d) => format!("public_api: {d}"),
-            Arm64Evidence::Harness(d) => format!("harness: {d}"),
-            Arm64Evidence::Assembly(d) => format!("assembly: {d}"),
-        };
-        format!("oracle {}\ncandidate {}\nacceptance_cases {}\nanchor {anchor}\narm64_evidence {arm64}\n", self.oracle, self.candidate, self.acceptance_cases)
+        format!("oracle {}\ncandidate {}\nacceptance_cases {}\nanchor {anchor}\n", self.oracle, self.candidate, self.acceptance_cases)
     }
-    pub fn arm64_evidence(&self) -> &Arm64Evidence { &self.arm64 }
     pub fn holdout_percent(&self) -> u8 { self.holdout_percent }
     pub fn oracle(&self) -> &str { &self.oracle }
     pub fn candidate(&self) -> &str { &self.candidate }
@@ -189,16 +178,7 @@ impl Spec {
             }
         }
         let anchor = anchor(&take(&mut values, "anchor")?)?;
-        let arm = take(&mut values, "arm64_evidence")?;
-        let (kind, detail) = arm.split_once(": ").ok_or("arm64_evidence needs kind and detail")?;
-        let detail = nonempty(detail, "arm64_evidence")?;
-        let arm64 = match kind {
-            "captures" => Arm64Evidence::Captures(detail),
-            "public_api" => Arm64Evidence::PublicApi(detail),
-            "harness" => Arm64Evidence::Harness(detail),
-            "assembly" => Arm64Evidence::Assembly(detail),
-            _ => return Err("invalid arm64_evidence".into()),
-        };
+        if values.contains_key(LEGACY_ARM64_EVIDENCE) { take(&mut values, LEGACY_ARM64_EVIDENCE)?; }
         let holdout_percent = integer(&mut values, "holdout_percent")?.parse::<u8>().map_err(|_| "invalid holdout_percent")?;
         if !(30..=99).contains(&holdout_percent) { return Err("holdout_percent must be 30..99".into()); }
         let oracle = take(&mut values, "oracle")?;
@@ -223,6 +203,63 @@ impl Spec {
         let acceptance_cases = integer(&mut values, "acceptance_cases")?.parse::<u64>().map_err(|_| "invalid acceptance_cases")?;
         if acceptance_cases == 0 { return Err("acceptance_cases must be positive".into()); }
         if !values.is_empty() { return Err(format!("unknown keys: {:?}", values.keys())); }
-        Ok(Self { seam, streaming, reentrancy, callbacks, threading, wire, corpus, environment, comparator, varying, ordering, defects, improvements, anchor, arm64, holdout_percent, oracle, candidate, fuzz, acceptance_cases })
+        Ok(Self { seam, streaming, reentrancy, callbacks, threading, wire, corpus, environment, comparator, varying, ordering, defects, improvements, anchor, holdout_percent, oracle, candidate, fuzz, acceptance_cases })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Spec;
+
+    const SPEC: &str = r#"
+seam = "legacy spec"
+streaming = "none: synthetic"
+reentrancy = "none: synthetic"
+callbacks = "none: synthetic"
+threading = "none: synthetic"
+wire_version = 1
+corpus_sources = "none: synthetic"
+environment = "none: synthetic"
+comparison = "exact"
+observable_surface = "synthetic"
+varying_relationships = "none: synthetic"
+ordering = "none: synthetic"
+oracle_defects = "none: synthetic"
+improvements = "none: synthetic"
+anchor = "none: synthetic"
+holdout_percent = 30
+oracle = "/usr/bin/true"
+candidate = "/usr/bin/true"
+fuzz = "bytes"
+fuzz_max_len = 1
+acceptance_cases = 1
+"#;
+
+    #[test]
+    fn a_spec_needs_no_arm64_evidence() {
+        let facts = Spec::parse(SPEC).unwrap().acceptance_facts();
+        assert_eq!(facts, "oracle /usr/bin/true\ncandidate /usr/bin/true\nacceptance_cases 1\nanchor none synthetic\n");
+    }
+
+    #[test]
+    fn a_legacy_arm64_evidence_key_is_accepted_and_ignored() {
+        let plain = Spec::parse(SPEC).unwrap().acceptance_facts();
+        for value in ["harness: run the synthetic protocol harness natively on arm64", "captures: none produced", "not a recognized path"] {
+            let legacy = SPEC.replace("anchor = \"none: synthetic\"\n", &format!("anchor = \"none: synthetic\"\narm64_evidence = \"{value}\"\n"));
+            assert!(legacy.contains("arm64_evidence"));
+            let spec = Spec::parse(&legacy).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(spec.acceptance_facts(), plain, "{value}");
+            assert!(!spec.acceptance_facts().contains("arm64"), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_arm64_evidence_key_keeps_the_value_rules() {
+        for line in ["arm64_evidence = 1", "arm64_evidence = \"\"", "arm64_evidence = \" \""] {
+            let legacy = format!("{SPEC}{line}\n");
+            assert!(Spec::parse(&legacy).is_err(), "{line}");
+        }
+        let duplicate = format!("{SPEC}arm64_evidence = \"harness: a\"\narm64_evidence = \"harness: b\"\n");
+        assert!(Spec::parse(&duplicate).unwrap_err().contains("duplicate arm64_evidence"));
     }
 }

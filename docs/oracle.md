@@ -10,18 +10,18 @@ This document explains how Manganese proves parity with the frozen oracle and ho
 | `boxes/<id>/` | One box spec (U15): `box.toml` with the seam, call protocol version, corpus sources, comparator class and tolerance, and the box's oracle harness sources. |
 | `oracle/build/` | The frozen build tooling that produced the oracle archives, unchanged since the freeze. `oracle/build/SNAPSHOT` records its provenance. Python, GN and Docker are allowed here and nowhere else. |
 | `oracle/capture/` | Capture patches applied on top of `oracle/build/`'s patch series, behind runtime switches, for golden capture. |
-| `oracle/frozen/` | Frozen evidence: the arm64 package revision 2 sidecars, manifest and member list, and `artifacts.lock`. |
+| `oracle/frozen/` | Frozen evidence: the package revision 2 sidecars, manifest, member list and `test-fast` report for x86_64 (`amd64-r2/`) and, as provenance, arm64 (`arm64-r2/`); the M0 inventories; and `artifacts.lock`. |
 | `oracle/workloads/` | Frozen workload inputs written for this repository, such as the native CDP inventory. |
 | `goldens.lock` | Digests of every corpus item and golden output. |
 | `scripts/` | POSIX shell entry points: host bootstrap, artifact fetch and publish, checks. |
 
 ## The frozen oracle
 
-The browser-level oracle is the frozen qualified archive per architecture, not a rebuild. Chromium builds are not reproducible, so a rebuilt `chrome` is a slightly different browser. Its digests are in [the requirements](requirements.md) (A01) and `oracle/frozen/artifacts.lock`.
+The browser-level oracle is the frozen qualified x86_64 archive, not a rebuild. Chromium builds are not reproducible, so a rebuilt `chrome` is a slightly different browser. Its digests are in [the requirements](requirements.md) (A01) and `oracle/frozen/artifacts.lock`.
 
 The source oracle is `oracle/build/` driven on x86_64 only. It compiles harness targets and capture hooks against the identical tree, inputs and options, and it can produce a full archive. That archive is qualified with the frozen `test-fast` and `qualify-package.py`, and stands in for the frozen x86_64 archive if the archive is unavailable. It runs in its own digest-pinned Alpine builder image, so the host needs only Docker, bash and `python3`. The frozen tree and its options never change, so after the first cold build Ninja rebuilds only what a harness or capture hook touches.
 
-arm64 parity is checked against the frozen arm64 archive on an arm64 Linux host. That proof cannot run on the x86_64 campaign host, so it is a **Needs environment** item in the roadmap.
+The campaign target is `x86_64-unknown-linux-musl` (owner, 2026-11-28; requirements manifest version 2). arm64 is outside the campaign. The frozen arm64 archive and `oracle/frozen/arm64-r2/` stay frozen as provenance, and no proof or receipt waits on arm64.
 
 ## Artifact store
 
@@ -67,18 +67,11 @@ Run `make oracle-equivalence REBUILD=/absolute/path/to/archive.tar.xz` with the 
 
 For a negative control, pass `EQUIVALENCE_ARGS='--inject /absolute/path/to/injection.json'`. The JSON object names `inventory` (`capability` or `persona`), `file` (a JSON filename), and `content` (the replacement evidence object); the driver substitutes it after capture and before comparison.
 
-### arm64 evidence
+### Target applicability
 
-The source oracle is x86_64-only, but F16 is per architecture. Each architecture-sensitive box records one evidence path in `box.toml`:
+Every golden, anchor and receipt applies to `x86_64-unknown-linux-musl` under the CPU dispatch conditions its box records. Golden blobs whose inputs, behavior and applicability are unchanged are reused with their recorded provenance; evidence is regenerated only when one of those changes. Emulated execution is never evidence, because an emulated CPU reports different features and so dispatches different SIMD paths.
 
-| Path | What it establishes |
-|---|---|
-| Pinned arm64 captures | Comparison at the internal seam |
-| Public APIs of the frozen arm64 browser (canvas, Web Audio, WebGL, DOM) | Comparison at the observable surface |
-| A narrowly scoped arm64 harness | Internal behavior no browser API exposes |
-| An arm64 assembly boundary | Acceptance at a larger, named boundary |
-
-The frozen arm64 archive runs in an arm64 Linux container (proved 2026-11-24), so the second path needs no arm64 Chromium build. Emulated arm64 is not evidence: an emulated CPU reports different features, so SIMD dispatch differs.
+Manifest version 1 made every box declare an arm64 evidence path. Version 2 drops that declaration. Each receipt binds its `box.toml` by digest, so the specs accepted before version 2 keep their `arm64_evidence` line byte for byte, and the runner accepts that key and ignores it. New specs omit it. `scripts/accept` writes receipt version 2, which states `target x86_64-unknown-linux-musl` and records integration as pending until `make closure` runs. Version 1 receipts keep their arm64 wording as provenance; it creates no obligation.
 
 ## Iteration lanes
 
@@ -90,7 +83,7 @@ Most work happens in L0. Day-to-day work never builds Chromium.
 | L1 live oracle | The holdout corpus and differential fuzzing of one crate against its box's prebuilt oracle harness | The campaign host, minutes | Prebuilt harness only |
 | L2 assembly | Rust-only assemblies against their own goldens | The campaign host, minutes to an hour | No |
 | L3 contract | A Manganese archive against the appliance contract in containers: the frozen verifier, the launch harness, readiness, sandbox and shutdown, the frozen client workloads and the persona report, compared with the oracle archive under the same harness | The campaign host, from M8 | No |
-| L4 appliance | The archive in the appliance's production images, both architectures | Owner-run (**Needs environment**) | No |
+| L4 appliance | The archive in the appliance's x86_64 production image | Owner-run (**Needs environment**) | No |
 
 The launch harness runs an archive the way the appliance does (appliance contract 2 to 4). It uses a pristine Alpine container, user `browser` with uid 1000, the frozen switches, `/profile` and `/home/browser/Downloads`, and Docker's seccomp profile disabled so the browser can build its own sandbox. On 2026-11-24 it ran the frozen arm64 archive to readiness, with a sandboxed renderer (`NoNewPrivs 1`, `Seccomp 2`, own PID namespace), in 8.4 s. `make oracle-launch ARCH=<arch> MODE=headless` (`oracle/launch/launch.py`) runs it: the frozen verifier extracts the archive (1.7), the browser container has no interface besides loopback, and a sidecar sharing its network and PID namespaces plays the supervisor (`oracle/launch/probe.py`) for readiness, the sandbox witness and `Browser.close`. It checks clauses 1.7, 1.8 and 2 to 4 and writes a JSON report under `.work/tmp/launch/`. Later harnesses reuse it: `launch.open_session` verifies the archive once per digest (the extraction, about 1 GB, is shared read-only under `.work/tmp/browser-roots/<sha256>/`) and starts a browser container, `Session.start_browser` launches the browser with the supervisor's switches plus any extra ones, `Session.sidecar` runs a command in a container that shares the browser's namespaces, and `oracle/launch/cdp.py` is a standard-library CDP client for those sidecars. `oracle/launch/appliance.py` holds the appliance's launch environment and switches in the order the supervisor passes them. For x86_64, `make oracle-launch ARCH=x86_64 MODE=headed` builds Tinyland at the contract revision from the local `~/repos/laputa-systems/tinyland` clone with the pinned Rust toolchain, and mounts it and host XKB data separately from the browser archive. `Session.start_browser("headed")` starts the browser under its remote compositor; the host acknowledges frames and records the last frame as RGBA and the visible frame observed before shutdown in the run directory. The report includes frame dimensions and GPU log lines. The oracle's DevTools HTTP server keeps the connection open after a `Connection: close` response, so the probe reads by `Content-Length`, as the supervisor does.
 
@@ -208,7 +201,7 @@ What remains for the full M3 `profile-format` box:
 - Contract 5.3 also names cookies including HttpOnly, service workers, cache, Preferences and
   signed-in sessions, and contract 8.4 names interrupted writes, a full profile disk and restart;
   none of those surfaces are part of this bounded witness.
-- arm64 reopen evidence and the golden-box corpus/scoreboard for `profile-format` are still open.
+- The golden-box corpus/scoreboard for `profile-format` is still open.
 
 ## Moving one box to parity
 
@@ -233,9 +226,9 @@ relationship check after `check: `. `wire_version` is `1`.
 `comparison` is `exact` or `tolerance`; `observable_surface` names the output's
 observable surface. The tolerance class also needs `tolerance_bound`, a
 nonnegative finite decimal encoded as a string. Tolerance compares a single
-finite UTF-8 number by absolute difference. `arm64_evidence` starts with
-`captures: `, `public_api: `, `harness: ` or `assembly: ` and names that path.
-`holdout_percent` is an integer from 30 to 99. `oracle` and `candidate` name
+finite UTF-8 number by absolute difference. A legacy `arm64_evidence` string,
+kept by specs accepted before requirements manifest version 2, is accepted and
+ignored; new specs omit it (see Target applicability). `holdout_percent` is an integer from 30 to 99. `oracle` and `candidate` name
 executable paths relative to the repository root. The selftest spec is a
 complete example.
 

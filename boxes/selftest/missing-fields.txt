@@ -13,6 +13,5 @@ ordering
 oracle_defects
 improvements
 anchor
-arm64_evidence
 holdout_percent
 acceptance_cases

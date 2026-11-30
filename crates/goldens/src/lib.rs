@@ -2,7 +2,7 @@ mod digest;
 mod fuzz;
 mod spec;
 pub use digest::sha256;
-pub use spec::{Anchor, Arm64Evidence, Comparator, Declaration, Fuzz, Spec};
+pub use spec::{Anchor, Comparator, Declaration, Fuzz, Spec};
 pub use fuzz::run as fuzz;
 
 mod process;

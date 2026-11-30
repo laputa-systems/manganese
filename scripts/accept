@@ -2,7 +2,8 @@
 # Promote a box: run its seen, holdout and fuzz lanes at its declared acceptance budget and its
 # frozen-browser anchor, then write boxes/BOX/acceptance.txt binding the outcome to the tree, the
 # spec, the corpus, both binaries and the dependency graph. Each qualification level is recorded on
-# its own: source-harness parity, frozen-browser agreement, and architecture and integration.
+# its own: source-harness parity, frozen-browser agreement, and integration. A receipt applies to
+# the campaign target, x86_64-unknown-linux-musl, and is written only on an x86_64 host.
 # Exits 0 only when source-harness parity is met and no anchor failed; a failed run's receipt stays
 # in .work/tmp/accept-BOX.
 set -u
@@ -11,6 +12,8 @@ cd "$root" || exit 1
 box=${1:?usage: scripts/accept BOX}
 case $box in *[!a-z0-9_-]*|'') echo "invalid box id" >&2; exit 2 ;; esac
 [ -f "boxes/$box/box.toml" ] || { echo "no boxes/$box/box.toml" >&2; exit 2; }
+target=x86_64-unknown-linux-musl
+[ "$(uname -m)" = x86_64 ] || { echo "accept: receipts apply to $target; this host is $(uname -m)" >&2; exit 2; }
 dirty=$(git status --porcelain -- . ":(exclude)boxes/$box/acceptance.txt")
 [ -z "$dirty" ] || { printf 'accept: a receipt binds to a committed tree; commit first:\n%s\n' "$dirty" >&2; exit 2; }
 work=$root/.work/tmp/accept-$box
@@ -19,7 +22,7 @@ mkdir -p "$work"
 
 sh scripts/box "$box" seen > "$work/seen.log" 2>&1
 seen_status=$?
-runner=$root/.work/tmp/target/x86_64-unknown-linux-musl/debug/goldens
+runner=$root/.work/tmp/target/$target/debug/goldens
 "$runner" spec "$box" > "$work/facts" || exit 1
 fact() { awk -v key="$1" '$1 == key { sub(/^[^ ]+ /, ""); print; exit }' "$work/facts"; }
 cases=$(fact acceptance_cases)
@@ -71,10 +74,11 @@ if ! cargo tree --locked --offline --manifest-path "crates/$box/Cargo.toml" -e n
     exit 1
 fi
 {
-    echo "version 1"
+    echo "version 2"
     echo "box $box"
     echo "revision $(git rev-parse HEAD)"
     echo "arch $(uname -m)"
+    echo "target $target"
     echo "spec sha256:$(digest "boxes/$box/box.toml")"
     echo "corpus sha256:$(awk -v box="$box" '$1 == box' goldens.lock | sha256sum | cut -d' ' -f1) seen $(awk -v box="$box" '$1 == box && $2 == "seen"' goldens.lock | wc -l) holdout $(awk -v box="$box" '$1 == box && $2 == "holdout"' goldens.lock | wc -l)"
     echo "oracle $oracle sha256:$(digest "$oracle")"
@@ -91,7 +95,7 @@ fi
     if [ "$anchor_kind" = check ]; then echo "run anchor make $anchor_detail exit $anchor_status"; fi
     echo "level source-harness $source_level"
     echo "level frozen-browser $browser_level"
-    echo "level integration pending: arm64 evidence ($(fact arm64_evidence)) and make closure have not run"
+    echo "level integration pending: make closure has not run"
 } > "$work/acceptance.txt"
 cat "$work/acceptance.txt"
 accepted=yes
