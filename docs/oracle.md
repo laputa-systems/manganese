@@ -159,16 +159,20 @@ parent integrates lock changes serially.
 
 ## Bidirectional storage witness: `profile-handoff`
 
-`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s eleven named tests against the
-accepted `leveldb` crate, the `profile-cookies` cookie store and the frozen x86_64 archive.
-`oracle/harness/profile-handoff/session.py` copies a profile into or out of an appliance-shaped
-`Session`, starts the browser with the frozen switches, and runs `sidecar.py` through CDP. The
-`write` and `read` modes navigate to `https://profile.test/` through `Fetch.enable` and write or
-read Local Storage and IndexedDB. The `cookie-write` and `cookie-read` modes set and read cookies
-and print one normalized line per cookie from `Storage.getCookies` plus the page's
-`document.cookie`; `cookie-read` copies the closed profile back out so Rust can reopen what the
-browser left. No live service is contacted, every session is bounded by `Browser.close` plus a
-300 s `timeout` wrapper, and the tests run one browser session at a time.
+`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s eighteen named tests against
+the accepted `leveldb` crate, the `profile-cookies` cookie store, the `profile-indexeddb` IndexedDB
+store and the frozen x86_64 archive. `oracle/harness/profile-handoff/session.py` copies a profile
+into or out of an appliance-shaped `Session`, starts the browser with the frozen switches, and runs
+`sidecar.py` through CDP. The `write` and `read` modes navigate to `https://profile.test/` through
+`Fetch.enable` and write or read Local Storage and IndexedDB. The `cookie-write` and `cookie-read`
+modes set and read cookies and print one normalized line per cookie from `Storage.getCookies` plus
+the page's `document.cookie`; `cookie-read` copies the closed profile back out so Rust can reopen
+what the browser left. The `idb-write`, `idb-read` and `idb-append` modes write, read, or read and
+then extend IndexedDB through the page's API and print one normalized line per database, object
+store, index, record and live index entry, in the order the page's cursors return them;
+`idb-append` copies the closed profile back out. No live service is contacted, every session is
+bounded by `Browser.close` plus a 300 s `timeout` wrapper, and the tests run one browser session at
+a time.
 
 ### Local Storage over LevelDB
 
@@ -203,7 +207,13 @@ cross-reader and cross-writer reopen, semantics and recovery, as the owner's sto
 The Local Storage cases needed no change to `crates/leveldb` and exposed no new API. They consume
 the already public `leveldb::open_db`, `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
 ReadOptions, WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
-`DB::flush_background_work`, `DB::close` and iterator methods.
+`DB::flush_background_work`, `DB::close` and iterator methods. The IndexedDB store added one
+option: `ChromiumOptions::comparator`, a `leveldb::Comparator` that is `Bytewise` by default or
+`Custom` with a function that makes a `leveldb::engine::Cmp`; a function rather than a shared
+comparator keeps `ChromiumOptions` `Send` and `Sync`. `engine_options` installs it, so `open_db`,
+`destroy_db`, `repair_db` and `rewrite_db` honor it. The box binary sets `Bytewise`
+explicitly, so its behavior is unchanged, and `make box BOX=leveldb` still passes every seen case.
+`crates/leveldb` already had a library target, so the store depends on it directly.
 
 ### Cookies over SQLite
 
@@ -315,12 +325,136 @@ Where the store differs from the backend, or leaves work to other components:
   database as `DatabaseErrorCallback` does. `LoadCookiesForKey` priority loads, `DeleteAllInList`
   and `SessionCleanupCookieStore` are not ported.
 
+### IndexedDB over LevelDB
+
+The consumer is `crates/profile-indexeddb`, a port of Chromium 156's IndexedDB LevelDB backing
+store (`content/browser/indexed_db/indexed_db_leveldb_coding.cc`, `instance/leveldb/backing_store.cc`
+and `indexed_db_leveldb_operations.cc`) with the value envelope of Blink's
+`SerializedScriptValue` and V8's `ValueSerializer`. It opens
+`Default/IndexedDB/https_profile.test_0.indexeddb.leveldb` through `leveldb::open_db` with
+Chromium's IndexedDB options: paranoid checks, Snappy, a 10-bit Bloom filter, 80 open files, a
+4 MiB write buffer, reused logs and the `idb_cmp1` comparator. The comparator decodes each key's
+«database, object store, index» prefix and orders by meaning, as `Compare` does: simple global and
+database metadata types compare equal beyond their type byte, scopes keys compare bytewise, names
+compare by UTF-16 code unit, encoded keys order Number < Date < String < Binary < Array with
+numbers by value, index rows order by index key, sequence number and primary key, and two keys
+that cannot both be decoded compare equal. Like Chromium's, it never shortens table separators. The
+store adds no dependency beyond `leveldb`.
+
+What the frozen browser writes, observed in its log and matched by the store:
+
+- The MANIFEST names `idb_cmp1`. Global metadata holds schema version 5, the data format version
+  `(16 << 32) | 21` (V8 format 16 inside Blink format 21), the maximum database id and, at
+  «0, 0, 0, 50, 0», the scopes metadata `08 01` (version 1). Database names are keyed by the origin
+  identifier `https_profile.test_0@1`.
+- The page's version-change and read-write transactions run as LevelDB scopes that write an undo
+  log under «0, 0, 0, 50, 2, …» and scope metadata under «0, 0, 0, 50, 1, …»; a later batch deletes
+  both once the scope has committed.
+- Object stores get ids from 1 and indexes from 31, the first id after `max_index_id` 30. A record
+  is «database, store, 1, key» → varint version then the value; its exists entry
+  «database, store, 2, key» holds the version as an `Int`; each index row is
+  «database, store, index, index key, 0, primary key» → varint version then the encoded primary
+  key. `LAST_VERSION` advances with each put, and an auto-increment store's
+  `KEY_GENERATOR_CURRENT_NUMBER` with each number key.
+- A value is `FF 15 FE`, a zero trailer offset and size (twelve bytes), `FF 10` and the V8 payload.
+  A two-byte string is preceded by a padding byte when its tag would otherwise start the UTF-16
+  code units at an odd offset from the start of the envelope.
+- An overwrite that changes an index key leaves the old index row in place; readers keep only rows
+  whose version equals the record's.
+
+The store's lifecycle follows the backing store. `BackingStore::open` writes the scopes metadata
+if it is absent and refuses another version; it refuses a scope whose metadata still holds locks
+(`StoreError::UncommittedScope`), because reverting it needs the undo-log replay that is not
+ported, while committed scopes awaiting cleanup do not block it. It requires schema version 5,
+refuses a data format newer than `(16, 21)` and raises an older one, as `Initialize` does.
+`database_names` and `database` read the database, object store and index metadata as
+`GetDatabaseNamesAndVersions`, `ReadObjectStores` and `ReadIndexes` do. `records` and
+`index_entries` iterate in comparator order and skip stale index rows. A `Transaction` reads its own
+writes; `put`, `add` and `delete` follow `PutOperation`, `PutRecord`, `PutIndexDataForRecord` and
+`DeleteRange` for one key: a new version per put, the exists entry, an index row per index key
+(each distinct element for a multi-entry index), unique-index checks that drop the stale rows they
+meet, generated keys and the key generator update. `commit` writes every change as one synchronous
+`WriteBatch`; dropping the transaction aborts it. `flush`, `compact` (the whole range, as
+Chromium's compaction task does) and `close` finish the lifecycle.
+
+The value codec reads and writes only the shapes of Blink format 21 and V8 format 16 that the
+witness uses: `undefined`, `null`, booleans, numbers (`I` for 31-bit integers, `N` otherwise,
+including `-0`), one-byte and two-byte strings, dates, dense arrays without extra properties, and
+plain objects whose keys are strings that are not array indices. Everything else is declined with a
+typed `ValueError` instead of being misread: blob-wrapped and Snappy-compressed values (both used
+for values over 64 KiB), a non-empty trailer, other wire versions including the legacy single
+envelope, object back-references, sparse or holey arrays, maps, sets, regular expressions,
+primitive wrappers, BigInts, array buffers and views, errors and every Blink host object. Records
+with blobs, files or handles (a blob entry row) are declined with `StoreError::ExternalObjects`.
+String keys and values must be well-formed UTF-16. The decoder is stricter than Blink: Blink also
+reads a bare V8 payload, taking its `FF 10` for a version-16 envelope and the rest for V8's legacy
+format, where the store reports `ValueError::UnsupportedBlinkVersion(16)`. The encoder matches
+the browser's bytes for the shapes the unit tests pin, but not always: V8 writes every element of a
+double array as `N`, where Rust writes `I` for the integral ones, and both readers decode the same
+numbers.
+
+The seven IndexedDB cases are:
+
+12. `idb_step1_frozen_browser_writes_records_the_rust_store_reads`: the page creates the
+    `handoff-records` database with an inline-key `notes` store and its non-unique, unique and
+    multi-entry indexes, an out-of-line `mixed` store with number, date, string, binary and array
+    keys, and an auto-increment `counter` store, and writes fourteen records of every supported
+    value shape in one read-write transaction. The Rust dump of databases, stores, indexes, records
+    and live index entries equals the page's dump line for line, order included.
+13. `idb_step2_rust_changes_records_flushes_and_reopens_them`: one Rust transaction overwrites a
+    note with new index keys, deletes a note, adds a note with a repeated tag and a non-ASCII title,
+    replaces, deletes and adds records under every key type in `mixed`, and adds a generated and an
+    explicit key to `counter`. Rust commits, compacts the database into tables, closes and reopens.
+    The reopened dump equals the committed one, the records equal a model of the changes in
+    IndexedDB key order, the new index rows are live and the overwritten and deleted rows are stale.
+14. `idb_step3_frozen_browser_reopens_the_rust_written_records`: the frozen browser reopens that
+    profile and its dump equals the Rust dump exactly, read from the Rust-built tables. Its next
+    generated `counter` key is 11, after Rust's explicit key 10. Rust then reopens the profile the
+    browser closed and finds the browser's addition after its own records.
+15. `idb_step4_interrupted_commit_recovers_for_both_readers`: after the step 2 changes,
+    `src/bin/interrupted-idb-commit.rs` commits one delete and 400 puts of 2 KiB strings under
+    `ulimit -f`. The kernel kills it with `SIGXFSZ` while it appends the batch to the log. The test
+    requires that death and a log that grew by more than 4 KiB. The Rust store on a copy and the
+    frozen browser on the crash image both show exactly the committed state, with the deleted note
+    still present.
+16. `idb_negative_control_bytewise_comparator_breaks_the_browser_reopen`: the committed records are
+    rewritten into a fresh database whose tables are ordered by a bytewise comparator that carries
+    the `idb_cmp1` name. The browser opens it and answers, but its dump is not the committed state
+    (one run kept 20 of 35 lines). The same rewrite ordered by `idb_cmp1`, in a sibling profile, is
+    observed exactly.
+17. `idb_negative_control_little_endian_string_key_breaks_the_browser_reopen`: Rust writes a record
+    whose string key holds UTF-16LE code units. The browser files it under another key, as the Rust
+    reader does, and never under the intended one; the big-endian encoding in a sibling profile is
+    observed under the intended key.
+18. `idb_negative_control_big_endian_string_value_breaks_the_browser_reopen`: Rust writes a
+    two-byte string value with big-endian code units, the order IndexedDB keys use, where V8
+    values use the host's little-endian order. The browser reads another string, as the Rust reader
+    does, and never the intended one; the little-endian encoding in a sibling profile is observed.
+
+The browser-facing evidence compares each side's IndexedDB API: the page's object store and index
+cursors, `indexedDB.databases()` and the store metadata, against the Rust `records`,
+`index_entries` and `database`. Four checks read the stored representation, each because the API
+cannot show it. Step 1 checks that a bytewise open is refused and reads the schema and data format
+versions, because the page never sees them. Step 2 requires a written table, because otherwise
+step 3 would read only the replayed log and never a Rust-built table. Step 4 checks the signal and
+the log growth so that the recovery is decisive. The crate's own tests use bytes the browser
+wrote: they read a one-record database built from the browser's rows and re-encode its database
+name key and value byte for byte. They also check the two-byte string padding and Chromium's
+`ComparisonTest` key order. Table pages are not compared.
+
 ### What remains for the full M3 `profile-format` box
 
-- The IndexedDB database uses the `idb_cmp1` comparator. `leveldb::open_db` with the public
-  `BytewiseComparator` options rejects it, so opening IndexedDB databases from Rust needs an
-  extracted comparator API (and its key encoding); this witness only checks that the browser still
-  reads its own IndexedDB record after a Local Storage handoff.
+- IndexedDB: the store does not revert an uncommitted scope from its undo log, so a profile left
+  by a browser that died inside a transaction is refused instead of recovered. It does not migrate
+  schema versions 3 and 4, run version-change transactions (creating, renaming or deleting
+  databases, object stores and indexes), inject generated keys into inline key paths, handle blobs
+  and the blob journals, read values over 64 KiB (blob-wrapped or Snappy-compressed) or value
+  shapes outside the subset above, run the tombstone sweeper or record corruption in
+  `corruption_info.json`. Chromium 156 also has an SQLite IndexedDB backend behind a rollout; the
+  frozen browser used LevelDB for this origin. The vendored engine's memtable `get` matches user
+  keys by bytes rather than by the comparator, which differs from LevelDB only for distinct
+  encodings that `idb_cmp1` calls equal (for example the number keys 0 and -0); no case writes
+  such keys.
 - The Rust side writes the Local Storage LevelDB and the cookie database directly. The full box
   needs the M3 storage service (P03, P04, P07, P10) and cookie jar (N11) to write through their own
   paths, and a browser-side writer that consumes a Manganese-written profile through them.
@@ -330,7 +464,7 @@ Where the store differs from the backend, or leaves work to other components:
   Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
   Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
   `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
-  LevelDB stores (Session Storage, IndexedDB, `shared_proto_db`, Sync Data, Site Characteristics,
+  LevelDB stores (Session Storage, `shared_proto_db`, Sync Data, Site Characteristics,
   BudgetDatabase and the commerce databases) have no consumer yet.
 - The golden-box corpus/scoreboard for `profile-format` is still open.
 

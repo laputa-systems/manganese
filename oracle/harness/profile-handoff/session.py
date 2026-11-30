@@ -17,9 +17,9 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 import launch
 
-FRESH = {'write', 'cookie-write'}
-COPIED_OUT = FRESH | {'cookie-read'}
-MODES = FRESH | {'read', 'cookie-read'}
+FRESH = {'write', 'cookie-write', 'idb-write'}
+COPIED_OUT = FRESH | {'cookie-read', 'idb-append'}
+MODES = FRESH | {'read', 'cookie-read', 'idb-read', 'idb-append'}
 
 
 def copy_profile(source: Path, destination: Path) -> None:
@@ -83,6 +83,10 @@ def main() -> int:
         print('cookie', line)
     if 'document' in result:
         print('document', result['document'])
+    for line in result.get('idb', []):
+        print('idb', line)
+    if 'generated' in result:
+        print('generated', result['generated'])
     return 0
 
 

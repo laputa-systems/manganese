@@ -87,6 +87,147 @@ READ_SCRIPT = '''(async () => {
             removed: localStorage.getItem('removed'), indexed: record};
 })()'''
 
+IDB_COMMON = r"""
+const idbRequest = (request) => new Promise((resolve, reject) => {
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+const idbDone = (tx) => new Promise((resolve, reject) => {
+  tx.oncomplete = () => resolve();
+  tx.onerror = () => reject(tx.error);
+  tx.onabort = () => reject(tx.error);
+});
+const quote = (text) => {
+  let out = '"';
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit === 0x22) out += '\\"';
+    else if (unit === 0x5c) out += '\\\\';
+    else if (unit < 0x20 || unit > 0x7e) out += '\\u' + unit.toString(16).padStart(4, '0');
+    else out += text[i];
+  }
+  return out + '"';
+};
+const bits = (number) => {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, number);
+  let out = '';
+  for (let i = 0; i < 8; i++) out += view.getUint8(i).toString(16).padStart(2, '0');
+  return out;
+};
+const describeKey = (key) => {
+  if (typeof key === 'number') return 'n' + bits(key);
+  if (typeof key === 'string') return 's' + quote(key);
+  if (key instanceof Date) return 'd' + bits(key.getTime());
+  if (key instanceof ArrayBuffer) return 'b' + Array.from(new Uint8Array(key), (b) => b.toString(16).padStart(2, '0')).join('');
+  if (Array.isArray(key)) return '[' + key.map(describeKey).join(',') + ']';
+  throw new Error('unexpected key ' + String(key));
+};
+const describeValue = (value) => {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number') return 'n' + bits(value);
+  if (typeof value === 'string') return 's' + quote(value);
+  if (value instanceof Date) return 'd' + bits(value.getTime());
+  if (Array.isArray(value)) return '[' + value.map(describeValue).join(',') + ']';
+  if (Object.getPrototypeOf(value) === Object.prototype) {
+    return '{' + Object.keys(value).map((name) => quote(name) + ':' + describeValue(value[name])).join(',') + '}';
+  }
+  throw new Error('unexpected value ' + Object.prototype.toString.call(value));
+};
+const describeKeyPath = (path) => path === null ? 'null' : Array.isArray(path) ? '[' + path.map(quote).join(',') + ']' : quote(path);
+const cursorLines = (request, line) => new Promise((resolve, reject) => {
+  const lines = [];
+  request.onsuccess = () => {
+    const cursor = request.result;
+    if (!cursor) {
+      resolve(lines);
+      return;
+    }
+    lines.push(line(cursor));
+    cursor.continue();
+  };
+  request.onerror = () => reject(request.error);
+});
+const dumpIndexedDB = async () => {
+  const lines = [];
+  const names = (await indexedDB.databases()).map((database) => database.name).sort();
+  for (const name of names) {
+    const db = await idbRequest(indexedDB.open(name));
+    lines.push(`database ${quote(name)} version ${db.version}`);
+    for (const storeName of Array.from(db.objectStoreNames)) {
+      const store = db.transaction(storeName, 'readonly').objectStore(storeName);
+      const indexNames = Array.from(store.indexNames);
+      lines.push(`store ${quote(storeName)} keypath ${describeKeyPath(store.keyPath)} autoincrement ${store.autoIncrement ? 1 : 0}`);
+      for (const indexName of indexNames) {
+        const index = store.index(indexName);
+        lines.push(`index ${quote(storeName)} ${quote(indexName)} keypath ${describeKeyPath(index.keyPath)} unique ${index.unique ? 1 : 0} multientry ${index.multiEntry ? 1 : 0}`);
+      }
+      lines.push(...await cursorLines(store.openCursor(), (cursor) => `record ${quote(storeName)} ${describeKey(cursor.key)} ${describeValue(cursor.value)}`));
+      for (const indexName of indexNames) {
+        lines.push(...await cursorLines(store.index(indexName).openKeyCursor(),
+          (cursor) => `entry ${quote(storeName)} ${quote(indexName)} ${describeKey(cursor.key)} ${describeKey(cursor.primaryKey)}`));
+      }
+    }
+    db.close();
+  }
+  return lines;
+};
+"""
+
+IDB_WRITE_SCRIPT = IDB_COMMON + r"""(async () => {
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('handoff-records', 1);
+    request.onupgradeneeded = () => {
+      const upgrading = request.result;
+      const notes = upgrading.createObjectStore('notes', {keyPath: 'id'});
+      notes.createIndex('by_title', 'title');
+      notes.createIndex('by_slug', 'slug', {unique: true});
+      notes.createIndex('by_tag', 'tags', {multiEntry: true});
+      upgrading.createObjectStore('mixed');
+      upgrading.createObjectStore('counter', {autoIncrement: true});
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const tx = db.transaction(['notes', 'mixed', 'counter'], 'readwrite');
+  const notes = tx.objectStore('notes');
+  notes.put({id: 'n1', title: 'alpha', slug: 'first', tags: ['red', 'blue'], body: 'hydrogen note one'});
+  notes.put({id: 'n2', title: 'beta', slug: 'second', tags: ['blue'], body: 'hüdrogen λ note'});
+  notes.put({id: 'n3', title: 'alpha', slug: 'third', tags: [], body: null});
+  const mixed = tx.objectStore('mixed');
+  mixed.put('one-byte é', 3);
+  mixed.put(-1.5, -1.5);
+  mixed.put({nested: {list: [1, 'two', true, null], when: new Date(1700000000000)}, empty: {}, none: undefined}, 10);
+  mixed.put([2.5, -7, 2147483648], new Date(86400000));
+  mixed.put('two-byte λ string', 'alpha');
+  mixed.put(true, 'Ωmega');
+  mixed.put(null, new Uint8Array([1, 2, 3]));
+  mixed.put(false, [1, 'a']);
+  mixed.put(-0, [1, ['nested']]);
+  const counter = tx.objectStore('counter');
+  counter.add('first generated');
+  counter.add({generated: 2});
+  await idbDone(tx);
+  db.close();
+  return {idb: await dumpIndexedDB()};
+})()"""
+
+IDB_READ_SCRIPT = IDB_COMMON + r"""(async () => ({idb: await dumpIndexedDB()}))()"""
+
+IDB_APPEND_SCRIPT = IDB_COMMON + r"""(async () => {
+  const before = await dumpIndexedDB();
+  const db = await idbRequest(indexedDB.open('handoff-records'));
+  const tx = db.transaction('counter', 'readwrite');
+  const key = await idbRequest(tx.objectStore('counter').add('hydrogen appended'));
+  await idbDone(tx);
+  db.close();
+  return {idb: before, generated: describeKey(key)};
+})()"""
+
+IDB_SCRIPTS = {'idb-write': IDB_WRITE_SCRIPT, 'idb-read': IDB_READ_SCRIPT, 'idb-append': IDB_APPEND_SCRIPT}
+
 MAX_AGE = 30 * 86400
 
 HTTP_COOKIES = (
@@ -149,6 +290,9 @@ def main() -> int:
             print(json.dumps(observed_cookies(client, page_at(client))))
             return 0
         page = page_at(client)
+        if mode in IDB_SCRIPTS:
+            print(json.dumps(client.evaluate(page, IDB_SCRIPTS[mode], timeout=120)))
+            return 0
         if mode == 'write':
             result = client.evaluate(page, WRITE_SCRIPT, timeout=90)
         elif mode == 'read':

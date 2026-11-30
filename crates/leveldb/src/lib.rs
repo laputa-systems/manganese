@@ -1,6 +1,7 @@
 use rusty_leveldb::env::{Env, FileLock, Logger, RandomAccess, WritableFile};
-use rusty_leveldb::{BackgroundWork, BloomPolicy, CompressorId, CompressorList, FilterPolicy, LdbIterator, Options, PosixDiskEnv, ReadOptions, Status, StatusCode, WriteBatch, DB, compressor};
+use rusty_leveldb::{BackgroundWork, BloomPolicy, Cmp, CompressorId, CompressorList, FilterPolicy, LdbIterator, Options, PosixDiskEnv, ReadOptions, Status, StatusCode, WriteBatch, DB, compressor};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -126,6 +127,21 @@ fn compressors() -> CompressorList {
     list
 }
 
+#[derive(Clone, Copy)]
+pub enum Comparator {
+    Bytewise,
+    Custom(fn() -> Box<dyn Cmp>),
+}
+
+impl fmt::Debug for Comparator {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Comparator::Bytewise => formatter.write_str("Bytewise"),
+            Comparator::Custom(make) => write!(formatter, "Custom({})", make().id()),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ChromiumOptions {
     pub paranoid_checks: bool,
@@ -136,6 +152,7 @@ pub struct ChromiumOptions {
     pub error_if_exists: bool,
     pub write_buffer_size: usize,
     pub max_open_files: usize,
+    pub comparator: Comparator,
 }
 
 impl Default for ChromiumOptions {
@@ -149,6 +166,7 @@ impl Default for ChromiumOptions {
             error_if_exists: false,
             write_buffer_size: 4 << 20,
             max_open_files: 1000,
+            comparator: Comparator::Bytewise,
         }
     }
 }
@@ -175,6 +193,9 @@ impl ChromiumOptions {
         options.filter_policy = self
             .bloom_filter
             .then(|| -> Rc<Box<dyn FilterPolicy>> { Rc::new(Box::new(BloomPolicy::new(10))) });
+        if let Comparator::Custom(make) = self.comparator {
+            options.cmp = Rc::new(make());
+        }
         options
     }
 }
