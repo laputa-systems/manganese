@@ -39,7 +39,29 @@ fn read_exactly(stream: &mut TcpStream, size: usize) -> Vec<u8> {
     bytes
 }
 
-fn spawn_relay(script: RelayScript) -> (SocketAddr, JoinHandle<RelayLog>) {
+struct RelayFixture {
+    address: SocketAddr,
+    thread: Option<JoinHandle<RelayLog>>,
+}
+
+impl RelayFixture {
+    fn finish(mut self) -> RelayLog {
+        self.thread.take().expect("the relay is joined once").join().expect("the relay thread finishes")
+    }
+}
+
+impl Drop for RelayFixture {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            if let Ok(mut unblock) = TcpStream::connect(self.address) {
+                let _ = unblock.write_all(&[0; 3]);
+            }
+            let _ = thread.join();
+        }
+    }
+}
+
+fn spawn_relay(script: RelayScript) -> RelayFixture {
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("the relay binds loopback");
     let address = listener.local_addr().expect("the relay has an address");
     let thread = std::thread::spawn(move || {
@@ -70,7 +92,7 @@ fn spawn_relay(script: RelayScript) -> (SocketAddr, JoinHandle<RelayLog>) {
         }
         log
     });
-    (address, thread)
+    RelayFixture { address, thread: Some(thread) }
 }
 
 fn connect_request(host: &str, port: u16) -> Vec<u8> {
@@ -121,14 +143,14 @@ async fn read_to_end<S: AsyncRead + Unpin>(stream: &mut S) -> Vec<u8> {
 fn loopback_destinations_travel_through_the_relay_as_names() {
     let origin = idle_origin();
     let port = origin.local_addr().expect("the origin has an address").port();
-    let (relay, log) = spawn_relay(RelayScript::Serve(b"from-the-relay"));
+    let relay = spawn_relay(RelayScript::Serve(b"from-the-relay"));
     let destination = Destination::new("127.0.0.1", port).expect("a loopback destination");
     let received = smol::block_on(async {
-        let mut tunnel = connector(relay).connect(&destination).await.expect("the relay opens the tunnel");
+        let mut tunnel = connector(relay.address).connect(&destination).await.expect("the relay opens the tunnel");
         write_all(&mut tunnel, b"GET / HTTP/1.1\r\n\r\n").await;
         read_to_end(&mut tunnel).await
     });
-    let log = log.join().expect("the relay thread finishes");
+    let log = relay.finish();
     assert_eq!(received, b"from-the-relay");
     assert_eq!(log.greeting, [5, 1, 0]);
     assert_eq!(log.connect, connect_request("127.0.0.1", port), "the IP literal is sent as a domain name");
@@ -151,9 +173,9 @@ fn a_refusing_relay_fails_without_a_direct_attempt() {
 #[test]
 fn dropping_a_pending_connect_closes_the_relay_connection() {
     let (seen_tx, seen_rx) = smol::channel::bounded(1);
-    let (relay, log) = spawn_relay(RelayScript::StallAfterGreeting(seen_tx));
+    let relay = spawn_relay(RelayScript::StallAfterGreeting(seen_tx));
     let destination = Destination::new("stalled.test", 80).expect("a destination");
-    let connector = connector(relay);
+    let connector = connector(relay.address);
     smol::block_on(smol::future::or(
         async {
             let outcome = connector.connect(&destination).await;
@@ -163,7 +185,7 @@ fn dropping_a_pending_connect_closes_the_relay_connection() {
             seen_rx.recv().await.expect("the relay saw the greeting");
         },
     ));
-    let log = log.join().expect("the relay thread finishes");
+    let log = relay.finish();
     assert!(log.closed_by_client, "the relay saw the client close after the connect was dropped");
 }
 
@@ -201,9 +223,9 @@ fn client(relay: SocketAddr, resolved: Arc<AtomicBool>) -> Client<NoBody> {
 
 #[test]
 fn smolith_client_requests_tunnel_through_the_tcp_dialer_without_local_resolution() {
-    let (relay, log) = spawn_relay(RelayScript::Serve(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nthrough-the-relay"));
+    let relay = spawn_relay(RelayScript::Serve(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nthrough-the-relay"));
     let resolved = Arc::new(AtomicBool::new(false));
-    let client = client(relay, resolved.clone());
+    let client = client(relay.address, resolved.clone());
     let body = smol::block_on(async {
         let response = client.get("http://manganese.invalid/witness".parse().expect("a request URI")).await.expect("the request completes");
         assert_eq!(response.status(), 200);
@@ -216,7 +238,7 @@ fn smolith_client_requests_tunnel_through_the_tcp_dialer_without_local_resolutio
         }
         received
     });
-    let log = log.join().expect("the relay thread finishes");
+    let log = relay.finish();
     assert_eq!(body, b"through-the-relay");
     assert_eq!(log.connect, connect_request("manganese.invalid", 80));
     assert!(log.request.starts_with(b"GET /witness HTTP/1.1\r\n"), "{:?}", String::from_utf8_lossy(&log.request));
@@ -226,8 +248,8 @@ fn smolith_client_requests_tunnel_through_the_tcp_dialer_without_local_resolutio
 #[test]
 fn the_request_connect_deadline_bounds_the_relay_handshake() {
     let (seen_tx, _seen_rx) = smol::channel::bounded(1);
-    let (relay, log) = spawn_relay(RelayScript::StallAfterGreeting(seen_tx));
-    let client = client(relay, Arc::new(AtomicBool::new(false)));
+    let relay = spawn_relay(RelayScript::StallAfterGreeting(seen_tx));
+    let client = client(relay.address, Arc::new(AtomicBool::new(false)));
     let options = RequestOptions::new().with_connect_timeout(Duration::from_millis(200)).expect("a positive deadline");
     let request = http::Request::get("http://stalled.test/").body(NoBody).expect("a request");
     let error = smol::block_on(client.request_with_options(request, options)).expect_err("the stalled relay never answers");
@@ -242,5 +264,5 @@ fn the_request_connect_deadline_bounds_the_relay_handshake() {
         source = current.source();
     }
     assert!(matches!(cause, Some(ConnectError::DeadlineExceeded)), "{error:?}");
-    assert!(log.join().expect("the relay thread finishes").closed_by_client, "the expired attempt closed the relay connection");
+    assert!(relay.finish().closed_by_client, "the expired attempt closed the relay connection");
 }

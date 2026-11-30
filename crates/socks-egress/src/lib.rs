@@ -5,6 +5,16 @@
 //! destination policy. There is no local name resolution and no direct-socket
 //! path: a destination is reachable only through [`SocksConnector::connect`],
 //! which fails with a typed [`ConnectError`] instead of falling back.
+//!
+//! ```no_run
+//! use socks_egress::{ConnectError, Destination, SocksConnector};
+//!
+//! async fn open() -> Result<(), ConnectError> {
+//!     let destination = Destination::new("example.test", 80).expect("a named destination");
+//!     let _tunnel = SocksConnector::appliance().connect(&destination).await?;
+//!     Ok(())
+//! }
+//! ```
 
 mod connector;
 mod destination;
