@@ -224,6 +224,10 @@ websocket-harness:
 websocket-record:
 	PYTHONPATH=oracle/harness/websocket python3 -B oracle/harness/websocket/record.py
 
+.PHONY: websocket-anchor
+websocket-anchor:
+	PYTHONPATH=oracle/harness/websocket python3 -B oracle/harness/websocket/anchor.py
+
 .PHONY: media-demux-harness
 media-demux-harness:
 	mkdir -p .work/tmp/media-demux
