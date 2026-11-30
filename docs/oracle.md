@@ -148,12 +148,18 @@ already includes `crates/*` as workspace members. The parent integrates that loc
 
 ## Bidirectional storage witness: `profile-handoff`
 
-`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s five named tests against the
-accepted `leveldb` crate and the frozen x86_64 archive. `oracle/harness/profile-handoff/session.py`
-copies a profile into or out of an appliance-shaped `Session`, starts the browser with the frozen
-switches, and runs `sidecar.py` through CDP: it navigates to `https://profile.test/` through
-`Fetch.enable` and writes or reads Local Storage and IndexedDB. No live service is contacted, and
-every session is bounded by `Browser.close` plus a 300 s `timeout` wrapper.
+`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s eleven named tests against the
+accepted `leveldb` crate, the `profile-cookies` cookie store and the frozen x86_64 archive.
+`oracle/harness/profile-handoff/session.py` copies a profile into or out of an appliance-shaped
+`Session`, starts the browser with the frozen switches, and runs `sidecar.py` through CDP. The
+`write` and `read` modes navigate to `https://profile.test/` through `Fetch.enable` and write or
+read Local Storage and IndexedDB. The `cookie-write` and `cookie-read` modes set and read cookies
+and print one normalized line per cookie from `Storage.getCookies` plus the page's
+`document.cookie`; `cookie-read` copies the closed profile back out so Rust can reopen what the
+browser left. No live service is contacted, every session is bounded by `Browser.close` plus a
+300 s `timeout` wrapper, and the tests run one browser session at a time.
+
+### Local Storage over LevelDB
 
 The four steps and the control are:
 
@@ -183,24 +189,138 @@ after `0x01` passes for ASCII but mangles non-ASCII text in the browser, so step
 changed string including a lambda. Internal database byte layout is not compared: the evidence is
 cross-reader and cross-writer reopen, semantics and recovery, as the owner's storage rule requires.
 
-The witness needed no change to `crates/leveldb` and exposed no new API. It consumed the already
-public `leveldb::open_db`, `leveldb::ChromiumOptions`, `leveldb::engine::{DB, ReadOptions,
-WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
-`DB::flush_background_work`, `DB::close` and iterator methods. The only shared-file change is the
-`Cargo.lock` entry for the new assembly crate; the parent integrates it serially.
+The Local Storage cases needed no change to `crates/leveldb` and exposed no new API. They consume
+the already public `leveldb::open_db`, `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
+ReadOptions, WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
+`DB::flush_background_work`, `DB::close` and iterator methods.
 
-What remains for the full M3 `profile-format` box:
+### Cookies over SQLite
+
+The consumer is `crates/profile-cookies`, a port of Chromium 156's `SQLitePersistentCookieStore`
+backend (`net/extras/sqlite/sqlite_persistent_cookie_store.cc` and
+`sqlite_persistent_store_backend_base.cc`) onto the accepted sqlite box adapter: its
+`sql::Database` and `sql::MetaTable` port over the Turso fork. `crates/sqlite` is a binary-only box
+crate, so `profile-cookies` compiles `crates/sqlite/src/{database,engine,meta_table,sql_value,
+chromium_config}.rs` unchanged through `#[path]`, with the same `turso_core` features. Neither
+`crates/sqlite` nor `vendor/turso` changed, and the accepted candidate binary is untouched. A
+library target in `crates/sqlite` would replace the `#[path]` includes with an ordinary
+dependency. The store also uses `aes` and `sha2`, which were already in the lockfile through
+`turso_core` and `crates/sqlite`.
+
+What the frozen browser writes, observed in its profile and matched by the store:
+
+- The file is `Default/Cookies`, opened without exclusive locking, in TRUNCATE journal mode with
+  4096-byte pages. The meta table holds `version` 24, `last_compatible_version` 24 and
+  `mmap_status` -1, and the schema text is version 24's `cookies` table and
+  `cookies_unique_index`.
+- With `--password-store=basic`, os_crypt uses its POSIX key provider. `value` is an empty TEXT
+  and `encrypted_value` is a BLOB of `v10` followed by AES-128-CBC with a fixed IV of 16 spaces,
+  PKCS#7 padding and the PBKDF2-HMAC-SHA1(`peanuts`, `saltysalt`, 1) key, over the SHA-256 of
+  `host_key` followed by the value. Encryption is deterministic, so a unit test reproduces a
+  ciphertext the browser wrote byte for byte.
+- Times are microseconds since 1601-01-01 UTC, with 0 as null. A session cookie has
+  `expires_utc`, `has_expires` and `is_persistent` all 0.
+- `priority` is 0 to 2, `samesite` -1 to 2 (3 reads as unspecified), `source_scheme` 0 to 2,
+  `source_port` -1 or 0 to 65535 (anything else reads as -2) and `source_type` 1 to 3 (0 reads as
+  other). Cookies set through `Storage.setCookies` and through `Set-Cookie` on a
+  `Fetch.fulfillRequest` response are recorded as source type 3; `document.cookie` records 2.
+- An unpartitioned cookie stores an empty `top_frame_site_key` with `has_cross_site_ancestor` 1. A
+  partitioned cookie stores the serialized top-level site and its ancestor bit, and both are part
+  of the unique index.
+- The browser persists session cookies but does not restore them: the next open deletes rows with
+  `is_persistent != 1` and loads only persistent rows.
+
+The store's lifecycle follows the backend. `CookieStore::open` creates the directory, opens the
+database, initializes the meta table, razes and refuses a database whose compatible version is
+newer than 24, migrates version 23 by re-encrypting every value behind the host-key hash, deletes
+and recreates any older version, creates the schema, groups the stored hosts by registrable domain
+and deletes session rows unless session cookies are restored. `load` reads each group with
+Chromium's statements. A row that has both a plaintext and an encrypted value, an encrypted value
+without crypto, a value that does not decrypt or a missing hash prefix fails its whole group, and
+the group's rows are deleted. A `top_frame_site_key` that is not a serialized site deletes only the
+rows that carry it. `add`, `update_access_time` and `delete` queue operations keyed by the
+cookie's strictly unique key: a delete supersedes earlier operations, consecutive access-time
+updates collapse, the first operation reports `Batch::Scheduled` so the caller can commit after
+`COMMIT_INTERVAL` (30 s), and the 512th commits at once. A commit runs every queued operation in
+one transaction and reports each failed operation, as Chromium does. `flush`, `close` and drop
+commit what is queued.
+
+The six cookie cases are:
+
+6. `cookie_step1_frozen_browser_writes_cookies_the_rust_store_loads`: the browser writes eight
+   cookies through `Set-Cookie`, `document.cookie` and `Storage.setCookies`, covering HttpOnly,
+   every SameSite and priority value, both source schemes, a non-default path, a domain cookie, a
+   partitioned cookie, a session cookie and a second site. Every row reached the database
+   encrypted with `v10`. The Rust store's decoded cookies equal the browser's own
+   `Storage.getCookies` view less the session cookie, which the Rust open deletes as Hydrogen's
+   does.
+7. `cookie_step2_rust_changes_cookies_flushes_and_reopens_them`: Rust deletes one cookie, replaces
+   the HttpOnly cookie's value as a delete and add that keep its creation time, updates an access
+   time, and adds a partitioned HttpOnly cookie and a non-secure-scheme domain cookie. It commits,
+   closes and reopens, and every column, times included, is unchanged; the new rows are encrypted
+   as Hydrogen's are.
+8. `cookie_step3_frozen_browser_reopens_the_rust_written_cookies`: the frozen browser reopens that
+   profile. Its `Storage.getCookies` view equals the Rust view exactly, and `document.cookie` holds
+   exactly the script-visible cookies. Rust then reopens the profile the browser closed and finds
+   the same cookies.
+9. `cookie_step4_interrupted_commit_recovers_for_both_readers`: after the step 2 changes,
+   `src/bin/interrupted-commit.rs` opens the store and commits one delete and 400 large additions
+   under `ulimit -f`. The kernel kills it with `SIGXFSZ` while it writes the database, after the
+   rollback journal is complete. The test requires that death, a journal that starts with
+   SQLite's journal magic, and a database file that already differs from the committed one. The
+   Rust store and the frozen browser each open a copy of that crash image, roll the hot journal
+   back, and show exactly the committed cookies.
+10. `cookie_negative_control_unhashed_value_breaks_the_browser_reopen`: Rust inserts a row
+    encrypted without the host-key hash, as version 23 wrote it. The Rust store reports a hash
+    failure and drops the `profile.test` group. The browser must not observe the cookie and
+    shows the same surviving cookies as the Rust store. The compatible encoding of the same cookie
+    in a sibling profile is observed.
+11. `cookie_negative_control_unix_epoch_expiry_breaks_the_browser_reopen`: Rust inserts a row
+    whose times count from the Unix epoch. The browser treats it as expired in 1657 and does not
+    observe it, while the Windows-epoch encoding in a sibling profile is observed with its exact
+    expiry.
+
+The browser-facing evidence compares each side's cookie API: CDP `Storage.getCookies`,
+`document.cookie` and the Rust `load`. Three checks read the stored representation, each because
+the API view cannot show it. Steps 1 and 2 require `v10` values with an empty plaintext column,
+because the browser also loads plaintext rows, so only the row shows a writer that stopped
+encrypting as Hydrogen does. Step 1 counts the session row before and after the Rust open, because
+session cookies never appear in an API view after a reopen. Step 4 checks the journal magic and the
+changed database file so that the recovery is decisive. The crate's own tests compare the schema
+text and meta rows with the browser's, because the backend's migration reads them. Database pages
+are not compared.
+
+Where the store differs from the backend, or leaves work to other components:
+
+- The registrable domain that groups hosts and validates partition sites is supplied by the
+  caller (`StoreConfig::registrable_domain`, Chromium's `GetDomainAndRegistry`). The witness
+  passes a last-two-labels function that is correct for its `.test` hosts; the product needs the
+  public suffix list owned by the `url` box (F12).
+- `CanonicalCookie::IsCanonicalForFromStorage` belongs to the cookie jar (N11), so the store does
+  not delete non-canonical rows. An out-of-range priority, which Chromium's backend treats as
+  unreachable, and non-UTF-8 text fail the row's group instead. Partition sites with a scheme
+  other than http or https are treated as invalid.
+- The adapter installs no SQLite error callback, so corruption does not raze and poison the
+  database as `DatabaseErrorCallback` does. `LoadCookiesForKey` priority loads, `DeleteAllInList`
+  and `SessionCleanupCookieStore` are not ported.
+
+### What remains for the full M3 `profile-format` box
 
 - The IndexedDB database uses the `idb_cmp1` comparator. `leveldb::open_db` with the public
   `BytewiseComparator` options rejects it, so opening IndexedDB databases from Rust needs an
   extracted comparator API (and its key encoding); this witness only checks that the browser still
   reads its own IndexedDB record after a Local Storage handoff.
-- The Rust side writes the Local Storage LevelDB directly. The full box needs the M3 storage
-  service (P03, P04, P07, P10) to write through its own DOM Storage and IndexedDB paths, and a
-  browser-side writer that consumes a Manganese-written profile through those services.
-- Contract 5.3 also names cookies including HttpOnly, service workers, cache, Preferences and
-  signed-in sessions, and contract 8.4 names interrupted writes, a full profile disk and restart;
-  none of those surfaces are part of this bounded witness.
+- The Rust side writes the Local Storage LevelDB and the cookie database directly. The full box
+  needs the M3 storage service (P03, P04, P07, P10) and cookie jar (N11) to write through their own
+  paths, and a browser-side writer that consumes a Manganese-written profile through them.
+- Contract 5.3 also names service workers, cache, Preferences and signed-in sessions, and contract
+  8.4 names a full profile disk and restart; none of those surfaces are part of this bounded
+  witness. The other SQLite stores in a Hydrogen profile (History, Favicons, Top Sites, Shortcuts,
+  Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
+  Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
+  `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
+  LevelDB stores (Session Storage, IndexedDB, `shared_proto_db`, Sync Data, Site Characteristics,
+  BudgetDatabase and the commerce databases) have no consumer yet.
 - The golden-box corpus/scoreboard for `profile-format` is still open.
 
 ## Moving one box to parity

@@ -149,6 +149,7 @@ name = "asm-profile-handoff"
 version = "0.1.0"
 dependencies = [
  "leveldb",
+ "profile-cookies",
 ]
 
 [[package]]

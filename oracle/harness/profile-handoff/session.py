@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 import launch
 
-MODES = {'write', 'read'}
+FRESH = {'write', 'cookie-write'}
+COPIED_OUT = FRESH | {'cookie-read'}
+MODES = FRESH | {'read', 'cookie-read'}
 
 
 def copy_profile(source: Path, destination: Path) -> None:
@@ -32,7 +34,7 @@ def main() -> int:
         return 2
     mode, profile = sys.argv[1], Path(sys.argv[2]).resolve()
     expectation = sys.argv[3:] if len(sys.argv) == 5 else []
-    if mode != 'write' and not profile.is_dir():
+    if mode not in FRESH and not profile.is_dir():
         raise RuntimeError(f'profile missing: {profile}')
 
     run_dir = launch.new_run_dir('profile-handoff', mode)
@@ -41,7 +43,7 @@ def main() -> int:
     browser: subprocess.Popen[bytes] | None = None
     cleanup_failure: Exception | None = None
     try:
-        if mode != 'write':
+        if mode not in FRESH:
             copy_profile(profile, run_dir / 'profile')
         session = launch.open_session(run_dir, archive)
         _, browser = session.start_browser('headless')
@@ -74,9 +76,13 @@ def main() -> int:
                     print(f'session cleanup: {type(error).__name__}: {error}', file=sys.stderr)
     if cleanup_failure is not None:
         raise cleanup_failure
-    if mode == 'write' and session is not None:
+    if mode in COPIED_OUT and session is not None:
         copy_profile(session.profile, profile)
     print(json.dumps(result))
+    for line in result.get('cookies', []):
+        print('cookie', line)
+    if 'document' in result:
+        print('document', result['document'])
     return 0
 
 

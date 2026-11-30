@@ -25,15 +25,16 @@ def connect_when_ready(deadline_seconds: float = 60.0) -> Cdp:
         time.sleep(0.05)
 
 
-def page_at(client: Cdp) -> str:
+def page_at(client: Cdp, set_cookies: tuple[str, ...] = ()) -> str:
     page = client.page()
     client.send('Fetch.enable', {'patterns': [{'urlPattern': 'https://profile.test/*'}]}, session=page)
     try:
         client.evaluate(page, f"location.href='{ORIGIN}'; 'navigating'")
         event = client.wait_event('Fetch.requestPaused', session=page)
+        headers = [{'name': 'Content-Type', 'value': 'text/html'}]
+        headers += [{'name': 'Set-Cookie', 'value': line} for line in set_cookies]
         client.send('Fetch.fulfillRequest', {
-            'requestId': event['requestId'], 'responseCode': 200,
-            'responseHeaders': [{'name': 'Content-Type', 'value': 'text/html'}],
+            'requestId': event['requestId'], 'responseCode': 200, 'responseHeaders': headers,
             'body': base64.b64encode(b'<!doctype html><title>profile handoff</title>').decode(),
         }, session=page)
     finally:
@@ -86,10 +87,67 @@ READ_SCRIPT = '''(async () => {
             removed: localStorage.getItem('removed'), indexed: record};
 })()'''
 
+MAX_AGE = 30 * 86400
+
+HTTP_COOKIES = (
+    f'hydrogen_http=http-value; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={MAX_AGE}',
+    f'hydrogen_lax=lax-value; Path=/; SameSite=Lax; Max-Age={MAX_AGE}',
+)
+
+SCRIPT_COOKIE = f'hydrogen_script=script-value; Path=/; Secure; SameSite=None; Max-Age={MAX_AGE}'
+
+
+def cdp_cookies(expires: int) -> list[dict[str, object]]:
+    return [
+        {'name': 'hydrogen_low', 'value': 'low-value', 'url': 'https://profile.test:8443/app', 'path': '/app',
+         'secure': True, 'sameSite': 'Lax', 'priority': 'Low', 'expires': expires},
+        {'name': 'hydrogen_domain', 'value': 'domain-value', 'domain': '.profile.test', 'path': '/',
+         'secure': False, 'priority': 'High', 'sourceScheme': 'NonSecure', 'sourcePort': 80, 'expires': expires},
+        {'name': 'hydrogen_partitioned', 'value': 'partitioned-value', 'url': 'https://profile.test/',
+         'secure': True, 'sameSite': 'None', 'expires': expires,
+         'partitionKey': {'topLevelSite': 'https://top.test', 'hasCrossSiteAncestor': True}},
+        {'name': 'hydrogen_session', 'value': 'session-value', 'url': 'https://profile.test/', 'secure': True},
+        {'name': 'elsewhere', 'value': 'other-value', 'url': 'https://other.test/', 'secure': True,
+         'expires': expires},
+    ]
+
+
+def cookie_line(cookie: dict[str, object]) -> str:
+    key = cookie.get('partitionKey')
+    fields = {
+        'name': cookie['name'], 'value': cookie['value'], 'domain': cookie['domain'], 'path': cookie['path'],
+        'expires': 'session' if cookie['session'] else round(cookie['expires'] * 1_000_000),
+        'secure': int(cookie['secure']), 'httponly': int(cookie['httpOnly']),
+        'samesite': cookie.get('sameSite', 'Unspecified'), 'priority': cookie['priority'],
+        'scheme': cookie['sourceScheme'], 'port': cookie['sourcePort'],
+        'partition': f"{key['topLevelSite']},{int(key['hasCrossSiteAncestor'])}" if key else 'none',
+    }
+    return ' '.join(f'{name}={value}' for name, value in fields.items())
+
+
+def observed_cookies(client: Cdp, page: str) -> dict[str, object]:
+    cookies = client.send('Storage.getCookies')['cookies']
+    return {'cookies': sorted(cookie_line(cookie) for cookie in cookies),
+            'document': client.evaluate(page, 'document.cookie')}
+
+
+def write_cookies(client: Cdp) -> dict[str, object]:
+    page = page_at(client, HTTP_COOKIES)
+    client.evaluate(page, f'document.cookie = {json.dumps(SCRIPT_COOKIE)}; document.cookie')
+    client.send('Storage.setCookies', {'cookies': cdp_cookies(int(time.time()) + MAX_AGE)})
+    return observed_cookies(client, page)
+
+
 def main() -> int:
     mode = sys.argv[1]
     client = connect_when_ready()
     try:
+        if mode == 'cookie-write':
+            print(json.dumps(write_cookies(client)))
+            return 0
+        if mode == 'cookie-read':
+            print(json.dumps(observed_cookies(client, page_at(client))))
+            return 0
         page = page_at(client)
         if mode == 'write':
             result = client.evaluate(page, WRITE_SCRIPT, timeout=90)
