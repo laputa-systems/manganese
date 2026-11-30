@@ -5,12 +5,15 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use leveldb::engine::{DB, LdbIterator, ReadOptions, WriteBatch};
-use leveldb::ChromiumOptions;
+use leveldb::engine::{Cmp, DB, LdbIterator, ReadOptions, WriteBatch};
+use leveldb::{ChromiumOptions, Comparator};
 use profile_cookies::{
     CanonicalCookie, ChromeTime, CookieCrypto, CookieStore, Loaded, PartitionKey, Priority, SameSite, SessionCookies, SourceScheme, SourceType,
     StoreConfig,
 };
+use profile_indexeddb::coding;
+use profile_indexeddb::coding::ObjectStoreMetadataType;
+use profile_indexeddb::{BackingStore, Key, KeyPath, Record, Value};
 
 pub const ORIGIN: &str = "https://profile.test";
 pub const ALPHA: &str = "hydrogen-alpha";
@@ -26,6 +29,7 @@ pub const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0x
 
 static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
 static COOKIE_FIXTURE: OnceLock<(PathBuf, BTreeSet<String>)> = OnceLock::new();
+static IDB_FIXTURE: OnceLock<(PathBuf, Vec<String>)> = OnceLock::new();
 static BROWSER: Mutex<()> = Mutex::new(());
 
 pub fn repo_root() -> PathBuf {
@@ -372,4 +376,385 @@ pub fn change_cookies(profile: &Path) -> Vec<CanonicalCookie> {
     let report = store.close().expect("the Rust store commits and closes");
     assert!(report.problems.is_empty() && report.applied == 6, "every queued change committed: {report:?}");
     cookies
+}
+
+pub const IDB_ORIGIN: &str = "https_profile.test_0@1";
+pub const IDB_DATABASE: &str = "handoff-records";
+pub const INTERRUPTED_RECORDS: usize = 400;
+pub const INTERRUPTED_IDB_DELETE: &str = "n3";
+
+impl BrowserOutcome {
+    pub fn idb_lines(&self) -> Vec<String> {
+        self.stdout.lines().filter_map(|line| line.strip_prefix("idb ")).map(str::to_string).collect()
+    }
+
+    pub fn generated_key(&self) -> Option<String> {
+        self.stdout.lines().find_map(|line| line.strip_prefix("generated ")).map(str::to_string)
+    }
+}
+
+pub fn quote(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for unit in text.encode_utf16() {
+        match unit {
+            0x22 => quoted.push_str("\\\""),
+            0x5c => quoted.push_str("\\\\"),
+            0x20..=0x7e => quoted.push(char::from(unit as u8)),
+            _ => quoted.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn bits(number: f64) -> String {
+    format!("{:016x}", number.to_bits())
+}
+
+pub fn describe_key(key: &Key) -> String {
+    match key {
+        Key::Number(number) => format!("n{}", bits(*number)),
+        Key::Date(time) => format!("d{}", bits(*time)),
+        Key::String(text) => format!("s{}", quote(text)),
+        Key::Binary(bytes) => format!("b{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
+        Key::Array(items) => format!("[{}]", items.iter().map(describe_key).collect::<Vec<_>>().join(",")),
+    }
+}
+
+pub fn describe_value(value: &Value) -> String {
+    match value {
+        Value::Undefined => "undefined".to_string(),
+        Value::Null => "null".to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => format!("n{}", bits(*number)),
+        Value::String(text) => format!("s{}", quote(text)),
+        Value::Date(time) => format!("d{}", bits(*time)),
+        Value::Array(items) => format!("[{}]", items.iter().map(describe_value).collect::<Vec<_>>().join(",")),
+        Value::Object(properties) => {
+            let fields: Vec<String> = properties.iter().map(|(name, value)| format!("{}:{}", quote(name), describe_value(value))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+    }
+}
+
+fn describe_key_path(key_path: &KeyPath) -> String {
+    match key_path {
+        KeyPath::None => "null".to_string(),
+        KeyPath::String(path) => quote(path),
+        KeyPath::Array(paths) => format!("[{}]", paths.iter().map(|path| quote(path)).collect::<Vec<_>>().join(",")),
+    }
+}
+
+fn utf16_order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+pub fn record_line(store: &str, key: &Key, value: &Value) -> String {
+    format!("record {} {} {}", quote(store), describe_key(key), describe_value(value))
+}
+
+pub fn entry_line(store: &str, index: &str, key: &Key, primary_key: &Key) -> String {
+    format!("entry {} {} {} {}", quote(store), quote(index), describe_key(key), describe_key(primary_key))
+}
+
+pub fn idb_dump_store(store: &mut BackingStore) -> Vec<String> {
+    let mut names = store.database_names().expect("the Rust store lists the databases");
+    names.sort_by(|a, b| utf16_order(a, b));
+    let mut lines = Vec::new();
+    for name in names {
+        let database = store.database(&name).expect("the Rust store reads the metadata").expect("a listed database exists");
+        lines.push(format!("database {} version {}", quote(&name), database.version));
+        let mut object_stores: Vec<_> = database.object_stores.iter().collect();
+        object_stores.sort_by(|a, b| utf16_order(&a.name, &b.name));
+        for object_store in object_stores {
+            lines.push(format!(
+                "store {} keypath {} autoincrement {}",
+                quote(&object_store.name),
+                describe_key_path(&object_store.key_path),
+                u8::from(object_store.auto_increment)
+            ));
+            let mut indexes: Vec<_> = object_store.indexes.iter().collect();
+            indexes.sort_by(|a, b| utf16_order(&a.name, &b.name));
+            for index in &indexes {
+                lines.push(format!(
+                    "index {} {} keypath {} unique {} multientry {}",
+                    quote(&object_store.name),
+                    quote(&index.name),
+                    describe_key_path(&index.key_path),
+                    u8::from(index.unique),
+                    u8::from(index.multi_entry)
+                ));
+            }
+            for record in store.records(&database, &object_store.name).expect("the Rust store reads the records") {
+                lines.push(record_line(&object_store.name, &record.key, &record.value));
+            }
+            for index in &indexes {
+                for entry in store.index_entries(&database, &object_store.name, &index.name).expect("the Rust store reads the index") {
+                    lines.push(entry_line(&object_store.name, &index.name, &entry.key, &entry.primary_key));
+                }
+            }
+        }
+    }
+    lines
+}
+
+pub fn open_idb(profile: &Path) -> BackingStore {
+    BackingStore::open(&indexeddb_db(profile), IDB_ORIGIN).expect("the Rust store opens the profile's IndexedDB backing store")
+}
+
+pub fn idb_dump(profile: &Path) -> Vec<String> {
+    let mut store = open_idb(profile);
+    let lines = idb_dump_store(&mut store);
+    store.close().expect("the Rust store closes");
+    lines
+}
+
+pub fn idb_records(profile: &Path) -> BTreeMap<String, Vec<Record>> {
+    let mut store = open_idb(profile);
+    let database = store.database(IDB_DATABASE).expect("the metadata").expect("the witness database");
+    let mut records = BTreeMap::new();
+    for object_store in &database.object_stores {
+        records.insert(object_store.name.clone(), store.records(&database, &object_store.name).expect("the records"));
+    }
+    store.close().expect("the Rust store closes");
+    records
+}
+
+pub fn hydrogen_idb_profile(root: &Path) -> (PathBuf, Vec<String>) {
+    let (prepared, written) = IDB_FIXTURE.get_or_init(|| {
+        let profile = scratch("hydrogen-indexeddb");
+        let outcome = browser(root, "idb-write", &profile, None);
+        assert!(outcome.ok, "the frozen browser wrote IndexedDB records: {}", outcome.detail());
+        let written = outcome.idb_lines();
+        assert!(written.iter().any(|line| line.starts_with("record \"notes\" s\"n1\" ")), "the browser holds its notes: {written:#?}");
+        (profile, written)
+    });
+    let copy = scratch("case").join(format!("indexeddb-{}", FIXTURE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    copy_profile(prepared, &copy);
+    (copy, written.clone())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeySource {
+    Inline,
+    Generated,
+    Explicit,
+}
+
+#[derive(Clone, Debug)]
+pub enum IdbChange {
+    Put { store: &'static str, key: Key, source: KeySource, value: Value },
+    Add { store: &'static str, key: Key, source: KeySource, value: Value },
+    Delete { store: &'static str, key: Key },
+}
+
+fn text(value: &str) -> Value {
+    Value::String(value.to_string())
+}
+
+fn string_key(value: &str) -> Key {
+    Key::String(value.to_string())
+}
+
+fn note(id: &str, title: &str, slug: &str, tags: &[&str], body: Value) -> Value {
+    Value::Object(vec![
+        ("id".to_string(), text(id)),
+        ("title".to_string(), text(title)),
+        ("slug".to_string(), text(slug)),
+        ("tags".to_string(), Value::Array(tags.iter().map(|tag| text(tag)).collect())),
+        ("body".to_string(), body),
+    ])
+}
+
+pub fn idb_changes() -> Vec<IdbChange> {
+    vec![
+        IdbChange::Put {
+            store: "notes",
+            key: string_key("n1"),
+            source: KeySource::Inline,
+            value: note("n1", "gamma", "first", &["green"], text("manganese rewrote n1")),
+        },
+        IdbChange::Delete { store: "notes", key: string_key("n2") },
+        IdbChange::Add {
+            store: "notes",
+            key: string_key("n4"),
+            source: KeySource::Inline,
+            value: note("n4", "delta λ", "fourth", &["blue", "blue", "violet"], Value::Object(vec![("rich".to_string(), Value::Array(vec![Value::Number(1.0), Value::Number(2.5)]))])),
+        },
+        IdbChange::Put {
+            store: "mixed",
+            key: Key::Number(3.0),
+            source: KeySource::Explicit,
+            value: Value::Object(vec![("replaced".to_string(), text("manganese")), ("at".to_string(), Value::Date(1_800_000_000_000.0))]),
+        },
+        IdbChange::Delete { store: "mixed", key: Key::Date(86_400_000.0) },
+        IdbChange::Add { store: "mixed", key: string_key("manganese-λ"), source: KeySource::Explicit, value: text("Rust wrote λ here") },
+        IdbChange::Add {
+            store: "mixed",
+            key: Key::Array(vec![Key::Number(2.0), string_key("b")]),
+            source: KeySource::Explicit,
+            value: Value::Array(vec![Value::Bool(true), Value::Bool(false), Value::Undefined]),
+        },
+        IdbChange::Add { store: "mixed", key: Key::Number(-100.0), source: KeySource::Explicit, value: Value::Number(-0.0) },
+        IdbChange::Add { store: "mixed", key: Key::Binary(vec![0xff, 0x00]), source: KeySource::Explicit, value: Value::Date(0.0) },
+        IdbChange::Add { store: "counter", key: Key::Number(3.0), source: KeySource::Generated, value: text("rust generated") },
+        IdbChange::Add {
+            store: "counter",
+            key: Key::Number(10.0),
+            source: KeySource::Explicit,
+            value: Value::Object(vec![("rust".to_string(), Value::Number(10.0))]),
+        },
+    ]
+}
+
+pub fn apply_idb_change(records: &mut BTreeMap<String, Vec<Record>>, change: &IdbChange) {
+    let (store, key, value) = match change {
+        IdbChange::Put { store, key, value, .. } | IdbChange::Add { store, key, value, .. } => (store, key, Some(value)),
+        IdbChange::Delete { store, key } => (store, key, None),
+    };
+    let rows = records.get_mut(*store).unwrap_or_else(|| panic!("the model has {store}"));
+    let position = rows.iter().position(|record| record.key.compare(key) != std::cmp::Ordering::Less);
+    let matches = position.is_some_and(|position| rows[position].key.compare(key) == std::cmp::Ordering::Equal);
+    match (value, matches) {
+        (Some(value), true) => rows[position.expect("a matching position")].value = value.clone(),
+        (Some(value), false) => rows.insert(position.unwrap_or(rows.len()), Record { key: key.clone(), value: value.clone() }),
+        (None, true) => {
+            rows.remove(position.expect("a matching position"));
+        }
+        (None, false) => panic!("the model deletes a record that exists: {key:?}"),
+    }
+}
+
+pub fn change_idb(profile: &Path) -> Vec<String> {
+    let mut store = open_idb(profile);
+    let database = store.database(IDB_DATABASE).expect("the metadata").expect("the witness database");
+    let mut transaction = store.transaction(&database);
+    for change in idb_changes() {
+        match change {
+            IdbChange::Put { store, key, source, value } => {
+                let given = (source == KeySource::Explicit).then(|| key.clone());
+                assert_eq!(transaction.put(store, given, &value).expect("the put is queued"), key);
+            }
+            IdbChange::Add { store, key, source, value } => {
+                let given = (source == KeySource::Explicit).then(|| key.clone());
+                assert_eq!(transaction.add(store, given, &value).expect("the add is queued"), key);
+            }
+            IdbChange::Delete { store, key } => {
+                assert!(transaction.delete(store, &key).expect("the delete is queued"), "the record to delete exists");
+            }
+        }
+    }
+    transaction.commit().expect("the transaction commits");
+    let committed = idb_dump_store(&mut store);
+    store.compact().expect("the Rust store compacts its tables");
+    store.close().expect("the Rust store closes");
+    committed
+}
+
+pub fn active_log_bytes(profile: &Path) -> u64 {
+    fs::read_dir(indexeddb_db(profile))
+        .expect("the database directory")
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|extension| extension == "log"))
+        .map(|entry| entry.metadata().expect("a log size").len())
+        .sum()
+}
+
+pub fn largest_file_bytes(directory: &Path) -> u64 {
+    fs::read_dir(directory).expect("the database directory").flatten().map(|entry| entry.metadata().expect("a file size").len()).max().unwrap_or(0)
+}
+
+pub struct BytewiseImpostor;
+
+impl Cmp for BytewiseImpostor {
+    fn cmp(&self, a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+        a.cmp(b)
+    }
+
+    fn find_shortest_sep(&self, from: &[u8], _to: &[u8]) -> Vec<u8> {
+        from.to_vec()
+    }
+
+    fn find_short_succ(&self, key: &[u8]) -> Vec<u8> {
+        key.to_vec()
+    }
+
+    fn id(&self) -> &'static str {
+        profile_indexeddb::COMPARATOR_NAME
+    }
+}
+
+pub fn rebuild_idb_tables(profile: &Path, comparator: Comparator) {
+    let path = indexeddb_db(profile);
+    let options = profile_indexeddb::leveldb_options();
+    let mut entries = Vec::new();
+    {
+        let mut db = leveldb::open_db(&path, &options).expect("the IndexedDB LevelDB opens");
+        let mut iter = db.new_iter_with_options(ReadOptions { verify_checksums: true, fill_cache: true }).expect("an iterator");
+        iter.seek_to_first();
+        while iter.valid() {
+            let (key, value) = iter.current().expect("a valid iterator entry");
+            entries.push((key.to_vec(), value.to_vec()));
+            iter.advance();
+        }
+        assert!(iter.status().is_ok(), "the iterator reads cleanly");
+        db.close().expect("the database closes");
+    }
+    leveldb::destroy_db(&path, &options).expect("the old database is destroyed");
+    let rebuilt = ChromiumOptions { create_if_missing: true, comparator, ..options };
+    let mut db = leveldb::open_db(&path, &rebuilt).expect("the rebuilt database is created");
+    let mut batch = WriteBatch::default();
+    for (key, value) in &entries {
+        batch.put(key, value);
+    }
+    db.write(batch, true).expect("every entry is written");
+    db.compact_key_range(None, None).expect("the entries are compacted into a table");
+    db.close().expect("the rebuilt database closes");
+}
+
+pub fn raw_idb_put(profile: &Path, store_name: &str, encoded_key: &[u8], bits: &[u8]) {
+    let (database_id, store_id) = {
+        let mut store = open_idb(profile);
+        let database = store.database(IDB_DATABASE).expect("the metadata").expect("the witness database");
+        let store_id = database.object_store(store_name).expect("the object store").id;
+        store.close().expect("the Rust store closes");
+        (database.id, store_id)
+    };
+    let mut db = leveldb::open_db(&indexeddb_db(profile), &profile_indexeddb::leveldb_options()).expect("the IndexedDB LevelDB opens");
+    let last_version_key = coding::object_store_metadata_key(database_id, store_id, ObjectStoreMetadataType::LastVersion as u8);
+    let stored = db.get(&last_version_key).expect("a read").expect("the store's last version").to_vec();
+    let version = coding::decode_int(&mut stored.as_slice()).expect("an Int") + 1;
+    let mut int = Vec::new();
+    coding::encode_int(version, &mut int);
+    let mut row = Vec::new();
+    coding::encode_var_int(version, &mut row);
+    row.extend_from_slice(bits);
+    let mut batch = WriteBatch::default();
+    batch.put(&last_version_key, &int);
+    batch.put(&coding::object_store_data_key(database_id, store_id, encoded_key), &row);
+    batch.put(&coding::exists_entry_key(database_id, store_id, encoded_key), &int);
+    db.write(batch, true).expect("a synchronous raw write");
+    db.flush_background_work();
+    db.close().expect("the database closes");
+}
+
+pub fn little_endian_string_key(text: &str) -> Vec<u8> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut encoded = vec![1];
+    coding::encode_var_int(units.len() as i64, &mut encoded);
+    for unit in units {
+        encoded.extend_from_slice(&unit.to_le_bytes());
+    }
+    encoded
+}
+
+pub fn big_endian_two_byte_value(text: &str) -> Vec<u8> {
+    let units = text.encode_utf16().count();
+    assert!(text.chars().any(|character| (character as u32) > 0xff), "the control value is a two-byte string");
+    let mut bits = Value::String(text.to_string()).encode().expect("the control value encodes");
+    let start = bits.len() - 2 * units;
+    for pair in bits[start..].as_chunks_mut::<2>().0 {
+        pair.swap(0, 1);
+    }
+    bits
 }

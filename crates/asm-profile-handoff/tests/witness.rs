@@ -12,6 +12,13 @@ use asm_profile_handoff::{
     truncate_active_log, write, write_raw,
 };
 use profile_cookies::{CanonicalCookie, ChromeTime, CookieCrypto, LoadProblem, RowProblem, SessionCookies, SourceType, StoredRow};
+use asm_profile_handoff::{
+    BytewiseImpostor, INTERRUPTED_IDB_DELETE, active_log_bytes, apply_idb_change, change_idb, describe_value, entry_line, hydrogen_idb_profile,
+    idb_changes, idb_dump, idb_records, largest_file_bytes, little_endian_string_key, raw_idb_put, rebuild_idb_tables, record_line,
+    big_endian_two_byte_value,
+};
+use leveldb::{ChromiumOptions, Comparator};
+use profile_indexeddb::{DataFormatVersion, IdbComparator, Key, Value, coding};
 const INCOMPATIBLE: &str = "manganese-incompatible";
 
 fn changed(profile: &std::path::Path) {
@@ -258,4 +265,188 @@ fn cookie_negative_control_unix_epoch_expiry_breaks_the_browser_reopen() {
     let accepted = browser(&root, "cookie-read", &compatible, None);
     assert!(accepted.ok && accepted.cookie_lines().contains(&cookie_line(&cookie)), "the Windows-epoch encoding of the same cookie is observed: {}", accepted.detail());
     println!("negative control: the browser expired the Unix-epoch cookie");
+}
+
+fn assert_same_lines(observed: &[String], expected: &[String], what: &str) {
+    if observed != expected {
+        let missing: Vec<&String> = expected.iter().filter(|line| !observed.contains(line)).collect();
+        let unexpected: Vec<&String> = observed.iter().filter(|line| !expected.contains(line)).collect();
+        panic!("{what}: missing {missing:#?} unexpected {unexpected:#?} observed {observed:#?}");
+    }
+}
+
+fn record_lines(records: &std::collections::BTreeMap<String, Vec<profile_indexeddb::Record>>) -> Vec<String> {
+    records.iter().flat_map(|(store, rows)| rows.iter().map(move |row| record_line(store, &row.key, &row.value))).collect()
+}
+
+#[test]
+fn idb_step1_frozen_browser_writes_records_the_rust_store_reads() {
+    let (profile, written) = hydrogen_idb_profile(&repo_root());
+    let bytewise = sibling(&profile, "bytewise");
+    let refused = leveldb::open_db(&indexeddb_db(&bytewise), &ChromiumOptions::default());
+    assert!(refused.is_err(), "the browser's backing store is not ordered by LevelDB's bytewise comparator");
+    let mut raw = leveldb::open_db(&indexeddb_db(&profile), &profile_indexeddb::leveldb_options()).expect("the idb_cmp1 comparator opens it");
+    let schema = raw.get(&coding::schema_version_key()).expect("a read").expect("a schema version").to_vec();
+    let data = raw.get(&coding::data_version_key()).expect("a read").expect("a data version").to_vec();
+    raw.close().expect("the database closes");
+    assert_eq!(schema, vec![5], "the browser writes backing store schema 5");
+    let data = coding::decode_int(&mut data.as_slice()).and_then(DataFormatVersion::decode);
+    assert_eq!(data, Some(DataFormatVersion::CURRENT), "the browser's values use V8 format 16 inside Blink format 21");
+    let dump = idb_dump(&profile);
+    assert_same_lines(&dump, &written, "Rust reads the browser's databases, stores, indexes, records and index entries in the browser's order");
+    println!("idb step 1: Rust read {} lines that equal the frozen browser's own IndexedDB view", dump.len());
+}
+
+#[test]
+fn idb_step2_rust_changes_records_flushes_and_reopens_them() {
+    let (profile, _) = hydrogen_idb_profile(&repo_root());
+    let mut expected = idb_records(&profile);
+    for change in idb_changes() {
+        apply_idb_change(&mut expected, &change);
+    }
+    let committed = change_idb(&profile);
+    let tables = fs::read_dir(indexeddb_db(&profile)).expect("the database directory").flatten().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "ldb")).count();
+    assert!(tables > 0, "the compaction wrote the records into Rust-built tables");
+    let reopened = idb_dump(&profile);
+    assert_same_lines(&reopened, &committed, "the committed, compacted, closed and reopened store reads what the transaction committed");
+    assert_eq!(record_lines(&idb_records(&profile)), record_lines(&expected), "every put, add and delete landed, with keys in IndexedDB order");
+    for line in [
+        entry_line("notes", "by_title", &Key::String("alpha".into()), &Key::String("n3".into())),
+        entry_line("notes", "by_title", &Key::String("delta λ".into()), &Key::String("n4".into())),
+        entry_line("notes", "by_title", &Key::String("gamma".into()), &Key::String("n1".into())),
+        entry_line("notes", "by_slug", &Key::String("first".into()), &Key::String("n1".into())),
+        entry_line("notes", "by_tag", &Key::String("blue".into()), &Key::String("n4".into())),
+        entry_line("notes", "by_tag", &Key::String("green".into()), &Key::String("n1".into())),
+        entry_line("notes", "by_tag", &Key::String("violet".into()), &Key::String("n4".into())),
+    ] {
+        assert!(reopened.contains(&line), "the index holds {line}");
+    }
+    for stale in [
+        entry_line("notes", "by_title", &Key::String("alpha".into()), &Key::String("n1".into())),
+        entry_line("notes", "by_title", &Key::String("beta".into()), &Key::String("n2".into())),
+        entry_line("notes", "by_tag", &Key::String("blue".into()), &Key::String("n1".into())),
+        entry_line("notes", "by_tag", &Key::String("red".into()), &Key::String("n1".into())),
+    ] {
+        assert!(!reopened.contains(&stale), "the stale index row {stale} is not live");
+    }
+    assert_eq!(reopened.iter().filter(|line| line.starts_with("entry \"notes\" \"by_tag\" s\"blue\" s\"n4\"")).count(), 1, "a multi-entry index stores a repeated tag once");
+    println!("idb step 2: Rust committed {} changes, compacted {tables} tables and reopened {} lines", idb_changes().len(), reopened.len());
+}
+
+#[test]
+fn idb_step3_frozen_browser_reopens_the_rust_written_records() {
+    let root = repo_root();
+    let (profile, _) = hydrogen_idb_profile(&root);
+    let committed = change_idb(&profile);
+    let outcome = browser(&root, "idb-append", &profile, None);
+    assert!(outcome.ok, "the frozen browser reopened the profile: {}", outcome.detail());
+    assert_same_lines(&outcome.idb_lines(), &committed, "the frozen browser's cursors and indexes read exactly what Rust committed");
+    assert_eq!(outcome.generated_key().as_deref(), Some("n4026000000000000"), "the browser's key generator continues after Rust's explicit key 10");
+    let appended = record_line("counter", &Key::Number(11.0), &Value::String("hydrogen appended".into()));
+    let mut expected = committed.clone();
+    let last_counter = expected.iter().rposition(|line| line.starts_with("record \"counter\" ")).expect("counter records");
+    expected.insert(last_counter + 1, appended);
+    assert_same_lines(&idb_dump(&profile), &expected, "Rust reopens what the browser closed, the browser's own addition included");
+    println!("idb step 3: the frozen browser observed {} Rust-written lines and generated key 11", committed.len());
+}
+
+#[test]
+fn idb_step4_interrupted_commit_recovers_for_both_readers() {
+    let root = repo_root();
+    let (profile, _) = hydrogen_idb_profile(&root);
+    let committed = change_idb(&profile);
+    let directory = indexeddb_db(&profile);
+    let before = active_log_bytes(&profile);
+    let blocks = (largest_file_bytes(&directory) + 65_536) / 512 + 1;
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -f \"$1\" && exec \"$2\" \"$3\"")
+        .arg("sh")
+        .arg(blocks.to_string())
+        .arg(env!("CARGO_BIN_EXE_interrupted-idb-commit"))
+        .arg(&profile)
+        .status()
+        .expect("the interrupted writer starts");
+    assert_eq!(status.signal(), Some(SIGXFSZ), "the file size limit stopped the commit mid-write: {status:?}");
+    let after = active_log_bytes(&profile);
+    assert!(after > before + 4096, "the interrupted batch had partly reached the log: {before} then {after} bytes");
+    let rust_copy = sibling(&profile, "rust");
+    let recovered = idb_dump(&rust_copy);
+    assert_same_lines(&recovered, &committed, "Rust recovers exactly the committed state");
+    let kept = format!("record \"notes\" s\"{INTERRUPTED_IDB_DELETE}\" ");
+    assert!(recovered.iter().any(|line| line.starts_with(&kept)), "the interrupted delete did not take effect");
+    let outcome = browser(&root, "idb-read", &profile, None);
+    assert!(outcome.ok, "the frozen browser reopened the crash image: {}", outcome.detail());
+    assert_same_lines(&outcome.idb_lines(), &committed, "the frozen browser recovers exactly the committed state");
+    println!("idb step 4: both readers dropped a torn batch of {} log bytes and kept {} committed lines", after - before, committed.len());
+}
+
+#[test]
+fn idb_negative_control_bytewise_comparator_breaks_the_browser_reopen() {
+    let root = repo_root();
+    let (profile, _) = hydrogen_idb_profile(&root);
+    let committed = change_idb(&profile);
+    let compatible = sibling(&profile, "compatible");
+    rebuild_idb_tables(&profile, Comparator::Custom(|| Box::new(BytewiseImpostor)));
+    let outcome = browser(&root, "idb-read", &profile, None);
+    assert!(outcome.ok, "the frozen browser opened the bytewise rebuild and answered: {}", outcome.detail());
+    let observed = outcome.idb_lines();
+    assert_ne!(observed, committed, "tables ordered bytewise under the idb_cmp1 name must not read back as the committed state");
+    rebuild_idb_tables(&compatible, Comparator::Custom(|| Box::new(IdbComparator)));
+    let accepted = browser(&root, "idb-read", &compatible, None);
+    assert!(accepted.ok, "the frozen browser reopened the idb_cmp1 rebuild: {}", accepted.detail());
+    assert_same_lines(&accepted.idb_lines(), &committed, "the same rebuild ordered by idb_cmp1 is observed exactly");
+    let kept = observed.iter().filter(|line| committed.contains(line)).count();
+    let first_missing = committed.iter().find(|line| !observed.contains(line));
+    println!("negative control: the browser misread bytewise tables ({kept} of {} lines kept, first missing {first_missing:?})", committed.len());
+}
+
+const ENCODING_KEY: &str = "manganese-encoding";
+
+#[test]
+fn idb_negative_control_little_endian_string_key_breaks_the_browser_reopen() {
+    let root = repo_root();
+    let (profile, _) = hydrogen_idb_profile(&root);
+    let value = Value::String("encoding control".into());
+    let bits = value.encode().expect("the control value encodes");
+    let intended = record_line("mixed", &Key::String(ENCODING_KEY.into()), &value);
+    let compatible = sibling(&profile, "compatible");
+    raw_idb_put(&profile, "mixed", &little_endian_string_key(ENCODING_KEY), &bits);
+    let rust_view = idb_dump(&sibling(&profile, "rust"));
+    assert!(!rust_view.contains(&intended), "the Rust reader reads the little-endian bytes as another key");
+    let outcome = browser(&root, "idb-read", &profile, None);
+    assert!(outcome.ok, "{}", outcome.detail());
+    assert!(!outcome.idb_lines().contains(&intended), "a little-endian string key must not be observed as the intended key: {}", outcome.detail());
+    assert_same_lines(&outcome.idb_lines(), &rust_view, "the browser reads the stored key as the Rust reader does");
+    raw_idb_put(&compatible, "mixed", &Key::String(ENCODING_KEY.into()).encode(), &bits);
+    let accepted = browser(&root, "idb-read", &compatible, None);
+    assert!(accepted.ok && accepted.idb_lines().contains(&intended), "the big-endian encoding of the same key is observed: {}", accepted.detail());
+    assert_same_lines(&accepted.idb_lines(), &idb_dump(&compatible), "the browser and the Rust reader agree on the compatible record");
+    println!("negative control: the browser filed the little-endian record under another key");
+}
+
+const VALUE_KEY: &str = "manganese-value";
+const VALUE_TEXT: &str = "λ value control";
+
+#[test]
+fn idb_negative_control_big_endian_string_value_breaks_the_browser_reopen() {
+    let root = repo_root();
+    let (profile, _) = hydrogen_idb_profile(&root);
+    let key = Key::String(VALUE_KEY.into());
+    let value = Value::String(VALUE_TEXT.into());
+    let intended = record_line("mixed", &key, &value);
+    let compatible = sibling(&profile, "compatible");
+    raw_idb_put(&profile, "mixed", &key.encode(), &big_endian_two_byte_value(VALUE_TEXT));
+    let rust_view = idb_dump(&sibling(&profile, "rust"));
+    assert!(!rust_view.contains(&intended), "the Rust reader reads the big-endian code units as another string");
+    let outcome = browser(&root, "idb-read", &profile, None);
+    assert!(outcome.ok, "{}", outcome.detail());
+    assert!(!outcome.idb_lines().contains(&intended), "a big-endian two-byte string must not be observed as the intended value: {}", outcome.detail());
+    assert_same_lines(&outcome.idb_lines(), &rust_view, "the browser reads the stored value as the Rust reader does");
+    raw_idb_put(&compatible, "mixed", &key.encode(), &value.encode().expect("the control value encodes"));
+    let accepted = browser(&root, "idb-read", &compatible, None);
+    assert!(accepted.ok && accepted.idb_lines().contains(&intended), "the little-endian encoding of the same value is observed: {}", accepted.detail());
+    assert_same_lines(&accepted.idb_lines(), &idb_dump(&compatible), "the browser and the Rust reader agree on the compatible record");
+    let observed = outcome.idb_lines().into_iter().find(|line| line.starts_with(&format!("record \"mixed\" s\"{VALUE_KEY}\" ")));
+    println!("negative control: the browser read {} as {observed:?}", describe_value(&value));
 }
