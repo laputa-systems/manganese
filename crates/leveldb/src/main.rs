@@ -1,5 +1,5 @@
 use leveldb::engine::{LdbIterator, LogReader, ReadOptions, Snapshot, Table, WriteBatch, DB};
-use leveldb::{ChromiumOptions, Compression, code, destroy_db, open_db, rebuild_path, repair_db, rewrite_db};
+use leveldb::{ChromiumOptions, Comparator, Compression, code, destroy_db, open_db, rebuild_path, repair_db, rewrite_db};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -215,6 +215,7 @@ fn record(data: &[u8], root: &Path) -> Result<Vec<u8>, Failure> {
         error_if_exists: flags & 32 != 0,
         write_buffer_size: input.int()? as usize,
         max_open_files: input.int()? as usize,
+        comparator: Comparator::Bytewise,
     };
     let path = root.join("db");
     let rebuild = rebuild_path(&path);
