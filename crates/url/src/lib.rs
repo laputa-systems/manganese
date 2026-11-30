@@ -60,18 +60,30 @@ pub fn registrable_domain(host: &str, policy: RegistryPolicy) -> Option<&str> {
 }
 
 /// The registrable domain of `host` under `policy`, or an empty string when it has none.
+///
+/// # Panics
+///
+/// Panics if the embedded public suffix list does not parse.
 #[must_use]
 pub fn domain_and_registry(host: &str, policy: RegistryPolicy) -> &str {
     registrable_domain(host, policy).unwrap_or("")
 }
 
 /// The registrable domain of `host` under [`RegistryPolicy::IncludePrivate`], or an empty string when it has none.
+///
+/// # Panics
+///
+/// Panics if the embedded public suffix list does not parse.
 #[must_use]
 pub fn private_domain_and_registry(host: &str) -> &str {
     domain_and_registry(host, RegistryPolicy::IncludePrivate)
 }
 
 /// Whether two hosts share a registrable domain under `policy`, falling back to the hosts themselves when one has none.
+///
+/// # Panics
+///
+/// Panics if the embedded public suffix list does not parse.
 #[must_use]
 pub fn same_domain_or_host(first: &str, second: &str, policy: RegistryPolicy) -> bool {
     let first = registrable_domain(first, policy).unwrap_or(first);

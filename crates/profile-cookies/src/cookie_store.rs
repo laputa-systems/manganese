@@ -50,6 +50,7 @@ pub struct StoreConfig {
 }
 
 impl StoreConfig {
+    /// A configuration that groups hosts by the URL library's registrable domains.
     pub fn new(session_cookies: SessionCookies, crypto: Option<CookieCrypto>) -> Self {
         Self { session_cookies, crypto, registrable_domain: manganese_url::private_domain_and_registry }
     }
