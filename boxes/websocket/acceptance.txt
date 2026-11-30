@@ -1,18 +1,18 @@
 version 2
 box websocket
-revision 217c2636f00057046bfadf647665c08f3297cf59
+revision f47d51ebb4a3568192323af9dd7893798cf9f721
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:f4e46f6adc9ede0d5d46bb48ecbd0691d3cfab1201ba52bd0e3f35af959a9944
 corpus sha256:edde10eefad040655a167befbcd4125fbfbf27a3cbde0487259326eca6a71fad seen 241 holdout 274
 oracle .work/tmp/websocket/oracle sha256:f96768dfadcfc37b94bb3f294bcb11e1791d66627fe45289af86ad69938842e0
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/websocket sha256:6863637b070e7a82e3d7986291ce3574dd5d043f5ba8c012a4fb797bc8ba45da
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/websocket sha256:9b5f3ee11351d952c6c1fbd5971c00403daab2d93566b9e08cfa4c6ea07a9e21
 dependencies cargo-lock sha256:8ff298de97b5ad1aa37f0770ce70bca229fb166ed8109fefcb852d1f4a9ed490 tree sha256:ce46ac9ebbbed0422733cbfe700939dae8b2e5c994cb84263488f73db96cd987
-snapshot vendor/smolith tree 5072e3aa1419081eeef75e47f041b83617fe336f
+snapshot vendor/smolith tree d8058a477a645a47beeffdf695e7503ce79d5fc2
 run seen exit 0 items 241 241
 run holdout exit 0 items 274 274
-run fuzz exit 0 seed 1796077543639379862 requested 20000 completed 20000
+run fuzz exit 0 seed 1796077635448437174 requested 20000 completed 20000
 run anchor make websocket-anchor exit 0
 level source-harness met
 level frozen-browser met: make websocket-anchor
