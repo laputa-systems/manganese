@@ -1958,6 +1958,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "profile-cookies"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "sha2 0.10.9",
+ "turso_core",
+ "turso_parser",
+ "turso_sqlite",
+]
+
+[[package]]
 name = "prost"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
