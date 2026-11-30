@@ -29,19 +29,24 @@ polling = { package = "laputa-polling", version = "0.3.0", path = "crates/pollin
 smol = { package = "laputa-smol", version = "0.3.0", path = "crates/smol" }
 
 futures-channel = "0.3.34"
+bytes = "1.12.1"
 futures-core = { version = "0.3.31", default-features = false }
 futures-io = { version = "0.3.34", default-features = false }
 futures-sink = { version = "0.3", default-features = false }
 futures-rustls = { version = "0.26.0", default-features = false, features = ["tls12"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std"] }
+base64 = "0.23"
 http = "1.5.0"
 http-body = "1.1.0"
+pin-project-lite = "0.2"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = { version = "0.4.0", default-features = false }
 rustls-webpki = { version = "0.103.16", default-features = false }
 h12tiny-core = { version = "0.9.0", path = "crates/h12tiny-core", default-features = false }
 h12tiny-client = { version = "0.9.0", path = "crates/h12tiny-client", default-features = false }
 h12tiny-client-normalize = { version = "0.9.0", path = "crates/h12tiny-client-normalize" }
+h12tiny-server = { version = "0.9.0", path = "crates/h12tiny-server", default-features = false }
+h12tiny-util = { version = "0.9.0", path = "crates/h12tiny-util", default-features = false }
 h12tiny-tls-system = { version = "0.9.0" }
 h2 = { package = "laputa-h2-futures-lite", version = "=0.4.20-beta.2", path = "crates/laputa-h2-futures-lite", default-features = false }
 hyper = { package = "laputa-hyper-futures-lite", version = "=1.12.0-beta.1", path = "crates/laputa-hyper-futures-lite", default-features = false }
