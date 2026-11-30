@@ -12,8 +12,6 @@ name = "websocket"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.23"
 fastwebsockets = { package = "laputa-fastwebsockets-futures-lite", path = "../../vendor/smolith/crates/laputa-fastwebsockets-futures-lite" }
 futures-lite = { package = "laputa-futures-lite", path = "../../vendor/smolith/crates/futures-lite", features = ["std"] }
-getrandom = { version = "0.4", features = ["std"] }
-sha1 = "0.11"
+h12tiny-web = { path = "../../vendor/smolith/crates/h12tiny-web", features = ["websocket-client"] }

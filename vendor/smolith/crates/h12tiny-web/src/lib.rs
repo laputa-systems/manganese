@@ -51,7 +51,11 @@ use sha1::{Digest as _, Sha1};
 #[cfg(feature = "websocket-client")]
 mod websocket_client;
 #[cfg(feature = "websocket-client")]
-pub use websocket_client::{connect_websocket, WebSocketConnectError};
+pub use websocket_client::{
+    connect_websocket, connect_websocket_with, WebSocketClientConnection, WebSocketClientHandshake,
+    WebSocketClientReader, WebSocketClientRequest, WebSocketClientWriter, WebSocketConnectError,
+    WebSocketHandshakeOutcome,
+};
 
 /// The request body accepted by handlers after the router erases the
 /// transport's concrete body type.
@@ -2532,8 +2536,8 @@ pub type WebSocketReader =
 
 /// The writer half of an upgraded WebSocket connection, in either role.
 ///
-/// A connection from [`WebSocketUpgrade`] writes unmasked server frames; one
-/// from `connect_websocket` masks every client frame.
+/// A server upgrade writes unmasked server frames; a client connection from
+/// `connect_websocket` masks every client frame.
 #[cfg(any(feature = "websocket", feature = "websocket-client"))]
 pub type WebSocketWriter =
     WebSocketWrite<futures_lite::io::WriteHalf<HyperIo<hyper::upgrade::Upgraded>>>;

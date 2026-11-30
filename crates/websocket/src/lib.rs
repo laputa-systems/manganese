@@ -8,8 +8,8 @@
 //!
 //! [`execute`] is the box adapter: it decodes one MGB1 record, opens the
 //! channel over a scripted caller-dialed stream, and returns the canonical
-//! transcript. [`decode`] reads the record layout and [`accept_key`] is the RFC
-//! 6455 accept relationship the handshake checks.
+//! transcript. [`decode`] reads the record layout; the opening handshake and
+//! its response validation come from `h12tiny_web::WebSocketClientHandshake`.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -18,16 +18,13 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use fastwebsockets::{Frame, OpCode, Payload, Role, WebSocketRead, WebSocketWrite, after_handshake_split};
 use futures_lite::io::{AsyncRead, AsyncWrite};
-use sha1::{Digest, Sha1};
+use h12tiny_web::{WebSocketClientHandshake, WebSocketConnectError};
 
 pub const APPLIANCE_USER_AGENT: &str = "Manganese/1.0";
 pub const ACCEPT_PLACEHOLDER: &[u8] = b"@ACCEPT@";
 const MAX_SEGMENT: usize = 16384;
-const HANDSHAKE_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum End {
@@ -147,34 +144,6 @@ pub fn decode(input: &[u8]) -> Option<Record> {
     Some(Record { url, origin, user_agent, accept_language, subprotocols, headers, segments, end, actions, backpressure: backpressure == 1 })
 }
 
-/// Computes `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
-///
-/// # Examples
-///
-/// ```
-/// assert_eq!(
-///     websocket::accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
-///     "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-/// );
-/// ```
-pub fn accept_key(key: &str) -> String {
-    let mut digest = Sha1::new();
-    digest.update(key.as_bytes());
-    digest.update(HANDSHAKE_GUID);
-    STANDARD.encode(digest.finalize())
-}
-
-/// Builds a 16-byte random `Sec-WebSocket-Key`.
-///
-/// # Errors
-///
-/// Returns the operating system random source's error when it cannot fill the nonce.
-pub fn generate_key() -> Result<String, getrandom::Error> {
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce)?;
-    Ok(STANDARD.encode(nonce))
-}
-
 struct Target {
     host: String,
     target: String,
@@ -226,299 +195,6 @@ fn is_loopback(host: &str) -> bool {
     }
 }
 
-fn header_block(record: &Record, target: &Target, key: &str) -> Vec<u8> {
-    let mut head = String::new();
-    let _ = write!(head, "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nPragma: no-cache\r\nCache-Control: no-cache\r\n", target.target, target.host);
-    for (name, value) in &record.headers {
-        let _ = write!(head, "{}: {}\r\n", String::from_utf8_lossy(name), String::from_utf8_lossy(value));
-    }
-    let encoding = if is_loopback(target.host.split(':').next().unwrap_or("")) { "gzip, deflate, br, zstd" } else { "gzip, deflate" };
-    let _ = write!(
-        head,
-        "Upgrade: websocket\r\nOrigin: {}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {}\r\nAccept-Encoding: {encoding}\r\n",
-        String::from_utf8_lossy(&record.origin),
-        String::from_utf8_lossy(&record.user_agent)
-    );
-    if !record.accept_language.is_empty() {
-        let _ = write!(head, "Accept-Language: {}\r\n", String::from_utf8_lossy(&record.accept_language));
-    }
-    let _ = write!(head, "Sec-WebSocket-Key: {key}\r\n");
-    head.push_str("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n");
-    if !record.subprotocols.is_empty() {
-        let joined = record.subprotocols.iter().map(|value| String::from_utf8_lossy(value)).collect::<Vec<_>>().join(", ");
-        let _ = write!(head, "Sec-WebSocket-Protocol: {joined}\r\n");
-    }
-    head.push_str("\r\n");
-    head.into_bytes()
-}
-
-struct Response {
-    status: u16,
-    headers: Vec<(String, String)>,
-}
-
-impl Response {
-    fn values(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.headers.iter().filter(move |(header, _)| header == name).map(|(_, value)| value.as_str())
-    }
-
-    fn single(&self, name: &str) -> Result<&str, ()> {
-        let mut values = self.values(name);
-        let Some(value) = values.next() else { return Err(()) };
-        if values.next().is_some() {
-            return Err(());
-        }
-        Ok(value)
-    }
-
-    fn has_token(&self, name: &str, token: &str) -> bool {
-        self.values(name).flat_map(|value| value.split(',')).any(|value| value.trim().eq_ignore_ascii_case(token))
-    }
-}
-
-enum HeadFailure {
-    Empty,
-    Reset,
-    ClosedCode(u16),
-    Pending,
-    Invalid,
-}
-
-fn parse_head(data: &[u8], end: End) -> Result<(Response, usize), HeadFailure> {
-    let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return Err(match (data.is_empty(), end) {
-            (_, End::Hang) => HeadFailure::Pending,
-            (true, End::Close) => HeadFailure::Empty,
-            (true, End::Reset) => HeadFailure::Reset,
-            (false, End::Reset) => HeadFailure::Reset,
-            (false, End::Close) => HeadFailure::ClosedCode(503),
-        });
-    };
-    let mut lines = data[..position].split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
-    let status_line = lines.next().ok_or(HeadFailure::Invalid)?;
-    let status_text = String::from_utf8_lossy(status_line);
-    let mut parts = status_text.split_whitespace();
-    let version = parts.next().ok_or(HeadFailure::Invalid)?;
-    if !version.starts_with("HTTP/") {
-        return Err(HeadFailure::Invalid);
-    }
-    let status = parts.next().ok_or(HeadFailure::Invalid)?.parse::<u16>().map_err(|_| HeadFailure::Invalid)?;
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
-        if line.starts_with(b" ") || line.starts_with(b"\t") {
-            if let Some((_, value)) = headers.last_mut() {
-                value.push(' ');
-                value.push_str(String::from_utf8_lossy(line).trim());
-            }
-            continue;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let Some(colon) = line.iter().position(|byte| *byte == b':') else { return Err(HeadFailure::Invalid) };
-        let name = String::from_utf8_lossy(&line[..colon]).trim().to_ascii_lowercase();
-        let value = String::from_utf8_lossy(&line[colon + 1..]).trim().to_owned();
-        headers.push((name, value));
-    }
-    Ok((Response { status, headers }, position + 4))
-}
-
-type Extension = (String, Vec<(String, Option<String>)>);
-
-fn parse_extension_header(value: &str) -> Option<Vec<Extension>> {
-    let bytes = value.as_bytes();
-    let mut position = 0;
-    let mut extensions = Vec::new();
-    loop {
-        while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
-            position += 1;
-        }
-        if position == bytes.len() {
-            break;
-        }
-        let start = position;
-        while position < bytes.len() && (bytes[position].is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&bytes[position])) {
-            position += 1;
-        }
-        if position == start {
-            return None;
-        }
-        let name = String::from_utf8_lossy(&bytes[start..position]).into_owned();
-        let mut parameters = Vec::new();
-        loop {
-            while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
-                position += 1;
-            }
-            if position == bytes.len() || bytes[position] != b';' {
-                break;
-            }
-            position += 1;
-            while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
-                position += 1;
-            }
-            let start = position;
-            while position < bytes.len() && (bytes[position].is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&bytes[position])) {
-                position += 1;
-            }
-            if position == start {
-                return None;
-            }
-            let parameter = String::from_utf8_lossy(&bytes[start..position]).into_owned();
-            while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
-                position += 1;
-            }
-            let mut parsed_value = None;
-            if position < bytes.len() && bytes[position] == b'=' {
-                position += 1;
-                while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
-                    position += 1;
-                }
-                let quoted = position < bytes.len() && bytes[position] == b'"';
-                if quoted {
-                    position += 1;
-                    let mut out = Vec::new();
-                    loop {
-                        match *bytes.get(position)? {
-                            b'"' => {
-                                position += 1;
-                                break;
-                            }
-                            b'\\' => {
-                                out.push(*bytes.get(position + 1)?);
-                                position += 2;
-                            }
-                            byte => {
-                                out.push(byte);
-                                position += 1;
-                            }
-                        }
-                    }
-                    parsed_value = Some(String::from_utf8_lossy(&out).into_owned());
-                } else {
-                    let start = position;
-                    while position < bytes.len() && !matches!(bytes[position], b' ' | b'\t' | b';' | b',') {
-                        position += 1;
-                    }
-                    parsed_value = Some(String::from_utf8_lossy(&bytes[start..position]).into_owned());
-                }
-            }
-            parameters.push((parameter, parsed_value));
-        }
-        extensions.push((name, parameters));
-        while position < bytes.len() && matches!(bytes[position], b' ' | b'\t') {
-            position += 1;
-        }
-        if position < bytes.len() && bytes[position] == b',' {
-            position += 1;
-            continue;
-        }
-        break;
-    }
-    Some(extensions)
-}
-
-fn window_bits(value: &str) -> Option<u8> {
-    let bits = value.parse::<u8>().ok()?;
-    (8..=15).contains(&bits).then_some(bits)
-}
-
-fn validate_extensions(response: &Response) -> Result<bool, ()> {
-    let mut seen = false;
-    for value in response.values("sec-websocket-extensions") {
-        let extensions = parse_extension_header(value).ok_or(())?;
-        if extensions.is_empty() {
-            return Err(());
-        }
-        for (name, parameters) in extensions {
-            if name != "permessage-deflate" || seen {
-                return Err(());
-            }
-            seen = true;
-            let mut server_no_context = false;
-            let mut client_no_context = false;
-            let mut server_bits = false;
-            let mut client_bits = false;
-            for (parameter, value) in parameters {
-                match parameter.as_str() {
-                    "server_no_context_takeover" => {
-                        if server_no_context || value.is_some() {
-                            return Err(());
-                        }
-                        server_no_context = true;
-                    }
-                    "client_no_context_takeover" => {
-                        if client_no_context || value.is_some() {
-                            return Err(());
-                        }
-                        client_no_context = true;
-                    }
-                    "server_max_window_bits" => {
-                        if server_bits || value.as_deref().and_then(window_bits).is_none() {
-                            return Err(());
-                        }
-                        server_bits = true;
-                    }
-                    "client_max_window_bits" => {
-                        if client_bits || value.as_deref().and_then(window_bits).is_none() {
-                            return Err(());
-                        }
-                        client_bits = true;
-                    }
-                    _ => return Err(()),
-                }
-            }
-        }
-    }
-    Ok(seen)
-}
-
-enum Handshake {
-    Connected { subprotocol: String, extensions: String },
-    Failed { net_error: &'static str, response_code: Option<u16> },
-}
-
-fn validate(response: &Response, key: &str, requested: &[Vec<u8>]) -> Handshake {
-    if response.status != 101 {
-        return match response.status {
-            401 => Handshake::Failed { net_error: "OK", response_code: Some(401) },
-            407 => Handshake::Failed { net_error: "ERR_UNEXPECTED_PROXY_AUTH", response_code: None },
-            status => Handshake::Failed { net_error: "ERR_FAILED", response_code: Some(status) },
-        };
-    }
-    let fail = |response_code| Handshake::Failed { net_error: "ERR_FAILED", response_code };
-    let Ok(upgrade) = response.single("upgrade") else { return fail(None) };
-    if !upgrade.eq_ignore_ascii_case("websocket") {
-        return fail(None);
-    }
-    let Ok(accept) = response.single("sec-websocket-accept") else { return fail(None) };
-    if accept != accept_key(key) {
-        return fail(None);
-    }
-    if !response.has_token("connection", "upgrade") {
-        return fail(None);
-    }
-    let subprotocol = match response.values("sec-websocket-protocol").collect::<Vec<_>>().as_slice() {
-        [] => {
-            if !requested.is_empty() {
-                return fail(None);
-            }
-            String::new()
-        }
-        [value] => {
-            if requested.is_empty() || !requested.iter().any(|requested| requested.as_slice() == value.as_bytes()) {
-                return fail(None);
-            }
-            (*value).to_owned()
-        }
-        _ => return fail(None),
-    };
-    let extensions = response.values("sec-websocket-extensions").collect::<Vec<_>>().join(", ");
-    if validate_extensions(response).is_err() {
-        return fail(None);
-    }
-    Handshake::Connected { subprotocol, extensions }
-}
-
 struct ReadState {
     data: Vec<u8>,
     position: usize,
@@ -559,6 +235,29 @@ impl AsyncWrite for TunnelWrite {
     }
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+struct TunnelIo {
+    read: TunnelRead,
+    write: TunnelWrite,
+}
+
+impl AsyncRead for TunnelIo {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TunnelIo {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().write).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_flush(cx)
+    }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_close(cx)
     }
 }
 
@@ -940,12 +639,29 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
     if record.origin != b"null" && !record.origin.starts_with(b"http://") && !record.origin.starts_with(b"https://") {
         return b"invalid origin\n".to_vec();
     }
-    let key = match generate_key() {
-        Ok(key) => key,
+    let encoding = if is_loopback(target.host.split(':').next().unwrap_or("")) { "gzip, deflate, br, zstd" } else { "gzip, deflate" };
+    let mut handshake = WebSocketClientHandshake::new(target.host.clone(), target.target.clone())
+        .origin(String::from_utf8_lossy(&record.origin))
+        .user_agent(String::from_utf8_lossy(&record.user_agent))
+        .accept_encoding(encoding)
+        .header("Pragma", "no-cache")
+        .header("Cache-Control", "no-cache")
+        .extension_offer("permessage-deflate; client_max_window_bits");
+    if !record.accept_language.is_empty() {
+        handshake = handshake.accept_language(String::from_utf8_lossy(&record.accept_language));
+    }
+    for (name, value) in &record.headers {
+        handshake = handshake.header(String::from_utf8_lossy(name), String::from_utf8_lossy(value));
+    }
+    for subprotocol in &record.subprotocols {
+        handshake = handshake.subprotocol(String::from_utf8_lossy(subprotocol));
+    }
+    let prepared = match handshake.prepare() {
+        Ok(prepared) => prepared,
         Err(_) => return b"invalid record\n".to_vec(),
     };
-    let head = header_block(&record, &target, &key);
-    let accept = accept_key(&key);
+    let head = prepared.head().to_vec();
+    let accept = prepared.accept().to_owned();
     let mut server = Vec::new();
     let mut segment_ends = Vec::new();
     for segment in &record.segments {
@@ -974,16 +690,34 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
             position = end;
         }
     }
+    let handshake_state = Rc::new(RefCell::new(ReadState { data: server.clone(), position: 0, end: record.end }));
+    let handshake_io = TunnelIo {
+        read: TunnelRead { state: handshake_state },
+        write: TunnelWrite(Rc::new(RefCell::new(Vec::new()))),
+    };
     let mut out = Out { bytes: Vec::new() };
-    let (response, consumed) = match parse_head(&server, record.end) {
-        Ok(value) => value,
-        Err(failure) => {
-            match failure {
-                HeadFailure::Pending => {}
-                HeadFailure::Empty => out.line("fail ERR_EMPTY_RESPONSE -"),
-                HeadFailure::Reset => out.line("fail ERR_CONNECTION_RESET -"),
-                HeadFailure::ClosedCode(code) => out.line(&format!("fail ERR_CONNECTION_CLOSED {code}")),
-                HeadFailure::Invalid => out.line("fail ERR_FAILED -"),
+    let consumed = match futures_lite::future::block_on(prepared.connect(handshake_io)) {
+        Ok((_connection, outcome)) => {
+            out.line("connected 101");
+            out.hexblock("subprotocol", outcome.subprotocol().unwrap_or("").as_bytes());
+            out.hexblock("extensions", outcome.extensions().as_bytes());
+            outcome.response_head_len()
+        }
+        Err(error) => {
+            let line = match error {
+                WebSocketConnectError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+                WebSocketConnectError::EmptyResponse => Some("fail ERR_EMPTY_RESPONSE -".to_owned()),
+                WebSocketConnectError::ConnectionReset => Some("fail ERR_CONNECTION_RESET -".to_owned()),
+                WebSocketConnectError::ConnectionClosed => Some("fail ERR_CONNECTION_CLOSED 503".to_owned()),
+                WebSocketConnectError::Status(status) => Some(match status.as_u16() {
+                    401 => "fail OK 401".to_owned(),
+                    407 => "fail ERR_UNEXPECTED_PROXY_AUTH -".to_owned(),
+                    code => format!("fail ERR_FAILED {code}"),
+                }),
+                _ => Some("fail ERR_FAILED -".to_owned()),
+            };
+            if let Some(line) = line {
+                out.line(&line);
             }
             out.block("head", &canonical_head(&head));
             out.line("end");
@@ -992,19 +726,6 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
     };
     let mut channel = Channel::new();
     let mut run = Run { out };
-    match validate(&response, &key, &record.subprotocols) {
-        Handshake::Failed { net_error, response_code } => {
-            run.out.line(&format!("fail {net_error} {}", response_code.map_or_else(|| "-".to_owned(), |code| code.to_string())));
-            run.out.block("head", &canonical_head(&head));
-            run.out.line("end");
-            return run.out.bytes;
-        }
-        Handshake::Connected { subprotocol, extensions } => {
-            run.out.line(&format!("connected {}", response.status));
-            run.out.hexblock("subprotocol", subprotocol.as_bytes());
-            run.out.hexblock("extensions", extensions.as_bytes());
-        }
-    }
     let state = Rc::new(RefCell::new(ReadState { data: server.clone(), position: consumed, end: record.end }));
     let mut cursor = FrameCursor { server: &server, reads: &reads, frame_offset: consumed, read_index: 0 };
     let written = Rc::new(RefCell::new(Vec::new()));
