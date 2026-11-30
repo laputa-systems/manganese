@@ -1,17 +1,18 @@
-version 1
+version 2
 box cert-verify
-revision db2e500d2207956f992207bada23a89c7c04b739
+revision 855944270aa57c6775452e9c638a75fbf0c42c95
 arch x86_64
+target x86_64-unknown-linux-musl
 spec sha256:3be2d8a229ce70d4f3ced28bdf77121c37c3292f18eb727475d27f765ab3db17
 corpus sha256:9a748b93acc84f76eff5232f769798f60e8189d69d537eab362f9fb73339d7a4 seen 1484 holdout 812
 oracle .work/tmp/cert-verify/oracle sha256:c19f677db6c9a271e8ee94bb0dfcefd3b82b0b9fb7c17bb0a77a0dbf5ef00eba
-oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-8b03e6847e16
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/cert-verify sha256:143b06fb1cd1ea12cdc0b7a9f7d4ad067af824660a88edc1c5ce793888179445
-dependencies cargo-lock sha256:5f9e4bc9c5f00ff26f0dbdbe75099b289f28f95a75dd31420c3c7f8b659cafbd tree sha256:9ab5a53a7eb84c16d86286384487cac84e2f52349980d02c3e48c45b54de1a79
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/cert-verify sha256:23cf010fa566c18bdcf9e7c8f18fe155310d90dabaaede79d7bd4a8e14c9c743
+dependencies cargo-lock sha256:9fd0517ca5b78dda15ce7ebc4426bd573b2cb11b2f9915882bfe3c1ef4b5f3e3 tree sha256:edd0d33642c064ac38f05e405fefe7c196a43d0d6f26f03f4b7622a9e41c5920
 run seen exit 0 items 1484 1484
 run holdout exit 0 items 812 812
-run fuzz exit 0 seed 1795717999302351458 requested 10000 completed 10000
+run fuzz exit 0 seed 1796021721765398658 requested 10000 completed 10000
 run anchor make cert-verify-anchor exit 0
 level source-harness met
 level frozen-browser met: make cert-verify-anchor
-level integration pending: arm64 evidence (public_api: navigation net errors and CDP security details of the frozen arm64 browser for the anchor's chains) and make closure have not run
+level integration pending: make closure has not run
