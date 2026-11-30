@@ -12,3 +12,4 @@ http = "1.5.0"
 http-body = "1.1.0"
 hyper = { package = "laputa-hyper-futures-lite", path = "../../vendor/smolith/crates/laputa-hyper-futures-lite", features = ["client", "http1"] }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
+socks-egress = { path = "../socks-egress" }

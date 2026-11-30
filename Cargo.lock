@@ -977,6 +977,7 @@ dependencies = [
  "http-body",
  "laputa-hyper-futures-lite",
  "laputa-smol",
+ "socks-egress",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use socks_egress::Destination;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
     Http,
@@ -74,6 +76,11 @@ impl RequestUrl {
             Some(port) => format!("{}:{port}", self.host),
             None => self.host.clone(),
         }
+    }
+
+    pub fn destination(&self) -> Destination {
+        let host = self.host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(&self.host);
+        Destination::new(host, self.port.unwrap_or(self.scheme.default_port())).expect("a parsed request URL has an unbracketed host")
     }
 
     pub fn path_for_request(&self) -> &str {

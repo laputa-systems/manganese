@@ -1,9 +1,13 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::{Future, Ready};
 use std::io::{self, Read, Write};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use http1::client::{self, Connected, PreparedRequest, SendError};
 use http1::http_util;
@@ -11,6 +15,8 @@ use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::{RequestUrl, Scheme};
 use http1::response_reader::ConnectionVerdict;
 use http1::stream_parser::SocketLiveness;
+use hyper::rt::{Sleep, Timer};
+use socks_egress::{APPLIANCE_RELAY, RelayDialer, SocksConnector, Tunnel};
 
 const MAX_SEGMENT: usize = 16384;
 
@@ -131,8 +137,20 @@ struct Script {
     request_len: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SocksPhase {
+    Greeting,
+    Connect,
+    Tunnel,
+}
+
+const SOCKS_METHOD_REPLY: [u8; 2] = [0x05, 0x00];
+const SOCKS_CONNECT_REPLY: [u8; 10] = [0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
 struct StreamState {
     script: Arc<Script>,
+    socks: SocksPhase,
+    socks_reply: VecDeque<u8>,
     sent: Vec<u8>,
     next_segment: usize,
     reader: Option<Waker>,
@@ -161,6 +179,16 @@ impl SocketLiveness for ScriptLiveness {
 impl futures_io::AsyncRead for ScriptedStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         let mut state = self.0.lock().expect("stream lock");
+        if !state.socks_reply.is_empty() {
+            let size = buf.len().min(state.socks_reply.len());
+            for (slot, byte) in buf.iter_mut().zip(state.socks_reply.drain(..size)) {
+                *slot = byte;
+            }
+            return Poll::Ready(Ok(size));
+        }
+        if state.socks != SocksPhase::Tunnel {
+            return Poll::Ready(Err(io::Error::other("the SOCKS client read before sending its request")));
+        }
         if state.sent.len() < state.script.request_len {
             state.reader = Some(cx.waker().clone());
             return Poll::Pending;
@@ -185,6 +213,19 @@ impl futures_io::AsyncRead for ScriptedStream {
 impl futures_io::AsyncWrite for ScriptedStream {
     fn poll_write(self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let mut state = self.0.lock().expect("stream lock");
+        match state.socks {
+            SocksPhase::Greeting => {
+                state.socks = SocksPhase::Connect;
+                state.socks_reply.extend(SOCKS_METHOD_REPLY);
+                return Poll::Ready(Ok(buf.len()));
+            }
+            SocksPhase::Connect => {
+                state.socks = SocksPhase::Tunnel;
+                state.socks_reply.extend(SOCKS_CONNECT_REPLY);
+                return Poll::Ready(Ok(buf.len()));
+            }
+            SocksPhase::Tunnel => {}
+        }
         state.sent.extend_from_slice(buf);
         if state.sent.len() >= state.script.request_len
             && let Some(reader) = state.reader.take()
@@ -200,6 +241,44 @@ impl futures_io::AsyncWrite for ScriptedStream {
 
     fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Poll::Ready(Ok(()))
+    }
+}
+
+struct ScriptedRelay {
+    script: Arc<Script>,
+}
+
+impl RelayDialer for ScriptedRelay {
+    type Stream = ScriptedStream;
+    type Connect = Ready<io::Result<ScriptedStream>>;
+
+    fn connect(&self, _relay: SocketAddr) -> Self::Connect {
+        let state = StreamState { script: self.script.clone(), socks: SocksPhase::Greeting, socks_reply: VecDeque::new(), sent: Vec::new(), next_segment: 0, reader: None };
+        std::future::ready(Ok(ScriptedStream(Arc::new(Mutex::new(state)))))
+    }
+}
+
+struct UnadvancedMockTime;
+
+struct UnreachedDeadline;
+
+impl Future for UnreachedDeadline {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+impl Sleep for UnreachedDeadline {}
+
+impl Timer for UnadvancedMockTime {
+    fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Sleep>> {
+        Box::pin(UnreachedDeadline)
+    }
+
+    fn sleep_until(&self, _deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        Box::pin(UnreachedDeadline)
     }
 }
 
@@ -244,6 +323,7 @@ struct Outcome {
 
 fn net_error_name(error: SendError, transport: &RefCell<Option<hyper::Error>>) -> &'static str {
     match error {
+        SendError::Connect(connect) => connect.net_error().name(),
         SendError::Net(net) => net.name(),
         SendError::Transport(error) => {
             transport.borrow_mut().get_or_insert(error);
@@ -278,11 +358,17 @@ fn execute(input: &[u8]) -> Result<Vec<u8>, hyper::Error> {
         let spawner = executor.clone();
         executor
             .spawn(async move {
-                let dial = || {
-                    let state = Arc::new(Mutex::new(StreamState { script: script.clone(), sent: Vec::new(), next_segment: 0, reader: None }));
-                    let verdict = Arc::new(ConnectionVerdict::default());
-                    connections.borrow_mut().push(Dialed { stream: state.clone(), verdict: verdict.clone() });
-                    Connected { stream: ScriptedStream(state.clone()), liveness: Arc::new(ScriptLiveness(state)), verdict }
+                let connector = Rc::new(SocksConnector::new(APPLIANCE_RELAY, ScriptedRelay { script: script.clone() }, Arc::new(UnadvancedMockTime)));
+                let dial = |destination| {
+                    let connector = connector.clone();
+                    let connections = connections.clone();
+                    async move {
+                        let tunnel: Tunnel<ScriptedStream> = connector.connect(&destination).await?;
+                        let state = tunnel.get_ref().0.clone();
+                        let verdict = Arc::new(ConnectionVerdict::default());
+                        connections.borrow_mut().push(Dialed { stream: state.clone(), verdict: verdict.clone() });
+                        Ok(Connected { stream: tunnel, liveness: Arc::new(ScriptLiveness(state)), verdict })
+                    }
                 };
                 let spawn = |future| spawner.spawn(future).detach();
                 let mut response = match client::send(&request, dial, &spawn).await {
