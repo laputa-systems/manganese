@@ -1,14 +1,16 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
 use asm_profile_handoff::{
     ALPHA, BETA, CHANGED_ALPHA, CHANGED_HTTP, GAMMA, INDEXED, INTERRUPTED_DELETE, JOURNAL_MAGIC, BrowserOutcome, browser,
     change_cookies, cookie_db, cookie_line, cookie_lines, copy_profile, document_cookies, entries, hydrogen_cookie_profile,
-    hydrogen_profile, indexeddb_db, load_cookies, manganese_cookie, open_cookies, raw_get, repo_root, storage_key,
+    hydrogen_profile, indexeddb_db, load_cookies, manganese_cookie, open_cookies, raw_get, repo_root, scratch, storage_key,
     truncate_active_log, write, write_raw,
 };
 use profile_cookies::{CanonicalCookie, ChromeTime, CookieCrypto, LoadProblem, RowProblem, SessionCookies, SourceType, StoredRow};
@@ -19,6 +21,8 @@ use asm_profile_handoff::{
 };
 use leveldb::{ChromiumOptions, Comparator};
 use profile_indexeddb::{DataFormatVersion, IdbComparator, Key, Value, coding};
+use profile_preferences::{Adblock, Error as PreferencesError, Preferences, ValueKind, preferences_path};
+use serde_json_lenient::Value as JsonValue;
 const INCOMPATIBLE: &str = "manganese-incompatible";
 
 fn changed(profile: &std::path::Path) {
@@ -449,4 +453,158 @@ fn idb_negative_control_big_endian_string_value_breaks_the_browser_reopen() {
     assert_same_lines(&accepted.idb_lines(), &idb_dump(&compatible), "the browser and the Rust reader agree on the compatible record");
     let observed = outcome.idb_lines().into_iter().find(|line| line.starts_with(&format!("record \"mixed\" s\"{VALUE_KEY}\" ")));
     println!("negative control: the browser read {} as {observed:?}", describe_value(&value));
+}
+
+fn preference_temporaries(profile: &Path) -> Vec<PathBuf> {
+    let directory = preferences_path(profile).parent().map(Path::to_path_buf).expect("a Default directory");
+    fs::read_dir(directory)
+        .expect("the Default directory is readable")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(".Preferences.tmp.")))
+        .collect()
+}
+
+#[test]
+fn preference_step1_frozen_browser_writes_preferences_the_rust_reader_opens() {
+    let profile = hydrogen_profile(&repo_root());
+    let path = preferences_path(&profile);
+    assert!(path.is_file(), "the browser wrote {}", path.display());
+    let raw: JsonValue = serde_json_lenient::from_slice(&fs::read(&path).expect("the Hydrogen Preferences")).expect("the Hydrogen Preferences is JSON");
+    let expected = raw.as_object().expect("the Hydrogen Preferences is an object");
+    let preferences = Preferences::load(&profile).expect("the Rust reader opens the Hydrogen Preferences");
+    assert!(!expected.is_empty(), "the fixture file has keys");
+    assert_eq!(preferences.document(), expected, "the Rust reader reads every key and value the file holds");
+    assert_eq!(preferences.adblock(), Adblock::Missing, "Hydrogen's fixture does not write an adblock key");
+    println!("preference step 1: Rust read all {} Hydrogen Preferences keys; adblock is {:?}", expected.len(), preferences.adblock());
+}
+
+#[test]
+fn preference_step2_rust_toggles_saves_and_reopens_the_document() {
+    let profile = hydrogen_profile(&repo_root());
+    let path = preferences_path(&profile);
+    let before = Preferences::load(&profile).expect("the Hydrogen Preferences");
+    let original = before.document().clone();
+    let mode = fs::metadata(&path).expect("the Hydrogen Preferences metadata").permissions().mode() & 0o777;
+    let mut preferences = Preferences::load(&profile).expect("the Hydrogen Preferences");
+    preferences.set_adblock(true).expect("the flag is set");
+    preferences.save().expect("the document is saved atomically");
+    assert!(preference_temporaries(&profile).is_empty(), "the saved file leaves no temporary sibling");
+    let reopened = Preferences::load(&profile).expect("the saved file parses");
+    assert_eq!(reopened.adblock(), Adblock::Enabled(true), "the saved flag reads back");
+    assert_eq!(reopened.document().len(), original.len() + 1, "the save added only the adblock object");
+    for (key, value) in &original {
+        assert_eq!(reopened.document().get(key), Some(value), "the save kept {key}");
+    }
+    assert_eq!(fs::metadata(&path).expect("the saved file metadata").permissions().mode() & 0o777, mode, "the save kept the file's permissions");
+    let raw: JsonValue = serde_json_lenient::from_slice(&fs::read(&path).expect("the saved file")).expect("the saved file is JSON");
+    assert_eq!(raw.get("adblock").and_then(|adblock| adblock.get("enabled")), Some(&JsonValue::Bool(true)), "the file holds the toggled flag");
+    let mut preferences = reopened;
+    preferences.set_adblock(false).expect("the flag is set again");
+    preferences.save().expect("the document is saved again");
+    assert!(preference_temporaries(&profile).is_empty(), "the second save leaves no temporary sibling");
+    let reopened = Preferences::load(&profile).expect("the second save parses");
+    assert_eq!(reopened.adblock(), Adblock::Enabled(false), "the second save reads back");
+    println!("preference step 2: Rust kept {} other keys at mode {mode:o} and reopened the toggled flag twice", original.len());
+}
+
+#[test]
+fn preference_step3_frozen_browser_reopens_the_rust_written_preferences() {
+    let root = repo_root();
+    let profile = hydrogen_profile(&root);
+    let before = Preferences::load(&profile).expect("the Hydrogen Preferences");
+    let keys: BTreeSet<String> = before.document().keys().filter(|key| key.as_str() != "adblock").cloned().collect();
+    let mut preferences = Preferences::load(&profile).expect("the Hydrogen Preferences");
+    preferences.set_adblock(true).expect("the flag is set");
+    preferences.save().expect("the document is saved");
+    let outcome = browser(&root, "preferences", &profile, None);
+    assert!(outcome.ok, "the frozen browser reopened the Rust-written profile: {}", outcome.detail());
+    let after = Preferences::load(&profile).expect("the browser's rewritten Preferences parses");
+    assert_eq!(after.adblock(), Adblock::Enabled(true), "Hydrogen kept the toggled key and its value");
+    let after_keys: BTreeSet<String> = after.document().keys().filter(|key| key.as_str() != "adblock").cloned().collect();
+    let added: Vec<&String> = after_keys.difference(&keys).collect();
+    let removed: Vec<&String> = keys.difference(&after_keys).collect();
+    let changed: Vec<&String> = keys.intersection(&after_keys).filter(|key| before.document().get(*key) != after.document().get(*key)).collect();
+    assert!(added.is_empty() && removed.is_empty(), "Hydrogen kept the key set: added {added:?} removed {removed:?}");
+    println!(
+        "preference step 3: Hydrogen reopened the profile and kept adblock={:?}; added {added:?}, removed {removed:?}, rewrote {} of {} other keys as {changed:?}",
+        after.adblock(),
+        changed.len(),
+        keys.len()
+    );
+}
+
+#[test]
+fn preference_step4_interrupted_write_preserves_the_original_for_both_readers() {
+    let root = repo_root();
+    let profile = hydrogen_profile(&root);
+    let path = preferences_path(&profile);
+    let original = fs::read(&path).expect("the Hydrogen Preferences");
+    let status = Command::new(env!("CARGO_BIN_EXE_interrupted-preferences")).arg(&profile).status().expect("the interrupted writer starts");
+    assert_eq!(status.code(), Some(23), "the writer stopped between the temporary write and the rename: {status:?}");
+    let staged = preference_temporaries(&profile);
+    assert_eq!(staged.len(), 1, "the crash left exactly one staged file: {staged:?}");
+    assert_eq!(fs::read(&path).expect("the original Preferences"), original, "the crash did not touch the target");
+    let preferences = Preferences::load(&profile).expect("the original Preferences still parses");
+    assert_eq!(preferences.adblock(), Adblock::Missing, "the staged toggle never reached the document");
+    let outcome = browser(&root, "preferences", &profile, None);
+    assert!(outcome.ok, "the frozen browser opened the profile with the staged file present: {}", outcome.detail());
+    println!("preference step 4: the stopped writer left {} and both readers kept the original document", staged[0].display());
+}
+
+#[test]
+fn preference_negative_control_malformed_and_truncated_files_lose_the_document() {
+    let root = repo_root();
+    let profile = hydrogen_profile(&root);
+    let path = preferences_path(&profile);
+    fs::write(&path, b"{\"adblock\": {\"enabled\": ").expect("the malformed file is written");
+    match Preferences::load(&profile) {
+        Err(PreferencesError::Json { .. }) => {}
+        other => panic!("a malformed Preferences file is a typed JSON error, got {other:?}"),
+    }
+    let outcome = browser(&root, "preferences", &profile, None);
+    let after = Preferences::load(&profile);
+    let observed = match &after {
+        Ok(preferences) => format!("a clean document with {} keys and adblock {:?}", preferences.document().len(), preferences.adblock()),
+        Err(error) => format!("a file the Rust reader still rejects: {error}"),
+    };
+    println!("negative control: the Rust reader rejected the malformed file; the frozen browser opened it ok={} and left {observed}", outcome.ok);
+    assert!(outcome.ok, "the frozen browser opened the profile despite the malformed Preferences: {}", outcome.detail());
+    let profile = hydrogen_profile(&root);
+    let path = preferences_path(&profile);
+    let original = fs::read(&path).expect("the Hydrogen Preferences");
+    let mut truncated = OpenOptions::new().write(true).truncate(true).open(&path).expect("the target opens for an in-place write");
+    truncated.write_all(&original[..original.len() / 2]).expect("the first half is written in place");
+    drop(truncated);
+    match Preferences::load(&profile) {
+        Err(PreferencesError::Json { .. }) => {}
+        other => panic!("a truncated file loses the document and is a typed JSON error, got {other:?}"),
+    }
+    println!("negative control: an in-place truncating write lost the {} byte document, which the atomic path kept in steps 2 and 4", original.len());
+}
+
+#[test]
+fn preference_negative_control_wrong_types_are_not_coerced() {
+    let profile = scratch("preferences-absent");
+    let preferences = Preferences::load(&profile).expect("an absent Preferences file is an empty object");
+    assert!(preferences.document().is_empty(), "an absent file has no keys");
+    assert_eq!(preferences.adblock(), Adblock::Missing, "an absent file has no adblock flag");
+    let path = preferences_path(&profile);
+    fs::create_dir_all(path.parent().expect("a Default directory")).expect("the profile is prepared");
+    fs::write(&path, br#"{"adblock":"on","other":{"kept":true}}"#).expect("the wrong-typed flag is written");
+    let mut preferences = Preferences::load(&profile).expect("valid JSON with a wrong-typed flag still loads");
+    assert_eq!(preferences.adblock(), Adblock::WrongType { field: "adblock", found: ValueKind::String });
+    match preferences.set_adblock(true) {
+        Err(PreferencesError::AdblockNotObject { found: ValueKind::String }) => {}
+        other => panic!("a non-object adblock is reported instead of discarded, got {other:?}"),
+    }
+    assert_eq!(
+        preferences.document().get("other").and_then(|other| other.get("kept")),
+        Some(&JsonValue::Bool(true)),
+        "the refused set changed nothing"
+    );
+    fs::write(&path, br#"{"adblock":{"enabled":"yes"}}"#).expect("the wrong-typed enabled value is written");
+    let preferences = Preferences::load(&profile).expect("valid JSON with a wrong-typed enabled value still loads");
+    assert_eq!(preferences.adblock(), Adblock::WrongType { field: "adblock.enabled", found: ValueKind::String });
+    println!("negative control: absent is an empty object and wrong types are reported, not coerced");
 }

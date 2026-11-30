@@ -18,8 +18,8 @@ sys.path.insert(0, str(ROOT / 'oracle/launch'))
 import launch
 
 FRESH = {'write', 'cookie-write', 'idb-write'}
-COPIED_OUT = FRESH | {'cookie-read', 'idb-append'}
-MODES = FRESH | {'read', 'cookie-read', 'idb-read', 'idb-append'}
+COPIED_OUT = FRESH | {'cookie-read', 'idb-append', 'preferences'}
+MODES = FRESH | {'read', 'cookie-read', 'idb-read', 'idb-append', 'preferences'}
 
 
 def copy_profile(source: Path, destination: Path) -> None:

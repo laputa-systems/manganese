@@ -8,3 +8,7 @@ publish = false
 leveldb = { path = "../leveldb" }
 profile-cookies = { path = "../profile-cookies" }
 profile-indexeddb = { path = "../profile-indexeddb" }
+profile-preferences = { path = "../profile-preferences" }
+
+[dev-dependencies]
+serde_json_lenient = { version = "=0.2.4", features = ["float_roundtrip", "unbounded_depth"] }

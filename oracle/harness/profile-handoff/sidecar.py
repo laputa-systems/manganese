@@ -289,6 +289,10 @@ def main() -> int:
         if mode == 'cookie-read':
             print(json.dumps(observed_cookies(client, page_at(client))))
             return 0
+        if mode == 'preferences':
+            page = page_at(client)
+            print(json.dumps({'url': client.evaluate(page, 'location.href')}))
+            return 0
         page = page_at(client)
         if mode in IDB_SCRIPTS:
             print(json.dumps(client.evaluate(page, IDB_SCRIPTS[mode], timeout=120)))
