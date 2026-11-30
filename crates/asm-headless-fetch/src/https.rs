@@ -612,7 +612,9 @@ pub enum FetchError {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FetchError::Http1(error) => write!(f, "the HTTP/1 fetch failed: {error:?}"),
+            FetchError::Http1(SendError::Connect(error)) => write!(f, "the HTTP/1 connection failed: {error}"),
+            FetchError::Http1(SendError::Net(error)) => write!(f, "the HTTP/1 fetch failed with {error}"),
+            FetchError::Http1(SendError::Transport(error)) => write!(f, "the HTTP/1 transport failed: {error}"),
             FetchError::Http2(error) => write!(f, "the HTTP/2 fetch failed: {error}"),
         }
     }

@@ -33,6 +33,7 @@ use http::{HeaderMap, Request};
 
 mod profile;
 
+#[doc(inline)]
 pub use crate::profile::Profile;
 
 /// What ended an HTTP/2 exchange.

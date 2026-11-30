@@ -4,7 +4,7 @@
 ///
 /// The `http2` box records the same elements as wire evidence; this type is
 /// the one owner the live client builds its session from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile;
 
 impl Profile {
