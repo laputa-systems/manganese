@@ -87,8 +87,8 @@ pub struct Connected<S> {
 }
 
 #[derive(Debug)]
-pub enum SendError {
-    Connect(ConnectError),
+pub enum SendError<E = ConnectError> {
+    Connect(E),
     Net(NetError),
     Transport(hyper::Error),
 }
@@ -136,11 +136,11 @@ impl Response {
 
 pub type Spawn<'a> = &'a dyn Fn(Pin<Box<dyn Future<Output = ()>>>);
 
-pub async fn send<S, D, F>(request: &PreparedRequest, mut dial: D, spawn: Spawn<'_>) -> Result<Response, SendError>
+pub async fn send<S, D, F, E>(request: &PreparedRequest, mut dial: D, spawn: Spawn<'_>) -> Result<Response, SendError<E>>
 where
     S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + 'static,
     D: FnMut(Destination) -> F,
-    F: Future<Output = Result<Connected<S>, ConnectError>>,
+    F: Future<Output = Result<Connected<S>, E>>,
 {
     let mut misdirection = Misdirection::Retry;
     loop {

@@ -143,7 +143,10 @@ dependencies = [
  "http1",
  "laputa-smol",
  "runtime",
+ "rustls",
+ "rustls-graviola",
  "socks-egress",
+ "tls-client",
 ]
 
 [[package]]
