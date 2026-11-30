@@ -1,18 +1,18 @@
 version 2
 box websocket
-revision 61384b073f7eef427e9bc555850d3c2ab2980820
+revision 69ec16820e64df71ef60cb17c90d684f5c278d3f
 arch x86_64
 target x86_64-unknown-linux-musl
-spec sha256:6ed0bb7dfcfa4807c2b34ac56e922a9376dc388eb366c5122fb9844bcef043ae
+spec sha256:5b20b28ee5fd9ccff05e39a7c718548d7f768242b745b31c2a1f570eaf585371
 corpus sha256:edde10eefad040655a167befbcd4125fbfbf27a3cbde0487259326eca6a71fad seen 241 holdout 274
 oracle .work/tmp/websocket/oracle sha256:f96768dfadcfc37b94bb3f294bcb11e1791d66627fe45289af86ad69938842e0
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/websocket sha256:f0ea8977bce1615fa24e716d7a133905b9bfa0cbc07ef6451f10c072af7ffebe
-dependencies cargo-lock sha256:1d3948455d9e8c991ebf4709d09ca1b28ec857a75180e3fc6c4b1ffddc3af43e tree sha256:676acb1b2afc5fd5faf72c31d41d69cb58e329713010b4306610e28d57164d51
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/websocket sha256:09b856e9abedd4b62bf623416298a2ae6d84337d96583cbb2aa814153d89eae6
+dependencies cargo-lock sha256:24065d943f873259069de9ace61a1780c0494315bd61b66abc6d94b19a346e4e tree sha256:df4d4c754dbea14997e3b2187e1655e5d38dd721d20883b37554d1f8d047f533
 snapshot vendor/smolith tree 10406ed08ea7e80fa5960753f3efe294d5396068
 run seen exit 0 items 241 241
 run holdout exit 0 items 274 274
-run fuzz exit 0 seed 1796076629032796912 requested 20000 completed 20000
+run fuzz exit 0 seed 1796076744642485740 requested 20000 completed 20000
 run anchor make websocket-anchor exit 0
 level source-harness met
 level frozen-browser met: make websocket-anchor
