@@ -189,6 +189,15 @@ http1-harness:
 http1-record:
 	python3 -B oracle/harness/http1/record.py
 
+.PHONY: socks-egress-harness
+socks-egress-harness:
+	mkdir -p .work/tmp/socks-egress
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane -e TMPDIR=/lane/.work/tmp/socks-egress "$$tag" python3 -B /lane/oracle/harness/socks-egress/build.py
+
+.PHONY: socks-egress-record
+socks-egress-record:
+	python3 -B oracle/harness/socks-egress/record.py
+
 .PHONY: http1-anchor
 http1-anchor:
 	PYTHONPATH=oracle/harness/http1 python3 -B oracle/harness/http1/anchor.py
