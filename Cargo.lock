@@ -158,6 +158,8 @@ dependencies = [
  "leveldb",
  "profile-cookies",
  "profile-indexeddb",
+ "profile-preferences",
+ "serde_json_lenient",
 ]
 
 [[package]]
@@ -2067,6 +2069,13 @@ name = "profile-indexeddb"
 version = "0.1.0"
 dependencies = [
  "leveldb",
+]
+
+[[package]]
+name = "profile-preferences"
+version = "0.1.0"
+dependencies = [
+ "serde_json_lenient",
 ]
 
 [[package]]
