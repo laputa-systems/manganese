@@ -1,7 +1,6 @@
 import base64
 import hashlib
 import json
-import socket
 import socketserver
 import struct
 import sys
@@ -30,7 +29,6 @@ def accept_key(key):
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
-    daemon_threads = True
 
 
 def exact(request, count):
@@ -155,7 +153,8 @@ def observe(client, page):
 
 
 server = Server(('127.0.0.1', 1080), Socks)
-threading.Thread(target=server.serve_forever, daemon=True).start()
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
 client = Cdp.connect_when_ready()
 result = 'timeout'
 try:
@@ -166,5 +165,8 @@ try:
 finally:
     server.shutdown()
     server.server_close()
+    thread.join(timeout=5)
+    if thread.is_alive():
+        raise RuntimeError('anchor server thread did not stop')
     client.close()
 print(json.dumps({'result': result, 'captured': CAPTURED}))
