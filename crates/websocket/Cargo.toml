@@ -1,0 +1,17 @@
+[package]
+name = "websocket"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "websocket"
+path = "src/main.rs"
+
+[dependencies]
+fastwebsockets = { package = "laputa-fastwebsockets-futures-lite", path = "../../vendor/smolith/crates/laputa-fastwebsockets-futures-lite" }
+futures-lite = { package = "laputa-futures-lite", path = "../../vendor/smolith/crates/futures-lite", features = ["std"] }
+h12tiny-web = { path = "../../vendor/smolith/crates/h12tiny-web", features = ["websocket-client"] }

@@ -1,0 +1,28 @@
+[package]
+name = "h12tiny-util"
+version = "0.9.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Protocol-neutral HTTP body conveniences for h12tiny"
+license = "MIT"
+
+repository = "https://github.com/laputa-systems/smolith"
+[features]
+default = []
+json = ["dep:deser", "dep:deser-json"]
+
+[dependencies]
+async-io = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+futures-io = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = "0.1.5"
+pin-project-lite = { workspace = true }
+deser = { version = "0.10.2", optional = true, default-features = false }
+deser-json = { version = "0.10.2", optional = true, default-features = false }
+
+[dev-dependencies]
+deser = { version = "0.10.2", default-features = false, features = ["derive"] }
+futures-lite = { workspace = true, features = ["std"] }
