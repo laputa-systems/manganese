@@ -105,6 +105,12 @@ pub struct CertificatePolicy {
     trust: Vec<TrustEntry>,
 }
 
+impl fmt::Debug for CertificatePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CertificatePolicy").field("trust_entries", &self.trust.len()).finish_non_exhaustive()
+    }
+}
+
 impl CertificatePolicy {
     /// Trust the embedded Chrome Root Store and the given additional entries.
     pub fn new(trust: Vec<TrustEntry>) -> Self {

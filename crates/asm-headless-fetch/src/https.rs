@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver as SyncReceiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -51,6 +51,12 @@ impl Presented {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Versions {
+    Tls13AndTls12,
+    Tls12Only,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
     CloseNotify,
     Truncate,
@@ -71,18 +77,18 @@ pub struct HttpsOrigin {
     pub alpn: Vec<Vec<u8>>,
     pub max_fragment_size: Option<usize>,
     pub segment: Option<usize>,
-    pub tls12_only: bool,
+    pub versions: Versions,
     pub script: OriginScript,
 }
 
 impl HttpsOrigin {
     pub fn new(script: OriginScript) -> Self {
-        Self { presented: Presented::Verified, alpn: vec![b"http/1.1".to_vec()], max_fragment_size: None, segment: None, tls12_only: false, script }
+        Self { presented: Presented::Verified, alpn: vec![b"http/1.1".to_vec()], max_fragment_size: None, segment: None, versions: Versions::Tls13AndTls12, script }
     }
 
     fn config(&self) -> Arc<ServerConfig> {
         let mut provider = rustls_graviola::default_provider();
-        if self.tls12_only {
+        if self.versions == Versions::Tls12Only {
             provider.tls13_cipher_suites = Default::default();
         }
         let provider = Arc::new(provider);
@@ -105,8 +111,8 @@ pub struct TlsObservations {
     pub server_name: Mutex<Option<String>>,
     pub alpn: Mutex<Option<Vec<u8>>>,
     pub client_alert: Mutex<Option<AlertDescription>>,
-    pub client_close_notify: std::sync::atomic::AtomicBool,
-    pub client_records_after_response: std::sync::atomic::AtomicUsize,
+    pub client_close_notify: AtomicBool,
+    pub client_bytes_after_response: AtomicUsize,
 }
 
 fn send(stream: &mut StdTcpStream, bytes: &[u8], segment: Option<usize>) -> io::Result<()> {
@@ -131,7 +137,7 @@ fn read_record(stream: &mut StdTcpStream) -> io::Result<Vec<u8>> {
     Ok(record)
 }
 
-fn wait_for_release(release: &SyncReceiver<()>, stop: &std::sync::atomic::AtomicBool) {
+fn wait_for_release(release: &SyncReceiver<()>, stop: &AtomicBool) {
     while !stop.load(Ordering::SeqCst) {
         match release.recv_timeout(RELAY_POLL_INTERVAL) {
             Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
@@ -219,7 +225,7 @@ impl Origin<'_> {
             match self.stream.read(&mut buffer) {
                 Ok(0) | Err(_) => return,
                 Ok(count) => {
-                    self.tls.client_records_after_response.fetch_add(1, Ordering::SeqCst);
+                    self.tls.client_bytes_after_response.fetch_add(count, Ordering::SeqCst);
                     let mut bytes = &buffer[..count];
                     while !bytes.is_empty() {
                         if self.input.read(&mut bytes).is_err() {
@@ -235,7 +241,7 @@ impl Origin<'_> {
     }
 }
 
-pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observations: &RelayObservations, stop: &std::sync::atomic::AtomicBool) {
+pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observations: &RelayObservations, stop: &AtomicBool) {
     stream.set_read_timeout(Some(ORIGIN_READ_TIMEOUT)).expect("a bounded origin read");
     let tls = &observations.tls;
     let Ok(hello) = read_record(stream) else {

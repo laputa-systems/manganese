@@ -252,14 +252,11 @@ impl<T> TlsStream<T> {
         self.conn.alpn_protocol().and_then(NextProto::from_alpn)
     }
 
-    /// The negotiated TLS version.
-    pub fn protocol_version(&self) -> Option<rustls::enums::ProtocolVersion> {
-        self.conn.protocol_version()
-    }
+}
 
-    /// The transport the connection runs over.
-    pub fn get_ref(&self) -> &T {
-        &self.io
+impl<T> fmt::Debug for TlsStream<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsStream").field("negotiated_protocol", &self.negotiated_protocol()).field("peer_closed", &self.peer_closed).finish_non_exhaustive()
     }
 }
 

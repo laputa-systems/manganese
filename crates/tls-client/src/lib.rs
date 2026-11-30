@@ -42,6 +42,12 @@ fn server_name(host: &str) -> (ServerName<'static>, Option<SniHostName>) {
     (ServerName::DnsName(name), sni)
 }
 
+impl std::fmt::Debug for BrowserTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrowserTls").field("certificates", &self.certificates).finish_non_exhaustive()
+    }
+}
+
 impl BrowserTls {
     /// A client that trusts the embedded Chrome Root Store and `trust`.
     pub fn new(certificates: CertificatePolicy) -> Self {

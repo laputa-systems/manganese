@@ -30,7 +30,7 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 
 mod https;
 pub use https::{
-    Closing, HTTPS_URL, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, ROOT, TlsObservations,
+    Closing, HTTPS_URL, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, ROOT, TlsObservations, Versions,
     cancel_https, fixture_tls, https_fetch, https_fetch_through,
 };
 

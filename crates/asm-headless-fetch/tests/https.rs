@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
     Closing, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_https, fixture_tls, https_fetch,
-    https_fetch_through, spawn_relay,
+    https_fetch_through, spawn_relay, Versions,
 };
 use http1::client::SendError;
 use rustls::error::AlertDescription;
@@ -76,7 +76,7 @@ fn verified_https_fetch_returns_the_body_through_the_relay() {
 fn verified_https_fetch_completes_over_tls12() {
     let body = b"tls12".to_vec();
     let mut origin = serving(&body, Closing::CloseNotify);
-    origin.tls12_only = true;
+    origin.versions = Versions::Tls12Only;
     let (fetched, _) = fetch_from(origin);
     assert_eq!(fetched.outcome.expect("the TLS 1.2 fetch completes"), body);
 }
@@ -192,7 +192,7 @@ fn close_notify_ends_the_response_and_the_client_closes_without_one() {
     assert_eq!(fetched.outcome.expect("the fetch completes"), body);
     let details = relay.observations();
     assert!(!details.tls.client_close_notify.load(Ordering::SeqCst), "Chromium disconnects without sending close_notify");
-    assert_eq!(details.tls.client_records_after_response.load(Ordering::SeqCst), 0, "the client sent nothing after the response");
+    assert_eq!(details.tls.client_bytes_after_response.load(Ordering::SeqCst), 0, "the client sent nothing after the response");
     assert_eq!(relay.counter().active(), 0, "the client closed its tunnel");
 }
 
