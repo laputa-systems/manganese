@@ -138,7 +138,7 @@ connection handle is not released, so the assertions are sensitive to the wiring
 service-assembly witness, not the M3 `headless-fetch` exit: CDP, NetLog and wire-capture parity for
 the frozen workloads is still unproved.
 
-The HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
+The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
 `http/1.1`, and hands the TLS stream to `http1::client::send`. Behind the relay, a Rustls server
 (the same fork and provider) terminates the tunnel with a fixture PKI in `data/` whose root is trusted
@@ -150,13 +150,35 @@ misnamed chains fail with `ERR_CERT_DATE_INVALID`, `ERR_CERT_AUTHORITY_INVALID` 
 the fixture root is trusted only when configured; an IP-literal host gets no `server_name`;
 handshake_failure and protocol_version alerts to the ClientHello map to
 `ERR_SSL_VERSION_OR_CIPHER_MISMATCH`, handshake_failure after a ServerHello, other alerts and a
-non-TLS answer to `ERR_SSL_PROTOCOL_ERROR`, and a closed tunnel to `ERR_CONNECTION_CLOSED`; an origin that selects `h2`
-is recorded as `NextProto::Http2` for HTTP/2 dispatch and refused by the HTTP/1 path; 64-byte
+non-TLS answer to `ERR_SSL_PROTOCOL_ERROR`, and a closed tunnel to `ERR_CONNECTION_CLOSED`; 64-byte
 records sent seven bytes at a time reassemble; a deadline during the TLS handshake, while awaiting
 headers and mid-body cancels the fetch and closes the tunnel; and a response ended by close_notify
 completes while the client, like Chromium's SSLClientSocketImpl::Disconnect, closes without sending
 one, an unclean shutdown ends a close-delimited body, and close_notify before the declared length is
 `ERR_CONTENT_LENGTH_MISMATCH`.
+
+The HTTP/2 cases (`tests/h2.rs` and the h2 case in `tests/https.rs`) run request → SOCKS5 → TLS with
+ALPN `h2` → `crates/h2-client`, a request client over the vendored Smolith `h2` engine
+(`vendor/smolith/crates/laputa-h2-futures-lite`). `h2_client::Profile` is the one owner of the
+measured Chromium 156 connection profile: initial SETTINGS `HEADER_TABLE_SIZE` 65,536,
+`ENABLE_PUSH` 0, `INITIAL_WINDOW_SIZE` 6,291,456 and `MAX_HEADER_LIST_SIZE` 262,144 in that order,
+with the connection window raised to 15,728,640 by a `WINDOW_UPDATE` of 15,663,105. A frame-level
+peer proves the preface, the initial SETTINGS and connection window, and the SETTINGS ACK; response
+headers and a body spanning DATA frames; trailers; two streams opened in id order and completed in
+the peer's order; a body beyond the 6 MiB stream window that keeps arriving through client window
+updates; a peer that ignores the advertised window failing with FLOW_CONTROL_ERROR; a peer
+RST_STREAM surfacing as a typed reset while the other stream completes; GOAWAY refusing new and
+unprocessed streams while the processed stream finishes; dropping a response mid-body resetting only
+that stream with CANCEL; and a controlled runtime deadline during an HTTP/2 response resetting the
+stream, sending GOAWAY(NO_ERROR), completing the connection future, dropping the tunnel and
+retaining no connection handle. The limits are wire parity: the engine emits request HEADERS without
+Chromium's PRIORITY payload and chooses its own HPACK indexing and Huffman encoding; the assembly
+sends only `user-agent` and `accept` rather than Chromium's full request header set; request bodies
+are not implemented, so the client opens bodyless streams; an HTTP/1 misdirection retry that
+re-negotiates h2 fails with `ProtocolChanged` instead of switching stacks; the idle GOAWAY is
+unverified against Chromium; and HTTP/2 transport failures do not yet map to Chromium net errors.
+The `http2` box remains the source evidence for the initial profile; this client is the live
+implementation R1 C adds.
 
 The first witness needed no change to any accepted crate; routing it through `socks-egress` changed
 only `http1`'s dial seam. The APIs it consumes:
@@ -177,10 +199,13 @@ only `http1`'s dial seam. The APIs it consumes:
 - `tls-client`: `BrowserTls::new`, `BrowserTls::connect`, `CertificatePolicy::new`, `TrustEntry`,
   `TlsStream::negotiated_protocol`, `NextProto`, `TlsFailure` and `NetError`. The fixture origin uses
   the rustls fork's server side with rustls-graviola directly.
+- `h2-client`: `connect`, `Profile`, `Client::request`, `Response::next_chunk`,
+  `Response::trailers`, `Connection`, `Error` and `ErrorKind`. The assembly spawns the connection on
+  its own executor and drops a response to cancel its stream.
 
-The shared-file changes are the `Cargo.lock` entries for the assembly, `socks-egress` and the
-vendored h12tiny-client crates; `Cargo.toml` already includes `crates/*` as workspace members. The
-parent integrates lock changes serially.
+The shared-file changes are the `Cargo.lock` entries for the assembly, `h2-client`, `socks-egress`
+and the vendored h12tiny-client and laputa-h2-futures-lite crates; `Cargo.toml` already includes
+`crates/*` as workspace members. The parent integrates lock changes serially.
 
 ## Bidirectional storage witness: `profile-handoff`
 
