@@ -246,6 +246,7 @@ fn caller_deadline_interrupts_the_verified_tls_handshake() {
         hello_seen: sent, observed,
     })));
     let (trigger, deadline) = runtime::Deadline::controlled();
+    let log = NetLog::enabled();
     std::thread::scope(|scope| {
         let arm = scope.spawn(move || {
             let hello = smol::block_on(smol::future::or(async { seen.recv().await.is_ok() }, async {
@@ -258,7 +259,7 @@ fn caller_deadline_interrupts_the_verified_tls_handshake() {
         let cdp = Cdp::enabled();
         let result = smol::block_on(https_request_cancellable(
             relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL),
-            &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
+            &fixture_tls(), deadline, &log, &cdp,
         ));
         assert!(arm.join().expect("the deadline trigger finished"), "the origin saw the TLS ClientHello");
         let observed = smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
@@ -272,7 +273,82 @@ fn caller_deadline_interrupts_the_verified_tls_handshake() {
         let events = cdp.render();
         assert_eq!(events.iter().filter(|event| event.contains("Network.loadingFailed")).count(), 1);
         assert!(events.last().expect("a terminal event").contains("\"canceled\":true"));
+        let lines = log.render();
+        assert!(lines.iter().any(|line| line == "SSL_CONNECT_JOB_CONNECT|PHASE_END|SSL_CONNECT_JOB|1|net_error=-3"));
+        assert!(lines.iter().any(|line| line == "CONNECT_JOB|PHASE_END|SSL_CONNECT_JOB|1|"));
+        assert!(!lines.iter().any(|line| line.starts_with("SSL_CONNECT|PHASE_END|")));
     });
+}
+
+#[test]
+fn dropping_during_tls_handshake_ends_the_connect_job() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallHandshake { hello_seen: sent, observed })));
+    let (_trigger, deadline) = runtime::Deadline::controlled();
+    let log = NetLog::enabled();
+    let cdp = Cdp::enabled();
+    let tls = fixture_tls();
+    let reached = smol::block_on(smol::future::or(
+        async {
+            let _ = https_request_cancellable(relay.address(), relay.counter().clone(),
+                CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL), &tls, deadline, &log, &cdp).await;
+            false
+        },
+        async { smol::future::or(async { seen.recv().await.is_ok() }, async {
+            smol::Timer::after(std::time::Duration::from_secs(5)).await;
+            false
+        }).await },
+    ));
+    let observed = smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
+        smol::Timer::after(std::time::Duration::from_secs(5)).await;
+        false
+    }));
+    relay.stop_and_join();
+    assert!(reached && observed);
+    assert_eq!(relay.counter().active(), 0);
+    let lines = log.render();
+    assert!(lines.iter().any(|line| line == "SSL_CONNECT_JOB_CONNECT|PHASE_END|SSL_CONNECT_JOB|1|net_error=-3"));
+    assert!(lines.iter().any(|line| line == "CONNECT_JOB|PHASE_END|SSL_CONNECT_JOB|1|"));
+    assert!(!lines.iter().any(|line| line.starts_with("SSL_CONNECT|PHASE_END|")));
+}
+
+#[test]
+fn dropping_during_socks_handshake_ends_the_nested_connect_jobs() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let mut relay = spawn_relay(RelayMode::StallHandshake { greeting_seen: sent, observed });
+    let (_trigger, deadline) = runtime::Deadline::controlled();
+    let log = NetLog::enabled();
+    let tls = fixture_tls();
+    let cdp = Cdp::enabled();
+    let reached = smol::block_on(smol::future::or(
+        async {
+            let _ = https_request_cancellable(relay.address(), relay.counter().clone(),
+                CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL), &tls, deadline, &log, &cdp).await;
+            false
+        },
+        async { smol::future::or(async { seen.recv().await.is_ok() }, async {
+            smol::Timer::after(std::time::Duration::from_secs(5)).await;
+            false
+        }).await },
+    ));
+    let observed = smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
+        smol::Timer::after(std::time::Duration::from_secs(5)).await;
+        false
+    }));
+    relay.stop_and_join();
+    assert!(reached && observed);
+    let lines = log.render();
+    let expected = [
+        "TCP_CONNECT_JOB_CONNECT|PHASE_END|SSL_CONNECT_JOB|1|",
+        "SOCKS_CONNECT_JOB_CONNECT|PHASE_END|SSL_CONNECT_JOB|1|net_error=-3",
+        "SSL_CONNECT_JOB_CONNECT|PHASE_END|SSL_CONNECT_JOB|1|net_error=-3",
+        "CONNECT_JOB|PHASE_END|SSL_CONNECT_JOB|1|",
+    ];
+    let positions: Vec<_> = expected.iter().map(|line| lines.iter().position(|actual| actual == line).expect("connect job ended")).collect();
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(relay.counter().active(), 0);
 }
 
 #[test]
