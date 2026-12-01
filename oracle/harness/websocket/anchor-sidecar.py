@@ -155,21 +155,26 @@ def observe(client, page):
     return 'timeout'
 
 
-server = Server(('127.0.0.1', 1080), Socks)
-thread = threading.Thread(target=server.serve_forever, daemon=True)
-thread.start()
-client = Cdp.connect_when_ready()
-result = 'timeout'
-try:
-    page = client.page()
-    client.send('Network.enable', session=page)
-    client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
-    result = observe(client, page)
-finally:
-    server.shutdown()
-    server.server_close()
-    thread.join(timeout=5)
-    if thread.is_alive():
-        raise RuntimeError('anchor server thread did not stop')
-    client.close()
-print(json.dumps({'result': result, 'captured': CAPTURED}))
+def main():
+    server = Server(('127.0.0.1', 1080), Socks)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = Cdp.connect_when_ready()
+    result = 'timeout'
+    try:
+        page = client.page()
+        client.send('Network.enable', session=page)
+        client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
+        result = observe(client, page)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        if thread.is_alive():
+            raise RuntimeError('anchor server thread did not stop')
+        client.close()
+    print(json.dumps({'result': result, 'captured': CAPTURED}))
+
+
+if __name__ == '__main__':
+    main()
