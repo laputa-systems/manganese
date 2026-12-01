@@ -1,0 +1,156 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use asm_headless_fetch::{Closing, FetchError, HttpsOrigin, NavigationService, OriginScript, RelayMode, fixture_tls, spawn_relay};
+
+struct Probe(Child);
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) { return; }
+        if let Err(error) = self.0.kill() { eprintln!("could not stop CDP probe: {error}"); }
+        if let Err(error) = self.0.wait() { eprintln!("could not reap CDP probe: {error}"); }
+    }
+}
+
+fn create(service: &NavigationService, url: &str, mode: &str) -> (Probe, String) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/initial_navigation.py");
+    let address = format!("http://{}", service.endpoint().local_addr());
+    let child = Command::new("python3").arg("-B").arg(script).args([&address, url, mode])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the appliance CDP client starts");
+    let mut probe = Probe(child);
+    let mut target = String::new();
+    BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut target).expect("the client returned a target");
+    assert!(!target.trim().is_empty(), "the client created a target");
+    (probe, target.trim().to_owned())
+}
+
+fn page(service: &NavigationService, url: &str) -> (Probe, String) { create(service, url, "attach") }
+
+fn finish(probe: &mut Probe, command: &str) {
+    writeln!(probe.0.stdin.take().unwrap(), "{command}").unwrap();
+    assert!(probe.0.wait().unwrap().success(), "the appliance CDP client completed");
+}
+
+fn completion(service: &NavigationService, target: &str) -> asm_headless_fetch::NavigationCompletion {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(result) = service.take_completion(target) { return result; }
+        assert!(Instant::now() < deadline, "initial navigation did not complete");
+        std::thread::yield_now();
+    }
+}
+
+fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
+    smol::block_on(smol::future::or(async { receiver.recv().await.is_ok() }, async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        false
+    }))
+}
+
+#[test]
+fn appliance_page_with_http_url_loads_without_a_page_navigate_command() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain";
+    let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "http://forms.test/initial");
+    finish(&mut probe, "detach");
+    let response = completion(&service, &target).outcome.unwrap();
+    assert_eq!(response.body, b"plain");
+    assert!(relay.observations().request_bytes.lock().unwrap().starts_with(b"GET /initial "));
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn created_http_target_loads_without_any_attachment() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain";
+    let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = create(&service, "http://forms.test/unattached", "unattached");
+    let result = completion(&service, &target).outcome.unwrap();
+    assert_eq!(result.body, b"plain");
+    finish(&mut probe, "inspect");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn appliance_page_returns_before_https_response_and_survives_debugger_disconnect() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let origin = HttpsOrigin::new(OriginScript::DeferredResponse {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecure".to_vec(),
+        request_seen: sent, release: released,
+    });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "https://verified.https.test/initial");
+    assert!(wait_signal(&seen), "the target began its request before a response");
+    assert!(service.take_completion(&target).is_none());
+    finish(&mut probe, "detach");
+    release.send(()).unwrap();
+    assert_eq!(completion(&service, &target).outcome.unwrap().body, b"secure");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn closing_appliance_created_page_cancels_its_initial_request() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (closed, observed) = smol::channel::bounded(1);
+    let origin = HttpsOrigin::new(OriginScript::StallResponse { request_seen: sent, observed: closed });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "https://verified.https.test/stalled");
+    assert!(wait_signal(&seen), "the target sent its initial request");
+    finish(&mut probe, "close");
+    assert!(wait_signal(&observed), "closing the target closed the origin connection");
+    assert!(service.take_completion(&target).is_none());
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn later_page_navigation_replaces_the_initial_request() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (closed, observed) = smol::channel::bounded(1);
+    let initial = HttpsOrigin::new(OriginScript::StallResponse { request_seen: sent, observed: closed });
+    let replacement = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nreplacement".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![initial, replacement]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "https://verified.https.test/initial");
+    assert!(wait_signal(&seen), "the initial request reached the origin");
+    finish(&mut probe, "navigate");
+    assert!(wait_signal(&observed), "the initial request was canceled");
+    assert_eq!(completion(&service, &target).outcome.unwrap().body, b"replacement");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn failed_initial_https_navigation_remains_reachable() {
+    let origin = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(), closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "https://wrong-host.https.test/failure");
+    assert!(matches!(completion(&service, &target).outcome, Err(FetchError::Http1(_))));
+    finish(&mut probe, "inspect");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}

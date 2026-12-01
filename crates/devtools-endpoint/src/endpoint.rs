@@ -36,15 +36,19 @@ pub struct NavigationResult {
     pub is_download: bool,
 }
 
-/// One page navigation request with a single-use response. Dropping it reports an error.
+/// A target navigation, optionally carrying a single-use debugger response.
+/// Dropping an unanswered debugger command reports an error to its session.
 pub struct NavigationCommand {
     pub(crate) target_id: String,
     pub(crate) url: String,
-    pub(crate) id: i32,
-    pub(crate) sink: Weak<SessionSink>,
-    pub(crate) answered: bool,
+    pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
     pub(crate) registry: Weak<Mutex<Registry>>,
+}
+
+pub(crate) enum NavigationReply {
+    Command { id: i32, sink: Weak<SessionSink> },
+    Initial,
 }
 
 /// The lifetime of a page target, independent of its debugger sessions.
@@ -81,17 +85,20 @@ impl NavigationCommand {
         })
     }
 
-    /// Sends the result to the requesting socket; returns false if it is gone or full.
+    /// Sends a command result to its requesting socket, or completes initial navigation.
+    /// Returns false if the socket or target is gone, or the socket queue is full.
     pub fn respond(mut self, result: NavigationResult) -> bool {
-        self.answered = true;
-        self.sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::navigation_result(self.id, &result)))
+        match self.reply.take().expect("a navigation can only be answered once") {
+            NavigationReply::Command { id, sink } => sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::navigation_result(id, &result))),
+            NavigationReply::Initial => !self.target_closed.is_closed(),
+        }
     }
 }
 
 impl Drop for NavigationCommand {
     fn drop(&mut self) {
-        if !self.answered && let Some(sink) = self.sink.upgrade() {
-            sink.push(&crate::cdp::navigation_error(self.id));
+        if let Some(NavigationReply::Command { id, sink }) = self.reply.take() && let Some(sink) = sink.upgrade() {
+            sink.push(&crate::cdp::navigation_error(id));
         }
     }
 }
