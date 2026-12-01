@@ -132,6 +132,7 @@ pub fn encoded_data_length(headers: &HttpResponseHeaders, body: usize) -> usize 
     head + body
 }
 
+/// Chromium's CDP `errorText` spelling for a net error code; unknown codes use `net::ERR_FAILED`, as `net::ErrorToShortString` does.
 pub fn error_text(code: i32) -> String {
     format!("net::{}", error_name(code))
 }
@@ -171,6 +172,16 @@ fn error_name(code: i32) -> &'static str {
         -212 => "ERR_CERT_NAME_CONSTRAINT_VIOLATION",
         -213 => "ERR_CERT_VALIDITY_TOO_LONG",
         -217 => "ERR_CERT_KNOWN_INTERCEPTION_BLOCKED",
-        other => panic!("unmapped net error {other}"),
+        _ => "ERR_FAILED",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_text;
+
+    #[test]
+    fn an_unmapped_net_error_renders_as_err_failed() {
+        assert_eq!(error_text(-9999), "net::ERR_FAILED");
     }
 }
