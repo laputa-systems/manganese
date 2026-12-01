@@ -4,10 +4,10 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Paused 2026-12-01:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Resume with “resume the roadmap”. Use native subagents for delegated work.
-- **Last accepted source:** `d104f1f`. Integration is green for the checks run. `make check lint assembly A=headless-fetch` passed all 55 tests. `make https-h2-navigation https-netlog-failures` reproduced the tracked first H2 HEADERS frame and both failure NetLogs byte-for-byte. The plain and TLS HTTP/1 navigation headers remain covered by the same assembly suite.
-- **Next slice:** HTTP/1 retry renegotiating H2. First run `rg -n 'Misdirected|ProtocolChanged' crates/http1/src/client.rs crates/asm-headless-fetch/src/https.rs`. Pin Chromium behavior for an HTTP/1 `421` response followed by fresh TLS with H2 ALPN, then add a relay regression before changing dispatch. See [Oracle](oracle.md) and [Sequence](#sequence).
-- **Remaining R1 D:** request bodies, H2 idle GOAWAY, H2 net-error mapping, H2 CDP transfer sizes, and the full frozen workloads. Four of the 15 Chromium-complete TLS suites remain open, all CBC. Full assembly acceptance and `make closure` remain open.
+- **Active:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Use native subagents for delegated work.
+- **Last accepted source:** `95843b7`. `make check lint assembly A=headless-fetch` passed all 56 tests. The HTTP/1 seen (631) and holdout (320) suites passed. `make https-misdirected-h2` confirms Chromium retries an HTTP/1.1 421 through a second verified TLS tunnel, negotiates H2, and exposes only the final H2 200. The assembly replay takes that path and returns the H2 body. First HEADERS and HTTP/1 navigation parity remain covered.
+- **Next slice:** pin the frozen browser's H2 frame and socket behavior when an idle session closes. Start from `h2_exchange` in `oracle/harness/https/sidecar.py` and the H2 relay cases in `crates/asm-headless-fetch/tests/https.rs`. See [Oracle](oracle.md) and [Sequence](#sequence).
+- **Remaining R1 D:** request bodies, H2 net-error mapping, H2 CDP transfer sizes, and the full frozen workloads. Four of the 15 Chromium-complete TLS suites remain open, all CBC. Full assembly acceptance and `make closure` remain open.
 - **SQLite regression:** `2bbac57` fixes the premature reader abort on deferred nested schema rollback. The 398 seen cases, 260 holdouts and all 5,436 cases from `make box-fuzz BOX=sqlite SEED=1796086922123610536 CASES=5436` passed. Case 5435 is the original failure. The Rust regression is `crates/sqlite/tests/nested_rollback.rs`.
 - **Parked branches:** None.
 - **Other open work:** file the owed `Upstream draft:` issues in the leveldb-rs fork at `9c32133` and the Turso fork at `f7f24ec99e`. On the next zstd oracle build, replay the empty compressed-block frame before filing the zstd-rs draft for `7745aae` or reverting it with a regression case.
