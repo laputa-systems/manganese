@@ -1,0 +1,113 @@
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use devtools_endpoint::endpoint::{Endpoint, NavigationResult};
+use devtools_endpoint::launch;
+use devtools_endpoint::registry::SequenceIds;
+
+fn browser(endpoint: &Endpoint) -> TcpStream {
+    let mut socket = TcpStream::connect(endpoint.local_addr()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write!(socket, "GET /devtools/browser/{} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", launch::BROWSER_ID).unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") { let mut byte = [0]; socket.read_exact(&mut byte).unwrap(); head.push(byte[0]); }
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    socket
+}
+
+fn send(socket: &mut TcpStream, text: &str) {
+    let payload = text.as_bytes();
+    let key = [1u8, 2, 3, 4];
+    let mut frame = vec![0x81];
+    if payload.len() < 126 { frame.push(0x80 | payload.len() as u8); }
+    else { frame.push(0xfe); frame.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
+    frame.extend_from_slice(&key);
+    frame.extend(payload.iter().enumerate().map(|(i, byte)| byte ^ key[i % 4]));
+    socket.write_all(&frame).unwrap();
+}
+
+fn recv(socket: &mut TcpStream) -> String {
+    let mut head = [0; 2];
+    socket.read_exact(&mut head).unwrap();
+    let size = match head[1] & 0x7f {
+        126 => { let mut bytes = [0; 2]; socket.read_exact(&mut bytes).unwrap(); u16::from_be_bytes(bytes) as usize }
+        size => size as usize,
+    };
+    let mut payload = vec![0; size];
+    socket.read_exact(&mut payload).unwrap();
+    String::from_utf8(payload).unwrap()
+}
+
+fn target(reply: &str) -> &str {
+    reply.split_once("\"targetId\":\"").unwrap().1.split('"').next().unwrap()
+}
+
+#[test]
+fn target_creation_queues_navigation_without_a_debugger_session() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"HTTP://example.test/path"}}"#);
+    let reply = recv(&mut socket);
+    let target = target(&reply).to_owned();
+    let navigation = smol::block_on(receiver.recv()).unwrap();
+    assert_eq!(navigation.target_id(), target);
+    assert_eq!(navigation.url(), "http://example.test/path");
+    let lifetime = navigation.target_lifetime();
+    assert!(navigation.respond(NavigationResult { frame_id: target.clone(), loader_id: Some("loader".into()), error_text: None, is_download: false }));
+    send(&mut socket, r#"{"id":2,"method":"Browser.getVersion"}"#);
+    assert!(recv(&mut socket).starts_with(r#"{"id":2,"result":{"protocolVersion":"#));
+    send(&mut socket, &format!(r#"{{"id":3,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
+    assert_eq!(recv(&mut socket), r#"{"id":3,"result":{"success":true}}"#);
+    assert!(lifetime.is_closed());
+}
+
+#[test]
+fn closing_the_created_target_cancels_initial_navigation() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    send(&mut socket, r#"{"id":4,"method":"Target.createTarget","params":{"url":"https://example.test/"}}"#);
+    let reply = recv(&mut socket);
+    let target = target(&reply).to_owned();
+    let navigation = smol::block_on(receiver.recv()).unwrap();
+    let lifetime = navigation.target_lifetime();
+    send(&mut socket, &format!(r#"{{"id":5,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
+    assert_eq!(recv(&mut socket), r#"{"id":5,"result":{"success":true}}"#);
+    assert!(lifetime.is_closed());
+    assert!(!navigation.respond(NavigationResult { frame_id: target, loader_id: None, error_text: None, is_download: false }));
+}
+
+#[test]
+fn full_initial_navigation_queue_rejects_creation_without_leaving_a_target() {
+    let (endpoint, _receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    for id in 0..32 {
+        send(&mut socket, &format!(r#"{{"id":{id},"method":"Target.createTarget","params":{{"url":"http://example.test/{id}"}}}}"#));
+        assert!(recv(&mut socket).contains("\"targetId\""));
+    }
+    send(&mut socket, r#"{"id":32,"method":"Target.createTarget","params":{"url":"http://example.test/full"}}"#);
+    assert_eq!(recv(&mut socket), r#"{"id":32,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
+    send(&mut socket, r#"{"id":33,"method":"Target.getTargets"}"#);
+    assert_eq!(recv(&mut socket).matches("\"type\":\"page\"").count(), 33);
+}
+
+#[test]
+fn blank_target_needs_no_navigation_and_closed_consumer_rejects_http() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    assert!(recv(&mut socket).contains("\"targetId\""));
+    let request = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_millis(100)).await; None }));
+    assert!(request.is_none());
+    drop(receiver);
+    send(&mut socket, r#"{"id":2,"method":"Target.createTarget","params":{"url":"https://example.test/"}}"#);
+    assert_eq!(recv(&mut socket), r#"{"id":2,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
+}

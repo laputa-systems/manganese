@@ -248,6 +248,16 @@ pub(crate) fn close_target(message: &[u8]) -> Option<String> {
     string_field(&values, 0).map(str::to_owned)
 }
 
+pub(crate) fn create_target_navigation(message: &[u8]) -> Option<(i32, String)> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Target.createTarget" { return None; }
+    let fields = [Field { name: "url", kind: FieldKind::String, optional: false }];
+    let values = deserialize_params(command.params(), &fields).ok()?;
+    let url = target_url(string_field(&values, 0)?);
+    (url.starts_with("http://") || url.starts_with("https://")).then_some((command.call_id()?, url))
+}
+
 pub(crate) enum AttachmentRequest {
     Attach { id: i32, target: String, flattened: bool },
     Detach { id: i32, session: Option<String>, target: Option<String> },
