@@ -301,8 +301,19 @@ impl Origin<'_> {
                 *self.tls.server_name.lock().expect("server name lock") = self.conn.side().server_name().map(|name| name.as_ref().to_owned());
                 *self.tls.alpn.lock().expect("alpn lock") = self.conn.alpn_protocol().map(|protocol| protocol.as_ref().to_vec());
                 *self.tls.negotiated_suite.lock().expect("suite lock") = self.conn.negotiated_cipher_suite().map(|suite| suite.suite().0);
-                if self.plaintext.windows(4).any(|window| window == b"\r\n\r\n") {
-                    return Some(std::mem::take(&mut self.plaintext));
+                if let Some(end) = self.plaintext.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head_len = end + 4;
+                    let content_length = self.plaintext[..end].split(|byte| *byte == b'\n').find_map(|line| {
+                        let mut fields = line.splitn(2, |byte| *byte == b':');
+                        if fields.next()?.eq_ignore_ascii_case(b"content-length") { fields.next() } else { None }
+                    });
+                    let body_len: usize = match content_length {
+                        Some(value) => std::str::from_utf8(value.trim_ascii()).ok()?.parse().ok()?,
+                        None => 0,
+                    };
+                    let mut request = std::mem::take(&mut self.plaintext);
+                    self.read_exact_plain(&mut request, head_len.checked_add(body_len)?).ok()?;
+                    return Some(request);
                 }
             }
             match self.read_more() {

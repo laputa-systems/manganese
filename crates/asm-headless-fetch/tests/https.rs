@@ -210,25 +210,29 @@ fn a_verified_h2_post_sends_the_frozen_browser_upload() {
 #[test]
 fn a_verified_http1_post_sends_the_same_fixed_length_body() {
     let body = include_bytes!("../data/wire/browser-h2-post.body");
-    let mut relay = spawn_relay(RelayMode::Https(serving(b"posted", Closing::CloseNotify)));
-    let fetched = https_post_through_traced(
-        relay.address(),
-        relay.counter().clone(),
-        HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
-        &fixture_tls(),
-        &NetLog::disabled(),
-        &Cdp::disabled(),
-    );
-    relay.stop_and_join();
+    let fragmented = body.repeat(4_096);
+    for body in [body.as_slice(), fragmented.as_slice()] {
+        let mut relay = spawn_relay(RelayMode::Https(serving(b"posted", Closing::CloseNotify)));
+        let fetched = https_post_through_traced(
+            relay.address(),
+            relay.counter().clone(),
+            HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+            &fixture_tls(),
+            &NetLog::disabled(),
+            &Cdp::disabled(),
+        );
+        relay.stop_and_join();
 
-    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http11)));
-    assert_eq!(fetched.outcome.expect("the origin responds after the POST"), b"posted");
-    let request = relay.observations().request.lock().expect("request lock");
-    let (headers, uploaded) = request.split_once("\r\n\r\n").expect("the origin read the request");
-    assert!(headers.starts_with("POST /witness HTTP/1.1\r\n"));
-    assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
-    assert_eq!(uploaded.as_bytes(), body);
-    assert_eq!(relay.counter().active(), 0);
+        assert_eq!(fetched.negotiated, Some(Some(NextProto::Http11)));
+        assert_eq!(fetched.outcome.expect("the origin responds after the POST"), b"posted");
+        let request = relay.observations().request.lock().expect("request lock");
+        let (headers, uploaded) = request.split_once("\r\n\r\n").expect("the origin read the request");
+        assert!(headers.starts_with("POST /witness HTTP/1.1\r\n"));
+        assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
+        assert_eq!(uploaded.len(), body.len(), "the origin captured the complete request body");
+        assert!(uploaded.as_bytes() == body, "the origin captured the uploaded bytes verbatim");
+        assert_eq!(relay.counter().active(), 0);
+    }
 }
 
 #[test]
