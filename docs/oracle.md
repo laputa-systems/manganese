@@ -149,8 +149,8 @@ deadline during the SOCKS handshake or while the body is in flight cancels the f
 relay connection; and the endpoint listener and relay thread stop without a live child or an open
 socket. Two negative controls fail when the deadline is not raced against the fetch or when the
 connection handle is not released, so the assertions are sensitive to the wiring. This is a
-service-assembly witness, not the M3 `headless-fetch` exit: CDP, NetLog and wire-capture parity for
-the frozen workloads is still unproved.
+service-assembly witness, not the M3 `headless-fetch` exit: CDP parity and the frozen-workload
+captures are still unproved.
 
 The H1 wire cases (`tests/wire.rs`) close the request half: each decodes a pinned http1 box record,
 builds the same `RequestInfo` and `PreparedRequest`, runs `fetch_prepared` through the real
@@ -165,6 +165,23 @@ request HEADERS frame with the http2 oracle's: the flags and priority payload ag
 differs in pseudo-header order (`:method, :scheme, :authority, :path` against Chromium's
 `:method, :authority, :scheme, :path`); closing that needs a generic engine ordering hook, and the
 assembly still sends only `user-agent` and `accept`.
+
+The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a normalized `net::NetLog`
+capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
+`type|phase|source-type|source-ordinal|params` under `--netlog`; the assembly publishes the same
+vocabulary at its own seams, with values taken from the real request, response, proxy, socket,
+TLS and H2 engines. Four H1 cases and the H2 witness match every emitted event and parameter in
+order (26 to 33 emitted of 52 to 71 oracle events; the omitted events are the job, pool, resolver
+and cookie-store layers the assembly does not instantiate). The H2 proxy, connect and TLS events are
+named as not comparable because the oracle's scripted socket has no transport or TLS layer. Two
+frozen-browser navigations, plain HTTP and verified HTTPS, match 26 and 31 emitted events by type,
+phase, source and order; their parameters are not compared because the browser navigates with its
+own header set. Timings, private source ids and address ports are normalized away. The H2
+`SEND_HEADERS` parameters remain uncompared until the pseudo-header order and the full request
+header set are closed; the error and cancellation sequences are emitted but not yet oracle-compared
+because the pinned http1 records have no failing or cancelled case. CDP `Network` events remain a
+later slice; they need request ids at the fetch path, `requestWillBeSent`, `responseReceived`,
+`dataReceived`, `loadingFinished` and `loadingFailed`.
 
 The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
