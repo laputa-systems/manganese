@@ -22,6 +22,7 @@ use rustls::{Connection, ServerConfig, ServerSide, Tcp, VecInput};
 use smol::channel::{self, Sender as AsyncSender};
 use socks_egress::{ConnectError, Destination, SocksConnector, Tunnel};
 use crate::netlog::{NetLog, SourceType};
+use crate::cdp::Cdp;
 use tls_client::{BrowserTls, CertificatePolicy, NextProto, TlsFailure, TlsStream, TrustEntry, TrustKind};
 
 use crate::{ConnectionCounter, RelayObservations, RetainedConnections, TestLiveness, TrackedRelay, TrackedStream, USER_AGENT, egress, make_request, spawn_relay, RelayMode, OBSERVATION_TIMEOUT, RELAY_POLL_INTERVAL, TRIGGER_ELAPSED};
@@ -797,10 +798,30 @@ fn body_error(error: SendError) -> FetchError {
 }
 
 pub fn https_fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, tls: &BrowserTls) -> HttpsFetch {
-    https_fetch_through_logged(relay, counter, url, tls, &NetLog::disabled())
+    https_fetch_through_traced(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled())
 }
 
 pub fn https_fetch_through_logged(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, tls: &BrowserTls, log: &NetLog) -> HttpsFetch {
+    https_fetch_through_traced(relay, counter, url, tls, log, &Cdp::disabled())
+}
+
+fn fetch_error_text(error: &FetchError) -> String {
+    if let FetchError::Http2(error) = error
+        && let Some(transport) = error.transport()
+    {
+        return crate::cdp::error_text(socks_egress::NetError::from_io(transport).code());
+    }
+    crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED))
+}
+
+pub fn https_fetch_through_traced(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    url: &str,
+    tls: &BrowserTls,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> HttpsFetch {
     let executor = smol::LocalExecutor::new();
     let request = make_request(url);
     let retained = RetainedConnections::default();
@@ -814,8 +835,16 @@ pub fn https_fetch_through_logged(relay: SocketAddr, counter: Arc<ConnectionCoun
             handles.borrow_mut().push(exec.spawn(future));
         };
         let outcome = async {
+            cdp.request_will_be_sent(&crate::request_method(&request.wire_bytes()), url);
             crate::netlog::proxy_resolution(log, relay);
-            let dialed = dial_https(&egress, relay, tls, request.destination(), &negotiated, log).await?;
+            let dialed = match dial_https(&egress, relay, tls, request.destination(), &negotiated, log).await {
+                Ok(dialed) => dialed,
+                Err(error) => {
+                    let error = FetchError::from(error);
+                    cdp.loading_failed(&fetch_error_text(&error), false);
+                    return Err(error);
+                }
+            };
             match dialed {
                 Dialed::Http1(connected) => {
                     let mut first = Some(connected);
@@ -838,36 +867,75 @@ pub fn https_fetch_through_logged(relay: SocketAddr, counter: Arc<ConnectionCoun
                     crate::netlog::request_body(log, &wire);
                     crate::netlog::request_sent(log, &wire);
                     log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                    let mut response = client::send(&request, dial, &spawn).await?;
+                    let mut response = match client::send(&request, dial, &spawn).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let error = FetchError::from(error);
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
+                    };
                     crate::netlog::response_headers(log, &response.headers);
                     log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                    let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+                    cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
                     let mut body = Vec::new();
                     loop {
                         log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                         let next = response.next_chunk().await;
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                         match next {
-                            Some(chunk) => body.extend_from_slice(&chunk.map_err(body_error)?),
+                            Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                            Some(Err(error)) => {
+                                let error = body_error(error);
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                return Err(error);
+                            }
                             None => break,
                         }
                     }
+                    cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
                     Ok(body)
                 }
                 Dialed::Http2(stream) => {
                     let host = request.destination().host().to_owned();
                     crate::netlog::h2_session_begin(log, &host);
-                    let (client, connection) = h2_client::connect(stream).await.map_err(|error| FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error))))?;
+                    let (client, connection) = match h2_client::connect(stream).await {
+                        Ok(connected) => connected,
+                        Err(error) => {
+                            let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
+                    };
                     spawn(Box::pin(async move {
                         let _ = connection.await;
                     }));
                     let request = h2_request(url);
                     crate::netlog::h2_request_sent(log, &request, h2_client::RequestPriority::DEFAULT.wire_weight());
-                    let mut response = client.request(request).await.map_err(FetchError::Http2)?;
+                    let mut response = match client.request(request).await {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let error = FetchError::Http2(error);
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
+                    };
                     crate::netlog::h2_response(log, response.status());
+                    let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
+                    cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
                     let mut body = Vec::new();
                     while let Some(chunk) = response.next_chunk().await {
-                        body.extend_from_slice(&chunk.map_err(FetchError::Http2)?);
+                        match chunk {
+                            Ok(chunk) => body.extend_from_slice(&chunk),
+                            Err(error) => {
+                                let error = FetchError::Http2(error);
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                return Err(error);
+                            }
+                        }
                     }
+                    cdp.loading_finished(body.len());
                     crate::netlog::h2_session_close(log);
                     Ok(body)
                 }
@@ -903,6 +971,10 @@ pub struct HttpsCancellation {
 }
 
 pub fn cancel_https(phase: Phase) -> HttpsCancellation {
+    cancel_https_traced(phase, &Cdp::disabled())
+}
+
+pub fn cancel_https_traced(phase: Phase, cdp: &Cdp) -> HttpsCancellation {
     let (signal_tx, signal_rx) = channel::bounded(1);
     let (observed_tx, observed_rx) = channel::bounded(1);
     let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -937,6 +1009,7 @@ pub fn cancel_https(phase: Phase) -> HttpsCancellation {
             let egress = &egress;
             let tls = &tls;
             let negotiated = &negotiated;
+            cdp.request_will_be_sent(&crate::request_method(&request.wire_bytes()), HTTPS_URL);
             let mut response = match client::send(
                 &request,
                 |destination| async move {
@@ -951,13 +1024,24 @@ pub fn cancel_https(phase: Phase) -> HttpsCancellation {
             .await
             {
                 Ok(response) => response,
-                Err(_) => return "failed",
-            };
-            while let Some(chunk) = response.next_chunk().await {
-                if chunk.is_err() {
+                Err(error) => {
+                    cdp.loading_failed(&fetch_error_text(&FetchError::from(error)), false);
                     return "failed";
                 }
+            };
+            let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+            cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
+            let mut body = Vec::new();
+            while let Some(chunk) = response.next_chunk().await {
+                match chunk {
+                    Ok(chunk) => body.extend_from_slice(&chunk),
+                    Err(error) => {
+                        cdp.loading_failed(&fetch_error_text(&body_error(error)), false);
+                        return "failed";
+                    }
+                }
             }
+            cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
             "complete"
         };
         let cancel = async {
@@ -970,6 +1054,9 @@ pub fn cancel_https(phase: Phase) -> HttpsCancellation {
             let _ = release_tx.try_send(());
         };
         let (outcome, ()) = smol::future::zip(smol::future::or(fetch, cancel), arm).await;
+        if outcome == "canceled" {
+            cdp.loading_failed(&crate::cdp::error_text(crate::cdp::ERR_ABORTED), true);
+        }
         retained.release();
         tasks.borrow_mut().clear();
         let observed = smol::future::or(async { observed_rx.recv().await.is_ok() }, async {

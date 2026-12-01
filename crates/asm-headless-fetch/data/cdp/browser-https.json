@@ -1,0 +1,5 @@
+# case browser-https kind=kind|method=request method|url=request url|type=resource type; responseReceived adds status|mimeType|protocol|fromDiskCache, loadingFinished adds encodedDataLength, loadingFailed adds errorText|canceled
+# case browser-https https://verified.https.test/
+{"kind":"Network.requestWillBeSent","method":"GET","url":"https://verified.https.test/","type":"Document"}
+{"kind":"Network.responseReceived","method":"GET","url":"https://verified.https.test/","type":"Document","status":200,"mimeType":"text/html","protocol":"http/1.1","fromDiskCache":false}
+{"kind":"Network.loadingFinished","method":"GET","url":"https://verified.https.test/","type":"Document","encodedDataLength":103}

@@ -1,0 +1,96 @@
+use std::sync::Arc;
+
+use asm_headless_fetch::{
+    Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, Phase, Presented, RelayMode, cancel_https_traced, fetch_through_traced, fixture_tls,
+    https_fetch_through_traced, spawn_relay,
+};
+
+const CAPTURE: &str = include_str!("../data/cdp/browser-https.json");
+const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<!doctype html>ok!!!";
+const HTTP1_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+
+fn capture() -> Vec<String> {
+    CAPTURE
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_pinned_https_navigation_publishes_the_frozen_browser_events() {
+    let origin = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let cdp = Cdp::enabled();
+    let fetched = https_fetch_through_traced(
+        relay.address(),
+        Arc::clone(relay.counter()),
+        "https://verified.https.test/",
+        &fixture_tls(),
+        &NetLog::disabled(),
+        &cdp,
+    );
+    relay.stop_and_join();
+    assert_eq!(fetched.outcome.expect("the verified HTTPS fetch completes"), b"<!doctype html>ok!!!".to_vec());
+
+    let captured = capture();
+    assert_eq!(captured.len(), 3, "the frozen browser records the request, the response head and body completion");
+    assert_eq!(cdp.render(), captured, "the assembly publishes the frozen browser's Network events");
+}
+
+#[test]
+fn a_plain_http_success_publishes_the_request_response_and_completion() {
+    let mut relay = spawn_relay(RelayMode::Replay { response: HTTP1_RESPONSE.to_vec(), hold_open: false });
+    let cdp = Cdp::enabled();
+    let fetched = fetch_through_traced(
+        relay.address(),
+        Arc::clone(relay.counter()),
+        "http://c01.http1.test/",
+        &NetLog::disabled(),
+        &cdp,
+    )
+    .expect("the plain HTTP fetch completes");
+    relay.stop_and_join();
+    assert_eq!(fetched.status, 200);
+    assert_eq!(fetched.body, b"hello".to_vec());
+    assert_eq!(
+        cdp.render(),
+        [
+            r#"{"kind":"Network.requestWillBeSent","method":"GET","url":"http://c01.http1.test/","type":"Document"}"#,
+            r#"{"kind":"Network.responseReceived","method":"GET","url":"http://c01.http1.test/","type":"Document","status":200,"mimeType":"text/plain","protocol":"http/1.1","fromDiskCache":false}"#,
+            r#"{"kind":"Network.loadingFinished","method":"GET","url":"http://c01.http1.test/","type":"Document","encodedDataLength":88}"#,
+        ]
+    );
+}
+
+#[test]
+fn an_https_handshake_failure_publishes_loading_failed_with_the_net_error() {
+    let mut origin = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    origin.presented = Presented::Expired;
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let cdp = Cdp::enabled();
+    let fetched = https_fetch_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp);
+    relay.stop_and_join();
+    assert!(fetched.outcome.is_err(), "the expired chain fails the navigation");
+    assert_eq!(
+        cdp.render(),
+        [
+            r#"{"kind":"Network.requestWillBeSent","method":"GET","url":"https://verified.https.test/witness","type":"Document"}"#,
+            r#"{"kind":"Network.loadingFailed","method":"GET","url":"https://verified.https.test/witness","type":"Document","errorText":"net::ERR_CERT_DATE_INVALID","canceled":false}"#,
+        ]
+    );
+}
+
+#[test]
+fn a_cancelled_https_navigation_publishes_loading_failed_as_cancelled() {
+    let cdp = Cdp::enabled();
+    let cancellation = cancel_https_traced(Phase::TlsHandshake, &cdp);
+    assert_eq!(cancellation.outcome, "canceled");
+    assert_eq!(
+        cdp.render(),
+        [
+            r#"{"kind":"Network.requestWillBeSent","method":"GET","url":"https://verified.https.test/witness","type":"Document"}"#,
+            r#"{"kind":"Network.loadingFailed","method":"GET","url":"https://verified.https.test/witness","type":"Document","errorText":"net::ERR_ABORTED","canceled":true}"#,
+        ]
+    );
+}

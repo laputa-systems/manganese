@@ -31,9 +31,12 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 mod https;
 pub use https::{
     Closing, Credential, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
-    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, fixture_tls, https_fetch, https_fetch_through, https_fetch_through_logged,
-    rsa_fixture_tls,
+    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, https_fetch_through,
+    https_fetch_through_logged, https_fetch_through_traced, rsa_fixture_tls,
 };
+
+mod cdp;
+pub use cdp::Cdp;
 
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
@@ -632,11 +635,40 @@ pub struct Fetched {
 }
 
 pub fn fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str) -> Result<Vec<u8>, SendError> {
-    fetch_prepared(relay, counter, &make_request(url)).map(|fetched| fetched.body)
+    fetch_through_traced(relay, counter, url, &NetLog::disabled(), &Cdp::disabled()).map(|fetched| fetched.body)
+}
+
+pub fn fetch_through_traced(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    url: &str,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> Result<Fetched, SendError> {
+    let request = make_request(url);
+    cdp.request_will_be_sent(&request_method(&request.wire_bytes()), url);
+    fetch_prepared_traced(relay, counter, &request, log, cdp)
 }
 
 pub fn fetch_prepared(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest) -> Result<Fetched, SendError> {
     fetch_prepared_logged(relay, counter, request, &NetLog::disabled())
+}
+
+pub fn fetch_prepared_logged(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest, log: &NetLog) -> Result<Fetched, SendError> {
+    fetch_prepared_traced(relay, counter, request, log, &Cdp::disabled())
+}
+
+fn request_method(wire: &[u8]) -> String {
+    String::from_utf8_lossy(wire.split(|byte| *byte == b' ').next().unwrap_or_default()).into_owned()
+}
+
+fn send_error_text(error: &SendError) -> String {
+    let code = match error {
+        SendError::Connect(error) => error.net_error().code(),
+        SendError::Net(error) => error.code() as i32,
+        SendError::Transport(_) => cdp::ERR_FAILED,
+    };
+    cdp::error_text(code)
 }
 
 async fn connect_once(
@@ -659,7 +691,13 @@ async fn connect_once(
     }
 }
 
-pub fn fetch_prepared_logged(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest, log: &NetLog) -> Result<Fetched, SendError> {
+fn fetch_prepared_traced(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    request: &PreparedRequest,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> Result<Fetched, SendError> {
     let executor = smol::LocalExecutor::new();
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
@@ -673,7 +711,13 @@ pub fn fetch_prepared_logged(relay: SocketAddr, counter: Arc<ConnectionCounter>,
         };
         let outcome = async {
             netlog::proxy_resolution(log, relay);
-            let mut first = Some(connect_once(&egress, relay, request.destination(), log).await.map_err(SendError::Connect)?);
+            let mut first = match connect_once(&egress, relay, request.destination(), log).await {
+                Ok(connected) => Some(connected),
+                Err(error) => {
+                    cdp.loading_failed(&cdp::error_text(error.net_error().code()), false);
+                    return Err(SendError::Connect(error));
+                }
+            };
             let egress = &egress;
             let log = log;
             let dial = move |destination| {
@@ -689,20 +733,33 @@ pub fn fetch_prepared_logged(relay: SocketAddr, counter: Arc<ConnectionCounter>,
             netlog::request_body(log, &wire);
             netlog::request_sent(log, &wire);
             log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-            let mut response = client::send(request, dial, &spawn).await?;
+            let mut response = match client::send(request, dial, &spawn).await {
+                Ok(response) => response,
+                Err(error) => {
+                    cdp.loading_failed(&send_error_text(&error), false);
+                    return Err(error);
+                }
+            };
             netlog::response_headers(log, &response.headers);
             log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
             let status = response.headers.response_code();
+            let mime_type = cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+            cdp.response_received(status, &mime_type, "http/1.1", false);
             let mut body = Vec::new();
             loop {
                 log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                 let next = response.next_chunk().await;
                 log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                 match next {
-                    Some(chunk) => body.extend_from_slice(&chunk?),
+                    Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                    Some(Err(error)) => {
+                        cdp.loading_failed(&send_error_text(&error), false);
+                        return Err(error);
+                    }
                     None => break,
                 }
             }
+            cdp.loading_finished(cdp::encoded_data_length(&response.headers, body.len()));
             Ok(Fetched { status, body })
         }
         .await;

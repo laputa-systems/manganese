@@ -24,6 +24,7 @@ CLIENTHELLOS = {}
 H2FRAMES = {}
 H2SERVER = {}
 FORCED = {case['name']: [] for case in CONFIG['cases']}
+NETWORK = {}
 LOCK = threading.Lock()
 
 
@@ -365,7 +366,7 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url):
+def observe(client, page, url, events=None):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
     client.send('Page.navigate', {'url': url}, session=page)
@@ -376,7 +377,10 @@ def observe(client, page, url):
             break
         method, params = event.get('method'), event.get('params', {})
         request_id = params.get('requestId')
-        if method == 'Network.requestWillBeSent' and params['request']['url'] == url:
+        navigation = method == 'Network.requestWillBeSent' and params['request']['url'] == url
+        if events is not None and method.startswith('Network.') and (navigation or request_id in requests):
+            events.append({'method': method, 'params': params})
+        if navigation:
             requests.add(request_id)
         elif request_id in requests and method == 'Network.responseReceived':
             details = params['response'].get('securityDetails', {})
@@ -415,13 +419,19 @@ try:
         page = client.page()
         client.send('Network.enable', session=page)
         client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
-        observed[case['name']] = {'started': int(time.time()), **observe(client, page, f"https://{case['host']}{case['path']}")}
+        events = [] if CONFIG.get('capture_network') else None
+        observed[case['name']] = {'started': int(time.time()), **observe(client, page, f"https://{case['host']}{case['path']}", events)}
+        if events is not None:
+            NETWORK[case['name']] = events
         client.send('Target.closeTarget', {'targetId': client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']})
 finally:
     server.shutdown()
     server.server_close()
     client.close()
 with LOCK:
-    print(json.dumps({'observed': observed, 'handshakes': HANDSHAKES, 'connects': CONNECTS,
-                      'clienthellos': CLIENTHELLOS, 'http2': H2FRAMES, 'http2_server': H2SERVER,
-                      'forced': FORCED, 'socks_bind': f"{SOCKS['host']}:{SOCKS['port']}"}))
+    result = {'observed': observed, 'handshakes': HANDSHAKES, 'connects': CONNECTS,
+              'clienthellos': CLIENTHELLOS, 'http2': H2FRAMES, 'http2_server': H2SERVER,
+              'forced': FORCED, 'socks_bind': f"{SOCKS['host']}:{SOCKS['port']}"}
+    if CONFIG.get('capture_network'):
+        result['network'] = NETWORK
+    print(json.dumps(result))
