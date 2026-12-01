@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use devtools_endpoint::compression::Inflater;
 use devtools_endpoint::endpoint::Endpoint;
+use devtools_endpoint::endpoint::NavigationResult;
 use devtools_endpoint::handler::ProtocolSource;
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -116,6 +117,81 @@ fn expect_no_frame(stream: &mut TcpStream) {
         Ok(0) => panic!("the endpoint closed the session"),
         Ok(_) => panic!("a frame arrived when none may be sent"),
         Err(error) => panic!("the read failed: {error}"),
+    }
+}
+
+#[test]
+fn page_navigation_uses_a_bounded_correlated_mailbox() {
+    let mut config = launch::config();
+    config.protocol = ProtocolSource::Bytes(FIXTURE.to_vec());
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), config, launch::registry(Box::new(SequenceIds::new())),
+    ).expect("the endpoint starts");
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    page.write_all(&masked_text(br#"{"id":17,"method":"Page.navigate","params":{"url":"https://example.test/path"}}"#)).unwrap();
+    let command = smol::block_on(receiver.recv()).expect("a navigation request");
+    assert_eq!(command.target_id(), launch::PAGE_ID);
+    assert_eq!(command.url(), "https://example.test/path");
+    command.respond(NavigationResult { frame_id: "frame\"1".into(), loader_id: Some("loader".into()), error_text: None, is_download: false });
+    let (_, reply) = read_frame(&mut page).expect("a correlated response");
+    assert_eq!(reply, br#"{"id":17,"result":{"frameId":"frame\"1","loaderId":"loader","isDownload":false}}"#);
+    browser.write_all(&masked_text(br#"{"id":18,"method":"Page.navigate","params":{"url":"https://example.test"}}"#)).unwrap();
+    assert!(String::from_utf8(read_frame(&mut browser).unwrap().1).unwrap().contains("wasn't found"));
+    page.write_all(&masked_text(br#"{"id":19,"method":"Page.navigate","params":{}}"#)).unwrap();
+    assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains("Invalid parameters"));
+    page.write_all(&masked_text(br#"{"id":22,"method":"Page.navigate","sessionId":"wrong","params":{"url":"https://example.test"}}"#)).unwrap();
+    assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains("Session with given id not found"));
+    page.write_all(&masked_text(br#"{"id":20,"method":"Page.navigate","params":{"url":"https://example.test","frameId":"other"}}"#)).unwrap();
+    assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains("not supported"));
+    drop(receiver);
+    page.write_all(&masked_text(br#"{"id":21,"method":"Page.navigate","params":{"url":"https://example.test"}}"#)).unwrap();
+    assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains("unavailable"));
+}
+
+#[test]
+fn navigation_requests_are_correlated_and_abandoned_work_is_answered() {
+    let mut config = launch::config();
+    config.protocol = ProtocolSource::Bytes(FIXTURE.to_vec());
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), config, launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    for id in [31, 32] {
+        let message = format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"https://example.test/{id}"}}}}"#);
+        page.write_all(&masked_text(message.as_bytes())).unwrap();
+    }
+    let first = smol::block_on(receiver.recv()).unwrap();
+    let second = smol::block_on(receiver.recv()).unwrap();
+    assert!(second.respond(NavigationResult { frame_id: "frame".into(), loader_id: None, error_text: Some("net error".into()), is_download: false }));
+    drop(first);
+    assert_eq!(read_frame(&mut page).unwrap().1, br#"{"id":32,"result":{"frameId":"frame","errorText":"net error","isDownload":false}}"#);
+    assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains(r#""id":31,"error""#));
+    drop(endpoint);
+    assert!(smol::block_on(receiver.recv()).is_none());
+}
+
+#[test]
+fn page_navigation_requires_opt_in_and_rejects_a_full_mailbox() {
+    let plain = endpoint();
+    let mut page = websocket(&plain, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    page.write_all(&masked_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://example.test"}}"#)).unwrap();
+    assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains("wasn't found"));
+
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    for id in 0..33 {
+        let message = format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"https://example.test"}}}}"#);
+        page.write_all(&masked_text(message.as_bytes())).unwrap();
+    }
+    let overflow = String::from_utf8(read_frame(&mut page).unwrap().1).unwrap();
+    assert!(overflow.contains(r#""id":32,"error""#));
+    assert!(overflow.contains("unavailable"));
+    drop(receiver);
+    for _ in 0..32 {
+        assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains("unavailable"));
     }
 }
 

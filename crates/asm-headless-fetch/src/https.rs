@@ -117,6 +117,8 @@ pub enum OriginScript {
     StallHandshake { hello_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallResponse { request_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallBody { partial: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
+    /// Writes a response head and waits before sending the rest of its body.
+    DeferredBody { partial: Vec<u8>, rest: Vec<u8>, head_sent: AsyncSender<()>, release: SyncReceiver<()> },
     H2Respond { body: Vec<u8>, closing: Closing },
     /// Ends the response stream and keeps the origin socket open for the client's shutdown.
     H2Idle(Vec<u8>),
@@ -595,6 +597,16 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             wait_for_release(release, stop);
             crate::observe_client_close(server.stream, observations);
             let _ = observed.try_send(());
+        }
+        OriginScript::DeferredBody { partial, rest, head_sent, release } => {
+            server.write(partial).expect("the origin writes the response head");
+            let _ = head_sent.try_send(());
+            wait_for_release(release, stop);
+            server.write(rest).expect("the origin writes the deferred body");
+            server.close_notify().expect("the origin sends close_notify");
+            observations.server_closed.store(true, Ordering::SeqCst);
+            let _ = server.stream.shutdown(std::net::Shutdown::Write);
+            server.observe_client_after_response();
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }

@@ -19,6 +19,8 @@ use crate::json::escape_html;
 use crate::json::pretty;
 use crate::registry::Registry;
 use crate::registry::Target;
+use crate::registry::TargetKind;
+use crate::endpoint::NavigationCommand;
 use crate::request::Request;
 use crate::response::Response;
 use crate::url::host_is_safe;
@@ -70,12 +72,12 @@ pub(crate) struct SessionSink {
 }
 
 impl SessionSink {
-    fn push(&self, event: &str) -> bool {
+    pub(crate) fn push(&self, event: &[u8]) -> bool {
         let accepted = {
             let mut pending = self.pending.lock().expect("no code panics while holding a session queue");
             let accepted = pending.len() < MAX_PENDING_EVENTS;
             if accepted {
-                pending.push_back(event.as_bytes().to_vec());
+                pending.push_back(event.to_vec());
             }
             accepted
         };
@@ -104,6 +106,7 @@ pub struct Handler {
     registry: Mutex<Registry>,
     address: SocketAddr,
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
+    navigation: Option<Sender<NavigationCommand>>,
 }
 
 fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
@@ -126,7 +129,11 @@ fn concat(parts: &[&[u8]]) -> Vec<u8> {
 
 impl Handler {
     pub fn new(config: Config, registry: Registry, address: SocketAddr) -> Self {
-        Self { config, registry: Mutex::new(registry), address, sessions: Mutex::new(Vec::new()) }
+        Self::with_navigation(config, registry, address, None)
+    }
+
+    pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<Sender<NavigationCommand>>) -> Self {
+        Self { config, registry: Mutex::new(registry), address, sessions: Mutex::new(Vec::new()), navigation }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -158,7 +165,7 @@ impl Handler {
             let Some(sink) = sink.upgrade() else {
                 continue;
             };
-            if attached == session && sink.network_enabled.load(Ordering::SeqCst) && sink.push(event) {
+            if attached == session && sink.network_enabled.load(Ordering::SeqCst) && sink.push(event.as_bytes()) {
                 delivered += 1;
             }
         }
@@ -342,6 +349,21 @@ impl Handler {
             return Answer { reply: Vec::new(), enabled_network: false };
         }
         handle_message(message, &mut registry, &self.config.identity)
+    }
+
+    pub(crate) fn handle_navigation(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
+        let (Some(sender), Session::Page(target_id)) = (&self.navigation, session) else { return None; };
+        if !self.registry().get(target_id).is_some_and(|target| target.kind == TargetKind::Page) {
+            return None;
+        }
+        match crate::cdp::navigation_request(message)? {
+            Err(reply) => Some(Answer { reply, enabled_network: false }),
+            Ok((id, url)) => {
+                let command = NavigationCommand { target_id: target_id.clone(), url, id, sink: Arc::downgrade(sink), answered: false };
+                let _ = sender.try_send(command);
+                Some(Answer { reply: Vec::new(), enabled_network: false })
+            }
+        }
     }
 }
 
