@@ -279,7 +279,13 @@ CDP result.
 `make https-h2-http1-required` resets a bodyless H2 request with HTTP_1_1_REQUIRED. The frozen
 browser opens a new verified tunnel and negotiates HTTP/1.1 even when the peer prefers H2.
 The assembly closes the old attempt, offers only HTTP/1.1 on the replacement, and publishes one
-final HTTP/1.1 response in CDP. Upload replay and GOAWAY fallback remain open.
+final HTTP/1.1 response in CDP.
+
+`make https-h2-goaway` leaves a bodyless request unprocessed with GOAWAY(NO_ERROR, last stream 0).
+The frozen browser and assembly both open a fresh TLS connection for each GOAWAY retry.
+The two retries are shared with REFUSED_STREAM. The fixtures cover success after
+two GOAWAYs, exhaustion after three, and exhaustion after one refusal followed by two GOAWAYs.
+Upload replay and GOAWAY with an error code remain open.
 
 `make https-h2-transfer` captures the frozen browser's terminal CDP `encodedDataLength` and the
 response frames that produced it. Chromium counts the final frame of each header block and the
