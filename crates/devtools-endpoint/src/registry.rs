@@ -31,12 +31,17 @@ pub struct Target {
     pub url: String,
     pub description: String,
     activity: u64,
+    closed: smol::channel::Receiver<()>,
+    close: smol::channel::Sender<()>,
 }
 
 impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
-        Self { id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0 }
+        let (close, closed) = smol::channel::bounded(1);
+        Self { id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed }
     }
+
+    pub(crate) fn closed(&self) -> smol::channel::Receiver<()> { self.closed.clone() }
 
     /// Marks the target as last used at `activity`; larger values are more recent.
     pub fn used_at(mut self, activity: u64) -> Self {
@@ -107,6 +112,9 @@ impl Registry {
     }
 
     pub fn close(&mut self, id: &str) -> bool {
+        if let Some(target) = self.targets.iter().find(|target| target.id == id) {
+            target.close.close();
+        }
         let before = self.targets.len();
         self.targets.retain(|target| target.id != id);
         self.targets.len() != before
@@ -203,11 +211,16 @@ mod tests {
     fn listing_follows_activity_and_creation_order_is_kept() {
         let mut registry = launch();
         let created = registry.create("about:blank");
+        let closed = created.closed();
+        assert!(!closed.is_closed());
         assert_eq!(registry.by_activity().iter().map(|target| target.id.as_str()).collect::<Vec<_>>(), [created.id.as_str(), "1", "2"]);
         assert!(registry.activate("2"));
         assert_eq!(registry.by_activity()[0].id, "2");
         assert_eq!(registry.targets().iter().map(|target| target.id.as_str()).collect::<Vec<_>>(), ["1", "2", created.id.as_str()]);
         assert!(registry.close("2") && !registry.close("2"));
         assert!(registry.get("2").is_none());
+        assert!(!closed.is_closed());
+        assert!(registry.close(&created.id));
+        assert!(closed.is_closed());
     }
 }

@@ -175,6 +175,8 @@ pub enum RelayMode {
     Https(HttpsOrigin),
     /// Serves one HTTPS origin script per successive SOCKS connection.
     HttpsSequence(Vec<HttpsOrigin>),
+    /// Serves the supplied HTTPS origins on independently owned connections.
+    HttpsConcurrent(Vec<HttpsOrigin>),
     Forward(SocketAddr),
 }
 
@@ -245,6 +247,9 @@ fn relay_loop(
     mode: RelayMode,
     observations: Arc<RelayObservations>,
 ) {
+    if let RelayMode::HttpsConcurrent(origins) = mode {
+        return concurrent_https_relay(listener, stop, stop_rx, origins, observations);
+    }
     listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
     let mut connection_index = 0;
     while !stop.load(Ordering::SeqCst) {
@@ -262,6 +267,46 @@ fn relay_loop(
             Err(error) => panic!("relay accept failed: {error}"),
         }
     }
+}
+
+fn concurrent_https_relay(
+    listener: StdTcpListener, stop: Arc<AtomicBool>, stop_rx: SyncReceiver<()>,
+    origins: Vec<HttpsOrigin>, observations: Arc<RelayObservations>,
+) {
+    struct StopOnExit(Arc<AtomicBool>);
+    impl Drop for StopOnExit {
+        fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+    }
+    assert!(origins.len() <= 32, "the concurrent fixture accepts at most 32 origins");
+    listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
+    let mut origins = origins.into_iter();
+    std::thread::scope(|scope| {
+        let _shutdown = StopOnExit(Arc::clone(&stop));
+        let mut workers = Vec::new();
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let Some(origin) = origins.next() else { break };
+                    let stop = Arc::clone(&stop);
+                    let observations = Arc::clone(&observations);
+                    workers.push(scope.spawn(move || {
+                        handle_connection(&mut stream, &RelayMode::Https(origin), 0, &observations, &stop);
+                    }));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    match stop_rx.recv_timeout(RELAY_POLL_INTERVAL) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                Err(error) => panic!("relay accept failed: {error}"),
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for worker in workers {
+            worker.join().expect("a concurrent relay worker completes");
+        }
+    });
 }
 
 fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_index: usize, observations: &RelayObservations, stop: &AtomicBool) {
@@ -376,7 +421,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_ind
         }
         RelayMode::RejectConnect => unreachable!("the CONNECT was rejected above"),
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
-        RelayMode::Https(_) | RelayMode::HttpsSequence(_) => unreachable!("the HTTPS origin served the tunnel"),
+        RelayMode::Https(_) | RelayMode::HttpsSequence(_) | RelayMode::HttpsConcurrent(_) => unreachable!("the HTTPS origin served the tunnel"),
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
         RelayMode::Replay { .. } => unreachable!("the replay mode answered above"),

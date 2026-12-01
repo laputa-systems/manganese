@@ -42,6 +42,19 @@ pub struct NavigationCommand {
     pub(crate) id: i32,
     pub(crate) sink: Weak<SessionSink>,
     pub(crate) answered: bool,
+    pub(crate) target_closed: Receiver<()>,
+}
+
+/// The lifetime of a page target, independent of its debugger sessions.
+#[derive(Clone, Debug)]
+pub struct TargetLifetime(Receiver<()>);
+
+impl TargetLifetime {
+    /// Waits until the target is closed.
+    pub async fn wait_closed(&self) { let _ = self.0.recv().await; }
+
+    /// Whether the target has closed.
+    pub fn is_closed(&self) -> bool { self.0.is_closed() }
 }
 
 impl std::fmt::Debug for NavigationCommand {
@@ -55,6 +68,8 @@ impl NavigationCommand {
     pub fn target_id(&self) -> &str { &self.target_id }
     /// The URL requested by the DevTools client.
     pub fn url(&self) -> &str { &self.url }
+    /// The page lifetime, which outlives a detached debugger session.
+    pub fn target_lifetime(&self) -> TargetLifetime { TargetLifetime(self.target_closed.clone()) }
 
     /// Sends the result to the requesting socket; returns false if it is gone or full.
     pub fn respond(mut self, result: NavigationResult) -> bool {

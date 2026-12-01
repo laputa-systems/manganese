@@ -353,13 +353,16 @@ impl Handler {
 
     pub(crate) fn handle_navigation(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let (Some(sender), Session::Page(target_id)) = (&self.navigation, session) else { return None; };
-        if !self.registry().get(target_id).is_some_and(|target| target.kind == TargetKind::Page) {
-            return None;
-        }
+        let target_closed = {
+            let registry = self.registry();
+            let target = registry.get(target_id)?;
+            if target.kind != TargetKind::Page { return None; }
+            target.closed()
+        };
         match crate::cdp::navigation_request(message)? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok((id, url)) => {
-                let command = NavigationCommand { target_id: target_id.clone(), url, id, sink: Arc::downgrade(sink), answered: false };
+                let command = NavigationCommand { target_id: target_id.clone(), url, id, sink: Arc::downgrade(sink), answered: false, target_closed };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })
             }

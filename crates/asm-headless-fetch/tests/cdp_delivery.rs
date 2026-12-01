@@ -18,14 +18,50 @@ fn capture() -> Vec<String> {
 }
 
 fn completion(service: &NavigationService) -> asm_headless_fetch::NavigationCompletion {
+    completion_for(service, launch::PAGE_ID)
+}
+
+fn completion_for(service: &NavigationService, frame_id: &str) -> asm_headless_fetch::NavigationCompletion {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        if let Some(result) = service.take_completion(launch::PAGE_ID) {
+        if let Some(result) = service.take_completion(frame_id) {
             return result;
         }
         assert!(std::time::Instant::now() < deadline, "the navigation did not terminate");
         std::thread::yield_now();
     }
+}
+
+fn completion_for_loader(service: &NavigationService, reply: &str) -> asm_headless_fetch::NavigationCompletion {
+    let loader = reply.split_once("\"loaderId\":\"").and_then(|(_, value)| value.split_once('"'))
+        .map(|(value, _)| value).expect("a loader ID in the reply");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(result) = service.take_completion(launch::PAGE_ID) {
+            if result.loader_id == loader { return result; }
+        }
+        assert!(std::time::Instant::now() < deadline, "the replacement did not terminate");
+        std::thread::yield_now();
+    }
+}
+
+fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
+    smol::block_on(smol::future::or(async { receiver.recv().await.is_ok() }, async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        false
+    }))
+}
+
+fn create_page(browser: &mut Client) -> String {
+    browser.send_text(br#"{"id":50,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let reply = browser.read_text();
+    reply.strip_prefix(r#"{"id":50,"result":{"targetId":""#)
+        .and_then(|rest| rest.strip_suffix(r#""}}"#)).expect("the created target ID").to_owned()
+}
+
+fn close_target(browser: &mut Client, target: &str) {
+    browser.send_text(format!(r#"{{"id":51,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#).as_bytes());
+    assert_eq!(browser.read_text(), r#"{"id":51,"result":{"success":true}}"#);
 }
 
 struct Client {
@@ -313,6 +349,155 @@ fn successive_navigations_use_distinct_loaders_and_current_responses() {
     assert_ne!(first.loader_id, second.loader_id);
     assert_eq!(second.outcome.expect("the second response completes").status, 201);
     page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_stalled_page_does_not_block_a_different_page_and_closed_targets_cancel() {
+    let (sent, head) = smol::channel::bounded(1);
+    let (closed_sent, closed) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let first = HttpsOrigin::new(OriginScript::StallBody {
+        partial: b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
+        request_seen: sent, release: released, observed: closed_sent,
+    });
+    let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let other = create_page(&mut browser);
+    let mut first_page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut second_page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{other}"));
+    first_page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&head), "the first page received a partial response");
+    let first_reply = first_page.read_text();
+    assert!(first_reply.contains("\"isDownload\":false"));
+    second_page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let second_reply = second_page.read_text();
+    assert!(second_reply.contains(&format!("\"frameId\":\"{other}\"")));
+    let done = completion_for(&service, &other);
+    assert_eq!(done.outcome.expect("the second page completes").status, 200);
+    close_target(&mut browser, launch::PAGE_ID);
+    release.send(()).expect("the first origin waits for release");
+    assert!(wait_signal(&closed), "closing the first target closed its tunnel");
+    assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
+    second_page.close_and_expect_shutdown();
+    browser.close_and_expect_shutdown();
+    drop(first_page);
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_new_navigation_cancels_the_previous_request_for_the_same_frame() {
+    let (sent, request) = smol::channel::bounded(1);
+    let (closed_sent, closed) = smol::channel::bounded(1);
+    let first = HttpsOrigin::new(OriginScript::StallResponse { request_seen: sent, observed: closed_sent });
+    let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":31,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&request), "the first request reached the origin");
+    page.send_text(br#"{"id":32,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let first = page.read_text();
+    let second = page.read_text();
+    assert!(first.starts_with(&format!(r#"{{"id":31,"result":{{"frameId":"{}","loaderId":""#, launch::PAGE_ID)), "{first}");
+    assert!(first.contains(r#""errorText":"net::ERR_ABORTED""#), "{first}");
+    assert!(first.ends_with(r#""errorText":"net::ERR_ABORTED","isDownload":false}}"#), "{first}");
+    assert!(second.starts_with(&format!(r#"{{"id":32,"result":{{"frameId":"{}","loaderId":""#, launch::PAGE_ID)), "{second}");
+    assert!(!second.contains("errorText"));
+    let first_loader = first.split_once("\"loaderId\":\"").and_then(|(_, rest)| rest.split_once('"')).expect("the first loader").0;
+    let second_loader = second.split_once("\"loaderId\":\"").and_then(|(_, rest)| rest.split_once('"')).expect("the second loader").0;
+    assert!(!first_loader.is_empty() && !second_loader.is_empty() && first_loader != second_loader);
+    assert!(wait_signal(&closed), "the replaced request closed its tunnel");
+    let done = completion_for_loader(&service, &second);
+    assert_eq!(done.outcome.expect("the replacement completes").status, 200);
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_new_navigation_cancels_the_previous_body_after_its_reply() {
+    let (sent, head) = smol::channel::bounded(1);
+    let (closed_sent, closed) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let first = HttpsOrigin::new(OriginScript::StallBody {
+        partial: b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
+        request_seen: sent, release: released, observed: closed_sent,
+    });
+    let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":34,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&head), "the first origin sent a partial response");
+    let first = page.read_text();
+    assert!(first.starts_with(r#"{"id":34,"result":{"frameId":"#), "{first}");
+    page.send_text(br#"{"id":35,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let second = page.read_text();
+    assert!(second.starts_with(r#"{"id":35,"result":{"frameId":"#), "{second}");
+    release.send(()).expect("the first origin waits for release");
+    assert!(wait_signal(&closed), "the replaced body closed its tunnel");
+    assert_eq!(completion_for_loader(&service, &second).outcome.expect("the replacement completes").status, 200);
+    page.assert_idle();
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn detaching_the_debugger_does_not_cancel_the_document() {
+    let (sent, request) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredResponse {
+        response: PAGE.to_vec(), request_seen: sent, release: released,
+    })));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":33,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&request), "the origin saw the navigation");
+    page.close_and_expect_shutdown();
+    release.send(()).expect("the origin waits for release");
+    let done = completion(&service);
+    assert_eq!(done.outcome.expect("the document completes after debugger detachment").body, b"<!doctype html>ok!!!");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn closing_a_target_discards_its_completed_and_active_navigation() {
+    let (sent, request) = smol::channel::bounded(1);
+    let (closed_sent, closed) = smol::channel::bounded(1);
+    let first = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let second = HttpsOrigin::new(OriginScript::StallResponse { request_seen: sent, observed: closed_sent });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let target = create_page(&mut browser);
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{target}"));
+    page.send_text(br#"{"id":36,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let reply = page.read_text();
+    assert!(reply.contains("\"isDownload\":false"));
+    page.send_text(br#"{"id":37,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&request), "the replacement reached the origin after the first request terminated");
+    close_target(&mut browser, &target);
+    assert!(wait_signal(&closed), "closing the target canceled its active navigation");
+    assert!(service.take_completion(&target).is_none(), "the closed target has no retained completion");
+    browser.close_and_expect_shutdown();
+    drop(page);
     drop(service);
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
