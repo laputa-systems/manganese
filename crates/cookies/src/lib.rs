@@ -60,4 +60,41 @@ mod tests {
         let accepted = create(&url, "__Host-a=1; Secure; Path=/", epoch(), None, SourceType::Http);
         assert!(accepted.cookie.is_some());
     }
+
+    fn cookie(name: &str, domain: &str, path: &str) -> profile_cookies::CanonicalCookie {
+        let now = profile_cookies::ChromeTime::from_windows_epoch_micros(epoch());
+        profile_cookies::CanonicalCookie {
+            name: name.to_string(),
+            value: "1".to_string(),
+            domain: domain.to_string(),
+            path: path.to_string(),
+            creation: now,
+            expiry: now,
+            last_access: now,
+            last_update: now,
+            secure: true,
+            http_only: false,
+            same_site: profile_cookies::SameSite::Lax,
+            priority: profile_cookies::Priority::Medium,
+            partition_key: None,
+            source_scheme: SourceScheme::Secure,
+            source_port: 443,
+            source_type: SourceType::Http,
+        }
+    }
+
+    #[test]
+    fn a_secure_cookie_matches_only_when_its_path_covers_the_new_cookie() {
+        use crate::cookie::is_equivalent_for_secure_cookie_matching;
+
+        let secure = cookie("foo bar", "example.com", "/other");
+        assert!(
+            !is_equivalent_for_secure_cookie_matching(&cookie("foo bar", "a.example.com", "/"), &secure),
+            "a root-path cookie is not an overwrite of a secure cookie on /other"
+        );
+        assert!(
+            is_equivalent_for_secure_cookie_matching(&cookie("foo bar", "a.example.com", "/other"), &secure),
+            "a subdomain cookie on the secure cookie's path is an overwrite"
+        );
+    }
 }

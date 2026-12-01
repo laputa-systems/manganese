@@ -933,7 +933,7 @@ pub fn is_equivalent_for_secure_cookie_matching(new_cookie: &CanonicalCookie, se
     let domain_a = cookie_domain_as_host(&new_cookie.domain);
     let domain_b = cookie_domain_as_host(&secure_cookie.domain);
     let domain_match = is_subdomain_of(&domain_a, &domain_b) || is_subdomain_of(&domain_b, &domain_a);
-    let path_match = is_on_path(&new_cookie.path, &secure_cookie.path);
+    let path_match = is_on_path(&secure_cookie.path, &new_cookie.path);
     domain_match && path_match
 }
 
