@@ -1,3 +1,7 @@
+//! Chromium history and download records for the appliance profile.
+
+mod schema;
+
 use std::fmt;
 use std::path::Path;
 
@@ -35,6 +39,33 @@ pub struct Visit {
     pub visit_time: i64,
 }
 
+/// The most recent interruption of a file that eventually completed.
+#[derive(Debug, Clone, Copy)]
+pub enum DownloadInterruption {
+    None = 0,
+    NetworkFailed = 20,
+    ContentLengthMismatch = 38,
+}
+
+/// A terminal download whose file has been published in the appliance share.
+#[derive(Debug)]
+pub struct CompletedDownload<'a> {
+    pub guid: &'a str,
+    pub path: &'a str,
+    /// The original request URL followed by each redirect in order.
+    pub urls: &'a [String],
+    pub tab_url: &'a str,
+    pub mime: &'a str,
+    pub etag: &'a [u8],
+    pub last_modified: &'a [u8],
+    pub bytes: i64,
+    /// Start time in microseconds since 1601-01-01 UTC.
+    pub start_micros: i64,
+    /// Completion time in the same clock as the start time.
+    pub end_micros: i64,
+    pub interruption: DownloadInterruption,
+}
+
 /// A failure opening or updating a retained Chromium History database.
 #[derive(Debug)]
 pub enum Error {
@@ -42,6 +73,7 @@ pub enum Error {
     UnsupportedVersion(i32),
     InvalidUrl,
     InvalidVisit,
+    InvalidDownload,
     MissingSource,
     CorruptRow,
     Statement(&'static str),
@@ -54,6 +86,7 @@ impl fmt::Display for Error {
             Self::Open => f.write_str("cannot open the history database"),
             Self::UnsupportedVersion(version) => write!(f, "unsupported history schema version {version}"),
             Self::InvalidUrl => f.write_str("history requires canonical HTTP URLs without credentials"),
+            Self::InvalidDownload => f.write_str("invalid download history record"),
             Self::InvalidVisit => f.write_str("invalid history visit"),
             Self::MissingSource => f.write_str("the referring visit does not match the source frame"),
             Self::CorruptRow => f.write_str("the history database contains an invalid row"),
@@ -97,17 +130,43 @@ impl HistoryStore {
     /// Returns an error if the database cannot open or its schema version is unsupported.
     pub fn open(path: &Path) -> Result<Self, Error> {
         if !path.is_file() { return Err(Error::Open); }
+        Self::open_database(path, false)
+    }
+
+    /// Opens a version-70 profile, initializing the frozen schema in an empty database.
+    ///
+    /// # Errors
+    /// Returns a database error or an unsupported-version error without migrating existing data.
+    pub fn open_or_create(path: &Path) -> Result<Self, Error> {
+        Self::open_database(path, true)
+    }
+
+    fn open_database(path: &Path, create: bool) -> Result<Self, Error> {
         let mut db = Database::new(DatabaseOptions {
             wal_mode: false, exclusive_locking: false, read_only: false, mmap_enabled: true,
             enable_triggers: false, enable_views: false, no_sync: false, page_size: 4096, cache_size: 0,
         });
         if !db.open(path) { db.close(); return Err(Error::Open); }
-        let version = MetaTable::version(&mut db);
-        if version != VERSION { db.close(); return Err(Error::UnsupportedVersion(version)); }
-        let compatible = MetaTable::compatible_version(&mut db);
-        if compatible <= 0 { db.close(); return Err(Error::CorruptRow); }
-        if compatible > VERSION { db.close(); return Err(Error::UnsupportedVersion(compatible)); }
-        Ok(Self { db })
+        let mut store = Self { db };
+        if create && !MetaTable::does_table_exist(&mut store.db) {
+            if !store.db.begin_transaction() { return Err(Error::Transaction); }
+            let entries = store.query("SELECT name FROM sqlite_master LIMIT 1", &[], "check empty history")?;
+            if !entries.is_empty() {
+                store.db.rollback_transaction();
+                return Err(Error::CorruptRow);
+            }
+            if !MetaTable::init(&mut store.db, VERSION, 16) || !store.db.execute(schema::CREATE_TABLES_AND_INDICES) {
+                store.db.rollback_transaction();
+                return Err(Error::Statement("initialize history schema"));
+            }
+            if !store.db.commit_transaction() { return Err(Error::Transaction); }
+        }
+        let version = MetaTable::version(&mut store.db);
+        if version != VERSION { return Err(Error::UnsupportedVersion(version)); }
+        let compatible = MetaTable::compatible_version(&mut store.db);
+        if compatible <= 0 { return Err(Error::CorruptRow); }
+        if compatible > VERSION { return Err(Error::UnsupportedVersion(compatible)); }
+        Ok(store)
     }
 
     fn query(&mut self, sql: &'static str, params: &[SqlValue], operation: &'static str) -> Result<Vec<Vec<SqlValue>>, Error> {
@@ -128,6 +187,43 @@ impl HistoryStore {
         let success = self.db.run(id);
         self.db.finalize(id);
         if success { Ok(()) } else { Err(Error::Statement(operation)) }
+    }
+
+    /// Returns the terminal download IDs that can be addressed after browser restart.
+    pub fn download_guids(&mut self) -> Result<Vec<String>, Error> {
+        self.query("SELECT guid FROM downloads WHERE id>0 AND id<=4294967295 AND guid!='' AND state IN (1,2,4) AND EXISTS(SELECT 1 FROM downloads_url_chains WHERE downloads_url_chains.id=downloads.id AND chain_index=0)", &[], "read download GUIDs")?
+            .into_iter().map(|row| match row.into_iter().next() {
+                Some(SqlValue::Text(bytes)) => String::from_utf8(bytes).map_err(|_| Error::CorruptRow),
+                _ => Err(Error::CorruptRow),
+            }).collect()
+    }
+
+    /// Stores a completed file and its redirect chain in one transaction.
+    ///
+    /// # Errors
+    /// Returns an error for missing fields, invalid times, or a database failure.
+    pub fn record_download(&mut self, item: &CompletedDownload<'_>) -> Result<(), Error> {
+        if item.guid.is_empty() || item.path.is_empty() || item.urls.is_empty() || item.bytes < 0 ||
+            item.start_micros <= 0 || item.end_micros < item.start_micros { return Err(Error::InvalidDownload); }
+        if !self.db.begin_transaction() { return Err(Error::Transaction); }
+        let result = self.insert_download(item);
+        if let Err(error) = result {
+            self.db.rollback_transaction();
+            return Err(error);
+        }
+        self.db.commit_transaction().then_some(()).ok_or(Error::Transaction)
+    }
+
+    fn insert_download(&mut self, item: &CompletedDownload<'_>) -> Result<(), Error> {
+        self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,?2,?2,?3,?4,?4,1,4,?5,X'',?6,0,0,0,'','','',?7,'','','','','',?8,?9,?10,?10)",
+            &[text(item.guid), text(item.path), integer(item.start_micros), integer(item.bytes), integer(item.interruption as i64),
+              integer(item.end_micros), text(item.tab_url), SqlValue::Text(item.etag.to_vec()), SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert download")?;
+        let id = self.db.last_insert_row_id();
+        for (index, url) in item.urls.iter().enumerate() {
+            self.execute("INSERT INTO downloads_url_chains(id,chain_index,url) VALUES(?,?,?)",
+                &[integer(id), integer(index as i64), text(url)], "insert download URL")?;
+        }
+        Ok(())
     }
 
     /// Returns the most recent recorded visit to a canonical URL.

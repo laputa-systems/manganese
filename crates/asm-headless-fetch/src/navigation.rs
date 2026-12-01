@@ -34,6 +34,7 @@ struct PageNetwork {
     cache: Rc<crate::document_cache::DocumentCache>,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
+    history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
 }
 
 impl PageNetwork {
@@ -111,7 +112,7 @@ impl NavigationService {
         Self::start_for_profile(address, relay, counter, tls, None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
-    /// Starts with the cookie database in a Chromium profile's Default directory.
+    /// Starts with the Cookies and History databases in a Chromium profile's Default directory.
     pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
         Self::start_for_profile(address, relay, counter, tls, Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
@@ -119,6 +120,14 @@ impl NavigationService {
     /// Starts with an in-memory profile and a host directory mounted as the appliance download share.
     pub fn start_with_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, downloads: PathBuf) -> io::Result<Self> {
         Self::start_for_profile(address, relay, counter, tls, None, downloads)
+    }
+
+    /// Starts with the specified profile and the host directory mounted as the appliance download share.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
+    pub fn start_with_profile_and_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf, downloads: PathBuf) -> io::Result<Self> {
+        Self::start_for_profile(address, relay, counter, tls, Some(profile), downloads)
     }
 
     fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<PathBuf>, downloads: PathBuf) -> io::Result<Self> {
@@ -131,18 +140,29 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
-            let cookies = match profile {
+            let (cookies, history) = match profile {
                 Some(directory) => {
                     let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Discard, Some(profile_cookies::CookieCrypto::posix()));
                     let Some(jar) = cookies::CookieJar::open(&directory.join("Default"), config) else {
                         let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
                         return;
                     };
-                    jar
+                    let opened = profile_history::HistoryStore::open_or_create(&directory.join("Default/History"))
+                        .and_then(|mut history| Ok((history.download_guids()?, history)));
+                    match opened {
+                        Ok((guids, history)) => {
+                            publisher.restore_downloads(guids);
+                            (jar, Some(Arc::new(Mutex::new(history))))
+                        }
+                        Err(error) => {
+                            let _ = ready.send(Err(io::Error::other(error)));
+                            return;
+                        }
+                    }
                 }
-                None => cookies::CookieJar::in_memory(),
+                None => (cookies::CookieJar::in_memory(), None),
             };
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, downloads, cache: Rc::default(), cookies: RefCell::new(cookies) });
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, downloads, history, cache: Rc::default(), cookies: RefCell::new(cookies) });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
@@ -271,16 +291,18 @@ async fn navigate(
     let mut url = command.url().to_owned();
     crate::cdp::navigation_started(&network.publisher, &frame_id, &url, &loader_id);
     let capture = network.publisher.observe_document(&frame_id, &loader_id);
+    let tab_url = command.current_url().unwrap_or_default();
     let mut command = Some(command);
     let log = NetLog::disabled();
     let mut cancellation = Box::pin(deadline.wait());
     let download_cancel = Arc::new(devtools_endpoint::endpoint::DownloadCancellation::default());
     let download = Rc::new(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
-        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel)));
+        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), tab_url));
     let mut redirect_response = None;
     let mut hops = 0;
     let result = loop {
         hops += 1;
+        download.follow(&url);
         let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
         let (head_tx, head_rx) = smol::channel::bounded(1);
         let publisher = network.publisher.clone();
@@ -347,13 +369,15 @@ async fn navigate(
     let mut result = result;
     if delivery.get() == crate::download::Delivery::Download {
         for attempt in 0..=MAX_DOWNLOAD_RETRIES {
-            let resumable = result.as_ref().err().and_then(FetchError::net_error).is_some_and(|code| {
-                use http1::net_error::NetError::*;
-                [ContentLengthMismatch, IncompleteChunkedEncoding, ConnectionClosed, ConnectionAborted, ConnectionReset]
-                    .iter().any(|kind| kind.code() as i32 == code)
-            });
-            if !resumable { break; }
-            let Some(recovery) = download.recovery() else { break; };
+            use http1::net_error::NetError;
+            let Some(code) = result.as_ref().err().and_then(FetchError::net_error) else { break; };
+            let reason = if code == NetError::ContentLengthMismatch.code() as i32 {
+                profile_history::DownloadInterruption::ContentLengthMismatch
+            } else if [NetError::IncompleteChunkedEncoding, NetError::ConnectionClosed, NetError::ConnectionAborted, NetError::ConnectionReset]
+                .iter().any(|kind| kind.code() as i32 == code) {
+                profile_history::DownloadInterruption::NetworkFailed
+            } else { break; };
+            let Some(recovery) = download.recovery(reason) else { break; };
             if attempt == MAX_DOWNLOAD_RETRIES { break; }
             let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
                 download: Some(recovery), cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };

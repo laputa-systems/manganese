@@ -345,6 +345,10 @@ impl Handler {
         *self.download.lock().expect("the download policy is not poisoned")
     }
 
+    pub(crate) fn restore_downloads(&self, guids: impl IntoIterator<Item = String>) {
+        self.download_items.lock().expect("the download registry is not poisoned").restore(guids);
+    }
+
     pub(crate) fn start_download(&self, guid: &str, cancellation: Arc<crate::endpoint::DownloadCancellation>) {
         self.download_items.lock().expect("the download registry is not poisoned").start(guid, cancellation);
     }

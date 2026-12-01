@@ -125,6 +125,14 @@ impl NavigationCommand {
     pub fn target_id(&self) -> &str { &self.target_id }
     /// The URL requested by the DevTools client.
     pub fn url(&self) -> &str { &self.url }
+    /// The initiating target's current URL, if the target still exists.
+    pub fn current_url(&self) -> Option<String> {
+        let registry = self.registry.upgrade()?;
+        let registry = registry.lock().expect("the target registry is not poisoned");
+        if self.target_closed.is_closed() { return None; }
+        registry.get(&self.target_id).map(|target| target.url.clone())
+    }
+
     /// The target's cache policy at the time the navigation was requested.
     pub fn cache_policy(&self) -> CachePolicy { self.cache_policy }
     /// The page lifetime, which outlives a detached debugger session.
@@ -216,6 +224,11 @@ impl EventPublisher {
     /// The download override in effect for new attachments.
     pub fn download_behavior(&self) -> DownloadBehavior {
         self.0.upgrade().map_or(DownloadBehavior::Default, |handler| handler.download_behavior())
+    }
+
+    /// Makes terminal GUIDs from the profile's download history available to this browser.
+    pub fn restore_downloads(&self, guids: impl IntoIterator<Item = String>) {
+        if let Some(handler) = self.0.upgrade() { handler.restore_downloads(guids); }
     }
 
     /// Registers the GUID before the debugger can observe its first event.

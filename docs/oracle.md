@@ -361,6 +361,18 @@ between navigable documents and downloads, explicit filenames on inline PDF resp
 extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
 and structured JSON types. The frozen build excludes the PDF viewer.
 
+The `a_reopened_browser_recognizes_the_guid_of_its_completed_download` assembly test starts
+two browsers on one profile. The second browser recognizes the completed download after restart
+and returns the frozen error for an unknown GUID. For bidirectional profile qualification, set
+`MANGANESE_DOWNLOAD_HISTORY_SEED` to a stopped frozen browser's History file and
+`MANGANESE_DOWNLOAD_HISTORY_GUID` to a terminal GUID from that profile. The test copies the seed,
+checks its GUID, saves a new real download and prints the new profile path and GUID with
+`--nocapture`. Put its `Default/History` in a fresh guest profile volume and run
+`python3 -B oracle/harness/devtools-endpoint/document_download_history.py --read-only --guid GUID --bctl-session NAME`.
+The December 1 comparison preserved all 187 original download rows, their URL chains and all
+visit rows. The frozen browser recognized the Rust-written item. New profiles create the 39
+application table and index statements from the frozen version-70 schema plus the meta table.
+
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before
 rejecting its HTTP/2 stream. An EOF after the upload reports `ERR_CONNECTION_CLOSED` on the

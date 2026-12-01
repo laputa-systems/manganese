@@ -164,6 +164,7 @@ dependencies = [
  "laputa-smol",
  "percent-encoding",
  "profile-cookies",
+ "profile-history",
  "runtime",
  "rustix",
  "rustls",
@@ -181,11 +182,11 @@ dependencies = [
  "leveldb",
  "manganese-url",
  "profile-cookies",
+ "profile-history",
  "profile-indexeddb",
  "profile-preferences",
  "serde_json_lenient",
  "sqlite",
- "url",
 ]
 
 [[package]]
@@ -2195,6 +2196,14 @@ dependencies = [
  "manganese-url",
  "sha2 0.10.9",
  "sqlite",
+]
+
+[[package]]
+name = "profile-history"
+version = "0.1.0"
+dependencies = [
+ "sqlite",
+ "url",
 ]
 
 [[package]]

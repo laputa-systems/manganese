@@ -121,3 +121,46 @@ fn the_appliance_client_saves_received_attachments_in_its_download_share() {
     assert_eq!(relay.counter().active(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_reopened_browser_recognizes_the_guid_of_its_completed_download() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("download-history-{}", std::process::id()));
+    let share = root.join("share");
+    let profile = root.join("profile");
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::create_dir_all(profile.join("Default")).unwrap();
+    let mut previous = None;
+    if let Some(seed) = std::env::var_os("MANGANESE_DOWNLOAD_HISTORY_SEED") {
+        std::fs::copy(seed, profile.join("Default/History")).unwrap();
+        previous = Some(std::env::var("MANGANESE_DOWNLOAD_HISTORY_GUID").expect("the GUID in the seed profile"));
+    }
+    for read_only in [false, true] {
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_download_history.py");
+        let mut command = Command::new("python3");
+        command.arg("-B").arg(probe);
+        if let Some(guid) = &previous { command.arg("--guid").arg(guid); }
+        if read_only { command.arg("--read-only"); }
+        let mut peer = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(peer.stdout.take().unwrap());
+        let mut origin = String::new();
+        output.read_line(&mut origin).unwrap();
+        let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
+        let service = NavigationService::start_with_profile_and_download_directory(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+            Arc::clone(relay.counter()), fixture_tls, profile.clone(), share.clone()).unwrap();
+        writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
+        if !read_only {
+            let mut guid = String::new();
+            output.read_line(&mut guid).unwrap();
+            previous = Some(guid.trim().to_owned());
+        }
+        assert!(peer.wait().unwrap().success(), "the browser recognizes the download in its own profile");
+        drop(service);
+        relay.stop_and_join();
+    }
+    assert_eq!(std::fs::read(share.join("history.bin")).unwrap(), b"history");
+    if std::env::var_os("MANGANESE_DOWNLOAD_HISTORY_SEED").is_some() {
+        eprintln!("profile handoff {} {}", profile.display(), previous.unwrap());
+    } else {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

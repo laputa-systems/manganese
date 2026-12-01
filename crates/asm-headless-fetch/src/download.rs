@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, DownloadCancellation, EventPublisher};
 use devtools_endpoint::registry::{IdSource, RandomIds};
@@ -157,6 +157,19 @@ impl Write for DecodedFile<'_> {
     fn flush(&mut self) -> io::Result<()> { self.file.flush() }
 }
 
+struct Receipt {
+    store: Arc<Mutex<profile_history::HistoryStore>>,
+    urls: Vec<String>,
+    tab_url: String,
+    mime: String,
+    start: i64,
+    etag: Vec<u8>,
+    last_modified: Vec<u8>,
+    interruption: profile_history::DownloadInterruption,
+}
+
+fn now_micros() -> i64 { profile_cookies::ChromeTime::from_system_time(std::time::SystemTime::now()).windows_epoch_micros() }
+
 struct Transfer {
     publisher: EventPublisher,
     cancellation: Arc<DownloadCancellation>,
@@ -170,6 +183,7 @@ struct Transfer {
     received: u64,
     staging: Option<Staging>,
     codings: Vec<Coding>,
+    receipt: Option<Receipt>,
     completed: bool,
     last_progress: Option<std::time::Instant>,
 }
@@ -224,8 +238,19 @@ impl Transfer {
         cancellation.publish(|| staged.publish(&name))?;
         self.completed = true;
         if self.total == 0 { self.total = self.received; }
-        self.progress("completed", Some(format!("{DOWNLOAD_DIRECTORY}/{name}")));
-        Ok(())
+        let path = format!("{DOWNLOAD_DIRECTORY}/{name}");
+        let stored = self.receipt.as_ref().map(|receipt| {
+            let bytes = i64::try_from(self.received).map_err(|_| profile_history::Error::InvalidDownload)?;
+            let row = profile_history::CompletedDownload {
+                guid: &self.guid, path: &path, urls: &receipt.urls, tab_url: &receipt.tab_url, mime: &receipt.mime,
+                etag: &receipt.etag, last_modified: &receipt.last_modified, bytes, start_micros: receipt.start,
+                end_micros: now_micros().max(receipt.start), interruption: receipt.interruption,
+            };
+            receipt.store.lock().expect("the download history is not poisoned").record_download(&row)
+        }).transpose();
+        if matches!(stored, Ok(Some(()))) { self.publisher.restore_downloads([self.guid.clone()]); }
+        self.progress("completed", Some(path));
+        stored.map(|_| ()).map_err(io::Error::other)
     }
 }
 
@@ -256,6 +281,9 @@ pub(crate) struct DownloadStream {
     frame: String,
     delivery: Rc<Cell<Delivery>>,
     transfer: RefCell<Option<Transfer>>,
+    history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+    urls: RefCell<Vec<String>>,
+    tab_url: String,
 }
 
 impl std::fmt::Debug for DownloadStream {
@@ -265,8 +293,12 @@ impl std::fmt::Debug for DownloadStream {
 }
 
 impl DownloadStream {
-    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>) -> Self {
-        Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default() }
+    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>, history: Option<Arc<Mutex<profile_history::HistoryStore>>>, tab_url: String) -> Self {
+        Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default(), history, urls: RefCell::default(), tab_url }
+    }
+
+    pub(crate) fn follow(&self, url: &str) {
+        if self.history.is_some() { self.urls.borrow_mut().push(url.to_owned()); }
     }
 
     pub(crate) fn begin(&self, url: &str, protocol: &str, mime: &str, fields: &[(&[u8], &[u8])]) {
@@ -286,8 +318,13 @@ impl DownloadStream {
             DownloadBehavior::Allow => Some(suggested),
             _ => None,
         };
+        let receipt = self.history.as_ref().map(|store| Receipt {
+            store: Arc::clone(store), urls: self.urls.take(), tab_url: self.tab_url.clone(), mime: mime.to_owned(), start: now_micros(),
+            etag: field(fields, b"etag").unwrap_or_default().to_vec(), last_modified: field(fields, b"last-modified").unwrap_or_default().to_vec(),
+            interruption: profile_history::DownloadInterruption::None,
+        });
         let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
-            staging: None, codings, completed: false, last_progress: None };
+            staging: None, codings, receipt, completed: false, last_progress: None };
         transfer.progress("inProgress", None);
         if policy == DownloadBehavior::Deny {
             self.delivery.set(Delivery::Denied);
@@ -297,10 +334,11 @@ impl DownloadStream {
         }
     }
 
-    pub(crate) fn recovery(&self) -> Option<DownloadRequest> {
+    pub(crate) fn recovery(&self, reason: profile_history::DownloadInterruption) -> Option<DownloadRequest> {
         if self.cancellation.is_canceled() { return None; }
         let mut transfer = self.transfer.borrow_mut();
         let active = transfer.as_mut()?;
+        if let Some(receipt) = &mut active.receipt { receipt.interruption = reason; }
         let range = active.validator.as_ref().filter(|_| active.written > 0 && active.codings.is_empty())
             .map(|value| (active.written, value.clone()));
         if range.is_none() && active.written > 0 {
@@ -314,6 +352,11 @@ impl DownloadStream {
 
     pub(crate) fn recovery_head(&self, status: i32, protocol: &str, fields: &[(&[u8], &[u8])]) {
         let Some(mut transfer) = self.transfer.take() else { return; };
+        if let Some(receipt) = &mut transfer.receipt && status == 200 {
+            receipt.etag = field(fields, b"etag").unwrap_or_default().to_vec();
+            receipt.last_modified = field(fields, b"last-modified").unwrap_or_default().to_vec();
+            receipt.mime = crate::cdp::media_type(field(fields, b"content-type").unwrap_or_default());
+        }
         match status {
             200 => {
                 drop(transfer.staging.take());

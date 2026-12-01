@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -50,9 +50,12 @@ pub(crate) enum DownloadItem {
 pub(crate) struct DownloadItems {
     active: HashMap<String, Arc<DownloadCancellation>>,
     recent: VecDeque<String>,
+    saved: HashSet<String>,
 }
 
 impl DownloadItems {
+    pub(crate) fn restore(&mut self, guids: impl IntoIterator<Item = String>) { self.saved.extend(guids); }
+
     pub(crate) fn start(&mut self, guid: &str, cancellation: Arc<DownloadCancellation>) {
         self.active.insert(guid.to_owned(), cancellation);
     }
@@ -66,6 +69,6 @@ impl DownloadItems {
 
     pub(crate) fn lookup(&self, guid: &str) -> Option<DownloadItem> {
         if let Some(active) = self.active.get(guid) { return Some(DownloadItem::Active(Arc::clone(active))); }
-        self.recent.iter().any(|recent| recent == guid).then_some(DownloadItem::Finished)
+        (self.saved.contains(guid) || self.recent.iter().any(|recent| recent == guid)).then_some(DownloadItem::Finished)
     }
 }

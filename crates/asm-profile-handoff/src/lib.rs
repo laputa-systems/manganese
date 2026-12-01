@@ -15,7 +15,7 @@ use profile_indexeddb::coding;
 use profile_indexeddb::coding::ObjectStoreMetadataType;
 use profile_indexeddb::{BackingStore, Key, KeyPath, Record, Value};
 
-pub mod history;
+pub use profile_history as history;
 
 pub const ORIGIN: &str = "https://profile.test";
 pub const ALPHA: &str = "hydrogen-alpha";

@@ -10,6 +10,7 @@ rustix = { version = "1.1.6", features = ["fs"] }
 http-cache = { path = "../http-cache" }
 cookies = { path = "../cookies" }
 profile-cookies = { path = "../profile-cookies" }
+profile-history = { path = "../profile-history" }
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }
