@@ -151,6 +151,7 @@ dependencies = [
 name = "asm-headless-fetch"
 version = "0.1.0"
 dependencies = [
+ "cookies",
  "devtools-endpoint",
  "futures-io",
  "h12tiny-core",
@@ -160,6 +161,7 @@ dependencies = [
  "laputa-brotli",
  "laputa-h2-futures-lite",
  "laputa-smol",
+ "profile-cookies",
  "runtime",
  "rustls",
  "rustls-graviola",

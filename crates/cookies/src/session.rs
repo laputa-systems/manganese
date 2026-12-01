@@ -114,7 +114,7 @@ impl Session {
     /// Opens a fresh scratch store for one record; returns `None` when the store cannot be created.
     pub fn try_new() -> Option<Self> {
         let store = crate::store::PersistentStore::open()?;
-        Some(Self { jar: Jar::new(store, crate::cookie::WINDOWS_TO_UNIX_EPOCH_MICROS) })
+        Some(Self { jar: Jar::new(Some(store), crate::cookie::WINDOWS_TO_UNIX_EPOCH_MICROS) })
     }
 
     fn now(&self) -> i64 {

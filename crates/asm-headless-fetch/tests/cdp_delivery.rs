@@ -1256,6 +1256,64 @@ fn cache_override_combines_live_sessions_and_clears_on_disable_or_detach() {
 }
 
 #[test]
+fn a_new_browser_reads_persistent_cookies_received_on_h2() {
+    let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("document-cookie-profile-{}", std::process::id()));
+    std::fs::create_dir(&profile).unwrap();
+    let mut block = vec![0x88];
+    for value in ["persistent=one; Max-Age=600; Secure; HttpOnly; Path=/", "session=two; Secure; Path=/"] {
+        block.extend_from_slice(&[0x0f, 40, value.len() as u8]);
+        block.extend_from_slice(value.as_bytes());
+    }
+    let mut frames = vec![0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1];
+    frames.extend(block);
+    let mut h2 = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    h2.alpn = vec![b"h2".to_vec()];
+    let h1 = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![h2, h1]));
+    for _ in 0..2 {
+        let service = NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls, profile.clone()).unwrap();
+        let address = service.endpoint().local_addr();
+        let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/"}}"#);
+        assert!(page.read_text().contains(r#""isDownload":false"#));
+        assert_eq!(completion(&service).outcome.unwrap().status, 200);
+        page.close_and_expect_shutdown();
+        let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+        browser.send_text(br#"{"id":2,"method":"Browser.close"}"#);
+        assert_eq!(browser.read_text(), r#"{"id":2,"result":{}}"#);
+        service.wait_for_shutdown().unwrap();
+    }
+    assert_eq!(relay.observations().request.lock().unwrap().lines().find(|line| line.starts_with("Cookie:")), Some("Cookie: persistent=one"));
+    relay.stop_and_join();
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+fn document_redirect_applies_each_set_cookie_before_the_next_h2_request() {
+    let redirect = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 302 Found\r\nLocation: /app/done\r\nSet-Cookie: first=a; Path=/; Secure; HttpOnly\r\nSet-Cookie: scoped=b; Path=/app; Secure; Partitioned\r\nSet-Cookie: hidden=c; Path=/other\r\nSet-Cookie: invalid=d; Domain=unrelated.test\r\nContent-Length: 100\r\n\r\n".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut h2 = HttpsOrigin::new(OriginScript::H2Respond { body: b"done".to_vec(), closing: Closing::CloseNotify });
+    h2.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![redirect, h2]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+    assert!(page.read_text().contains(r#""isDownload":false"#));
+    assert_eq!(completion(&service).outcome.unwrap().body, b"done");
+    let observed = relay.observations();
+    let head = observed.h2.headers.lock().unwrap().clone().unwrap();
+    let fields = h2::decode_headers(&head.payload, head.flags).unwrap();
+    let cookies: Vec<_> = fields.iter().filter(|(name, _)| name == "cookie").map(|(_, value)| value.as_str()).collect();
+    assert_eq!(cookies.join("; "), "scoped=b; first=a");
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn cache_bypass_survives_redirects_and_h2_stream_retries() {
     for retry in [false, true] {
         let mut h2 = HttpsOrigin::new(if retry {

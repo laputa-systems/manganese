@@ -5,6 +5,8 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+cookies = { path = "../cookies" }
+profile-cookies = { path = "../profile-cookies" }
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }

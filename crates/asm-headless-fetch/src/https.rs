@@ -1216,10 +1216,10 @@ fn h2_navigation_builder(info: &http1::request::RequestInfo, prepared: &http1::c
     if let Some(referrer) = &info.referrer {
         request = request.header("referer", referrer);
     }
-    request
-        .header("accept-encoding", prepared.header(b"Accept-Encoding").expect("the request advertises encodings"))
-        .header("accept-language", &info.accept_language[..])
-        .header("priority", "u=0, i")
+    request = request.header("accept-encoding", prepared.header(b"Accept-Encoding").expect("the request advertises encodings"))
+        .header("accept-language", &info.accept_language[..]);
+    if let Some(value) = prepared.header(b"Cookie") { request = request.header("cookie", value); }
+    request.header("priority", "u=0, i")
 }
 
 #[derive(Debug)]
@@ -1491,18 +1491,18 @@ pub async fn https_request_cancellable(
 
 pub(crate) async fn https_navigation(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    tls: &BrowserTls, sessions: &DocumentSessions, cache_load: http1::request::CacheLoad, log: &NetLog, cdp: &Cdp,
+    tls: &BrowserTls, sessions: &DocumentSessions, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp,
 ) -> HttpsResponseFetch {
     if !canonical_https_target(url) {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     }
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(cache_load, sessions), None).await
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(headers, sessions), None).await
 }
 
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
-    Document(http1::request::CacheLoad, &'a DocumentSessions),
+    Document(crate::DocumentHeaders, &'a DocumentSessions),
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1528,8 +1528,8 @@ async fn https_request_through(
     let executor = smol::LocalExecutor::new();
     let body_mode = if matches!(kind, HttpsRequest::Document(..)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let mut info = crate::navigation_request_info(url);
-    let sessions = if let HttpsRequest::Document(cache_load, sessions) = &kind {
-        info.cache_load = *cache_load;
+    let sessions = if let HttpsRequest::Document(headers, sessions) = &mut kind {
+        headers.apply(&mut info);
         Some(*sessions)
     } else { None };
     if let HttpsRequest::Post(post) = &kind {

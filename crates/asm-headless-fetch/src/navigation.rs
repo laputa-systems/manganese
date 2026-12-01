@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,7 +30,17 @@ struct PageNetwork {
     counter: Arc<ConnectionCounter>,
     tls: BrowserTls,
     publisher: EventPublisher,
+    cookies: RefCell<cookies::CookieJar>,
     sessions: crate::https::DocumentSessions,
+}
+
+impl PageNetwork {
+    fn receive_cookies(&self, url: &str, head: &crate::cdp::ResponseHead) {
+        let mut jar = self.cookies.borrow_mut();
+        for value in &head.set_cookies {
+            if let Ok(line) = std::str::from_utf8(value) { jar.set_from_navigation(url, line); }
+        }
+    }
 }
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
@@ -83,6 +95,15 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint or its consumer thread cannot start.
     pub fn start(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static) -> io::Result<Self> {
+        Self::start_for_profile(address, relay, counter, tls, None)
+    }
+
+    /// Starts with the cookie database in a Chromium profile's Default directory.
+    pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
+        Self::start_for_profile(address, relay, counter, tls, Some(profile))
+    }
+
+    fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<PathBuf>) -> io::Result<Self> {
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
@@ -92,13 +113,24 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions });
-            let _ = ready.send(());
+            let cookies = match profile {
+                Some(directory) => {
+                    let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Discard, Some(profile_cookies::CookieCrypto::posix()));
+                    let Some(jar) = cookies::CookieJar::open(&directory.join("Default"), config) else {
+                        let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
+                        return;
+                    };
+                    jar
+                }
+                None => cookies::CookieJar::in_memory(),
+            };
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, cookies: RefCell::new(cookies) });
+            let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
-        if initialized.recv().is_err() {
+        if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
             let _ = worker.join();
-            return Err(io::Error::other("the navigation worker failed to initialize"));
+            return Err(error);
         }
         Ok(Self { endpoint, completed, stop: Some(stop), worker: Some(worker) })
     }
@@ -216,6 +248,7 @@ async fn navigate(
     let mut hops = 0;
     let result = loop {
         hops += 1;
+        let headers = crate::DocumentHeaders { cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
         let (head_tx, head_rx) = smol::channel::bounded(1);
         let publisher = network.publisher.clone();
         let page = Session::Page(frame_id.clone());
@@ -224,15 +257,18 @@ async fn navigate(
         let mut request = Box::pin(async {
             let counter = Arc::clone(&network.counter);
             if url.starts_with("http://") {
-                http_navigate(network.relay, counter, &url, cache_load, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
+                http_navigate(network.relay, counter, &url, headers, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
             } else {
-                crate::https::https_navigation(network.relay, counter, &url, &network.tls, &network.sessions, cache_load, &log, &cdp).await.outcome
+                crate::https::https_navigation(network.relay, counter, &url, &network.tls, &network.sessions, headers, &log, &cdp).await.outcome
             }
         });
         let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },
             smol::future::or(async { let _ = cancellation.as_mut().await; FirstNavigationResult::Cancelled },
             smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
                 async { FirstNavigationResult::Finished(request.as_mut().await) }))).await;
+        if let FirstNavigationResult::Head(head) = &first {
+            network.receive_cookies(&url, head);
+        }
         match first {
             FirstNavigationResult::TargetClosed => { let _ = wake.try_send(()); return; }
             FirstNavigationResult::Cancelled => {
@@ -264,6 +300,7 @@ async fn navigate(
             }
             FirstNavigationResult::Finished(result) => {
                 if let Ok(head) = head_rx.try_recv() {
+                    network.receive_cookies(&url, &head);
                     if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head) { let _ = wake.try_send(()); return; }
                 } else {
                     let error_text = result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)));

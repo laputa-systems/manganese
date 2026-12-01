@@ -680,6 +680,18 @@ async fn dial(egress: &SocksConnector<TrackedRelay>, destination: Destination) -
     Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
 }
 
+struct DocumentHeaders {
+    cache_load: CacheLoad,
+    cookie_line: Vec<u8>,
+}
+
+impl DocumentHeaders {
+    fn apply(&mut self, request: &mut RequestInfo) {
+        request.cache_load = self.cache_load;
+        request.cookie_line = std::mem::take(&mut self.cookie_line);
+    }
+}
+
 fn navigation_request_info(url: &str) -> RequestInfo {
     const NAVIGATION_ACCEPT: &[u8] = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
     const CLIENT_HINTS: &[(&[u8], &[u8])] = &[
@@ -761,12 +773,12 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, CacheLoad::Normal, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
+    http_navigate(relay, counter, url, DocumentHeaders { cache_load: CacheLoad::Normal, cookie_line: Vec::new() }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
 }
 
 async fn http_navigate(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    cache_load: CacheLoad, deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp, mode: content_decoding::BodyMode,
+    mut headers: DocumentHeaders, deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp, mode: content_decoding::BodyMode,
 ) -> Result<NetworkResponse, FetchError> {
     let valid = url.parse::<http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
@@ -775,7 +787,7 @@ async fn http_navigate(
         return Err(FetchError::InvalidTarget);
     }
     let mut info = navigation_request_info(url);
-    info.cache_load = cache_load;
+    headers.apply(&mut info);
     let request = PreparedRequest::new(&info).expect("the validated request builds");
     let executor = smol::LocalExecutor::new();
     let retained = RetainedConnections::default();

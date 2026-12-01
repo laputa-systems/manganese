@@ -24,6 +24,7 @@ CONNECTS = {case['name']: [] for case in CONFIG['cases']}
 CLIENTHELLOS = {}
 H2FRAMES = {}
 FIRST_HEADERS = {}
+REQUEST_COOKIES = []
 H2SERVER = {}
 H1_FALLBACK = {}
 H1_ALPN = {}
@@ -550,6 +551,12 @@ class Socks(socketserver.BaseRequestHandler):
                 tls.recv(1)
             else:
                 path = request.partition(b'\r\n')[0].split(b' ')[1].decode('ascii')
+                if CONFIG.get('capture_request_cookies') and path != '/favicon.ico':
+                    values = [line.partition(b':')[2].strip().decode('ascii')
+                              for line in request.partition(b'\r\n\r\n')[0].split(b'\r\n')[1:]
+                              if line.partition(b':')[0].lower() == b'cookie']
+                    with LOCK:
+                        REQUEST_COOKIES.append([case['host'], path, values])
                 response = case['http1_routes'].get(path, case['http1_response'])
                 tls.sendall(base64.b64decode(response) if response is not None else PAGE)
             tls.close()
@@ -735,6 +742,8 @@ with LOCK:
     if CONFIG.get('capture_network'):
         result['network'] = NETWORK
         result['first_headers'] = FIRST_HEADERS
+    if CONFIG.get('capture_request_cookies'):
+        result['request_cookies'] = REQUEST_COOKIES
     if CONFIG['observe_idle_shutdown']:
         result['idle_shutdown'] = IDLE_RESULT
     if H1_FALLBACK:

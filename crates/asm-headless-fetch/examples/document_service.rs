@@ -11,9 +11,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         kind: TrustKind::Anchor, der: std::fs::read(certificate)?, dns_names: Vec::new(), cidrs: Vec::new(),
     };
     let counter = Arc::new(ConnectionCounter::default());
-    let service = NavigationService::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 9221)),
+    let service = NavigationService::start_with_profile(SocketAddr::from((Ipv4Addr::LOCALHOST, 9221)),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)), Arc::clone(&counter),
-        move || BrowserTls::new(CertificatePolicy::new(vec![anchor])))?;
+        move || BrowserTls::new(CertificatePolicy::new(vec![anchor])), "/profile".into())?;
     service.wait_for_shutdown()?;
     if counter.active() != 0 { return Err("the document service retained a SOCKS connection after shutdown".into()); }
     Ok(())

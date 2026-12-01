@@ -27,9 +27,14 @@ impl CookieJar {
     /// Returns `None` when the store cannot be created.
     pub fn open_at(directory: &Path, now: i64, config: StoreConfig) -> Option<Self> {
         let store = PersistentStore::at(directory, config)?;
-        let mut jar = Jar::new(store, now);
+        let mut jar = Jar::new(Some(store), now);
         jar.reopen();
         Some(Self { jar })
+    }
+
+    /// Creates a private jar whose cookies live until this jar is dropped.
+    pub fn in_memory() -> Self {
+        Self { jar: Jar::new(None, ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros()) }
     }
 
     pub fn now(&self) -> i64 {
@@ -57,6 +62,25 @@ impl CookieJar {
     /// The `Cookie` request header `url` would send from a first-party partitioned context.
     pub fn cookie_header_for_partition(&mut self, url: &str, partition: &PartitionKey) -> String {
         self.header(url, false, Some(partition))
+    }
+
+    /// Selects cookies for a browser-initiated top-level GET, including its first-party partition.
+    pub fn navigation_header(&mut self, url: &str) -> String {
+        self.refresh_time();
+        let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url), has_cross_site_ancestor: false };
+        self.cookie_header_for_partition(url, &key)
+    }
+
+    /// Applies one Set-Cookie field at the top-level document response URL.
+    pub fn set_from_navigation(&mut self, url: &str, value: &str) -> Option<AccessResult> {
+        self.refresh_time();
+        let key = PartitionKey { top_level_site: crate::cookie::schemeful_site(url), has_cross_site_ancestor: false };
+        self.set(url, value, SourceType::Http, Some(key))
+    }
+
+    fn refresh_time(&mut self) {
+        let now = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros();
+        self.jar.advance(now.saturating_sub(self.jar.now()));
     }
 
     /// The `document.cookie` value `url`'s document would expose.

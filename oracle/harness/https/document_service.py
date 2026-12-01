@@ -78,10 +78,30 @@ def main() -> None:
     binary = target / 'x86_64-unknown-linux-musl/debug/examples/document_service'
     from page_navigate import document_cases
     idle = sys.argv[1:] == ['--idle']
-    cases, policy, trust, moment = fixture.sample() if idle else document_cases()
+    cookies = sys.argv[1:] == ['--cookies']
+    cases, policy, trust, moment = fixture.sample() if idle or cookies else document_cases()
+    if cookies:
+        case = cases[0]
+        other = 'separate.cookie.test'
+        intermediate = case['chain'][1]
+        leaf = fixture.issue(other, case['key'], intermediate, names=[('dns', other)],
+                             nb=moment - fixture.DAY, na=moment + fixture.DAY)
+        case.update(path='/start', http1_routes={
+            '/start': (b'HTTP/1.1 302 Found\r\nLocation: /app/next\r\nSet-Cookie: host=a; Secure; HttpOnly; Path=/\r\n'
+                       b'Set-Cookie: scoped=b; Secure; Path=/app; Partitioned\r\nSet-Cookie: bad=c; Domain=invalid.test\r\n'
+                       b'Set-Cookie: strict=d; Secure; SameSite=Strict; Path=/\r\n'
+                       b'Content-Length: 0\r\nConnection: close\r\n\r\n'),
+            '/app/next': (b'HTTP/1.1 302 Found\r\nLocation: /outside\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'),
+            '/outside': (b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: bad=e; Domain=invalid.test\r\n'
+                         b'X-Document: visible\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello!'),
+        })
+        cases.append({**case, 'name': 'separate', 'host': other, 'chain': [leaf, intermediate], 'path': '/outside',
+                      'http1_routes': {'/outside': (f'HTTP/1.1 302 Found\r\nLocation: https://{case["host"]}/return\r\n'
+                                                    'Content-Length: 0\r\nConnection: close\r\n\r\n').encode('ascii')}})
     result = fixture.run(cases, policy, trust, label='document-service-idle' if idle else 'document-service',
                          pinned_time=moment, capture_network=True, bypass_cache=not idle,
-                         http2_cases=('verified',) if idle else ('verified-h2', 'reset'), observe_idle_shutdown=idle)
+                         http2_cases=('verified',) if idle else ('verified-h2', 'reset'), observe_idle_shutdown=idle,
+                         capture_request_cookies=cookies)
     files = result['run_dir'] / 'fixture'
     (files / 'root.der').write_bytes(trust[0].der)
     candidate = subprocess.run([
@@ -95,6 +115,20 @@ def main() -> None:
     (result['run_dir'] / 'candidate.json').write_text(candidate.stdout)
     raw = json.loads(candidate.stdout)
     reference = json.loads(result['output'])
+    if cookies:
+        host = cases[0]['host']
+        expected = [[host, '/start', []], [host, '/app/next', ['scoped=b; host=a; strict=d']],
+                    [host, '/outside', ['host=a; strict=d']], [other, '/outside', []], [host, '/return', ['host=a; strict=d']]]
+        for name, observation in [('frozen browser', reference), ('document service', raw)]:
+            if observation['request_cookies'] != expected:
+                raise ValueError(f"{name}: expected {expected}, received {observation['request_cookies']}")
+            fields = [message['params'][key]['headers'] for events in observation['network'].values()
+                      for message in events for key in ('request', 'response', 'redirectResponse') if key in message['params']]
+            if (any(key.lower() in ('cookie', 'set-cookie') for headers in fields for key in headers)
+                    or not any(headers.get('X-Document') == 'visible' for headers in fields)):
+                raise ValueError(f'{name}: unexpected document cookie visibility in Network events')
+        print('Both peers received the scoped and HttpOnly cookies on matching requests and no cookies at the separate origin.')
+        return
     differences = []
     for case in cases:
         want, got = document(reference, case), document(raw, case)

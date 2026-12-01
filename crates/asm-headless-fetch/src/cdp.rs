@@ -43,6 +43,7 @@ impl std::fmt::Debug for NavigationEvents {
 pub(crate) struct ResponseHead {
     pub status: i32,
     pub is_attachment: bool,
+    pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
     pub verified_chain: Option<Vec<Vec<u8>>>,
 }
@@ -172,7 +173,7 @@ impl Cdp {
             let redirect = self.redirect_response.borrow().as_ref().map(|response| format!(",\"redirectHasExtraInfo\":false,\"redirectResponse\":{response}")).unwrap_or_default();
             (navigation.publish)(&format!(
                 "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{}{fragment},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"{redirect}}}}}",
-                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers)
+                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers, b"cookie")
             ));
         }
     }
@@ -233,7 +234,7 @@ impl Cdp {
                 security_fields.push(format!("\"certificateTransparencyCompliance\":{}", string(value)));
             }
             let security = if security_fields.is_empty() { String::new() } else { format!(",\"securityDetails\":{{{}}}", security_fields.join(",")) };
-            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{security}}}", string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol));
+            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{security}}}", string(&request.url), string(status_text), header_object(headers, b"set-cookie"), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
             else if status != 304 { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
         }
@@ -244,7 +245,8 @@ impl Cdp {
                 name.eq_ignore_ascii_case(b"content-disposition")
                     && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
             });
-            let response = ResponseHead { status, is_attachment, redirect, verified_chain: self.verified_chain.borrow().clone() };
+            let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
+            let response = ResponseHead { status, is_attachment, set_cookies, redirect, verified_chain: self.verified_chain.borrow().clone() };
             if !following && self.navigation.is_some() && response.aborts_document() {
                 self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
             }
@@ -302,9 +304,10 @@ fn timestamp() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
-fn header_object(headers: &[(&[u8], &[u8])]) -> String {
+fn header_object(headers: &[(&[u8], &[u8])], excluded: &[u8]) -> String {
     let mut fields: Vec<(String, String)> = Vec::new();
     for (name, value) in headers {
+        if name.eq_ignore_ascii_case(excluded) { continue; }
         let name = String::from_utf8_lossy(name).into_owned();
         let value = String::from_utf8_lossy(value);
         if let Some((_, existing)) = fields.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(&name)) {

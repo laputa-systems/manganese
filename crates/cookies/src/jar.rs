@@ -16,12 +16,12 @@ pub enum PartitionCollection {
 
 pub struct Jar {
     cookies: Vec<CanonicalCookie>,
-    store: crate::store::PersistentStore,
+    store: Option<crate::store::PersistentStore>,
     now: i64,
 }
 
 impl Jar {
-    pub fn new(store: crate::store::PersistentStore, now: i64) -> Self {
+    pub fn new(store: Option<crate::store::PersistentStore>, now: i64) -> Self {
         Self { cookies: Vec::new(), store, now }
     }
 
@@ -48,8 +48,8 @@ impl Jar {
             }
         });
         for cookie in removed {
-            if is_persistent(&cookie) {
-                self.store.delete(&cookie);
+            if let Some(store) = &mut self.store && is_persistent(&cookie) {
+                store.delete(&cookie);
             }
         }
     }
@@ -120,8 +120,8 @@ impl Jar {
             }
             if access.status.is_include() {
                 let removed = self.cookies.remove(index);
-                if is_persistent(&removed) {
-                    self.store.delete(&removed);
+                if let Some(store) = &mut self.store && is_persistent(&removed) {
+                    store.delete(&removed);
                 }
             }
         }
@@ -129,8 +129,8 @@ impl Jar {
             if let Some(creation) = creation_to_inherit {
                 cookie.creation = creation;
             }
-            if is_persistent(&cookie) {
-                self.store.add(&cookie);
+            if let Some(store) = &mut self.store && is_persistent(&cookie) {
+                store.add(&cookie);
             }
             self.cookies.push(cookie);
         }
@@ -166,8 +166,8 @@ impl Jar {
             }
         });
         for cookie in expired {
-            if is_persistent(&cookie) {
-                self.store.delete(&cookie);
+            if let Some(store) = &mut self.store && is_persistent(&cookie) {
+                store.delete(&cookie);
             }
         }
         let mut candidates: Vec<CanonicalCookie> = self
@@ -222,8 +222,8 @@ impl Jar {
                 if let Some(existing) = self.cookies.iter_mut().find(|existing| ref_unique_key(existing) == ref_unique_key(&cookie)) {
                     existing.last_access = cookie.last_access;
                     let updated = existing.clone();
-                    if is_persistent(&updated) {
-                        self.store.update_access(&updated);
+                    if let Some(store) = &mut self.store && is_persistent(&updated) {
+                        store.update_access(&updated);
                     }
                 }
             }
@@ -248,8 +248,8 @@ impl Jar {
         match found {
             Some(index) => {
                 let removed = self.cookies.remove(index);
-                if is_persistent(&removed) {
-                    self.store.delete(&removed);
+                if let Some(store) = &mut self.store && is_persistent(&removed) {
+                    store.delete(&removed);
                 }
                 1
             }
@@ -261,15 +261,15 @@ impl Jar {
         let removed = std::mem::take(&mut self.cookies);
         let count = removed.len() as u32;
         for cookie in removed {
-            if is_persistent(&cookie) {
-                self.store.delete(&cookie);
+            if let Some(store) = &mut self.store && is_persistent(&cookie) {
+                store.delete(&cookie);
             }
         }
         count
     }
 
     pub fn reopen(&mut self) -> usize {
-        let loaded = self.store.reopen();
+        let loaded = self.store.as_mut().map(|store| store.reopen()).unwrap_or_default();
         self.cookies = loaded;
         self.cookies.len()
     }

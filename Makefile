@@ -366,6 +366,10 @@ https-document-service:
 https-document-service-idle:
 	python3 -B oracle/harness/https/document_service.py --idle
 
+.PHONY: https-document-service-cookies
+https-document-service-cookies:
+	python3 -B oracle/harness/https/document_service.py --cookies
+
 .PHONY: https-document-redirects
 https-document-redirects:
 	python3 -B oracle/harness/https/document_redirects.py
