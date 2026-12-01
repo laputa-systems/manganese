@@ -270,6 +270,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -611,6 +612,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -939,10 +941,19 @@ version = "0.1.0"
 [[package]]
 name = "graviola"
 version = "0.4.5"
-source = "git+https://github.com/laputa-systems/graviola?rev=f3c7cf66238870d2f856a5954325839aac1ad6b8#f3c7cf66238870d2f856a5954325839aac1ad6b8"
+source = "git+https://github.com/laputa-systems/graviola?rev=d86c811bdd41685da344ed16109c7b90c426db8c#d86c811bdd41685da344ed16109c7b90c426db8c"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.3",
+]
+
+[[package]]
+name = "graviola-tls12-cbc"
+version = "0.1.0"
+source = "git+https://github.com/laputa-systems/graviola?rev=d86c811bdd41685da344ed16109c7b90c426db8c#d86c811bdd41685da344ed16109c7b90c426db8c"
+dependencies = [
+ "graviola",
+ "sha1",
 ]
 
 [[package]]
@@ -2501,7 +2512,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.24.0-dev.3"
-source = "git+https://github.com/laputa-systems/rustls?rev=eb334f849514ada44b0e4bed5a8bf7589d4c841b#eb334f849514ada44b0e4bed5a8bf7589d4c841b"
+source = "git+https://github.com/laputa-systems/rustls?rev=1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d#1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d"
 dependencies = [
  "rustls-pki-types",
  "subtle",
@@ -2511,9 +2522,10 @@ dependencies = [
 [[package]]
 name = "rustls-graviola"
 version = "0.4.0"
-source = "git+https://github.com/laputa-systems/graviola?rev=f3c7cf66238870d2f856a5954325839aac1ad6b8#f3c7cf66238870d2f856a5954325839aac1ad6b8"
+source = "git+https://github.com/laputa-systems/graviola?rev=d86c811bdd41685da344ed16109c7b90c426db8c#d86c811bdd41685da344ed16109c7b90c426db8c"
 dependencies = [
  "graviola",
+ "graviola-tls12-cbc",
  "rustls",
 ]
 

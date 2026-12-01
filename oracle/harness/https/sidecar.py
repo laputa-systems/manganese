@@ -451,13 +451,15 @@ class Socks(socketserver.BaseRequestHandler):
                 channel.handshake()
                 with LOCK:
                     HANDSHAKES[case['name']].append('handshake completed')
-                    CLIENTHELLOS[case['name']] = channel.clienthello.hex()
                 request = b''
                 while b'\r\n\r\n' not in request:
                     chunk = channel.recv()
                     if not chunk:
                         return
                     request += chunk
+                if request.partition(b'\r\n')[0] == b'GET ' + case['path'].encode('ascii') + b' HTTP/1.1':
+                    with LOCK:
+                        CLIENTHELLOS.setdefault(case['name'], channel.clienthello.hex())
                 channel.send(PAGE)
                 channel.close()
                 return

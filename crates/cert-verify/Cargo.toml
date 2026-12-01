@@ -7,7 +7,7 @@ publish = false
 [dependencies]
 webpki = { package = "rustls-webpki", git = "https://github.com/laputa-systems/webpki", rev = "26ac739bdd7966ff81a02ac48a21b737d3edc97e", default-features = false }
 pki-types = { package = "rustls-pki-types", version = "1.13", default-features = false }
-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "f3c7cf66238870d2f856a5954325839aac1ad6b8" }
+graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
 rsa = { version = "=0.9.10", default-features = false, features = ["std", "u64_digit"] }
 sha2 = { version = "0.10.9", features = ["oid"] }
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"] }

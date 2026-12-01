@@ -6,7 +6,7 @@ use rustls::crypto::hpke::{HpkeAead, HpkeKdf, HpkeSymmetricCipherSuite};
 use rustls::crypto::kx::{NamedGroup, SupportedKxGroup};
 use rustls::crypto::{CipherSuite, CryptoProvider, SignatureScheme};
 use rustls::ClientConfig;
-use rustls_graviola::kx;
+use rustls_graviola::{kx, suites};
 
 use crate::decompress::BROTLI;
 use crate::verifier::HandshakeVerifier;
@@ -48,7 +48,15 @@ const KEY_SHARE_GROUPS: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGrou
 static SUPPORTED_GROUPS: [&dyn SupportedKxGroup; 4] = [kx::X25519MLKEM768, &kx::X25519, &kx::P256, &kx::P384];
 
 fn provider() -> CryptoProvider {
-    CryptoProvider { kx_groups: Cow::Borrowed(&SUPPORTED_GROUPS), ..rustls_graviola::default_provider() }
+    let mut provider = rustls_graviola::default_provider();
+    provider.kx_groups = Cow::Borrowed(&SUPPORTED_GROUPS);
+    provider.tls12_cipher_suites.to_mut().extend([
+        suites::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+        suites::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+        suites::TLS_RSA_WITH_AES_128_CBC_SHA,
+        suites::TLS_RSA_WITH_AES_256_CBC_SHA,
+    ]);
+    provider
 }
 
 fn profile() -> ClientHelloProfile {
