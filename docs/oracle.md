@@ -147,10 +147,15 @@ sees `127.0.0.1` as a domain name, and never touches the origin's own socket; a 
 fails the fetch with `ERR_PROXY_CONNECTION_FAILED` and no direct attempt; firing a controlled runtime
 deadline during the SOCKS handshake or while the body is in flight cancels the fetch and closes the
 relay connection; and the endpoint listener and relay thread stop without a live child or an open
-socket. Two negative controls fail when the deadline is not raced against the fetch or when the
-connection handle is not released, so the assertions are sensitive to the wiring. This is a
-service-assembly witness, not the M3 `headless-fetch` exit: CDP parity and the frozen-workload
-captures are still unproved.
+socket. Two negative controls exercise missed cancellation and an unreleased connection.
+
+The appliance's `oracle/launch/cdp.py` client also connects through the browser socket, attaches a flattened
+session and navigates to a plain HTTP page and a verified HTTP/2 page. Each reply and its Network events
+identify the same document request. The assembly checks the status and the body delivered to the tab.
+`make https-page-navigate` drives the frozen browser through success, certificate failure, a reset after
+headers, supersession, HTML error documents, 204, 205 and an explicit attachment. The assembly checks
+the corresponding page reply and committed URL in target discovery. Full client workloads still require
+the DOM, renderer and additional CDP methods.
 
 The H1 wire cases (`tests/wire.rs`) close the request half: each decodes a pinned http1 box record,
 builds the same `RequestInfo` and `PreparedRequest`, runs `fetch_prepared` through the real
