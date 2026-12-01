@@ -199,6 +199,11 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Delivers a Page notification to the enabled sessions attached to this target.
+    pub fn publish_page(&self, target: &Session, event: &str) -> usize {
+        self.0.upgrade().map_or(0, |handler| handler.publish_page(target, event))
+    }
+
     /// Returns the number of Network-enabled sessions that accepted the event.
     pub fn publish(&self, session: &Session, event: &str) -> usize {
         self.0.upgrade().map_or(0, |handler| handler.publish(session, event))

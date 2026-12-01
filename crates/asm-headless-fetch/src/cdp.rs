@@ -347,6 +347,13 @@ fn string(value: &str) -> String {
     out
 }
 
+pub(crate) fn navigation_started(publisher: &devtools_endpoint::endpoint::EventPublisher, frame: &str, url: &str, loader: &str) {
+    let target = devtools_endpoint::handler::Session::Page(frame.to_owned());
+    let frame = string(frame);
+    publisher.publish_page(&target, &format!("{{\"method\":\"Page.frameStartedNavigating\",\"params\":{{\"frameId\":{frame},\"url\":{},\"loaderId\":{},\"navigationType\":\"differentDocument\"}}}}", string(url), string(loader)));
+    publisher.publish_page(&target, &format!("{{\"method\":\"Page.frameStartedLoading\",\"params\":{{\"frameId\":{frame}}}}}"));
+}
+
 /// Chromium's `response.mimeType`: the lowercased `Content-Type` media type without parameters, empty when absent.
 pub fn media_type(value: &[u8]) -> String {
     String::from_utf8_lossy(value).split(';').next().unwrap_or_default().trim().to_ascii_lowercase()

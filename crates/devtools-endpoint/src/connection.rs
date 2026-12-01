@@ -366,7 +366,7 @@ impl Connection {
                         if let Some(attachment) = attachment {
                             let page = Session::Page(attachment.target.clone());
                             let answer = handler.handle_navigation(&page, &attachment.sink, &message)
-                                .or_else(|| handler.handle_network_control(&page, &attachment.sink, &message))
+                                .or_else(|| handler.handle_session_control(&page, &attachment.sink, &message))
                                 .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true));
                             if answer.enabled_network { attachment.sink.enable_network(); }
                             if !answer.reply.is_empty() { reply = crate::cdp::scoped(&answer.reply, &session_id); }
@@ -375,7 +375,7 @@ impl Connection {
                         }
                     } else {
                         let answer = handler.handle_navigation(session, root, &message)
-                            .or_else(|| handler.handle_network_control(session, root, &message))
+                            .or_else(|| handler.handle_session_control(session, root, &message))
                             .unwrap_or_else(|| handler.handle_message(session, &message));
                         if answer.enabled_network { root.enable_network(); }
                         reply = answer.reply;

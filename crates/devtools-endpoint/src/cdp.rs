@@ -69,12 +69,13 @@ impl Reply {
     }
 }
 
-pub(crate) enum NetworkControl {
+pub(crate) enum SessionControl {
     CacheDisabled(bool),
-    Disable,
+    DisableNetwork,
+    PageEnabled(bool),
 }
 
-pub(crate) fn network_control(message: &[u8], attached: bool) -> Option<Result<(Vec<u8>, NetworkControl), Vec<u8>>> {
+pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(Vec<u8>, SessionControl), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
     if !attached && !command.session_id().is_empty() { return None; }
@@ -83,9 +84,12 @@ pub(crate) fn network_control(message: &[u8], attached: bool) -> Option<Result<(
     let result = match command.method() {
         b"Network.setCacheDisabled" => deserialize_params(command.params(), &fields).map(|values| {
             let Some(FieldValue::Bool(disabled)) = values.into_iter().next().flatten() else { unreachable!("the required boolean was validated") };
-            NetworkControl::CacheDisabled(disabled)
+            SessionControl::CacheDisabled(disabled)
         }),
-        b"Network.disable" => deserialize_params(command.params(), &[]).map(|_| NetworkControl::Disable),
+        b"Network.disable" => deserialize_params(command.params(), &[]).map(|_| SessionControl::DisableNetwork),
+        b"Page.enable" => deserialize_params(command.params(), &[Field { name: "enableFileChooserOpenedEvent", kind: FieldKind::Bool, optional: true }])
+            .map(|_| SessionControl::PageEnabled(true)),
+        b"Page.disable" => deserialize_params(command.params(), &[]).map(|_| SessionControl::PageEnabled(false)),
         _ => return None,
     };
     Some(match result {

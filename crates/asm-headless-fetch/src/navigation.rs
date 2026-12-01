@@ -241,6 +241,7 @@ async fn navigate(
     };
     let target_closed = command.target_lifetime();
     let mut url = command.url().to_owned();
+    crate::cdp::navigation_started(&network.publisher, &frame_id, &url, &loader_id);
     let mut command = Some(command);
     let log = NetLog::disabled();
     let mut cancellation = Box::pin(deadline.wait());

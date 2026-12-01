@@ -68,6 +68,7 @@ const MAX_PENDING_EVENTS: usize = 1024;
 /// the connection, which drains the queue in publication order.
 pub(crate) struct SessionSink {
     network_enabled: AtomicBool,
+    page_enabled: AtomicBool,
     cache_disabled: AtomicBool,
     active: AtomicBool,
     session_id: Option<String>,
@@ -213,6 +214,7 @@ impl Handler {
         let (wake, waking) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network_enabled: AtomicBool::new(false),
+            page_enabled: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             active: AtomicBool::new(true),
             session_id: None,
@@ -242,7 +244,7 @@ impl Handler {
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            network_enabled: AtomicBool::new(false), page_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),
@@ -333,6 +335,14 @@ impl Handler {
     /// domain, in publication order, and returns how many connections queued it. A session that has
     /// not enabled `Network`, or has no open connection, drops the event as Chromium does.
     pub fn publish(&self, session: &Session, event: &str) -> usize {
+        self.publish_subscribed(session, event, |sink| sink.network_enabled.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn publish_page(&self, session: &Session, event: &str) -> usize {
+        self.publish_subscribed(session, event, |sink| sink.page_enabled.load(Ordering::SeqCst))
+    }
+
+    fn publish_subscribed(&self, session: &Session, event: &str, enabled: impl Fn(&SessionSink) -> bool) -> usize {
         let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
         sessions.retain(|(_, sink)| sink.strong_count() > 0);
         let recipients: Vec<_> = sessions.iter().filter(|(attached, _)| attached == session)
@@ -340,7 +350,7 @@ impl Handler {
         drop(sessions);
         let mut delivered = 0;
         for sink in recipients {
-            if sink.network_enabled.load(Ordering::SeqCst) && sink.push(event.as_bytes()) {
+            if enabled(&sink) && sink.push(event.as_bytes()) {
                 delivered += 1;
             }
         }
@@ -585,17 +595,21 @@ impl Handler {
         }
     }
 
-    pub(crate) fn handle_network_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
+    pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
-        Some(match crate::cdp::network_control(message, sink.session_id.is_some())? {
-            Ok((reply, crate::cdp::NetworkControl::CacheDisabled(disabled))) => {
+        Some(match crate::cdp::session_control(message, sink.session_id.is_some())? {
+            Ok((reply, crate::cdp::SessionControl::CacheDisabled(disabled))) => {
                 sink.cache_disabled.store(disabled, Ordering::SeqCst);
                 Answer { reply, enabled_network: false }
             }
-            Ok((reply, crate::cdp::NetworkControl::Disable)) => {
+            Ok((reply, crate::cdp::SessionControl::DisableNetwork)) => {
                 sink.network_enabled.store(false, Ordering::SeqCst);
                 sink.cache_disabled.store(false, Ordering::SeqCst);
+                Answer { reply, enabled_network: false }
+            }
+            Ok((reply, crate::cdp::SessionControl::PageEnabled(enabled))) => {
+                sink.page_enabled.store(enabled, Ordering::SeqCst);
                 Answer { reply, enabled_network: false }
             }
             Err(reply) => Answer { reply, enabled_network: false },

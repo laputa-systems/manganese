@@ -881,6 +881,49 @@ fn compressed_document_terminal_uses_wire_bytes_and_reports_decoder_errors() {
 }
 
 #[test]
+fn page_subscriptions_observe_one_navigation_start_across_redirects() {
+    let redirect = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let ok = || HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![redirect, ok(), ok()]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let frame = launch::PAGE_ID;
+    let mut page = Client::open(address, &format!("/devtools/page/{frame}"));
+    let mut observer = Client::open(address, &format!("/devtools/page/{frame}"));
+    observer.send_text(br#"{"id":1,"method":"Page.enable"}"#);
+    assert_eq!(observer.read_text(), r#"{"id":1,"result":{}}"#);
+    page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+    let request = page.read_text();
+    assert!(request.contains("Network.requestWillBeSent"));
+    let loader = request.split_once(r#""loaderId":""#).unwrap().1.split_once('"').unwrap().0;
+    assert_eq!(observer.read_text(), format!(r#"{{"method":"Page.frameStartedNavigating","params":{{"frameId":"{frame}","url":"https://verified.https.test/start","loaderId":"{loader}","navigationType":"differentDocument"}}}}"#));
+    assert_eq!(observer.read_text(), format!(r#"{{"method":"Page.frameStartedLoading","params":{{"frameId":"{frame}"}}}}"#));
+    assert_eq!(completion(&service).outcome.unwrap().status, 200);
+    observer.send_text(br#"{"id":3,"method":"Page.disable"}"#);
+    assert_eq!(observer.read_text(), r#"{"id":3,"result":{}}"#);
+    page.send_text(br#"{"id":4,"method":"Network.disable"}"#);
+    loop {
+        let message = page.read_text();
+        if message.contains(r#""id":4,"#) { break; }
+        assert!(!message.contains(r#""method":"Page."#));
+    }
+    page.send_text(br#"{"id":5,"method":"Page.navigate","params":{"url":"https://verified.https.test/again"}}"#);
+    assert!(page.read_text().contains(r#""id":5,"result""#));
+    assert_eq!(completion(&service).outcome.unwrap().status, 200);
+    observer.send_text(br#"{"id":6,"method":"Target.getTargetInfo"}"#);
+    assert!(observer.read_text().contains(r#""id":6,"result""#));
+    page.close_and_expect_shutdown();
+    observer.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn navigation_follows_redirects_and_reports_one_document() {
     let origins = [
         b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 999\r\nConnection: close\r\n\r\n".as_slice(),
