@@ -3385,9 +3385,18 @@ version = "0.1.0"
 name = "websocket"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "h12tiny-core",
  "h12tiny-web",
+ "http",
  "laputa-fastwebsockets-futures-lite",
  "laputa-futures-lite",
+ "laputa-smol",
+ "rustls",
+ "rustls-graviola",
+ "sha1",
+ "socks-egress",
+ "tls-client",
  "zlib-rs 0.6.8",
 ]
 
