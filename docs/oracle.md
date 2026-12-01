@@ -140,6 +140,20 @@ connection handle is not released, so the assertions are sensitive to the wiring
 service-assembly witness, not the M3 `headless-fetch` exit: CDP, NetLog and wire-capture parity for
 the frozen workloads is still unproved.
 
+The H1 wire cases (`tests/wire.rs`) close the request half: each decodes a pinned http1 box record,
+builds the same `RequestInfo` and `PreparedRequest`, runs `fetch_prepared` through the real
+`socks-egress` connector to a capturing relay, and compares the relay's bytes with the http1 source
+oracle's `sent` output. Four cases are exact: `seen-url-00` (plain GET), `seen-random-280` (POST with
+a body, caller headers, referrer and cookie), and `seen-upload-chunked-00`/`-04` (empty and non-empty
+chunked uploads); a loopback destination goes to the relay as a SOCKS domain name. The H2 case
+(`tests/https.rs`) runs the same SOCKS → TLS with ALPN `h2` → `h2-client` path and compares the first
+request HEADERS frame with the http2 oracle's: the flags and priority payload agree because
+`h2-client::RequestPriority` supplies Chromium's `Spdy3PriorityToHttp2Weight` value and Smolith's
+`ext::Priority` hook writes it into the RFC 7540 section 6.3 payload. The encoded header block still
+differs in pseudo-header order (`:method, :scheme, :authority, :path` against Chromium's
+`:method, :authority, :scheme, :path`); closing that needs a generic engine ordering hook, and the
+assembly still sends only `user-agent` and `accept`.
+
 The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
 `http/1.1`, and hands the TLS stream to `http1::client::send`. Behind the relay, a Rustls server
@@ -173,8 +187,7 @@ RST_STREAM surfacing as a typed reset while the other stream completes; GOAWAY r
 unprocessed streams while the processed stream finishes; dropping a response mid-body resetting only
 that stream with CANCEL; and a controlled runtime deadline during an HTTP/2 response resetting the
 stream, sending GOAWAY(NO_ERROR), completing the connection future, dropping the tunnel and
-retaining no connection handle. The limits are wire parity: the engine emits request HEADERS without
-Chromium's PRIORITY payload and chooses its own HPACK indexing and Huffman encoding; the assembly
+retaining no connection handle. The limits are wire parity: the engine writes its own pseudo-header order and the assembly
 sends only `user-agent` and `accept` rather than Chromium's full request header set; request bodies
 are not implemented, so the client opens bodyless streams; an HTTP/1 misdirection retry that
 re-negotiates h2 fails with `ProtocolChanged` instead of switching stacks; the idle GOAWAY is
@@ -201,8 +214,7 @@ only `http1`'s dial seam. The APIs it consumes:
 - `tls-client`: `BrowserTls::new`, `BrowserTls::connect`, `CertificatePolicy::new`, `TrustEntry`,
   `TlsStream::negotiated_protocol`, `NextProto`, `TlsFailure` and `NetError`. The fixture origin uses
   the rustls fork's server side with rustls-graviola directly.
-- `h2-client`: `connect`, `Profile`, `Client::request`, `Response::next_chunk`,
-  `Response::trailers`, `Connection`, `Error` and `ErrorKind`. The assembly spawns the connection on
+- `h2-client`: `connect`, `Profile`, `RequestPriority`, `Client::request`, `Client::request_with_priority`, `Response::next_chunk`, `Response::trailers`, `Connection`, `Error` and `ErrorKind`. The assembly spawns the connection on
   its own executor and drops a response to cancel its stream.
 
 The shared-file changes are the `Cargo.lock` entries for the assembly, `h2-client`, `socks-egress`
