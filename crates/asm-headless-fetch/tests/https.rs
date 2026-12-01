@@ -192,8 +192,16 @@ fn a_verified_h2_post_sends_the_frozen_browser_upload() {
     assert_eq!(*details.request_bodies.lock().expect("request bodies lock"), [body.to_vec()]);
     let headers = details.headers.lock().expect("header lock");
     let headers = headers.as_ref().expect("the verified client sent H2 HEADERS");
+    let hex = include_str!("../data/wire/browser-h2-post.headers").trim();
+    let frame: Vec<u8> = (0..hex.len()).step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("a captured wire octet"))
+        .collect();
+    let oracle = decode_headers(&frame[9..], frame[4]).expect("the oracle POST headers decode");
     assert_eq!(headers.flags & 1, 0, "the upload is open after HEADERS");
     let decoded = decode_headers(&headers.payload, headers.flags).expect("the upload's headers decode");
+    assert_eq!(decoded, oracle, "the form request fields in wire order");
+    assert_eq!(headers.flags, frame[4], "the form HEADERS flags");
+    assert_eq!(headers.payload, frame[9..], "the encoded form header block");
     for (name, value) in [
         (":method", "POST"),
         (":path", "/witness"),
@@ -227,6 +235,10 @@ fn a_verified_http1_post_sends_the_same_fixed_length_body() {
         assert_eq!(fetched.outcome.expect("the origin responds after the POST"), b"posted");
         let request = relay.observations().request.lock().expect("request lock");
         let (headers, uploaded) = request.split_once("\r\n\r\n").expect("the origin read the request");
+        if body == include_bytes!("../data/wire/browser-h2-post.body") {
+            let oracle = include_str!("../data/wire/browser-h1-post.headers");
+            assert_eq!(format!("{headers}\r\n\r\n"), oracle, "the form request head");
+        }
         assert!(headers.starts_with("POST /witness HTTP/1.1\r\n"));
         assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
         assert_eq!(uploaded.len(), body.len(), "the origin captured the complete request body");

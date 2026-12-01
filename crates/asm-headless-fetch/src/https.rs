@@ -1012,6 +1012,10 @@ fn h2_request(spec: &str) -> http::Request<()> {
 
 fn h2_navigation_builder(info: &http1::request::RequestInfo, prepared: &http1::client::PreparedRequest, url: &str) -> http::request::Builder {
     let mut request = h2_request_builder(url).method(info.method.as_slice());
+    if let http1::request::UploadBody::Bytes(body) = &info.upload {
+        request = request.header("content-length", body.len())
+            .header("cache-control", prepared.header(b"Cache-Control").expect("the form validates the cache"));
+    }
     for (name, value) in &info.caller_headers {
         request = request.header(name.as_slice(), value.as_slice());
     }
@@ -1076,7 +1080,8 @@ pub struct HttpsPost<'a> {
     pub body: &'a [u8],
 }
 
-/// Sends a fixed-length POST through SOCKS and verified TLS, using the protocol selected by ALPN.
+/// Sends a fixed-length form POST from an opaque origin through SOCKS and verified TLS,
+/// using the protocol selected by ALPN.
 ///
 /// The client can replay the buffered upload when the peer explicitly rejects
 /// the H2 attempt before response headers.
@@ -1161,7 +1166,15 @@ fn https_request_through(
         assert!(info.url.is_cryptographic(), "a fixed-length HTTPS POST requires an HTTPS URL");
         info.method = b"POST".to_vec();
         info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
-        info.caller_headers.push((b"Content-Type".to_vec(), post.content_type.as_bytes().to_vec()));
+        info.cache_load = http1::request::CacheLoad::ValidateCache;
+        let headers = &mut info.caller_headers;
+        let user_agent = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case(b"User-Agent")).expect("navigation has a user agent");
+        headers.insert(user_agent, (b"Content-Type".to_vec(), post.content_type.as_bytes().to_vec()));
+        let accept = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case(b"Accept")).expect("navigation has an accept header");
+        headers.insert(accept, (b"Origin".to_vec(), b"null".to_vec()));
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"Sec-Fetch-User"));
+        let site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
+        site.1 = b"cross-site".to_vec();
     }
     let request = http1::client::PreparedRequest::new(&info).expect("the request builds");
     let retained = RetainedConnections::default();
@@ -1292,7 +1305,6 @@ fn https_request_through(
                             ),
                             HttpsRequest::Post(post) => (
                                 h2_navigation_builder(&info, &request, url)
-                                    .header("content-length", post.body.len())
                                     .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
                                 h2_client::RequestPriority::Highest,
                             ),
