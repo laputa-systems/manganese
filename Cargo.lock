@@ -588,6 +588,7 @@ dependencies = [
  "laputa-fastwebsockets-futures-lite",
  "laputa-smol",
  "sha1",
+ "url",
  "zlib-rs 0.6.8",
 ]
 

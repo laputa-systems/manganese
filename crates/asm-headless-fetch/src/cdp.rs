@@ -116,8 +116,10 @@ impl Cdp {
     }
 
     pub(crate) fn navigation_request_will_be_sent(&self, method: &str, url: &str, headers: &[(&[u8], &[u8])], body: Option<&[u8]>) {
+        let (url, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
         self.request_started(method, url, "Document");
         if let Some(navigation) = &self.navigation {
+            let fragment = if fragment.is_empty() { String::new() } else { format!(",\"urlFragment\":{}", string(fragment)) };
             let post_data = body.map_or_else(String::new, |body| {
                 let text = std::str::from_utf8(body).ok().map(|text| format!(",\"postData\":{}", string(text))).unwrap_or_default();
                 format!(",\"hasPostData\":true{text}")
@@ -125,7 +127,7 @@ impl Cdp {
             let timestamp = timestamp();
             let wall_time = SystemTime::now().duration_since(UNIX_EPOCH).expect("the system clock follows the Unix epoch").as_secs_f64();
             (navigation.publish)(&format!(
-                "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"}}}}",
+                "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{}{fragment},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"}}}}",
                 string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers)
             ));
         }
