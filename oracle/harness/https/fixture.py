@@ -160,7 +160,8 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
         (files / f"{item['name']}.key.pem").write_bytes(item['key'].path.read_bytes())
     config = {
         'cases': [{'name': item['name'], 'host': item['host'], 'path': item.get('path', '/'),
-                   'http2': item['name'] in http2_cases, 'force': item.get('force'), 'failure': item.get('failure'),
+                   'http2': item['name'] in http2_cases, 'misdirected_h2': item.get('misdirected_h2', False),
+                   'force': item.get('force'), 'failure': item.get('failure'),
                    'chain': f"{item['name']}.chain.pem", 'key': f"{item['name']}.key.pem"} for item in cases],
         'page': b64(page),
         'pinned_time': pinned_time,

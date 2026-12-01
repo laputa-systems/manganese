@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use http1::client::{self, Connected, SendError};
 use http1::request_url::RequestUrl;
-use http1::response_reader::ConnectionVerdict;
+use http1::response_reader::{ConnectionVerdict, Misdirection};
 use h2_client::{self, Client as H2Client};
 use runtime::Deadline;
 use rustls::crypto::{Credentials, Identity, SingleCredential};
@@ -836,11 +836,7 @@ pub struct HttpsFetch {
 }
 
 fn body_error(error: SendError) -> FetchError {
-    FetchError::Http1(match error {
-        SendError::Connect(error) => SendError::Connect(HttpsDialError::Connect(error)),
-        SendError::Net(error) => SendError::Net(error),
-        SendError::Transport(error) => SendError::Transport(error),
-    })
+    FetchError::Http1(error.map_connect(HttpsDialError::Connect))
 }
 
 pub fn https_fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, tls: &BrowserTls) -> HttpsFetch {
@@ -913,111 +909,105 @@ fn https_get_through(
         let outcome = async {
             cdp.request_will_be_sent(&crate::request_method(&request.wire_bytes()), url);
             crate::netlog::proxy_resolution(log, relay);
-            let dialed = match dial_https(&egress, &retained, relay, tls, request.destination(), &negotiated, log).await {
-                Ok(dialed) => dialed,
-                Err(error) => {
-                    let error = FetchError::from(error);
-                    cdp.loading_failed(&fetch_error_text(&error), false);
-                    return Err(error);
-                }
-            };
-            match dialed {
-                Dialed::Http1(connected) => {
-                    let mut first = Some(connected);
-                    let egress = &egress;
-                    let retained = &retained;
-                    let tls = tls;
-                    let negotiated = &negotiated;
-                    let dial = move |destination| {
-                        let first = first.take();
-                        async move {
-                            match first {
-                                Some(connected) => Ok(connected),
-                                None => match dial_https(egress, retained, relay, tls, destination, negotiated, log).await? {
-                                    Dialed::Http1(connected) => Ok(connected),
-                                    Dialed::Http2(_) => Err(HttpsDialError::ProtocolChanged),
-                                },
+            let mut misdirection = Misdirection::Retry;
+            loop {
+                let dialed = match dial_https(&egress, &retained, relay, tls, request.destination(), &negotiated, log).await {
+                    Ok(dialed) => dialed,
+                    Err(error) => {
+                        let error = FetchError::from(error);
+                        cdp.loading_failed(&fetch_error_text(&error), false);
+                        return Err(error);
+                    }
+                };
+                match dialed {
+                    Dialed::Http1(connected) => {
+                        let wire = request.wire_bytes();
+                        crate::netlog::request_body(log, &wire);
+                        crate::netlog::request_sent(log, &wire);
+                        log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                        let mut response = match client::send_attempt(&request, connected, misdirection, &spawn).await {
+                            Ok(client::Attempt::Response(response)) => response,
+                            Ok(client::Attempt::Misdirected) => {
+                                log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                                log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST", &[]);
+                                misdirection = Misdirection::Accept;
+                                tasks.borrow_mut().clear();
+                                retained.release();
+                                continue;
                             }
-                        }
-                    };
-                    let wire = request.wire_bytes();
-                    crate::netlog::request_body(log, &wire);
-                    crate::netlog::request_sent(log, &wire);
-                    log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                    let mut response = match client::send(&request, dial, &spawn).await {
-                        Ok(response) => response,
-                        Err(error) => {
-                            let error = FetchError::from(error);
-                            cdp.loading_failed(&fetch_error_text(&error), false);
-                            return Err(error);
-                        }
-                    };
-                    crate::netlog::response_headers(log, &response.headers);
-                    log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                    let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
-                    cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
-                    let mut body = Vec::new();
-                    loop {
-                        log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                        let next = response.next_chunk().await;
-                        log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                        match next {
-                            Some(Ok(chunk)) => body.extend_from_slice(&chunk),
-                            Some(Err(error)) => {
-                                let error = body_error(error);
+                            Err(error) => {
+                                let error = FetchError::from(error.map_connect(|never| match never {}));
                                 cdp.loading_failed(&fetch_error_text(&error), false);
                                 return Err(error);
                             }
-                            None => break,
+                        };
+                        crate::netlog::response_headers(log, &response.headers);
+                        log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                        let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+                        cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
+                        let mut body = Vec::new();
+                        loop {
+                            log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+                            let next = response.next_chunk().await;
+                            log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+                            match next {
+                                Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                                Some(Err(error)) => {
+                                    let error = body_error(error);
+                                    cdp.loading_failed(&fetch_error_text(&error), false);
+                                    return Err(error);
+                                }
+                                None => break,
+                            }
                         }
+                        cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
+                        return Ok(body);
                     }
-                    cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
-                    Ok(body)
-                }
-                Dialed::Http2(stream) => {
-                    let host = request.destination().host().to_owned();
-                    crate::netlog::h2_session_begin(log, &host);
-                    let (client, connection) = match h2_client::connect(stream).await {
-                        Ok(connected) => connected,
-                        Err(error) => {
-                            let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
-                            cdp.loading_failed(&fetch_error_text(&error), false);
-                            return Err(error);
-                        }
-                    };
-                    spawn(Box::pin(async move {
-                        let _ = connection.await;
-                    }));
-                    let (request, priority) = match kind {
-                        HttpsGet::Transaction => (h2_request(url), h2_client::RequestPriority::DEFAULT),
-                        HttpsGet::Navigation => (h2_navigation_request(&info, &request, url), h2_client::RequestPriority::Highest),
-                    };
-                    crate::netlog::h2_request_sent(log, &request, priority.wire_weight());
-                    let mut response = match client.request_with_priority(request, priority).await {
-                        Ok(response) => response,
-                        Err(error) => {
-                            let error = FetchError::Http2(error);
-                            cdp.loading_failed(&fetch_error_text(&error), false);
-                            return Err(error);
-                        }
-                    };
-                    crate::netlog::h2_response(log, response.status());
-                    let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
-                    cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
-                    let mut body = Vec::new();
-                    while let Some(chunk) = response.next_chunk().await {
-                        match chunk {
-                            Ok(chunk) => body.extend_from_slice(&chunk),
+                    Dialed::Http2(stream) => {
+                        let host = request.destination().host().to_owned();
+                        crate::netlog::h2_session_begin(log, &host);
+                        let (client, connection) = match h2_client::connect(stream).await {
+                            Ok(connected) => connected,
+                            Err(error) => {
+                                let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                return Err(error);
+                            }
+                        };
+                        spawn(Box::pin(async move {
+                            let _ = connection.await;
+                        }));
+                        let (request, priority) = match kind {
+                            HttpsGet::Transaction => (h2_request(url), h2_client::RequestPriority::DEFAULT),
+                            HttpsGet::Navigation => (h2_navigation_request(&info, &request, url), h2_client::RequestPriority::Highest),
+                        };
+                        crate::netlog::h2_request_sent(log, &request, priority.wire_weight());
+                        let mut response = match client.request_with_priority(request, priority).await {
+                            Ok(response) => response,
                             Err(error) => {
                                 let error = FetchError::Http2(error);
                                 cdp.loading_failed(&fetch_error_text(&error), false);
                                 return Err(error);
                             }
+                        };
+                        crate::netlog::h2_response(log, response.status());
+                        let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
+                        cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
+                        let mut body = Vec::new();
+                        while let Some(chunk) = response.next_chunk().await {
+                            match chunk {
+                                Ok(chunk) => body.extend_from_slice(&chunk),
+                                Err(error) => {
+                                    let error = FetchError::Http2(error);
+                                    cdp.loading_failed(&fetch_error_text(&error), false);
+                                    return Err(error);
+                                }
+                            }
                         }
+                        cdp.loading_finished(body.len());
+                        crate::netlog::h2_session_close(log);
+                        return Ok(body);
                     }
-                    cdp.loading_finished(body.len());
-                    crate::netlog::h2_session_close(log);
-                    Ok(body)
                 }
             }
         }

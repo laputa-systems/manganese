@@ -38,6 +38,8 @@ def context(case):
     tls.set_ciphers('DEFAULT:@SECLEVEL=0')
     if case.get('http2'):
         tls.set_alpn_protocols(['h2'])
+    elif case['misdirected_h2']:
+        tls.set_alpn_protocols(['http/1.1'])
     tls.load_cert_chain(f"/fixture/{case['chain']}", f"/fixture/{case['key']}")
     return tls
 
@@ -313,7 +315,9 @@ class Socks(socketserver.BaseRequestHandler):
                 reply = b'\x05\x00\x00\x01\x7f\x00\x00\x01' + struct.pack('!H', SOCKS['https_port'])
             self.request.sendall(reply)
             with LOCK:
-                CONNECTS[case['name']].append({'host': host, 'port': port, 'reply': reply.hex()})
+                connects = CONNECTS[case['name']]
+                first = not connects
+                connects.append({'host': host, 'port': port, 'reply': reply.hex()})
             if case.get('failure') == 'socks_rejected':
                 return
             if case.get('failure') == 'tls_alert':
@@ -345,6 +349,8 @@ class Socks(socketserver.BaseRequestHandler):
                 channel.send(PAGE)
                 channel.close()
                 return
+            if case['misdirected_h2'] and not first:
+                case = {**case, 'http2': True}
             if case.get('http2'):
                 channel = Channel(case, self.request, deadline)
                 channel.handshake()
@@ -372,7 +378,11 @@ class Socks(socketserver.BaseRequestHandler):
                 if not chunk:
                     return
                 request += chunk
-            tls.sendall(PAGE)
+            if case['misdirected_h2']:
+                tls.sendall(b'HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n')
+                tls.recv(1)
+            else:
+                tls.sendall(PAGE)
             tls.close()
         except (OSError, ConnectionError, ValueError):
             return

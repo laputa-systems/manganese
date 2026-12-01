@@ -170,6 +170,12 @@ headless browser's normal-cache profile when ALPN selects H2. Its first HEADERS 
 match the browser byte for byte, including HPACK field order, the `priority` header and weight
 256. Run `make https-h2-navigation` to capture the browser's first frame through the SOCKS relay.
 
+The HTTPS fetch also matches Chromium's restart after HTTP/1.1 `421 Misdirected Request`.
+`make https-misdirected-h2` sends a 421 over the first verified TLS connection, then negotiates
+H2 on the second. It checks that the frozen browser opens two SOCKS tunnels, sends H2 HEADERS,
+and reports a single final H2 200 in CDP. The assembly's relay test checks that the retry follows
+ALPN, replays the navigation path, returns the H2 body's bytes, and closes both client sockets.
+
 The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a normalized `net::NetLog`
 capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
 `type|phase|source-type|source-ordinal|params` under `--netlog`; the assembly publishes the same

@@ -273,6 +273,34 @@ fn the_h2_request_headers_carry_the_oracle_priority_and_field_order() {
 }
 
 #[test]
+fn an_http1_misdirected_https_navigation_retries_over_negotiated_h2() {
+    let first = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let body = b"retried over h2".to_vec();
+    let mut retry = HttpsOrigin::new(OriginScript::H2Respond { body: body.clone(), closing: Closing::CloseNotify });
+    retry.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, retry]));
+
+    let fetched = https_navigate_through_traced(
+        relay.address(), relay.counter().clone(), asm_headless_fetch::HTTPS_URL, &fixture_tls(),
+        &NetLog::disabled(), &Cdp::disabled(),
+    );
+    relay.stop_and_join();
+
+    assert_eq!(fetched.outcome.expect("the retry follows ALPN"), body);
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+    let details = relay.observations();
+    assert!(details.request.lock().unwrap().starts_with("GET /witness HTTP/1.1\r\n"));
+    let headers = details.h2.headers.lock().unwrap();
+    let headers = headers.as_ref().expect("the replay sent H2 HEADERS");
+    let decoded = decode_headers(&headers.payload, headers.flags).expect("the replay sent a valid header block");
+    assert!(decoded.iter().any(|(name, value)| name == ":path" && value == "/witness"));
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
 fn h2_navigation_sends_the_frozen_browser_headers_and_priority() {
     let mut origin = HttpsOrigin::new(OriginScript::H2Respond { body: b"navigation".to_vec(), closing: Closing::CloseNotify });
     origin.alpn = vec![b"h2".to_vec()];

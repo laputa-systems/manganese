@@ -98,6 +98,17 @@ pub enum SendError<E = ConnectError> {
     Transport(hyper::Error),
 }
 
+impl<E> SendError<E> {
+    /// Transforms the dial error while preserving HTTP and transport failures.
+    pub fn map_connect<T>(self, map: impl FnOnce(E) -> T) -> SendError<T> {
+        match self {
+            Self::Connect(error) => SendError::Connect(map(error)),
+            Self::Net(error) => SendError::Net(error),
+            Self::Transport(error) => SendError::Transport(error),
+        }
+    }
+}
+
 fn response_error(error: &(dyn StdError + 'static)) -> Option<ResponseError> {
     let mut source = Some(error);
     while let Some(error) = source {
@@ -141,6 +152,53 @@ impl Response {
 
 pub type Spawn<'a> = &'a dyn Fn(Pin<Box<dyn Future<Output = ()>>>);
 
+/// The result of sending one HTTP/1 request on an established connection.
+pub enum Attempt {
+    /// The final response for this attempt.
+    Response(Response),
+    /// The peer returned 421 and the selected policy calls for a fresh connection.
+    Misdirected,
+}
+
+/// Sends one request on the supplied stream, leaving connection selection to the caller.
+///
+/// A retryable 421 is returned as [`Attempt::Misdirected`] after the response reader marks
+/// the connection non-reusable.
+pub async fn send_attempt<S>(
+    request: &PreparedRequest,
+    connected: Connected<S>,
+    misdirection: Misdirection,
+    spawn: Spawn<'_>,
+) -> Result<Attempt, SendError<Infallible>>
+where
+    S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .read_buf_exact_size(Some(TRANSPORT_READ_SIZE))
+        .handshake::<_, RequestBody>(FuturesIo::new(connected.stream))
+        .await
+        .map_err(SendError::Transport)?;
+    spawn(Box::pin(async move {
+        let _ = connection.await;
+    }));
+    match sender.send_request(request.hyper_request(misdirection, connected.liveness, connected.verdict)).await {
+        Ok(response) => {
+            let (parts, mut body) = response.into_parts();
+            if let Some(RejectedResponse(error)) = parts.extensions.get::<RejectedResponse>().copied() {
+                spawn(Box::pin(async move { while let Some(Ok(_)) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {} }));
+                return Err(SendError::Net(error));
+            }
+            let ChromiumResponse(headers) = parts.extensions.get::<ChromiumResponse>().cloned().expect("framed responses carry their Chromium headers");
+            Ok(Attempt::Response(Response { headers, body }))
+        }
+        Err(error) => match response_error(&error) {
+            Some(ResponseError::Misdirected) => Ok(Attempt::Misdirected),
+            Some(ResponseError::Net(net)) => Err(SendError::Net(net)),
+            None => Err(SendError::Transport(error)),
+        },
+    }
+}
+
 pub async fn send<S, D, F, E>(request: &PreparedRequest, mut dial: D, spawn: Spawn<'_>) -> Result<Response, SendError<E>>
 where
     S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + 'static,
@@ -150,29 +208,9 @@ where
     let mut misdirection = Misdirection::Retry;
     loop {
         let connected = dial(request.destination()).await.map_err(SendError::Connect)?;
-        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-            .read_buf_exact_size(Some(TRANSPORT_READ_SIZE))
-            .handshake::<_, RequestBody>(FuturesIo::new(connected.stream))
-            .await
-            .map_err(SendError::Transport)?;
-        spawn(Box::pin(async move {
-            let _ = connection.await;
-        }));
-        match sender.send_request(request.hyper_request(misdirection, connected.liveness, connected.verdict)).await {
-            Ok(response) => {
-                let (parts, mut body) = response.into_parts();
-                if let Some(RejectedResponse(error)) = parts.extensions.get::<RejectedResponse>().copied() {
-                    spawn(Box::pin(async move { while let Some(Ok(_)) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {} }));
-                    return Err(SendError::Net(error));
-                }
-                let ChromiumResponse(headers) = parts.extensions.get::<ChromiumResponse>().cloned().expect("framed responses carry their Chromium headers");
-                return Ok(Response { headers, body });
-            }
-            Err(error) => match response_error(&error) {
-                Some(ResponseError::Misdirected) => misdirection = Misdirection::Accept,
-                Some(ResponseError::Net(net)) => return Err(SendError::Net(net)),
-                None => return Err(SendError::Transport(error)),
-            },
+        match send_attempt(request, connected, misdirection, spawn).await.map_err(|error| error.map_connect(|never| match never {}))? {
+            Attempt::Response(response) => return Ok(response),
+            Attempt::Misdirected => misdirection = Misdirection::Accept,
         }
     }
 }
