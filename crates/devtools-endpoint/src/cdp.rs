@@ -7,7 +7,7 @@ use crate::json::protocol_string;
 use crate::json_parser::to_cbor;
 use crate::registry::Registry;
 use crate::registry::Target;
-use crate::url::target_url;
+use url_parser::Url;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -83,7 +83,9 @@ pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Resul
     Some(match deserialize_params(command.params(), &fields) {
         Err(data) => Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
         Ok(values) if values[1..].iter().any(Option::is_some) => Err(Reply::error(Some(id), INVALID_PARAMS, "Navigation option not supported").serialize()),
-        Ok(values) => Ok((id, string_field(&values, 0).expect("a required URL").to_owned())),
+        Ok(values) => Url::parse(string_field(&values, 0).expect("a required URL"))
+            .map(|url| (id, url.into()))
+            .map_err(|_| Reply::error(Some(id), -32000, "Cannot navigate to invalid URL").serialize()),
     })
 }
 
@@ -192,7 +194,7 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
             }
         }),
         "Target.createTarget" => with_params(call_id, params, &[Field { name: "url", kind: FieldKind::String, optional: false }], |values| {
-            let url = target_url(string_field(values, 0).unwrap_or_default());
+            let url = Url::parse(string_field(values, 0).unwrap_or_default()).map_or_else(|_| "about:blank".to_owned(), String::from);
             let target = registry.create(&url);
             let mut out = String::from("{\"targetId\":");
             protocol_string(&target.id, &mut out);
@@ -248,14 +250,10 @@ pub(crate) fn close_target(message: &[u8]) -> Option<String> {
     string_field(&values, 0).map(str::to_owned)
 }
 
-pub(crate) fn create_target_navigation(message: &[u8]) -> Option<(i32, String)> {
+pub(crate) fn create_target_call_id(message: &[u8]) -> Option<i32> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != b"Target.createTarget" { return None; }
-    let fields = [Field { name: "url", kind: FieldKind::String, optional: false }];
-    let values = deserialize_params(command.params(), &fields).ok()?;
-    let url = target_url(string_field(&values, 0)?);
-    (url.starts_with("http://") || url.starts_with("https://")).then_some((command.call_id()?, url))
+    (command.method() == b"Target.createTarget").then(|| command.call_id()).flatten()
 }
 
 pub(crate) enum AttachmentRequest {
@@ -344,6 +342,23 @@ mod tests {
     fn ask(message: &str) -> String {
         let mut registry = Registry::new(Box::new(SequenceIds::new()), Some("b".into()), vec![Target::new("T1", TargetKind::Page, "about:blank", "about:blank")]);
         String::from_utf8(handle_message(message.as_bytes(), &mut registry, &identity()).reply).expect("JSON is UTF-8")
+    }
+
+    #[test]
+    fn document_commands_preserve_url_escapes_and_validate_navigation_before_dispatch() {
+        let raw = "HTTP://Forms.TEST:80/a%2Fb?q=x%26y#here";
+        let canonical = "http://forms.test/a%2Fb?q=x%26y#here";
+        let mut targets = registry();
+        let command = format!(r#"{{"id":1,"method":"Target.createTarget","params":{{"url":"{raw}"}}}}"#);
+        handle_message(command.as_bytes(), &mut targets, &identity());
+        assert_eq!(targets.targets().last().unwrap().url, canonical);
+        let command = format!(r#"{{"id":2,"method":"Page.navigate","params":{{"url":"{raw}"}}}}"#);
+        assert_eq!(navigation_request(command.as_bytes(), false).unwrap().unwrap(), (2, canonical.to_owned()));
+        for invalid in ["", "notaurl", "http://["] {
+            let command = format!(r#"{{"id":3,"method":"Page.navigate","params":{{"url":"{invalid}"}}}}"#);
+            assert_eq!(navigation_request(command.as_bytes(), false).unwrap().unwrap_err(),
+                br#"{"id":3,"error":{"code":-32000,"message":"Cannot navigate to invalid URL"}}"#);
+        }
     }
 
     #[test]

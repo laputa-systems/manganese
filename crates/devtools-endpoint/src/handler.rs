@@ -440,17 +440,19 @@ impl Handler {
             return Answer { reply: Vec::new(), enabled_network: false };
         }
         let closed = crate::cdp::close_target(message);
-        let initial = self.navigation.as_ref().and_then(|_| crate::cdp::create_target_navigation(message));
         let count = registry.targets().len();
         let mut answer = if attached { crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, true) }
             else { handle_message(message, &mut registry, &self.config.identity) };
-        if let Some((id, url)) = initial && registry.targets().len() > count {
-            let target = registry.targets().last().expect("a successful creation added a target");
+        if let Some(sender) = &self.navigation
+            && let Some(target) = registry.targets().get(count)
+            && (target.url.starts_with("http://") || target.url.starts_with("https://"))
+        {
             let target_id = target.id.clone();
-            let command = NavigationCommand { target_id: target_id.clone(), url, reply: Some(NavigationReply::Initial), target_closed: target.closed(),
-                registry: Arc::downgrade(&self.registry) };
-            if self.navigation.as_ref().expect("initial navigation has a sender").try_send(command).is_err() {
+            let command = NavigationCommand { target_id: target_id.clone(), url: target.url.clone(),
+                reply: Some(NavigationReply::Initial), target_closed: target.closed(), registry: Arc::downgrade(&self.registry) };
+            if sender.try_send(command).is_err() {
                 registry.close(&target_id);
+                let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
                 answer.reply = crate::cdp::navigation_error(id);
             }
         }
