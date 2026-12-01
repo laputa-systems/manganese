@@ -181,9 +181,21 @@ own header set. Timings, private source ids and address ports are normalized awa
 `SEND_HEADERS` header list now matches the oracle for the pinned witness; the frozen-browser
 navigations still compare only type, phase, source and order because the browser sends its default
 header set. The error and cancellation sequences are emitted but not yet oracle-compared because the
-pinned http1 records have no failing or cancelled case. CDP `Network` events remain a later slice;
-they need request ids at the fetch path, `requestWillBeSent`, `responseReceived`, `dataReceived`,
-`loadingFinished` and `loadingFailed`.
+pinned http1 records have no failing or cancelled case. Endpoint delivery of the CDP `Network` events
+remains a later slice.
+
+The CDP `Network` events (`tests/cdp.rs`) compare the same navigation with the frozen browser's own
+DevTools trace. The HTTPS sidecar records every `Network.*` message for the document request when the
+fixture asks for it, and `oracle/harness/https/network.py` writes the frozen browser's three lines for
+the verified navigation; `make https-network` reproduces them. The assembly's `cdp::Cdp` recorder
+follows the `NetLog` pattern and publishes `requestWillBeSent`, `responseReceived`, `loadingFinished`
+and `loadingFailed` with the request line, status, media type, protocol, cache flag, encoded data
+length, net error and cancellation flag. The three captured lines match exactly. `encodedDataLength`
+is the encoded HTTP/1 response size (status line, header block and body, 103 octets), as Chromium
+reports it; the HTTP/2 path reports body bytes only because `h2-client` exposes no response
+header-block length. Request and response headers, ids, timestamps, frame and loader fields, security
+details, extra-info events and `dataReceived` boundaries are outside the comparison. Endpoint
+delivery, `Network.enable` and WebSocket event frames, remains the next slice.
 
 The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
