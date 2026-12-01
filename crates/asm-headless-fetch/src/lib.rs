@@ -720,7 +720,8 @@ pub async fn http_navigate_cancellable(
     if !valid {
         return Err(FetchError::InvalidTarget);
     }
-    let request = make_request(url);
+    let info = navigation_request_info(url);
+    let request = PreparedRequest::new(&info).expect("the validated request builds");
     let executor = smol::LocalExecutor::new();
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
@@ -728,7 +729,7 @@ pub async fn http_navigate_cancellable(
         let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
         let handles = tasks.clone();
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
-        cdp.request_will_be_sent("GET", url);
+        cdp.document_request(url, &info, &request);
         let _guard = https::CdpRequestGuard(cdp);
         let fetch = async {
             fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None).await
@@ -962,8 +963,7 @@ async fn fetch_prepared_events(
     netlog::response_headers(log, &response.headers);
     log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
     let status = response.headers.response_code();
-    let mime_type = cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
-    cdp.response_received(status, &mime_type, "http/1.1", false);
+    cdp.http1_response_received(&response.headers);
     let mut body = Vec::new();
     let mut signalled = false;
     loop {

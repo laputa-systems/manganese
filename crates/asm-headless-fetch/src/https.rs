@@ -1460,7 +1460,7 @@ async fn https_request_through(
         };
         match &kind {
             HttpsRequest::Streamed(streamed) => cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url),
-            _ => cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url),
+            _ => cdp.document_request(url, &info, &request),
         }
         let _cdp_guard = CdpRequestGuard(cdp);
         let fetch = async {
@@ -1515,8 +1515,7 @@ async fn https_request_through(
                         };
                         crate::netlog::response_headers(log, &response.headers);
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                        let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
-                        cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
+                        cdp.http1_response_received(&response.headers);
                         let mut body = Vec::new();
                         loop {
                             log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
@@ -1651,7 +1650,8 @@ async fn complete_h2_response(
 ) -> Result<NetworkResponse, FetchError> {
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
-    cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
+    let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+    cdp.response_received_head(i32::from(response.status()), &mime_type, "h2", false, "", &headers);
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {
         match chunk {
