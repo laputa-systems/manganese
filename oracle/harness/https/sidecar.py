@@ -32,6 +32,8 @@ IDLE_SHUTDOWN = threading.Event()
 IDLE_DONE = threading.Event()
 IDLE_RESULT = {}
 IDLE_PING = b'mng-idle'
+H2_RESET_REASONS = {'cancel': 8, 'http1_required': 13, 'rst_no_error': 0}
+H2_GOAWAY_REASONS = {'goaway': 0, 'goaway_protocol': 1, 'goaway_http1_required': 13}
 FORCED = {case['name']: [] for case in CONFIG['cases']}
 NETWORK = {}
 LOCK = threading.Lock()
@@ -319,18 +321,19 @@ def h2_exchange(channel, case):
                 refusals -= 1
                 offset = request_end
                 continue
-            if case['h2_end'] == 'goaway':
+            if case['h2_end'] in H2_GOAWAY_REASONS:
                 with LOCK:
                     H2_GOAWAY_STREAMS.setdefault(name, []).append(stream)
-                channel.send(h2_frame(7, 0, 0, bytes(8)))
+                reason = H2_GOAWAY_REASONS[case['h2_end']]
+                channel.send(h2_frame(7, 0, 0, struct.pack('>II', 0, reason)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
             if case['h2_end'] == 'eof':
                 channel.request.shutdown(socket.SHUT_WR)
                 return
-            if case['h2_end'] in ('cancel', 'http1_required'):
-                reset = 13 if case['h2_end'] == 'http1_required' else 8
-                channel.send(h2_frame(3, 0, stream, struct.pack('>I', reset)))
+            if case['h2_end'] in H2_RESET_REASONS:
+                reason = H2_RESET_REASONS[case['h2_end']]
+                channel.send(h2_frame(3, 0, stream, struct.pack('>I', reason)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
             if case['h2_response'] is None:
@@ -444,7 +447,7 @@ class Socks(socketserver.BaseRequestHandler):
                 channel.send(PAGE)
                 channel.close()
                 return
-            if case['h2_end'] == 'http1_required' and not first:
+            if case['h2_end'] in ('http1_required', 'goaway_http1_required') and not first:
                 channel = Channel({**case, 'fallback_alpn': True}, self.request, deadline)
                 channel.handshake()
                 protocol = channel.tls.selected_alpn_protocol()

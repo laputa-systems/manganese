@@ -264,8 +264,9 @@ completion. A controlled H2 peer separately withholds stream and connection capa
 WINDOW_UPDATE, then checks the complete uploaded payload and its final DATA frame. Streaming
 uploads and the rest of the form navigation header profile remain open.
 
-`make https-h2-errors` pins two terminal failures through verified TLS. A peer
-RST_STREAM(CANCEL) before response headers reports `ERR_HTTP2_PROTOCOL_ERROR`.
+`make https-h2-errors` pins terminal failures through verified TLS. RST_STREAM(CANCEL),
+RST_STREAM(NO_ERROR) and GOAWAY(PROTOCOL_ERROR, last stream 0) before response headers each
+report `ERR_HTTP2_PROTOCOL_ERROR`.
 Early transport EOF reports `ERR_CONNECTION_CLOSED`. The assembly asserts both numeric
 errors and their terminal CDP events. Smolith preserves the distinction between peer EOF and
 an actual socket write failure.
@@ -276,8 +277,9 @@ complete on stream 5, while a third reports `ERR_HTTP2_SERVER_REFUSED_STREAM`. T
 replays the same sequence, records the actual stream ids in NetLog, and reports one terminal
 CDP result.
 
-`make https-h2-http1-required` resets a bodyless H2 request with HTTP_1_1_REQUIRED. The frozen
-browser opens a new verified tunnel and negotiates HTTP/1.1 even when the peer prefers H2.
+`make https-h2-http1-required` rejects a bodyless H2 request with HTTP_1_1_REQUIRED
+in either RST_STREAM or GOAWAY with last stream 0. The frozen browser opens a new
+verified tunnel and negotiates HTTP/1.1 even when the peer prefers H2.
 The assembly closes the old attempt, offers only HTTP/1.1 on the replacement, and publishes one
 final HTTP/1.1 response in CDP.
 
@@ -285,7 +287,7 @@ final HTTP/1.1 response in CDP.
 The frozen browser and assembly both open a fresh TLS connection for each GOAWAY retry.
 The two retries are shared with REFUSED_STREAM. The fixtures cover success after
 two GOAWAYs, exhaustion after three, and exhaustion after one refusal followed by two GOAWAYs.
-GOAWAY with an error code remains open.
+GOAWAY after the peer accepts a stream remains a separate case.
 
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before

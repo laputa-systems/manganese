@@ -250,7 +250,7 @@ fn a_verified_buffered_post_replays_only_after_the_pinned_h2_signals() {
     let cases = [
         (vec![h2_origin(OriginScript::H2Refuse { count: 1, body: response_body.to_vec() })], vec![1, 3], NextProto::Http2, None),
         (vec![
-            h2_origin(OriginScript::H2GoAway { prior_refusals: 0 }),
+            h2_origin(OriginScript::H2GoAway { prior_refusals: 0, code: h2::Reason::NO_ERROR.into() }),
             h2_origin(OriginScript::H2ReadUpload(response_body.to_vec())),
         ], vec![1, 1], NextProto::Http2, None),
         (vec![h2_origin(OriginScript::H2Reset { code: h2::Reason::HTTP_1_1_REQUIRED.into() }), http1],

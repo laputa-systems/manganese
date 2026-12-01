@@ -135,10 +135,12 @@ pub enum OriginScript {
         /// Body returned if another stream opens after those refusals.
         body: Vec<u8>,
     },
-    /// Leaves the request unprocessed by sending GOAWAY(NO_ERROR, last stream 0).
+    /// Leaves the request unprocessed by sending GOAWAY with last stream 0.
     H2GoAway {
         /// Number of stream refusals to send on this connection before GOAWAY.
         prior_refusals: u8,
+        /// GOAWAY error code.
+        code: u32,
     },
     H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
 }
@@ -656,7 +658,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     observations.h2.request_streams.lock().expect("stream ids lock").push(stream);
     let refusals = match origin.script {
         OriginScript::H2Refuse { count, .. } => count,
-        OriginScript::H2GoAway { prior_refusals } => prior_refusals,
+        OriginScript::H2GoAway { prior_refusals, .. } => prior_refusals,
         _ => 0,
     };
     for _ in 0..refusals {
@@ -682,8 +684,10 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
             true
         }
         OriginScript::H2Eof => true,
-        OriginScript::H2GoAway { .. } => {
-            wire.extend_from_slice(&h2_frame(H2_FRAME_GOAWAY, 0, 0, &[0; 8]));
+        OriginScript::H2GoAway { code, .. } => {
+            let mut payload = [0; 8];
+            payload[4..].copy_from_slice(&code.to_be_bytes());
+            wire.extend_from_slice(&h2_frame(H2_FRAME_GOAWAY, 0, 0, &payload));
             true
         }
         _ => false,
@@ -824,9 +828,21 @@ fn h2_unprocessed_goaway(error: &h2_client::Error) -> bool {
     error.is_peer_goaway() && error.reason() == Some(H2_NO_ERROR)
 }
 
+fn h2_http1_required(error: &h2_client::Error) -> bool {
+    error.reason() == Some(H2_HTTP_1_1_REQUIRED)
+        && (error.kind() == h2_client::ErrorKind::StreamReset || error.is_peer_goaway())
+}
+
 fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
-    if h2_unprocessed_goaway(error) {
-        return Some(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM);
+    if h2_http1_required(error) {
+        return Some(crate::cdp::ERR_HTTP_1_1_REQUIRED);
+    }
+    if error.is_peer_goaway() {
+        return Some(if h2_unprocessed_goaway(error) {
+            crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM
+        } else {
+            crate::cdp::ERR_HTTP2_PROTOCOL_ERROR
+        });
     }
 
     if let Some(transport) = error.transport() {
@@ -837,8 +853,6 @@ fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     }
 
     match (error.kind(), error.reason()) {
-        (h2_client::ErrorKind::StreamReset, Some(H2_NO_ERROR)) => None,
-        (h2_client::ErrorKind::StreamReset, Some(H2_HTTP_1_1_REQUIRED)) => Some(crate::cdp::ERR_HTTP_1_1_REQUIRED),
         (h2_client::ErrorKind::StreamReset, Some(H2_REFUSED_STREAM)) => Some(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM),
         (h2_client::ErrorKind::StreamReset, Some(_)) => Some(crate::cdp::ERR_HTTP2_PROTOCOL_ERROR),
         _ => None,
@@ -1189,15 +1203,14 @@ fn https_request_through(
                                 close_attempt();
                                 continue;
                             }
-                            Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
-                                && error.reason() == Some(H2_HTTP_1_1_REQUIRED) =>
-                            {
+                            Err(error) if h2_http1_required(&error) => {
                                 protocols = &HTTP1_ONLY;
+                                crate::netlog::h2_session_close(log, h2_session_id);
                                 close_attempt();
                                 continue;
                             }
                             Err(error) => {
-                                if h2_unprocessed_goaway(&error) {
+                                if error.is_peer_goaway() {
                                     crate::netlog::h2_session_close(log, h2_session_id);
                                 }
                                 let error = FetchError::Http2(error);

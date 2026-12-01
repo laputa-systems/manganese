@@ -5,11 +5,11 @@ import json
 import fixture
 
 
-def main():
+def verify_fallback(ending):
     cases, policy, trust, moment = fixture.sample()
-    cases[0]['h2_end'] = 'http1_required'
+    cases[0]['h2_end'] = ending
     cases[0]['path'] = '/witness'
-    result = fixture.run(cases, policy, trust, label='https-h2-http1-required', pinned_time=moment,
+    result = fixture.run(cases, policy, trust, label='https-h2-' + ending.replace('_', '-'), pinned_time=moment,
                          http2_cases=('verified',), capture_network=True, bypass_cache=False)
     observed = json.loads(result['output'])
     comparison = result['evidence']['comparisons'][0]
@@ -23,9 +23,10 @@ def main():
             or responses != [(200, 'http/1.1')] or fallback is None
             or fallback.get('alpn') != 'http/1.1'
             or fallback.get('request_line') != 'GET /witness HTTP/1.1'):
-        raise SystemExit(f'unexpected fallback: {comparison}, responses={responses}, fallback={fallback}')
-    print(f'HTTP_1_1_REQUIRED -> fresh verified TLS, ALPN={fallback["alpn"]}, HTTP/1.1 200')
+        raise SystemExit(f'unexpected {ending} fallback: {comparison}, responses={responses}, fallback={fallback}')
+    print(f'{ending}: fresh verified TLS, ALPN={fallback["alpn"]}, HTTP/1.1 200')
 
 
 if __name__ == '__main__':
-    main()
+    for ending in ('http1_required', 'goaway_http1_required'):
+        verify_fallback(ending)
