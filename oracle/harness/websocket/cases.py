@@ -39,8 +39,8 @@ def pong(payload=b''):
     return frame(True, 10, payload)
 
 
-def compressor():
-    return zlib.compressobj(level=-1, wbits=-15, memLevel=8, strategy=zlib.Z_DEFAULT_STRATEGY)
+def compressor(window_bits=15):
+    return zlib.compressobj(level=-1, wbits=-window_bits, memLevel=8, strategy=zlib.Z_DEFAULT_STRATEGY)
 
 
 def deflate(payload, stream):
@@ -339,6 +339,8 @@ def cases(lane):
     deflated = accept([('Sec-WebSocket-Extensions', 'permessage-deflate')])
     deflated_no_takeover = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; server_no_context_takeover; client_no_context_takeover')])
     deflated_client_max = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; client_max_window_bits=9')])
+    deflated_client_max_10 = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; client_max_window_bits=10')])
+    deflated_server_max = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; server_max_window_bits=10')])
 
     def deflate_frames(name, response, data, end='close'):
         for index, style in enumerate(['whole', 'random']):
@@ -414,6 +416,8 @@ def cases(lane):
     deflate_frames('truncated', deflated, frame(True, 1, truncated, rsv1=True))
     deflate_frames('ping-rsv1', deflated, frame(True, 9, b'probe', rsv1=True))
     deflate_frames('close-rsv1', deflated, frame(True, 8, b'\x03\xe8bye', rsv1=True))
+    deflate_frames('server-max-window-bits', deflated_server_max, compressed(b'server window bits', compressor(10), opcode=1))
+    deflate_send('client-max-window-bits-10', deflated_client_max_10, [('send', True, 1, b'a' * 40)])
 
     for _, case in out:
         case.setdefault('accept_language', 'en-US,en;q=0.9')
