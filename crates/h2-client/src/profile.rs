@@ -1,5 +1,44 @@
 //! Chromium 156's initial HTTP/2 client profile.
 
+/// Chromium's `net::RequestPriority`, in its declared order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestPriority {
+    /// `THROTTLED`.
+    Throttled,
+    /// `IDLE`.
+    Idle,
+    /// `LOWEST`, which is also `net::DEFAULT_PRIORITY`.
+    Lowest,
+    /// `LOW`.
+    Low,
+    /// `MEDIUM`.
+    Medium,
+    /// `HIGHEST`.
+    Highest,
+}
+
+impl RequestPriority {
+    /// The priority a `net::URLRequest` starts with.
+    pub const DEFAULT: RequestPriority = RequestPriority::Lowest;
+
+    /// The HEADERS weight byte Chromium's HTTP/2 session writes for this
+    /// priority.
+    ///
+    /// Chromium maps the request priority to a SPDY 3 priority and applies
+    /// quiche's `Spdy3PriorityToHttp2Weight`, whose result is 1 to 256; the
+    /// HTTP/2 wire field carries that value minus one.
+    pub fn wire_weight(self) -> u8 {
+        match self {
+            RequestPriority::Throttled => 73,
+            RequestPriority::Idle => 109,
+            RequestPriority::Lowest => 146,
+            RequestPriority::Low => 182,
+            RequestPriority::Medium => 219,
+            RequestPriority::Highest => 255,
+        }
+    }
+}
+
 /// The connection profile Chromium 156 opens an HTTP/2 session with.
 ///
 /// The `http2` box records the same elements as wire evidence; this type is

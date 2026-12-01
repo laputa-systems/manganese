@@ -233,3 +233,33 @@ fn cancellation_during_an_http2_response_resets_the_stream_and_closes_the_tunnel
     assert!(observation.peer_closed, "the origin saw the client close");
     assert!(!observation.relay_timed_out, "the origin did not wait out a leaked socket");
 }
+
+fn h2_oracle_headers(oracle: &[u8]) -> (u8, Vec<u8>) {
+    let text = std::str::from_utf8(oracle).expect("the oracle fixture is ASCII");
+    let wire = text.lines().next().expect("the oracle wire line").strip_prefix("wire ").expect("a wire line");
+    let bytes: Vec<u8> = (0..wire.len() / 2).map(|index| u8::from_str_radix(&wire[index * 2..index * 2 + 2], 16).expect("a hex byte")).collect();
+    let mut at = 24;
+    while at + 9 <= bytes.len() {
+        let length = usize::from(bytes[at]) << 16 | usize::from(bytes[at + 1]) << 8 | usize::from(bytes[at + 2]);
+        if bytes[at + 3] == 0x1 {
+            return (bytes[at + 4], bytes[at + 9..at + 9 + length].to_vec());
+        }
+        at += 9 + length;
+    }
+    panic!("the oracle fixture records no HEADERS frame");
+}
+
+#[test]
+fn the_h2_request_headers_carry_the_oracle_priority() {
+    let body = b"h2-origin".to_vec();
+    let mut origin = HttpsOrigin::new(OriginScript::H2Respond { body: body.clone(), closing: Closing::CloseNotify });
+    origin.alpn = vec![b"h2".to_vec()];
+    let (fetched, relay) = fetch_from(origin);
+    assert_eq!(fetched.outcome.expect("the h2 fetch completes"), body);
+    let h2 = &relay.observations().h2;
+    let headers = h2.headers.lock().expect("headers lock").clone().expect("the client sent HEADERS");
+    let (oracle_flags, oracle_payload) = h2_oracle_headers(include_bytes!("../data/wire/h2-witness.oracle"));
+    assert_eq!(headers.flags & 0x25, oracle_flags & 0x25, "END_STREAM, END_HEADERS and PRIORITY");
+    assert_eq!(&headers.payload[..5], &oracle_payload[..5], "the HEADERS priority payload");
+    assert_eq!(headers.payload.len(), oracle_payload.len(), "the encoded header block length");
+}

@@ -134,8 +134,8 @@
 //! [`Error`]: ../struct.Error.html
 
 use crate::codec::{Codec, SendError, UserError};
-use crate::ext::Protocol;
-use crate::frame::{Headers, Pseudo, Reason, Settings, StreamId};
+use crate::ext::{Priority, Protocol};
+use crate::frame::{Headers, Pseudo, Reason, Settings, StreamDependency, StreamId};
 use crate::proto::{self, Error};
 use crate::{FlowControl, PingPong, RecvStream, SendStream};
 
@@ -1638,6 +1638,7 @@ impl Peer {
         id: StreamId,
         request: Request<()>,
         protocol: Option<Protocol>,
+        priority: Option<Priority>,
         end_of_stream: bool,
     ) -> Result<Headers, SendError> {
         use http::request::Parts;
@@ -1689,6 +1690,11 @@ impl Peer {
 
         // Create the HEADERS frame
         let mut frame = Headers::new(id, pseudo, headers);
+
+        if let Some(priority) = priority {
+            let dependency = StreamId::from(u32::from(priority.dependency()));
+            frame.set_priority(StreamDependency::new(dependency, priority.weight(), priority.is_exclusive()));
+        }
 
         if end_of_stream {
             frame.set_end_stream()

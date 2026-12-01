@@ -34,7 +34,7 @@ use http::{HeaderMap, Request};
 mod profile;
 
 #[doc(inline)]
-pub use crate::profile::Profile;
+pub use crate::profile::{Profile, RequestPriority};
 
 /// What ended an HTTP/2 exchange.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +161,18 @@ impl Client {
     /// Fails when the connection cannot open a stream, a peer reset arrives
     /// before the head, or the connection ends first. See [`Error::kind`].
     pub async fn request(&self, request: Request<()>) -> Result<Response, Error> {
+        self.request_with_priority(request, RequestPriority::DEFAULT).await
+    }
+
+    /// Sends a bodyless request whose first HEADERS frame carries `priority`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::request`].
+    pub async fn request_with_priority(&self, mut request: Request<()>, priority: RequestPriority) -> Result<Response, Error> {
+        request
+            .extensions_mut()
+            .insert(h2::ext::Priority::new(h2::StreamId::ZERO, priority.wire_weight(), true));
         let mut send = self.send.clone().ready().await?;
         let (response, send_stream) = send.send_request(request, true)?;
         drop(send_stream);
