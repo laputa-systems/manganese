@@ -13,14 +13,15 @@ use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
 use crate::cdp::string;
 use crate::content_decoding::{self, Coding};
 
-pub(crate) fn disposition<'a>(headers: &[(&[u8], &'a [u8])]) -> Option<&'a [u8]> {
-    headers.iter().find_map(|(name, value)| {
-        (name.eq_ignore_ascii_case(b"content-disposition")
-            && value.split(|&b| b == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))).then_some(*value)
-    })
+pub(crate) fn is_download(status: i32, fields: &[(&[u8], &[u8])], mime: &str) -> bool {
+    let disposition = field(fields, b"content-disposition").unwrap_or_default();
+    let kind = disposition.split(|&b| b == b';').next().unwrap_or_default().trim_ascii();
+    let attachment = !kind.is_empty() && http1::http_util::is_token(kind) && !kind.eq_ignore_ascii_case(b"inline");
+    attachment || ((200..300).contains(&status) && !matches!(status, 204 | 205) && crate::download_type::requires_download(mime))
 }
 
-fn filename(disposition: &[u8], url: &str) -> String {
+fn filename(fields: &[(&[u8], &[u8])], url: &str, mime: &str) -> String {
+    let disposition = field(fields, b"content-disposition").unwrap_or_default();
     let mut ordinary = None;
     let mut extended = None;
     for (a, b) in http1::http_util::quoted_values(disposition, b';').into_iter().skip(1) {
@@ -41,11 +42,20 @@ fn filename(disposition: &[u8], url: &str) -> String {
     }
     let fallback = url.split(['?', '#']).next().unwrap_or_default().split_once("://")
         .and_then(|(_, authority)| authority.split_once('/')).map_or("", |(_, path)| path.rsplit('/').next().unwrap_or_default());
-    let decoded = extended.filter(|s| !s.is_empty()).or(ordinary.filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| percent_decode(fallback.as_bytes()).decode_utf8_lossy().into_owned());
+    let explicit = extended.filter(|s| !s.is_empty()).or(ordinary.filter(|s| !s.is_empty()));
+    let from_header = explicit.is_some();
+    let decoded = explicit.unwrap_or_else(|| percent_decode(fallback.as_bytes()).decode_utf8_lossy().into_owned());
     let name: String = decoded.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\') { '_' } else { c }).collect();
     let name = name.trim().trim_matches('.');
-    if name.is_empty() { "download".into() } else { name.to_owned() }
+    let name = if name.is_empty() { "download" } else { name };
+    let extensions = crate::download_type::extensions(mime);
+    let Some(preferred) = extensions.first() else { return name.to_owned(); };
+    if from_header { return name.to_owned(); }
+    let Some((stem, extension)) = name.rsplit_once('.') else { return format!("{name}.{preferred}"); };
+    if url.split('#').next().is_some_and(|path| path.contains('?')) && !extensions.contains(&extension) {
+        return format!("{stem}.{preferred}");
+    }
+    name.to_owned()
 }
 
 fn field<'a>(fields: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
@@ -152,7 +162,7 @@ struct Transfer {
     cancellation: Arc<DownloadCancellation>,
     guid: String,
     root: PathBuf,
-    name: String,
+    destination: Option<String>,
     total: u64,
     wire_length: Option<u64>,
     written: u64,
@@ -179,7 +189,7 @@ impl Transfer {
 
     fn append(mut self, chunk: Vec<u8>) -> io::Result<Self> {
         if self.cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
-        self.file()?.file.write_all(&chunk)?;
+        if self.destination.is_some() { self.file()?.file.write_all(&chunk)?; }
         self.written += chunk.len() as u64;
         if !self.codings.is_empty() { return Ok(self); }
         self.received += chunk.len() as u64;
@@ -192,6 +202,10 @@ impl Transfer {
 
     fn finish(mut self) -> io::Result<()> {
         if self.wire_length.is_some_and(|length| self.written != length) { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        let Some(name) = self.destination.take() else {
+            self.received = 0;
+            return Ok(());
+        };
         let cancellation = Arc::clone(&self.cancellation);
         while let Some(coding) = self.codings.pop() {
             let next = format!(".{}.{}.crdownload", self.guid, self.codings.len());
@@ -206,7 +220,6 @@ impl Transfer {
                 self.progress("inProgress", None);
             }
         }
-        let name = self.name.clone();
         let staged = self.file()?;
         cancellation.publish(|| staged.publish(&name))?;
         self.completed = true;
@@ -220,6 +233,7 @@ impl Drop for Transfer {
     fn drop(&mut self) {
         self.publisher.end_download(&self.guid);
         if !self.completed {
+            if self.cancellation.is_canceled() { self.received = 0; }
             self.cancellation.cancel();
             drop(self.staging.take());
             self.progress("canceled", None);
@@ -255,11 +269,11 @@ impl DownloadStream {
         Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default() }
     }
 
-    pub(crate) fn begin(&self, url: &str, protocol: &str, disposition: &[u8], fields: &[(&[u8], &[u8])]) {
+    pub(crate) fn begin(&self, url: &str, protocol: &str, mime: &str, fields: &[(&[u8], &[u8])]) {
         let policy = self.publisher.download_behavior();
         if policy == DownloadBehavior::Default { return; }
         let guid = RandomIds.browser_id();
-        let suggested = filename(disposition, url);
+        let suggested = filename(fields, url, mime);
         self.publisher.start_download(&guid, Arc::clone(&self.cancellation));
         self.publisher.publish_download(&format!(
             "{{\"method\":\"Browser.downloadWillBegin\",\"params\":{{\"frameId\":{},\"guid\":{},\"url\":{},\"suggestedFilename\":{}}}}}",
@@ -267,8 +281,12 @@ impl DownloadStream {
         let codings = content_decoding::codings(fields);
         let wire_length = length(fields);
         let total = if codings.is_empty() { wire_length.unwrap_or(0) } else { 0 };
-        let name = if policy == DownloadBehavior::AllowAndName { guid.clone() } else { suggested };
-        let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), name, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
+        let destination = match policy {
+            DownloadBehavior::AllowAndName => Some(guid.clone()),
+            DownloadBehavior::Allow => Some(suggested),
+            _ => None,
+        };
+        let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
             staging: None, codings, completed: false, last_progress: None };
         transfer.progress("inProgress", None);
         if policy == DownloadBehavior::Deny {

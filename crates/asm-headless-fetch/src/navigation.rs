@@ -379,7 +379,7 @@ fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, ur
     }
     command.respond(NavigationResult {
         frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),
-        error_text: aborted.then(|| crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: head.is_attachment,
+        error_text: aborted.then(|| crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: head.is_download,
     });
     true
 }

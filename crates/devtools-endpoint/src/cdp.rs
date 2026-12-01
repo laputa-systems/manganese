@@ -106,7 +106,7 @@ pub(crate) fn download_command(message: &[u8], attached: bool, has_context: impl
     if field == "guid" { return Some(Ok((id, DownloadCommand::Cancel(value.to_owned())))); }
     let behavior = match value {
         "allow" => DownloadBehavior::Allow, "allowAndName" => DownloadBehavior::AllowAndName,
-        "deny" => DownloadBehavior::Deny, _ => DownloadBehavior::Default,
+        "deny" => DownloadBehavior::Deny, _ => DownloadBehavior::HeadlessDefault,
     };
     if matches!(behavior, DownloadBehavior::Allow | DownloadBehavior::AllowAndName) {
         match string_field(&values, 2) {

@@ -11,12 +11,13 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from cdp import Cdp, CdpError
+from document_download_types import CASES, close_target, compare_types
 
 
 def compare(endpoint: str, url: str, directory: Path, suggested: str, payloads: list[bytes], release: threading.Event, canceled: threading.Event) -> None:
     client = Cdp.connect(endpoint)
     try:
-        for index, mode in enumerate(('allow', 'allow', 'allowAndName', 'deny', 'allow', 'allow', 'allow')):
+        for index, mode in enumerate(('allow', 'allow', 'allowAndName', 'deny', 'allow', 'allow', 'allow', 'default')):
             address = f'{url}/{index}'
             client.send('Browser.setDownloadBehavior', {'behavior': mode, 'downloadPath': '/home/browser/Downloads',
                                                         'eventsEnabled': True})
@@ -36,7 +37,7 @@ def compare(endpoint: str, url: str, directory: Path, suggested: str, payloads: 
                 requested_cancel = False
                 while True:
                     progress = client.wait_event('Browser.downloadProgress', timeout=10)
-                    if progress['guid'] != guid or not 0 <= progress['receivedBytes'] <= len(payloads[index]) or (index not in (5, 6) and previous > progress['receivedBytes']):
+                    if progress['guid'] != guid or not 0 <= progress['receivedBytes'] <= len(payloads[index]) or (progress['state'] != 'canceled' and index != 5 and previous > progress['receivedBytes']):
                         raise ValueError(f'{mode}: invalid progress {progress}')
                     previous = progress['receivedBytes']
                     if index == 4 and previous > 0 and not release.is_set():
@@ -49,9 +50,9 @@ def compare(endpoint: str, url: str, directory: Path, suggested: str, payloads: 
                         requested_cancel = True
                     if progress['state'] != 'inProgress':
                         break
-                if mode == 'deny' or index in (5, 6):
+                if mode in ('deny', 'default') or index in (5, 6):
                     preserved = payloads[1 if mode == 'deny' else 4]
-                    if progress['state'] != 'canceled' or (directory / suggested).read_bytes() != preserved:
+                    if (progress['state'], previous) != ('canceled', 0) or (directory / suggested).read_bytes() != preserved:
                         raise ValueError('an interrupted or denied download changed the accepted file')
                     if index == 6:
                         if not requested_cancel:
@@ -67,8 +68,7 @@ def compare(endpoint: str, url: str, directory: Path, suggested: str, payloads: 
                     if (directory / name).read_bytes() != payloads[index]:
                         raise ValueError(f'{mode}: the published file differs from the received entity')
             finally:
-                if any(t['targetId'] == target for t in client.send('Target.getTargets')['targetInfos']):
-                    client.send('Target.closeTarget', {'targetId': target})
+                close_target(client, target)
         try:
             client.send('Browser.cancelDownload', {'guid': 'missing'})
         except CdpError as error:
@@ -115,8 +115,7 @@ def compare_recovery(client: Cdp, base: str, directory: Path, requests: dict[str
             if requests[kind] != [(None, None, 'document'), (resume_range, validator, 'empty')]:
                 raise ValueError(f'{kind}: wrong request sequence {requests[kind]}')
         finally:
-            if any(t['targetId'] == target for t in client.send('Target.getTargets')['targetInfos']):
-                client.send('Target.closeTarget', {'targetId': target})
+            close_target(client, target)
 
 
 def main() -> None:
@@ -124,7 +123,7 @@ def main() -> None:
     parser.add_argument('directory', type=Path)
     parser.add_argument('--bctl-session')
     args = parser.parse_args()
-    payloads = [(f'attachment-{n}\n'.encode() * 14000) for n in range(7)]
+    payloads = [(f'attachment-{n}\n'.encode() * 14000) for n in range(8)]
     requests = []
     recovery = {}
     name = 'résumé.txt'
@@ -161,6 +160,17 @@ def main() -> None:
             self.wfile.write(body[start:] if retry and kind != 'exhaust' else body[:RESUME_PREFIX])
 
         def do_GET(self) -> None:
+            if self.path.startswith('/media/'):
+                mime, disposition, _, _ = CASES[int(self.path.split('/')[2])]
+                body = b'fixture document'
+                self.send_response(200)
+                self.send_header('Content-Type', mime)
+                self.send_header('Content-Length', str(len(body)))
+                if disposition:
+                    self.send_header('Content-Disposition', disposition)
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path.startswith('/recovery/'):
                 self.recovery(self.path.rsplit('/', 1)[1])
                 return
@@ -216,7 +226,9 @@ def main() -> None:
                 client = Cdp.connect(endpoint)
                 try:
                     client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': '/home/browser/Downloads', 'eventsEnabled': True})
-                    compare_recovery(client, f'http://127.0.0.1:{server.server_port}', args.directory, recovery)
+                    base = f'http://127.0.0.1:{server.server_port}'
+                    compare_recovery(client, base, args.directory, recovery)
+                    compare_types(client, base)
                 finally:
                     client.close()
             finally:

@@ -52,7 +52,7 @@ impl std::fmt::Debug for NavigationEvents {
 #[derive(Debug)]
 pub(crate) struct ResponseHead {
     pub status: i32,
-    pub is_attachment: bool,
+    pub is_download: bool,
     pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
     pub verified_chain: Option<Vec<Vec<u8>>>,
@@ -60,7 +60,7 @@ pub(crate) struct ResponseHead {
 
 impl ResponseHead {
     pub(crate) fn aborts_document(&self) -> bool {
-        self.is_attachment || matches!(self.status, 204 | 205 | 304)
+        self.is_download || matches!(self.status, 204 | 205 | 304)
     }
 }
 
@@ -290,15 +290,14 @@ impl Cdp {
         if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
         let following = redirect.is_some();
         if let Some(head) = &self.response_head {
-            let disposition = crate::download::disposition(headers);
-            let is_attachment = disposition.is_some();
-            if let Some(value) = disposition && (200..300).contains(&status) && !matches!(status, 204 | 205)
+            let is_download = crate::download::is_download(status, headers, mime_type);
+            if is_download && (200..300).contains(&status) && !matches!(status, 204 | 205)
                 && let Some(download) = &self.download {
                 let state = self.state.borrow();
-                download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, value, headers);
+                download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
             }
             let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
-            let response = ResponseHead { status, is_attachment, set_cookies, redirect, verified_chain: self.verified_chain.borrow().clone() };
+            let response = ResponseHead { status, is_download, set_cookies, redirect, verified_chain: self.verified_chain.borrow().clone() };
             if !following && self.navigation.is_some() && response.aborts_document() {
                 self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
             }

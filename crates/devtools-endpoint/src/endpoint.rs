@@ -31,6 +31,7 @@ const NAVIGATION_CAPACITY: usize = 32;
 pub enum DownloadBehavior {
     #[default]
     Default,
+    HeadlessDefault,
     Deny,
     Allow,
     AllowAndName,

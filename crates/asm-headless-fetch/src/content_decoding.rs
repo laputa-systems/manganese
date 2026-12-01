@@ -87,7 +87,9 @@ impl Coding {
 }
 
 pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Result<Vec<u8>, ()> {
-    if mode == BodyMode::Raw || (300..400).contains(&status) || status == 204 || status == 205 || crate::download::disposition(headers).is_some() { return Ok(body); }
+    if mode == BodyMode::Raw || (300..400).contains(&status) || status == 204 || status == 205 { return Ok(body); }
+    let mime = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type")).map_or_else(String::new, |(_, value)| crate::cdp::media_type(value));
+    if crate::download::is_download(status, headers, &mime) { return Ok(body); }
     for coding in codings(headers).into_iter().rev() {
         body = match coding {
             Coding::Gzip => match gzip_body(&body)? {

@@ -340,7 +340,7 @@ For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
 with its host-mounted downloads directory and access to the loopback fixture.
 Use an isolated share: the test replaces `résumé.txt` and `recovered.bin` and leaves a GUID-named file.
-Seven attachments exercise named downloads, replacement, gzip with GUID naming, denial,
+Eight attachments exercise named downloads, replacement, gzip with GUID naming, denial, the headless default,
 a transfer held open across target closure, a short response whose retry receives 404, and
 explicit cancellation while the origin is waiting. The debugger receives a canceled terminal
 event before the peer is released. An unknown GUID returns the frozen invalid-parameters
@@ -355,6 +355,11 @@ old Last-Modified date. A weak ETag causes a full GET. A 206 supplies the missin
 and a 200 carrying a different representation replaces the entire staged file. Both peers
 request identity encoding on recovery. Five unsuccessful retries exhaust the budget and
 leave the existing file intact.
+
+The same fixture compares 21 declared media types and dispositions. It checks the difference
+between navigable documents and downloads, explicit filenames on inline PDF responses,
+extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
+and structured JSON types. The frozen build excludes the PDF viewer.
 
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before

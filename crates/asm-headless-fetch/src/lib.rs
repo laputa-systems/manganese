@@ -41,6 +41,7 @@ pub use cdp::Cdp;
 mod content_decoding;
 mod document_cache;
 mod download;
+mod download_type;
 
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
