@@ -647,6 +647,26 @@ fn completed_documents_are_retained_for_each_live_target() {
 }
 
 #[test]
+fn discovery_reports_committed_document_url() {
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify })));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    browser.send_text(br#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#);
+    for _ in 0..3 { assert!(browser.read_text().contains(r#""method":"Target.targetCreated""#)); }
+    assert!(browser.read_text().contains(r#""id":1,"result""#));
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(page.read_text().contains(r#""id":2,"result""#));
+    let event = browser.read_text();
+    assert!(event.contains(r#""method":"Target.targetInfoChanged""#) && event.contains(r#""url":"https://verified.https.test/witness""#), "{event}");
+    assert_eq!(completion(&service).outcome.unwrap().status, 200);
+    page.close_and_expect_shutdown();
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn navigation_follows_redirects_and_reports_one_document() {
     let origins = [
         b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 999\r\nConnection: close\r\n\r\n".as_slice(),

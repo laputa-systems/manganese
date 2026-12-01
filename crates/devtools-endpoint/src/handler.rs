@@ -70,6 +70,7 @@ pub(crate) struct SessionSink {
     active: AtomicBool,
     session_id: Option<String>,
     attachment_count: Option<Arc<AtomicUsize>>,
+    attachment_target: Option<(String, Weak<Mutex<Registry>>)>,
     queue: Arc<SessionQueue>,
 }
 
@@ -95,10 +96,14 @@ impl SessionSink {
     }
 
     pub(crate) fn detach(&self) -> bool {
-        let _pending = self.queue.pending.lock().expect("no code panics while holding a session queue");
-        let active = self.active.swap(false, Ordering::SeqCst);
-        if active && let Some(count) = &self.attachment_count {
-            count.fetch_sub(1, Ordering::SeqCst);
+        let (active, changed) = {
+            let _pending = self.queue.pending.lock().expect("no code panics while holding a session queue");
+            let active = self.active.swap(false, Ordering::SeqCst);
+            let changed = active && self.attachment_count.as_ref().is_some_and(|count| count.fetch_sub(1, Ordering::SeqCst) == 1);
+            (active, changed)
+        };
+        if changed && let Some((target, registry)) = &self.attachment_target && let Some(registry) = registry.upgrade() {
+            registry.lock().expect("no code panics while holding the registry").publish_changed(target);
         }
         active
     }
@@ -193,10 +198,15 @@ impl Handler {
             active: AtomicBool::new(true),
             session_id: None,
             attachment_count: None,
+            attachment_target: None,
             queue: Arc::new(SessionQueue { overflowed: AtomicBool::new(false), pending: Mutex::new(VecDeque::new()), wake }),
         });
         self.sessions.lock().expect("no code panics while holding the session registry").push((session, Arc::downgrade(&sink)));
         (sink, waking)
+    }
+
+    pub(crate) fn set_discovery(&self, sink: &Arc<SessionSink>, filter: Option<crate::registry::DiscoveryFilter>) {
+        self.registry().set_discovery(sink, filter);
     }
 
     pub(crate) fn attach(&self, root: &Arc<SessionSink>, target: &str) -> Option<(String, Arc<SessionSink>, String)> {
@@ -209,26 +219,34 @@ impl Handler {
             let exists = sessions.iter().any(|(_, sink)| sink.upgrade().is_some_and(|sink| sink.session_id.as_deref() == Some(&id)));
             (!exists).then_some(id)
         }).expect("the identifier source provides unique session ids");
-        count.fetch_add(1, Ordering::SeqCst);
+        let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
             network_enabled: AtomicBool::new(false), active: AtomicBool::new(true),
-            session_id: Some(id.clone()), attachment_count: Some(count), queue: Arc::clone(&root.queue),
+            session_id: Some(id.clone()), attachment_count: Some(count),
+            attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
         });
         sessions.push((Session::Page(target.to_owned()), Arc::downgrade(&sink)));
+        if changed { registry.publish_changed(target); }
         Some((id, sink, info))
     }
 
-    fn invalidate_target(&self, target: &str) {
+    fn invalidate_target(&self, target: &str, snapshot: Option<&Target>) {
         let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
         sessions.retain(|(_, sink)| sink.strong_count() > 0);
-        for (session, sink) in sessions.iter() {
-            if session != &Session::Page(target.to_owned()) { continue; }
-            let Some(sink) = sink.upgrade() else { continue; };
+        let affected: Vec<_> = sessions.iter().filter(|(session, _)| session == &Session::Page(target.to_owned()))
+            .filter_map(|(_, sink)| sink.upgrade()).collect();
+        drop(sessions);
+        let mut was_attached = snapshot.is_some_and(Target::is_attached);
+        for sink in affected {
             if !sink.detach() { continue; }
             if let Some(id) = &sink.session_id {
                 let detached = crate::cdp::scoped(br#"{"method":"Inspector.detached","params":{"reason":"Render process gone."}}"#, id);
                 sink.queue.push(&detached);
+                if was_attached && let Some(target) = snapshot && !target.is_attached() {
+                    self.registry().publish_detached(target);
+                    was_attached = false;
+                }
                 let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
                 crate::json::protocol_string(id, &mut event);
                 event.push_str(",\"targetId\":");
@@ -245,12 +263,12 @@ impl Handler {
     pub fn publish(&self, session: &Session, event: &str) -> usize {
         let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
         sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        let recipients: Vec<_> = sessions.iter().filter(|(attached, _)| attached == session)
+            .filter_map(|(_, sink)| sink.upgrade()).collect();
+        drop(sessions);
         let mut delivered = 0;
-        for (attached, sink) in sessions.iter() {
-            let Some(sink) = sink.upgrade() else {
-                continue;
-            };
-            if attached == session && sink.network_enabled.load(Ordering::SeqCst) && sink.push(event.as_bytes()) {
+        for sink in recipients {
+            if sink.network_enabled.load(Ordering::SeqCst) && sink.push(event.as_bytes()) {
                 delivered += 1;
             }
         }
@@ -371,11 +389,13 @@ impl Handler {
     fn activate_or_close(&self, activate: bool, target_id: &[u8]) -> Response {
         let id = lossy(target_id);
         let mut registry = self.registry();
+        let snapshot = registry.get(&id).cloned();
         let known = if activate { registry.activate(&id) } else { registry.close(&id) };
         if !known {
             return json_response(404, None, &concat(&[b"No such target id: ", target_id]));
         }
-        if !activate { self.invalidate_target(&id); }
+        drop(registry);
+        if !activate { self.invalidate_target(&id, snapshot.as_ref()); self.registry().publish_destroyed(&id); }
         json_response(200, None, if activate { b"Target activated" } else { b"Target is closing" })
     }
 
@@ -439,6 +459,7 @@ impl Handler {
             return Answer { reply: Vec::new(), enabled_network: false };
         }
         let closed = crate::cdp::close_target(message);
+        let closed_target = closed.as_ref().and_then(|id| registry.get(id)).cloned();
         let count = registry.targets().len();
         let current_target = match session { Session::Page(id) => Some(id.as_str()), Session::Browser => None };
         let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target);
@@ -451,13 +472,14 @@ impl Handler {
                 reply: Some(NavigationReply::Initial), target_closed: target.closed(), registry: Arc::downgrade(&self.registry) };
             if sender.try_send(command).is_err() {
                 registry.close(&target_id);
+                registry.publish_destroyed(&target_id);
                 let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
                 answer.reply = crate::cdp::navigation_error(id);
             }
         }
         let removed = closed.filter(|id| registry.get(id).is_none());
         drop(registry);
-        if let Some(target) = removed { self.invalidate_target(&target); }
+        if let Some(target) = removed { self.invalidate_target(&target, closed_target.as_ref()); self.registry().publish_destroyed(&target); }
         answer
     }
 

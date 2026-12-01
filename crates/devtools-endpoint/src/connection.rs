@@ -298,12 +298,18 @@ impl Connection {
                 if let (Some(session), Some(root)) = (&websocket.session, &websocket.sink) {
                     let mut before = root.take_pending();
                     let mut reply = Vec::new();
-                    if *session == Session::Browser && let Some(request) = crate::cdp::attachment_request(&message) {
+                    if *session == Session::Browser && let Some(request) = crate::cdp::discovery_request(&message) {
+                        match request {
+                            Ok((id, filter)) => { handler.set_discovery(root, filter); reply = crate::cdp::discovery_reply(id); }
+                            Err(error) => reply = error,
+                        }
+                    } else if *session == Session::Browser && let Some(request) = crate::cdp::attachment_request(&message) {
                         match request {
                             crate::cdp::AttachmentRequest::Error(error) => reply = error,
                             crate::cdp::AttachmentRequest::Attach { id, target, flattened } => {
                                 match handler.attach(root, &target) {
                                     Some((session_id, sink, info)) => {
+                                        before.extend(root.take_pending());
                                         let mut event = String::from("{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":");
                                         crate::json::protocol_string(&session_id, &mut event);
                                         event.push_str(",\"targetInfo\":");

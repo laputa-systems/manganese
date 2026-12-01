@@ -25,6 +25,7 @@ pub enum Error {
     MessageHasUnknownProperty,
     BindingsMandatoryFieldMissing,
     BindingsBoolValueExpected,
+    BindingsArrayValueExpected,
     BindingsInt32ValueExpected,
     BindingsStringValueExpected,
 }
@@ -56,6 +57,7 @@ impl Error {
             Error::MessageHasUnknownProperty => "Message has property other than 'id', 'method', 'sessionId', 'params'",
             Error::BindingsMandatoryFieldMissing => "BINDINGS: mandatory field missing",
             Error::BindingsBoolValueExpected => "BINDINGS: bool value expected",
+            Error::BindingsArrayValueExpected => "BINDINGS: array value expected",
             Error::BindingsInt32ValueExpected => "BINDINGS: int32 value expected",
             Error::BindingsStringValueExpected => "BINDINGS: string value expected",
         }
