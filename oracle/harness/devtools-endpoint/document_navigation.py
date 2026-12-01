@@ -7,7 +7,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from cdp import Cdp
 
 
-def navigate(endpoint: str, url: str, status: int, protocol: str, document_url: str | None = None) -> str:
+def navigate(endpoint: str, url: str, status: int, protocol: str, document_url: str | None = None,
+             redirect_status: int | None = None) -> str:
     client = Cdp.connect(endpoint)
     try:
         page = client.page()
@@ -17,6 +18,17 @@ def navigate(endpoint: str, url: str, status: int, protocol: str, document_url: 
             raise ValueError(f'unexpected navigation reply: {reply}')
         expected, delimiter, fragment = (document_url or url).partition('#')
         request = client.wait_event('Network.requestWillBeSent', session=page)
+        requests = [request]
+        if redirect_status is not None:
+            redirected = client.wait_event('Network.requestWillBeSent', session=page, timeout=5)
+            previous = redirected.get('redirectResponse', {})
+            start = url.partition('#')[0]
+            if (request['request']['url'] != start or 'redirectResponse' in request
+                    or previous.get('url') != start or previous.get('status') != redirect_status
+                    or previous.get('headers', {}).get('Location') != expected):
+                raise ValueError(f'unexpected redirect: {request}, {redirected}')
+            request = redirected
+            requests.append(request)
         response = client.wait_event('Network.responseReceived', session=page)
         terminal = client.wait_event('Network.loadingFinished', session=page)
         loader = reply['loaderId']
@@ -25,9 +37,9 @@ def navigate(endpoint: str, url: str, status: int, protocol: str, document_url: 
                 or request['request']['method'] != 'GET' or response['response']['url'] != expected
                 or response['response']['status'] != status or response['response']['protocol'] != protocol):
             raise ValueError(f'unexpected document navigation: {reply}, {request}, {response}')
-        if (not loader or any(event['requestId'] != loader for event in (request, response, terminal))
+        if (not loader or any(event['requestId'] != loader for event in (*requests, response, terminal))
                 or any(event['frameId'] != reply['frameId'] or event['loaderId'] != loader
-                       for event in (request, response))
+                       for event in (*requests, response))
                 or terminal['encodedDataLength'] <= 0):
             raise ValueError(f'uncorrelated document events: {reply}, {request}, {response}, {terminal}')
         discovered = client.send('Target.getTargetInfo', {'targetId': reply['frameId']})['targetInfo']

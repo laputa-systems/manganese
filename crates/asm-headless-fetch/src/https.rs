@@ -823,10 +823,29 @@ pub enum FetchError {
     CancellationSourceClosed,
     /// The request target is not a canonical URL for the requested protocol.
     InvalidTarget,
+    /// A document redirect could not be followed.
+    Redirect(RedirectFailure),
     /// The form could not be prepared for either protocol.
     InvalidForm(InvalidForm),
     /// A failure while starting or sending a streaming request.
     StreamedUpload(StreamingUploadFailure),
+}
+
+/// Why a document redirect could not be followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedirectFailure {
+    /// The Location is invalid.
+    Invalid,
+    /// The destination scheme cannot be navigated through the network.
+    Unsafe,
+    /// The redirect chain exceeds the document request limit.
+    TooMany,
+}
+
+impl RedirectFailure {
+    pub(crate) fn net_error(self) -> i32 {
+        match self { Self::Invalid => -303, Self::Unsafe => -311, Self::TooMany => -310 }
+    }
 }
 
 /// A form request rejected before opening a tunnel.
@@ -899,6 +918,7 @@ impl std::fmt::Display for FetchError {
             FetchError::Cancelled => f.write_str("the HTTPS request was cancelled"),
             FetchError::CancellationSourceClosed => f.write_str("the cancellation source closed before firing"),
             FetchError::InvalidTarget => f.write_str("the request requires a canonical URL for its protocol"),
+            FetchError::Redirect(reason) => write!(f, "document redirect failed with {}", crate::cdp::error_text(reason.net_error())),
             FetchError::InvalidForm(error) => error.fmt(f),
             FetchError::StreamedUpload(error) => error.fmt(f),
         }
@@ -910,7 +930,7 @@ impl std::error::Error for FetchError {
         match self {
             FetchError::Http1(_) => None,
             FetchError::Http2(error) => Some(error),
-            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget => None,
+            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::Redirect(_) => None,
             FetchError::InvalidForm(error) => Some(error),
             FetchError::StreamedUpload(error) => Some(error),
         }
@@ -926,6 +946,7 @@ impl FetchError {
             FetchError::Http1(SendError::Transport(_)) => None,
             FetchError::Http2(error) => h2_net_error(error),
             FetchError::Cancelled => Some(crate::cdp::ERR_ABORTED),
+            FetchError::Redirect(reason) => Some(reason.net_error()),
             FetchError::CancellationSourceClosed | FetchError::InvalidTarget => None,
             FetchError::InvalidForm(_) => None,
             FetchError::StreamedUpload(StreamingUploadFailure::Alpn) => Some(crate::cdp::ERR_ALPN_NEGOTIATION_FAILED),
@@ -1394,6 +1415,16 @@ pub async fn https_request_cancellable(
     }
 }
 
+pub(crate) async fn https_navigation(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
+    tls: &BrowserTls, log: &NetLog, cdp: &Cdp,
+) -> HttpsResponseFetch {
+    if !canonical_https_target(url) {
+        return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
+    }
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation, None).await
+}
+
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
@@ -1526,7 +1557,7 @@ async fn https_request_through(
                         };
                         crate::netlog::response_headers(log, &response.headers);
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                        cdp.http1_response_received(&response.headers);
+                        if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
                         let mut body = Vec::new();
                         loop {
                             log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
@@ -1662,7 +1693,7 @@ async fn complete_h2_response(
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
-    cdp.response_received_head(i32::from(response.status()), &mime_type, "h2", false, "", &headers);
+    if cdp.response_received_head(i32::from(response.status()), &mime_type, "h2", false, "", &headers) { std::future::pending::<()>().await; }
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {
         match chunk {

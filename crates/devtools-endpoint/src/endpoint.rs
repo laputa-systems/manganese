@@ -77,13 +77,16 @@ impl NavigationCommand {
     /// The page lifetime, which outlives a detached debugger session.
     pub fn target_lifetime(&self) -> TargetLifetime { TargetLifetime(self.target_closed.clone()) }
 
-    /// Commits the requested URL if the original target still exists.
-    pub fn commit(&self) -> bool {
+    /// Commits the final document URL if the original target still exists.
+    pub fn commit_url(&self, url: &str) -> bool {
         self.registry.upgrade().is_some_and(|registry| {
             registry.lock().expect("the target registry is not poisoned")
-                .commit_navigation(&self.target_id, &self.target_closed, &self.url)
+                .commit_navigation(&self.target_id, &self.target_closed, url)
         })
     }
+
+    /// Commits the originally requested URL if the target remains open.
+    pub fn commit(&self) -> bool { self.commit_url(&self.url) }
 
     /// Sends a command result to its requesting socket, or completes initial navigation.
     /// Returns false if the socket or target is gone, or the socket queue is full.

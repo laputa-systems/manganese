@@ -1130,6 +1130,7 @@ dependencies = [
  "laputa-hyper-futures-lite",
  "laputa-smol",
  "socks-egress",
+ "url",
 ]
 
 [[package]]
