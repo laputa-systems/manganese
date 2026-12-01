@@ -135,6 +135,24 @@ fn a_peer_h2_cancel_publishes_a_protocol_error() {
 }
 
 #[test]
+fn h2_no_error_reset_before_headers_publishes_a_protocol_error() {
+    assert_h2_loading_failed(
+        OriginScript::H2Reset { code: h2::Reason::NO_ERROR.into() },
+        -337,
+        "net::ERR_HTTP2_PROTOCOL_ERROR",
+    );
+}
+
+#[test]
+fn h2_protocol_goaway_before_headers_publishes_a_protocol_error() {
+    assert_h2_loading_failed(
+        OriginScript::H2GoAway { prior_refusals: 0, code: h2::Reason::PROTOCOL_ERROR.into() },
+        -337,
+        "net::ERR_HTTP2_PROTOCOL_ERROR",
+    );
+}
+
+#[test]
 fn h2_eof_before_headers_publishes_connection_closed() {
     assert_h2_loading_failed(OriginScript::H2Eof, -100, "net::ERR_CONNECTION_CLOSED");
 }
@@ -175,26 +193,29 @@ fn h2_refused_stream_retries_twice_on_the_same_connection() {
 
 #[test]
 fn h2_http1_required_reconnects_with_http1_alpn() {
-    let mut first = HttpsOrigin::new(OriginScript::H2Reset { code: h2::Reason::HTTP_1_1_REQUIRED.into() });
-    first.alpn = vec![b"h2".to_vec()];
-    let mut fallback = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
-    fallback.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, fallback]));
-    let cdp = Cdp::enabled();
-    let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp);
-    relay.stop_and_join();
+    let code = h2::Reason::HTTP_1_1_REQUIRED.into();
+    for script in [OriginScript::H2Reset { code }, OriginScript::H2GoAway { prior_refusals: 0, code }] {
+        let mut first = HttpsOrigin::new(script);
+        first.alpn = vec![b"h2".to_vec()];
+        let mut fallback = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+        fallback.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, fallback]));
+        let cdp = Cdp::enabled();
+        let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp);
+        relay.stop_and_join();
 
-    assert_eq!(fetched.outcome.expect("the replacement connection serves the request"), b"<!doctype html>ok!!!");
-    assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http11)));
-    let observations = relay.observations();
-    assert!(observations.h2.headers.lock().unwrap().is_some(), "the first request was H2");
-    assert!(observations.request.lock().unwrap().starts_with("GET /witness HTTP/1.1\r\n"));
-    let events = cdp.render();
-    assert_eq!(events.len(), 3);
-    assert!(events[0].contains("Network.requestWillBeSent"));
-    assert!(events[1].contains(r#""protocol":"http/1.1""#));
-    assert!(events[2].contains("Network.loadingFinished"));
-    assert_eq!(relay.counter().active(), 0);
+        assert_eq!(fetched.outcome.expect("the replacement connection serves the request"), b"<!doctype html>ok!!!");
+        assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http11)));
+        let observations = relay.observations();
+        assert!(observations.h2.headers.lock().unwrap().is_some(), "the first request was H2");
+        assert!(observations.request.lock().unwrap().starts_with("GET /witness HTTP/1.1\r\n"));
+        let events = cdp.render();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].contains("Network.requestWillBeSent"));
+        assert!(events[1].contains(r#""protocol":"http/1.1""#));
+        assert!(events[2].contains("Network.loadingFinished"));
+        assert_eq!(relay.counter().active(), 0);
+    }
 }
 
 #[test]
@@ -207,6 +228,7 @@ fn h2_goaway_reconnects_with_a_budget_shared_with_refused_stream() {
         let mut origins: Vec<_> = (0..goaways).map(|index| {
             let mut origin = HttpsOrigin::new(OriginScript::H2GoAway {
                 prior_refusals: if index == 0 { prior_refusals } else { 0 },
+                code: h2::Reason::NO_ERROR.into(),
             });
             origin.alpn = vec![b"h2".to_vec()];
             origin
