@@ -170,6 +170,8 @@ pub enum RelayMode {
         observed: AsyncSender<()>,
     },
     Https(HttpsOrigin),
+    /// Serves one HTTPS origin script per successive SOCKS connection.
+    HttpsSequence(Vec<HttpsOrigin>),
     Forward(SocketAddr),
 }
 
@@ -241,9 +243,13 @@ fn relay_loop(
     observations: Arc<RelayObservations>,
 ) {
     listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
+    let mut connection_index = 0;
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((mut stream, _)) => handle_connection(&mut stream, &mode, &observations, &stop),
+            Ok((mut stream, _)) => {
+                handle_connection(&mut stream, &mode, connection_index, &observations, &stop);
+                connection_index += 1;
+            }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 match stop_rx.recv_timeout(RELAY_POLL_INTERVAL) {
                     Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
@@ -255,7 +261,7 @@ fn relay_loop(
     }
 }
 
-fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: &RelayObservations, stop: &AtomicBool) {
+fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_index: usize, observations: &RelayObservations, stop: &AtomicBool) {
     stream.set_read_timeout(Some(Duration::from_millis(1000))).expect("a bounded relay read");
     let mut greeting = [0u8; 2];
     stream.read_exact(&mut greeting).expect("a SOCKS greeting");
@@ -297,9 +303,18 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
     }
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).expect("a SOCKS success reply");
     observations.handshake.store(true, Ordering::SeqCst);
-    if let RelayMode::Https(origin) = mode {
-        https::serve(stream, origin, observations, stop);
-        return;
+    match mode {
+        RelayMode::Https(origin) => {
+            https::serve(stream, origin, observations, stop);
+            return;
+        }
+        RelayMode::HttpsSequence(origins) => {
+            if let Some(origin) = origins.get(connection_index) {
+                https::serve(stream, origin, observations, stop);
+            }
+            return;
+        }
+        _ => {}
     }
     if let RelayMode::Forward(target) = mode {
         forward(stream, *target, observations, stop);
@@ -358,7 +373,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         }
         RelayMode::RejectConnect => unreachable!("the CONNECT was rejected above"),
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
-        RelayMode::Https(_) => unreachable!("the HTTPS origin served the tunnel"),
+        RelayMode::Https(_) | RelayMode::HttpsSequence(_) => unreachable!("the HTTPS origin served the tunnel"),
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
         RelayMode::Replay { .. } => unreachable!("the replay mode answered above"),

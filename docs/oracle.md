@@ -170,6 +170,12 @@ headless browser's normal-cache profile when ALPN selects H2. Its first HEADERS 
 match the browser byte for byte, including HPACK field order, the `priority` header and weight
 256. Run `make https-h2-navigation` to capture the browser's first frame through the SOCKS relay.
 
+The HTTPS fetch also matches Chromium's restart after HTTP/1.1 `421 Misdirected Request`.
+`make https-misdirected-h2` sends a 421 over the first verified TLS connection, then negotiates
+H2 on the second. It checks that the frozen browser opens two SOCKS tunnels, sends H2 HEADERS,
+and reports a single final H2 200 in CDP. The assembly's relay test checks that the retry follows
+ALPN, replays the navigation path, returns the H2 body's bytes, and closes both client sockets.
+
 The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a normalized `net::NetLog`
 capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
 `type|phase|source-type|source-ordinal|params` under `--netlog`; the assembly publishes the same
@@ -192,7 +198,9 @@ SOCKS CONNECT and a peer that sends a fatal TLS `decode_error` alert on each att
 matches its emitted event order and parameters, the number of failing SOCKS or TLS attempts, and
 the terminal CDP error text. It releases the failed tunnel before Chromium's one permitted TLS
 retry and sends no HTTP request on either failure path. Reproduce these captures with
-`make https-netlog-failures`.
+`make https-netlog-failures`. Chromium's synchronous SOCKS completion can add `net_error=-120`
+to the closing `SOCKS5_CONNECT` event. Its asynchronous completion omits that parameter. Both
+report the same error in `SOCKS5_HANDSHAKE_READ` and `SOCKS_CONNECT_JOB_CONNECT`.
 
 The CDP `Network` events (`tests/cdp.rs`) compare the same navigation with the frozen browser's own
 DevTools trace. The HTTPS sidecar records every `Network.*` message for the document request when the
@@ -212,7 +220,7 @@ and the endpoint's frozen-browser corpus is unchanged.
 
 The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
-`http/1.1`, and hands the TLS stream to `http1::client::send`. Behind the relay, a Rustls server
+`http/1.1`, and hands the stream to the client selected by ALPN. Behind the relay, a Rustls server
 (the same fork and provider) terminates the tunnel with a fixture PKI in `data/` whose root is trusted
 as a CACertificates-style anchor, as `oracle/harness/https/` trusts its roots through enterprise
 policy. They prove: a verified request and body over TLS 1.3 and TLS 1.2, with the Chrome cipher list
@@ -243,11 +251,8 @@ RST_STREAM surfacing as a typed reset while the other stream completes; GOAWAY r
 unprocessed streams while the processed stream finishes; dropping a response mid-body resetting only
 that stream with CANCEL; and a controlled runtime deadline during an HTTP/2 response resetting the
 stream, sending GOAWAY(NO_ERROR), completing the connection future, dropping the tunnel and
-retaining no connection handle. The limits are wire parity: the assembly sends only `user-agent` and
-`accept` rather than Chromium's full request header set; request bodies are not implemented, so the
-client opens bodyless streams; an HTTP/1 misdirection retry that
-re-negotiates h2 fails with `ProtocolChanged` instead of switching stacks; the idle GOAWAY is
-unverified against Chromium; and HTTP/2 transport failures do not yet map to Chromium net errors.
+retaining no connection handle. The H2 client currently opens bodyless streams. Idle GOAWAY parity
+and the mapping from HTTP/2 transport failures to Chromium net errors remain open.
 The `http2` box remains the source evidence for the initial profile; this client is the live
 implementation R1 C adds.
 
