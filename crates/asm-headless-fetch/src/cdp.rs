@@ -5,6 +5,7 @@ use http1::response_headers::HttpResponseHeaders;
 
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
+pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 
 #[derive(Debug)]
 struct Request {
@@ -172,6 +173,7 @@ fn error_name(code: i32) -> &'static str {
         -212 => "ERR_CERT_NAME_CONSTRAINT_VIOLATION",
         -213 => "ERR_CERT_VALIDITY_TOO_LONG",
         -217 => "ERR_CERT_KNOWN_INTERCEPTION_BLOCKED",
+        ERR_HTTP2_PROTOCOL_ERROR => "ERR_HTTP2_PROTOCOL_ERROR",
         _ => "ERR_FAILED",
     }
 }

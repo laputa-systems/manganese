@@ -948,8 +948,8 @@ impl Inner {
         if actions.conn_error.is_none() {
             actions.conn_error = Some(
                 io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "connection closed because of a broken pipe",
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed the HTTP/2 connection",
                 )
                 .into(),
             );

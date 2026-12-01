@@ -81,6 +81,36 @@ fn an_https_handshake_failure_publishes_loading_failed_with_the_net_error() {
     );
 }
 
+fn assert_h2_loading_failed(script: OriginScript, code: i32, text: &str) {
+    let mut origin = HttpsOrigin::new(script);
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let cdp = Cdp::enabled();
+    let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp);
+    relay.stop_and_join();
+    assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http2)));
+    let error = fetched.outcome.expect_err("the H2 navigation fails");
+    assert_eq!(error.net_error(), Some(code), "{error:?}");
+    assert_eq!(
+        cdp.render(),
+        [
+            format!(r#"{{"kind":"Network.requestWillBeSent","method":"GET","url":"{HTTPS_URL}","type":"Document"}}"#),
+            format!(r#"{{"kind":"Network.loadingFailed","method":"GET","url":"{HTTPS_URL}","type":"Document","errorText":"{text}","canceled":false}}"#),
+        ]
+    );
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_peer_h2_cancel_publishes_a_protocol_error() {
+    assert_h2_loading_failed(OriginScript::H2Reset { code: h2::Reason::CANCEL.into() }, -337, "net::ERR_HTTP2_PROTOCOL_ERROR");
+}
+
+#[test]
+fn h2_eof_before_headers_publishes_connection_closed() {
+    assert_h2_loading_failed(OriginScript::H2Eof, -100, "net::ERR_CONNECTION_CLOSED");
+}
+
 #[test]
 fn a_cancelled_https_navigation_publishes_loading_failed_as_cancelled() {
     let cdp = Cdp::enabled();

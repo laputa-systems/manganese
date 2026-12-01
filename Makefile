@@ -362,6 +362,10 @@ https-misdirected-h2:
 https-h2-idle:
 	python3 -B oracle/harness/https/h2_idle.py
 
+.PHONY: https-h2-errors
+https-h2-errors:
+	python3 -B oracle/harness/https/h2_errors.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode
