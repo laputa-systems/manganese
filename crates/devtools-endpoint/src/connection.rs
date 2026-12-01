@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::collections::HashMap;
 
 use smol::channel::Receiver;
 
@@ -55,6 +56,13 @@ struct WebSocket {
     deflater: Option<Deflater>,
     sink: Option<Arc<SessionSink>>,
     wake: Option<Receiver<()>>,
+    attachments: HashMap<String, Attachment>,
+}
+
+struct Attachment {
+    target: String,
+    sink: Arc<SessionSink>,
+    flattened: bool,
 }
 
 enum Phase {
@@ -105,6 +113,9 @@ impl Connection {
     /// Writes every event queued for this connection, in publication order. A connection that fell
     /// further behind than `MAX_PENDING_EVENTS` is closed instead, because it is not reading them.
     pub fn deliver(&mut self) -> Outcome {
+        if let Phase::WebSocket(websocket) = &mut self.phase {
+            websocket.attachments.retain(|_, attachment| attachment.sink.is_active());
+        }
         let (events, overflowed) = match &self.phase {
             Phase::WebSocket(websocket) if !self.closed => match &websocket.sink {
                 Some(sink) => (sink.take_pending(), sink.has_overflowed()),
@@ -147,6 +158,10 @@ impl Connection {
     fn close(&mut self) {
         self.closed = true;
         self.tasks.clear();
+        if let Phase::WebSocket(websocket) = &mut self.phase {
+            websocket.attachments.clear();
+            if let Some(sink) = websocket.sink.take() { sink.detach(); }
+        }
     }
 
     fn drain(&mut self, handler: &Handler) {
@@ -279,19 +294,75 @@ impl Connection {
                 if websocket.closed {
                     return;
                 }
-                if let Some(session) = &websocket.session {
-                    let answer = websocket.sink.as_ref()
-                        .and_then(|sink| handler.handle_navigation(session, sink, &message))
-                        .unwrap_or_else(|| handler.handle_message(session, &message));
-                    if let Some(sink) = &websocket.sink
-                        && answer.enabled_network
-                    {
-                        sink.enable_network();
+                websocket.attachments.retain(|_, attachment| attachment.sink.is_active());
+                if let (Some(session), Some(root)) = (&websocket.session, &websocket.sink) {
+                    let mut before = root.take_pending();
+                    let mut reply = Vec::new();
+                    if *session == Session::Browser && let Some(request) = crate::cdp::attachment_request(&message) {
+                        match request {
+                            crate::cdp::AttachmentRequest::Error(error) => reply = error,
+                            crate::cdp::AttachmentRequest::Attach { id, target, flattened } => {
+                                match handler.attach(root, &target) {
+                                    Some((session_id, sink, info)) => {
+                                        let mut event = String::from("{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":");
+                                        crate::json::protocol_string(&session_id, &mut event);
+                                        event.push_str(",\"targetInfo\":");
+                                        event.push_str(&info);
+                                        event.push_str(",\"waitingForDebugger\":false}}");
+                                        before.push(event.into_bytes());
+                                        reply = crate::cdp::attachment_reply(id, Some(&session_id));
+                                        websocket.attachments.insert(session_id, Attachment { target, sink, flattened });
+                                    }
+                                    None => reply = crate::cdp::attachment_error(id, "No target with given id found"),
+                                }
+                            }
+                            crate::cdp::AttachmentRequest::Detach { id, session, target } => {
+                                let target_requested = session.is_none();
+                                let (session_id, conflict) = if let Some(session) = session {
+                                    (session, false)
+                                } else {
+                                    let mut matches = websocket.attachments.iter().filter(|(_, attachment)| Some(&attachment.target) == target.as_ref() && attachment.sink.is_active());
+                                    let found = matches.next().map(|(id, _)| id.clone()).unwrap_or_default();
+                                    (found, matches.next().is_some())
+                                };
+                                if conflict {
+                                    reply = crate::cdp::attachment_conflict(id);
+                                } else if let Some(attachment) = websocket.attachments.remove(&session_id).filter(|attachment| attachment.sink.is_active()) {
+                                    attachment.sink.detach();
+                                    before.extend(root.take_pending());
+                                    let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
+                                    crate::json::protocol_string(&session_id, &mut event);
+                                    event.push_str(",\"targetId\":");
+                                    crate::json::protocol_string(&attachment.target, &mut event);
+                                    event.push_str("}}");
+                                    before.push(event.into_bytes());
+                                    reply = crate::cdp::attachment_reply(id, None);
+                                } else {
+                                    reply = crate::cdp::attachment_error(id, if target_requested { "No session for given target id" } else { "No session with given id" });
+                                }
+                            }
+                        }
+                    } else if let Some(session_id) = crate::cdp::session_id(&message) {
+                        if let Some(attachment) = websocket.attachments.get(&session_id).filter(|attachment| attachment.flattened && attachment.sink.is_active()) {
+                            let page = Session::Page(attachment.target.clone());
+                            let answer = handler.handle_navigation(&page, &attachment.sink, &message)
+                                .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true));
+                            if answer.enabled_network { attachment.sink.enable_network(); }
+                            if !answer.reply.is_empty() { reply = crate::cdp::scoped(&answer.reply, &session_id); }
+                        } else {
+                            reply = handler.handle_message(session, &message).reply;
+                        }
+                    } else {
+                        let answer = handler.handle_navigation(session, root, &message)
+                            .unwrap_or_else(|| handler.handle_message(session, &message));
+                        if answer.enabled_network { root.enable_network(); }
+                        reply = answer.reply;
                     }
-                    if !answer.reply.is_empty() {
-                        let frame = match websocket.deflater.as_mut().and_then(|deflater| deflater.compress(&answer.reply)) {
+                    before.extend(root.take_pending());
+                    for message in before.into_iter().chain((!reply.is_empty()).then_some(reply)) {
+                        let frame = match websocket.deflater.as_mut().and_then(|deflater| deflater.compress(&message)) {
                             Some(payload) => compressed_text_frame(&payload),
-                            None => text_frame(&answer.reply),
+                            None => text_frame(&message),
                         };
                         self.out.extend_from_slice(&frame);
                     }

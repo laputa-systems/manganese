@@ -119,6 +119,8 @@ pub enum OriginScript {
     StallBody { partial: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
     /// Writes a response head and waits before sending the rest of its body.
     DeferredBody { partial: Vec<u8>, rest: Vec<u8>, head_sent: AsyncSender<()>, release: SyncReceiver<()> },
+    /// Holds a response until the request has reached the origin and is released.
+    DeferredResponse { response: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()> },
     H2Respond { body: Vec<u8>, closing: Closing },
     /// Ends the response stream and keeps the origin socket open for the client's shutdown.
     H2Idle(Vec<u8>),
@@ -608,6 +610,15 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             let _ = server.stream.shutdown(std::net::Shutdown::Write);
             server.observe_client_after_response();
         }
+        OriginScript::DeferredResponse { response, request_seen, release } => {
+            let _ = request_seen.try_send(());
+            wait_for_release(release, stop);
+            server.write(response).expect("the origin writes the deferred response");
+            server.close_notify().expect("the origin sends close_notify");
+            observations.server_closed.store(true, Ordering::SeqCst);
+            let _ = server.stream.shutdown(std::net::Shutdown::Write);
+            server.observe_client_after_response();
+        }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
         | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
@@ -810,7 +821,7 @@ pub enum FetchError {
     Cancelled,
     /// The controlled cancellation producer was dropped before firing.
     CancellationSourceClosed,
-    /// The request target is not a canonical HTTPS URL.
+    /// The request target is not a canonical URL for the requested protocol.
     InvalidTarget,
     /// The form could not be prepared for either protocol.
     InvalidForm(InvalidForm),
@@ -887,7 +898,7 @@ impl std::fmt::Display for FetchError {
             FetchError::Http2(error) => write!(f, "the HTTP/2 fetch failed: {error}"),
             FetchError::Cancelled => f.write_str("the HTTPS request was cancelled"),
             FetchError::CancellationSourceClosed => f.write_str("the cancellation source closed before firing"),
-            FetchError::InvalidTarget => f.write_str("the request requires a canonical HTTPS URL"),
+            FetchError::InvalidTarget => f.write_str("the request requires a canonical URL for its protocol"),
             FetchError::InvalidForm(error) => error.fmt(f),
             FetchError::StreamedUpload(error) => error.fmt(f),
         }
@@ -1122,9 +1133,9 @@ pub struct HttpsFetch {
     pub negotiated: Option<Option<NextProto>>,
 }
 
-/// A received HTTPS response, with field values retained as bytes.
+/// A received HTTP response, with field values retained as bytes.
 #[derive(PartialEq, Eq)]
-pub struct HttpsResponse {
+pub struct NetworkResponse {
     /// The status code received from the peer.
     pub status: i32,
     /// The received field names and values, including repeated fields.
@@ -1133,9 +1144,9 @@ pub struct HttpsResponse {
     pub body: Vec<u8>,
 }
 
-impl std::fmt::Debug for HttpsResponse {
+impl std::fmt::Debug for NetworkResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HttpsResponse").field("status", &self.status)
+        f.debug_struct("NetworkResponse").field("status", &self.status)
             .field("header_count", &self.headers.len()).field("body_len", &self.body.len()).finish()
     }
 }
@@ -1144,7 +1155,7 @@ impl std::fmt::Debug for HttpsResponse {
 #[derive(Debug)]
 pub struct HttpsResponseFetch {
     /// The complete response or the reason the request ended.
-    pub outcome: Result<HttpsResponse, FetchError>,
+    pub outcome: Result<NetworkResponse, FetchError>,
     /// ALPN selection if a TLS connection completed.
     pub negotiated: Option<Option<NextProto>>,
 }
@@ -1390,7 +1401,7 @@ enum HttpsRequest<'a> {
     Streamed(HttpsStreamedRequest<'a>),
 }
 
-struct CdpRequestGuard<'a>(&'a Cdp);
+pub(crate) struct CdpRequestGuard<'a>(pub(crate) &'a Cdp);
 
 impl Drop for CdpRequestGuard<'_> {
     fn drop(&mut self) {
@@ -1460,7 +1471,7 @@ async fn https_request_through(
         };
         match &kind {
             HttpsRequest::Streamed(streamed) => cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url),
-            _ => cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url),
+            _ => cdp.document_request(url, &info, &request),
         }
         let _cdp_guard = CdpRequestGuard(cdp);
         let fetch = async {
@@ -1515,8 +1526,7 @@ async fn https_request_through(
                         };
                         crate::netlog::response_headers(log, &response.headers);
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                        let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
-                        cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
+                        cdp.http1_response_received(&response.headers);
                         let mut body = Vec::new();
                         loop {
                             log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
@@ -1535,7 +1545,7 @@ async fn https_request_through(
                         cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
                         let headers = response.headers.header_lines().into_iter()
                             .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
-                        return Ok(HttpsResponse { status: response.headers.response_code(), headers, body });
+                        return Ok(NetworkResponse { status: response.headers.response_code(), headers, body });
                     }
                     Dialed::Http2(stream) => {
                         let host = request.destination().host().to_owned();
@@ -1648,10 +1658,11 @@ async fn complete_h2_response(
     h2_session_id: usize,
     log: &NetLog,
     cdp: &Cdp,
-) -> Result<HttpsResponse, FetchError> {
+) -> Result<NetworkResponse, FetchError> {
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
-    cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
+    let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+    cdp.response_received_head(i32::from(response.status()), &mime_type, "h2", false, "", &headers);
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {
         match chunk {
@@ -1670,7 +1681,7 @@ async fn complete_h2_response(
     cdp.loading_finished(encoded_bytes);
     crate::netlog::h2_session_close(log, h2_session_id);
     let headers = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec())).collect();
-    Ok(HttpsResponse { status: i32::from(response.status()), headers, body })
+    Ok(NetworkResponse { status: i32::from(response.status()), headers, body })
 }
 
 async fn send_h2_streamed(

@@ -1,21 +1,50 @@
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use devtools_endpoint::endpoint::{Endpoint, NavigationReceiver, NavigationResult};
+use devtools_endpoint::endpoint::{Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationResult, TargetLifetime};
+use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
-use runtime::Deadline;
+use runtime::{Deadline, DeadlineTrigger};
 use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
-use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, HttpsResponse, NetLog, https_request_cancellable};
+use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, http_navigate_cancellable, https_request_cancellable};
 
 enum FirstNavigationResult {
-    Stopped,
+    TargetClosed,
     Head(i32),
-    Finished(crate::HttpsResponseFetch),
+    Finished(Result<NetworkResponse, FetchError>),
+}
+
+struct PageNetwork {
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    tls: BrowserTls,
+    publisher: EventPublisher,
+}
+
+const MAX_ACTIVE_NAVIGATIONS: usize = 32;
+
+struct ActiveNavigation {
+    trigger: DeadlineTrigger,
+    task: smol::Task<()>,
+}
+
+enum Next {
+    Stopped,
+    Completed,
+    TargetClosed,
+    Command(Option<NavigationCommand>),
+}
+
+struct CompletedNavigation {
+    completion: NavigationCompletion,
+    target_closed: TargetLifetime,
 }
 
 /// The received result of a page's most recent completed navigation.
@@ -26,13 +55,13 @@ pub struct NavigationCompletion {
     /// The identifier allocated for this navigation.
     pub loader_id: String,
     /// The verified response or the typed request failure.
-    pub outcome: Result<HttpsResponse, FetchError>,
+    pub outcome: Result<NetworkResponse, FetchError>,
 }
 
-/// An endpoint whose page-navigation mailbox is consumed by verified HTTPS requests.
+/// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
-    completed: Arc<Mutex<Option<NavigationCompletion>>>,
+    completed: Arc<Mutex<Option<CompletedNavigation>>>,
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -44,7 +73,7 @@ impl std::fmt::Debug for NavigationService {
 }
 
 impl NavigationService {
-    /// Starts the endpoint and its single, bounded-mailbox navigation consumer.
+    /// Starts the endpoint and its bounded navigation consumer.
     /// The TLS factory runs on the consumer thread, where the verifier is owned.
     ///
     /// # Errors
@@ -53,12 +82,14 @@ impl NavigationService {
         let (endpoint, receiver) = Endpoint::start_with_navigation(address, launch::config(), launch::random_registry())?;
         let completed = Arc::new(Mutex::new(None));
         let results = Arc::clone(&completed);
+        let publisher = endpoint.event_publisher();
         let (stop, stopped) = smol::channel::bounded(1);
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
-            let tls = tls();
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher });
             let _ = ready.send(());
-            smol::block_on(consume(receiver, stopped, relay, counter, tls, results));
+            let executor = smol::LocalExecutor::new();
+            smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
         if initialized.recv().is_err() {
             let _ = worker.join();
@@ -74,7 +105,13 @@ impl NavigationService {
     /// A later completion replaces an earlier one, including for another frame.
     pub fn take_completion(&self, frame_id: &str) -> Option<NavigationCompletion> {
         let mut completed = self.completed.lock().expect("navigation completions are not poisoned");
-        if completed.as_ref().is_some_and(|result| result.frame_id == frame_id) { completed.take() } else { None }
+        if completed.as_ref().is_some_and(|result| result.target_closed.is_closed()) {
+            completed.take();
+            return None;
+        }
+        if completed.as_ref().is_some_and(|result| result.completion.frame_id == frame_id) {
+            completed.take().map(|result| result.completion)
+        } else { None }
     }
 }
 
@@ -90,46 +127,103 @@ impl Drop for NavigationService {
 }
 
 async fn consume(
-    receiver: NavigationReceiver, stop: Receiver<()>, relay: SocketAddr,
-    counter: Arc<ConnectionCounter>, tls: BrowserTls,
-    completed: Arc<Mutex<Option<NavigationCompletion>>>,
+    receiver: NavigationReceiver, stop: Receiver<()>, network: Rc<PageNetwork>,
+    completed: Arc<Mutex<Option<CompletedNavigation>>>,
+    executor: &smol::LocalExecutor<'_>,
 ) {
     let mut ids = RandomIds;
+    let mut active: HashMap<String, ActiveNavigation> = HashMap::new();
+    let (wake, finished) = smol::channel::bounded::<()>(1);
     loop {
-        let next = smol::future::or(async { let _ = stop.recv().await; None }, receiver.recv()).await;
-        let Some(command) = next else { return; };
-        let frame_id = command.target_id().to_owned();
-        let loader_id = ids.target_id();
-        let url = command.url().to_owned();
-        let (_trigger, deadline) = Deadline::controlled();
-        let log = NetLog::disabled();
-        let (head_tx, head_rx) = smol::channel::bounded(1);
-        let cdp = Cdp::with_response_head(head_tx);
-        let mut request = Box::pin(https_request_cancellable(relay, Arc::clone(&counter),
-            CancellableHttpsRequest::Navigation(&url), &tls, deadline, &log, &cdp));
-        let first = smol::future::or(async { let _ = stop.recv().await; FirstNavigationResult::Stopped },
-            smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
-                async { FirstNavigationResult::Finished(request.as_mut().await) })).await;
-        let result = match first {
-            FirstNavigationResult::Stopped => return,
-            FirstNavigationResult::Head(_status) => {
-                if !command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: None, is_download: false }) {
-                    continue;
-                }
-                let result = smol::future::or(async { let _ = stop.recv().await; None }, async { Some(request.await) }).await;
-                let Some(result) = result else { return; };
-                result
+        let finished_ids: Vec<_> = active.iter().filter(|(_, navigation)| navigation.task.is_finished())
+            .map(|(frame, _)| frame.clone()).collect();
+        for frame in finished_ids {
+            active.remove(&frame).expect("the completed navigation is owned").task.await;
+        }
+        let stopping = async { let _ = stop.recv().await; Next::Stopped };
+        let completed_task = async { let _ = finished.recv().await; Next::Completed };
+        let completion_target = completed.lock().expect("navigation completions are not poisoned")
+            .as_ref().map(|result| result.target_closed.clone());
+        let target_closed = async {
+            match completion_target {
+                Some(closed) => closed.wait_closed().await,
+                None => std::future::pending::<()>().await,
             }
-            FirstNavigationResult::Finished(result) => {
-                let error_text = if head_rx.try_recv().is_ok() { None } else {
-                    result.outcome.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)))
-                };
-                command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
-                result
-            }
+            Next::TargetClosed
         };
-        *completed.lock().expect("navigation completions are not poisoned") = Some(NavigationCompletion {
-            frame_id, loader_id, outcome: result.outcome,
-        });
+        let next = smol::future::or(stopping, smol::future::or(target_closed,
+            smol::future::or(completed_task, async { Next::Command(receiver.recv().await) }))).await;
+        let command = match next {
+            Next::Stopped | Next::Command(None) => return,
+            Next::Completed => continue,
+            Next::TargetClosed => {
+                let mut result = completed.lock().expect("navigation completions are not poisoned");
+                if result.as_ref().is_some_and(|entry| entry.target_closed.is_closed()) { result.take(); }
+                continue;
+            }
+            Next::Command(Some(command)) => command,
+        };
+        let frame_id = command.target_id().to_owned();
+        if active.len() == MAX_ACTIVE_NAVIGATIONS && !active.contains_key(&frame_id) {
+            drop(command);
+            continue;
+        }
+        if let Some(previous) = active.remove(&frame_id) {
+            let _ = previous.trigger.fire(std::time::Duration::ZERO);
+            previous.task.await;
+        }
+        let loader_id = ids.target_id();
+        let (trigger, deadline) = Deadline::controlled();
+        let task = executor.spawn(navigate(command, loader_id, Rc::clone(&network),
+            deadline, Arc::clone(&completed), wake.clone()));
+        active.insert(frame_id, ActiveNavigation { trigger, task });
     }
+}
+
+async fn navigate(
+    command: NavigationCommand, loader_id: String, network: Rc<PageNetwork>,
+    deadline: Deadline, completed: Arc<Mutex<Option<CompletedNavigation>>>, wake: Sender<()>,
+) {
+    let frame_id = command.target_id().to_owned();
+    let target_closed = command.target_lifetime();
+    let url = command.url().to_owned();
+    let log = NetLog::disabled();
+    let (head_tx, head_rx) = smol::channel::bounded(1);
+    let publisher = network.publisher.clone();
+    let page = Session::Page(frame_id.clone());
+    let cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| {
+        publisher.publish(&page, event);
+    });
+    let mut request = std::pin::pin!(async {
+        let counter = Arc::clone(&network.counter);
+        if url.starts_with("http://") {
+            http_navigate_cancellable(network.relay, counter, &url, deadline, &log, &cdp).await
+        } else {
+            https_request_cancellable(network.relay, counter, CancellableHttpsRequest::Navigation(&url),
+                &network.tls, deadline, &log, &cdp).await.outcome
+        }
+    });
+    let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },
+        smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
+            async { FirstNavigationResult::Finished(request.as_mut().await) })).await;
+    let result = match first {
+        FirstNavigationResult::TargetClosed => { let _ = wake.try_send(()); return; }
+        FirstNavigationResult::Head(_status) => {
+            command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: None, is_download: false });
+            let result = smol::future::or(async { target_closed.wait_closed().await; None }, async { Some(request.await) }).await;
+            let Some(result) = result else { let _ = wake.try_send(()); return; };
+            result
+        }
+        FirstNavigationResult::Finished(result) => {
+            let error_text = if head_rx.try_recv().is_ok() { None } else {
+                result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)))
+            };
+            command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
+            result
+        }
+    };
+    *completed.lock().expect("navigation completions are not poisoned") = Some(CompletedNavigation {
+        completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,
+    });
+    let _ = wake.try_send(());
 }
