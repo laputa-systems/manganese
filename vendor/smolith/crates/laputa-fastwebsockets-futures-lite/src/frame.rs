@@ -132,6 +132,8 @@ pub struct Frame<'f> {
   pub fin: bool,
   /// The opcode of the frame.
   pub opcode: OpCode,
+  /// The reserved1 bit, which carries extension data such as permessage-deflate.
+  rsv1: bool,
   /// The masking key of the frame, if any.
   mask: Option<[u8; 4]>,
   /// The payload of the frame.
@@ -151,9 +153,24 @@ impl<'f> Frame<'f> {
     Self {
       fin,
       opcode,
+      rsv1: false,
       mask,
       payload,
     }
+  }
+
+  /// Returns whether the reserved1 bit is set.
+  pub fn rsv1(&self) -> bool {
+    self.rsv1
+  }
+
+  /// Sets or clears the reserved1 bit.
+  ///
+  /// Extensions such as permessage-deflate use this bit to mark a compressed
+  /// message's first frame; the frame reader must allow reserved1 bits for the
+  /// bit to be visible.
+  pub fn set_rsv1(&mut self, rsv1: bool) {
+    self.rsv1 = rsv1;
   }
 
   /// Create a new WebSocket text `Frame`.
@@ -165,6 +182,7 @@ impl<'f> Frame<'f> {
     Self {
       fin: true,
       opcode: OpCode::Text,
+      rsv1: false,
       mask: None,
       payload,
     }
@@ -177,6 +195,7 @@ impl<'f> Frame<'f> {
     Self {
       fin: true,
       opcode: OpCode::Binary,
+      rsv1: false,
       mask: None,
       payload,
     }
@@ -195,6 +214,7 @@ impl<'f> Frame<'f> {
     Self {
       fin: true,
       opcode: OpCode::Close,
+      rsv1: false,
       mask: None,
       payload: payload.into(),
     }
@@ -209,6 +229,7 @@ impl<'f> Frame<'f> {
     Self {
       fin: true,
       opcode: OpCode::Close,
+      rsv1: false,
       mask: None,
       payload,
     }
@@ -226,6 +247,7 @@ impl<'f> Frame<'f> {
     Frame {
       fin: self.fin,
       opcode: self.opcode,
+      rsv1: self.rsv1,
       mask: self.mask,
       payload,
     }
@@ -245,6 +267,7 @@ impl<'f> Frame<'f> {
     Frame {
       fin: self.fin,
       opcode: self.opcode,
+      rsv1: self.rsv1,
       mask: self.mask,
       payload,
     }
@@ -257,6 +280,7 @@ impl<'f> Frame<'f> {
     Self {
       fin: true,
       opcode: OpCode::Pong,
+      rsv1: false,
       mask: None,
       payload,
     }
@@ -269,6 +293,7 @@ impl<'f> Frame<'f> {
     Self {
       fin: true,
       opcode: OpCode::Ping,
+      rsv1: false,
       mask: None,
       payload,
     }
@@ -308,7 +333,7 @@ impl<'f> Frame<'f> {
   ///
   /// This method panics if the head buffer is not at least n-bytes long, where n is the size of the length field (0, 2, 4, or 10)
   pub fn fmt_head(&mut self, head: &mut [u8]) -> usize {
-    head[0] = (self.fin as u8) << 7 | (self.opcode as u8);
+    head[0] = (self.fin as u8) << 7 | (self.rsv1 as u8) << 6 | (self.opcode as u8);
 
     let len = self.payload.len();
     let size = if len < 126 {

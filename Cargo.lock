@@ -3321,6 +3321,7 @@ dependencies = [
  "h12tiny-web",
  "laputa-fastwebsockets-futures-lite",
  "laputa-futures-lite",
+ "zlib-rs 0.6.8",
 ]
 
 [[package]]

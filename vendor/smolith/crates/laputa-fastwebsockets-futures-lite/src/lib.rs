@@ -67,6 +67,7 @@ pub(crate) struct ReadHalf {
   auto_apply_mask: bool,
   auto_close: bool,
   auto_pong: bool,
+  allow_rsv1: bool,
   writev_threshold: usize,
   max_message_size: usize,
   buffer: BytesMut,
@@ -162,6 +163,17 @@ impl<'f, S> WebSocketRead<S> {
   /// Default: `true`
   pub fn set_auto_apply_mask(&mut self, auto_apply_mask: bool) {
     self.read_half.auto_apply_mask = auto_apply_mask;
+  }
+
+  /// Sets whether to accept the reserved1 bit on an incoming frame.
+  ///
+  /// An extension such as permessage-deflate uses it to mark the first frame
+  /// of a compressed message. The bit stays visible through
+  /// [`Frame::rsv1`]. Reserved2 and reserved3 are always rejected.
+  ///
+  /// Default: `false`
+  pub fn set_allow_rsv1(&mut self, allow_rsv1: bool) {
+    self.read_half.allow_rsv1 = allow_rsv1;
   }
 
   /// Reads a frame from the stream.
@@ -278,6 +290,7 @@ impl ReadHalf {
       auto_apply_mask: true,
       auto_close: true,
       auto_pong: true,
+      allow_rsv1: false,
       writev_threshold: 1024,
       max_message_size: 64 << 20,
       buffer,
@@ -409,7 +422,7 @@ impl ReadHalf {
     let rsv2 = self.buffer[0] & 0b00100000 != 0;
     let rsv3 = self.buffer[0] & 0b00010000 != 0;
 
-    if rsv1 || rsv2 || rsv3 {
+    if (rsv1 && !self.allow_rsv1) || rsv2 || rsv3 {
       return Err(WebSocketError::ReservedBitsNotZero);
     }
 
@@ -481,7 +494,8 @@ impl ReadHalf {
 
     self.buffer.advance(header_len);
     let payload = self.buffer.split_to(payload_len);
-    let frame = Frame::new(fin, opcode, mask, Payload::Bytes(payload));
+    let mut frame = Frame::new(fin, opcode, mask, Payload::Bytes(payload));
+    frame.set_rsv1(rsv1);
     Ok(frame)
   }
 }

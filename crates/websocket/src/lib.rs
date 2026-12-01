@@ -22,6 +22,10 @@ use fastwebsockets::{Frame, OpCode, Payload, Role, WebSocketRead, WebSocketWrite
 use futures_lite::io::{AsyncRead, AsyncWrite};
 use h12tiny_web::{WebSocketClientHandshake, WebSocketConnectError};
 
+mod deflate;
+
+use deflate::{Deflater, Inflater};
+
 pub const APPLIANCE_USER_AGENT: &str = "Manganese/1.0";
 pub const ACCEPT_PLACEHOLDER: &[u8] = b"@ACCEPT@";
 const MAX_SEGMENT: usize = 16384;
@@ -326,6 +330,31 @@ impl Utf8Validator {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeflateParams {
+    client_no_context_takeover: bool,
+    client_max_window_bits: u8,
+}
+
+fn deflate_params(extensions: &str) -> Option<DeflateParams> {
+    let mut parameters = extensions.split(',').next()?.split(';');
+    if parameters.next()?.trim() != "permessage-deflate" {
+        return None;
+    }
+    let mut params = DeflateParams { client_no_context_takeover: false, client_max_window_bits: 15 };
+    for parameter in parameters {
+        let parameter = parameter.trim();
+        if parameter == "client_no_context_takeover" {
+            params.client_no_context_takeover = true;
+        } else if let Some((name, value)) = parameter.split_once('=') {
+            if name.trim() == "client_max_window_bits" {
+                params.client_max_window_bits = value.trim().trim_matches('"').parse().ok()?;
+            }
+        }
+    }
+    Some(params)
+}
+
 struct Channel {
     state: State,
     received_close: Option<(u16, Vec<u8>)>,
@@ -336,10 +365,19 @@ struct Channel {
     incoming: Utf8Validator,
     outgoing: Utf8Validator,
     closed: bool,
+    deflater: Option<Deflater>,
+    inflater: Option<Inflater>,
+    read_compressed: bool,
+    compressed_text: bool,
+    compressed_started: bool,
+    writing_compressed: bool,
+    writing_opcode: OpCode,
 }
 
 impl Channel {
-    fn new() -> Self {
+    fn new(deflate: Option<DeflateParams>) -> Self {
+        let deflater = deflate.map(|params| Deflater::new(params.client_max_window_bits, !params.client_no_context_takeover));
+        let inflater = deflate.map(|_| Inflater::new());
         Channel {
             state: State::Connected,
             received_close: None,
@@ -350,6 +388,13 @@ impl Channel {
             incoming: Utf8Validator::default(),
             outgoing: Utf8Validator::default(),
             closed: false,
+            deflater,
+            inflater,
+            read_compressed: false,
+            compressed_text: false,
+            compressed_started: false,
+            writing_compressed: false,
+            writing_opcode: OpCode::Continuation,
         }
     }
 }
@@ -414,9 +459,105 @@ fn protocol_error_reason(error: &fastwebsockets::WebSocketError) -> Option<&'sta
     }
 }
 
+fn write_compressed(channel: &mut Channel, fin: bool, opcode: u8, payload: &[u8]) -> Option<Vec<Frame<'static>>> {
+    if !channel.writing_compressed {
+        channel.writing_compressed = true;
+        channel.writing_opcode = match opcode {
+            0 => OpCode::Continuation,
+            1 => OpCode::Text,
+            _ => OpCode::Binary,
+        };
+    }
+    let mut deflater = channel.deflater.take()?;
+    let mut ok = payload.is_empty() || deflater.add(payload);
+    if ok && fin {
+        ok = deflater.finish();
+    }
+    let mut frames = Vec::new();
+    if ok && (deflater.pending_len() >= 32768 || fin) {
+        let bytes = deflater.take_output();
+        let opcode = channel.writing_opcode;
+        let mut frame = Frame::new(fin, opcode, None, Payload::Owned(bytes));
+        frame.set_rsv1(opcode != OpCode::Continuation);
+        channel.writing_opcode = OpCode::Continuation;
+        frames.push(frame);
+    }
+    channel.deflater = Some(deflater);
+    if !ok {
+        return None;
+    }
+    if fin {
+        channel.writing_compressed = false;
+    }
+    Some(frames)
+}
+
+fn handle_compressed(
+    run: &mut Run,
+    writer: &mut WebSocketWrite<TunnelWrite>,
+    inflater: &mut Inflater,
+    channel: &mut Channel,
+    frame: Frame<'_>,
+) -> Stop {
+    if !frame.payload.is_empty() && !inflater.add(&frame.payload) {
+        run.fail(writer, 1002, "WebSocket Protocol Error", channel);
+        return Stop::Failed;
+    }
+    if frame.fin && !inflater.finish() {
+        run.fail(writer, 1002, "WebSocket Protocol Error", channel);
+        return Stop::Failed;
+    }
+    let text = channel.compressed_text;
+    loop {
+        let available = inflater.output_len();
+        if available < 32768 && !frame.fin {
+            break;
+        }
+        let size = available.min(32768);
+        let final_chunk = frame.fin && available == size;
+        let chunk = inflater.take_output(size);
+        if text {
+            match channel.incoming.add(&chunk) {
+                Validated::Invalid => {
+                    run.fail(writer, 1002, "Invalid UTF-8 in text frame", channel);
+                    return Stop::Failed;
+                }
+                Validated::Midpoint if final_chunk => {
+                    run.fail(writer, 1002, "Invalid UTF-8 in text frame", channel);
+                    return Stop::Failed;
+                }
+                _ => {}
+            }
+        }
+        if !chunk.is_empty() || final_chunk {
+            let message_type = if channel.compressed_started {
+                0
+            } else if text {
+                1
+            } else {
+                2
+            };
+            channel.compressed_started = true;
+            run.out.line(&format!("data {} {message_type}", u8::from(final_chunk)));
+            run.out.hexblock("payload", &chunk);
+        }
+        if final_chunk {
+            break;
+        }
+    }
+    if frame.fin {
+        channel.read_compressed = false;
+    }
+    Stop::Continue
+}
+
 fn handle_frame(run: &mut Run, writer: &mut WebSocketWrite<TunnelWrite>, channel: &mut Channel, frame: Frame<'_>) -> Stop {
     if channel.state == State::CloseWait {
         run.fail(writer, 1002, "", channel);
+        return Stop::Failed;
+    }
+    if frame.rsv1() && matches!(frame.opcode, OpCode::Close | OpCode::Ping | OpCode::Pong) {
+        run.fail(writer, 1002, "Invalid reserved bit", channel);
         return Stop::Failed;
     }
     match frame.opcode {
@@ -431,6 +572,22 @@ fn handle_frame(run: &mut Run, writer: &mut WebSocketWrite<TunnelWrite>, channel
                 return Stop::Failed;
             }
             channel.expecting_continuation = !frame.fin;
+            if channel.inflater.is_some() {
+                if !continuation {
+                    channel.read_compressed = frame.rsv1();
+                    channel.compressed_text = frame.opcode == OpCode::Text;
+                    channel.compressed_started = false;
+                } else if frame.rsv1() {
+                    run.fail(writer, 1002, "WebSocket Protocol Error", channel);
+                    return Stop::Failed;
+                }
+                if channel.read_compressed {
+                    let mut inflater = channel.inflater.take().expect("deflate is negotiated");
+                    let stop = handle_compressed(run, writer, &mut inflater, channel, frame);
+                    channel.inflater = Some(inflater);
+                    return stop;
+                }
+            }
             let forward = if !channel.initial_forwarded && continuation {
                 if channel.reading_text { OpCode::Text } else { OpCode::Binary }
             } else {
@@ -535,6 +692,9 @@ fn emit_frame(run: &mut Run, writer: &mut WebSocketWrite<TunnelWrite>, channel: 
     let frame_end = payload_start + payload_len;
     cursor.frame_offset = frame_end;
     if matches!(frame.opcode, OpCode::Close | OpCode::Ping | OpCode::Pong) {
+        return handle_frame(run, writer, channel, frame);
+    }
+    if channel.inflater.is_some() && (frame.rsv1() || channel.read_compressed) {
         return handle_frame(run, writer, channel, frame);
     }
     let server = cursor.server;
@@ -696,11 +856,13 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
         write: TunnelWrite(Rc::new(RefCell::new(Vec::new()))),
     };
     let mut out = Out { bytes: Vec::new() };
+    let deflate;
     let consumed = match futures_lite::future::block_on(prepared.connect(handshake_io)) {
         Ok((_connection, outcome)) => {
             out.line("connected 101");
             out.hexblock("subprotocol", outcome.subprotocol().unwrap_or("").as_bytes());
             out.hexblock("extensions", outcome.extensions().as_bytes());
+            deflate = deflate_params(outcome.extensions());
             outcome.response_head_len()
         }
         Err(error) => {
@@ -724,7 +886,7 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
             return out.bytes;
         }
     };
-    let mut channel = Channel::new();
+    let mut channel = Channel::new(deflate);
     let mut run = Run { out };
     let state = Rc::new(RefCell::new(ReadState { data: server.clone(), position: consumed, end: record.end }));
     let mut cursor = FrameCursor { server: &server, reads: &reads, frame_offset: consumed, read_index: 0 };
@@ -733,6 +895,7 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
         after_handshake_split(TunnelRead { state: state.clone() }, TunnelWrite(written.clone()), Role::Client);
     reader.set_auto_pong(false);
     reader.set_auto_close(false);
+    reader.set_allow_rsv1(deflate.is_some());
     let mut pending_done = 0_usize;
     for action in &record.actions {
         if channel.closed {
@@ -758,14 +921,35 @@ pub fn execute(input: &[u8]) -> Vec<u8> {
                         }
                         channel.sending_text = !fin;
                     }
-                    let opcode = match opcode {
-                        0 => OpCode::Continuation,
-                        1 => OpCode::Text,
-                        _ => OpCode::Binary,
-                    };
-                    let frame = Frame::new(*fin, opcode, None, Payload::Owned(payload.clone()));
-                    if write_frame(&mut writer, frame).is_ok() {
-                        pending_done += 1;
+                    if channel.deflater.is_some() {
+                        match write_compressed(&mut channel, *fin, *opcode, payload) {
+                            Some(frames) => {
+                                let mut written = true;
+                                for frame in frames {
+                                    if write_frame(&mut writer, frame).is_err() {
+                                        written = false;
+                                        break;
+                                    }
+                                }
+                                if written {
+                                    pending_done += 1;
+                                }
+                            }
+                            None => {
+                                run.drop_channel(false, 1006, b"");
+                                channel.closed = true;
+                            }
+                        }
+                    } else {
+                        let opcode = match opcode {
+                            0 => OpCode::Continuation,
+                            1 => OpCode::Text,
+                            _ => OpCode::Binary,
+                        };
+                        let frame = Frame::new(*fin, opcode, None, Payload::Owned(payload.clone()));
+                        if write_frame(&mut writer, frame).is_ok() {
+                            pending_done += 1;
+                        }
                     }
                 } else {
                     run.fail(&mut writer, 1002, "Unknown opcode", &mut channel);
@@ -841,7 +1025,8 @@ fn record_frames(out: &mut Out, bytes: &[u8]) {
             return;
         }
         let fin = rest[0] & 0x80 != 0;
-        if rest[0] & 0x70 != 0 {
+        let rsv1 = rest[0] & 0x40 != 0;
+        if rest[0] & 0x30 != 0 {
             out.line("badframe reserved");
             return;
         }
@@ -892,7 +1077,14 @@ fn record_frames(out: &mut Out, bytes: &[u8]) {
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[index % 4];
         }
-        out.line(&format!("frame {} {} {} {}", u8::from(fin), opcode, length_bits, u8::from(masked)));
+        out.line(&format!(
+            "frame {} {} {} {}{}",
+            u8::from(fin),
+            opcode,
+            length_bits,
+            u8::from(masked),
+            if rsv1 { " rsv1" } else { "" }
+        ));
         out.hexblock("payload", &payload);
         rest = &rest[position + length..];
     }
