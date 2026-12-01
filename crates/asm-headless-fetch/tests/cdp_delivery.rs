@@ -355,6 +355,40 @@ fn successive_navigations_use_distinct_loaders_and_current_responses() {
 }
 
 #[test]
+fn completed_documents_are_retained_for_each_live_target() {
+    let first = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let other = create_page(&mut browser);
+    let mut first_page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut second_page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{other}"));
+    for page in [&mut first_page, &mut second_page] {
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert!(page.read_text().contains(r#""result":{}"#));
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+        let mut reply = false;
+        let mut finished = false;
+        while !reply || !finished {
+            let message = page.read_text();
+            reply |= message.contains(r#""id":2,"result""#);
+            finished |= message.contains(r#""method":"Network.loadingFinished""#);
+        }
+    }
+    let second = completion_for(&service, &other);
+    assert_eq!(second.outcome.expect("the second document completes").body, b"<!doctype html>ok!!!");
+    let first = completion_for(&service, launch::PAGE_ID);
+    assert_eq!(first.outcome.expect("the first document remains available").body, b"<!doctype html>ok!!!");
+    first_page.close_and_expect_shutdown();
+    second_page.close_and_expect_shutdown();
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn a_stalled_page_does_not_block_a_different_page_and_closed_targets_cancel() {
     let (sent, head) = smol::channel::bounded(1);
     let (closed_sent, closed) = smol::channel::bounded(1);
@@ -493,6 +527,7 @@ fn closing_a_target_discards_its_completed_and_active_navigation() {
     assert!(reply.contains("\"isDownload\":false"));
     page.send_text(br#"{"id":37,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
     assert!(wait_signal(&request), "the replacement reached the origin after the first request terminated");
+    assert!(service.take_completion(&target).is_none(), "a replacement releases the earlier completion");
     close_target(&mut browser, &target);
     assert!(wait_signal(&closed), "closing the target canceled its active navigation");
     assert!(service.take_completion(&target).is_none(), "the closed target has no retained completion");
