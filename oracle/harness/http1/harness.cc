@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,6 +14,7 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/memory_coordinator/dummy_memory_consumer_registry.h"
 #include "base/memory_coordinator/memory_consumer_registry.h"
 #include "base/run_loop.h"
@@ -34,6 +37,8 @@
 #include "net/http/http_transaction.h"
 #include "net/http/http_transaction_factory.h"
 #include "net/http/http_util.h"
+#include "net/log/net_log.h"
+#include "net/log/net_log_entry.h"
 #include "net/log/net_log_with_source.h"
 #include "net/proxy_resolution/configured_proxy_resolution_service.h"
 #include "net/proxy_resolution/proxy_config.h"
@@ -308,6 +313,112 @@ struct Completion {
   int result = net::ERR_IO_PENDING;
 };
 
+std::string Escape(std::string_view text) {
+  std::string escaped;
+  for (char byte : text) {
+    switch (byte) {
+      case '\\': escaped += "\\\\"; break;
+      case '|': escaped += "\\p"; break;
+      case ';': escaped += "\\s"; break;
+      case '=': escaped += "\\e"; break;
+      case '\r': escaped += "\\r"; break;
+      case '\n': escaped += "\\n"; break;
+      default: escaped += byte;
+    }
+  }
+  return escaped;
+}
+
+bool HasPortKey(std::string_view key) {
+  return key == "address" || key == "proxy_info" || key == "proxy_chain" || key == "host";
+}
+
+std::string StripPort(std::string_view value) {
+  std::string result(value);
+  for (size_t colon = result.rfind(':'); colon != std::string::npos; colon = result.rfind(':', colon ? colon - 1 : 0)) {
+    size_t end = colon + 1;
+    while (end < result.size() && result[end] >= '0' && result[end] <= '9') ++end;
+    if (end > colon + 1 && (end == result.size() || result[end] == ']')) {
+      result.replace(colon + 1, end - colon - 1, "port");
+      break;
+    }
+    if (colon == 0) break;
+  }
+  return result;
+}
+
+void RenderParams(const base::Value& value, const std::string& key, std::vector<std::string>* params);
+
+void RenderParam(const base::Value& value, const std::string& key, std::vector<std::string>* params) {
+  if (value.is_string()) {
+    std::string text = value.GetString();
+    params->push_back(key + "=" + Escape(HasPortKey(key) ? StripPort(text) : text));
+  } else if (value.is_int()) {
+    params->push_back(key + "=" + base::NumberToString(value.GetInt()));
+  } else if (value.is_bool()) {
+    params->push_back(key + "=" + (value.GetBool() ? "true" : "false"));
+  } else if (value.is_list()) {
+    RenderParams(value, key, params);
+  }
+}
+
+void RenderParams(const base::Value& value, const std::string& key, std::vector<std::string>* params) {
+  if (value.is_list()) {
+    const base::ListValue& list = value.GetList();
+    for (size_t index = 0; index < list.size(); ++index) {
+      RenderParam(list[index], key + "." + base::NumberToString(index), params);
+    }
+    return;
+  }
+  RenderParam(value, key, params);
+}
+
+class NetLogRecorder : public net::NetLog::ThreadSafeObserver {
+ public:
+  void OnAddEntry(const net::NetLogEntry& entry) override {
+    std::vector<std::string> params;
+    for (const auto [key, value] : entry.params) {
+      if (key == "source_dependency" || key == "source_dependency_ids" || key == "time" || key == "tick_count" ||
+          key == "start_time" || key == "end_time") {
+        continue;
+      }
+      RenderParams(value, key, &params);
+    }
+    std::sort(params.begin(), params.end());
+    std::string line = net::NetLogEventTypeToString(entry.type);
+    line += "|" + std::string(net::NetLog::EventPhaseToString(entry.phase));
+    line += "|" + std::string(net::NetLog::SourceTypeToString(entry.source.type));
+    line += "|" + base::NumberToString(Ordinal(entry.source.type, entry.source.id));
+    line += "|";
+    for (size_t index = 0; index < params.size(); ++index) {
+      if (index) line += ";";
+      line += params[index];
+    }
+    lines_.push_back(std::move(line));
+  }
+
+  std::string Render() {
+    std::string output = "netlog " + std::to_string(lines_.size()) + "\n";
+    for (const std::string& line : lines_) output += line + "\n";
+    return output;
+  }
+
+ private:
+  size_t Ordinal(net::NetLogSourceType type, uint32_t id) {
+    const auto key = std::make_pair(static_cast<int>(type), id);
+    auto found = ordinals_.find(key);
+    if (found == ordinals_.end()) {
+      size_t& count = counts_[static_cast<int>(type)];
+      found = ordinals_.emplace(key, ++count).first;
+    }
+    return found->second;
+  }
+
+  std::map<std::pair<int, uint32_t>, size_t> ordinals_;
+  std::map<int, size_t> counts_;
+  std::vector<std::string> lines_;
+};
+
 int Await(int rv, Completion& completion) {
   if (rv != net::ERR_IO_PENDING) return rv;
   base::RunLoop().RunUntilIdle();
@@ -324,7 +435,7 @@ net::CompletionOnceCallback Record(Completion& completion) {
       &completion);
 }
 
-std::string Execute(std::string_view input) {
+std::string Execute(std::string_view input, bool capture_netlog) {
   std::optional<Request> decoded = Decode(input);
   if (!decoded) return "invalid record\n";
   const Request& request = *decoded;
@@ -341,11 +452,15 @@ std::string Execute(std::string_view input) {
     return "invalid header\n";
   }
 
+  NetLogRecorder netlog;
+  if (capture_netlog) net::NetLog::Get()->AddObserver(&netlog, net::NetLogCaptureMode::kDefault);
+
   ScriptedSocketFactory factory(request);
   net::URLRequestContextBuilder builder;
   builder.DisableHttpCache();
   builder.set_enable_brotli(true);
   builder.set_enable_zstd(true);
+  builder.set_net_log(net::NetLog::Get());
   net::ProxyConfig proxy_config;
   proxy_config.proxy_rules().ParseFromString("socks5://127.0.0.1:1080");
   proxy_config.proxy_rules().bypass_rules.ParseFromString("<-loopback>");
@@ -392,7 +507,8 @@ std::string Execute(std::string_view input) {
     std::unique_ptr<net::HttpTransaction> transaction =
         context->http_transaction_factory()->CreateTransaction(net::DEFAULT_PRIORITY);
     Completion completion;
-    int rv = Await(transaction->Start(&info, Record(completion), net::NetLogWithSource()), completion);
+    net::NetLogWithSource request_log = net::NetLogWithSource::Make(net::NetLog::Get(), net::NetLogSourceType::URL_REQUEST);
+    int rv = Await(transaction->Start(&info, Record(completion), request_log), completion);
     start_result = net::ErrorToShortString(rv);
     if (rv == net::OK) {
       const net::HttpResponseHeaders* headers = transaction->GetResponseInfo()->headers.get();
@@ -433,6 +549,10 @@ std::string Execute(std::string_view input) {
   output += "body " + std::to_string(body.size()) + "\n" + body + "\n";
   output += "end " + end_result + "\n";
   output += std::string("reuse ") + (reused ? "yes" : "no") + "\n";
+  if (capture_netlog) {
+    net::NetLog::Get()->RemoveObserver(&netlog);
+    output += netlog.Render();
+  }
   return output;
 }
 
@@ -454,6 +574,7 @@ int main(int argc, char** argv) {
   char magic[4];
   if (!ReadExact(magic, 4) || std::string(magic, 4) != "MGB1") return 1;
   std::cout.write("MGB1", 4).flush();
+  const bool capture_netlog = base::CommandLine::ForCurrentProcess()->HasSwitch("netlog");
   for (;;) {
     std::cin.read(magic, 4);
     if (std::cin.gcount() == 0 && std::cin.eof()) return 0;
@@ -463,7 +584,7 @@ int main(int argc, char** argv) {
                     (static_cast<uint32_t>(static_cast<uint8_t>(magic[2])) << 8) | static_cast<uint8_t>(magic[3]);
     std::string input(size, '\0');
     if (!ReadExact(input.data(), size)) return 1;
-    std::string output = Execute(input);
+    std::string output = Execute(input, capture_netlog);
     uint32_t length = output.size();
     char header[4] = {static_cast<char>(length >> 24), static_cast<char>(length >> 16), static_cast<char>(length >> 8),
                       static_cast<char>(length)};

@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,6 +14,7 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/memory_coordinator/dummy_memory_consumer_registry.h"
 #include "base/memory_coordinator/memory_consumer_registry.h"
 #include "base/run_loop.h"
@@ -32,6 +35,8 @@
 #include "net/http/http_server_properties.h"
 #include "net/http/transport_security_state.h"
 #include "net/quic/quic_context.h"
+#include "net/log/net_log.h"
+#include "net/log/net_log_entry.h"
 #include "net/log/net_log_with_source.h"
 #include "net/base/proxy_chain.h"
 #include "net/socket/next_proto.h"
@@ -249,6 +254,112 @@ class Delegate : public net::SpdyStream::Delegate {
   spdy::SpdyStreamId id_;
 };
 
+std::string Escape(std::string_view text) {
+  std::string escaped;
+  for (char byte : text) {
+    switch (byte) {
+      case '\\': escaped += "\\\\"; break;
+      case '|': escaped += "\\p"; break;
+      case ';': escaped += "\\s"; break;
+      case '=': escaped += "\\e"; break;
+      case '\r': escaped += "\\r"; break;
+      case '\n': escaped += "\\n"; break;
+      default: escaped += byte;
+    }
+  }
+  return escaped;
+}
+
+bool HasPortKey(std::string_view key) {
+  return key == "address" || key == "proxy_info" || key == "proxy_chain" || key == "host";
+}
+
+std::string StripPort(std::string_view value) {
+  std::string result(value);
+  for (size_t colon = result.rfind(':'); colon != std::string::npos; colon = result.rfind(':', colon ? colon - 1 : 0)) {
+    size_t end = colon + 1;
+    while (end < result.size() && result[end] >= '0' && result[end] <= '9') ++end;
+    if (end > colon + 1 && (end == result.size() || result[end] == ']')) {
+      result.replace(colon + 1, end - colon - 1, "port");
+      break;
+    }
+    if (colon == 0) break;
+  }
+  return result;
+}
+
+void RenderParams(const base::Value& value, const std::string& key, std::vector<std::string>* params);
+
+void RenderParam(const base::Value& value, const std::string& key, std::vector<std::string>* params) {
+  if (value.is_string()) {
+    std::string text = value.GetString();
+    params->push_back(key + "=" + Escape(HasPortKey(key) ? StripPort(text) : text));
+  } else if (value.is_int()) {
+    params->push_back(key + "=" + base::NumberToString(value.GetInt()));
+  } else if (value.is_bool()) {
+    params->push_back(key + "=" + (value.GetBool() ? "true" : "false"));
+  } else if (value.is_list()) {
+    RenderParams(value, key, params);
+  }
+}
+
+void RenderParams(const base::Value& value, const std::string& key, std::vector<std::string>* params) {
+  if (value.is_list()) {
+    const base::ListValue& list = value.GetList();
+    for (size_t index = 0; index < list.size(); ++index) {
+      RenderParam(list[index], key + "." + base::NumberToString(index), params);
+    }
+    return;
+  }
+  RenderParam(value, key, params);
+}
+
+class NetLogRecorder : public net::NetLog::ThreadSafeObserver {
+ public:
+  void OnAddEntry(const net::NetLogEntry& entry) override {
+    std::vector<std::string> params;
+    for (const auto [key, value] : entry.params) {
+      if (key == "source_dependency" || key == "source_dependency_ids" || key == "time" || key == "tick_count" ||
+          key == "start_time" || key == "end_time") {
+        continue;
+      }
+      RenderParams(value, key, &params);
+    }
+    std::sort(params.begin(), params.end());
+    std::string line = net::NetLogEventTypeToString(entry.type);
+    line += "|" + std::string(net::NetLog::EventPhaseToString(entry.phase));
+    line += "|" + std::string(net::NetLog::SourceTypeToString(entry.source.type));
+    line += "|" + base::NumberToString(Ordinal(entry.source.type, entry.source.id));
+    line += "|";
+    for (size_t index = 0; index < params.size(); ++index) {
+      if (index) line += ";";
+      line += params[index];
+    }
+    lines_.push_back(std::move(line));
+  }
+
+  std::string Render() {
+    std::string output = "netlog " + std::to_string(lines_.size()) + "\n";
+    for (const std::string& line : lines_) output += line + "\n";
+    return output;
+  }
+
+ private:
+  size_t Ordinal(net::NetLogSourceType type, uint32_t id) {
+    const auto key = std::make_pair(static_cast<int>(type), id);
+    auto found = ordinals_.find(key);
+    if (found == ordinals_.end()) {
+      size_t& count = counts_[static_cast<int>(type)];
+      found = ordinals_.emplace(key, ++count).first;
+    }
+    return found->second;
+  }
+
+  std::map<std::pair<int, uint32_t>, size_t> ordinals_;
+  std::map<int, size_t> counts_;
+  std::vector<std::string> lines_;
+};
+
 std::string Hex(std::string_view data) {
   static constexpr char digits[] = "0123456789abcdef";
   std::string result;
@@ -276,12 +387,14 @@ class RejectingCertVerifier : public net::CertVerifier {
   void RemoveObserver(Observer*) override {}
 };
 
-std::string Execute(std::string_view input) {
+std::string Execute(std::string_view input, bool capture_netlog) {
   std::optional<Record> decoded = Decode(input);
   if (!decoded) return "invalid record\n";
   const Record& record = *decoded;
   std::string sent;
   Events events;
+  NetLogRecorder netlog;
+  if (capture_netlog) net::NetLog::Get()->AddObserver(&netlog, net::NetLogCaptureMode::kDefault);
   {
     net::HttpNetworkSessionParams params;
     params.enable_http2 = true;
@@ -308,10 +421,14 @@ std::string Execute(std::string_view input) {
                             /*disable_cert_verification_network_fetches=*/false, net::handles::kInvalidNetworkHandle);
     auto socket = std::make_unique<ScriptedSocket>(record, &sent);
     net::LoadTimingInfo::ConnectTiming timing;
-    net::NetLogWithSource net_log;
+    net::NetLogWithSource net_log =
+        net::NetLogWithSource::Make(net::NetLog::Get(), net::NetLogSourceType::URL_REQUEST);
     auto result = session.spdy_session_pool()->CreateAvailableSessionFromSocket(
         key, std::move(socket), timing, net_log, net::SpdySessionInitiator::kUnknown);
-    if (!result.has_value()) return "session " + std::string(net::ErrorToShortString(result.error())) + "\n";
+    if (!result.has_value()) {
+      if (capture_netlog) net::NetLog::Get()->RemoveObserver(&netlog);
+      return "session " + std::string(net::ErrorToShortString(result.error())) + "\n";
+    }
     base::WeakPtr<net::SpdySession> spdy_session = result.value();
     std::vector<std::unique_ptr<Delegate>> delegates;
     std::vector<std::unique_ptr<net::SpdyStreamRequest>> requests;
@@ -343,6 +460,10 @@ std::string Execute(std::string_view input) {
   }
   std::string output = "wire " + Hex(sent) + "\n";
   for (const std::string& line : events.lines) output += line + "\n";
+  if (capture_netlog) {
+    net::NetLog::Get()->RemoveObserver(&netlog);
+    output += netlog.Render();
+  }
   return output;
 }
 
@@ -364,6 +485,7 @@ int main(int argc, char** argv) {
   char magic[4];
   if (!ReadExact(magic, 4) || std::string(magic, 4) != "MGB1") return 1;
   std::cout.write("MGB1", 4).flush();
+  const bool capture_netlog = base::CommandLine::ForCurrentProcess()->HasSwitch("netlog");
   for (;;) {
     std::cin.read(magic, 4);
     if (std::cin.gcount() == 0 && std::cin.eof()) return 0;
@@ -373,7 +495,7 @@ int main(int argc, char** argv) {
                     (static_cast<uint32_t>(static_cast<uint8_t>(magic[2])) << 8) | static_cast<uint8_t>(magic[3]);
     std::string input(size, '\0');
     if (!ReadExact(input.data(), size)) return 1;
-    std::string output = Execute(input);
+    std::string output = Execute(input, capture_netlog);
     uint32_t length = output.size();
     char header[4] = {static_cast<char>(length >> 24), static_cast<char>(length >> 16), static_cast<char>(length >> 8),
                       static_cast<char>(length)};
