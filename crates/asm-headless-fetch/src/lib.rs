@@ -31,8 +31,12 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 mod https;
 pub use https::{
     Closing, Credential, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
-    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, fixture_tls, https_fetch, https_fetch_through, rsa_fixture_tls,
+    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, fixture_tls, https_fetch, https_fetch_through, https_fetch_through_logged,
+    rsa_fixture_tls,
 };
+
+mod netlog;
+pub use netlog::{NetLog, Param, SourceType};
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
 const USER_AGENT: &[u8] = b"manganese-assembly-witness/1";
@@ -148,6 +152,10 @@ pub enum RelayMode {
     Complete(Vec<u8>),
     Capture {
         response: Vec<u8>,
+    },
+    Replay {
+        response: Vec<u8>,
+        hold: bool,
     },
     Stall {
         request_seen: AsyncSender<()>,
@@ -298,6 +306,18 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         observations.server_closed.store(true, Ordering::SeqCst);
         return;
     }
+    if let RelayMode::Replay { response, hold } = mode {
+        let captured = read_http_request(stream);
+        *observations.request_bytes.lock().expect("request bytes lock") = captured;
+        observations.request_seen.store(true, Ordering::SeqCst);
+        stream.write_all(response).expect("the replayed response");
+        stream.flush().expect("a replayed response");
+        observations.server_closed.store(true, Ordering::SeqCst);
+        while *hold && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        return;
+    }
 
     let mut buffer = [0u8; 4096];
     let read = stream.read(&mut buffer).expect("an HTTP request through the relay");
@@ -332,6 +352,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         RelayMode::Https(_) => unreachable!("the HTTPS origin served the tunnel"),
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
+        RelayMode::Replay { .. } => unreachable!("the replay mode answered above"),
     }
 }
 
@@ -615,6 +636,29 @@ pub fn fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &s
 }
 
 pub fn fetch_prepared(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest) -> Result<Fetched, SendError> {
+    fetch_prepared_logged(relay, counter, request, &NetLog::disabled())
+}
+
+async fn connect_once(
+    egress: &SocksConnector<TrackedRelay>,
+    relay: SocketAddr,
+    destination: Destination,
+    log: &NetLog,
+) -> Result<Connected<Tunnel<TrackedStream>>, ConnectError> {
+    netlog::connect_begin(log, relay);
+    match egress.connect(&destination).await {
+        Ok(stream) => {
+            netlog::connect_complete(log);
+            Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
+        }
+        Err(error) => {
+            netlog::connect_failed(log);
+            Err(error)
+        }
+    }
+}
+
+pub fn fetch_prepared_logged(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest, log: &NetLog) -> Result<Fetched, SendError> {
     let executor = smol::LocalExecutor::new();
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
@@ -627,11 +671,36 @@ pub fn fetch_prepared(relay: SocketAddr, counter: Arc<ConnectionCounter>, reques
             handles.borrow_mut().push(task);
         };
         let outcome = async {
-            let mut response = client::send(request, |destination| dial(&egress, destination), &spawn).await?;
+            netlog::proxy_resolution(log, relay);
+            let mut first = Some(connect_once(&egress, relay, request.destination(), log).await.map_err(SendError::Connect)?);
+            let egress = &egress;
+            let log = log;
+            let dial = move |destination| {
+                let first = first.take();
+                async move {
+                    match first {
+                        Some(connected) => Ok(connected),
+                        None => connect_once(egress, relay, destination, log).await,
+                    }
+                }
+            };
+            let wire = request.wire_bytes();
+            netlog::request_body(log, &wire);
+            netlog::request_sent(log, &wire);
+            log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+            let mut response = client::send(request, dial, &spawn).await?;
+            netlog::response_headers(log, &response.headers);
+            log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
             let status = response.headers.response_code();
             let mut body = Vec::new();
-            while let Some(chunk) = response.next_chunk().await {
-                body.extend_from_slice(&chunk?);
+            loop {
+                log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+                let next = response.next_chunk().await;
+                log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+                match next {
+                    Some(chunk) => body.extend_from_slice(&chunk?),
+                    None => break,
+                }
             }
             Ok(Fetched { status, body })
         }
