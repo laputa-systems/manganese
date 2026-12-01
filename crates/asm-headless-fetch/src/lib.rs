@@ -30,8 +30,8 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 
 mod https;
 pub use https::{
-    Closing, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
-    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, fixture_tls, https_fetch, https_fetch_through,
+    Closing, Credential, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
+    Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, fixture_tls, https_fetch, https_fetch_through, rsa_fixture_tls,
 };
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
@@ -42,6 +42,7 @@ const MAX_RETAINED_CONNECTIONS: usize = 8;
 pub(crate) const RELAY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const OBSERVATION_TIMEOUT: Duration = Duration::from_millis(2000);
 pub(crate) const TRIGGER_ELAPSED: Duration = Duration::from_millis(9);
+const CONTENT_TYPE_ALERT: u8 = 21;
 
 #[derive(Debug, Default)]
 pub struct ConnectionCounter {
@@ -418,13 +419,36 @@ fn chunked_body_complete(mut body: &[u8]) -> bool {
 }
 
 pub(crate) fn observe_client_close(stream: &mut StdTcpStream, observations: &RelayObservations) {
-    let mut byte = [0u8; 1];
-    match stream.read(&mut byte) {
-        Ok(_) => observations.peer_closed.store(true, Ordering::SeqCst),
-        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-            observations.timed_out.store(true, Ordering::SeqCst)
+    let mut buffer = Vec::new();
+    loop {
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                observations.peer_closed.store(true, Ordering::SeqCst);
+                return;
+            }
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                while buffer.len() >= 5 {
+                    let size = 5 + usize::from(u16::from_be_bytes([buffer[3], buffer[4]]));
+                    if buffer.len() < size {
+                        break;
+                    }
+                    if buffer[0] == CONTENT_TYPE_ALERT && size >= 7 {
+                        *observations.tls.client_alert.lock().expect("alert lock") = Some(rustls::error::AlertDescription(buffer[6]));
+                    }
+                    buffer.drain(..size);
+                }
+            }
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                observations.timed_out.store(true, Ordering::SeqCst);
+                return;
+            }
+            Err(_) => {
+                observations.peer_closed.store(true, Ordering::SeqCst);
+                return;
+            }
         }
-        Err(_) => observations.peer_closed.store(true, Ordering::SeqCst),
     }
 }
 
