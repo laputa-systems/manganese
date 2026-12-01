@@ -1422,12 +1422,13 @@ pub(crate) async fn https_navigation(
     if !canonical_https_target(url) {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     }
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation, None).await
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document, None).await
 }
 
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
+    Document,
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1451,6 +1452,7 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
+    let body_mode = if matches!(kind, HttpsRequest::Document) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let mut info = crate::navigation_request_info(url);
     if let HttpsRequest::Post(post) = &kind {
         info.method = b"POST".to_vec();
@@ -1573,7 +1575,16 @@ async fn https_request_through(
                                 None => break,
                             }
                         }
-                        cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
+                        let encoded_length = crate::cdp::encoded_data_length(&response.headers, body.len());
+                        let body = match crate::content_decoding::decode(body_mode, response.headers.response_code(), &response.headers.header_lines(), body).await {
+                            Ok(body) => body,
+                            Err(()) => {
+                                let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                return Err(error);
+                            }
+                        };
+                        cdp.loading_finished(encoded_length);
                         let headers = response.headers.header_lines().into_iter()
                             .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
                         return Ok(NetworkResponse { status: response.headers.response_code(), headers, body });
@@ -1595,7 +1606,7 @@ async fn https_request_through(
                         }));
                         if let HttpsRequest::Streamed(streamed) = &mut kind {
                             return match send_h2_streamed(&client, streamed, log, h2_session_id).await {
-                                Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp).await,
+                                Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode).await,
                                 Err(error) => {
                                     cdp.loading_failed(&fetch_error_text(&error), false);
                                     crate::netlog::h2_session_close(log, h2_session_id);
@@ -1605,7 +1616,7 @@ async fn https_request_through(
                         }
                         let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                            HttpsRequest::Navigation => (
+                            HttpsRequest::Navigation | HttpsRequest::Document => (
                                 h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
                                 h2_client::RequestPriority::Highest,
                             ),
@@ -1655,7 +1666,7 @@ async fn https_request_through(
                                 return Err(error);
                             }
                         };
-                        return complete_h2_response(response, stream_id, h2_session_id, log, cdp).await;
+                        return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode).await;
                     }
                 }
             }
@@ -1689,6 +1700,7 @@ async fn complete_h2_response(
     h2_session_id: usize,
     log: &NetLog,
     cdp: &Cdp,
+    mode: crate::content_decoding::BodyMode,
 ) -> Result<NetworkResponse, FetchError> {
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
@@ -1709,6 +1721,16 @@ async fn complete_h2_response(
     }
     let encoded_bytes = usize::try_from(response.encoded_data_length())
         .expect("the transfer size fits the x86-64 target");
+    let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+    let body = match crate::content_decoding::decode(mode, i32::from(response.status()), &headers, body).await {
+        Ok(body) => body,
+        Err(()) => {
+            let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
+            cdp.loading_failed(&fetch_error_text(&error), false);
+            crate::netlog::h2_session_close(log, h2_session_id);
+            return Err(error);
+        }
+    };
     cdp.loading_finished(encoded_bytes);
     crate::netlog::h2_session_close(log, h2_session_id);
     let headers = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec())).collect();

@@ -146,7 +146,7 @@ def observed_view(observed):
 
 def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time=None, page=PAGE, files_dir=None,
         policy_dir=POLICY_DIR, policy_file=POLICY_FILE, capture_clienthello=False, http2_cases=(), sidecar_image=None,
-        capture_network=False, extra=(), bypass_cache=True, observe_idle_shutdown=False):
+        capture_network=False, extra=(), bypass_cache=True, observe_idle_shutdown=False, capture_document=False):
     """Drive the frozen browser through the sidecar. With ORACLE, also compare cert-verify."""
     if oracle is not None:
         oracle = pathlib.Path(oracle)
@@ -176,6 +176,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
         'pinned_time': pinned_time,
         'capture_clienthello': capture_clienthello,
         'capture_network': capture_network,
+        'capture_document': capture_document,
         'bypass_cache': bypass_cache,
         'observe_idle_shutdown': observe_idle_shutdown,
         'socks': {'host': SOCKS_HOST, 'port': SOCKS_PORT, 'https_port': HTTPS_PORT},

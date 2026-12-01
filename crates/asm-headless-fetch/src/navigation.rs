@@ -203,7 +203,7 @@ async fn navigate(
         let mut request = Box::pin(async {
             let counter = Arc::clone(&network.counter);
             if url.starts_with("http://") {
-                http_navigate(network.relay, counter, &url, None, &log, &cdp).await
+                http_navigate(network.relay, counter, &url, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
             } else {
                 crate::https::https_navigation(network.relay, counter, &url, &network.tls, &log, &cdp).await.outcome
             }

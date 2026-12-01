@@ -644,6 +644,41 @@ fn completed_documents_are_retained_for_each_live_target() {
 }
 
 #[test]
+fn compressed_document_terminal_uses_wire_bytes_and_reports_decoder_errors() {
+    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xb3\x51\x4c\xc9\x4f\x2e\xa9\x2c\x48\x55\xc8\x28\xc9\xcd\xb1\xb3\x29\xc9\x2c\xc9\x49\xb5\x4b\x49\x4d\xce\x4f\x49\x4d\xb1\xd1\x87\x70\x6d\x0a\xec\x92\xf2\x53\x2a\x15\x72\x13\x8b\xb2\x53\x8b\x6c\xf4\x0b\xec\x00\xca\x7c\xa1\xec\x37\x00\x00\x00";
+    for (body, succeeds) in [(gzip.as_slice(), true), (b"not gzip".as_slice(), false)] {
+        let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        wire.extend_from_slice(body);
+        let wire_len = wire.len();
+        let mut relay = spawn_relay(RelayMode::Capture { response: wire });
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert!(page.read_text().contains(r#""result":{}"#));
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"http://forms.test/compressed"}}"#);
+        let mut reply = false;
+        let mut terminal = None;
+        while !reply || terminal.is_none() {
+            let message = page.read_text();
+            reply |= message.contains(r#""id":2,"result""#);
+            if message.contains("Network.loadingFinished") || message.contains("Network.loadingFailed") { terminal = Some(message); }
+        }
+        let terminal = terminal.unwrap();
+        let result = completion(&service).outcome;
+        if succeeds {
+            assert_eq!(result.unwrap().body, b"<!doctype html><title>decoded</title><p>body marker</p>");
+            assert!(terminal.contains("Network.loadingFinished") && terminal.contains(&format!("\"encodedDataLength\":{wire_len}")), "{terminal}");
+        } else {
+            assert_eq!(result.unwrap_err().net_error(), Some(-330));
+            assert!(terminal.contains("Network.loadingFailed") && terminal.contains("net::ERR_CONTENT_DECODING_FAILED"), "{terminal}");
+        }
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn navigation_follows_redirects_and_reports_one_document() {
     let origins = [
         b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 999\r\nConnection: close\r\n\r\n".as_slice(),
