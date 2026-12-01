@@ -926,3 +926,141 @@ fn closing_a_target_discards_its_completed_and_active_navigation() {
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
 }
+
+#[test]
+fn cache_disabled_controls_http1_and_h2_document_request_headers() {
+    for h2 in [false, true] {
+        let origins = (0..4).map(|_| {
+            let mut origin = HttpsOrigin::new(if h2 {
+                OriginScript::H2Respond { body: b"page".to_vec(), closing: Closing::CloseNotify }
+            } else {
+                OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify }
+            });
+            if h2 { origin.alpn = vec![b"h2".to_vec()]; }
+            origin
+        }).collect();
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(origins));
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        for (index, bypass) in [false, true, false, true].into_iter().enumerate() {
+            page.send_text(format!(r#"{{"id":{},"method":"Network.setCacheDisabled","params":{{"cacheDisabled":{bypass}}}}}"#, index * 2 + 1).as_bytes());
+            assert_eq!(page.read_text(), format!(r#"{{"id":{},"result":{{}}}}"#, index * 2 + 1));
+            page.send_text(format!(r#"{{"id":{},"method":"Page.navigate","params":{{"url":"https://verified.https.test/{index}"}}}}"#, index * 2 + 2).as_bytes());
+            assert!(page.read_text().contains("\"result\""));
+            completion(&service).outcome.unwrap();
+            if h2 {
+                let observations = relay.observations().h2.headers.lock().unwrap();
+                let head = observations.as_ref().unwrap();
+                let fields = h2::decode_headers(&head.payload, head.flags).unwrap();
+                let pragma = fields.iter().find(|(name, _)| name == "pragma").map(|(_, value)| value.as_str());
+                let cache = fields.iter().find(|(name, _)| name == "cache-control").map(|(_, value)| value.as_str());
+                assert_eq!(pragma, bypass.then_some("no-cache"), "h2 case {index}");
+                assert_eq!(cache, bypass.then_some("no-cache"), "h2 case {index}");
+                if bypass {
+                    let names: Vec<_> = fields.iter().map(|(name, _)| name.as_str()).collect();
+                    assert_eq!(names, [":method", ":authority", ":scheme", ":path", "pragma", "cache-control",
+                        "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform", "upgrade-insecure-requests", "user-agent",
+                        "accept", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest",
+                        "accept-encoding", "accept-language", "priority"]);
+                }
+            } else {
+                let request = relay.observations().request.lock().unwrap().to_ascii_lowercase();
+                assert_eq!(request.contains("\r\npragma: no-cache\r\n"), bypass, "h1 case {index}: {request}");
+                assert_eq!(request.contains("\r\ncache-control: no-cache\r\n"), bypass, "h1 case {index}: {request}");
+            }
+        }
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn cache_override_combines_live_sessions_and_clears_on_disable_or_detach() {
+    let mut relay = spawn_relay(RelayMode::Capture { response: PAGE.to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let other_target = create_page(&mut browser);
+    let mut first = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut second = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut other = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{other_target}"));
+    let navigate = |page: &mut Client, target: &str, expected: bool| {
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"http://cache.test/"}}"#);
+        assert!(page.read_text().contains(r#""id":2,"result""#));
+        completion_for(&service, target).outcome.unwrap();
+        let request = relay.observations().request_bytes.lock().unwrap().to_ascii_lowercase();
+        let request = std::str::from_utf8(&request).unwrap();
+        assert_eq!(request.contains("\r\npragma: no-cache\r\n"), expected, "{request}");
+        assert_eq!(request.contains("\r\ncache-control: no-cache\r\n"), expected, "{request}");
+    };
+    first.send_text(br#"{"id":1,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#);
+    assert_eq!(first.read_text(), r#"{"id":1,"result":{}}"#);
+    second.send_text(br#"{"id":1,"method":"Network.setCacheDisabled","params":{"cacheDisabled":false}}"#);
+    assert_eq!(second.read_text(), r#"{"id":1,"result":{}}"#);
+    navigate(&mut second, launch::PAGE_ID, true);
+    navigate(&mut other, &other_target, false);
+    first.send_text(br#"{"id":3,"method":"Network.setCacheDisabled","params":{"cacheDisabled":"false"}}"#);
+    assert!(first.read_text().contains(r#""code":-32602"#));
+    navigate(&mut second, launch::PAGE_ID, true);
+    first.close_and_expect_shutdown();
+    navigate(&mut second, launch::PAGE_ID, false);
+    second.send_text(br#"{"id":4,"method":"Network.enable"}"#);
+    assert_eq!(second.read_text(), r#"{"id":4,"result":{}}"#);
+    second.send_text(br#"{"id":5,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#);
+    assert_eq!(second.read_text(), r#"{"id":5,"result":{}}"#);
+    second.send_text(br#"{"id":6,"method":"Network.disable"}"#);
+    assert_eq!(second.read_text(), r#"{"id":6,"result":{}}"#);
+    navigate(&mut second, launch::PAGE_ID, false);
+    second.close_and_expect_shutdown();
+    other.close_and_expect_shutdown();
+    close_target(&mut browser, &other_target);
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn cache_bypass_survives_redirects_and_h2_stream_retries() {
+    for retry in [false, true] {
+        let mut h2 = HttpsOrigin::new(if retry {
+            OriginScript::H2Refuse { count: 2, body: b"page".to_vec() }
+        } else {
+            OriginScript::H2Respond { body: b"page".to_vec(), closing: Closing::CloseNotify }
+        });
+        h2.alpn = vec![b"h2".to_vec()];
+        let mode = if retry {
+            RelayMode::Https(h2)
+        } else {
+            let redirect = HttpsOrigin::new(OriginScript::Respond {
+                response: b"HTTP/1.1 302 Found\r\nLocation: /after\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                closing: Closing::CloseNotify,
+            });
+            RelayMode::HttpsSequence(vec![redirect, h2])
+        };
+        let mut relay = spawn_relay(mode);
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+        assert!(page.read_text().contains(r#""id":2,"result""#));
+        assert_eq!(completion(&service).outcome.unwrap().body, b"page");
+        let observed = relay.observations();
+        if !retry {
+            let initial = observed.request.lock().unwrap().to_ascii_lowercase();
+            assert!(initial.starts_with("get /start http/1.1\r\n"));
+            assert!(initial.contains("\r\npragma: no-cache\r\n"));
+            assert!(initial.contains("\r\ncache-control: no-cache\r\n"));
+        } else {
+            assert_eq!(*observed.h2.request_streams.lock().unwrap(), [1, 3, 5]);
+        }
+        let head = observed.h2.headers.lock().unwrap().clone().unwrap();
+        let fields = h2::decode_headers(&head.payload, head.flags).unwrap();
+        assert!(fields.iter().any(|(name, value)| name == "pragma" && value == "no-cache"));
+        assert!(fields.iter().any(|(name, value)| name == "cache-control" && value == "no-cache"));
+        assert!(fields.iter().any(|(name, value)| name == ":path" && value == if retry { "/start" } else { "/after" }));
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}

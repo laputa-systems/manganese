@@ -759,12 +759,12 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, Some(deadline), log, cdp).await
+    http_navigate(relay, counter, url, CacheLoad::Normal, Some(deadline), log, cdp).await
 }
 
 async fn http_navigate(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp,
+    cache_load: CacheLoad, deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
     let valid = url.parse::<http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
@@ -772,7 +772,8 @@ async fn http_navigate(
     if !valid {
         return Err(FetchError::InvalidTarget);
     }
-    let info = navigation_request_info(url);
+    let mut info = navigation_request_info(url);
+    info.cache_load = cache_load;
     let request = PreparedRequest::new(&info).expect("the validated request builds");
     let executor = smol::LocalExecutor::new();
     let retained = RetainedConnections::default();
