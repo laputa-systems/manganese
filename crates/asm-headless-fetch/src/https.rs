@@ -119,6 +119,8 @@ pub enum OriginScript {
     StallBody { partial: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
     /// Writes a response head and waits before sending the rest of its body.
     DeferredBody { partial: Vec<u8>, rest: Vec<u8>, head_sent: AsyncSender<()>, release: SyncReceiver<()> },
+    /// Holds a response until the request has reached the origin and is released.
+    DeferredResponse { response: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()> },
     H2Respond { body: Vec<u8>, closing: Closing },
     /// Ends the response stream and keeps the origin socket open for the client's shutdown.
     H2Idle(Vec<u8>),
@@ -603,6 +605,15 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             let _ = head_sent.try_send(());
             wait_for_release(release, stop);
             server.write(rest).expect("the origin writes the deferred body");
+            server.close_notify().expect("the origin sends close_notify");
+            observations.server_closed.store(true, Ordering::SeqCst);
+            let _ = server.stream.shutdown(std::net::Shutdown::Write);
+            server.observe_client_after_response();
+        }
+        OriginScript::DeferredResponse { response, request_seen, release } => {
+            let _ = request_seen.try_send(());
+            wait_for_release(release, stop);
+            server.write(response).expect("the origin writes the deferred response");
             server.close_notify().expect("the origin sends close_notify");
             observations.server_closed.store(true, Ordering::SeqCst);
             let _ = server.stream.shutdown(std::net::Shutdown::Write);
