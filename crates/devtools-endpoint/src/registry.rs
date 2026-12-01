@@ -10,7 +10,7 @@ use crate::handler::SessionSink;
 pub(crate) struct DiscoveryFilter(pub Vec<(Option<String>, bool)>);
 
 impl DiscoveryFilter {
-    fn matches(&self, target: &Target) -> bool {
+    pub(crate) fn matches(&self, target: &Target) -> bool {
         self.0.iter().find(|(kind, _)| kind.as_deref().is_none_or(|kind| kind == target.kind.as_str()))
             .is_some_and(|(_, exclude)| !exclude)
     }
