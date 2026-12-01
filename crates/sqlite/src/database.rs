@@ -226,7 +226,7 @@ impl Database {
     }
 
     pub fn rollback_explicit(&mut self, slot: u8) {
-        if self.schema_write_slot == Some(slot) {
+        if self.transaction_nesting <= 1 && self.schema_write_slot == Some(slot) {
             self.abort_schema_write_readers();
             self.schema_write_in_txn = false;
             self.schema_write_slot = None;
