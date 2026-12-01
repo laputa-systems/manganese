@@ -174,6 +174,30 @@ fn h2_refused_stream_retries_twice_on_the_same_connection() {
 }
 
 #[test]
+fn h2_http1_required_reconnects_with_http1_alpn() {
+    let mut first = HttpsOrigin::new(OriginScript::H2Reset { code: h2::Reason::HTTP_1_1_REQUIRED.into() });
+    first.alpn = vec![b"h2".to_vec()];
+    let mut fallback = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    fallback.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, fallback]));
+    let cdp = Cdp::enabled();
+    let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp);
+    relay.stop_and_join();
+
+    assert_eq!(fetched.outcome.expect("the replacement connection serves the request"), b"<!doctype html>ok!!!");
+    assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http11)));
+    let observations = relay.observations();
+    assert!(observations.h2.headers.lock().unwrap().is_some(), "the first request was H2");
+    assert!(observations.request.lock().unwrap().starts_with("GET /witness HTTP/1.1\r\n"));
+    let events = cdp.render();
+    assert_eq!(events.len(), 3);
+    assert!(events[0].contains("Network.requestWillBeSent"));
+    assert!(events[1].contains(r#""protocol":"http/1.1""#));
+    assert!(events[2].contains("Network.loadingFinished"));
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
 fn a_cancelled_https_navigation_publishes_loading_failed_as_cancelled() {
     let cdp = Cdp::enabled();
     let cancellation = cancel_https_traced(Phase::TlsHandshake, &cdp);

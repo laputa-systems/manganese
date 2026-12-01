@@ -274,7 +274,12 @@ an actual socket write failure.
 reopens streams 3 and 5 after stream 1 on the same verified TLS tunnel. Two refusals can
 complete on stream 5, while a third reports `ERR_HTTP2_SERVER_REFUSED_STREAM`. The assembly
 replays the same sequence, records the actual stream ids in NetLog, and reports one terminal
-CDP result. Upload replay and fallback for HTTP_1_1_REQUIRED and GOAWAY remain open.
+CDP result.
+
+`make https-h2-http1-required` resets a bodyless H2 request with HTTP_1_1_REQUIRED. The frozen
+browser opens a new verified tunnel and negotiates HTTP/1.1 even when the peer prefers H2.
+The assembly closes the old attempt, offers only HTTP/1.1 on the replacement, and publishes one
+final HTTP/1.1 response in CDP. Upload replay and GOAWAY fallback remain open.
 
 `make https-h2-transfer` captures the frozen browser's terminal CDP `encodedDataLength` and the
 response frames that produced it. Chromium counts the final frame of each header block and the

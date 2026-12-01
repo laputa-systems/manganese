@@ -24,6 +24,7 @@ CONNECTS = {case['name']: [] for case in CONFIG['cases']}
 CLIENTHELLOS = {}
 H2FRAMES = {}
 H2SERVER = {}
+H1_FALLBACK = {}
 IDLE_READY = threading.Event()
 IDLE_SHUTDOWN = threading.Event()
 IDLE_DONE = threading.Event()
@@ -42,7 +43,9 @@ class Server(socketserver.ThreadingTCPServer):
 def context(case):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.set_ciphers('DEFAULT:@SECLEVEL=0')
-    if case.get('http2'):
+    if case.get('fallback_alpn'):
+        tls.set_alpn_protocols(['h2', 'http/1.1'])
+    elif case.get('http2'):
         tls.set_alpn_protocols(['h2'])
     elif case['misdirected_h2']:
         tls.set_alpn_protocols(['http/1.1'])
@@ -296,8 +299,9 @@ def h2_exchange(channel, case):
             if case['h2_end'] == 'eof':
                 channel.request.shutdown(socket.SHUT_WR)
                 return
-            if case['h2_end'] == 'cancel':
-                channel.send(h2_frame(3, 0, stream, struct.pack('>I', 8)))
+            if case['h2_end'] in ('cancel', 'http1_required'):
+                reset = 13 if case['h2_end'] == 'http1_required' else 8
+                channel.send(h2_frame(3, 0, stream, struct.pack('>I', reset)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
             if case['post_value'] is not None and not flags & 1:
@@ -422,6 +426,25 @@ class Socks(socketserver.BaseRequestHandler):
                         return
                     request += chunk
                 channel.send(PAGE)
+                channel.close()
+                return
+            if case['h2_end'] == 'http1_required' and not first:
+                channel = Channel({**case, 'fallback_alpn': True}, self.request, deadline)
+                channel.handshake()
+                protocol = channel.tls.selected_alpn_protocol()
+                with LOCK:
+                    HANDSHAKES[case['name']].append('handshake completed')
+                    H1_FALLBACK[case['name']] = {'alpn': protocol}
+                if protocol != 'h2':
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        chunk = channel.recv()
+                        if not chunk:
+                            return
+                        request += chunk
+                    with LOCK:
+                        H1_FALLBACK[case['name']]['request_line'] = request.split(b'\r\n', 1)[0].decode('ascii')
+                    channel.send(PAGE)
                 channel.close()
                 return
             if case['misdirected_h2'] and not first:
@@ -561,4 +584,6 @@ with LOCK:
         result['network'] = NETWORK
     if CONFIG['observe_idle_shutdown']:
         result['idle_shutdown'] = IDLE_RESULT
+    if H1_FALLBACK:
+        result['http1_fallback'] = H1_FALLBACK
     print(json.dumps(result))
