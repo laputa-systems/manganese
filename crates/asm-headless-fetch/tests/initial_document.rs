@@ -110,6 +110,21 @@ fn gzip_document_is_decoded_at_the_navigation_boundary() {
 }
 
 #[test]
+fn zstd_document_after_a_skippable_frame_is_delivered() {
+    let encoded = b"\x50\x2a\x4d\x18\x03\x00\x00\x00xyz\x28\xb5\x2f\xfd\x04\x58\xb9\x01\x00<!doctype html><title>decoded</title><p>body marker</p>\x99\xac\x5d\x10";
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: zstd\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", encoded.len()).into_bytes();
+    response.extend_from_slice(encoded);
+    let mut relay = spawn_relay(RelayMode::Capture { response });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "http://localhost/zstd");
+    let response = completion(&service, &target).outcome.unwrap();
+    assert_eq!(response.body, b"<!doctype html><title>decoded</title><p>body marker</p>");
+    finish(&mut probe, "inspect");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn gzip_document_is_decoded_after_http2_data_frames() {
     let gzip = [31,139,8,0,0,0,0,0,0,3,179,81,76,201,79,46,169,44,72,85,200,40,201,205,177,179,41,176,75,73,77,206,79,73,77,81,72,175,202,44,80,0,74,150,230,166,230,149,216,232,23,216,1,0,24,80,50,127,43,0,0,0];
     let headers = [0x88, 0x0f, 0x0b, 4, b'g', b'z', b'i', b'p'];
