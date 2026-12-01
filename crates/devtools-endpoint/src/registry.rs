@@ -1,4 +1,7 @@
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 /// Where the endpoint gets the random identifiers a browser generates: its UUID, its default
 /// browser context and the targets it creates.
@@ -33,15 +36,18 @@ pub struct Target {
     activity: u64,
     closed: smol::channel::Receiver<()>,
     close: smol::channel::Sender<()>,
+    pub(crate) attachments: Arc<AtomicUsize>,
 }
 
 impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
-        Self { id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed }
+        Self { id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed,
+            attachments: Arc::new(AtomicUsize::new(0)) }
     }
 
     pub(crate) fn closed(&self) -> smol::channel::Receiver<()> { self.closed.clone() }
+    pub(crate) fn is_attached(&self) -> bool { self.attachments.load(Ordering::SeqCst) != 0 }
 
     /// Marks the target as last used at `activity`; larger values are more recent.
     pub fn used_at(mut self, activity: u64) -> Self {
@@ -81,6 +87,10 @@ impl Registry {
         &self.context_id
     }
 
+    pub(crate) fn session_id(&mut self) -> String {
+        self.ids.target_id()
+    }
+
     pub fn get(&self, id: &str) -> Option<&Target> {
         self.targets.iter().find(|target| target.id == id)
     }
@@ -99,7 +109,11 @@ impl Registry {
 
     pub fn create(&mut self, url: &str) -> Target {
         self.clock += 1;
-        let mut target = Target::new(&self.ids.target_id(), TargetKind::Page, "", url);
+        let id = (0..1024).find_map(|_| {
+            let id = self.ids.target_id();
+            self.get(&id).is_none().then_some(id)
+        }).expect("the identifier source provides unique target ids");
+        let mut target = Target::new(&id, TargetKind::Page, "", url);
         target.activity = self.clock;
         self.targets.push(target.clone());
         target

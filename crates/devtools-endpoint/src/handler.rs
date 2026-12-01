@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use smol::channel::Receiver;
@@ -66,6 +67,13 @@ const MAX_PENDING_EVENTS: usize = 1024;
 /// the connection, which drains the queue in publication order.
 pub(crate) struct SessionSink {
     network_enabled: AtomicBool,
+    active: AtomicBool,
+    session_id: Option<String>,
+    attachment_count: Option<Arc<AtomicUsize>>,
+    queue: Arc<SessionQueue>,
+}
+
+struct SessionQueue {
     overflowed: AtomicBool,
     pending: Mutex<VecDeque<Vec<u8>>>,
     wake: Sender<()>,
@@ -73,6 +81,51 @@ pub(crate) struct SessionSink {
 
 impl SessionSink {
     pub(crate) fn push(&self, event: &[u8]) -> bool {
+        let event = match &self.session_id {
+            Some(id) => crate::cdp::scoped(event, id),
+            None => event.to_vec(),
+        };
+        let mut pending = self.queue.pending.lock().expect("no code panics while holding a session queue");
+        if !self.active.load(Ordering::SeqCst) { return false; }
+        let accepted = pending.len() < MAX_PENDING_EVENTS;
+        if accepted { pending.push_back(event); }
+        drop(pending);
+        self.queue.wake(accepted);
+        accepted
+    }
+
+    pub(crate) fn detach(&self) -> bool {
+        let _pending = self.queue.pending.lock().expect("no code panics while holding a session queue");
+        let active = self.active.swap(false, Ordering::SeqCst);
+        if active && let Some(count) = &self.attachment_count {
+            count.fetch_sub(1, Ordering::SeqCst);
+        }
+        active
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn take_pending(&self) -> Vec<Vec<u8>> {
+        self.queue.pending.lock().expect("no code panics while holding a session queue").drain(..).collect()
+    }
+
+    pub(crate) fn has_overflowed(&self) -> bool {
+        self.queue.overflowed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn enable_network(&self) {
+        self.network_enabled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for SessionSink {
+    fn drop(&mut self) { self.detach(); }
+}
+
+impl SessionQueue {
+    fn push(&self, event: &[u8]) -> bool {
         let accepted = {
             let mut pending = self.pending.lock().expect("no code panics while holding a session queue");
             let accepted = pending.len() < MAX_PENDING_EVENTS;
@@ -81,24 +134,15 @@ impl SessionSink {
             }
             accepted
         };
-        if !accepted {
-            self.overflowed.store(true, Ordering::SeqCst);
-        }
-        let _ = self.wake.try_send(());
+        self.wake(accepted);
         accepted
     }
 
-    pub(crate) fn take_pending(&self) -> Vec<Vec<u8>> {
-        self.pending.lock().expect("no code panics while holding a session queue").drain(..).collect()
+    fn wake(&self, accepted: bool) {
+        if !accepted { self.overflowed.store(true, Ordering::SeqCst); }
+        let _ = self.wake.try_send(());
     }
 
-    pub(crate) fn has_overflowed(&self) -> bool {
-        self.overflowed.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn enable_network(&self) {
-        self.network_enabled.store(true, Ordering::SeqCst);
-    }
 }
 
 pub struct Handler {
@@ -146,12 +190,53 @@ impl Handler {
         let (wake, waking) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network_enabled: AtomicBool::new(false),
-            overflowed: AtomicBool::new(false),
-            pending: Mutex::new(VecDeque::new()),
-            wake,
+            active: AtomicBool::new(true),
+            session_id: None,
+            attachment_count: None,
+            queue: Arc::new(SessionQueue { overflowed: AtomicBool::new(false), pending: Mutex::new(VecDeque::new()), wake }),
         });
         self.sessions.lock().expect("no code panics while holding the session registry").push((session, Arc::downgrade(&sink)));
         (sink, waking)
+    }
+
+    pub(crate) fn attach(&self, root: &Arc<SessionSink>, target: &str) -> Option<(String, Arc<SessionSink>, String)> {
+        let mut registry = self.registry();
+        let count = Arc::clone(&registry.get(target)?.attachments);
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        let id = (0..1024).find_map(|_| {
+            let id = registry.session_id();
+            let exists = sessions.iter().any(|(_, sink)| sink.upgrade().is_some_and(|sink| sink.session_id.as_deref() == Some(&id)));
+            (!exists).then_some(id)
+        }).expect("the identifier source provides unique session ids");
+        count.fetch_add(1, Ordering::SeqCst);
+        let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
+        let sink = Arc::new(SessionSink {
+            network_enabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            session_id: Some(id.clone()), attachment_count: Some(count), queue: Arc::clone(&root.queue),
+        });
+        sessions.push((Session::Page(target.to_owned()), Arc::downgrade(&sink)));
+        Some((id, sink, info))
+    }
+
+    fn invalidate_target(&self, target: &str) {
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        for (session, sink) in sessions.iter() {
+            if session != &Session::Page(target.to_owned()) { continue; }
+            let Some(sink) = sink.upgrade() else { continue; };
+            if !sink.detach() { continue; }
+            if let Some(id) = &sink.session_id {
+                let detached = crate::cdp::scoped(br#"{"method":"Inspector.detached","params":{"reason":"Render process gone."}}"#, id);
+                sink.queue.push(&detached);
+                let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
+                crate::json::protocol_string(id, &mut event);
+                event.push_str(",\"targetId\":");
+                crate::json::protocol_string(target, &mut event);
+                event.push_str("}}");
+                sink.queue.push(event.as_bytes());
+            }
+        }
     }
 
     /// Publishes one CDP event to every open connection for `session` that enabled the `Network`
@@ -290,6 +375,7 @@ impl Handler {
         if !known {
             return json_response(404, None, &concat(&[b"No such target id: ", target_id]));
         }
+        if !activate { self.invalidate_target(&id); }
         json_response(200, None, if activate { b"Target activated" } else { b"Target is closing" })
     }
 
@@ -342,13 +428,23 @@ impl Handler {
 
     /// Answers one DevTools message for `session`; the connection applies an enabled `Network` domain.
     pub fn handle_message(&self, session: &Session, message: &[u8]) -> Answer {
+        self.handle_scoped_message(session, message, false)
+    }
+
+    pub(crate) fn handle_scoped_message(&self, session: &Session, message: &[u8], attached: bool) -> Answer {
         let mut registry = self.registry();
         if let Session::Page(id) = session
             && registry.get(id).is_none()
         {
             return Answer { reply: Vec::new(), enabled_network: false };
         }
-        handle_message(message, &mut registry, &self.config.identity)
+        let closed = crate::cdp::close_target(message);
+        let answer = if attached { crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, true) }
+            else { handle_message(message, &mut registry, &self.config.identity) };
+        let removed = closed.filter(|id| registry.get(id).is_none());
+        drop(registry);
+        if let Some(target) = removed { self.invalidate_target(&target); }
+        answer
     }
 
     pub(crate) fn handle_navigation(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
@@ -359,7 +455,7 @@ impl Handler {
             if target.kind != TargetKind::Page { return None; }
             target.closed()
         };
-        match crate::cdp::navigation_request(message)? {
+        match crate::cdp::navigation_request(message, sink.session_id.is_some())? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok((id, url)) => {
                 let command = NavigationCommand { target_id: target_id.clone(), url, id, sink: Arc::downgrade(sink), answered: false, target_closed };
