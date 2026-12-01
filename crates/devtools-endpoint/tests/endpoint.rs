@@ -107,6 +107,8 @@ fn flattened_sessions_route_navigation_events_and_detach_per_connection() {
         sessions.push(session);
     }
     assert_ne!(sessions[0], sessions[1]);
+    send_command(&mut browser, &format!(r#"{{"id":30,"method":"Target.detachFromTarget","params":{{"targetId":"{target}"}}}}"#));
+    assert_eq!(next_message(&mut browser), r#"{"id":30,"error":{"code":-32000,"message":"Multiple sessions attached, specify id."}}"#);
     send_command(&mut other, &format!(r#"{{"id":4,"method":"Network.enable","sessionId":"{}"}}"#, sessions[0]));
     assert_eq!(next_message(&mut other), r#"{"id":4,"error":{"code":-32001,"message":"Session with given id not found."}}"#);
     send_command(&mut browser, &format!(r#"{{"id":5,"method":"Network.enable","sessionId":"{}"}}"#, sessions[0]));

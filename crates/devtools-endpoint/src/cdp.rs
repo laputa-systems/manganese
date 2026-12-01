@@ -298,6 +298,10 @@ pub(crate) fn attachment_error(id: i32, message: &str) -> Vec<u8> {
     Reply::error(Some(id), INVALID_PARAMS, message).serialize()
 }
 
+pub(crate) fn attachment_conflict(id: i32) -> Vec<u8> {
+    Reply::error(Some(id), -32000, "Multiple sessions attached, specify id.").serialize()
+}
+
 pub(crate) fn scoped(message: &[u8], session: &str) -> Vec<u8> {
     let Some(end) = message.iter().rposition(|byte| !byte.is_ascii_whitespace()) else { return message.to_vec(); };
     if message[end] != b'}' { return message.to_vec(); }

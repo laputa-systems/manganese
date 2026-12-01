@@ -318,20 +318,27 @@ impl Connection {
                             }
                             crate::cdp::AttachmentRequest::Detach { id, session, target } => {
                                 let target_requested = session.is_none();
-                                let session_id = session.or_else(|| websocket.attachments.iter().find(|(_, attachment)| Some(&attachment.target) == target.as_ref() && attachment.sink.is_active()).map(|(id, _)| id.clone())).unwrap_or_default();
-                                match websocket.attachments.remove(&session_id).filter(|attachment| attachment.sink.is_active()) {
-                                    Some(attachment) => {
-                                        attachment.sink.detach();
-                                        before.extend(root.take_pending());
-                                        let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
-                                        crate::json::protocol_string(&session_id, &mut event);
-                                        event.push_str(",\"targetId\":");
-                                        crate::json::protocol_string(&attachment.target, &mut event);
-                                        event.push_str("}}");
-                                        before.push(event.into_bytes());
-                                        reply = crate::cdp::attachment_reply(id, None);
-                                    }
-                                    None => reply = crate::cdp::attachment_error(id, if target_requested { "No session for given target id" } else { "No session with given id" }),
+                                let (session_id, conflict) = if let Some(session) = session {
+                                    (session, false)
+                                } else {
+                                    let mut matches = websocket.attachments.iter().filter(|(_, attachment)| Some(&attachment.target) == target.as_ref() && attachment.sink.is_active());
+                                    let found = matches.next().map(|(id, _)| id.clone()).unwrap_or_default();
+                                    (found, matches.next().is_some())
+                                };
+                                if conflict {
+                                    reply = crate::cdp::attachment_conflict(id);
+                                } else if let Some(attachment) = websocket.attachments.remove(&session_id).filter(|attachment| attachment.sink.is_active()) {
+                                    attachment.sink.detach();
+                                    before.extend(root.take_pending());
+                                    let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
+                                    crate::json::protocol_string(&session_id, &mut event);
+                                    event.push_str(",\"targetId\":");
+                                    crate::json::protocol_string(&attachment.target, &mut event);
+                                    event.push_str("}}");
+                                    before.push(event.into_bytes());
+                                    reply = crate::cdp::attachment_reply(id, None);
+                                } else {
+                                    reply = crate::cdp::attachment_error(id, if target_requested { "No session for given target id" } else { "No session with given id" });
                                 }
                             }
                         }
