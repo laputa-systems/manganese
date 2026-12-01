@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
     Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
-    Cdp, HttpsPost, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, spawn_relay, Versions,
+    Cdp, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_streamed_request_through_traced, spawn_relay, Versions,
 };
 use h2::decode_headers;
 use http1::client::SendError;
@@ -294,6 +294,81 @@ fn a_verified_buffered_post_replays_only_after_the_pinned_h2_signals() {
         }
         assert_eq!(relay.counter().active(), 0);
     }
+}
+
+fn streamed_post_head() -> http::Request<()> {
+    http::Request::post(asm_headless_fetch::HTTPS_URL)
+        .version(http::Version::HTTP_2)
+        .header("content-type", "application/octet-stream")
+        .body(())
+        .expect("a streamed POST head")
+}
+
+#[test]
+fn a_verified_h2_streamed_post_sends_the_frozen_browser_body() {
+    let body = include_bytes!("../data/wire/browser-h2-stream-upload.body");
+    let mut source = smol::io::Cursor::new(body.as_slice());
+    let mut origin = HttpsOrigin::new(OriginScript::H2ReadUpload(b"streamed".to_vec()));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let cdp = Cdp::enabled();
+    let log = NetLog::enabled();
+    let fetched = https_streamed_request_through_traced(
+        relay.address(), relay.counter().clone(),
+        HttpsStreamedRequest { head: streamed_post_head(), body: &mut source },
+        &fixture_tls(), &log, &cdp,
+    );
+    relay.stop_and_join();
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+    assert_eq!(fetched.outcome.expect("the H2 streamed POST completes"), b"streamed");
+    let observed = &relay.observations().h2;
+    assert_eq!(*observed.request_bodies.lock().expect("upload bodies lock"), [body.to_vec()]);
+    let headers = observed.headers.lock().expect("header lock");
+    let headers = headers.as_ref().expect("the relay observed HEADERS");
+    assert_eq!(headers.flags & 1, 0);
+    let decoded = decode_headers(&headers.payload, headers.flags).expect("streaming HEADERS decode");
+    assert!(decoded.iter().all(|(name, _)| name != "content-length"));
+    assert!(decoded.iter().any(|(name, value)| name == ":method" && value == "POST"));
+    assert!(decoded.iter().any(|(name, value)| name == "content-type" && value == "application/octet-stream"));
+    assert!(log.render().iter().any(|line| line.starts_with("HTTP2_SESSION_SEND_HEADERS|") && line.contains("fin=false")));
+    let events = cdp.render();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|line| line.contains(r#""type":"Fetch""#)));
+    assert!(events[2].contains("Network.loadingFinished"));
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_streamed_post_without_h2_alpn_does_not_read_or_send_the_body() {
+    struct Unread;
+    impl futures_io::AsyncRead for Unread {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            panic!("the body must not be read before H2 negotiation");
+        }
+    }
+
+    let mut origin = serving(b"unexpected HTTP/1 request", Closing::CloseNotify);
+    origin.alpn.clear();
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let cdp = Cdp::enabled();
+    let fetched = https_streamed_request_through_traced(
+        relay.address(), relay.counter().clone(),
+        HttpsStreamedRequest { head: streamed_post_head(), body: &mut Unread },
+        &fixture_tls(), &NetLog::disabled(), &cdp,
+    );
+    relay.stop_and_join();
+    assert_eq!(fetched.negotiated, Some(None));
+    assert_eq!(fetched.outcome.expect_err("H2 ALPN is required").net_error(), Some(-122));
+    assert!(!relay.observations().request_seen.load(Ordering::SeqCst));
+    let events = cdp.render();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|line| line.contains(r#""type":"Fetch""#)));
+    assert!(events[1].contains(r#""errorText":"net::ERR_ALPN_NEGOTIATION_FAILED""#));
+    assert_eq!(relay.counter().active(), 0);
 }
 
 #[test]
