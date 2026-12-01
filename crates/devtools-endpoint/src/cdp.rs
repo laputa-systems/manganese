@@ -66,10 +66,10 @@ impl Reply {
     }
 }
 
-pub(crate) fn navigation_request(message: &[u8]) -> Option<Result<(i32, String), Vec<u8>>> {
+pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Result<(i32, String), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != b"Page.navigate" || !command.session_id().is_empty() {
+    if command.method() != b"Page.navigate" || (!attached && !command.session_id().is_empty()) {
         return None;
     }
     let id = command.call_id().expect("a parsed command has an id");
@@ -118,7 +118,7 @@ fn string_field(values: &[Option<FieldValue>], index: usize) -> Option<&str> {
     }
 }
 
-fn target_info(target: &Target, context_id: &str) -> String {
+pub(crate) fn target_info(target: &Target, context_id: &str) -> String {
     let mut out = String::from("{\"targetId\":");
     protocol_string(&target.id, &mut out);
     out.push_str(",\"type\":");
@@ -127,7 +127,7 @@ fn target_info(target: &Target, context_id: &str) -> String {
     protocol_string(&target.title, &mut out);
     out.push_str(",\"url\":");
     protocol_string(&target.url, &mut out);
-    out.push_str(",\"attached\":false,\"canAccessOpener\":false,\"browserContextId\":");
+    out.push_str(if target.is_attached() { ",\"attached\":true,\"canAccessOpener\":false,\"browserContextId\":" } else { ",\"attached\":false,\"canAccessOpener\":false,\"browserContextId\":" });
     protocol_string(context_id, &mut out);
     out.push('}');
     out
@@ -206,6 +206,10 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
 
 /// Answers one DevTools message the way Chromium's browser endpoint does.
 pub fn handle_message(message: &[u8], registry: &mut Registry, identity: &Identity) -> Answer {
+    handle_scoped_message(message, registry, identity, false)
+}
+
+pub(crate) fn handle_scoped_message(message: &[u8], registry: &mut Registry, identity: &Identity, attached: bool) -> Answer {
     let answer = |reply: Reply| Answer { reply: reply.serialize(), enabled_network: false };
     let cbor = match to_cbor(message) {
         Ok(cbor) => cbor,
@@ -222,12 +226,89 @@ pub fn handle_message(message: &[u8], registry: &mut Registry, identity: &Identi
         }
     };
     let call_id = dispatchable.call_id().expect("a parsed command has an id");
-    if !dispatchable.session_id().is_empty() {
+    if !attached && !dispatchable.session_id().is_empty() {
         return answer(Reply::error(Some(call_id), SESSION_NOT_FOUND, "Session with given id not found."));
     }
     let method = String::from_utf8_lossy(dispatchable.method()).into_owned();
     let (reply, enabled_network) = run_command(call_id, &method, dispatchable.params(), registry, identity);
     Answer { reply: reply.serialize(), enabled_network }
+}
+
+pub(crate) fn session_id(message: &[u8]) -> Option<String> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.session_id().is_empty() { None } else { Some(String::from_utf8_lossy(command.session_id()).into_owned()) }
+}
+
+pub(crate) fn close_target(message: &[u8]) -> Option<String> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Target.closeTarget" { return None; }
+    let values = deserialize_params(command.params(), &target_id_field()).ok()?;
+    string_field(&values, 0).map(str::to_owned)
+}
+
+pub(crate) enum AttachmentRequest {
+    Attach { id: i32, target: String, flattened: bool },
+    Detach { id: i32, session: Option<String>, target: Option<String> },
+    Error(Vec<u8>),
+}
+
+pub(crate) fn attachment_request(message: &[u8]) -> Option<AttachmentRequest> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if !command.session_id().is_empty() { return None; }
+    let id = command.call_id()?;
+    let fields = match command.method() {
+        b"Target.attachToTarget" => [
+            Field { name: "targetId", kind: FieldKind::String, optional: false },
+            Field { name: "flatten", kind: FieldKind::Bool, optional: true },
+        ],
+        b"Target.detachFromTarget" => [
+            Field { name: "sessionId", kind: FieldKind::String, optional: true },
+            Field { name: "targetId", kind: FieldKind::String, optional: true },
+        ],
+        _ => return None,
+    };
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(AttachmentRequest::Error(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    if command.method() == b"Target.attachToTarget" {
+        Some(AttachmentRequest::Attach { id, target: string_field(&values, 0)?.to_owned(), flattened: values[1] == Some(FieldValue::Bool(true)) })
+    } else {
+        let session = string_field(&values, 0).map(str::to_owned);
+        let target = string_field(&values, 1).map(str::to_owned);
+        if session.is_none() && target.is_none() {
+            return Some(AttachmentRequest::Error(Reply::error(Some(id), INVALID_PARAMS, "Session id must be specified").serialize()));
+        }
+        Some(AttachmentRequest::Detach { id, session, target })
+    }
+}
+
+pub(crate) fn attachment_reply(id: i32, session: Option<&str>) -> Vec<u8> {
+    let body = match session {
+        Some(session) => { let mut out = String::from("{\"sessionId\":"); protocol_string(session, &mut out); out.push('}'); out },
+        None => "{}".into(),
+    };
+    Reply { call_id: Some(id), body: Ok(body) }.serialize()
+}
+
+pub(crate) fn attachment_error(id: i32, message: &str) -> Vec<u8> {
+    Reply::error(Some(id), INVALID_PARAMS, message).serialize()
+}
+
+pub(crate) fn scoped(message: &[u8], session: &str) -> Vec<u8> {
+    let Some(end) = message.iter().rposition(|byte| !byte.is_ascii_whitespace()) else { return message.to_vec(); };
+    if message[end] != b'}' { return message.to_vec(); }
+    let mut out = message[..end].to_vec();
+    out.extend_from_slice(b",\"sessionId\":");
+    let mut encoded = String::new();
+    protocol_string(session, &mut encoded);
+    out.extend_from_slice(encoded.as_bytes());
+    out.push(b'}');
+    out.extend_from_slice(&message[end + 1..]);
+    out
 }
 
 #[cfg(test)]

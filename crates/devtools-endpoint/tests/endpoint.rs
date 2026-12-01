@@ -65,10 +65,159 @@ fn body(response: &[u8]) -> &[u8] {
 
 fn masked_text(payload: &[u8]) -> Vec<u8> {
     let key = [1u8, 2, 3, 4];
-    let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+    let mut frame = vec![0x81];
+    if payload.len() < 126 { frame.push(0x80 | payload.len() as u8); }
+    else { frame.push(0x80 | 126); frame.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
     frame.extend_from_slice(&key);
     frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ key[index % 4]));
     frame
+}
+
+fn field(message: &str, name: &str) -> String {
+    let prefix = format!("\"{name}\":\"");
+    message.split(&prefix).nth(1).expect("field exists").split('"').next().unwrap().to_owned()
+}
+
+fn send_command(stream: &mut TcpStream, command: &str) {
+    stream.write_all(&masked_text(command.as_bytes())).unwrap();
+}
+
+fn next_message(stream: &mut TcpStream) -> String {
+    String::from_utf8(read_frame(stream).expect("a frame").1).expect("UTF-8")
+}
+
+#[test]
+fn flattened_sessions_route_navigation_events_and_detach_per_connection() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let path = format!("/devtools/browser/{}", launch::BROWSER_ID);
+    let mut browser = websocket(&endpoint, &path, "");
+    let mut other = websocket(&endpoint, &path, "");
+    send_command(&mut browser, r#"{"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let target = field(&next_message(&mut browser), "targetId");
+    let mut sessions = Vec::new();
+    for id in [2, 3] {
+        send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Target.attachToTarget","params":{{"targetId":"{target}","flatten":true}}}}"#));
+        let event = next_message(&mut browser);
+        assert!(event.contains(r#""method":"Target.attachedToTarget""#));
+        assert!(event.contains(r#""attached":true"#));
+        let session = field(&event, "sessionId");
+        assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+        sessions.push(session);
+    }
+    assert_ne!(sessions[0], sessions[1]);
+    send_command(&mut other, &format!(r#"{{"id":4,"method":"Network.enable","sessionId":"{}"}}"#, sessions[0]));
+    assert_eq!(next_message(&mut other), r#"{"id":4,"error":{"code":-32001,"message":"Session with given id not found."}}"#);
+    send_command(&mut browser, &format!(r#"{{"id":5,"method":"Network.enable","sessionId":"{}"}}"#, sessions[0]));
+    assert_eq!(next_message(&mut browser), format!(r#"{{"id":5,"result":{{}},"sessionId":"{}"}}"#, sessions[0]));
+    assert_eq!(endpoint.publish(&Session::Page(target.clone()), EVENT), 1);
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), sessions[0]);
+    send_command(&mut browser, &format!(r#"{{"id":6,"method":"Page.navigate","params":{{"url":"https://example.test/"}},"sessionId":"{}"}}"#, sessions[0]));
+    let navigation = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_secs(2)).await; None })).unwrap_or_else(|| panic!("missing navigation; reply {:?}", read_frame(&mut browser)));
+    assert_eq!(navigation.target_id(), target);
+    assert_eq!(navigation.url(), "https://example.test/");
+    assert!(navigation.respond(NavigationResult { frame_id: "frame".into(), loader_id: Some("loader".into()), error_text: None, is_download: false }));
+    assert_eq!(next_message(&mut browser), format!(r#"{{"id":6,"result":{{"frameId":"frame","loaderId":"loader","isDownload":false}},"sessionId":"{}"}}"#, sessions[0]));
+    send_command(&mut browser, &format!(r#"{{"id":60,"method":"Page.navigate","params":{{"url":"https://example.test/late"}},"sessionId":"{}"}}"#, sessions[0]));
+    let late = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_secs(2)).await; None })).expect("a flattened navigation request");
+    send_command(&mut browser, &format!(r#"{{"id":7,"method":"Target.detachFromTarget","params":{{"sessionId":"{}"}}}}"#, sessions[0]));
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), sessions[0]);
+    assert_eq!(next_message(&mut browser), r#"{"id":7,"result":{}}"#);
+    assert!(!late.respond(NavigationResult { frame_id: "late".into(), loader_id: None, error_text: None, is_download: false }));
+    send_command(&mut browser, &format!(r#"{{"id":8,"method":"Network.enable","sessionId":"{}"}}"#, sessions[0]));
+    assert_eq!(next_message(&mut browser), r#"{"id":8,"error":{"code":-32001,"message":"Session with given id not found."}}"#);
+    send_command(&mut browser, &format!(r#"{{"id":9,"method":"Target.detachFromTarget","params":{{"sessionId":"{}"}}}}"#, sessions[0]));
+    assert_eq!(next_message(&mut browser), r#"{"id":9,"error":{"code":-32602,"message":"No session with given id"}}"#);
+    send_command(&mut browser, &format!(r#"{{"id":10,"method":"Network.enable","sessionId":"{}"}}"#, sessions[1]));
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), sessions[1]);
+    assert_eq!(endpoint.publish(&Session::Page(target.clone()), EVENT), 1);
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), sessions[1]);
+    send_command(&mut browser, &format!(r#"{{"id":101,"method":"Page.navigate","params":{{}},"sessionId":"{}"}}"#, sessions[1]));
+    let invalid = next_message(&mut browser);
+    assert!(invalid.contains("Invalid parameters"));
+    assert_eq!(field(&invalid, "sessionId"), sessions[1]);
+    send_command(&mut browser, &format!(r#"{{"id":11,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
+    let inspector = next_message(&mut browser);
+    assert!(inspector.contains(r#""method":"Inspector.detached""#));
+    assert_eq!(field(&inspector, "sessionId"), sessions[1]);
+    assert!(next_message(&mut browser).contains(r#""method":"Target.detachedFromTarget""#));
+    assert_eq!(next_message(&mut browser), r#"{"id":11,"result":{"success":true}}"#);
+    send_command(&mut browser, &format!(r#"{{"id":12,"method":"Target.attachToTarget","params":{{"targetId":"{target}","flatten":true}}}}"#));
+    assert_eq!(next_message(&mut browser), r#"{"id":12,"error":{"code":-32602,"message":"No target with given id found"}}"#);
+}
+
+#[test]
+fn flattened_sessions_isolate_targets_and_close_across_connections() {
+    let endpoint = endpoint();
+    let path = format!("/devtools/browser/{}", launch::BROWSER_ID);
+    let mut first = websocket(&endpoint, &path, "");
+    let mut second = websocket(&endpoint, &path, "");
+    let mut pages = Vec::new();
+    for id in [1, 2] {
+        send_command(&mut first, &format!(r#"{{"id":{id},"method":"Target.createTarget","params":{{"url":"about:blank"}}}}"#));
+        pages.push(field(&next_message(&mut first), "targetId"));
+    }
+    let mut sessions = Vec::new();
+    for (stream, page) in [(&mut first, &pages[0]), (&mut second, &pages[1])] {
+        send_command(stream, &format!(r#"{{"id":3,"method":"Target.attachToTarget","params":{{"targetId":"{page}","flatten":true}}}}"#));
+        let session = field(&next_message(stream), "sessionId");
+        assert_eq!(field(&next_message(stream), "sessionId"), session);
+        send_command(stream, &format!(r#"{{"id":4,"method":"Network.enable","sessionId":"{session}"}}"#));
+        assert_eq!(field(&next_message(stream), "sessionId"), session);
+        sessions.push(session);
+    }
+    assert_eq!(endpoint.publish(&Session::Page(pages[0].clone()), EVENT), 1);
+    assert_eq!(field(&next_message(&mut first), "sessionId"), sessions[0]);
+    expect_no_frame(&mut second);
+    assert_eq!(endpoint.publish(&Session::Page(pages[1].clone()), EVENT), 1);
+    assert_eq!(field(&next_message(&mut second), "sessionId"), sessions[1]);
+    send_command(&mut first, &format!(r#"{{"id":5,"method":"Target.closeTarget","params":{{"targetId":"{}"}}}}"#, pages[1]));
+    assert_eq!(next_message(&mut first), r#"{"id":5,"result":{"success":true}}"#);
+    let event = next_message(&mut second);
+    assert!(event.contains(r#""method":"Inspector.detached""#));
+    assert_eq!(field(&event, "sessionId"), sessions[1]);
+    assert!(next_message(&mut second).contains(r#""method":"Target.detachedFromTarget""#));
+    assert_eq!(endpoint.publish(&Session::Page(pages[1].clone()), EVENT), 0);
+    send_command(&mut second, &format!(r#"{{"id":6,"method":"Network.enable","sessionId":"{}"}}"#, sessions[1]));
+    assert_eq!(next_message(&mut second), r#"{"id":6,"error":{"code":-32001,"message":"Session with given id not found."}}"#);
+}
+
+#[test]
+fn legacy_attachment_rejects_flattened_commands_and_detaches_by_target() {
+    let endpoint = endpoint();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    for (id, flatten) in [(1, ""), (5, r#", "flatten":false"#)] {
+        send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Target.attachToTarget","params":{{"targetId":"{}"{flatten}}}}}"#, launch::PAGE_ID));
+        let session = field(&next_message(&mut browser), "sessionId");
+        assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+        send_command(&mut browser, &format!(r#"{{"id":{},"method":"Network.enable","sessionId":"{session}"}}"#, id + 1));
+        assert_eq!(next_message(&mut browser), format!(r#"{{"id":{},"error":{{"code":-32001,"message":"Session with given id not found."}}}}"#, id + 1));
+        send_command(&mut browser, &format!(r#"{{"id":{},"method":"Target.detachFromTarget","params":{{}}}}"#, id + 2));
+        assert_eq!(next_message(&mut browser), format!(r#"{{"id":{},"error":{{"code":-32602,"message":"Session id must be specified"}}}}"#, id + 2));
+        send_command(&mut browser, &format!(r#"{{"id":{},"method":"Target.detachFromTarget","params":{{"targetId":"{}"}}}}"#, id + 3, launch::PAGE_ID));
+        assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+        assert_eq!(next_message(&mut browser), format!(r#"{{"id":{},"result":{{}}}}"#, id + 3));
+    }
+}
+
+#[test]
+fn socket_close_detaches_owned_sessions_and_updates_target_info() {
+    let endpoint = endpoint();
+    let path = format!("/devtools/browser/{}", launch::BROWSER_ID);
+    let mut owner = websocket(&endpoint, &path, "");
+    let mut observer = websocket(&endpoint, &path, "");
+    send_command(&mut owner, &format!(r#"{{"id":1,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    let session = field(&next_message(&mut owner), "sessionId");
+    assert_eq!(field(&next_message(&mut owner), "sessionId"), session);
+    send_command(&mut owner, &format!(r#"{{"id":2,"method":"Network.enable","sessionId":"{session}"}}"#));
+    assert_eq!(field(&next_message(&mut owner), "sessionId"), session);
+    owner.write_all(&[0x88, 0x80, 1, 2, 3, 4]).unwrap();
+    assert_eq!(read_frame(&mut owner).unwrap().0, 0x88);
+    drop(owner);
+    send_command(&mut observer, &format!(r#"{{"id":3,"method":"Target.getTargetInfo","params":{{"targetId":"{}"}}}}"#, launch::PAGE_ID));
+    assert!(next_message(&mut observer).contains(r#""attached":false"#));
+    assert_eq!(endpoint.publish(&Session::Page(launch::PAGE_ID.into()), EVENT), 0);
 }
 
 fn websocket(endpoint: &Endpoint, path: &str, extra: &str) -> TcpStream {
