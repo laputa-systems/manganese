@@ -3,6 +3,9 @@
 Profile fixtures are the SQLite databases of a frozen-browser profile (`make sqlite-anchor` captures
 one); crash images and WAL fixtures are written by the oracle itself through EXPORT, so every
 database byte in the corpus comes from Chromium.
+
+The regression inputs under `corpus/` are minimized differential cases found by seeds 77, 31415 and
+20261128; they are recorded like every other case so the seen lane exercises them on every run.
 """
 
 import os
@@ -475,15 +478,23 @@ def durability_fixture_cases(lane, rng, ask):
         yield f'mode-switch-{index}', script.open(first).dump().close().artifacts()
 
 
+def regression_cases(lane):
+    if lane != 'seen':
+        return
+    corpus = pathlib.Path(__file__).resolve().parent / 'corpus'
+    for name in ('rename-trigger', 'vacuum-error', 'step-error'):
+        yield f'regression-{name}', (corpus / f'regression-{name}.bin').read_bytes()
+
+
 def scenarios(lane, ask):
     rng = random.Random(SEEDS[lane])
     families = [profile_cases(lane, rng, ask), schema_cases(lane, rng, ask), expression_cases(lane, rng),
                 affinity_cases(lane, rng), statement_cases(lane, rng), api_cases(lane, rng),
-                durability_cases(lane, rng, ask)]
+                durability_cases(lane, rng, ask), regression_cases(lane)]
     for family in families:
         for name, script in family:
             if f'{lane}-{name}' not in EXCLUDED:
-                yield name, script.encode()
+                yield name, script if isinstance(script, bytes) else script.encode()
 
 
 def fuzz_script(rng):
