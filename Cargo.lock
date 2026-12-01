@@ -176,6 +176,8 @@ dependencies = [
  "profile-indexeddb",
  "profile-preferences",
  "serde_json_lenient",
+ "sqlite",
+ "url",
 ]
 
 [[package]]
