@@ -1083,6 +1083,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-cache"
+version = "0.1.0"
+dependencies = [
+ "http1",
+]
+
+[[package]]
 name = "http1"
 version = "0.1.0"
 dependencies = [
