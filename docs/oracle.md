@@ -188,7 +188,7 @@ SOCKS CONNECT and a peer that sends a fatal TLS `decode_error` alert on each att
 matches its emitted event order and parameters, the number of failing SOCKS or TLS attempts, and
 the terminal CDP error text. It releases the failed tunnel before Chromium's one permitted TLS
 retry and sends no HTTP request on either failure path. Reproduce these captures with
-`python3 -B oracle/harness/https/netlog.py --failures`.
+`make https-netlog-failures`.
 
 The CDP `Network` events (`tests/cdp.rs`) compare the same navigation with the frozen browser's own
 DevTools trace. The HTTPS sidecar records every `Network.*` message for the document request when the

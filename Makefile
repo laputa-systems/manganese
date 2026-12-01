@@ -342,6 +342,10 @@ https-fixture-witness:
 https-netlog:
 	python3 -B oracle/harness/https/netlog.py
 
+.PHONY: https-netlog-failures
+https-netlog-failures:
+	python3 -B oracle/harness/https/netlog_failures.py
+
 .PHONY: https-network
 https-network:
 	python3 -B oracle/harness/https/network.py

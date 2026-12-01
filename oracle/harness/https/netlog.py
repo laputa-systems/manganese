@@ -2,14 +2,13 @@
 
 The browser uses the shared SOCKS5 sidecar and writes its NetLog into Downloads. The request
 events are normalized like the http1 capture and stored in the assembly's data/netlog directory.
-Use --failures to capture the SOCKS rejection and the fatal TLS alert.
 """
 
-import argparse
 import json
 import pathlib
 import re
 import sys
+from tempfile import TemporaryDirectory
 
 root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / 'oracle/harness/https'))
@@ -96,22 +95,25 @@ def normalize(path, url):
     return [render_event(event, ordinal, counts) for event in events if event['source']['id'] in members]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument('--failures', action='store_true', help='capture the two failure cases')
-    args = parser.parse_args()
+def capture_verified() -> None:
     cases, policy, trust, moment = fixture.sample()
-    expected = {'verified': ('browser-https', 'OK')}
-    if args.failures:
-        expected = {
-            'socks_rejected': ('browser-socks-rejected', 'net::ERR_SOCKS_CONNECTION_FAILED'),
-            'tls_alert': ('browser-tls-alert', 'net::ERR_SSL_PROTOCOL_ERROR'),
-        }
-        verified = cases[0]
-        cases = [
-            dict(verified, name=failure, host=f"{failure.replace('_', '-')}.https.test", failure=failure)
-            for failure in expected
-        ]
+    capture(cases, policy, trust, moment, {'verified': ('browser-https', 'OK')})
+
+
+def capture_failures() -> None:
+    samples, policy, trust, moment = fixture.sample()
+    expected = {
+        'socks_rejected': ('browser-socks-rejected', 'net::ERR_SOCKS_CONNECTION_FAILED'),
+        'tls_alert': ('browser-tls-alert', 'net::ERR_SSL_PROTOCOL_ERROR'),
+    }
+    cases = [
+        dict(samples[0], name=failure, host=f"{failure.replace('_', '-')}.https.test", failure=failure)
+        for failure in expected
+    ]
+    capture(cases, policy, trust, moment, expected)
+
+
+def capture(cases, policy, trust, moment, expected: dict[str, tuple[str, str]]) -> None:
     result = fixture.run(cases, policy, trust, label='https-netlog', pinned_time=moment,
                          extra=(f'--log-net-log={NETLOG}',))
     run_dir = result['run_dir']
@@ -129,14 +131,15 @@ def main() -> None:
         if error != 'OK':
             header.append(f'# error {error}')
         output = OUT / f'{name}.netlog'
-        staged = output.with_name('.' + output.name)
-        try:
-            staged.write_text('\n'.join([*header, *lines]) + '\n')
+        with TemporaryDirectory(dir=OUT, prefix=f'.{name}.') as directory:
+            staged = pathlib.Path(directory) / output.name
+            staged.write_text('\n'.join([*header, *lines]) + '\n', encoding='utf-8')
             staged.replace(output)
-        finally:
-            staged.unlink(missing_ok=True)
-        print(f'{url}: {len(lines)} events, {error}')
+        if error == 'OK':
+            print(f'{url}: {len(lines)} events, {sum(event.startswith("SSL_") for event in lines)} SSL events')
+        else:
+            print(f'{url}: {len(lines)} events, {error}')
 
 
 if __name__ == '__main__':
-    main()
+    capture_verified()
