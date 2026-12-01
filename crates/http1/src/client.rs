@@ -58,6 +58,11 @@ impl PreparedRequest {
         self.wire.wire_bytes()
     }
 
+    /// Returns the value of a prepared header, matching its name case-insensitively.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.wire.headers.get(name)
+    }
+
     pub fn destination(&self) -> Destination {
         self.url.destination()
     }

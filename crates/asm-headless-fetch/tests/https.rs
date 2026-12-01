@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
     Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
-    https_fetch, https_fetch_through, spawn_relay, Versions,
+    Cdp, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, spawn_relay, Versions,
 };
 use h2::decode_headers;
 use http1::client::SendError;
@@ -270,4 +270,33 @@ fn the_h2_request_headers_carry_the_oracle_priority_and_field_order() {
     assert_eq!(names, [":method", ":authority", ":scheme", ":path", "user-agent", "accept"], "Chromium's request field order");
     assert_eq!(candidate, oracle, "the request header fields in wire order");
     assert_eq!(headers.payload, oracle_payload, "the encoded header block");
+}
+
+#[test]
+fn h2_navigation_sends_the_frozen_browser_headers_and_priority() {
+    let mut origin = HttpsOrigin::new(OriginScript::H2Respond { body: b"navigation".to_vec(), closing: Closing::CloseNotify });
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let fetched = https_navigate_through_traced(
+        relay.address(), relay.counter().clone(), "https://verified.https.test/", &fixture_tls(), &NetLog::disabled(), &Cdp::disabled(),
+    );
+    relay.stop_and_join();
+    assert_eq!(fetched.outcome.expect("the navigation completes"), b"navigation");
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+
+    let hex = include_str!("../data/wire/browser-h2-navigation.headers").trim();
+    let frame: Vec<u8> = (0..hex.len()).step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("a captured wire octet"))
+        .collect();
+    assert_eq!(frame[3], 1, "the capture holds a HEADERS frame");
+    let oracle_flags = frame[4];
+    let oracle_payload = &frame[9..];
+    let observations = relay.observations();
+    let headers = observations.h2.headers.lock().expect("headers lock").clone().expect("the client sent HEADERS");
+    assert_eq!(headers.flags, oracle_flags, "the HEADERS flags");
+    assert_eq!(&headers.payload[..5], &oracle_payload[..5], "the HEADERS priority payload");
+    let candidate = decode_headers(&headers.payload, headers.flags).expect("the candidate HEADERS block decodes");
+    let oracle = decode_headers(oracle_payload, oracle_flags).expect("the oracle HEADERS block decodes");
+    assert_eq!(candidate, oracle, "the navigation request fields in wire order");
+    assert_eq!(headers.payload, oracle_payload, "the encoded navigation header block");
 }
