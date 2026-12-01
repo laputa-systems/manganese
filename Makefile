@@ -378,6 +378,10 @@ https-h2-upload:
 https-h2-refused:
 	python3 -B oracle/harness/https/h2_refused.py
 
+.PHONY: https-h2-http1-required
+https-h2-http1-required:
+	python3 -B oracle/harness/https/h2_http1_required.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode

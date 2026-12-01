@@ -7,6 +7,7 @@ pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
+pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
 
 #[derive(Debug)]
 struct Request {
@@ -176,6 +177,7 @@ fn error_name(code: i32) -> &'static str {
         -217 => "ERR_CERT_KNOWN_INTERCEPTION_BLOCKED",
         ERR_HTTP2_PROTOCOL_ERROR => "ERR_HTTP2_PROTOCOL_ERROR",
         ERR_HTTP2_SERVER_REFUSED_STREAM => "ERR_HTTP2_SERVER_REFUSED_STREAM",
+        ERR_HTTP_1_1_REQUIRED => "ERR_HTTP_1_1_REQUIRED",
         _ => "ERR_FAILED",
     }
 }

@@ -36,6 +36,7 @@ const RSA_ROOT: &[u8] = include_bytes!("../data/rsa-root.der");
 const RSA_LEAF: &[u8] = include_bytes!("../data/rsa-leaf.der");
 const RSA_LEAF_KEY: &[u8] = include_bytes!("../data/rsa-leaf.key.der");
 const CHROMIUM_PROTOCOLS: [NextProto; 2] = [NextProto::Http2, NextProto::Http11];
+const HTTP1_ONLY: [NextProto; 1] = [NextProto::Http11];
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTENT_TYPE_HANDSHAKE: u8 = 22;
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -45,6 +46,7 @@ const H2_FRAME_DATA: u8 = 0x0;
 const H2_FRAME_RESET: u8 = 0x3;
 const H2_FRAME_GOAWAY: u8 = 0x7;
 const H2_REFUSED_STREAM: u32 = 7;
+const H2_HTTP_1_1_REQUIRED: u32 = 13;
 const MAX_H2_REFUSED_RETRIES: u8 = 2;
 const H2_FLAG_ACK: u8 = 0x1;
 const H2_FLAG_END_STREAM: u8 = 0x1;
@@ -787,7 +789,6 @@ impl FetchError {
 
 fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     const NO_ERROR: u32 = 0;
-    const HTTP_1_1_REQUIRED: u32 = 13;
 
     if let Some(transport) = error.transport() {
         return Some(match transport.kind() {
@@ -797,7 +798,8 @@ fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     }
 
     match (error.kind(), error.reason()) {
-        (h2_client::ErrorKind::StreamReset, Some(NO_ERROR | HTTP_1_1_REQUIRED)) => None,
+        (h2_client::ErrorKind::StreamReset, Some(NO_ERROR)) => None,
+        (h2_client::ErrorKind::StreamReset, Some(H2_HTTP_1_1_REQUIRED)) => Some(crate::cdp::ERR_HTTP_1_1_REQUIRED),
         (h2_client::ErrorKind::StreamReset, Some(H2_REFUSED_STREAM)) => Some(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM),
         (h2_client::ErrorKind::StreamReset, Some(_)) => Some(crate::cdp::ERR_HTTP2_PROTOCOL_ERROR),
         _ => None,
@@ -829,6 +831,7 @@ async fn dial_https(
     relay: SocketAddr,
     tls: &BrowserTls,
     destination: Destination,
+    protocols: &[NextProto],
     negotiated: &Cell<Option<Option<NextProto>>>,
     log: &NetLog,
 ) -> Result<Dialed, HttpsDialError> {
@@ -846,7 +849,7 @@ async fn dial_https(
             }
         };
         crate::netlog::tls_handshake_begin(log, attempt);
-        match tls.connect(tunnel, destination.host(), &CHROMIUM_PROTOCOLS).await {
+        match tls.connect(tunnel, destination.host(), protocols).await {
             Ok(stream) => {
                 crate::netlog::tls_handshake_complete(log, attempt);
                 break stream;
@@ -1021,12 +1024,17 @@ fn https_request_through(
         let spawn = move |future: Pin<Box<dyn Future<Output = ()>>>| {
             handles.borrow_mut().push(exec.spawn(future));
         };
+        let close_attempt = || {
+            tasks.borrow_mut().clear();
+            retained.release();
+        };
         let outcome = async {
             cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url);
             crate::netlog::proxy_resolution(log, relay);
             let mut misdirection = Misdirection::Retry;
+            let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
             loop {
-                let dialed = match dial_https(&egress, &retained, relay, tls, request.destination(), &negotiated, log).await {
+                let dialed = match dial_https(&egress, &retained, relay, tls, request.destination(), protocols, &negotiated, log).await {
                     Ok(dialed) => dialed,
                     Err(error) => {
                         let error = FetchError::from(error);
@@ -1046,8 +1054,7 @@ fn https_request_through(
                                 log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
                                 log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST", &[]);
                                 misdirection = Misdirection::Accept;
-                                tasks.borrow_mut().clear();
-                                retained.release();
+                                close_attempt();
                                 continue;
                             }
                             Err(error) => {
@@ -1092,7 +1099,7 @@ fn https_request_through(
                         spawn(Box::pin(async move {
                             let _ = connection.await;
                         }));
-                        let (request, priority) = match kind {
+                        let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
                             HttpsRequest::Navigation => (
                                 h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
@@ -1128,6 +1135,14 @@ fn https_request_through(
                         };
                         let (mut response, stream_id) = match open.await {
                             Ok(opened) => opened,
+                            Err(error) if request.body().is_empty()
+                                && error.kind() == h2_client::ErrorKind::StreamReset
+                                && error.reason() == Some(H2_HTTP_1_1_REQUIRED) =>
+                            {
+                                protocols = &HTTP1_ONLY;
+                                close_attempt();
+                                continue;
+                            }
                             Err(error) => {
                                 let error = FetchError::Http2(error);
                                 cdp.loading_failed(&fetch_error_text(&error), false);
@@ -1158,8 +1173,7 @@ fn https_request_through(
             }
         }
         .await;
-        retained.release();
-        tasks.borrow_mut().clear();
+        close_attempt();
         outcome
     }));
     HttpsFetch { outcome, negotiated: negotiated.get() }
@@ -1230,7 +1244,7 @@ pub fn cancel_https_traced(phase: Phase, cdp: &Cdp) -> HttpsCancellation {
             let mut response = match client::send(
                 &request,
                 |destination| async move {
-                    match dial_https(egress, retained, address, tls, destination, negotiated, &NetLog::disabled()).await {
+                    match dial_https(egress, retained, address, tls, destination, &CHROMIUM_PROTOCOLS, negotiated, &NetLog::disabled()).await {
                         Ok(Dialed::Http1(connected)) => Ok(connected),
                         Ok(Dialed::Http2(_)) => Err(HttpsDialError::ProtocolChanged),
                         Err(error) => Err(error),
@@ -1334,7 +1348,7 @@ pub fn cancel_h2() -> H2Cancellation {
             handles.borrow_mut().push(exec.spawn(future));
         };
         let fetch = async {
-            let Ok(Dialed::Http2(stream)) = dial_https(&egress, &retained, address, &tls, request.destination(), &negotiated, &NetLog::disabled()).await else {
+            let Ok(Dialed::Http2(stream)) = dial_https(&egress, &retained, address, &tls, request.destination(), &CHROMIUM_PROTOCOLS, &negotiated, &NetLog::disabled()).await else {
                 return "failed";
             };
             let Ok((mut client, connection)) = h2_client::connect(stream).await else {
