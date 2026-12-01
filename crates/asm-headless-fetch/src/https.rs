@@ -31,6 +31,9 @@ const LEAF: &[u8] = include_bytes!("../data/leaf.der");
 const EXPIRED: &[u8] = include_bytes!("../data/expired.der");
 const UNTRUSTED: &[u8] = include_bytes!("../data/untrusted.der");
 const LEAF_KEY: &[u8] = include_bytes!("../data/leaf.key.der");
+const RSA_ROOT: &[u8] = include_bytes!("../data/rsa-root.der");
+const RSA_LEAF: &[u8] = include_bytes!("../data/rsa-leaf.der");
+const RSA_LEAF_KEY: &[u8] = include_bytes!("../data/rsa-leaf.key.der");
 const CHROMIUM_PROTOCOLS: [NextProto; 2] = [NextProto::Http2, NextProto::Http11];
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTENT_TYPE_HANDSHAKE: u8 = 22;
@@ -50,6 +53,33 @@ pub enum Presented {
     Verified,
     Expired,
     Untrusted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Credential {
+    Rsa,
+    Ec,
+}
+
+#[derive(Debug)]
+struct ForceSuite(u16);
+
+impl rustls::server::CipherSuiteSelector for ForceSuite {
+    fn select_tls12_cipher_suite(
+        &self,
+        _client: &mut dyn Iterator<Item = &'static rustls::Tls12CipherSuite>,
+        server: &[&'static rustls::Tls12CipherSuite],
+    ) -> Option<&'static rustls::Tls12CipherSuite> {
+        server.iter().copied().find(|suite| suite.common.suite.0 == self.0)
+    }
+
+    fn select_tls13_cipher_suite(
+        &self,
+        _client: &mut dyn Iterator<Item = &'static rustls::Tls13CipherSuite>,
+        server: &[&'static rustls::Tls13CipherSuite],
+    ) -> Option<&'static rustls::Tls13CipherSuite> {
+        server.iter().copied().find(|suite| suite.common.suite.0 == self.0)
+    }
 }
 
 impl Presented {
@@ -103,6 +133,8 @@ pub struct H2Headers {
 #[derive(Debug)]
 pub struct HttpsOrigin {
     pub presented: Presented,
+    pub credential: Credential,
+    pub forced_suite: Option<u16>,
     pub alpn: Vec<Vec<u8>>,
     pub max_fragment_size: Option<usize>,
     pub segment: Option<usize>,
@@ -112,7 +144,16 @@ pub struct HttpsOrigin {
 
 impl HttpsOrigin {
     pub fn new(script: OriginScript) -> Self {
-        Self { presented: Presented::Verified, alpn: vec![b"http/1.1".to_vec()], max_fragment_size: None, segment: None, versions: Versions::Tls13AndTls12, script }
+        Self {
+            presented: Presented::Verified,
+            credential: Credential::Ec,
+            forced_suite: None,
+            alpn: vec![b"http/1.1".to_vec()],
+            max_fragment_size: None,
+            segment: None,
+            versions: Versions::Tls13AndTls12,
+            script,
+        }
     }
 
     fn config(&self) -> Arc<ServerConfig> {
@@ -121,8 +162,12 @@ impl HttpsOrigin {
             provider.tls13_cipher_suites = Default::default();
         }
         let provider = Arc::new(provider);
-        let key = provider.key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(LEAF_KEY.to_vec()))).expect("the fixture key loads");
-        let identity = Identity::from_cert_chain(vec![CertificateDer::from(self.presented.der().to_vec())]).expect("a fixture chain");
+        let (certificate, key) = match self.credential {
+            Credential::Rsa => (RSA_LEAF, RSA_LEAF_KEY),
+            Credential::Ec => (self.presented.der(), LEAF_KEY),
+        };
+        let key = provider.key_provider.load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()))).expect("the fixture key loads");
+        let identity = Identity::from_cert_chain(vec![CertificateDer::from(certificate.to_vec())]).expect("a fixture chain");
         let credentials = Credentials::new_unchecked(Arc::new(identity), key);
         let mut config = ServerConfig::builder(provider)
             .with_no_client_auth()
@@ -130,6 +175,9 @@ impl HttpsOrigin {
             .expect("the fixture origin configuration");
         config.alpn_protocols = self.alpn.iter().map(|protocol| ApplicationProtocol::from(protocol.clone())).collect();
         config.max_fragment_size = self.max_fragment_size;
+        if let Some(suite) = self.forced_suite {
+            config.cipher_suite_selector = Box::leak(Box::new(ForceSuite(suite)));
+        }
         Arc::new(config)
     }
 }
@@ -139,6 +187,7 @@ pub struct TlsObservations {
     pub client_hello: Mutex<Vec<u8>>,
     pub server_name: Mutex<Option<String>>,
     pub alpn: Mutex<Option<Vec<u8>>>,
+    pub negotiated_suite: Mutex<Option<u16>>,
     pub client_alert: Mutex<Option<AlertDescription>>,
     pub client_close_notify: AtomicBool,
     pub client_bytes_after_response: AtomicUsize,
@@ -225,6 +274,7 @@ impl Origin<'_> {
             if !self.conn.is_handshaking() {
                 *self.tls.server_name.lock().expect("server name lock") = self.conn.side().server_name().map(|name| name.as_ref().to_owned());
                 *self.tls.alpn.lock().expect("alpn lock") = self.conn.alpn_protocol().map(|protocol| protocol.as_ref().to_vec());
+                *self.tls.negotiated_suite.lock().expect("suite lock") = self.conn.negotiated_cipher_suite().map(|suite| suite.suite().0);
                 if self.plaintext.windows(4).any(|window| window == b"\r\n\r\n") {
                     return Some(std::mem::take(&mut self.plaintext));
                 }
@@ -259,6 +309,7 @@ impl Origin<'_> {
         }
         *self.tls.server_name.lock().expect("server name lock") = self.conn.side().server_name().map(|name| name.as_ref().to_owned());
         *self.tls.alpn.lock().expect("alpn lock") = self.conn.alpn_protocol().map(|protocol| protocol.as_ref().to_vec());
+        *self.tls.negotiated_suite.lock().expect("suite lock") = self.conn.negotiated_cipher_suite().map(|suite| suite.suite().0);
         true
     }
 
@@ -566,6 +617,10 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
 
 pub fn fixture_tls() -> BrowserTls {
     BrowserTls::new(CertificatePolicy::new(vec![TrustEntry { kind: TrustKind::Anchor, der: ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }]))
+}
+
+pub fn rsa_fixture_tls() -> BrowserTls {
+    BrowserTls::new(CertificatePolicy::new(vec![TrustEntry { kind: TrustKind::Anchor, der: RSA_ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }]))
 }
 
 #[derive(Debug)]

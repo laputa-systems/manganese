@@ -1,8 +1,12 @@
 import base64
 import json
+import pathlib
+import shutil
+import socket
 import socketserver
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -19,6 +23,7 @@ CONNECTS = {case['name']: [] for case in CONFIG['cases']}
 CLIENTHELLOS = {}
 H2FRAMES = {}
 H2SERVER = {}
+FORCED = {case['name']: [] for case in CONFIG['cases']}
 LOCK = threading.Lock()
 
 
@@ -35,6 +40,85 @@ def context(case):
     tls.load_cert_chain(f"/fixture/{case['chain']}", f"/fixture/{case['key']}")
     return tls
 
+
+def split_chain(path, name):
+    blocks = [block + '-----END CERTIFICATE-----\n' for block in path.read_text().split('-----END CERTIFICATE-----')[:-1]]
+    leaf = pathlib.Path(f'/tmp/{name}.leaf.pem')
+    leaf.write_text(blocks[0])
+    chain = pathlib.Path(f'/tmp/{name}.chain.pem')
+    chain.write_text(''.join(blocks[1:]))
+    return leaf, chain
+
+
+def forced_server(case):
+    """An OpenSSL s_server that can select one advertised suite, on a free loopback port."""
+    force = case['force']
+    probe = socket.socket()
+    probe.bind(('127.0.0.1', 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    leaf, chain = split_chain(pathlib.Path(f"/fixture/{case['chain']}"), f"{case['name']}-{port}")
+    command = ['openssl', 's_server', '-accept', f'127.0.0.1:{port}', '-cert', str(leaf),
+               '-key', f"/fixture/{case['key']}", '-www', '-naccept', '1', '-alpn', 'http/1.1', '-state']
+    if chain.read_text():
+        command += ['-cert_chain', str(chain)]
+    if force['version'] == 'tls1.3':
+        command += ['-tls1_3', '-ciphersuites', force['cipher']]
+    else:
+        command += ['-tls1_2', '-cipher', force['cipher'] + ':@SECLEVEL=0']
+    return port, subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def bridge(left, right):
+    def pump(source, destination):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                destination.sendall(data)
+        except OSError:
+            pass
+        try:
+            destination.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+    thread = threading.Thread(target=pump, args=(left, right), daemon=True)
+    thread.start()
+    pump(right, left)
+    thread.join(timeout=5)
+
+
+def serve_forced(case, client):
+    if shutil.which('openssl') is None:
+        raise RuntimeError('openssl s_server is not installed in the sidecar image')
+    port, server = forced_server(case)
+    upstream = None
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                upstream = socket.create_connection(('127.0.0.1', port), timeout=5)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        client.settimeout(30)
+        upstream.settimeout(30)
+        bridge(client, upstream)
+    finally:
+        if upstream is not None:
+            upstream.close()
+        try:
+            _, error = server.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            _, error = server.communicate()
+        lines = [line for line in error.decode('utf-8', 'replace').splitlines()
+                 if 'error' in line.lower() or 'alert' in line.lower() or 'SSL_accept' in line]
+        with LOCK:
+            FORCED[case['name']].append({'exit': server.returncode, 'events': lines[-8:]})
 
 class Channel:
     def __init__(self, case, request, deadline):
@@ -226,6 +310,13 @@ class Socks(socketserver.BaseRequestHandler):
             self.request.sendall(reply)
             with LOCK:
                 CONNECTS[case['name']].append({'host': host, 'port': port, 'reply': reply.hex()})
+            if case.get('force'):
+                try:
+                    serve_forced(case, self.request)
+                except Exception as error:
+                    with LOCK:
+                        FORCED[case['name']].append({'error': f'{type(error).__name__}: {error}'})
+                return
             if CONFIG.get('capture_clienthello'):
                 channel = Channel(case, self.request, deadline)
                 channel.handshake()
@@ -290,6 +381,7 @@ def observe(client, page, url):
         elif request_id in requests and method == 'Network.responseReceived':
             details = params['response'].get('securityDetails', {})
             results['ct'] = details.get('certificateTransparencyCompliance')
+            results['security'] = {name: details.get(name) for name in ('protocol', 'cipher', 'keyExchange')}
         elif request_id in requests and method == 'Network.loadingFinished':
             results['error'] = 'OK'
             chain = client.send('Network.getCertificate', {'origin': url.rstrip('/')}, session=page)
@@ -332,4 +424,4 @@ finally:
 with LOCK:
     print(json.dumps({'observed': observed, 'handshakes': HANDSHAKES, 'connects': CONNECTS,
                       'clienthellos': CLIENTHELLOS, 'http2': H2FRAMES, 'http2_server': H2SERVER,
-                      'socks_bind': f"{SOCKS['host']}:{SOCKS['port']}"}))
+                      'forced': FORCED, 'socks_bind': f"{SOCKS['host']}:{SOCKS['port']}"}))
