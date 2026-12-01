@@ -8,7 +8,6 @@ publish = false
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }
-h2 = { package = "laputa-h2-futures-lite", path = "../../vendor/smolith/crates/laputa-h2-futures-lite" }
 http = "1.5.0"
 http1 = { path = "../http1" }
 h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
@@ -18,3 +17,6 @@ futures-io = "0.3.34"
 tls-client = { path = "../tls-client" }
 rustls = { git = "https://github.com/laputa-systems/rustls", rev = "eb334f849514ada44b0e4bed5a8bf7589d4c841b", default-features = false, features = ["std"] }
 rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "f3c7cf66238870d2f856a5954325839aac1ad6b8" }
+
+[dev-dependencies]
+h2 = { package = "laputa-h2-futures-lite", path = "../../vendor/smolith/crates/laputa-h2-futures-lite" }
