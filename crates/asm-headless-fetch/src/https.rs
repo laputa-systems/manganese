@@ -114,6 +114,8 @@ pub enum OriginScript {
     StallResponse { request_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallBody { partial: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
     H2Respond { body: Vec<u8>, closing: Closing },
+    /// Ends the response stream and keeps the origin socket open for the client's shutdown.
+    H2Idle(Vec<u8>),
     H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
 }
 
@@ -402,10 +404,7 @@ impl Origin<'_> {
                     observations.timed_out.store(true, Ordering::SeqCst);
                     return;
                 }
-                Err(_) => {
-                    observations.peer_closed.store(true, Ordering::SeqCst);
-                    return;
-                }
+                Err(_) => return,
             }
         }
     }
@@ -517,7 +516,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         server.input.read(&mut bytes).expect("the ClientHello fits the input buffer");
     }
     match &origin.script {
-        OriginScript::H2Respond { .. } | OriginScript::H2Stall { .. } => {
+        OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. } => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -552,7 +551,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             let _ = observed.try_send(());
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
-        OriginScript::H2Respond { .. } | OriginScript::H2Stall { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
+        OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -595,14 +594,16 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     hpack_header(&mut headers, 31, b"text/plain");
     wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream, &headers));
     match &origin.script {
-        OriginScript::H2Respond { body, closing } => {
+        OriginScript::H2Respond { body, .. } | OriginScript::H2Idle(body) => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, stream, body));
             server.write(&wire).expect("the HTTP/2 origin writes its response");
-            if *closing == Closing::CloseNotify {
-                server.close_notify().expect("the HTTP/2 origin sends close_notify");
+            if let OriginScript::H2Respond { closing, .. } = &origin.script {
+                if *closing == Closing::CloseNotify {
+                    server.close_notify().expect("the HTTP/2 origin sends close_notify");
+                }
+                observations.server_closed.store(true, Ordering::SeqCst);
+                let _ = server.stream.shutdown(std::net::Shutdown::Write);
             }
-            observations.server_closed.store(true, Ordering::SeqCst);
-            let _ = server.stream.shutdown(std::net::Shutdown::Write);
             server.observe_client_frames(observations);
         }
         OriginScript::H2Stall { body, request_seen, release, observed } => {

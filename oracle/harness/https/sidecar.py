@@ -13,6 +13,7 @@ import time
 
 sys.path.insert(0, '/launch')
 from cdp import Cdp
+from probe import readiness, shutdown
 
 CONFIG = json.loads(sys.argv[1])
 CASES = {case['host']: case for case in CONFIG['cases']}
@@ -23,6 +24,11 @@ CONNECTS = {case['name']: [] for case in CONFIG['cases']}
 CLIENTHELLOS = {}
 H2FRAMES = {}
 H2SERVER = {}
+IDLE_READY = threading.Event()
+IDLE_SHUTDOWN = threading.Event()
+IDLE_DONE = threading.Event()
+IDLE_RESULT = {}
+IDLE_PING = b'mng-idle'
 FORCED = {case['name']: [] for case in CONFIG['cases']}
 NETWORK = {}
 LOCK = threading.Lock()
@@ -123,6 +129,10 @@ def serve_forced(case, client):
         with LOCK:
             FORCED[case['name']].append({'exit': server.returncode, 'events': lines[-8:]})
 
+class PeerEof(ConnectionError):
+    """The peer closed the TCP stream without resetting it."""
+
+
 class Channel:
     def __init__(self, case, request, deadline):
         self.incoming = ssl.MemoryBIO()
@@ -144,7 +154,7 @@ class Channel:
         self.request.settimeout(remaining)
         chunk = self.request.recv(65536)
         if not chunk:
-            raise ConnectionError('closed')
+            raise PeerEof('closed')
         self.incoming.write(chunk)
         return chunk
 
@@ -234,6 +244,30 @@ def h2_exchange(channel, name):
             data.extend(chunk)
         return True
 
+    def observe_idle(offset):
+        channel.send(h2_frame(6, 0, 0, IDLE_PING))
+        frames = []
+        closed = False
+        try:
+            while fill(offset + 9):
+                size = int.from_bytes(data[offset:offset + 3], 'big')
+                end = offset + 9 + size
+                if not fill(end):
+                    break
+                kind, flags = data[offset + 3:offset + 5]
+                frames.append(kind)
+                if kind == 6 and flags == 1 and data[offset + 9:end] == IDLE_PING:
+                    IDLE_READY.set()
+                offset = end
+            closed = len(data) == offset
+        except PeerEof:
+            closed = len(data) == offset
+        finally:
+            with LOCK:
+                IDLE_RESULT.update({'frames': frames, 'closed': closed, 'ping_ack': IDLE_READY.is_set(),
+                                    'during_shutdown': IDLE_SHUTDOWN.is_set()})
+            IDLE_DONE.set()
+
     if not fill(24):
         return
     channel.send(h2_frame(4, 0, 0, b''))
@@ -249,13 +283,19 @@ def h2_exchange(channel, name):
         if kind == 4 and not flags & 1:
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
-            block = b'\x88\x00\x0econtent-length\x010\x00\x0ccontent-type\x09text/html'
-            channel.send(h2_frame(1, 4, stream, block))
-            channel.send(h2_frame(0, 1, stream, b''))
+            body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
+            content_length = str(len(body)).encode('ascii')
+            block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
+                     + b'\x00\x0ccontent-type\x09text/html')
+            head, end = h2_frame(1, 4, stream, block), h2_frame(0, 1, stream, body)
+            channel.send(head)
+            channel.send(end)
             with LOCK:
-                H2SERVER[name] = {'stream': stream, 'frames': [h2_frame(1, 4, stream, block).hex(),
-                                                               h2_frame(0, 1, stream, b'').hex()]}
+                H2SERVER[name] = {'stream': stream, 'frames': [head.hex(), end.hex()]}
             offset += 9 + length
+            if CONFIG['observe_idle_shutdown']:
+                observe_idle(offset)
+                return
             channel.deadline = time.monotonic() + 2
             for _ in range(4):
                 try:
@@ -446,7 +486,17 @@ try:
         observed[case['name']] = {'started': int(time.time()), **observe(client, page, f"https://{case['host']}{case['path']}", events)}
         if events is not None:
             NETWORK[case['name']] = events
-        client.send('Target.closeTarget', {'targetId': client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']})
+        if CONFIG['observe_idle_shutdown']:
+            if not IDLE_READY.wait(timeout=5):
+                raise RuntimeError('browser did not answer the H2 PING on the completed connection')
+            endpoint = readiness()['version']['webSocketDebuggerUrl']
+            IDLE_SHUTDOWN.set()
+            if not shutdown(endpoint)['ok']:
+                raise RuntimeError('browser shutdown failed')
+            if not IDLE_DONE.wait(timeout=5):
+                raise RuntimeError('H2 idle connection did not close during browser shutdown')
+        else:
+            client.send('Target.closeTarget', {'targetId': client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']})
 finally:
     server.shutdown()
     server.server_close()
@@ -457,4 +507,6 @@ with LOCK:
               'forced': FORCED, 'socks_bind': f"{SOCKS['host']}:{SOCKS['port']}"}
     if CONFIG.get('capture_network'):
         result['network'] = NETWORK
+    if CONFIG['observe_idle_shutdown']:
+        result['idle_shutdown'] = IDLE_RESULT
     print(json.dumps(result))

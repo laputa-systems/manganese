@@ -169,6 +169,24 @@ fn an_origin_that_selects_h2_is_served_by_the_http2_client() {
 }
 
 #[test]
+fn a_completed_h2_exchange_closes_the_idle_socket_without_goaway() {
+    let body = b"idle after this response".to_vec();
+    let mut origin = HttpsOrigin::new(OriginScript::H2Idle(body.clone()));
+    origin.alpn = vec![b"h2".to_vec()];
+    let (fetched, relay) = fetch_from(origin);
+
+    assert_eq!(fetched.outcome.expect("the H2 response completes"), body);
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+    let details = relay.observations();
+    assert!(details.peer_closed.load(Ordering::SeqCst), "the peer sees EOF");
+    assert!(!details.server_closed.load(Ordering::SeqCst), "the relay left the socket open");
+    assert!(!details.timed_out.load(Ordering::SeqCst));
+    assert_eq!(*details.h2.reset.lock().expect("reset lock"), None);
+    assert_eq!(*details.h2.goaway.lock().expect("goaway lock"), None);
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
 fn fragmented_records_and_segments_reassemble() {
     let body: Vec<u8> = (0..20_000u32).map(|index| (index % 251) as u8).collect();
     let mut origin = serving(&body, Closing::CloseNotify);

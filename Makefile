@@ -358,6 +358,10 @@ https-h2-navigation:
 https-misdirected-h2:
 	python3 -B oracle/harness/https/misdirected_h2.py
 
+.PHONY: https-h2-idle
+https-h2-idle:
+	python3 -B oracle/harness/https/h2_idle.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode
