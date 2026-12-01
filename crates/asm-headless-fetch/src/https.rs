@@ -746,7 +746,7 @@ async fn dial_https(
     let stream = match tls.connect(tunnel, destination.host(), &CHROMIUM_PROTOCOLS).await {
         Ok(stream) => stream,
         Err(error) => {
-            crate::netlog::tls_handshake_complete(log);
+            crate::netlog::tls_handshake_failed(log);
             return Err(HttpsDialError::Tls(error));
         }
     };

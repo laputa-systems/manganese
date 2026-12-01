@@ -203,6 +203,12 @@ pub(crate) fn tls_handshake_begin(log: &NetLog) {
     log.begin(SourceType::Socket, 1, "SSL_CONNECT");
 }
 
+pub(crate) fn tls_handshake_failed(log: &NetLog) {
+    log.end(SourceType::Socket, 1, "SSL_CONNECT");
+    log.end(SourceType::SslConnectJob, 1, "SSL_CONNECT_JOB_CONNECT");
+    log.end(SourceType::SslConnectJob, 1, "CONNECT_JOB");
+}
+
 pub(crate) fn tls_handshake_complete(log: &NetLog) {
     log.end(SourceType::Socket, 1, "SSL_CONNECT");
     log.event(SourceType::SslConnectJob, 1, "CONNECT_JOB_SET_SOCKET", &[]);
