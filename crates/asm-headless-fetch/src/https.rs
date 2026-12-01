@@ -798,6 +798,10 @@ pub enum FetchError {
 /// A streamed request could not negotiate H2 or deliver its body.
 #[derive(Debug)]
 pub enum StreamingUploadFailure {
+    /// The request target is not a canonical absolute HTTPS URL.
+    InvalidTarget,
+    /// The caller declared a fixed length for a body delimited by EOF.
+    ContentLength,
     /// The tunnel did not negotiate H2.
     Alpn,
     /// Reading the caller's upload source failed.
@@ -809,6 +813,8 @@ pub enum StreamingUploadFailure {
 impl std::fmt::Display for StreamingUploadFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::InvalidTarget => f.write_str("a streamed request requires a canonical HTTPS URL"),
+            Self::ContentLength => f.write_str("the streamed request body length is determined by EOF"),
             Self::Alpn => f.write_str("a streamed request requires H2 ALPN"),
             Self::Read(error) => write!(f, "reading the streamed request body failed: {error}"),
             Self::Send(error) => write!(f, "sending the streamed request body failed: {error}"),
@@ -819,7 +825,7 @@ impl std::fmt::Display for StreamingUploadFailure {
 impl std::error::Error for StreamingUploadFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Alpn => None,
+            Self::InvalidTarget | Self::ContentLength | Self::Alpn => None,
             Self::Read(error) => Some(error),
             Self::Send(error) => Some(error),
         }
@@ -857,7 +863,7 @@ impl FetchError {
             FetchError::Http1(SendError::Transport(_)) => None,
             FetchError::Http2(error) => h2_net_error(error),
             FetchError::StreamedUpload(StreamingUploadFailure::Alpn) => Some(crate::cdp::ERR_ALPN_NEGOTIATION_FAILED),
-            FetchError::StreamedUpload(StreamingUploadFailure::Read(_)) => None,
+            FetchError::StreamedUpload(StreamingUploadFailure::InvalidTarget | StreamingUploadFailure::ContentLength | StreamingUploadFailure::Read(_)) => None,
             FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Stream(error))) => h2_net_error(error),
             FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed)) => {
                 Some(http1::net_error::NetError::ConnectionClosed.code() as i32)
@@ -1096,12 +1102,17 @@ pub struct HttpsStreamedRequest<'a> {
     pub body: &'a mut (dyn futures_io::AsyncRead + Unpin),
 }
 
+impl std::fmt::Debug for HttpsStreamedRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsStreamedRequest").field("method", self.head.method()).finish_non_exhaustive()
+    }
+}
+
 /// Sends a streamed request through SOCKS and verified TLS with H2 ALPN.
 ///
 /// The reader is consumed once. A streaming request creates one CDP Fetch lifecycle.
 ///
-/// # Panics
-/// If the request URI is not a canonical HTTPS URL or the head declares a Content-Length.
+/// Invalid targets and heads with Content-Length fail before any tunnel is opened.
 pub fn https_streamed_request_through_traced(
     relay: SocketAddr,
     counter: Arc<ConnectionCounter>,
@@ -1110,9 +1121,21 @@ pub fn https_streamed_request_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    let url = streamed.head.uri().to_string();
-    assert!(url.starts_with("https://"), "a streaming HTTPS request requires an HTTPS URL");
-    assert!(!streamed.head.headers().contains_key(http::header::CONTENT_LENGTH), "the body length is determined by EOF");
+    let uri = streamed.head.uri();
+    let url = uri.to_string();
+    let validation = if uri.scheme_str() != Some("https")
+        || uri.authority().is_some_and(|authority| authority.as_str().contains('@'))
+        || RequestUrl::parse(&url).is_err()
+    {
+        Err(StreamingUploadFailure::InvalidTarget)
+    } else if streamed.head.headers().contains_key(http::header::CONTENT_LENGTH) {
+        Err(StreamingUploadFailure::ContentLength)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = validation {
+        return HttpsFetch { outcome: Err(FetchError::StreamedUpload(error)), negotiated: None };
+    }
     https_request_through(relay, counter, &url, tls, log, cdp, HttpsRequest::Streamed(streamed))
 }
 

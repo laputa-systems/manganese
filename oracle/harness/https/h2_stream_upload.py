@@ -14,7 +14,7 @@ PATH = '/witness'
 LOG = 'h2-stream-upload-netlog.json'
 
 
-def main():
+def main() -> None:
     cases, policy, trust, moment = fixture.sample()
     cases[0].update(path=PATH, stream_chunks=CHUNKS, h2_response=[(1, 4, HEAD.hex()), (0, 1, BODY.hex())])
     result = fixture.run(cases, policy, trust, label='https-h2-stream-upload', pinned_time=moment,

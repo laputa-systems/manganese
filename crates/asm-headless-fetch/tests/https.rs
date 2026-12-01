@@ -305,6 +305,34 @@ fn streamed_post_head() -> http::Request<()> {
 }
 
 #[test]
+fn invalid_streamed_posts_are_rejected_before_dialing() {
+    use asm_headless_fetch::StreamingUploadFailure;
+
+    let mut relative = streamed_post_head();
+    *relative.uri_mut() = "/upload".parse().expect("a relative request target");
+    let mut fixed_length = streamed_post_head();
+    fixed_length.headers_mut().insert(http::header::CONTENT_LENGTH, "0".parse().expect("a header value"));
+    for (head, invalid_target) in [(relative, true), (fixed_length, false)] {
+        let mut source = smol::io::Cursor::new(b"upload".as_slice());
+        let mut relay = spawn_relay(RelayMode::Https(serving(b"", Closing::CloseNotify)));
+        let fetch = https_streamed_request_through_traced(
+            relay.address(), relay.counter().clone(),
+            HttpsStreamedRequest { head, body: &mut source },
+            &fixture_tls(), &NetLog::disabled(), &Cdp::disabled(),
+        );
+        assert_eq!(fetch.negotiated, None);
+        assert!(match fetch.outcome {
+            Err(FetchError::StreamedUpload(StreamingUploadFailure::InvalidTarget)) => invalid_target,
+            Err(FetchError::StreamedUpload(StreamingUploadFailure::ContentLength)) => !invalid_target,
+            _ => false,
+        });
+        assert_eq!(source.position(), 0);
+        relay.stop_and_join();
+        assert!(!relay.observations().handshake.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
 fn a_verified_h2_streamed_post_sends_the_frozen_browser_body() {
     let body = include_bytes!("../data/wire/browser-h2-stream-upload.body");
     let mut source = smol::io::Cursor::new(body.as_slice());
