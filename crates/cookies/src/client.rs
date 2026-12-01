@@ -24,7 +24,7 @@ impl CookieJar {
 
     /// Opens the profile directory that holds `Cookies` at a fixed time in Windows-epoch microseconds.
     pub fn open_at(directory: &Path, now: i64, config: StoreConfig) -> Option<Self> {
-        let store = PersistentStore::at(directory, config, false)?;
+        let store = PersistentStore::at(directory, config)?;
         let mut jar = Jar::new(store, now);
         jar.reopen();
         Some(Self { jar })
@@ -46,6 +46,7 @@ impl CookieJar {
     }
 
     /// The `Cookie` request header for `url` in a first-party request, without a partition key.
+    /// Returns an empty header when `url` is not a valid URL.
     pub fn cookie_header(&mut self, url: &str) -> String {
         self.header(url, false, None)
     }

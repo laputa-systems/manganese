@@ -25,15 +25,22 @@ impl PersistentStore {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&directory).ok()?;
-        Self::at(&directory, StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix())), true)
+        Self::scratch_at(&directory, StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix())))
     }
 
-    pub fn at(directory: &Path, config: StoreConfig, owned: bool) -> Option<Self> {
+    pub fn at(directory: &Path, config: StoreConfig) -> Option<Self> {
+        Self::open_at(directory, config, false)
+    }
+
+    fn scratch_at(directory: &Path, config: StoreConfig) -> Option<Self> {
+        Self::open_at(directory, config, true)
+    }
+
+    fn open_at(directory: &Path, config: StoreConfig, owned: bool) -> Option<Self> {
         fs::create_dir_all(directory).ok()?;
         let store = CookieStore::open(&database(directory), config).ok()?;
         Some(Self { directory: directory.to_path_buf(), store: Some(store), owned })
     }
-
     pub fn add(&mut self, cookie: &CanonicalCookie) {
         if let Some(store) = self.store.as_mut() {
             let _ = store.add(cookie);

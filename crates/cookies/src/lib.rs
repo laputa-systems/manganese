@@ -1,4 +1,4 @@
-//! Chromium canonical cookie and CookieMonster semantics behind the MGB1 peer protocol.
+//! Chromium canonical cookie and CookieMonster semantics: the MGB1 peer protocol and an HTTP client jar.
 
 mod client;
 mod cookie;
