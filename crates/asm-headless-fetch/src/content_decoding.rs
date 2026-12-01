@@ -2,7 +2,7 @@ use std::io::Read;
 
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc};
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-use ruzstd::decoding::errors::FrameDecoderError;
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -144,6 +144,13 @@ async fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, ()> {
         decoder.set_max_window_size(1 << 23);
         match decoder.init(&mut source) {
             Ok(_) => {}
+            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                let at = source.position() as usize;
+                if length as usize > input.len() - at { return Ok(output); }
+                source.set_position((at + length as usize) as u64);
+                smol::future::yield_now().await;
+                continue;
+            }
             Err(error) => return if truncated_zstd(&error) { Ok(output) } else { Err(()) },
         }
         while !decoder.is_finished() {
@@ -235,6 +242,45 @@ mod tests {
         assert_eq!(run(b"gzip, unknown", GZIP).unwrap(), GZIP);
         assert_eq!(run(b"identity", GZIP).unwrap(), GZIP);
         assert_eq!(smol::block_on(decode(BodyMode::Raw, 200, &[(b"content-encoding", b"gzip")], GZIP.to_vec())).unwrap(), GZIP);
+    }
+
+    #[test]
+    fn a_started_decode_can_be_dropped_before_completion() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let input = zlib_stored(&vec![b'x'; 65535]);
+        let headers = [(b"content-encoding".as_slice(), b"deflate".as_slice())];
+        let mut future = Box::pin(decode(BodyMode::Document, 200, &headers, input));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+        drop(future);
+    }
+
+    #[test]
+    fn zstd_truncated_compressed_block_returns_the_observed_empty_body() {
+        let compressed = b"\x28\xb5\x2f\xfd\x04\x58\xed\x01\x00\x24\x03\x3c\x21\x64\x6f\x63\x74\x79\x70\x65\x20\x68\x74\x6d\x6c\x3e\x3c\x74\x69\x74\x6c\x65\x3e\x64\x65\x63\x6f\x64\x65\x64\x3c\x2f\x3c\x70\x3e\x62\x6f\x64\x79\x20\x6d\x61\x72\x6b\x65\x72\x20\x3c\x2f\x70\x3e\x02\x00\xd1\xee\x85\xd7\x05\x9b\x79\x7a\x82\x2f\xe2";
+        for length in [40, 60, 69] {
+            assert_eq!(run(b"zstd", &compressed[..length]).unwrap(), b"");
+        }
+    }
+
+    #[test]
+    fn zstd_truncated_second_block_keeps_the_first_block() {
+        let compressed = b"\x28\xb5\x2f\xfd\x04\x58\xd4\x01\x00\xe4\x02\x3c\x21\x64\x6f\x63\x74\x79\x70\x65\x20\x68\x74\x6d\x6c\x3e\x3c\x74\x69\x74\x6c\x65\x3e\x64\x65\x63\x6f\x64\x65\x64\x3c\x2f\x3c\x70\x3e\x62\x6f\x64\x79\x20\x6d\x61\x72\x6b\x65\x72\x20\x02\x00\xc9\xff\x2f\xb9\x2e\xd8\xcc\x03\x6d\x00\x00\x28\x20\x3c\x2f\x70\x3e\x01\x00\xa4\xa9\x39\x10\x02\x7f\xa8\x8e\x63";
+        let mut expected = b"<!doctype html><title>decoded</title><p>".to_vec();
+        expected.extend_from_slice(&b"body marker ".repeat(20000));
+        expected.extend_from_slice(b"</p>");
+        for length in [68, 75] {
+            assert_eq!(run(b"zstd", &compressed[..length]).unwrap(), &expected[..131072]);
+        }
+    }
+
+    #[test]
+    fn zstd_skippable_frames_preserve_following_document() {
+        let skip = b"\x50\x2a\x4d\x18\x03\x00\x00\x00xyz";
+        assert_eq!(run(b"zstd", &[skip.as_slice(), ZSTD].concat()).unwrap(), HTML);
+        assert_eq!(run(b"zstd", &[ZSTD, skip].concat()).unwrap(), HTML);
+        assert_eq!(run(b"zstd", &skip[..skip.len()-1]).unwrap(), b"");
     }
 
     #[test]
