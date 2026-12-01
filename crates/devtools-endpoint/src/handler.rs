@@ -1,8 +1,17 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use smol::channel::Receiver;
+use smol::channel::Sender;
+
+use crate::cdp::Answer;
 use crate::cdp::Identity;
 use crate::cdp::handle_message;
 use crate::json::Json;
@@ -48,10 +57,53 @@ pub enum Route {
     Later,
 }
 
+/// How many events one connection may fall behind before it is closed for not reading them.
+const MAX_PENDING_EVENTS: usize = 1024;
+
+/// The events one open WebSocket connection has not written yet. Publishing appends here and wakes
+/// the connection, which drains the queue in publication order.
+pub(crate) struct SessionSink {
+    network_enabled: AtomicBool,
+    overflowed: AtomicBool,
+    pending: Mutex<VecDeque<Vec<u8>>>,
+    wake: Sender<()>,
+}
+
+impl SessionSink {
+    fn push(&self, event: &str) -> bool {
+        let accepted = {
+            let mut pending = self.pending.lock().expect("no code panics while holding a session queue");
+            let accepted = pending.len() < MAX_PENDING_EVENTS;
+            if accepted {
+                pending.push_back(event.as_bytes().to_vec());
+            }
+            accepted
+        };
+        if !accepted {
+            self.overflowed.store(true, Ordering::SeqCst);
+        }
+        let _ = self.wake.try_send(());
+        accepted
+    }
+
+    pub(crate) fn take_pending(&self) -> Vec<Vec<u8>> {
+        self.pending.lock().expect("no code panics while holding a session queue").drain(..).collect()
+    }
+
+    pub(crate) fn has_overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn enable_network(&self) {
+        self.network_enabled.store(true, Ordering::SeqCst);
+    }
+}
+
 pub struct Handler {
     config: Config,
     registry: Mutex<Registry>,
     address: SocketAddr,
+    sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
 }
 
 fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
@@ -74,11 +126,43 @@ fn concat(parts: &[&[u8]]) -> Vec<u8> {
 
 impl Handler {
     pub fn new(config: Config, registry: Registry, address: SocketAddr) -> Self {
-        Self { config, registry: Mutex::new(registry), address }
+        Self { config, registry: Mutex::new(registry), address, sessions: Mutex::new(Vec::new()) }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().expect("no code panics while holding the registry")
+    }
+
+    /// Registers one open WebSocket connection, returning the sink its session publishes to and the
+    /// wake channel the connection waits on.
+    pub(crate) fn open_session(&self, session: Session) -> (Arc<SessionSink>, Receiver<()>) {
+        let (wake, waking) = smol::channel::bounded(1);
+        let sink = Arc::new(SessionSink {
+            network_enabled: AtomicBool::new(false),
+            overflowed: AtomicBool::new(false),
+            pending: Mutex::new(VecDeque::new()),
+            wake,
+        });
+        self.sessions.lock().expect("no code panics while holding the session registry").push((session, Arc::downgrade(&sink)));
+        (sink, waking)
+    }
+
+    /// Publishes one CDP event to every open connection for `session` that enabled the `Network`
+    /// domain, in publication order, and returns how many connections queued it. A session that has
+    /// not enabled `Network`, or has no open connection, drops the event as Chromium does.
+    pub fn publish(&self, session: &Session, event: &str) -> usize {
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        let mut delivered = 0;
+        for (attached, sink) in sessions.iter() {
+            let Some(sink) = sink.upgrade() else {
+                continue;
+            };
+            if attached == session && sink.network_enabled.load(Ordering::SeqCst) && sink.push(event) {
+                delivered += 1;
+            }
+        }
+        delivered
     }
 
     pub fn is_safe_to_serve(&self, request: &Request) -> bool {
@@ -249,12 +333,13 @@ impl Handler {
         }
     }
 
-    pub fn handle_message(&self, session: &Session, message: &[u8]) -> Vec<u8> {
+    /// Answers one DevTools message for `session`; the connection applies an enabled `Network` domain.
+    pub fn handle_message(&self, session: &Session, message: &[u8]) -> Answer {
         let mut registry = self.registry();
         if let Session::Page(id) = session
             && registry.get(id).is_none()
         {
-            return Vec::new();
+            return Answer { reply: Vec::new(), enabled_network: false };
         }
         handle_message(message, &mut registry, &self.config.identity)
     }
@@ -282,6 +367,19 @@ mod tests {
         let bytes = response.serialize();
         let split = bytes.windows(4).position(|window| window == b"\r\n\r\n").expect("a header block") + 4;
         String::from_utf8(bytes[split..].to_vec()).expect("text")
+    }
+
+    #[test]
+    fn a_connection_that_stops_reading_its_events_stops_being_queued_for() {
+        let handler = handler();
+        let page = Session::Page("T1".into());
+        let (sink, _wake) = handler.open_session(page.clone());
+        sink.enable_network();
+        for _ in 0..MAX_PENDING_EVENTS {
+            assert_eq!(handler.publish(&page, "{}"), 1);
+        }
+        assert_eq!(handler.publish(&page, "{}"), 0, "a full queue accepts no more events");
+        assert!(sink.has_overflowed());
     }
 
     #[test]

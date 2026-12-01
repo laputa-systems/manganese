@@ -26,6 +26,14 @@ pub struct Identity {
     pub js_version: String,
 }
 
+/// Chromium's answer to one DevTools command.
+#[derive(Debug)]
+pub struct Answer {
+    pub reply: Vec<u8>,
+    /// Whether the command enabled the `Network` domain, whose events the session then receives.
+    pub enabled_network: bool,
+}
+
 struct Reply {
     call_id: Option<i32>,
     body: Result<String, (i32, String, Option<String>)>,
@@ -94,8 +102,13 @@ fn with_params(call_id: i32, params: Option<&[u8]>, fields: &[Field], run: impl 
     }
 }
 
-fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity) -> Reply {
-    match method {
+fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity) -> (Reply, bool) {
+    let reply = match method {
+        "Network.enable" => {
+            let reply = with_params(call_id, params, &[], |_| Ok("{}".to_owned()));
+            let enabled = matches!(reply.body, Ok(_));
+            return (reply, enabled);
+        }
         "Runtime.runIfWaitingForDebugger" => Reply { call_id: Some(call_id), body: Ok("{}".to_owned()) },
         "Browser.getVersion" => {
             let mut out = String::from("{\"protocolVersion\":");
@@ -146,32 +159,34 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
             Ok(out)
         }),
         _ => Reply::error(Some(call_id), METHOD_NOT_FOUND, format!("'{method}' wasn't found")),
-    }
+    };
+    (reply, false)
 }
 
-/// Answers one DevTools message with the JSON reply Chromium would send.
-pub fn handle_message(message: &[u8], registry: &mut Registry, identity: &Identity) -> Vec<u8> {
+/// Answers one DevTools message the way Chromium's browser endpoint does.
+pub fn handle_message(message: &[u8], registry: &mut Registry, identity: &Identity) -> Answer {
+    let answer = |reply: Reply| Answer { reply: reply.serialize(), enabled_network: false };
     let cbor = match to_cbor(message) {
         Ok(cbor) => cbor,
-        Err(status) => return Reply::error(None, PARSE_ERROR, status.describe()).serialize(),
+        Err(status) => return answer(Reply::error(None, PARSE_ERROR, status.describe())),
     };
     let dispatchable = match Dispatchable::parse(&cbor) {
         Ok(dispatchable) => dispatchable,
         Err((call_id, status)) => {
-            let reply = if status.error.is_message_error() {
+            return answer(if status.error.is_message_error() {
                 Reply::error(call_id, INVALID_REQUEST, status.error.message())
             } else {
                 Reply::error(call_id, PARSE_ERROR, status.describe())
-            };
-            return reply.serialize();
+            });
         }
     };
     let call_id = dispatchable.call_id().expect("a parsed command has an id");
     if !dispatchable.session_id().is_empty() {
-        return Reply::error(Some(call_id), SESSION_NOT_FOUND, "Session with given id not found.").serialize();
+        return answer(Reply::error(Some(call_id), SESSION_NOT_FOUND, "Session with given id not found."));
     }
     let method = String::from_utf8_lossy(dispatchable.method()).into_owned();
-    run_command(call_id, &method, dispatchable.params(), registry, identity).serialize()
+    let (reply, enabled_network) = run_command(call_id, &method, dispatchable.params(), registry, identity);
+    Answer { reply: reply.serialize(), enabled_network }
 }
 
 #[cfg(test)]
@@ -192,7 +207,21 @@ mod tests {
 
     fn ask(message: &str) -> String {
         let mut registry = Registry::new(Box::new(SequenceIds::new()), Some("b".into()), vec![Target::new("T1", TargetKind::Page, "about:blank", "about:blank")]);
-        String::from_utf8(handle_message(message.as_bytes(), &mut registry, &identity())).expect("JSON is UTF-8")
+        String::from_utf8(handle_message(message.as_bytes(), &mut registry, &identity()).reply).expect("JSON is UTF-8")
+    }
+
+    #[test]
+    fn network_enable_is_an_empty_result_that_enables_the_domain() {
+        let answer = handle_message(br#"{"id":3,"method":"Network.enable"}"#, &mut registry(), &identity());
+        assert_eq!(String::from_utf8(answer.reply).expect("JSON is UTF-8"), r#"{"id":3,"result":{}}"#);
+        assert!(answer.enabled_network);
+        let refused = handle_message(br#"{"id":5,"method":"Network.enable","params":5}"#, &mut registry(), &identity());
+        assert!(String::from_utf8(refused.reply).expect("JSON is UTF-8").contains(r#""error""#));
+        assert!(!refused.enabled_network, "a refused enable delivers no events");
+    }
+
+    fn registry() -> Registry {
+        Registry::new(Box::new(SequenceIds::new()), Some("b".into()), vec![Target::new("T1", TargetKind::Page, "about:blank", "about:blank")])
     }
 
     #[test]
