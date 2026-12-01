@@ -228,6 +228,19 @@ websocket-record:
 websocket-anchor:
 	PYTHONPATH=oracle/harness/websocket python3 -B oracle/harness/websocket/anchor.py
 
+.PHONY: cookies-harness
+cookies-harness:
+	mkdir -p .work/tmp/cookies
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane -e TMPDIR=/lane/.work/tmp/cookies "$$tag" python3 -B /lane/oracle/harness/cookies/build.py
+
+.PHONY: cookies-record
+cookies-record:
+	PYTHONPATH=oracle/harness/cookies python3 -B oracle/harness/cookies/record.py
+
+.PHONY: cookies-anchor
+cookies-anchor:
+	PYTHONPATH=oracle/harness/cookies python3 -B oracle/harness/cookies/anchor.py
+
 .PHONY: media-demux-harness
 media-demux-harness:
 	mkdir -p .work/tmp/media-demux

@@ -134,6 +134,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "asm-cookies"
+version = "0.1.0"
+dependencies = [
+ "cookies",
+ "futures-io",
+ "h12tiny-core",
+ "http1",
+ "laputa-smol",
+ "manganese-url",
+ "profile-cookies",
+ "socks-egress",
+]
+
+[[package]]
 name = "asm-headless-fetch"
 version = "0.1.0"
 dependencies = [
@@ -439,6 +453,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "cookies"
+version = "0.1.0"
+dependencies = [
+ "manganese-url",
+ "profile-cookies",
+ "url",
+]
 
 [[package]]
 name = "core-foundation-sys"
