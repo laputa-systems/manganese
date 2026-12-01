@@ -766,6 +766,10 @@ impl Recv {
             debug_assert!(_res.is_ok());
         }
 
+        let data_bytes = (frame::HEADER_LEN + frame.payload().len()) as u64;
+        let bytes = &mut stream.received_frame_bytes.data_headers_and_payloads;
+        *bytes = bytes.saturating_add(data_bytes);
+
         // An empty DATA frame without END_STREAM has no effect on the HTTP
         // message. Padding has already been accounted for and released above,
         // so there is no event to pass to the user.

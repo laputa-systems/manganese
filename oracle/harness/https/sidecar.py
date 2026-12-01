@@ -291,15 +291,19 @@ def h2_exchange(channel, case):
                 channel.send(h2_frame(3, 0, stream, struct.pack('>I', 8)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
-            body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
-            content_length = str(len(body)).encode('ascii')
-            block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
-                     + b'\x00\x0ccontent-type\x09text/html')
-            head, end = h2_frame(1, 4, stream, block), h2_frame(0, 1, stream, body)
-            channel.send(head)
-            channel.send(end)
+            if case['h2_response'] is None:
+                body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
+                content_length = str(len(body)).encode('ascii')
+                block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
+                         + b'\x00\x0ccontent-type\x09text/html')
+                frames = [h2_frame(1, 4, stream, block), h2_frame(0, 1, stream, body)]
+            else:
+                frames = [h2_frame(kind, flags, stream, bytes.fromhex(payload))
+                          for kind, flags, payload in case['h2_response']]
+            for frame in frames:
+                channel.send(frame)
             with LOCK:
-                H2SERVER[name] = {'stream': stream, 'frames': [head.hex(), end.hex()]}
+                H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
             offset += 9 + length
             if CONFIG['observe_idle_shutdown']:
                 observe_idle(offset)

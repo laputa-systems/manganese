@@ -23,6 +23,11 @@ const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
 
 const MAX_FIELDS_HINT: usize = 64;
 
+pub(crate) struct DecodedFrame {
+    pub(crate) frame: Frame,
+    pub(crate) wire_len: usize,
+}
+
 #[derive(Debug)]
 pub struct FramedRead<T> {
     inner: InnerFramedRead<T, LengthDelimitedCodec>,
@@ -424,13 +429,11 @@ fn decode_frame(decoder: &mut FrameDecoder, mut bytes: BytesMut) -> Result<Optio
     Ok(Some(frame))
 }
 
-impl<T> Stream for FramedRead<T>
-where
-    T: AsyncRead + Unpin,
-{
-    type Item = Result<Frame, Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+impl<T: AsyncRead + Unpin> FramedRead<T> {
+    pub(super) fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<DecodedFrame, Error>>> {
         let span = tracing::trace_span!("FramedRead::poll_next");
         let _e = span.enter();
         loop {
@@ -441,10 +444,11 @@ where
                 None => return Poll::Ready(None),
             };
 
-            tracing::trace!(read.bytes = bytes.len());
+            let wire_len = bytes.len();
+            tracing::trace!(read.bytes = wire_len);
             if let Some(frame) = self.decoder.decode(bytes)? {
                 tracing::debug!(?frame, "received");
-                return Poll::Ready(Some(Ok(frame)));
+                return Poll::Ready(Some(Ok(DecodedFrame { frame, wire_len })));
             }
         }
     }

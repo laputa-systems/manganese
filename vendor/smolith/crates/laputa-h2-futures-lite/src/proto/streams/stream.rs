@@ -114,6 +114,8 @@ pub(super) struct Stream {
 
     /// Validate content-length headers
     pub content_length: ContentLength,
+
+    pub received_frame_bytes: crate::ReceivedFrameBytes,
 }
 
 /// State related to validating a stream's content-length
@@ -194,6 +196,7 @@ impl Stream {
             push_task: None,
             pending_push_promises: store::Queue::new(),
             content_length: ContentLength::Omitted,
+            received_frame_bytes: crate::ReceivedFrameBytes::default(),
         }
     }
 

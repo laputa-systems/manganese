@@ -390,10 +390,10 @@ impl<B> DynStreams<'_, B> {
     }
 
     /// Reports whether the connection must refuse the stream opened by the peer.
-    pub fn recv_headers(&mut self, frame: frame::Headers) -> Result<RecvOutcome, Error> {
+    pub fn recv_headers(&mut self, frame: frame::Headers, last_frame_len: usize) -> Result<RecvOutcome, Error> {
         let mut me = self.inner.lock().unwrap();
 
-        me.recv_headers(self.peer, self.send_buffer, frame)
+        me.recv_headers(self.peer, self.send_buffer, frame, last_frame_len)
     }
 
     pub fn recv_data(&mut self, frame: frame::Data) -> Result<(), Error> {
@@ -473,6 +473,7 @@ impl Inner {
         peer: peer::Dyn,
         send_buffer: &SendBuffer<B>,
         frame: frame::Headers,
+        last_frame_len: usize,
     ) -> Result<RecvOutcome, Error> {
         let id = frame.stream_id();
 
@@ -594,6 +595,10 @@ impl Inner {
                 actions.recv.recv_trailers(frame, stream)
             };
 
+            if res.is_ok() {
+                let bytes = &mut stream.received_frame_bytes.header_block_ends;
+                *bytes = bytes.saturating_add(last_frame_len as u64);
+            }
             actions.reset_on_recv_stream_err_deferred(send_buffer, stream, counts, res)
         })?;
 
@@ -1591,6 +1596,10 @@ impl OpaqueStreamRef {
         me.actions
             .recv
             .clear_recv_buffer(&mut stream, &mut me.actions.task, &mut me.counts);
+    }
+
+    pub(crate) fn received_frame_bytes(&self) -> crate::ReceivedFrameBytes {
+        self.inner.lock().unwrap().store[self.key].received_frame_bytes
     }
 
     pub fn stream_id(&self) -> StreamId {
