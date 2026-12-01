@@ -13,11 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from cdp import Cdp
 
 
-def compare(endpoint: str, origin: ThreadingHTTPServer, requests: list[int]) -> None:
+def compare(endpoint: str, origin: ThreadingHTTPServer, requests: list[tuple[int, str | None, str | None, str | None]], validate: bool) -> None:
     client = Cdp.connect(endpoint)
-    url = f'http://127.0.0.1:{origin.server_port}/document'
+    url = f'http://127.0.0.1:{origin.server_port}/{"validate" if validate else "document"}'
     try:
-        for step, expected in [('cold', 1), ('warm', 1), ('bypass', 2), ('after-no-store', 3)]:
+        steps = ([('cold', 1, 1), ('validate', 2, 1), ('warm', 2, 1), ('bypass', 3, 3)] if validate
+                 else [('cold', 1, 1), ('warm', 1, 1), ('bypass', 2, 2), ('after-no-store', 3, 3)])
+        for step, expected, representation in steps:
             page = client.page()
             try:
                 client.send('Network.enable', session=page)
@@ -33,8 +35,16 @@ def compare(endpoint: str, origin: ThreadingHTTPServer, requests: list[int]) -> 
                 actual = (len(requests), head['status'], head['statusText'], head['fromDiskCache'],
                           body, finished['encodedDataLength'])
                 wanted = (expected, 200, 'Fine', step == 'warm',
-                          {'body': f'origin-{expected}', 'base64Encoded': False},
-                          0 if step == 'warm' else requests[-1])
+                          {'body': f'origin-{representation}', 'base64Encoded': False},
+                          0 if step == 'warm' else requests[-1][0])
+                if validate:
+                    if step == 'validate' and requests[-1][1:3] != ('"one"', 'Tue, 01 Dec 2026 11:00:00 GMT'):
+                        raise ValueError(f'{step}: origin validators differ: {requests[-1][1:3]}')
+                    if step == 'bypass' and requests[-1][1:] != (None, None, 'proof=yes'):
+                        raise ValueError(f'{step}: the unconditional request lacks the cookie from the 304: {requests[-1][1:]}')
+                    generation = head['headers'].get('X-Generation')
+                    if generation != ('validated' if step in ('validate', 'warm') else 'original'):
+                        raise ValueError(f'{step}: wrong representation headers: {generation}')
                 if actual != wanted:
                     raise ValueError(f'{step}: expected {wanted}, got {actual}')
             finally:
@@ -52,7 +62,7 @@ def main() -> None:
 
     class Origin(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path != '/document':
+            if self.path not in ('/document', '/validate'):
                 self.send_error(404)
                 return
             number = len(requests) + 1
@@ -60,7 +70,17 @@ def main() -> None:
             policy = 'no-store' if number == 2 else 'max-age=3600'
             raw = (f'HTTP/1.1 200 Fine\r\nContent-Type: text/plain\r\nCache-Control: {policy}\r\n'
                    f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n').encode('ascii') + body
-            requests.append(len(raw))
+            etag = self.headers.get('If-None-Match')
+            modified = self.headers.get('If-Modified-Since')
+            if self.path == '/validate':
+                if etag == '"one"':
+                    raw = (b'HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=3600\r\n'
+                           b'X-Generation: validated\r\nSet-Cookie: proof=yes; Path=/\r\nConnection: close\r\n\r\n')
+                else:
+                    raw = (b'HTTP/1.1 200 Fine\r\nContent-Type: text/plain\r\nCache-Control: max-age=0\r\n'
+                           b'ETag: "one"\r\nLast-Modified: Tue, 01 Dec 2026 11:00:00 GMT\r\nX-Generation: original\r\n'
+                           + f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode('ascii') + body)
+            requests.append((len(raw), etag, modified, self.headers.get('Cookie')))
             self.wfile.write(raw)
             self.close_connection = True
 
@@ -77,7 +97,9 @@ def main() -> None:
                 print(f'127.0.0.1:{origin.server_port}', flush=True)
                 endpoint = input()
             try:
-                compare(endpoint, origin, requests)
+                compare(endpoint, origin, requests, False)
+                requests.clear()
+                compare(endpoint, origin, requests, True)
             finally:
                 if args.bctl_session:
                     subprocess.run(['bctl', 'cdp-revoke', args.bctl_session, '--url', endpoint], check=True, stdout=subprocess.DEVNULL)

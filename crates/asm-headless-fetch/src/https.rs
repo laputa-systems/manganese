@@ -1569,7 +1569,7 @@ async fn https_request_through(
         let fetch_site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
         fetch_site.1 = site.to_vec();
     }
-    let request = http1::client::PreparedRequest::new(&info).expect("the request builds");
+    let mut request = http1::client::PreparedRequest::new(&info).expect("the request builds");
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
     let negotiated = Cell::new(None);
@@ -1589,6 +1589,10 @@ async fn https_request_through(
             _ => cdp.document_request(url, &info, &request),
         }
         let _cdp_guard = CdpRequestGuard(cdp);
+        let pending = match crate::document_cache::lookup(cache.as_ref(), url, &mut info, &mut request, cdp) {
+            crate::document_cache::Lookup::Hit(response) => return Ok(response),
+            crate::document_cache::Lookup::Fetch(pending) => pending,
+        };
         let fetch = async {
             let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
             crate::netlog::proxy_resolution(log, relay);
@@ -1776,13 +1780,6 @@ async fn https_request_through(
                 }
             }
         };
-        let mut transport = Box::pin(fetch);
-        let fetch = async {
-            match &cache {
-                Some(cache) => cache.fetch(url, info.cache_load, &request, cdp, transport.as_mut()).await,
-                None => transport.as_mut().await,
-            }
-        };
         let outcome = if let Some(deadline) = deadline {
             let cancel = async {
                 match deadline.wait().await {
@@ -1801,7 +1798,7 @@ async fn https_request_through(
             fetch.await
         };
         close_attempt();
-        outcome
+        outcome.map(|response| match pending { Some(write) => write.finish(response, &request, cdp), None => response })
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
 }

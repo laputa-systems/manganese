@@ -26,12 +26,21 @@ struct State {
     events: Vec<String>,
 }
 
+#[derive(Default)]
+enum Validation {
+    #[default]
+    None,
+    Waiting(std::rc::Rc<crate::document_cache::Document>),
+    Received(crate::NetworkResponse),
+}
+
 struct NavigationEvents {
     frame_id: String,
     loader_id: String,
     publish: Box<dyn Fn(&str)>,
     terminal: Cell<bool>,
     cache_response: RefCell<Option<crate::document_cache::ResponseInfo>>,
+    validation: RefCell<Validation>,
 }
 
 impl std::fmt::Debug for NavigationEvents {
@@ -113,12 +122,24 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), cache_response: RefCell::new(None) }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), cache_response: RefCell::new(None), validation: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
     pub(crate) fn set_certificate_transparency(&self, ct: Option<tls_client::CtCompliance>) { self.certificate_transparency.set(ct); }
     pub(crate) fn set_tls_parameters(&self, version: Option<u16>, suite: Option<u16>) { self.tls_parameters.set(version.zip(suite)); }
+
+    pub(crate) fn validate_document(&self, document: std::rc::Rc<crate::document_cache::Document>) {
+        self.navigation.as_ref().expect("a document cache belongs to a navigation")
+            .validation.replace(Validation::Waiting(document));
+    }
+
+    pub(crate) fn take_validated(&self) -> Option<crate::NetworkResponse> {
+        match self.navigation.as_ref()?.validation.take() {
+            Validation::Received(response) => Some(response),
+            _ => None,
+        }
+    }
 
     pub(crate) fn take_cache_response(&self) -> Option<crate::document_cache::ResponseInfo> {
         self.navigation.as_ref()?.cache_response.take()
@@ -214,6 +235,16 @@ impl Cdp {
     }
 
     pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        if let Some(navigation) = &self.navigation && status == 304
+            && let Validation::Waiting(document) = navigation.validation.take() {
+            let response = document.revalidate(headers, self);
+            navigation.validation.replace(Validation::Received(response));
+            return false;
+        }
+        self.publish_response_head(status, mime_type, protocol, from_disk_cache, status_text, headers)
+    }
+
+    pub(crate) fn publish_response_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
             "text/plain"
         } else { mime_type };
@@ -274,9 +305,19 @@ impl Cdp {
 
     pub(crate) fn body_finished(&self, encoded_length: usize, fields: &[(&[u8], &[u8])], body: &[u8]) {
         if let Some(capture) = &self.document_capture && self.navigation.as_ref().is_some_and(|navigation| !navigation.terminal.get()) {
-            let content_type = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
-                .map_or(&[][..], |(_, value)| *value);
-            capture.finish(content_type, body);
+            let navigation = self.navigation.as_ref().expect("an observed document has navigation state");
+            match &*navigation.validation.borrow() {
+                Validation::Received(response) => {
+                    let content_type = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+                        .map_or(&[][..], |(_, value)| value.as_slice());
+                    capture.finish(content_type, &response.body);
+                }
+                _ => {
+                    let content_type = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+                        .map_or(&[][..], |(_, value)| *value);
+                    capture.finish(content_type, body);
+                }
+            }
         }
         self.loading_finished(encoded_length);
     }

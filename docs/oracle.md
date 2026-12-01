@@ -329,7 +329,11 @@ The candidate runs it in the `browser_session` assembly tests. Four new targets 
 The origin receives one GET after a cold and warm navigation, a second GET on DevTools bypass,
 and a third after its no-store response. Both endpoints return the origin's body and original
 status text, report zero transferred bytes on the hit, and account for the exact response
-bytes on the network loads.
+bytes on the network loads. A second URL expires immediately and supplies an ETag and a
+Last-Modified date. Both browsers send the validators, expose the original 200 body with the
+304 response's updated headers, accept its cookie, and report the transferred 304 head length.
+The next fresh load makes no origin request. A DevTools bypass sends the cookie and omits
+both validators.
 
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before

@@ -730,6 +730,14 @@ impl Cached {
             && headers::requires_validation(&self.headers, self.request_time, self.response_time, now) == Validation::None
     }
 
+    /// The validators to send for a stale or nonmatching GET.
+    pub fn validation_headers<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> Headers {
+        let mismatch = self.vary.as_ref().is_some_and(|vary| !vary_matches(vary, field));
+        let mut headers = Headers::default();
+        conditionalize(&self.headers, &mut headers, mismatch);
+        headers
+    }
+
     pub fn headers(&self) -> &HttpResponseHeaders { &self.headers }
 
     pub fn metadata_length(&self) -> usize { serialize(self).len() }

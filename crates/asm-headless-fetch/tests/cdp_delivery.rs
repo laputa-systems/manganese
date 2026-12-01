@@ -1593,3 +1593,36 @@ fn a_cookie_vary_miss_replaces_an_h1_document_with_a_reusable_h2_document() {
     drop(service);
     relay.stop_and_join();
 }
+
+#[test]
+fn an_h2_not_modified_response_revalidates_the_stored_entity() {
+    let first = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 Fine\r\nCache-Control: max-age=0\r\nETag: \"original\"\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let block = [0x8b, 0x0f, 9, 10, b'm', b'a', b'x', b'-', b'a', b'g', b'e', b'=', b'6', b'0'];
+    let mut frames = vec![0, 0, block.len() as u8, 1, 5, 0, 0, 0, 1];
+    frames.extend_from_slice(&block);
+    let mut second = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    second.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+        Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    for cache_control in ["max-age=0", "max-age=60", "max-age=60"] {
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/validate"}}"#);
+        assert!(!page.read_text().contains("errorText"));
+        let doc = completion(&service).outcome.unwrap();
+        assert_eq!(doc.status, 200);
+        assert_eq!(doc.body, b"body");
+        assert!(doc.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"cache-control") && value == cache_control.as_bytes()));
+    }
+    let observed = relay.observations();
+    let head = observed.h2.headers.lock().unwrap().clone().unwrap();
+    let headers = h2::decode_headers(&head.payload, head.flags).unwrap();
+    assert!(headers.iter().any(|(name, value)| name == "if-none-match" && value == "\"original\""));
+    assert_eq!(*observed.h2.request_streams.lock().unwrap(), [1]);
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
