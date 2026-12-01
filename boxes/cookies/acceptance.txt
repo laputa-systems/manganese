@@ -1,0 +1,19 @@
+version 2
+box cookies
+revision 80c92cf050f65b9529e7da48ebd3f9e842134c37
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:9dac777b448392e7f5772bc462937d0ef91486cf6d59504ffbdec33f03b6dcf1
+corpus sha256:48dcfd75d5c7a059868eb0e14320de72cd6d71c574130ee3f5167507cadc9950 seen 1012 holdout 507
+oracle .work/tmp/cookies/oracle sha256:f696d88391916958734dfc70b156e500315cb47558c6ba7c3a15cd8c07613467
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/cookies sha256:f5c2e61102a1b9dc1fc73c321e7bc428da09369d66c22b21cfda1414db249bdd
+dependencies cargo-lock sha256:d3bbffa42b548af04d1760c6f23e7a6fd2567232032d392c8c37d368663615cb tree sha256:9c2ad7ca050aec61cdc0ea56d71ac78f197470400b9fe54cccf44cfacf867d2b
+snapshot vendor/turso tree f57be745c1b83df38624b94fc0da72451b5d2f56
+run seen exit 0 items 1012 1012
+run holdout exit 0 items 507 507
+run fuzz exit 0 seed 1796083561537773979 requested 20000 completed 20000
+run anchor make cookies-anchor exit 0
+level source-harness met
+level frozen-browser met: make cookies-anchor
+level integration pending: make closure has not run
