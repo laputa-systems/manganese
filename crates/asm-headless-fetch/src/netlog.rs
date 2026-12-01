@@ -329,12 +329,29 @@ pub(crate) fn h2_session_begin(log: &NetLog, host: &str) {
     ]);
 }
 
-pub(crate) fn h2_request_sent(log: &NetLog, weight: u8) {
-    log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS", &[]);
+fn h2_request_headers(request: &http::Request<()>) -> Vec<String> {
+    let uri = request.uri();
+    let mut headers = vec![format!(":method: {}", request.method())];
+    if let Some(authority) = uri.authority() {
+        headers.push(format!(":authority: {authority}"));
+    }
+    if let Some(scheme) = uri.scheme_str() {
+        headers.push(format!(":scheme: {scheme}"));
+    }
+    let path = uri.path_and_query().map(|value| value.as_str()).filter(|path| !path.is_empty()).unwrap_or("/");
+    headers.push(format!(":path: {path}"));
+    headers.extend(request.headers().iter().map(|(name, value)| format!("{name}: {}", String::from_utf8_lossy(value.as_bytes()))));
+    headers
+}
+
+pub(crate) fn h2_request_sent(log: &NetLog, request: &http::Request<()>, weight: u8) {
+    let headers = h2_request_headers(request);
+    log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS", &[("headers", Param::List(&headers))]);
     log.event(SourceType::Http2Session, 1, "HTTP2_SESSION_SEND_HEADERS", &[
         ("exclusive", Param::Bool(true)),
         ("fin", Param::Bool(true)),
         ("has_priority", Param::Bool(true)),
+        ("headers", Param::List(&headers)),
         ("parent_stream_id", Param::Int(0)),
         ("stream_id", Param::Int(1)),
         ("weight", Param::Int(i64::from(weight) + 1)),

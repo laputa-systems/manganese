@@ -860,8 +860,9 @@ pub fn https_fetch_through_logged(relay: SocketAddr, counter: Arc<ConnectionCoun
                     spawn(Box::pin(async move {
                         let _ = connection.await;
                     }));
-                    crate::netlog::h2_request_sent(log, h2_client::RequestPriority::DEFAULT.wire_weight());
-                    let mut response = client.request(h2_request(url)).await.map_err(FetchError::Http2)?;
+                    let request = h2_request(url);
+                    crate::netlog::h2_request_sent(log, &request, h2_client::RequestPriority::DEFAULT.wire_weight());
+                    let mut response = client.request(request).await.map_err(FetchError::Http2)?;
                     crate::netlog::h2_response(log, response.status());
                     let mut body = Vec::new();
                     while let Some(chunk) = response.next_chunk().await {
