@@ -20,7 +20,8 @@ NETLOG = '/home/browser/Downloads/netlog.json'
 HEADER = '# type|phase|source|order|key=value;key=value'
 PORT_KEYS = ('address', 'address_list', 'proxy_info', 'proxy_chain', 'host', 'ip_end_point', 'local_address',
              'remote_address', 'transport_info')
-DROP_KEYS = ('source_dependency', 'source_dependency_ids', 'time', 'tick_count', 'start_time', 'end_time')
+DROP_KEYS = ('byte_count', 'bytes', 'certificate', 'certificates', 'debug', 'source_dependency',
+             'source_dependency_ids', 'time', 'tick_count', 'start_time', 'end_time')
 PORT = re.compile(r'(?<=:)\d{2,5}(?=[\s\],}]|$)')
 
 
@@ -106,7 +107,9 @@ def main():
         raise SystemExit(f'the browser wrote no NetLog at {NETLOG}; the run is in {run_dir}')
     lines = normalize(captured, url)
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text('\n'.join([HEADER, f'# case browser-https {url}', *lines]) + '\n')
+    staged = OUT.with_name('.' + OUT.name)
+    staged.write_text('\n'.join([HEADER, f'# case browser-https {url}', *lines]) + '\n')
+    staged.replace(OUT)
     print(f'{url}: {len(lines)} events, {sum(event.startswith("SSL_") for event in lines)} SSL events')
 
 
