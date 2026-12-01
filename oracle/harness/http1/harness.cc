@@ -435,7 +435,7 @@ net::CompletionOnceCallback Record(Completion& completion) {
       &completion);
 }
 
-std::string Execute(std::string_view input, bool capture_netlog) {
+std::string Execute(std::string_view input, bool capture_netlog, bool cancel_at_body) {
   std::optional<Request> decoded = Decode(input);
   if (!decoded) return "invalid record\n";
   const Request& request = *decoded;
@@ -502,6 +502,7 @@ std::string Execute(std::string_view input, bool capture_netlog) {
   std::string body;
   std::string start_result;
   std::string end_result = "-";
+  std::string cancel_result = "-";
   std::string response;
   {
     std::unique_ptr<net::HttpTransaction> transaction =
@@ -528,6 +529,22 @@ std::string Execute(std::string_view input, bool capture_netlog) {
         rv = Await(transaction->Read(buffer.get(), kBodyReadSize, Record(completion)), completion);
         if (rv > 0) {
           body.append(base::as_string_view(buffer->first(static_cast<size_t>(rv))));
+          if (cancel_at_body) {
+            // A cancelled navigation destroys the transaction while the next read is outstanding.
+            Completion next;
+            rv = transaction->Read(buffer.get(), kBodyReadSize, Record(next));
+            if (rv == net::ERR_IO_PENDING) base::RunLoop().RunUntilIdle();
+            if (rv != net::ERR_IO_PENDING || next.done) {
+              cancel_result = "unavailable";
+              end_result = "cancel-unavailable";
+            } else {
+              transaction.reset();
+              base::RunLoop().RunUntilIdle();
+              cancel_result = "body";
+              end_result = net::ErrorToShortString(net::ERR_ABORTED);
+            }
+            break;
+          }
           continue;
         }
         end_result = net::ErrorToShortString(rv);
@@ -549,6 +566,7 @@ std::string Execute(std::string_view input, bool capture_netlog) {
   output += "body " + std::to_string(body.size()) + "\n" + body + "\n";
   output += "end " + end_result + "\n";
   output += std::string("reuse ") + (reused ? "yes" : "no") + "\n";
+  if (cancel_at_body) output += "cancel " + cancel_result + "\n";
   if (capture_netlog) {
     net::NetLog::Get()->RemoveObserver(&netlog);
     output += netlog.Render();
@@ -575,6 +593,12 @@ int main(int argc, char** argv) {
   if (!ReadExact(magic, 4) || std::string(magic, 4) != "MGB1") return 1;
   std::cout.write("MGB1", 4).flush();
   const bool capture_netlog = base::CommandLine::ForCurrentProcess()->HasSwitch("netlog");
+  const bool cancel_at_body = base::CommandLine::ForCurrentProcess()->HasSwitch("cancel");
+  const std::string cancel_point = base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("cancel");
+  if (cancel_at_body && !cancel_point.empty() && cancel_point != "body") {
+    std::cerr << "unknown cancel point " << cancel_point << "; only body is declared\n";
+    return 1;
+  }
   for (;;) {
     std::cin.read(magic, 4);
     if (std::cin.gcount() == 0 && std::cin.eof()) return 0;
@@ -584,7 +608,7 @@ int main(int argc, char** argv) {
                     (static_cast<uint32_t>(static_cast<uint8_t>(magic[2])) << 8) | static_cast<uint8_t>(magic[3]);
     std::string input(size, '\0');
     if (!ReadExact(input.data(), size)) return 1;
-    std::string output = Execute(input, capture_netlog);
+    std::string output = Execute(input, capture_netlog, cancel_at_body);
     uint32_t length = output.size();
     char header[4] = {static_cast<char>(length >> 24), static_cast<char>(length >> 16), static_cast<char>(length >> 8),
                       static_cast<char>(length)};
