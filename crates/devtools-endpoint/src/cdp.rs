@@ -66,6 +66,46 @@ impl Reply {
     }
 }
 
+pub(crate) fn navigation_request(message: &[u8]) -> Option<Result<(i32, String), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Page.navigate" || !command.session_id().is_empty() {
+        return None;
+    }
+    let id = command.call_id().expect("a parsed command has an id");
+    let fields = [
+        Field { name: "url", kind: FieldKind::String, optional: false },
+        Field { name: "referrer", kind: FieldKind::String, optional: true },
+        Field { name: "transitionType", kind: FieldKind::String, optional: true },
+        Field { name: "frameId", kind: FieldKind::String, optional: true },
+        Field { name: "referrerPolicy", kind: FieldKind::String, optional: true },
+    ];
+    Some(match deserialize_params(command.params(), &fields) {
+        Err(data) => Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
+        Ok(values) if values[1..].iter().any(Option::is_some) => Err(Reply::error(Some(id), INVALID_PARAMS, "Navigation option not supported").serialize()),
+        Ok(values) => Ok((id, string_field(&values, 0).expect("a required URL").to_owned())),
+    })
+}
+
+pub(crate) fn navigation_error(id: i32) -> Vec<u8> {
+    Reply::error(Some(id), -32000, "Navigation consumer unavailable").serialize()
+}
+
+pub(crate) fn navigation_result(id: i32, result: &crate::endpoint::NavigationResult) -> Vec<u8> {
+    let mut out = String::from("{\"frameId\":");
+    protocol_string(&result.frame_id, &mut out);
+    if let Some(loader) = &result.loader_id {
+        out.push_str(",\"loaderId\":");
+        protocol_string(loader, &mut out);
+    }
+    if let Some(error) = &result.error_text {
+        out.push_str(",\"errorText\":");
+        protocol_string(error, &mut out);
+    }
+    out.push('}');
+    Reply { call_id: Some(id), body: Ok(out) }.serialize()
+}
+
 fn target_id_field() -> [Field; 1] {
     [Field { name: "targetId", kind: FieldKind::String, optional: false }]
 }

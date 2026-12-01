@@ -280,7 +280,9 @@ impl Connection {
                     return;
                 }
                 if let Some(session) = &websocket.session {
-                    let answer = handler.handle_message(session, &message);
+                    let answer = websocket.sink.as_ref()
+                        .and_then(|sink| handler.handle_navigation(session, sink, &message))
+                        .unwrap_or_else(|| handler.handle_message(session, &message));
                     if let Some(sink) = &websocket.sink
                         && answer.enabled_network
                     {

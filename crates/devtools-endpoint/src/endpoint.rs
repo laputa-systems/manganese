@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 
 use smol::Executor;
 use smol::channel::Sender;
+use smol::channel::Receiver;
 use smol::net::TcpListener;
 use smol::net::TcpStream;
 use smol::prelude::*;
@@ -15,9 +16,77 @@ use crate::connection::Connection;
 use crate::handler::Config;
 use crate::handler::Handler;
 use crate::handler::Session;
+use crate::handler::SessionSink;
 use crate::registry::Registry;
 
 const READ_LIMIT: usize = 256 * 1024;
+const NAVIGATION_CAPACITY: usize = 32;
+
+/// Result of a top-level page navigation.
+#[derive(Debug)]
+pub struct NavigationResult {
+    /// The identifier of the top-level frame.
+    pub frame_id: String,
+    /// The loader identifier, if this navigation created a loader.
+    pub loader_id: Option<String>,
+    /// A user-facing navigation failure, if one occurred.
+    pub error_text: Option<String>,
+}
+
+/// One page navigation request with a single-use response. Dropping it reports an error.
+pub struct NavigationCommand {
+    pub(crate) target_id: String,
+    pub(crate) url: String,
+    pub(crate) id: i32,
+    pub(crate) sink: Weak<SessionSink>,
+    pub(crate) answered: bool,
+}
+
+impl std::fmt::Debug for NavigationCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("NavigationCommand").field("target_id", &self.target_id).field("url", &self.url).finish_non_exhaustive()
+    }
+}
+
+impl NavigationCommand {
+    /// The page target receiving the navigation.
+    pub fn target_id(&self) -> &str { &self.target_id }
+    /// The URL requested by the DevTools client.
+    pub fn url(&self) -> &str { &self.url }
+
+    /// Sends the result to the requesting socket; returns false if it is gone or full.
+    pub fn respond(mut self, result: NavigationResult) -> bool {
+        self.answered = true;
+        self.sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::navigation_result(self.id, &result)))
+    }
+}
+
+impl Drop for NavigationCommand {
+    fn drop(&mut self) {
+        if !self.answered && let Some(sink) = self.sink.upgrade() {
+            sink.push(&crate::cdp::navigation_error(self.id));
+        }
+    }
+}
+
+/// Receives the endpoint's bounded stream of page navigation requests.
+/// Dropping it rejects queued and subsequent requests.
+#[derive(Debug)]
+pub struct NavigationReceiver(Receiver<NavigationCommand>);
+
+impl NavigationReceiver {
+    /// Waits for a request, or returns `None` when the endpoint closes.
+    pub async fn recv(&self) -> Option<NavigationCommand> {
+        self.0.recv().await.ok()
+    }
+}
+
+impl Drop for NavigationReceiver {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
 
 /// A running DevTools endpoint: an HTTP and WebSocket listener answering from a target registry.
 /// Dropping it stops the listener and drops every open connection.
@@ -88,11 +157,22 @@ async fn accept_loop(listener: TcpListener, handler: Arc<Handler>, executor: Wea
 impl Endpoint {
     /// Binds `address` and starts answering from `registry`.
     pub fn start(address: SocketAddr, config: Config, registry: Registry) -> io::Result<Self> {
+        Self::start_inner(address, config, registry, None)
+    }
+
+    /// Starts an endpoint that routes top-level URL navigation requests to a bounded mailbox.
+    /// A full or closed mailbox produces an error response for the affected request.
+    pub fn start_with_navigation(address: SocketAddr, config: Config, registry: Registry) -> io::Result<(Self, NavigationReceiver)> {
+        let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
+        Ok((Self::start_inner(address, config, registry, Some(sender))?, NavigationReceiver(receiver)))
+    }
+
+    fn start_inner(address: SocketAddr, config: Config, registry: Registry, navigation: Option<Sender<NavigationCommand>>) -> io::Result<Self> {
         let std_listener = StdTcpListener::bind(address)?;
         std_listener.set_nonblocking(true)?;
         let address = std_listener.local_addr()?;
         let listener = TcpListener::try_from(std_listener)?;
-        let handler = Arc::new(Handler::new(config, registry, address));
+        let handler = Arc::new(Handler::with_navigation(config, registry, address, navigation));
         let executor = Arc::new(Executor::new());
         executor.spawn(accept_loop(listener, Arc::clone(&handler), Arc::downgrade(&executor))).detach();
         let (stop, stopped) = smol::channel::bounded::<()>(1);
