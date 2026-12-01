@@ -163,6 +163,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
                    'http2': item['name'] in http2_cases, 'misdirected_h2': item.get('misdirected_h2', False),
                    'http1_alpn': item.get('http1_alpn', False),
                    'http1_response': b64(item['http1_response']) if 'http1_response' in item else None,
+                   'http1_routes': {path: b64(response) for path, response in item.get('http1_routes', {}).items()},
                    'force': item.get('force'), 'failure': item.get('failure'), 'h2_end': item.get('h2_end'),
                    'h2_response': item.get('h2_response'), 'h2_after_headers': item.get('h2_after_headers'),
                    'post_value': item.get('post_value'),

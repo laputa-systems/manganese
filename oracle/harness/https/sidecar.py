@@ -546,7 +546,9 @@ class Socks(socketserver.BaseRequestHandler):
                 tls.sendall(b'HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n')
                 tls.recv(1)
             else:
-                tls.sendall(base64.b64decode(case['http1_response']) if case['http1_response'] is not None else PAGE)
+                path = request.partition(b'\r\n')[0].split(b' ')[1].decode('ascii')
+                response = case['http1_routes'].get(path, case['http1_response'])
+                tls.sendall(base64.b64decode(response) if response is not None else PAGE)
             tls.close()
         except (OSError, ConnectionError, ValueError):
             return
