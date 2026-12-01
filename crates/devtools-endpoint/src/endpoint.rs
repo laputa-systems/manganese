@@ -106,6 +106,23 @@ impl std::fmt::Debug for Endpoint {
     }
 }
 
+/// A non-owning handle that publishes Network events to attached target sessions.
+#[derive(Clone)]
+pub struct EventPublisher(Weak<Handler>);
+
+impl std::fmt::Debug for EventPublisher {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("EventPublisher").finish_non_exhaustive()
+    }
+}
+
+impl EventPublisher {
+    /// Returns the number of Network-enabled sessions that accepted the event.
+    pub fn publish(&self, session: &Session, event: &str) -> usize {
+        self.0.upgrade().map_or(0, |handler| handler.publish(session, event))
+    }
+}
+
 enum Arrival {
     Read(io::Result<usize>),
     Wake,
@@ -191,6 +208,11 @@ impl Endpoint {
         self.address
     }
 
+    /// Returns a publisher that does not keep the endpoint alive.
+    pub fn event_publisher(&self) -> EventPublisher {
+        EventPublisher(Arc::downgrade(&self.handler))
+    }
+
     /// Publishes one CDP event message to every open connection for `session` that enabled the
     /// `Network` domain, in publication order, and returns how many connections received it.
     pub fn publish(&self, session: &Session, event: &str) -> usize {
@@ -205,5 +227,25 @@ impl Drop for Endpoint {
             let _ = thread.join();
         }
         let _ = &self.executor;
+    }
+}
+
+#[cfg(test)]
+mod publisher_tests {
+    use super::*;
+
+    #[test]
+    fn publisher_targets_network_enabled_sessions_and_does_not_keep_the_endpoint_alive() {
+        let endpoint = Endpoint::start("127.0.0.1:0".parse().unwrap(), crate::launch::config(), crate::launch::random_registry()).unwrap();
+        let publisher = endpoint.event_publisher();
+        let target = Session::Page("target".into());
+        let (sink, _wake) = endpoint.handler.open_session(target.clone());
+        assert_eq!(publisher.publish(&target, "event"), 0);
+        sink.enable_network();
+        assert_eq!(publisher.publish(&Session::Page("other".into()), "event"), 0);
+        assert_eq!(publisher.publish(&target, "event"), 1);
+        assert_eq!(sink.take_pending(), [b"event".to_vec()]);
+        drop(endpoint);
+        assert_eq!(publisher.publish(&target, "event"), 0);
     }
 }

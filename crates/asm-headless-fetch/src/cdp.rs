@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
 
@@ -24,12 +26,25 @@ struct State {
     events: Vec<String>,
 }
 
+struct NavigationEvents {
+    frame_id: String,
+    loader_id: String,
+    publish: Box<dyn Fn(&str)>,
+}
+
+impl std::fmt::Debug for NavigationEvents {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("NavigationEvents").field("frame_id", &self.frame_id).field("loader_id", &self.loader_id).finish_non_exhaustive()
+    }
+}
+
 /// Records the CDP `Network` events one request produces.
 #[derive(Debug)]
 pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
     response_head: Option<smol::channel::Sender<i32>>,
+    navigation: Option<NavigationEvents>,
 }
 
 impl Default for Cdp {
@@ -40,15 +55,19 @@ impl Default for Cdp {
 
 impl Cdp {
     pub fn enabled() -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None, navigation: None }
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None }
+        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None, navigation: None }
     }
 
     pub(crate) fn with_response_head(response_head: smol::channel::Sender<i32>) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: None }
+    }
+
+    pub(crate) fn with_navigation(response_head: smol::channel::Sender<i32>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish) }) }
     }
 
     pub fn render(&self) -> Vec<String> {
@@ -61,6 +80,22 @@ impl Cdp {
 
     pub(crate) fn fetch_request_will_be_sent(&self, method: &str, url: &str) {
         self.request_started(method, url, "Fetch");
+    }
+
+    pub(crate) fn navigation_request_will_be_sent(&self, method: &str, url: &str, headers: &[(&[u8], &[u8])], body: Option<&[u8]>) {
+        self.request_started(method, url, "Document");
+        if let Some(navigation) = &self.navigation {
+            let post_data = body.map_or_else(String::new, |body| {
+                let text = std::str::from_utf8(body).ok().map(|text| format!(",\"postData\":{}", string(text))).unwrap_or_default();
+                format!(",\"hasPostData\":true{text}")
+            });
+            let timestamp = timestamp();
+            let wall_time = SystemTime::now().duration_since(UNIX_EPOCH).expect("the system clock follows the Unix epoch").as_secs_f64();
+            (navigation.publish)(&format!(
+                "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"}}}}",
+                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers)
+            ));
+        }
     }
 
     fn request_started(&self, method: &str, url: &str, resource_type: &'static str) {
@@ -95,12 +130,27 @@ impl Cdp {
         }
     }
 
+    pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) {
+        if let Some(navigation) = &self.navigation {
+            let state = self.state.borrow();
+            let request = state.request.as_ref().expect("a response follows its request");
+            let timestamp = timestamp();
+            (navigation.publish)(&format!(
+                "{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}}},\"hasExtraInfo\":false}}}}",
+                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol)
+            ));
+        }
+        self.response_received(status, mime_type, protocol, from_disk_cache);
+    }
+
     pub fn loading_finished(&self, encoded_data_length: usize) {
         self.terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{encoded_data_length}"));
+        self.publish_terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{encoded_data_length}"));
     }
 
     pub fn loading_failed(&self, error_text: &str, canceled: bool) {
         self.terminal("Network.loadingFailed", &format!(",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
+        self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
     }
 
     pub(crate) fn cancel_if_pending(&self) {
@@ -113,6 +163,15 @@ impl Cdp {
             let line = render(&state, "Network.loadingFailed", &extra);
             state.terminal = true;
             state.events.push(line);
+            drop(state);
+            self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
+        }
+    }
+
+    fn publish_terminal(&self, method: &str, extra: &str) {
+        if let Some(navigation) = &self.navigation {
+            let timestamp = timestamp();
+            (navigation.publish)(&format!("{{\"method\":{},\"params\":{{\"requestId\":{},\"timestamp\":{timestamp}{extra}}}}}", string(method), string(&navigation.loader_id)));
         }
     }
 
@@ -125,6 +184,27 @@ impl Cdp {
         state.terminal = true;
         state.events.push(line);
     }
+}
+
+fn timestamp() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
+fn header_object(headers: &[(&[u8], &[u8])]) -> String {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers {
+        let name = String::from_utf8_lossy(name).into_owned();
+        let value = String::from_utf8_lossy(value);
+        if let Some((_, existing)) = fields.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(&name)) {
+            existing.push('\n');
+            existing.push_str(&value);
+        } else {
+            fields.push((name, value.into_owned()));
+        }
+    }
+    let fields: Vec<String> = fields.iter().map(|(name, value)| format!("{}:{}", string(name), string(value))).collect();
+    format!("{{{}}}", fields.join(","))
 }
 
 fn render(state: &State, kind: &str, extra: &str) -> String {
@@ -217,6 +297,115 @@ fn error_name(code: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::error_text;
+
+    #[test]
+    fn navigation_events_preserve_request_response_and_terminal_fields() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let events = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = Rc::clone(&events);
+        let (head, received) = smol::channel::bounded(1);
+        let cdp = super::Cdp::with_navigation(head, "frame".into(), "loader".into(), move |event| sink.borrow_mut().push(event.to_owned()));
+        cdp.navigation_request_will_be_sent("GET", "https://example.test/a", &[(b"User-Agent".as_slice(), b"test".as_slice())], None);
+        cdp.response_received_head(201, "text/plain", "http/1.1", false, "Created", &[(b"Content-Type".as_slice(), b"text/plain".as_slice()), (b"X-Test".as_slice(), b"one".as_slice())]);
+        assert_eq!(received.try_recv().unwrap(), 201);
+        cdp.loading_finished(46);
+        let events = events.borrow();
+        assert_eq!(events.len(), 3);
+        assert!(events[0].contains(r#""method":"Network.requestWillBeSent""#));
+        assert!(events[0].contains(r#""requestId":"loader","loaderId":"loader","frameId":"frame""#));
+        assert!(events[0].contains(r#""url":"https://example.test/a","method":"GET","headers":{"User-Agent":"test"}"#));
+        assert!(events[1].contains(r#""method":"Network.responseReceived""#));
+        assert!(events[1].contains(r#""status":201,"statusText":"Created""#));
+        assert!(events[1].contains(r#""headers":{"Content-Type":"text/plain","X-Test":"one"}"#));
+        assert!(events[2].contains(r#""method":"Network.loadingFinished""#));
+        assert!(events[2].contains(r#""encodedDataLength":46"#));
+        for event in events.iter() {
+            assert!(devtools_endpoint::json_parser::to_cbor(event.as_bytes()).is_ok());
+            assert!(event.contains(r#""timestamp":"#));
+        }
+    }
+
+    #[test]
+    fn verified_navigation_publishes_the_received_headers_and_failure() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use crate::{Closing, HttpsOrigin, NetLog, OriginScript, Presented, RelayMode, fixture_tls, https_navigate_through_traced, spawn_relay};
+        for expired in [false, true] {
+            let events = Rc::new(RefCell::new(Vec::<String>::new()));
+            let sink = Rc::clone(&events);
+            let (head, _received) = smol::channel::bounded(1);
+            let cdp = super::Cdp::with_navigation(head, "frame".into(), "loader".into(), move |event| sink.borrow_mut().push(event.to_owned()));
+            let mut origin = HttpsOrigin::new(OriginScript::Respond {
+                response: b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nX-Test: actual\r\nConnection: close\r\n\r\nhello".to_vec(),
+                closing: Closing::CloseNotify,
+            });
+            if expired { origin.presented = Presented::Expired; }
+            let mut relay = spawn_relay(RelayMode::Https(origin));
+            let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), "https://verified.https.test/", &fixture_tls(), &NetLog::disabled(), &cdp);
+            relay.stop_and_join();
+            let events = events.borrow();
+            assert!(events[0].contains(r#""requestId":"loader","loaderId":"loader","frameId":"frame""#));
+            assert!(events[0].contains(r#""User-Agent":"#));
+            if expired {
+                assert!(fetched.outcome.is_err());
+                assert_eq!(events.len(), 2);
+                assert!(events[1].contains(r#""method":"Network.loadingFailed""#));
+                assert!(events[1].contains(r#""errorText":"net::ERR_CERT_DATE_INVALID","canceled":false"#));
+            } else {
+                assert_eq!(fetched.outcome.unwrap(), b"hello");
+                assert_eq!(events.len(), 3);
+                assert!(events[1].contains(r#""status":201,"statusText":"Created""#));
+                assert!(events[1].contains(r#""X-Test":"actual""#));
+                assert!(events[2].contains(r#""method":"Network.loadingFinished""#));
+            }
+            for event in events.iter() { assert!(devtools_endpoint::json_parser::to_cbor(event.as_bytes()).is_ok()); }
+        }
+    }
+
+    #[test]
+    fn navigation_reports_form_body_and_verified_h2_headers() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use crate::{Closing, FormSource, HttpsOrigin, HttpsPost, NetLog, OriginScript, RelayMode, fixture_tls, https_navigate_through_traced, https_post_through_traced, spawn_relay};
+        let encoded = include_str!("../data/cdp/browser-h2-transfer.txt").lines().next().unwrap().split('|').nth(2).unwrap();
+        let frames = (0..encoded.len()).step_by(2).map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).unwrap()).collect();
+        let mut h2 = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+        h2.alpn = vec![b"h2".to_vec()];
+        let form = HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(), closing: Closing::CloseNotify,
+        });
+        for (origin, is_form) in [(h2, false), (form, true)] {
+            let events = Rc::new(RefCell::new(Vec::<String>::new()));
+            let sink = Rc::clone(&events);
+            let (head, _received) = smol::channel::bounded(1);
+            let cdp = super::Cdp::with_navigation(head, "frame".into(), "loader".into(), move |event| sink.borrow_mut().push(event.to_owned()));
+            let mut relay = spawn_relay(RelayMode::Https(origin));
+            let fetched = if is_form {
+                https_post_through_traced(relay.address(), Arc::clone(relay.counter()), HttpsPost {
+                    url: "https://verified.https.test/", body: b"a=1", content_type: "application/x-www-form-urlencoded", source: FormSource::Opaque,
+                }, &fixture_tls(), &NetLog::disabled(), &cdp)
+            } else {
+                https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), "https://verified.https.test/", &fixture_tls(), &NetLog::disabled(), &cdp)
+            };
+            relay.stop_and_join();
+            assert!(fetched.outcome.is_ok());
+            let events = events.borrow();
+            assert_eq!(events.len(), 3);
+            if is_form {
+                assert!(events[0].contains(r#""method":"POST""#));
+                assert!(events[0].contains(r#""hasPostData":true,"postData":"a=1""#));
+                assert!(events[0].contains(r#""Content-Type":"application/x-www-form-urlencoded""#));
+            } else {
+                assert!(events[1].contains(r#""status":200,"statusText":"""#));
+                assert!(events[1].contains(r#""content-type":"text/html""#));
+                assert!(events[1].contains(r#""protocol":"h2""#));
+                assert!(events[2].contains(r#""encodedDataLength":111"#));
+            }
+        }
+    }
 
     #[test]
     fn an_unmapped_net_error_renders_as_err_failed() {
