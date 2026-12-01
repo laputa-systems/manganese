@@ -37,11 +37,21 @@ pub struct NavigationResult {
     pub is_download: bool,
 }
 
+/// Cache policy selected by the active debugger sessions for a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachePolicy {
+    /// Use the normal document request policy.
+    Default,
+    /// Bypass cache for the document request.
+    Bypass,
+}
+
 /// A target navigation, optionally carrying a single-use debugger response.
 /// Dropping an unanswered debugger command reports an error to its session.
 pub struct NavigationCommand {
     pub(crate) target_id: String,
     pub(crate) url: String,
+    pub(crate) cache_policy: CachePolicy,
     pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
     pub(crate) registry: Weak<Mutex<Registry>>,
@@ -100,6 +110,8 @@ impl NavigationCommand {
     pub fn target_id(&self) -> &str { &self.target_id }
     /// The URL requested by the DevTools client.
     pub fn url(&self) -> &str { &self.url }
+    /// The target's cache policy at the time the navigation was requested.
+    pub fn cache_policy(&self) -> CachePolicy { self.cache_policy }
     /// The page lifetime, which outlives a detached debugger session.
     pub fn target_lifetime(&self) -> TargetLifetime { TargetLifetime(self.target_closed.clone()) }
 

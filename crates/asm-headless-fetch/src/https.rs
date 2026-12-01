@@ -1140,9 +1140,10 @@ fn h2_request(spec: &str) -> http::Request<()> {
 fn h2_navigation_builder(info: &http1::request::RequestInfo, prepared: &http1::client::PreparedRequest, url: &str) -> http::request::Builder {
     let mut request = h2_request_builder(url).method(info.method.as_slice());
     if let http1::request::UploadBody::Bytes(body) = &info.upload {
-        request = request.header("content-length", body.len())
-            .header("cache-control", prepared.header(b"Cache-Control").expect("the form validates the cache"));
+        request = request.header("content-length", body.len());
     }
+    if let Some(value) = prepared.header(b"Pragma") { request = request.header("pragma", value); }
+    if let Some(value) = prepared.header(b"Cache-Control") { request = request.header("cache-control", value); }
     for (name, value) in &info.caller_headers {
         request = request.header(name.as_slice(), value.as_slice());
     }
@@ -1424,18 +1425,18 @@ pub async fn https_request_cancellable(
 
 pub(crate) async fn https_navigation(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    tls: &BrowserTls, log: &NetLog, cdp: &Cdp,
+    tls: &BrowserTls, cache_load: http1::request::CacheLoad, log: &NetLog, cdp: &Cdp,
 ) -> HttpsResponseFetch {
     if !canonical_https_target(url) {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     }
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document, None).await
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(cache_load), None).await
 }
 
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
-    Document,
+    Document(http1::request::CacheLoad),
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1459,8 +1460,9 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
-    let body_mode = if matches!(kind, HttpsRequest::Document) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
+    let body_mode = if matches!(kind, HttpsRequest::Document(_)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let mut info = crate::navigation_request_info(url);
+    if let HttpsRequest::Document(cache_load) = &kind { info.cache_load = *cache_load; }
     if let HttpsRequest::Post(post) = &kind {
         info.method = b"POST".to_vec();
         info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
@@ -1627,7 +1629,7 @@ async fn https_request_through(
                         }
                         let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                            HttpsRequest::Navigation | HttpsRequest::Document => (
+                            HttpsRequest::Navigation | HttpsRequest::Document(_) => (
                                 h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
                                 h2_client::RequestPriority::Highest,
                             ),

@@ -207,6 +207,9 @@ impl Cdp {
     }
 
     pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
+            "text/plain"
+        } else { mime_type };
         let location = if self.navigation.is_some() && http1::redirect::is_redirect_status(status) {
             headers.iter().find(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty()).map(|(_, value)| value.to_vec())
         } else { None };

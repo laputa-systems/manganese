@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use devtools_endpoint::endpoint::{Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationResult, TargetLifetime};
+use devtools_endpoint::endpoint::{CachePolicy, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationResult, TargetLifetime};
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
@@ -195,6 +195,10 @@ async fn navigate(
     deadline: Deadline, completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>, wake: Sender<()>,
 ) {
     let frame_id = command.target_id().to_owned();
+    let cache_load = match command.cache_policy() {
+        CachePolicy::Default => http1::request::CacheLoad::Normal,
+        CachePolicy::Bypass => http1::request::CacheLoad::BypassCache,
+    };
     let target_closed = command.target_lifetime();
     let mut url = command.url().to_owned();
     let mut command = Some(command);
@@ -212,9 +216,9 @@ async fn navigate(
         let mut request = Box::pin(async {
             let counter = Arc::clone(&network.counter);
             if url.starts_with("http://") {
-                http_navigate(network.relay, counter, &url, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
+                http_navigate(network.relay, counter, &url, cache_load, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
             } else {
-                crate::https::https_navigation(network.relay, counter, &url, &network.tls, &log, &cdp).await.outcome
+                crate::https::https_navigation(network.relay, counter, &url, &network.tls, cache_load, &log, &cdp).await.outcome
             }
         });
         let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },

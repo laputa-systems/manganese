@@ -358,6 +358,10 @@ https-network:
 https-page-navigate:
 	python3 -B oracle/harness/https/page_navigate.py
 
+.PHONY: https-document-service
+https-document-service:
+	python3 -B oracle/harness/https/document_service.py
+
 .PHONY: https-document-redirects
 https-document-redirects:
 	python3 -B oracle/harness/https/document_redirects.py

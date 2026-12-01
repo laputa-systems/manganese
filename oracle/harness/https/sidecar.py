@@ -23,6 +23,7 @@ HANDSHAKES = {case['name']: [] for case in CONFIG['cases']}
 CONNECTS = {case['name']: [] for case in CONFIG['cases']}
 CLIENTHELLOS = {}
 H2FRAMES = {}
+FIRST_HEADERS = {}
 H2SERVER = {}
 H1_FALLBACK = {}
 H1_ALPN = {}
@@ -296,6 +297,8 @@ def h2_exchange(channel, case):
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
             request_end = offset + 9 + length
+            with LOCK:
+                FIRST_HEADERS.setdefault(name, bytes(data[offset:request_end]).hex())
             if ((case['post_value'] is not None and (not case['same_origin_form'] or not flags & 1))
                     or (case['stream_chunks'] is not None and not flags & 1)):
                 upload = bytearray()
@@ -729,6 +732,7 @@ with LOCK:
               'forced': FORCED, 'socks_bind': f"{SOCKS['host']}:{SOCKS['port']}"}
     if CONFIG.get('capture_network'):
         result['network'] = NETWORK
+        result['first_headers'] = FIRST_HEADERS
     if CONFIG['observe_idle_shutdown']:
         result['idle_shutdown'] = IDLE_RESULT
     if H1_FALLBACK:

@@ -251,7 +251,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
         'failures': failures,
     }
     (run_dir / 'evidence.json').write_text(json.dumps(evidence, indent=2, sort_keys=True))
-    return {'failures': failures, 'evidence': evidence, 'run_dir': run_dir, 'output': output}
+    return {'failures': failures, 'evidence': evidence, 'run_dir': run_dir, 'output': output, 'config': config}
 
 
 def sample():
