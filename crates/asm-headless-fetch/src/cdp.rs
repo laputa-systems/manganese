@@ -31,6 +31,7 @@ struct NavigationEvents {
     loader_id: String,
     publish: Box<dyn Fn(&str)>,
     terminal: Cell<bool>,
+    cache_response: RefCell<Option<crate::document_cache::ResponseInfo>>,
 }
 
 impl std::fmt::Debug for NavigationEvents {
@@ -112,12 +113,16 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false) }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), cache_response: RefCell::new(None) }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
     pub(crate) fn set_certificate_transparency(&self, ct: Option<tls_client::CtCompliance>) { self.certificate_transparency.set(ct); }
     pub(crate) fn set_tls_parameters(&self, version: Option<u16>, suite: Option<u16>) { self.tls_parameters.set(version.zip(suite)); }
+
+    pub(crate) fn take_cache_response(&self) -> Option<crate::document_cache::ResponseInfo> {
+        self.navigation.as_ref()?.cache_response.take()
+    }
 
     pub(crate) fn set_redirect_response(&self, response: Option<String>) { *self.redirect_response.borrow_mut() = response; }
     pub(crate) fn follow_redirect(&self) { self.redirect_followed.set(true); }
@@ -235,6 +240,13 @@ impl Cdp {
                 security_fields.push(format!("\"certificateTransparencyCompliance\":{}", string(value)));
             }
             let security = if security_fields.is_empty() { String::new() } else { format!(",\"securityDetails\":{{{}}}", security_fields.join(",")) };
+            if status == 200 && !from_disk_cache {
+                navigation.cache_response.replace(Some(crate::document_cache::ResponseInfo {
+                    protocol: protocol.to_owned(), status_text: status_text.to_owned(), mime_type: mime_type.to_owned(),
+                    response_time: crate::document_cache::now(), chain: self.verified_chain.borrow().clone(),
+                    ct: self.certificate_transparency.get(), tls: self.tls_parameters.get(),
+                }));
+            }
             let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{security}}}", string(&request.url), string(status_text), header_object(headers, b"set-cookie"), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
             else if status != 304 { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }

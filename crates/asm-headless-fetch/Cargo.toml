@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+http-cache = { path = "../http-cache" }
 cookies = { path = "../cookies" }
 profile-cookies = { path = "../profile-cookies" }
 devtools-endpoint = { path = "../devtools-endpoint" }

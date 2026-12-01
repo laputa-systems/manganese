@@ -1507,3 +1507,89 @@ fn browser_close_joins_the_service_after_a_completed_h2_navigation() {
     assert_eq!(relay.counter().active(), 0);
     relay.stop_and_join();
 }
+
+#[test]
+fn fresh_document_gets_share_the_verified_response_across_targets() {
+    let origins = [("first", "max-age=3600"), ("fresh", "no-store"), ("last!", "no-store")].map(|(body, policy)| {
+        let response = format!("HTTP/1.1 200 Fine\r\nContent-Type: text/plain\r\nCache-Control: {policy}\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{body}");
+        HttpsOrigin::new(OriginScript::Respond { response: response.into_bytes(), closing: Closing::CloseNotify })
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(origins.into()));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let leaf = base64(include_bytes!("../data/leaf.der"));
+    for (bypass, cached, expected) in [(false, false, "first"), (false, true, "first"), (true, false, "fresh"), (false, false, "last!")] {
+        let target = create_page(&mut browser);
+        let mut page = Client::open(address, &format!("/devtools/page/{target}"));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        if bypass {
+            page.send_text(br#"{"id":2,"method":"Network.setCacheDisabled","params":{"cacheDisabled":true}}"#);
+            assert_eq!(page.read_text(), r#"{"id":2,"result":{}}"#);
+        }
+        page.send_text(br#"{"id":3,"method":"Page.navigate","params":{"url":"https://verified.https.test/document"}}"#);
+        let mut messages = Vec::new();
+        while !messages.iter().any(|s: &String| s.contains("Network.loadingFinished")) || !messages.iter().any(|s| s.contains(r#""id":3"#)) {
+            messages.push(page.read_text());
+        }
+        let response = messages.iter().find(|s| s.contains("Network.responseReceived")).unwrap();
+        assert!(response.contains(&format!(r#""fromDiskCache":{cached}"#)), "{response}");
+        assert!(response.contains(r#""statusText":"Fine""#));
+        assert!(response.contains(r#""certificateTransparencyCompliance":"not-compliant""#));
+        if cached {
+            assert!(messages.iter().any(|s| s.contains(r#""encodedDataLength":0"#)));
+        }
+        let document = completion_for(&service, &target);
+        assert_eq!(document.outcome.unwrap().body, expected.as_bytes());
+        page.send_text(format!(r#"{{"id":4,"method":"Network.getResponseBody","params":{{"requestId":"{}"}}}}"#, document.loader_id).as_bytes());
+        assert!(page.read_text().contains(&format!(r#""body":"{expected}""#)));
+        page.send_text(br#"{"id":5,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test"}}"#);
+        assert!(page.read_text().contains(&leaf));
+        page.close_and_expect_shutdown();
+        close_target(&mut browser, &target);
+    }
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn a_cookie_vary_miss_replaces_an_h1_document_with_a_reusable_h2_document() {
+    let first = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nSet-Cookie: variant=b; Secure\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\n\r\none".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut block = vec![0x88];
+    for (index, value) in [(24u8, "max-age=3600"), (59, "cookie"), (31, "text/plain")] {
+        block.extend_from_slice(&[0x0f, index - 15, value.len() as u8]);
+        block.extend_from_slice(value.as_bytes());
+    }
+    let mut frames = vec![0, 0, block.len() as u8, 1, 4, 0, 0, 0, 1];
+    frames.extend(block);
+    frames.extend_from_slice(&[0, 0, 3, 0, 1, 0, 0, 0, 1]);
+    frames.extend_from_slice(b"two");
+    let mut second = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    second.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    for (cached, protocol, body) in [(false, "http/1.1", b"one"), (false, "h2", b"two"), (true, "h2", b"two")] {
+        let target = create_page(&mut browser);
+        let mut page = Client::open(address, &format!("/devtools/page/{target}"));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/vary"}}"#);
+        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let response = messages.iter().find(|s| s.contains("Network.responseReceived")).unwrap();
+        assert!(response.contains(&format!(r#""fromDiskCache":{cached}"#)) && response.contains(&format!(r#""protocol":"{protocol}""#)), "{response}");
+        assert_eq!(completion_for(&service, &target).outcome.unwrap().body, body);
+        page.close_and_expect_shutdown();
+        close_target(&mut browser, &target);
+    }
+    assert_eq!(*relay.observations().h2.request_streams.lock().unwrap(), [1]);
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}

@@ -1528,6 +1528,10 @@ async fn https_request_through(
     let executor = smol::LocalExecutor::new();
     let body_mode = if matches!(kind, HttpsRequest::Document(..)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let mut info = crate::navigation_request_info(url);
+    let cache = match &kind {
+        HttpsRequest::Document(headers, _) => headers.cache.clone(),
+        _ => None,
+    };
     let sessions = if let HttpsRequest::Document(headers, sessions) = &mut kind {
         headers.apply(&mut info);
         Some(*sessions)
@@ -1770,6 +1774,13 @@ async fn https_request_through(
                         return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode).await;
                     }
                 }
+            }
+        };
+        let mut transport = Box::pin(fetch);
+        let fetch = async {
+            match &cache {
+                Some(cache) => cache.fetch(url, info.cache_load, &request, cdp, transport.as_mut()).await,
+                None => transport.as_mut().await,
             }
         };
         let outcome = if let Some(deadline) = deadline {

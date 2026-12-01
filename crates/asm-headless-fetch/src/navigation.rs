@@ -31,6 +31,7 @@ struct PageNetwork {
     tls: BrowserTls,
     publisher: EventPublisher,
     cookies: RefCell<cookies::CookieJar>,
+    cache: Rc<crate::document_cache::DocumentCache>,
     sessions: crate::https::DocumentSessions,
 }
 
@@ -124,7 +125,7 @@ impl NavigationService {
                 }
                 None => cookies::CookieJar::in_memory(),
             };
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, cookies: RefCell::new(cookies) });
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, cache: Rc::default(), cookies: RefCell::new(cookies) });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
@@ -250,7 +251,7 @@ async fn navigate(
     let mut hops = 0;
     let result = loop {
         hops += 1;
-        let headers = crate::DocumentHeaders { cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
+        let headers = crate::DocumentHeaders { cache: Some(Rc::clone(&network.cache)), cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
         let (head_tx, head_rx) = smol::channel::bounded(1);
         let publisher = network.publisher.clone();
         let page = Session::Page(frame_id.clone());

@@ -328,7 +328,7 @@ impl<B: Backend> Cache<B> {
                     headers: merged,
                     request_time: self.now,
                     response_time: self.now,
-                    vary: vary_of(&parsed, sent),
+                    vary: vary_of(&parsed, |name| sent.get(name)),
                 };
                 self.write_meta(&key, &updated);
                 return Ok(Decision {
@@ -353,7 +353,7 @@ impl<B: Backend> Cache<B> {
             return Ok(self.serve(request, &key, &cached, partial, false, false));
         }
 
-        let vary_mismatch = cached.vary.as_ref().is_some_and(|vary| !vary_matches(vary, sent));
+        let vary_mismatch = cached.vary.as_ref().is_some_and(|vary| !vary_matches(vary, |name| sent.get(name)));
         let validation = if vary_mismatch || matches!(method, "PUT" | "DELETE" | "PATCH") {
             Validation::Synchronous
         } else {
@@ -391,7 +391,7 @@ impl<B: Backend> Cache<B> {
             let updated = Cached {
                 request_time: self.now,
                 response_time: self.now,
-                vary: vary_of(&merged, &headers_to_send),
+                vary: vary_of(&merged, |name| headers_to_send.get(name)),
                 headers: merged,
             };
             self.write_meta(&key, &updated);
@@ -502,12 +502,7 @@ impl<B: Backend> Cache<B> {
                 async_revalidation: false,
             });
         }
-        let stored = Cached {
-            headers: filter_transient(&headers),
-            request_time: self.now,
-            response_time: self.now,
-            vary: vary_of(&headers, sent),
-        };
+        let stored = Cached::from_response(&headers, |name| sent.get(name), self.now, self.now);
         if !self.write_meta(key, &stored) {
             let _ = self.op(|backend| backend.doom_entry(key));
             return Ok(Decision {
@@ -711,11 +706,33 @@ impl Span {
 }
 
 #[derive(Clone, Debug)]
-struct Cached {
+pub struct Cached {
     headers: HttpResponseHeaders,
     request_time: i64,
     response_time: i64,
     vary: Option<Vary>,
+}
+
+impl Cached {
+    fn from_response<'a>(headers: &HttpResponseHeaders, field: impl Fn(&[u8]) -> Option<&'a [u8]>, request_time: i64, response_time: i64) -> Self {
+        Self { headers: filter_transient(headers), request_time, response_time, vary: vary_of(headers, field) }
+    }
+
+    /// Captures a complete 200 GET for reuse. Times are Unix microseconds.
+    pub fn complete_get<'a>(headers: &HttpResponseHeaders, field: impl Fn(&[u8]) -> Option<&'a [u8]>, request_time: i64, response_time: i64) -> Option<Self> {
+        if headers.response_code() != 200 || has_no_store(headers) { return None; }
+        Some(Self::from_response(headers, field, request_time, response_time))
+    }
+
+    /// Whether a matching GET can use the stored response without contacting its origin.
+    pub fn fresh_for<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>, now: i64) -> bool {
+        self.vary.as_ref().is_none_or(|vary| vary_matches(vary, field))
+            && headers::requires_validation(&self.headers, self.request_time, self.response_time, now) == Validation::None
+    }
+
+    pub fn headers(&self) -> &HttpResponseHeaders { &self.headers }
+
+    pub fn metadata_length(&self) -> usize { serialize(self).len() }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -909,7 +926,7 @@ fn conditionalize(cached: &HttpResponseHeaders, conditional: &mut Headers, vary_
     true
 }
 
-fn vary_of(headers: &HttpResponseHeaders, sent: &Headers) -> Option<Vary> {
+fn vary_of<'a>(headers: &HttpResponseHeaders, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> Option<Vary> {
     let names: Vec<Vec<u8>> = headers.enumerate_header(b"vary").map(<[u8]>::to_vec).collect();
     if names.is_empty() {
         return None;
@@ -921,19 +938,19 @@ fn vary_of(headers: &HttpResponseHeaders, sent: &Headers) -> Option<Vary> {
         names
             .into_iter()
             .map(|name| {
-                let value = sent.get(&name).map(<[u8]>::to_vec).unwrap_or_default();
+                let value = field(&name).unwrap_or_default().to_vec();
                 (name, value)
             })
             .collect(),
     ))
 }
 
-fn vary_matches(vary: &Vary, sent: &Headers) -> bool {
+fn vary_matches<'a>(vary: &Vary, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> bool {
     match vary {
         Vary::Star => false,
         Vary::Fields(fields) => fields
             .iter()
-            .all(|(name, value)| sent.get(name).map(<[u8]>::to_vec).unwrap_or_default() == *value),
+            .all(|(name, value)| field(name).unwrap_or_default() == value.as_slice()),
     }
 }
 

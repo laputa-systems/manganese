@@ -39,6 +39,7 @@ mod cdp;
 pub use cdp::Cdp;
 
 mod content_decoding;
+mod document_cache;
 
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
@@ -681,6 +682,7 @@ async fn dial(egress: &SocksConnector<TrackedRelay>, destination: Destination) -
 }
 
 struct DocumentHeaders {
+    cache: Option<Rc<document_cache::DocumentCache>>,
     cache_load: CacheLoad,
     cookie_line: Vec<u8>,
 }
@@ -773,7 +775,7 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, DocumentHeaders { cache_load: CacheLoad::Normal, cookie_line: Vec::new() }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
+    http_navigate(relay, counter, url, DocumentHeaders { cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new() }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
 }
 
 async fn http_navigate(
@@ -801,6 +803,13 @@ async fn http_navigate(
         let fetch = async {
             fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None, mode).await
                 .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
+        };
+        let mut transport = Box::pin(fetch);
+        let fetch = async {
+            match &headers.cache {
+                Some(cache) => cache.fetch(url, info.cache_load, &request, cdp, transport.as_mut()).await,
+                None => transport.as_mut().await,
+            }
         };
         let result = if let Some(deadline) = deadline {
             let cancel = async {

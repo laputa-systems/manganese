@@ -157,6 +157,7 @@ dependencies = [
  "h12tiny-core",
  "h2-client",
  "http",
+ "http-cache",
  "http1",
  "laputa-brotli",
  "laputa-h2-futures-lite",
