@@ -99,6 +99,7 @@ pub enum Event {
     Fault { operation: Operation, key: String, error: i32 },
 }
 
+#[derive(Debug)]
 pub struct Entry {
     pub meta: Vec<u8>,
     pub body: Vec<u8>,
@@ -131,6 +132,7 @@ pub trait Backend {
 /// entry is dropped when the store outgrows its byte budget. As with
 /// `MemBackendImpl`, the largest writable stream is an eighth of that budget
 /// and an entry that is being written is not a candidate for eviction.
+#[derive(Debug)]
 pub struct MemoryBackend {
     entries: BTreeMap<String, Entry>,
     max_bytes: i64,

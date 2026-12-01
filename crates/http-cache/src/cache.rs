@@ -35,7 +35,7 @@ pub enum CacheMode {
 
 /// The record the harness and the candidate both produce. The cache and the
 /// scripted network share it so their lines appear in execution order.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Log {
     text: Rc<RefCell<String>>,
 }
@@ -138,6 +138,7 @@ pub fn header_line(log: &Log, name: &[u8], value: &[u8]) {
     log.line(format!("header {}={}", hex(name), hex(value)));
 }
 
+#[derive(Debug)]
 pub struct Cache<B: Backend> {
     backend: B,
     mode: CacheMode,
@@ -319,9 +320,7 @@ impl<B: Backend> Cache<B> {
             if cached.headers.response_code() != 200 || !external.matches(&cached.headers) {
                 return self.pass_through(request, flags, partial, sent, network);
             }
-            let Some(response) = self.fetch_network(request, sent, network)? else {
-                return Ok(unavailable());
-            };
+            let response = self.fetch_network(request, sent, network)?;
             let parsed = parse_status(&response).map_err(Retry::Fail)?;
             if parsed.response_code() == 304 {
                 let merged = headers::update(&cached.headers, &parsed);
@@ -336,12 +335,12 @@ impl<B: Backend> Cache<B> {
                     headers: parsed,
                     body: Body::Literal(response.body),
                     doom_at_body: None,
-        was_cached: false,
+                    was_cached: false,
                     network_accessed: true,
                     async_revalidation: false,
                 });
             }
-            return Ok(self.store(request, &key, response, partial, sent));
+            return self.store(request, &key, response, partial, sent);
         }
 
         if mode == Mode::Read {
@@ -385,9 +384,7 @@ impl<B: Backend> Cache<B> {
         let mut conditional = sent.clone();
         let conditionalized = conditionalize(&cached.headers, &mut conditional, vary_mismatch);
         let headers_to_send = if conditionalized { conditional } else { sent.clone() };
-        let Some(response) = self.fetch_network(request, &headers_to_send, network)? else {
-            return Ok(unavailable());
-        };
+        let response = self.fetch_network(request, &headers_to_send, network)?;
         let parsed = parse_status(&response).map_err(Retry::Fail)?;
         if conditionalized && parsed.response_code() == 304 {
             let merged = headers::update(&cached.headers, &parsed);
@@ -400,7 +397,7 @@ impl<B: Backend> Cache<B> {
             self.write_meta(&key, &updated);
             return Ok(self.serve(request, &key, &updated, partial, true, false));
         }
-        Ok(self.store(request, &key, response, partial, &headers_to_send))
+        self.store(request, &key, response, partial, &headers_to_send)
     }
 
     fn fetch_network(
@@ -408,9 +405,9 @@ impl<B: Backend> Cache<B> {
         request: &Request,
         headers: &Headers,
         network: &mut dyn Network,
-    ) -> Result<Option<NetResponse>, Retry> {
+    ) -> Result<NetResponse, Retry> {
         let net_request = NetRequest { method: request.method.clone(), url: request.url.clone(), headers: headers.clone() };
-        network.fetch(&net_request).map(Some).map_err(Retry::Fail)
+        network.fetch(&net_request).map_err(Retry::Fail)
     }
 
     fn pass_through(
@@ -422,13 +419,8 @@ impl<B: Backend> Cache<B> {
         network: &mut dyn Network,
     ) -> Result<Decision, Retry> {
         let headers = partial.take().map_or_else(|| sent.clone(), |state| state.with_range());
-        let Some(response) = self.fetch_network(request, &headers, network)? else {
-            return Ok(unavailable());
-        };
-        let parsed = match parse_status(&response) {
-            Ok(parsed) => parsed,
-            Err(_) => return Ok(unavailable()),
-        };
+        let response = self.fetch_network(request, &headers, network)?;
+        let parsed = parse_status(&response).map_err(Retry::Fail)?;
         let status = parsed.response_code();
         if !flags.disable && self.mode == CacheMode::Normal && request.method == "POST" && (200..400).contains(&status) {
             if let Some(key) = key::cache_key(&request.url, request.load_flags) {
@@ -455,7 +447,7 @@ impl<B: Backend> Cache<B> {
     ) -> Result<Decision, Retry> {
         let net_request = NetRequest { method: request.method.clone(), url: request.url.clone(), headers: sent.clone() };
         match network.fetch(&net_request) {
-            Ok(response) => Ok(self.store(request, key, response, partial, sent)),
+            Ok(response) => self.store(request, key, response, partial, sent),
             Err(error) => Err(Retry::FailDeferred(error, key.to_owned())),
         }
     }
@@ -467,22 +459,20 @@ impl<B: Backend> Cache<B> {
         response: NetResponse,
         partial: &mut Option<Partial>,
         sent: &Headers,
-    ) -> Decision {
-        let Ok(headers) = parse_status(&response) else {
-            return unavailable();
-        };
+    ) -> Result<Decision, Retry> {
+        let headers = parse_status(&response).map_err(Retry::Fail)?;
         let status = headers.response_code();
         let partial_state = partial.take();
         if partial_state.is_some() && matches!(status, 206 | 304) {
             let _ = self.op(|backend| backend.doom_entry(key));
-            return Decision {
+            return Ok(Decision {
                 headers,
                 body: Body::Literal(response.body),
                 doom_at_body: None,
-        was_cached: false,
+                was_cached: false,
                 network_accessed: true,
                 async_revalidation: false,
-            };
+            });
         }
         let network_body = response.body;
         let body = if request.method == "HEAD" { Vec::new() } else { network_body.clone() };
@@ -491,26 +481,26 @@ impl<B: Backend> Cache<B> {
             if (100..400).contains(&status) {
                 let _ = self.op(|backend| backend.doom_entry(key));
             }
-            return Decision {
+            return Ok(Decision {
                 headers,
                 body: Body::Literal(network_body),
                 doom_at_body: None,
                 was_cached: false,
                 network_accessed: true,
                 async_revalidation: false,
-            };
+            });
         }
         let storable = request.method != "HEAD" && status != 206 && !has_no_store(&headers);
         if !storable {
             let _ = self.op(|backend| backend.doom_entry(key));
-            return Decision {
+            return Ok(Decision {
                 headers,
                 body: Body::Literal(network_body),
                 doom_at_body: None,
                 was_cached: false,
                 network_accessed: true,
                 async_revalidation: false,
-            };
+            });
         }
         let stored = Cached {
             headers: filter_transient(&headers),
@@ -520,24 +510,24 @@ impl<B: Backend> Cache<B> {
         };
         if !self.write_meta(key, &stored) {
             let _ = self.op(|backend| backend.doom_entry(key));
-            return Decision {
+            return Ok(Decision {
                 headers,
                 body: Body::Literal(network_body),
                 doom_at_body: None,
                 was_cached: false,
                 network_accessed: true,
                 async_revalidation: false,
-            };
+            });
         }
         if body_is_too_large(&self.backend, body.len()) {
-            return Decision {
+            return Ok(Decision {
                 headers,
                 body: Body::Literal(network_body),
                 doom_at_body: Some(key.to_owned()),
                 was_cached: false,
                 network_accessed: true,
                 async_revalidation: false,
-            };
+            });
         }
         if self.op(|backend| backend.write(key, BODY as u8, 0, &body, true)).is_err() {
             // The first body write on a stored response is the truncation the
@@ -545,14 +535,14 @@ impl<B: Backend> Cache<B> {
             // stop the response, and the cache retries the copy.
             let _ = self.op(|backend| backend.write(key, BODY as u8, 0, &body, true));
         }
-        Decision {
+        Ok(Decision {
             headers,
             body: Body::Literal(network_body),
             doom_at_body: None,
             was_cached: false,
             network_accessed: true,
             async_revalidation: false,
-        }
+        })
     }
 
     fn write_meta(&mut self, key: &str, cached: &Cached) -> bool {
@@ -571,8 +561,14 @@ impl<B: Backend> Cache<B> {
     ) -> Decision {
         let mut headers = cached.headers.clone();
         if request.method == "HEAD" {
-            return Decision { headers, body: Body::None, doom_at_body: None,
-        was_cached: true, network_accessed, async_revalidation };
+            return Decision {
+                headers,
+                body: Body::None,
+                doom_at_body: None,
+                was_cached: true,
+                network_accessed,
+                async_revalidation,
+            };
         }
         let mut offset = 0u64;
         let mut length = usize::MAX / 2;
@@ -585,8 +581,14 @@ impl<B: Backend> Cache<B> {
                 length = (last - first + 1) as usize;
             }
         }
-        Decision { headers, body: Body::Stored { key: key.to_owned(), offset, length }, doom_at_body: None,
-        was_cached: true, network_accessed, async_revalidation }
+        Decision {
+            headers,
+            body: Body::Stored { key: key.to_owned(), offset, length },
+            doom_at_body: None,
+            was_cached: true,
+            network_accessed,
+            async_revalidation,
+        }
     }
 
     fn emit(&mut self, decision: Decision) {
@@ -1003,17 +1005,6 @@ fn parse_status(response: &NetResponse) -> Result<HttpResponseHeaders, i32> {
     }
     raw.extend_from_slice(b"\r\n\r\n");
     HttpResponseHeaders::try_to_create(&raw).ok_or(error::FAILED)
-}
-
-fn unavailable() -> Decision {
-    Decision {
-        headers: headers::build(b"HTTP/1.1 200 OK", &[]),
-        body: Body::None,
-        doom_at_body: None,
-        was_cached: false,
-        network_accessed: false,
-        async_revalidation: false,
-    }
 }
 
 fn serialize(cached: &Cached) -> Vec<u8> {

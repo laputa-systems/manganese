@@ -10,7 +10,6 @@ into seen and holdout lanes.
 import wire
 
 SECOND = 1_000_000
-MINUTE = 60 * SECOND
 
 GET = 'GET'
 HEAD = 'HEAD'
@@ -21,7 +20,6 @@ PATCH = 'PATCH'
 
 A = 'http://c.test/a'
 B = 'http://c.test/b'
-C = 'http://c.test/c'
 D = 'http://c.test/d?x=1'
 E = 'https://c.test/e'
 
@@ -88,7 +86,6 @@ def fresh_cases():
                                ('Last-Modified', DATES['base']), ('Date', DATES['base']), ('X-Keep', 'v')]
                     if status == 'HTTP/1.1 301 Moved Permanently':
                         headers.append(('Location', '/b'))
-                    second_headers = [('Content-Length', '3')] if second == 'replace' else []
                     second_response = (ok([('Cache-Control', directive), ('ETag', '"e"')], 'new')
                                        if second == 'replace' else not_modified([('X-New', '1')]))
                     add('fresh', [
@@ -98,7 +95,6 @@ def fresh_cases():
                         wire.request(A, GET, responses=[second_response]),
                         wire.entries(),
                     ])
-                    last = second_response
 
 
 def expires_cases():
@@ -404,7 +400,7 @@ def key_cases():
                 wire.request(A, GET), wire.request(B, GET), wire.entries()])
 
 
-def hidden_merges():
+def merge_cases():
     add('merge', [wire.setup(1 << 20),
                   wire.request(A, GET, responses=[response('HTTP/1.1 200 OK', [
                       ('Content-Length', '5'), ('Cache-Control', 'max-age=1'), ('ETag', '"e"'),
@@ -425,7 +421,7 @@ def hidden_merges():
 def all_cases():
     for builder in (fresh_cases, expires_cases, conditional_cases, method_cases, head_cases, vary_cases,
                     range_cases, load_cases, storage_cases, eviction_cases, fault_cases,
-                    network_error_cases, restart_cases, key_cases, hidden_merges):
+                    network_error_cases, restart_cases, key_cases, merge_cases):
         builder()
     unique = []
     seen_records = set()

@@ -14,6 +14,7 @@ const FAULT: u8 = 5;
 const RESPONSE: u8 = 0;
 const ERROR: u8 = 1;
 
+#[derive(Clone)]
 enum Script {
     Error(i32),
     Response { status: String, headers: Vec<(Vec<u8>, Vec<u8>)>, body: Vec<u8> },
@@ -49,17 +50,6 @@ impl Network for ScriptedNetwork {
         match item {
             Script::Error(code) => Err(code),
             Script::Response { status, headers, body } => Ok(NetResponse { status, headers, body }),
-        }
-    }
-}
-
-impl Clone for Script {
-    fn clone(&self) -> Script {
-        match self {
-            Script::Error(code) => Script::Error(*code),
-            Script::Response { status, headers, body } => {
-                Script::Response { status: status.clone(), headers: headers.clone(), body: body.clone() }
-            }
         }
     }
 }
@@ -239,11 +229,6 @@ fn read_response(reader: &mut Reader<'_>) -> Result<Script, ()> {
             let body = reader.long_bytes()?;
             match reader.u8()? {
                 0 => Ok(Script::Response { status, headers, body }),
-                1 => {
-                    let _after = reader.u32()?;
-                    let _error = reader.i32()?;
-                    Ok(Script::Response { status, headers, body })
-                }
                 _ => Err(()),
             }
         }

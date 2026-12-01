@@ -53,13 +53,6 @@ def partial(headers=(), body='ell'):
     return wire.response('HTTP/1.1 206 Partial Content', list(headers), body)
 
 
-def any_status(body=None):
-    status = RNG.choice(STATUSES)
-    if body is None:
-        body = RNG.choice(['', 'x', 'hello']) if status.endswith('200 OK') or '203' in status else ''
-    return wire.response(status, [('Content-Length', str(len(body)))], body)
-
-
 def cache_headers(directive=None, etag=True):
     headers = [('Cache-Control', directive or RNG.choice(DIRECTIVES))]
     if etag:
