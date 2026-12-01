@@ -241,6 +241,15 @@ cookies-record:
 cookies-anchor:
 	PYTHONPATH=oracle/harness/cookies python3 -B oracle/harness/cookies/anchor.py
 
+.PHONY: http-cache-harness
+http-cache-harness:
+	mkdir -p .work/tmp/http-cache
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane -e TMPDIR=/lane/.work/tmp/http-cache "$$tag" python3 -B /lane/oracle/harness/http-cache/build.py
+
+.PHONY: http-cache-record
+http-cache-record:
+	PYTHONPATH=oracle/harness/http-cache python3 -B oracle/harness/http-cache/record.py
+
 .PHONY: media-demux-harness
 media-demux-harness:
 	mkdir -p .work/tmp/media-demux

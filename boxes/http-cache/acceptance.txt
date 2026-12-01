@@ -1,0 +1,18 @@
+version 2
+box http-cache
+revision 4a6b5f7c5679a51b64309c20d4fee6dfaa0d822c
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:6bb153f997f2d2486359e6b55fbd15eed58e04b9230b8111be9572a093e0838c
+corpus sha256:cd0987616f9dcb1b44e5f2354e22c979493c9d95db142eb05d2f76abf780b367 seen 614 holdout 307
+oracle .work/tmp/http-cache/oracle sha256:5963a092acc7b299a762847ec144af9bae37fd9c82907d09ee18d052b4d8bcb6
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/http-cache sha256:ce0f19e8a466827c47251b5c7c636549e0e434d3bd338a92ca1431f8c3a5d92b
+dependencies cargo-lock sha256:79f627ba4589a98668e5663b657886d311d37ea6f6e2f62bce06458eef5b7127 tree sha256:bc91deb88f58faa7255afc57a94898af908815d76eb2a21f8733ca365468a24a
+snapshot vendor/smolith tree 194cc6cb42ee830bac8740b04b3b779defd9ee97
+run seen exit 0 items 614 614
+run holdout exit 0 items 307 307
+run fuzz exit 0 seed 1796094438933720364 requested 20000 completed 20000
+level source-harness met
+level frozen-browser pending: no frozen-browser hook exposes net::HttpCache entry operations, revalidation requests or stored bytes; CDP responseServedFromCache reports only whether a response came from cache
+level integration pending: make closure has not run
