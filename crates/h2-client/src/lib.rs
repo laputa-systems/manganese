@@ -207,6 +207,15 @@ impl Response {
         &self.headers
     }
 
+    /// The H2 response byte count Chromium uses for CDP transfer size.
+    ///
+    /// Read until end of stream before calling this to include the complete response.
+    pub fn encoded_data_length(&self) -> u64 {
+        let bytes = self.body.received_frame_bytes();
+        bytes.header_block_ends.checked_add(bytes.data_headers_and_payloads)
+            .expect("the response byte count fits in u64")
+    }
+
     /// The trailers that followed the body, once [`Self::next_chunk`] returned
     /// `None`.
     pub fn trailers(&self) -> Option<&HeaderMap> {

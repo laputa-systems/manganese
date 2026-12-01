@@ -81,6 +81,34 @@ fn an_https_handshake_failure_publishes_loading_failed_with_the_net_error() {
     );
 }
 
+#[test]
+fn an_h2_navigation_publishes_the_frozen_browser_transfer_size() {
+    let capture = include_str!("../data/cdp/browser-h2-transfer.txt");
+    assert_eq!(capture.lines().count(), 3, "plain, padded and continued responses");
+    for record in capture.lines() {
+        let mut fields = record.split('|');
+        let name = fields.next().expect("the case name");
+        let expected: usize = fields.next().expect("the encodedDataLength").parse().expect("a valid byte count");
+        let encoded = fields.next().expect("the response frames");
+        let frames = (0..encoded.len()).step_by(2)
+            .map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).expect("a frame byte"))
+            .collect();
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let cdp = Cdp::enabled();
+        let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp);
+        relay.stop_and_join();
+
+        assert_eq!(fetched.outcome.expect("the H2 navigation completes"), br#"<link rel="icon" href="data:,"><p>ok</p>"#);
+        assert_eq!(
+            cdp.render().last(),
+            Some(&format!(r#"{{"kind":"Network.loadingFinished","method":"GET","url":"{HTTPS_URL}","type":"Document","encodedDataLength":{expected}}}"#)),
+            "{name}",
+        );
+    }
+}
+
 fn assert_h2_loading_failed(script: OriginScript, code: i32, text: &str) {
     let mut origin = HttpsOrigin::new(script);
     origin.alpn = vec![b"h2".to_vec()];

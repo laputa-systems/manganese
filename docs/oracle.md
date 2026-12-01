@@ -209,9 +209,9 @@ the verified navigation; `make https-network` reproduces them. The assembly's `c
 follows the `NetLog` pattern and publishes `requestWillBeSent`, `responseReceived`, `loadingFinished`
 and `loadingFailed` with the request line, status, media type, protocol, cache flag, encoded data
 length, net error and cancellation flag. The three captured lines match exactly. `encodedDataLength`
-is the encoded HTTP/1 response size (status line, header block and body, 103 octets), as Chromium
-reports it; the HTTP/2 path reports body bytes only because `h2-client` exposes no response
-header-block length. Request and response headers, ids, timestamps, frame and loader fields, security
+is the encoded HTTP/1 response size (status line, header block and body, 103 octets). The H2
+comparison below measures the frame bytes Chromium counts for H2 completion.
+Request and response headers, ids, timestamps, frame and loader fields, security
 details, extra-info events and `dataReceived` boundaries are outside the comparison. Endpoint
 delivery is covered by `tests/cdp_delivery.rs`: a page session sends `Network.enable`, the endpoint
 answers `{}`, and the three events arrive as ordered WebSocket text frames, compressed when
@@ -262,6 +262,14 @@ Early transport EOF reports `ERR_CONNECTION_CLOSED`. The assembly asserts both n
 errors and their terminal CDP events. Smolith preserves the distinction between peer EOF and
 an actual socket write failure. Retry and fallback on HTTP/2 stream and connection errors
 remain open, including REFUSED_STREAM, HTTP_1_1_REQUIRED and GOAWAY handling.
+
+`make https-h2-transfer` captures the frozen browser's terminal CDP `encodedDataLength` and the
+response frames that produced it. Chromium counts the final frame of each header block and the
+nine-byte frame header plus unpadded payload for each DATA frame. The three pinned replies all
+deliver a 40-byte body. A single HEADERS frame yields 111 bytes with plain or padded DATA, while
+splitting the block across HEADERS and CONTINUATION yields 105. The assembly replays those exact
+frames through verified TLS and uses Smolith's per-stream counts for CDP completion.
+
 The `http2` box remains the source evidence for the initial profile; this client is the live
 implementation R1 C adds.
 

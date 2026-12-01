@@ -1,4 +1,4 @@
-use crate::codec::UserError;
+use crate::codec::{DecodedFrame, UserError};
 use crate::frame::{Reason, StreamId};
 use crate::{client, server};
 
@@ -7,12 +7,10 @@ use crate::proto::*;
 use crate::proto::ping_pong::ReceivedPing;
 
 use bytes::Bytes;
-use futures_core::Stream;
 use futures_io::AsyncRead;
 use std::collections::VecDeque;
 use std::io;
 use std::marker::PhantomData;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -430,9 +428,7 @@ where
                     // stop only when no frame is ready.
                     match ready!(self.poll_recv_frame(cx))? {
                         Some(frame) => {
-                            if self.handle_received_frame(frame)? {
-                                return Poll::Ready(Ok(()));
-                            }
+                            self.handle_received_frame(frame)?;
                             continue;
                         }
                         None => return Poll::Ready(Ok(())),
@@ -441,29 +437,20 @@ where
             }
 
             match ready!(self.poll_recv_frame(cx))? {
-                Some(frame) => {
-                    if self.handle_received_frame(frame)? {
-                        return Poll::Ready(Ok(()));
-                    }
-                }
+                Some(frame) => self.handle_received_frame(frame)?,
                 None => return Poll::Ready(Ok(())),
             }
         }
     }
 
     fn poll_recv_frame(&mut self, cx: &mut Context) -> Poll<Result<Option<ReceivedFrame>, Error>> {
-        match ready!(Pin::new(&mut self.codec).poll_next(cx)) {
-            Some(frame) => Poll::Ready(
-                self.inner
-                    .as_dyn()
-                    .recv_frame(Some(frame?))
-                    .map(Some),
-            ),
+        match ready!(self.codec.poll_frame(cx)) {
+            Some(frame) => Poll::Ready(self.inner.as_dyn().recv_frame(frame?).map(Some)),
             None => Poll::Ready(Ok(None)),
         }
     }
 
-    fn handle_received_frame(&mut self, frame: ReceivedFrame) -> Result<bool, Error> {
+    fn handle_received_frame(&mut self, frame: ReceivedFrame) -> Result<(), Error> {
         match frame {
             ReceivedFrame::Settings(frame) => {
                 if !frame.is_ack() {
@@ -480,9 +467,8 @@ where
                 self.inner.pending_refusal = Some(id);
             }
             ReceivedFrame::Continue => (),
-            ReceivedFrame::Done => return Ok(true),
         }
-        Ok(false)
+        Ok(())
     }
 
     fn clear_expired_reset_streams(&mut self) {
@@ -636,36 +622,36 @@ where
         self.go_away_now_data(reason, debug_data);
     }
 
-    fn recv_frame(&mut self, frame: Option<Frame>) -> Result<ReceivedFrame, Error> {
+    fn recv_frame(&mut self, decoded: DecodedFrame) -> Result<ReceivedFrame, Error> {
         use crate::frame::Frame::*;
-        match frame {
-            Some(Headers(frame)) => {
+        match decoded.frame {
+            Headers(frame) => {
                 tracing::trace!(?frame, "recv HEADERS");
-                match self.streams.recv_headers(frame)? {
+                match self.streams.recv_headers(frame, decoded.wire_len)? {
                     streams::RecvOutcome::Processed => (),
                     streams::RecvOutcome::Refused(id) => return Ok(ReceivedFrame::Refused(id)),
                 }
             }
-            Some(Data(frame)) => {
+            Data(frame) => {
                 tracing::trace!(?frame, "recv DATA");
                 self.streams.recv_data(frame)?;
             }
-            Some(Reset(frame)) => {
+            Reset(frame) => {
                 tracing::trace!(?frame, "recv RST_STREAM");
                 self.streams.recv_reset(frame)?;
             }
-            Some(PushPromise(frame)) => {
+            PushPromise(frame) => {
                 tracing::trace!(?frame, "recv PUSH_PROMISE");
                 match self.streams.recv_push_promise(frame)? {
                     streams::RecvOutcome::Processed => (),
                     streams::RecvOutcome::Refused(id) => return Ok(ReceivedFrame::Refused(id)),
                 }
             }
-            Some(Settings(frame)) => {
+            Settings(frame) => {
                 tracing::trace!(?frame, "recv SETTINGS");
                 return Ok(ReceivedFrame::Settings(frame));
             }
-            Some(GoAway(frame)) => {
+            GoAway(frame) => {
                 tracing::trace!(?frame, "recv GOAWAY");
                 // This should prevent starting new streams,
                 // but should allow continuing to process current streams
@@ -674,7 +660,7 @@ where
                 self.streams.recv_go_away(&frame)?;
                 *self.error = Some(frame);
             }
-            Some(Ping(frame)) => {
+            Ping(frame) => {
                 tracing::trace!(?frame, "recv PING");
                 let status = self.ping_pong.recv_ping(frame);
                 if let ReceivedPing::MustAck(payload) = status {
@@ -689,18 +675,13 @@ where
                     self.go_away(last_processed_id, Reason::NO_ERROR);
                 }
             }
-            Some(WindowUpdate(frame)) => {
+            WindowUpdate(frame) => {
                 tracing::trace!(?frame, "recv WINDOW_UPDATE");
                 self.streams.recv_window_update(frame)?;
             }
-            Some(Priority(frame)) => {
+            Priority(frame) => {
                 tracing::trace!(?frame, "recv PRIORITY");
                 // TODO: handle
-            }
-            None => {
-                tracing::trace!("codec closed");
-                self.streams.recv_eof(false).expect("mutex poisoned");
-                return Ok(ReceivedFrame::Done);
             }
         }
         Ok(ReceivedFrame::Continue)
@@ -711,7 +692,6 @@ enum ReceivedFrame {
     Refused(StreamId),
     Settings(frame::Settings),
     Continue,
-    Done,
 }
 
 impl<T, B> Connection<T, client::Peer, B>

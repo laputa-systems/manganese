@@ -120,6 +120,8 @@ pub enum OriginScript {
     H2Reset { code: u32 },
     /// Closes the transport before sending response headers.
     H2Eof,
+    /// Writes encoded HTTP/2 response frames for the first stream.
+    H2WireResponse(Vec<u8>),
     H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
 }
 
@@ -521,7 +523,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     }
     match &origin.script {
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof => {
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -557,7 +559,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof => unreachable!("the HTTP/2 origin served the tunnel"),
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -606,6 +608,13 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     if fails_before_headers {
         server.write(&wire).expect("the HTTP/2 origin sends its final frames");
         server.stream.shutdown(std::net::Shutdown::Write).expect("the HTTP/2 origin half-closes");
+        server.observe_client_frames(observations);
+        return;
+    }
+    if let OriginScript::H2WireResponse(frames) = &origin.script {
+        assert_eq!(stream, 1, "the captured response belongs to the first stream");
+        wire.extend_from_slice(frames);
+        server.write(&wire).expect("the HTTP/2 origin sends the captured frames");
         server.observe_client_frames(observations);
         return;
     }
@@ -1040,7 +1049,9 @@ fn https_get_through(
                                 }
                             }
                         }
-                        cdp.loading_finished(body.len());
+                        let encoded_bytes = usize::try_from(response.encoded_data_length())
+                            .expect("the transfer size fits the x86-64 target");
+                        cdp.loading_finished(encoded_bytes);
                         crate::netlog::h2_session_close(log);
                         return Ok(body);
                     }
