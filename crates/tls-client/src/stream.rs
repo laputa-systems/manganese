@@ -217,7 +217,17 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
-            ClientHandshake::Complete(conn) => return Ok(TlsStream::new(io, conn, input, verification)),
+            ClientHandshake::Complete(conn) => {
+                let resumed = matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed | rustls::HandshakeKind::ResumedWithHelloRetryRequest));
+                if resumed && verification.is_none() {
+                    let (name, _) = crate::server_name(host);
+                    verification = conn.peer_identity().and_then(|identity| {
+                        let identity = rustls::client::danger::ServerIdentity::new(identity.identity(), &name, rustls::pki_types::UnixTime::now());
+                        certificates.verify(host, &identity).ok().map(|(_, outcome)| outcome)
+                    });
+                }
+                return Ok(TlsStream::new(io, conn, input, verification, resumed));
+            }
             _ => unreachable!("rustls added a client handshake state this driver does not handle"),
         };
     }
@@ -235,10 +245,11 @@ pub struct TlsStream<T> {
     scratch: Box<[u8]>,
     peer_closed: bool,
     verification: Option<cert_verify::Outcome>,
+    resumed: bool,
 }
 
 impl<T> TlsStream<T> {
-    fn new(io: T, conn: Connection<ClientSide, Tcp>, input: VecInput, verification: Option<cert_verify::Outcome>) -> Self {
+    fn new(io: T, conn: Connection<ClientSide, Tcp>, input: VecInput, verification: Option<cert_verify::Outcome>, resumed: bool) -> Self {
         Self {
             io,
             conn,
@@ -250,6 +261,7 @@ impl<T> TlsStream<T> {
             scratch: vec![0u8; READ_SIZE].into_boxed_slice(),
             peer_closed: false,
             verification,
+            resumed,
         }
     }
 
@@ -264,11 +276,11 @@ impl<T> TlsStream<T> {
     /// The negotiated cipher suite as its wire number.
     pub fn cipher_suite(&self) -> Option<u16> { self.conn.negotiated_cipher_suite().map(|suite| u16::from(suite.suite())) }
 
-    /// The certificate path built by the successful verifier, when this handshake invoked it.
+    /// The certificate path built by the verifier for this connection's authenticated identity.
     pub fn verified_chain(&self) -> Option<&[Vec<u8>]> { self.verification.as_ref().map(|outcome| outcome.chain.as_slice()) }
 
-    /// The successful verifier's certificate transparency result, when this handshake invoked it.
-    pub fn certificate_transparency(&self) -> Option<cert_verify::CtCompliance> { self.verification.as_ref().map(|outcome| outcome.ct) }
+    /// The verifier's certificate transparency result for a full handshake, if available.
+    pub fn certificate_transparency(&self) -> Option<cert_verify::CtCompliance> { (!self.resumed).then(|| self.verification.as_ref().map(|outcome| outcome.ct)).flatten() }
 
 }
 

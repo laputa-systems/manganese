@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
+use std::process::{Child, Command, Stdio};
 
 use asm_headless_fetch::{
     Cdp, Closing, Credential, FetchError, HttpsOrigin, NavigationService, NetLog, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, https_navigate_through_traced, rsa_fixture_tls, spawn_relay,
@@ -101,6 +102,68 @@ fn document_security_details_match_the_negotiated_suite() {
         drop(service);
         relay.stop_and_join();
     }
+}
+
+struct ResumptionPeer(Child);
+
+impl Drop for ResumptionPeer {
+    fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+}
+
+#[test]
+fn resumed_document_uses_the_authenticated_session_identity() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+    let child = Command::new("openssl").args(["s_server", "-accept", &address.to_string(), "-certform", "DER", "-cert", data.join("rsa-leaf.der").to_str().unwrap(), "-keyform", "DER", "-key", data.join("rsa-leaf.key.der").to_str().unwrap(), "-tls1_2", "-www", "-quiet"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("the TLS peer starts");
+    let _peer = ResumptionPeer(child);
+    let started = std::time::Instant::now();
+    while TcpStream::connect(address).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(5), "the TLS peer listens");
+        std::thread::yield_now();
+    }
+    let mut relay = spawn_relay(RelayMode::Forward(address));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), rsa_fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":9,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":9,"result":{}}"#);
+    let leaf = base64(include_bytes!("../data/rsa-leaf.der"));
+    let root = base64(include_bytes!("../data/rsa-root.der"));
+    for (id, expected) in [(1, "New,"), (2, "Reused,")] {
+        page.send_text(format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"https://verified.https.test/{id}"}}}}"#).as_bytes());
+        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let reply = messages.iter().find(|message| message.contains(&format!("\"id\":{id},"))).expect("the navigation reply");
+        let response = messages.iter().find(|message| message.contains("Network.responseReceived")).expect("the network response");
+        assert_eq!(response.contains("certificateTransparencyCompliance"), id == 1);
+        assert!(reply.contains("\"isDownload\":false"), "{reply}");
+        let document = completion_for_loader(&service, &reply).outcome.expect("the TLS document loads");
+        let body = String::from_utf8_lossy(&document.body);
+        assert!(body.contains(expected), "the TLS server must report {expected}: {body}");
+        page.send_text(br#"{"id":3,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test"}}"#);
+        assert_eq!(page.read_text(), format!(r#"{{"id":3,"result":{{"tableNames":["{leaf}","{root}"]}}}}"#));
+    }
+    page.send_text(br#"{"id":4,"method":"Page.navigate","params":{"url":"https://different.test/"}}"#);
+    let messages: Vec<_> = (0..3).map(|_| page.read_text()).collect();
+    let failed = messages.iter().find(|message| message.contains("\"id\":4,")).expect("the failed navigation reply");
+    assert!(failed.contains("net::ERR_CERT_COMMON_NAME_INVALID"), "{failed}");
+    assert!(completion_for_loader(&service, &failed).outcome.is_err());
+    page.send_text(br#"{"id":5,"method":"Network.getCertificate","params":{"origin":"https://different.test"}}"#);
+    assert_eq!(page.read_text(), r#"{"id":5,"result":{"tableNames":[]}}"#);
+    page.close_and_expect_shutdown();
+    drop(service);
+    let untrusted = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut other = Client::open(untrusted.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    other.send_text(br#"{"id":6,"method":"Page.navigate","params":{"url":"https://verified.https.test/"}}"#);
+    let failed = other.read_text();
+    assert!(failed.contains("net::ERR_CERT_AUTHORITY_INVALID"), "{failed}");
+    assert!(completion_for_loader(&untrusted, &failed).outcome.is_err());
+    other.send_text(br#"{"id":7,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test"}}"#);
+    assert_eq!(other.read_text(), r#"{"id":7,"result":{"tableNames":[]}}"#);
+    other.close_and_expect_shutdown();
+    drop(untrusted);
+    relay.stop_and_join();
 }
 
 fn capture() -> Vec<String> {
