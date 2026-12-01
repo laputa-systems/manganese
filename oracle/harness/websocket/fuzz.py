@@ -7,7 +7,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import fuzzdriver
-from cases import accept, binary, close_frame, continuation, frame, ping, pong, text
+from cases import accept, binary, close_frame, compressor, continuation, deflate, frame, ping, pong, text
 from wire import encode
 
 os.chdir(pathlib.Path(__file__).resolve().parents[3])
@@ -20,7 +20,7 @@ def payload(size, alphabet):
 
 
 def random_frame():
-    kind = rng.randrange(8)
+    kind = rng.randrange(10)
     size = rng.choice([0, 1, 2, 5, 40, 125, 126, 127, 999, 1000, 1001, 4096]) if rng.randrange(3) == 0 else rng.randrange(0, 80)
     if kind == 0:
         return text(payload(size, range(0x20, 0x7f)))
@@ -40,12 +40,26 @@ def random_frame():
         body = payload(rng.randrange(0, 3000), range(0, 256))
         cut = rng.randrange(0, len(body) + 1)
         return text(body[:cut], False) + continuation(body[cut:], True)
-    return text(b'', parse=True) if False else frame(True, 1, b'')
+    if kind == 8:
+        body = payload(size, range(0x20, 0x7f))
+        return frame(True, 1, deflate(body, compressor()), rsv1=True)
+    if kind == 9:
+        body = payload(size, range(0, 256))
+        cut = rng.randrange(0, len(body) + 1)
+        stream = compressor()
+        whole = deflate(body, stream)
+        split = rng.randrange(0, len(whole) + 1)
+        return frame(False, 2, whole[:split], rsv1=True) + continuation(whole[split:], True)
+    return frame(True, 1, b'')
 
 
 def generate(oracle):
     pieces = [random_frame() for _ in range(rng.randrange(1, 5))]
     response = accept() if rng.randrange(3) else accept([('Sec-WebSocket-Protocol', 'chat')])
+    if rng.randrange(3) == 0:
+        response = accept([('Sec-WebSocket-Extensions', 'permessage-deflate')])
+    elif rng.randrange(4) == 0:
+        response = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; server_no_context_takeover; client_no_context_takeover')])
     case = {'url': 'ws://ws1.test/fuzz', 'origin': 'http://origin.test', 'user_agent': 'Fuzz/1.0', 'accept_language': 'en-US,en;q=0.9',
             'end': rng.choice(['close', 'close', 'reset', 'hang'])}
     flattened = b''.join(pieces)

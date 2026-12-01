@@ -25,7 +25,9 @@ For an HTTP server handshake and upgraded transport, use h12tiny's
 [`websocket` feature](../../docs/h12tiny/application.md#router) and
 [interop test](../h12tiny/tests/websocket_interop.rs).
 Applications own subprotocols, authentication, task ownership, and message policy.
-Compression is unsupported.
+The framing carries the reserved1 bit (`Frame::rsv1` and `set_rsv1`); enabling
+`WebSocketRead::set_allow_rsv1` lets an extension such as permessage-deflate
+read those frames. Compression codecs stay application policy.
 
 See the [API documentation](https://docs.rs/laputa-fastwebsockets-futures-lite)
 for the frame interfaces. The fuzz targets use futures-I/O transports.

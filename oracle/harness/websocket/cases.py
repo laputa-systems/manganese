@@ -1,13 +1,14 @@
 import random
 import struct
+import zlib
 
 from wire import MAX_SEGMENT
 
 UA = 'Manganese/1.0'
 
 
-def frame(fin, opcode, payload):
-    first = (0x80 if fin else 0) | opcode
+def frame(fin, opcode, payload, rsv1=False):
+    first = (0x80 if fin else 0) | (0x40 if rsv1 else 0) | opcode
     length = len(payload)
     if length < 126:
         head = bytes([first, length])
@@ -36,6 +37,21 @@ def ping(payload=b''):
 
 def pong(payload=b''):
     return frame(True, 10, payload)
+
+
+def compressor(window_bits=15):
+    return zlib.compressobj(level=-1, wbits=-window_bits, memLevel=8, strategy=zlib.Z_DEFAULT_STRATEGY)
+
+
+def deflate(payload, stream):
+    data = stream.compress(payload) + stream.flush(zlib.Z_SYNC_FLUSH)
+    if not data.endswith(b'\x00\x00\xff\xff'):
+        raise ValueError('raw deflate did not end with a sync-flush marker')
+    return data[:-4]
+
+
+def compressed(payload, stream, opcode=2, fin=True, rsv1=True):
+    return frame(fin, opcode, deflate(payload, stream), rsv1)
 
 
 def close_frame(code=None, reason=b''):
@@ -319,6 +335,90 @@ def cases(lane):
         if rng.randrange(5) == 0:
             case['subprotocols'] = ['chat']
         out.append((f'{lane}-random-{index:03d}', case))
+
+    deflated = accept([('Sec-WebSocket-Extensions', 'permessage-deflate')])
+    deflated_no_takeover = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; server_no_context_takeover; client_no_context_takeover')])
+    deflated_client_max = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; client_max_window_bits=9')])
+    deflated_client_max_10 = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; client_max_window_bits=10')])
+    deflated_server_max = accept([('Sec-WebSocket-Extensions', 'permessage-deflate; server_max_window_bits=10')])
+
+    def deflate_frames(name, response, data, end='close'):
+        for index, style in enumerate(['whole', 'random']):
+            case = {'url': 'ws://ws1.test/chat', 'origin': 'http://origin.test', 'user_agent': UA,
+                    'segments': [response] + segment(data, rng, style), 'end': end}
+            if index == 1 and end == 'close':
+                case['end'] = 'reset'
+            out.append((f'{lane}-deflate-{name}-{index}', case))
+
+    deflate_frames('text', deflated, compressed(b'hello', compressor(), opcode=1))
+    deflate_frames('binary', deflated, compressed(bytes(range(32)), compressor()))
+    deflate_frames('empty', deflated, compressed(b'', compressor(), opcode=1))
+    deflate_frames('empty-frame', deflated, frame(True, 1, b'', rsv1=True))
+    stream = compressor()
+    whole = deflate(b'hello world hello world', stream)
+    split = len(whole) // 2
+    deflate_frames('fragmented', deflated,
+                   frame(False, 1, whole[:split], rsv1=True) + continuation(whole[split:], True))
+    deflate_frames('control-between-fragments', deflated,
+                   frame(False, 1, whole[:1], rsv1=True) + ping(b'probe') + continuation(whole[1:], True))
+    deflate_frames('empty-fragmented', deflated,
+                   frame(False, 1, b'\x00', rsv1=True) + continuation(b'', True))
+    stream = compressor()
+    takeover = compressed(b'a' * 40, stream, opcode=1) + compressed(b'a' * 40, stream, opcode=1)
+    deflate_frames('context-takeover', deflated, takeover)
+    stream = compressor()
+    no_context = compressed(b'a' * 40, stream, opcode=1) + compressed(b'a' * 40, compressor(), opcode=1)
+    deflate_frames('server-no-context-takeover', deflated_no_takeover, no_context)
+    deflate_frames('mixed', deflated,
+                   compressed(b'compressed', compressor(), opcode=1) + text(b'plain') + compressed(b'again', compressor(), opcode=1))
+    deflate_frames('invalid', deflated, frame(True, 1, b'\xde\xad\xbe', rsv1=True))
+    deflate_frames('rsv1-continuation', deflated,
+                   frame(False, 1, b'\x00', rsv1=True) + frame(True, 0, b'\x00\x00', rsv1=True))
+    deflate_frames('unnegotiated', accept(), compressed(b'hello', compressor(), opcode=1))
+    deflate_frames('ping-first', deflated, ping(b'probe') + compressed(b'hello', compressor(), opcode=1))
+    deflate_frames('then-close', deflated, compressed(b'hello', compressor(), opcode=1) + close_frame(1000, b'done'))
+    large = b'The quick brown fox jumps over the lazy dog. ' * 4000
+    deflate_frames('large-output', deflated, compressed(large, compressor(), opcode=1))
+    noise = bytes(random.Random(9001).randrange(256) for _ in range(70000))
+    deflate_frames('large-compressed', deflated, compressed(noise, compressor()))
+
+    def deflate_send(name, response, actions, end='hang'):
+        out.append((f'{lane}-deflate-send-{name}', {'url': 'ws://ws1.test/chat', 'origin': 'http://origin.test',
+                                                    'user_agent': UA, 'segments': [response], 'actions': actions, 'end': end}))
+
+    deflate_send('text', deflated, [('send', True, 1, b'hello')])
+    deflate_send('empty', deflated, [('send', True, 1, b'')])
+    deflate_send('binary', deflated, [('send', True, 2, bytes(range(32)))])
+    deflate_send('fragmented', deflated, [('send', False, 1, b'he'), ('send', True, 0, b'llo')])
+    deflate_send('context-takeover', deflated, [('send', True, 1, b'a' * 40), ('send', True, 1, b'a' * 40)])
+    deflate_send('no-context-takeover', deflated_no_takeover,
+                 [('send', True, 1, b'a' * 40), ('send', True, 1, b'a' * 40)])
+    deflate_send('client-max-window-bits', deflated_client_max, [('send', True, 1, b'a' * 40)])
+    deflate_send('large', deflated, [('send', True, 2, noise)])
+    first = noise[:40000]
+    second = bytes(random.Random(9002).randrange(256) for _ in range(40000))
+    deflate_send('fragmented-large', deflated, [('send', False, 2, first), ('send', True, 0, second)])
+    deflate_send('then-close', deflated, [('send', True, 1, b'hi'), ('close', 1000, b'')])
+    deflate_send('invalid-utf8', deflated, [('send', True, 1, b'\xff')])
+
+    if lane == 'holdout':
+        deflate_frames('text-alt', deflated, compressed(b'holdout text', compressor(), opcode=1))
+        deflate_frames('binary-alt', deflated, compressed(bytes(range(64)), compressor()))
+        stream = compressor()
+        alt = deflate(b'holdout fragmented message', stream)
+        deflate_frames('fragmented-alt', deflated,
+                       frame(False, 2, alt[:3], rsv1=True) + continuation(alt[3:], True))
+        deflate_frames('invalid-alt', deflated, frame(True, 1, b'\xff\xff\xff', rsv1=True))
+        deflate_frames('ping-between-alt', deflated,
+                       ping(b'alt') + compressed(b'holdout ping', compressor(), opcode=1))
+
+    truncated = deflate(b'hello world hello world', compressor())[:-3]
+    deflate_frames('truncated', deflated, frame(True, 1, truncated, rsv1=True))
+    deflate_frames('ping-rsv1', deflated, frame(True, 9, b'probe', rsv1=True))
+    deflate_frames('close-rsv1', deflated, frame(True, 8, b'\x03\xe8bye', rsv1=True))
+    deflate_frames('server-max-window-bits', deflated_server_max, compressed(b'server window bits', compressor(10), opcode=1))
+    deflate_send('client-max-window-bits-10', deflated_client_max_10, [('send', True, 1, b'a' * 40)])
+
     for _, case in out:
         case.setdefault('accept_language', 'en-US,en;q=0.9')
     if lane == 'holdout':

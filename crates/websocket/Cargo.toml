@@ -15,3 +15,4 @@ path = "src/main.rs"
 fastwebsockets = { package = "laputa-fastwebsockets-futures-lite", path = "../../vendor/smolith/crates/laputa-fastwebsockets-futures-lite" }
 futures-lite = { package = "laputa-futures-lite", path = "../../vendor/smolith/crates/futures-lite", features = ["std"] }
 h12tiny-web = { path = "../../vendor/smolith/crates/h12tiny-web", features = ["websocket-client"] }
+zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }

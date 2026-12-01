@@ -131,6 +131,7 @@ impl<'f, S> FragmentCollectorRead<S> {
 struct Fragments {
   fragments: Option<Fragment>,
   opcode: OpCode,
+  rsv1: bool,
 }
 
 impl Fragments {
@@ -138,6 +139,7 @@ impl Fragments {
     Self {
       fragments: None,
       opcode: OpCode::Close,
+      rsv1: false,
     }
   }
 
@@ -157,11 +159,15 @@ impl Fragments {
           {
             return Err(WebSocketError::InvalidUTF8);
           }
-          return Ok(Some(Frame::new(true, frame.opcode, None, frame.payload)));
+          let rsv1 = frame.rsv1();
+          let mut message = Frame::new(true, frame.opcode, None, frame.payload);
+          message.set_rsv1(rsv1);
+          return Ok(Some(message));
         } else {
           if frame.payload.len() >= max_message_size {
             return Err(WebSocketError::FrameTooLarge);
           }
+          self.rsv1 = frame.rsv1();
           self.fragments = match frame.opcode {
             OpCode::Text => {
               let mut buf = Vec::new();
@@ -225,12 +231,14 @@ impl Fragments {
             if !pending.is_empty() {
               return Err(WebSocketError::InvalidUTF8);
             }
-            return Ok(Some(Frame::new(
+            let mut message = Frame::new(
               true,
               self.opcode,
               None,
               self.fragments.take().unwrap().take_buffer().into(),
-            )));
+            );
+            message.set_rsv1(self.rsv1);
+            return Ok(Some(message));
           }
         }
         Some(Fragment::Binary(data)) => {
@@ -244,12 +252,14 @@ impl Fragments {
 
           data.extend_from_slice(&frame.payload);
           if frame.fin {
-            return Ok(Some(Frame::new(
+            let mut message = Frame::new(
               true,
               self.opcode,
               None,
               self.fragments.take().unwrap().take_buffer().into(),
-            )));
+            );
+            message.set_rsv1(self.rsv1);
+            return Ok(Some(message));
           }
         }
       },
