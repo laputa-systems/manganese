@@ -17,12 +17,14 @@ pub struct CookieJar {
 
 impl CookieJar {
     /// Opens the profile directory that holds `Cookies`, using the current wall clock.
+    /// Returns `None` when the store cannot be created.
     pub fn open(directory: &Path, config: StoreConfig) -> Option<Self> {
         let now = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros();
         Self::open_at(directory, now - now % 1_000_000, config)
     }
 
     /// Opens the profile directory that holds `Cookies` at a fixed time in Windows-epoch microseconds.
+    /// Returns `None` when the store cannot be created.
     pub fn open_at(directory: &Path, now: i64, config: StoreConfig) -> Option<Self> {
         let store = PersistentStore::at(directory, config)?;
         let mut jar = Jar::new(store, now);
@@ -39,6 +41,7 @@ impl CookieJar {
     }
 
     /// Parses and stores one `Set-Cookie` line received in a response to `url`.
+    /// Returns `None` when the URL or the line cannot be parsed into a cookie.
     pub fn set(&mut self, url: &str, line: &str, source: SourceType, partition: Option<PartitionKey>) -> Option<AccessResult> {
         let url = Url::parse(url).ok()?;
         let cookie = create(&url, line, self.jar.now(), partition, source).cookie?;

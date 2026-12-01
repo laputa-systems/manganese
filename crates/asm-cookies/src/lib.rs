@@ -105,7 +105,7 @@ fn accept_until(listener: &TcpListener, stop: &AtomicBool) -> TcpStream {
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).expect("a blocking tunnel");
-                stream.set_read_timeout(Some(Duration::from_secs(30))).expect("a bounded relay read");
+                stream.set_read_timeout(Some(Duration::from_secs(5))).expect("a bounded relay read");
                 return stream;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
