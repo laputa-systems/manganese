@@ -88,6 +88,10 @@ pub(crate) struct DocumentCache {
     entries: RefCell<Slots>,
 }
 
+impl DocumentCache {
+    pub(crate) fn clear(&self) { self.entries.borrow_mut().clear(); }
+}
+
 pub(crate) enum Lookup {
     Hit(NetworkResponse),
     Fetch(Option<Pending>),

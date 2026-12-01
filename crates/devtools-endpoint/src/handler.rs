@@ -179,6 +179,7 @@ pub struct Handler {
     navigation: Option<NavigationSender>,
     download: Mutex<crate::endpoint::DownloadBehavior>,
     download_items: Mutex<crate::downloads::DownloadItems>,
+    pub(crate) cache_clear: std::sync::OnceLock<Sender<crate::endpoint::CacheClear>>,
     auto: Mutex<Vec<AutoSubscription>>,
 }
 
@@ -206,7 +207,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), navigation, auto: Mutex::new(Vec::new()) }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), cache_clear: Default::default(), navigation, auto: Mutex::new(Vec::new()) }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -658,6 +659,12 @@ impl Handler {
         };
         match action {
             SessionControl::CacheDisabled(disabled) => sink.cache_disabled.store(disabled, Ordering::SeqCst),
+            SessionControl::ClearCache => {
+                let sender = self.cache_clear.get()?;
+                let request = crate::endpoint::CacheClear { id, sink: Arc::downgrade(sink) };
+                drop(sender.try_send(request));
+                return Some(Answer { reply: Vec::new(), enabled_network: false });
+            }
             SessionControl::DisableNetwork => {
                 sink.network.lock().expect("session network state is not poisoned").take();
                 sink.cache_disabled.store(false, Ordering::SeqCst);

@@ -100,6 +100,45 @@ pub(crate) enum NavigationReply {
     Initial,
 }
 
+/// Delivers eviction requests to the single owner of the browser HTTP cache.
+pub struct CacheEvictions(Receiver<CacheClear>);
+
+impl CacheEvictions {
+    /// Acknowledges each debugger request after its eviction has completed.
+    pub async fn serve(self, mut clear: impl FnMut()) {
+        while let Ok(request) = self.0.recv().await {
+            clear();
+            request.complete();
+        }
+    }
+}
+
+impl Drop for CacheEvictions {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
+
+pub(crate) struct CacheClear {
+    pub(crate) id: i32,
+    pub(crate) sink: Weak<SessionSink>,
+}
+
+impl CacheClear {
+    fn complete(mut self) {
+        if let Some(sink) = std::mem::take(&mut self.sink).upgrade() {
+            sink.push(&crate::cdp::discovery_reply(self.id));
+        }
+    }
+}
+
+impl Drop for CacheClear {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.upgrade() { sink.push(&crate::cdp::cache_unavailable(self.id)); }
+    }
+}
+
 /// The lifetime of a page target, independent of its debugger sessions.
 #[derive(Clone, Debug)]
 pub struct TargetLifetime(Receiver<()>);
@@ -407,6 +446,13 @@ impl Endpoint {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Connects the browser's cache owner to page-session eviction requests.
+    pub fn register_cache_owner(&self) -> io::Result<CacheEvictions> {
+        let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
+        self.handler.cache_clear.set(sender).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "cache owner already registered"))?;
+        Ok(CacheEvictions(receiver))
     }
 
     /// Returns a publisher that does not keep the endpoint alive.

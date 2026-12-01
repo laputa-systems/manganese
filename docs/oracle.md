@@ -325,7 +325,7 @@ bctl guest. The guest image receipt identifies the frozen x86-64 r2 archive and 
 Chrome executable matches the SHA-256 in the frozen package manifest. With an isolated
 headless session permitting the loopback fixture, run
 `python3 -B oracle/harness/devtools-endpoint/document_cache.py --bctl-session NAME`.
-The candidate runs it in the `browser_session` assembly tests. Four new targets load one URL.
+The candidate runs it in the `browser_session` assembly tests. Successive page targets load one URL.
 The origin receives one GET after a cold and warm navigation, a second GET on DevTools bypass,
 and a third after its no-store response. Both endpoints return the origin's body and original
 status text, report zero transferred bytes on the hit, and account for the exact response
@@ -333,7 +333,9 @@ bytes on the network loads. A second URL expires immediately and supplies an ETa
 Last-Modified date. Both browsers send the validators, expose the original 200 body with the
 304 response's updated headers, accept its cookie, and report the transferred 304 head length.
 The next fresh load makes no origin request. A DevTools bypass sends the cookie and omits
-both validators.
+both validators. Clearing the cache from a second page evicts the shared representation.
+When the origin pauses a response, both browsers acknowledge eviction before the body
+finishes. The first page receives the full body and a later navigation contacts the origin.
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run

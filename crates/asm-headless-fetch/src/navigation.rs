@@ -132,6 +132,7 @@ impl NavigationService {
 
     fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<PathBuf>, downloads: PathBuf) -> io::Result<Self> {
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
+        let clears = endpoint.register_cache_owner()?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
         let publisher = endpoint.event_publisher();
@@ -162,7 +163,10 @@ impl NavigationService {
                 }
                 None => (cookies::CookieJar::in_memory(), None),
             };
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, downloads, history, cache: Rc::default(), cookies: RefCell::new(cookies) });
+            let cache = Rc::new(crate::document_cache::DocumentCache::default());
+            let cache_to_clear = Rc::clone(&cache);
+            let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, cookies: RefCell::new(cookies) });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;

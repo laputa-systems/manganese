@@ -16,6 +16,22 @@ const FIXTURE: &[u8] = b"{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domain
 const EVENT: &str = r#"{"method":"Network.loadingFinished","params":{"requestId":"1","encodedDataLength":103}}"#;
 
 #[test]
+fn stopping_the_cache_owner_rejects_pending_and_subsequent_evictions() {
+    let endpoint = endpoint();
+    let owner = endpoint.register_cache_owner().unwrap();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut page, r#"{"id":1,"method":"Network.clearBrowserCache"}"#);
+    send_command(&mut page, r#"{"id":2,"method":"Target.getTargetInfo"}"#);
+    assert!(next_message(&mut page).contains(r#""id":2,"result""#));
+    drop(owner);
+    for id in [1, 3] {
+        if id == 3 { send_command(&mut page, r#"{"id":3,"method":"Network.clearBrowserCache"}"#); }
+        let response = next_message(&mut page);
+        assert!(response.contains(&format!(r#""id":{id},"error""#)) && response.contains("Cache consumer unavailable"), "{response}");
+    }
+}
+
+#[test]
 fn auto_attach_tracks_cross_connection_targets_and_preserves_explicit_sessions() {
     let endpoint = endpoint();
     let path = format!("/devtools/browser/{}", launch::BROWSER_ID);

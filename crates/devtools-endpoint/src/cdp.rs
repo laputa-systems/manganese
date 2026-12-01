@@ -124,6 +124,7 @@ pub(crate) enum SessionControl {
     ResponseBody(String),
     CacheDisabled(bool),
     DisableNetwork,
+    ClearCache,
     PageEnabled(bool),
     LifecycleEnabled(bool),
 }
@@ -154,6 +155,7 @@ pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(
             let Some(FieldValue::Bool(disabled)) = values.into_iter().next().flatten() else { unreachable!("the required boolean was validated") };
             SessionControl::CacheDisabled(disabled)
         }),
+        b"Network.clearBrowserCache" => deserialize_params(command.params(), &[]).map(|_| SessionControl::ClearCache),
         b"Network.disable" => deserialize_params(command.params(), &[]).map(|_| SessionControl::DisableNetwork),
         b"Page.enable" => deserialize_params(command.params(), &[Field { name: "enableFileChooserOpenedEvent", kind: FieldKind::Bool, optional: true }])
             .map(|_| SessionControl::PageEnabled(true)),
@@ -198,6 +200,10 @@ pub(crate) fn body_reply(id: i32, result: Result<std::sync::Arc<crate::document_
         Ok(body) => Reply { call_id: Some(id), body: Ok(body.result()) }.serialize(),
         Err(message) => Reply::error(Some(id), -32000, message).serialize(),
     }
+}
+
+pub(crate) fn cache_unavailable(id: i32) -> Vec<u8> {
+    Reply::error(Some(id), -32000, "Cache consumer unavailable").serialize()
 }
 
 pub(crate) fn navigation_error(id: i32) -> Vec<u8> {
