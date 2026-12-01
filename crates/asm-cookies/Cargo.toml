@@ -1,0 +1,15 @@
+[package]
+name = "asm-cookies"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+cookies = { path = "../cookies" }
+futures-io = "0.3.34"
+h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
+http1 = { path = "../http1" }
+manganese-url = { path = "../url" }
+profile-cookies = { path = "../profile-cookies" }
+smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
+socks-egress = { path = "../socks-egress" }

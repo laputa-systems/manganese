@@ -134,6 +134,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "asm-cookies"
+version = "0.1.0"
+dependencies = [
+ "cookies",
+ "futures-io",
+ "h12tiny-core",
+ "http1",
+ "laputa-smol",
+ "manganese-url",
+ "profile-cookies",
+ "socks-egress",
+]
+
+[[package]]
 name = "asm-headless-fetch"
 version = "0.1.0"
 dependencies = [
