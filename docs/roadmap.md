@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Active:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Use native subagents for delegated work.
+- **winding down:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Use native subagents for delegated work.
 - **Last accepted source:** `c2d05a8`. The integrated `headless-fetch` witness passed 54 tests. Frozen SOCKS rejection, fatal TLS alert and the one-time Chromium retry are integrated at `936395d`. Ordered HTTP/1 navigation headers through both plain and verified TLS connections match the frozen captures after accounting for CDP cache bypass.
 - **Next:** capture and compare the frozen HTTP/2 navigation headers. Request bodies, HTTP/1 retry renegotiating H2, H2 idle GOAWAY, H2 net-error mapping and CDP transfer sizes, and the full R1 D frozen workloads remain. The TLS suite matrix is 11/15 in Manganese; four Chromium-complete CBC suites remain open. Full assembly acceptance and `make closure` remain open. See [Oracle](oracle.md) and [Sequence](#sequence).
 - **SQLite replay:** `make box-fuzz BOX=sqlite SEED=1796086922123610536 CASES=5436` reproduced case 5435 on `d916d1d`. The candidate returns `SQLITE_ABORT_ROLLBACK` after a schema-write rollback where the oracle returns zero rows. This is separate from the three corrected classes. The seed regenerates the request.
