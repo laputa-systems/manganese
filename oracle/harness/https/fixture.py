@@ -161,6 +161,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
     config = {
         'cases': [{'name': item['name'], 'host': item['host'], 'path': item.get('path', '/'),
                    'http2': item['name'] in http2_cases, 'misdirected_h2': item.get('misdirected_h2', False),
+                   'http1_alpn': item.get('http1_alpn', False),
                    'force': item.get('force'), 'failure': item.get('failure'), 'h2_end': item.get('h2_end'),
                    'h2_response': item.get('h2_response'), 'h2_after_headers': item.get('h2_after_headers'),
                    'post_value': item.get('post_value'),

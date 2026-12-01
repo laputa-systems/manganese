@@ -56,13 +56,19 @@ def main() -> None:
 
     page = (b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: '
             + str(len(BODY)).encode('ascii') + b'\r\n\r\n' + BODY)
-    result = fixture.run(cases, policy, trust, label='https-h1-stream-upload', pinned_time=moment,
-                         capture_network=True, bypass_cache=False, page=page)
-    comparison = result['evidence']['comparisons'][0]
-    error = comparison['browser'].get('error')
-    if error != 'net::ERR_ALPN_NEGOTIATION_FAILED':
-        raise SystemExit(f'unexpected streaming result over HTTP/1.1: {comparison}')
-    print(f'HTTP/1.1: {error}')
+    for http1_alpn in (False, True):
+        cases[0]['http1_alpn'] = http1_alpn
+        result = fixture.run(cases, policy, trust, label='https-h1-stream-upload', pinned_time=moment,
+                             capture_network=True, bypass_cache=False, page=page)
+        comparison = result['evidence']['comparisons'][0]
+        error = comparison['browser'].get('error')
+        if error != 'net::ERR_ALPN_NEGOTIATION_FAILED':
+            raise SystemExit(f'unexpected streaming result over HTTP/1.1: {comparison}')
+        if http1_alpn:
+            negotiated = json.loads(result['output']).get('http1_alpn', {}).get('verified', [])
+            if not negotiated or any(protocol != 'http/1.1' for protocol in negotiated):
+                raise SystemExit(f'expected verified HTTP/1.1 ALPN, observed {negotiated}')
+        print(f'HTTP/1.1 with {"explicit" if http1_alpn else "absent"} ALPN: {error}')
     output = OUT.parent / 'wire' / 'browser-h2-stream-upload.body'
     with TemporaryDirectory(dir=output.parent, prefix=f'.{output.name}.') as directory:
         staged = Path(directory) / output.name

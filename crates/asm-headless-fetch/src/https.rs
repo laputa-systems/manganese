@@ -37,7 +37,6 @@ const RSA_LEAF: &[u8] = include_bytes!("../data/rsa-leaf.der");
 const RSA_LEAF_KEY: &[u8] = include_bytes!("../data/rsa-leaf.key.der");
 const CHROMIUM_PROTOCOLS: [NextProto; 2] = [NextProto::Http2, NextProto::Http11];
 const HTTP1_ONLY: [NextProto; 1] = [NextProto::Http11];
-const HTTP2_ONLY: [NextProto; 1] = [NextProto::Http2];
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTENT_TYPE_HANDSHAKE: u8 = 22;
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -446,6 +445,10 @@ impl Origin<'_> {
                     observations.timed_out.store(true, Ordering::SeqCst);
                     return;
                 }
+                Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe) => {
+                    observations.peer_closed.store(true, Ordering::SeqCst);
+                    return;
+                }
                 Err(_) => return,
             }
         }
@@ -791,6 +794,12 @@ impl HttpsDialError {
 pub enum FetchError {
     Http1(SendError<HttpsDialError>),
     Http2(h2_client::Error),
+    /// The caller's cancellation deadline fired.
+    Cancelled,
+    /// The controlled cancellation producer was dropped before firing.
+    CancellationSourceClosed,
+    /// The request target is not a canonical HTTPS URL.
+    InvalidTarget,
     /// The form could not be prepared for either protocol.
     InvalidForm(InvalidForm),
     /// A failure while starting or sending a streaming request.
@@ -864,6 +873,9 @@ impl std::fmt::Display for FetchError {
             FetchError::Http1(SendError::Net(error)) => write!(f, "the HTTP/1 fetch failed with {error}"),
             FetchError::Http1(SendError::Transport(error)) => write!(f, "the HTTP/1 transport failed: {error}"),
             FetchError::Http2(error) => write!(f, "the HTTP/2 fetch failed: {error}"),
+            FetchError::Cancelled => f.write_str("the HTTPS request was cancelled"),
+            FetchError::CancellationSourceClosed => f.write_str("the cancellation source closed before firing"),
+            FetchError::InvalidTarget => f.write_str("the request requires a canonical HTTPS URL"),
             FetchError::InvalidForm(error) => error.fmt(f),
             FetchError::StreamedUpload(error) => error.fmt(f),
         }
@@ -875,6 +887,7 @@ impl std::error::Error for FetchError {
         match self {
             FetchError::Http1(_) => None,
             FetchError::Http2(error) => Some(error),
+            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget => None,
             FetchError::InvalidForm(error) => Some(error),
             FetchError::StreamedUpload(error) => Some(error),
         }
@@ -889,6 +902,8 @@ impl FetchError {
             FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
             FetchError::Http1(SendError::Transport(_)) => None,
             FetchError::Http2(error) => h2_net_error(error),
+            FetchError::Cancelled => Some(crate::cdp::ERR_ABORTED),
+            FetchError::CancellationSourceClosed | FetchError::InvalidTarget => None,
             FetchError::InvalidForm(_) => None,
             FetchError::StreamedUpload(StreamingUploadFailure::Alpn) => Some(crate::cdp::ERR_ALPN_NEGOTIATION_FAILED),
             FetchError::StreamedUpload(StreamingUploadFailure::InvalidTarget | StreamingUploadFailure::ContentLength | StreamingUploadFailure::Read(_)) => None,
@@ -1064,6 +1079,39 @@ pub struct HttpsFetch {
     pub negotiated: Option<Option<NextProto>>,
 }
 
+/// A received HTTPS response, with field values retained as bytes.
+#[derive(PartialEq, Eq)]
+pub struct HttpsResponse {
+    /// The status code received from the peer.
+    pub status: i32,
+    /// The received field names and values, including repeated fields.
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The complete response body.
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for HttpsResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsResponse").field("status", &self.status)
+            .field("header_count", &self.headers.len()).field("body_len", &self.body.len()).finish()
+    }
+}
+
+/// The result and ALPN observation of a cancellable HTTPS request.
+#[derive(Debug)]
+pub struct HttpsResponseFetch {
+    /// The complete response or the reason the request ended.
+    pub outcome: Result<HttpsResponse, FetchError>,
+    /// ALPN selection if a TLS connection completed.
+    pub negotiated: Option<Option<NextProto>>,
+}
+
+impl HttpsResponseFetch {
+    fn body_only(self) -> HttpsFetch {
+        HttpsFetch { outcome: self.outcome.map(|response| response.body), negotiated: self.negotiated }
+    }
+}
+
 fn body_error(error: SendError) -> FetchError {
     FetchError::Http1(error.map_connect(HttpsDialError::Connect))
 }
@@ -1088,7 +1136,7 @@ pub fn https_fetch_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Transaction)
+    smol::block_on(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Transaction, None)).body_only()
 }
 
 /// Runs a top-level navigation through SOCKS and verified TLS, tracing the negotiated HTTP protocol.
@@ -1100,11 +1148,11 @@ pub fn https_navigate_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation)
+    smol::block_on(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation, None)).body_only()
 }
 
 /// The source of a fixed-length form navigation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum FormSource<'a> {
     /// A form submitted from an opaque document without user activation.
     Opaque,
@@ -1113,6 +1161,15 @@ pub enum FormSource<'a> {
         /// The canonical URL of the source document.
         document_url: &'a str,
     },
+}
+
+impl std::fmt::Debug for FormSource<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Opaque => "Opaque",
+            Self::SameOriginActivated { .. } => "SameOriginActivated",
+        })
+    }
 }
 
 /// The URL, source, media type, and buffered body for a fixed-length HTTPS POST.
@@ -1125,6 +1182,12 @@ pub struct HttpsPost<'a> {
     pub content_type: &'a str,
     /// The request body bytes.
     pub body: &'a [u8],
+}
+
+impl std::fmt::Debug for HttpsPost<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsPost").field("source", &self.source).field("body_len", &self.body.len()).finish_non_exhaustive()
+    }
 }
 
 /// Sends a fixed-length form POST through SOCKS and verified TLS,
@@ -1142,19 +1205,31 @@ pub fn https_post_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    if !post.url.parse::<http::Uri>().is_ok_and(|uri| uri.scheme_str() == Some("https") && uri.host().is_some())
-        || RequestUrl::parse(post.url).is_err()
-    {
-        return invalid_form(InvalidForm::Target);
+    if let Err(error) = validate_post(&post) {
+        return invalid_form(error).body_only();
     }
-    if http::HeaderValue::from_str(post.content_type).is_err() {
-        return invalid_form(InvalidForm::ContentType);
-    }
-    https_request_through(relay, counter, post.url, tls, log, cdp, HttpsRequest::Post(post))
+    smol::block_on(https_request_through(relay, counter, post.url, tls, log, cdp, HttpsRequest::Post(post), None)).body_only()
 }
 
-fn invalid_form(error: InvalidForm) -> HttpsFetch {
-    HttpsFetch { outcome: Err(FetchError::InvalidForm(error)), negotiated: None }
+fn validate_post(post: &HttpsPost<'_>) -> Result<(), InvalidForm> {
+    if !canonical_https_target(post.url) {
+        return Err(InvalidForm::Target);
+    }
+    if http::HeaderValue::from_str(post.content_type).is_err() {
+        return Err(InvalidForm::ContentType);
+    }
+    Ok(())
+}
+
+fn canonical_https_target(url: &str) -> bool {
+    url.parse::<http::Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
+    }) && RequestUrl::parse(url).is_ok()
+}
+
+fn invalid_form(error: InvalidForm) -> HttpsResponseFetch {
+    HttpsResponseFetch { outcome: Err(FetchError::InvalidForm(error)), negotiated: None }
 }
 
 /// An HTTPS Fetch request head and a reader for a body with no fixed length.
@@ -1184,9 +1259,17 @@ pub fn https_streamed_request_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
+    let url = streamed.head.uri().to_string();
+    if let Err(error) = validate_streamed(&streamed) {
+        return HttpsFetch { outcome: Err(FetchError::StreamedUpload(error)), negotiated: None };
+    }
+    smol::block_on(https_request_through(relay, counter, &url, tls, log, cdp, HttpsRequest::Streamed(streamed), None)).body_only()
+}
+
+fn validate_streamed(streamed: &HttpsStreamedRequest<'_>) -> Result<(), StreamingUploadFailure> {
     let uri = streamed.head.uri();
     let url = uri.to_string();
-    let validation = if uri.scheme_str() != Some("https")
+    if uri.scheme_str() != Some("https")
         || uri.authority().is_some_and(|authority| authority.as_str().contains('@'))
         || RequestUrl::parse(&url).is_err()
     {
@@ -1195,11 +1278,66 @@ pub fn https_streamed_request_through_traced(
         Err(StreamingUploadFailure::ContentLength)
     } else {
         Ok(())
-    };
-    if let Err(error) = validation {
-        return HttpsFetch { outcome: Err(FetchError::StreamedUpload(error)), negotiated: None };
     }
-    https_request_through(relay, counter, &url, tls, log, cdp, HttpsRequest::Streamed(streamed))
+}
+
+/// A request using the normal verified HTTPS connection and response path.
+pub enum CancellableHttpsRequest<'a> {
+    /// A witness transaction using its existing request headers.
+    Transaction(&'a str),
+    /// A top-level navigation.
+    Navigation(&'a str),
+    /// A buffered form navigation.
+    Form(HttpsPost<'a>),
+    /// An H2 request with a caller-provided streaming body.
+    Streamed(HttpsStreamedRequest<'a>),
+}
+
+impl std::fmt::Debug for CancellableHttpsRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transaction(_) => f.write_str("Transaction"),
+            Self::Navigation(_) => f.write_str("Navigation"),
+            Self::Form(post) => f.debug_tuple("Form").field(post).finish(),
+            Self::Streamed(post) => f.debug_tuple("Streamed").field(post).finish(),
+        }
+    }
+}
+
+/// Executes a request until it completes, the deadline fires, or its producer closes.
+///
+/// A fired deadline wins if it and the request are ready in the same poll. The
+/// request future, connection tasks and retained sockets are dropped before return.
+/// Invalid requests fail before a CDP lifecycle begins.
+/// Dropping a polled request also closes its resources and cancels its CDP lifecycle.
+/// The future runs on a local executor and is not `Send`.
+///
+/// An enabled CDP recorder belongs to one request. Use a fresh recorder for each call.
+pub async fn https_request_cancellable(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, request: CancellableHttpsRequest<'_>,
+    tls: &BrowserTls, deadline: Deadline, log: &NetLog, cdp: &Cdp,
+) -> HttpsResponseFetch {
+    match request {
+        CancellableHttpsRequest::Transaction(url) | CancellableHttpsRequest::Navigation(url)
+            if !canonical_https_target(url) => {
+            HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None }
+        }
+        CancellableHttpsRequest::Transaction(url) => Box::pin(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Transaction, Some(deadline))).await,
+        CancellableHttpsRequest::Navigation(url) => Box::pin(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation, Some(deadline))).await,
+        CancellableHttpsRequest::Form(post) => {
+            if let Err(error) = validate_post(&post) {
+                return invalid_form(error);
+            }
+            Box::pin(https_request_through(relay, counter, post.url, tls, log, cdp, HttpsRequest::Post(post), Some(deadline))).await
+        }
+        CancellableHttpsRequest::Streamed(streamed) => {
+            if let Err(error) = validate_streamed(&streamed) {
+                return HttpsResponseFetch { outcome: Err(FetchError::StreamedUpload(error)), negotiated: None };
+            }
+            let url = streamed.head.uri().to_string();
+            Box::pin(https_request_through(relay, counter, &url, tls, log, cdp, HttpsRequest::Streamed(streamed), Some(deadline))).await
+        }
+    }
 }
 
 enum HttpsRequest<'a> {
@@ -1209,7 +1347,15 @@ enum HttpsRequest<'a> {
     Streamed(HttpsStreamedRequest<'a>),
 }
 
-fn https_request_through(
+struct CdpRequestGuard<'a>(&'a Cdp);
+
+impl Drop for CdpRequestGuard<'_> {
+    fn drop(&mut self) {
+        self.0.cancel_if_pending();
+    }
+}
+
+async fn https_request_through(
     relay: SocketAddr,
     counter: Arc<ConnectionCounter>,
     url: &str,
@@ -1217,7 +1363,8 @@ fn https_request_through(
     log: &NetLog,
     cdp: &Cdp,
     mut kind: HttpsRequest<'_>,
-) -> HttpsFetch {
+    deadline: Option<Deadline>,
+) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
     let mut info = crate::navigation_request_info(url);
     if let HttpsRequest::Post(post) = &kind {
@@ -1257,7 +1404,7 @@ fn https_request_through(
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
     let negotiated = Cell::new(None);
-    let outcome = smol::block_on(executor.run(async {
+    let outcome = executor.run(async {
         let tasks = Rc::new(std::cell::RefCell::new(Vec::new()));
         let handles = tasks.clone();
         let exec = &executor;
@@ -1268,17 +1415,13 @@ fn https_request_through(
             tasks.borrow_mut().clear();
             retained.release();
         };
-        let outcome = async {
-            let mut protocols: &[NextProto] = match &kind {
-                HttpsRequest::Streamed(streamed) => {
-                    cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url);
-                    &HTTP2_ONLY
-                }
-                _ => {
-                    cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url);
-                    &CHROMIUM_PROTOCOLS
-                }
-            };
+        match &kind {
+            HttpsRequest::Streamed(streamed) => cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url),
+            _ => cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url),
+        }
+        let _cdp_guard = CdpRequestGuard(cdp);
+        let fetch = async {
+            let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
             crate::netlog::proxy_resolution(log, relay);
             let mut misdirection = Misdirection::Retry;
             let mut h2_session_id = 0;
@@ -1347,7 +1490,9 @@ fn https_request_through(
                             }
                         }
                         cdp.loading_finished(crate::cdp::encoded_data_length(&response.headers, body.len()));
-                        return Ok(body);
+                        let headers = response.headers.header_lines().into_iter()
+                            .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+                        return Ok(HttpsResponse { status: response.headers.response_code(), headers, body });
                     }
                     Dialed::Http2(stream) => {
                         let host = request.destination().host().to_owned();
@@ -1430,12 +1575,28 @@ fn https_request_through(
                     }
                 }
             }
-        }
-        .await;
+        };
+        let outcome = if let Some(deadline) = deadline {
+            let cancel = async {
+                match deadline.wait().await {
+                    Ok(_) => Err(FetchError::Cancelled),
+                    Err(_) => Err(FetchError::CancellationSourceClosed),
+                }
+            };
+            let result = smol::future::or(cancel, fetch).await;
+            match &result {
+                Err(FetchError::Cancelled) => cdp.loading_failed(&crate::cdp::error_text(crate::cdp::ERR_ABORTED), true),
+                Err(FetchError::CancellationSourceClosed) => cdp.loading_failed(&crate::cdp::error_text(crate::cdp::ERR_FAILED), false),
+                _ => {}
+            }
+            result
+        } else {
+            fetch.await
+        };
         close_attempt();
         outcome
-    }));
-    HttpsFetch { outcome, negotiated: negotiated.get() }
+    }).await;
+    HttpsResponseFetch { outcome, negotiated: negotiated.get() }
 }
 
 async fn complete_h2_response(
@@ -1444,7 +1605,7 @@ async fn complete_h2_response(
     h2_session_id: usize,
     log: &NetLog,
     cdp: &Cdp,
-) -> Result<Vec<u8>, FetchError> {
+) -> Result<HttpsResponse, FetchError> {
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
     cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
@@ -1465,7 +1626,8 @@ async fn complete_h2_response(
         .expect("the transfer size fits the x86-64 target");
     cdp.loading_finished(encoded_bytes);
     crate::netlog::h2_session_close(log, h2_session_id);
-    Ok(body)
+    let headers = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec())).collect();
+    Ok(HttpsResponse { status: i32::from(response.status()), headers, body })
 }
 
 async fn send_h2_streamed(

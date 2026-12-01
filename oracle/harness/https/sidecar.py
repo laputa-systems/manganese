@@ -25,6 +25,7 @@ CLIENTHELLOS = {}
 H2FRAMES = {}
 H2SERVER = {}
 H1_FALLBACK = {}
+H1_ALPN = {}
 H2_GOAWAY_STREAMS = {}
 H2_UPLOADS = {}
 IDLE_READY = threading.Event()
@@ -52,7 +53,7 @@ def context(case):
         tls.set_alpn_protocols(['h2', 'http/1.1'])
     elif case.get('http2'):
         tls.set_alpn_protocols(['h2'])
-    elif case['misdirected_h2']:
+    elif case['misdirected_h2'] or case['http1_alpn']:
         tls.set_alpn_protocols(['http/1.1'])
     tls.load_cert_chain(f"/fixture/{case['chain']}", f"/fixture/{case['key']}")
     return tls
@@ -525,6 +526,8 @@ class Socks(socketserver.BaseRequestHandler):
                 return
             with LOCK:
                 HANDSHAKES[case['name']].append('handshake completed')
+                if case['http1_alpn']:
+                    H1_ALPN.setdefault(case['name'], []).append(tls.selected_alpn_protocol())
             request = b''
             while b'\r\n\r\n' not in request:
                 chunk = tls.recv(65536)
@@ -698,6 +701,8 @@ with LOCK:
         result['idle_shutdown'] = IDLE_RESULT
     if H1_FALLBACK:
         result['http1_fallback'] = H1_FALLBACK
+    if H1_ALPN:
+        result['http1_alpn'] = H1_ALPN
     if H2_GOAWAY_STREAMS:
         result['h2_goaway_streams'] = H2_GOAWAY_STREAMS
     if H2_UPLOADS:
