@@ -1019,6 +1019,9 @@ fn h2_navigation_builder(info: &http1::request::RequestInfo, prepared: &http1::c
     for (name, value) in &info.caller_headers {
         request = request.header(name.as_slice(), value.as_slice());
     }
+    if let Some(referrer) = &info.referrer {
+        request = request.header("referer", referrer);
+    }
     request
         .header("accept-encoding", prepared.header(b"Accept-Encoding").expect("the request advertises encodings"))
         .header("accept-language", &info.accept_language[..])
@@ -1070,24 +1073,38 @@ pub fn https_navigate_through_traced(
     https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation)
 }
 
-/// The URL, media type, and buffered body for a fixed-length HTTPS POST.
+/// The source of a fixed-length form navigation.
+#[derive(Clone, Copy, Debug)]
+pub enum FormSource<'a> {
+    /// A form submitted from an opaque document without user activation.
+    Opaque,
+    /// A user-activated form submitted from a same-origin HTTPS document.
+    SameOriginActivated {
+        /// The canonical URL of the source document.
+        document_url: &'a str,
+    },
+}
+
+/// The URL, source, media type, and buffered body for a fixed-length HTTPS POST.
 pub struct HttpsPost<'a> {
     /// A canonical HTTPS URL.
     pub url: &'a str,
+    /// The document and activation that initiated the form submission.
+    pub source: FormSource<'a>,
     /// The value to send in Content-Type.
     pub content_type: &'a str,
     /// The request body bytes.
     pub body: &'a [u8],
 }
 
-/// Sends a fixed-length form POST from an opaque origin through SOCKS and verified TLS,
+/// Sends a fixed-length form POST through SOCKS and verified TLS,
 /// using the protocol selected by ALPN.
 ///
 /// The client can replay the buffered upload when the peer explicitly rejects
 /// the H2 attempt before response headers.
 ///
 /// # Panics
-/// If the URL or content type cannot form a valid request.
+/// If a URL or content type cannot form a valid request, or a same-origin source differs from the destination origin.
 pub fn https_post_through_traced(
     relay: SocketAddr,
     counter: Arc<ConnectionCounter>,
@@ -1167,14 +1184,27 @@ fn https_request_through(
         info.method = b"POST".to_vec();
         info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
         info.cache_load = http1::request::CacheLoad::ValidateCache;
+        let (origin, site, activated) = match post.source {
+            FormSource::Opaque => ("null".to_owned(), b"cross-site".as_slice(), false),
+            FormSource::SameOriginActivated { document_url } => {
+                let source = RequestUrl::parse(document_url).expect("a canonical source URL");
+                assert!(source.scheme() == info.url.scheme() && source.host_and_optional_port() == info.url.host_and_optional_port(),
+                    "the form source and destination must have the same origin");
+                let origin = format!("https://{}", source.host_and_optional_port());
+                info.referrer = Some(format!("{origin}{}", source.path_for_request()));
+                (origin, b"same-origin".as_slice(), true)
+            }
+        };
         let headers = &mut info.caller_headers;
         let user_agent = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case(b"User-Agent")).expect("navigation has a user agent");
         headers.insert(user_agent, (b"Content-Type".to_vec(), post.content_type.as_bytes().to_vec()));
         let accept = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case(b"Accept")).expect("navigation has an accept header");
-        headers.insert(accept, (b"Origin".to_vec(), b"null".to_vec()));
-        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"Sec-Fetch-User"));
-        let site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
-        site.1 = b"cross-site".to_vec();
+        headers.insert(accept, (b"Origin".to_vec(), origin.into_bytes()));
+        if !activated {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"Sec-Fetch-User"));
+        }
+        let fetch_site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
+        fetch_site.1 = site.to_vec();
     }
     let request = http1::client::PreparedRequest::new(&info).expect("the request builds");
     let retained = RetainedConnections::default();

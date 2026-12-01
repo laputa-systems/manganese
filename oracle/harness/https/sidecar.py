@@ -293,7 +293,8 @@ def h2_exchange(channel, case):
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
             request_end = offset + 9 + length
-            if case['post_value'] is not None or (case['stream_chunks'] is not None and not flags & 1):
+            if ((case['post_value'] is not None and (not case['same_origin_form'] or not flags & 1))
+                    or (case['stream_chunks'] is not None and not flags & 1)):
                 upload = bytearray()
                 if not flags & 1:
                     while fill(request_end + 9):
@@ -313,7 +314,7 @@ def h2_exchange(channel, case):
                         return
                 with LOCK:
                     H2_UPLOADS.setdefault(name, []).append({'stream': stream, 'body': upload.hex()})
-                    if case['stream_chunks'] is not None:
+                    if case['stream_chunks'] is not None or case['same_origin_form']:
                         H2FRAMES[name] = bytes(data[:request_end]).hex()
             if case['h2_refusals']:
                 with LOCK:
@@ -339,7 +340,7 @@ def h2_exchange(channel, case):
                 channel.request.shutdown(socket.SHUT_WR)
                 return
             if case['h2_response'] is None:
-                body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
+                body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] or case['same_origin_form'] else b''
                 content_length = str(len(body)).encode('ascii')
                 block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
                          + b'\x00\x0ccontent-type\x09text/html')
@@ -352,7 +353,7 @@ def h2_exchange(channel, case):
             with LOCK:
                 H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
             offset = request_end
-            if case['stream_chunks'] is not None and flags & 1:
+            if (case['stream_chunks'] is not None or case['same_origin_form']) and flags & 1:
                 continue
             if CONFIG['observe_idle_shutdown']:
                 observe_idle(offset)
@@ -532,7 +533,7 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None):
+def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None, same_origin_form=False):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
     if stream_chunks is not None:
@@ -560,6 +561,32 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
         reply = client.send('Runtime.evaluate', {'expression': expression}, session=page)
         if 'exceptionDetails' in reply:
             raise RuntimeError(f'streamed fetch failed: {reply["exceptionDetails"]}')
+    elif same_origin_form:
+        client.send('Page.enable', session=page)
+        client.send('Page.navigate', {'url': url + '?bootstrap'}, session=page)
+        client.wait_event('Page.loadEventFired', session=page)
+        expression = f'''(() => {{
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = {json.dumps(url)};
+            const input = document.createElement('input');
+            input.name = 'note';
+            input.value = {json.dumps(post_value)};
+            form.append(input);
+            const button = document.createElement('button');
+            button.type = 'submit';
+            button.textContent = 'Submit';
+            form.append(button);
+            document.body.append(form);
+            const rect = button.getBoundingClientRect();
+            return {{x: rect.x + rect.width / 2, y: rect.y + rect.height / 2}};
+        }})()'''
+        reply = client.send('Runtime.evaluate', {'expression': expression, 'returnByValue': True}, session=page)
+        if 'exceptionDetails' in reply:
+            raise RuntimeError(f'form setup failed: {reply["exceptionDetails"]}')
+        point = reply['result']['value']
+        client.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'button': 'left', 'clickCount': 1, **point}, session=page)
+        client.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'button': 'left', 'clickCount': 1, **point}, session=page)
     elif post_value is None:
         client.send('Page.navigate', {'url': url}, session=page)
     else:
@@ -630,7 +657,7 @@ try:
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(
             client, page, f"https://{case['host']}{case['path']}", events,
-            post_value=case['post_value'], stream_chunks=case['stream_chunks'])}
+            post_value=case['post_value'], stream_chunks=case['stream_chunks'], same_origin_form=case['same_origin_form'])}
         if events is not None:
             NETWORK[case['name']] = events
         if CONFIG['observe_idle_shutdown']:
