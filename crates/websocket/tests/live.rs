@@ -340,3 +340,115 @@ fn canceling_the_opening_handshake_closes_the_socks_tunnel() {
     });
     worker.join();
 }
+
+struct PartialDialer {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
+    observed: smol::channel::Sender<()>,
+}
+
+struct PartialStream<S> {
+    stream: S,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
+    observed: smol::channel::Sender<()>,
+}
+
+impl socks_egress::RelayDialer for PartialDialer {
+    type Stream = PartialStream<<TcpRelay as socks_egress::RelayDialer>::Stream>;
+    type Connect = std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Self::Stream>> + Send>>;
+
+    fn connect(&self, relay: std::net::SocketAddr) -> Self::Connect {
+        let connect = socks_egress::RelayDialer::connect(&TcpRelay, relay);
+        let armed = Arc::clone(&self.armed);
+        let emitted = Arc::clone(&self.emitted);
+        let observed = self.observed.clone();
+        Box::pin(async move { Ok(PartialStream { stream: connect.await?, armed, emitted, observed }) })
+    }
+}
+
+impl<S: futures_lite::io::AsyncRead + Unpin> futures_lite::io::AsyncRead for PartialStream<S> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, output: &mut [u8]) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, output)
+    }
+}
+
+impl<S: futures_lite::io::AsyncWrite + Unpin> futures_lite::io::AsyncWrite for PartialStream<S> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, input: &[u8]) -> std::task::Poll<io::Result<usize>> {
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+        if !self.armed.load(Ordering::SeqCst) {
+            return std::pin::Pin::new(&mut self.stream).poll_write(cx, input);
+        }
+        let emitted = self.emitted.load(Ordering::SeqCst);
+        if emitted >= 3 { return Poll::Pending; }
+        let limit = input.len().min(3 - emitted);
+        match std::pin::Pin::new(&mut self.stream).poll_write(cx, &input[..limit]) {
+            Poll::Ready(Ok(count)) => {
+                let previous = self.emitted.fetch_add(count, Ordering::SeqCst);
+                if previous + count == 3 { self.observed.try_send(()).unwrap(); }
+                Poll::Ready(Ok(count))
+            }
+            result => result,
+        }
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_close(cx)
+    }
+}
+
+#[test]
+fn canceling_a_partially_written_frame_prevents_all_channel_operations() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    for compressed in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = Worker::start(listener, move |listener| {
+            let mut stream = accept_socks(listener);
+            let mut request = Vec::new();
+            let mut byte = [0; 1];
+            while !request.ends_with(b"\r\n\r\n") { stream.read_exact(&mut byte).unwrap(); request.push(byte[0]); }
+            let head = std::str::from_utf8(&request).unwrap();
+            let key = head.lines().find_map(|line| line.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
+            let mut hash = Sha1::new();
+            hash.update(key.as_bytes());
+            hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64::engine::general_purpose::STANDARD.encode(hash.finalize());
+            let extension = if compressed { "Sec-WebSocket-Extensions: permessage-deflate\r\n" } else { "" };
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n{extension}\r\n").unwrap();
+            let mut prefix = [0; 3];
+            stream.read_exact(&mut prefix).unwrap();
+            assert_eq!(prefix[0], if compressed { 0xc1 } else { 0x81 });
+            assert_ne!(prefix[1] & 0x80, 0, "the partial client frame is masked");
+            assert_eq!(stream.read(&mut byte).unwrap(), 0, "no later operation completed the frame");
+        });
+        let armed = Arc::new(AtomicBool::new(false));
+        let emitted = Arc::new(AtomicUsize::new(0));
+        let (signal, observed) = smol::channel::bounded(1);
+        let dialer = PartialDialer { armed: Arc::clone(&armed), emitted: Arc::clone(&emitted), observed: signal };
+        let relay = SocksConnector::new(address, dialer, Arc::new(AsyncIoTimer));
+        let request = OpenRequest::new("ws://verified.https.test/", "https://source.test", "test-browser");
+        block_on(async {
+            let (mut channel, _) = open(&relay, &fixture_tls(), &request).await.unwrap();
+            armed.store(true, Ordering::SeqCst);
+            let mut send = Box::pin(channel.send_text("hello"));
+            smol::future::or(
+                async { send.as_mut().await.unwrap(); panic!("the frame writer is blocked") },
+                async { observed.recv().await.unwrap() },
+            ).await;
+            drop(send);
+            assert_eq!(emitted.load(Ordering::SeqCst), 3);
+            assert!(matches!(futures_lite::future::poll_once(channel.send_text("again")).await, Some(Err(websocket::ChannelError::Closed))));
+            assert!(matches!(futures_lite::future::poll_once(channel.send_binary(b"again")).await, Some(Err(websocket::ChannelError::Closed))));
+            assert!(matches!(futures_lite::future::poll_once(channel.receive()).await, Some(Err(websocket::ChannelError::Closed))));
+            assert!(matches!(futures_lite::future::poll_once(channel.close(1000, "")).await, Some(Err(websocket::ChannelError::Closed))));
+            assert_eq!(emitted.load(Ordering::SeqCst), 3);
+        });
+        worker.join();
+    }
+}
