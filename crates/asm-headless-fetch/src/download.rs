@@ -3,8 +3,9 @@ use std::fs::File;
 use std::io::{self, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, EventPublisher};
+use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, DownloadCancellation, EventPublisher};
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use percent_encoding::percent_decode;
 use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
@@ -82,8 +83,23 @@ impl Drop for Staging {
     }
 }
 
+struct DecodedFile<'a> {
+    cancellation: &'a DownloadCancellation,
+    file: &'a mut File,
+}
+
+impl Write for DecodedFile<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.cancellation.is_canceled() { return Err(io::ErrorKind::ConnectionAborted.into()); }
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> { self.file.flush() }
+}
+
 struct Transfer {
     publisher: EventPublisher,
+    cancellation: Arc<DownloadCancellation>,
     guid: String,
     root: PathBuf,
     name: String,
@@ -109,6 +125,7 @@ impl Transfer {
     }
 
     fn append(mut self, chunk: Vec<u8>) -> io::Result<Self> {
+        if self.cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
         self.file()?.file.write_all(&chunk)?;
         if !self.codings.is_empty() { return Ok(self); }
         self.received += chunk.len() as u64;
@@ -120,12 +137,14 @@ impl Transfer {
     }
 
     fn finish(mut self) -> io::Result<()> {
+        let cancellation = Arc::clone(&self.cancellation);
         while let Some(coding) = self.codings.pop() {
             let next = format!(".{}.{}.crdownload", self.guid, self.codings.len());
             let encoded = self.file()?;
             let mut decoded = Staging::in_directory(encoded.directory.try_clone()?, next)?;
             encoded.file.rewind()?;
-            let length = coding.write_decoded(&mut BufReader::new(&mut encoded.file), &mut decoded.file)?;
+            let mut destination = DecodedFile { cancellation: &cancellation, file: &mut decoded.file };
+            let length = coding.write_decoded(&mut BufReader::new(&mut encoded.file), &mut destination)?;
             self.staging = Some(decoded);
             if self.codings.is_empty() {
                 self.received = length;
@@ -133,7 +152,8 @@ impl Transfer {
             }
         }
         let name = self.name.clone();
-        self.file()?.publish(&name)?;
+        let staged = self.file()?;
+        cancellation.publish(|| staged.publish(&name))?;
         self.completed = true;
         if self.total == 0 { self.total = self.received; }
         self.progress("completed", Some(format!("{DOWNLOAD_DIRECTORY}/{name}")));
@@ -143,6 +163,7 @@ impl Transfer {
 
 impl Drop for Transfer {
     fn drop(&mut self) {
+        self.publisher.end_download(&self.guid);
         if !self.completed {
             drop(self.staging.take());
             self.progress("canceled", None);
@@ -161,14 +182,15 @@ pub(crate) enum Delivery {
 pub(crate) struct DownloadStream {
     root: PathBuf,
     publisher: EventPublisher,
+    cancellation: Arc<DownloadCancellation>,
     frame: String,
     delivery: Rc<Cell<Delivery>>,
     transfer: RefCell<Option<Transfer>>,
 }
 
 impl DownloadStream {
-    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>) -> Self {
-        Self { root, publisher, frame, delivery, transfer: RefCell::default() }
+    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>) -> Self {
+        Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default() }
     }
 
     pub(crate) fn begin(&self, url: &str, disposition: &[u8], fields: &[(&[u8], &[u8])]) {
@@ -176,6 +198,7 @@ impl DownloadStream {
         if policy == DownloadBehavior::Default { return; }
         let guid = RandomIds.browser_id();
         let suggested = filename(disposition, url);
+        self.publisher.start_download(&guid, Arc::clone(&self.cancellation));
         self.publisher.publish_download(&format!(
             "{{\"method\":\"Browser.downloadWillBegin\",\"params\":{{\"frameId\":{},\"guid\":{},\"url\":{},\"suggestedFilename\":{}}}}}",
             string(&self.frame), string(&guid), string(url), string(&suggested)));
@@ -183,7 +206,7 @@ impl DownloadStream {
         let total = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
             .and_then(|(_, value)| std::str::from_utf8(value).ok()?.trim().parse().ok()).filter(|_| codings.is_empty()).unwrap_or(0);
         let name = if policy == DownloadBehavior::AllowAndName { guid.clone() } else { suggested };
-        let transfer = Transfer { publisher: self.publisher.clone(), guid, root: self.root.clone(), name, total, received: 0,
+        let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), name, total, received: 0,
             staging: None, codings, completed: false, last_progress: None };
         transfer.progress("inProgress", None);
         if policy == DownloadBehavior::Deny {

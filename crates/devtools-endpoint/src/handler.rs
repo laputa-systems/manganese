@@ -176,6 +176,7 @@ pub struct Handler {
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
     navigation: Option<NavigationSender>,
     download: Mutex<crate::endpoint::DownloadBehavior>,
+    download_items: Mutex<crate::downloads::DownloadItems>,
     auto: Mutex<Vec<AutoSubscription>>,
 }
 
@@ -203,7 +204,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), navigation, auto: Mutex::new(Vec::new()) }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), navigation, auto: Mutex::new(Vec::new()) }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -342,6 +343,14 @@ impl Handler {
 
     pub(crate) fn download_behavior(&self) -> crate::endpoint::DownloadBehavior {
         *self.download.lock().expect("the download policy is not poisoned")
+    }
+
+    pub(crate) fn start_download(&self, guid: &str, cancellation: Arc<crate::endpoint::DownloadCancellation>) {
+        self.download_items.lock().expect("the download registry is not poisoned").start(guid, cancellation);
+    }
+
+    pub(crate) fn end_download(&self, guid: &str) {
+        self.download_items.lock().expect("the download registry is not poisoned").finish(guid);
     }
 
     pub(crate) fn publish_download(&self, event: &str) {
@@ -612,12 +621,23 @@ impl Handler {
     }
 
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
-        if self.navigation.is_some() && sink.is_active() && let Some(result) = crate::cdp::download_behavior(message, sink.session_id.is_some(), |id| id == self.registry().context_id()) {
+        if self.navigation.is_some() && sink.is_active() && let Some(result) = crate::cdp::download_command(message, sink.session_id.is_some(), |id| id == self.registry().context_id()) {
             let reply = match result {
-                Ok((id, policy, events)) => {
+                Ok((id, crate::cdp::DownloadCommand::Set(policy, events))) => {
                     *self.download.lock().expect("the download policy is not poisoned") = policy;
                     sink.download_events.store(events, Ordering::SeqCst);
                     crate::cdp::discovery_reply(id)
+                }
+                Ok((id, crate::cdp::DownloadCommand::Cancel(guid))) => {
+                    let item = self.download_items.lock().expect("the download registry is not poisoned").lookup(&guid);
+                    match item {
+                        Some(crate::downloads::DownloadItem::Active(cancellation)) => {
+                            cancellation.cancel();
+                            crate::cdp::discovery_reply(id)
+                        }
+                        Some(crate::downloads::DownloadItem::Finished) => crate::cdp::discovery_reply(id),
+                        None => crate::cdp::unknown_download(id),
+                    }
                 }
                 Err(reply) => reply,
             };

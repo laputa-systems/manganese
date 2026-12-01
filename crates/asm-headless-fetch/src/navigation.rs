@@ -264,6 +264,7 @@ async fn navigate(
     let mut command = Some(command);
     let log = NetLog::disabled();
     let mut cancellation = Box::pin(deadline.wait());
+    let download_cancel = Arc::new(devtools_endpoint::endpoint::DownloadCancellation::default());
     let mut redirect_response = None;
     let mut hops = 0;
     let result = loop {
@@ -275,7 +276,7 @@ async fn navigate(
         let mut cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
         cdp.capture_document(capture.clone());
         cdp.receive_downloads(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
-            frame_id.clone(), Rc::clone(&delivery)));
+            frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel)));
         cdp.set_redirect_response(redirect_response.take());
         let mut request = Box::pin(async {
             let counter = Arc::clone(&network.counter);
@@ -321,7 +322,9 @@ async fn navigate(
             }
             FirstNavigationResult::Head(head) => {
                 if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
-                let result = smol::future::or(async { closed().await; None }, smol::future::or(async { let _ = cancellation.as_mut().await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
+                let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, download_cancel.wait_canceled());
+                let result = smol::future::or(async { closed().await; None },
+                    smol::future::or(async { canceled.await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
                 let Some(result) = result else { let _ = wake.try_send(()); return; };
                 break result;
             }

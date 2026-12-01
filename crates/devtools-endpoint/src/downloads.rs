@@ -1,0 +1,70 @@
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use smol::channel::{Receiver, Sender};
+
+/// Coordinates cancellation from a debugger with publication by the download manager.
+pub struct DownloadCancellation {
+    committed: Mutex<bool>,
+    sender: Sender<()>,
+    receiver: Receiver<()>,
+}
+
+impl Default for DownloadCancellation {
+    fn default() -> Self {
+        let (sender, receiver) = smol::channel::bounded(1);
+        Self { committed: Mutex::new(false), sender, receiver }
+    }
+}
+
+impl DownloadCancellation {
+    pub(crate) fn cancel(&self) {
+        let committed = self.committed.lock().expect("download publication is not poisoned");
+        if !*committed { self.sender.close(); }
+    }
+
+    /// Wakes a pending network read when a debugger cancels this item.
+    pub async fn wait_canceled(&self) { let _ = self.receiver.recv().await; }
+
+    /// Checks whether the browser has canceled an outstanding write.
+    pub fn is_canceled(&self) -> bool { self.receiver.is_closed() }
+
+    /// Atomically orders the final filesystem rename against debugger cancellation.
+    pub fn publish(&self, rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut committed = self.committed.lock().expect("download publication is not poisoned");
+        if self.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
+        rename()?;
+        *committed = true;
+        Ok(())
+    }
+}
+
+pub(crate) enum DownloadItem {
+    Active(Arc<DownloadCancellation>),
+    Finished,
+}
+
+#[derive(Default)]
+pub(crate) struct DownloadItems {
+    active: HashMap<String, Arc<DownloadCancellation>>,
+    recent: VecDeque<String>,
+}
+
+impl DownloadItems {
+    pub(crate) fn start(&mut self, guid: &str, cancellation: Arc<DownloadCancellation>) {
+        self.active.insert(guid.to_owned(), cancellation);
+    }
+
+    pub(crate) fn finish(&mut self, guid: &str) {
+        if let Some((guid, _)) = self.active.remove_entry(guid) {
+            if self.recent.len() == 1024 { self.recent.pop_front(); }
+            self.recent.push_back(guid);
+        }
+    }
+
+    pub(crate) fn lookup(&self, guid: &str) -> Option<DownloadItem> {
+        if let Some(active) = self.active.get(guid) { return Some(DownloadItem::Active(Arc::clone(active))); }
+        self.recent.iter().any(|recent| recent == guid).then_some(DownloadItem::Finished)
+    }
+}

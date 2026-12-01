@@ -14,6 +14,7 @@ use smol::net::TcpListener;
 use smol::net::TcpStream;
 use smol::prelude::*;
 
+pub use crate::downloads::DownloadCancellation;
 use crate::connection::Connection;
 use crate::connection::BrowserClose;
 use crate::handler::Config;
@@ -214,6 +215,16 @@ impl EventPublisher {
     /// The download override in effect for new attachments.
     pub fn download_behavior(&self) -> DownloadBehavior {
         self.0.upgrade().map_or(DownloadBehavior::Default, |handler| handler.download_behavior())
+    }
+
+    /// Registers the GUID before the debugger can observe its first event.
+    pub fn start_download(&self, guid: &str, cancellation: Arc<DownloadCancellation>) {
+        if let Some(handler) = self.0.upgrade() { handler.start_download(guid, cancellation); }
+    }
+
+    /// Releases network control while retaining the most recent terminal GUIDs.
+    pub fn end_download(&self, guid: &str) {
+        if let Some(handler) = self.0.upgrade() { handler.end_download(guid); }
     }
 
     /// Delivers download notifications to debugger sessions that requested them.

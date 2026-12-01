@@ -69,26 +69,42 @@ impl Reply {
     }
 }
 
-pub(crate) fn download_behavior(message: &[u8], attached: bool, has_context: impl FnOnce(&str) -> bool) -> Option<Result<(i32, crate::endpoint::DownloadBehavior, bool), Vec<u8>>> {
+pub(crate) enum DownloadCommand {
+    Set(crate::endpoint::DownloadBehavior, bool),
+    Cancel(String),
+}
+
+pub(crate) fn unknown_download(id: i32) -> Vec<u8> {
+    Reply::error(Some(id), INVALID_PARAMS, "No download item found for the given GUID").serialize()
+}
+
+pub(crate) fn download_command(message: &[u8], attached: bool, has_context: impl FnOnce(&str) -> bool) -> Option<Result<(i32, DownloadCommand), Vec<u8>>> {
     use crate::endpoint::DownloadBehavior;
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    if command.method() != b"Browser.setDownloadBehavior" || (!attached && !command.session_id().is_empty()) { return None; }
+    if !attached && !command.session_id().is_empty() { return None; }
     let id = command.call_id()?;
+    let field = match command.method() {
+        b"Browser.setDownloadBehavior" => "behavior",
+        b"Browser.cancelDownload" => "guid",
+        _ => return None,
+    };
     let fields = [
-        Field { name: "behavior", kind: FieldKind::String, optional: false },
+        Field { name: field, kind: FieldKind::String, optional: false },
         Field { name: "browserContextId", kind: FieldKind::String, optional: true },
         Field { name: "downloadPath", kind: FieldKind::String, optional: true },
         Field { name: "eventsEnabled", kind: FieldKind::Bool, optional: true },
     ];
-    let values = match deserialize_params(command.params(), &fields) {
+    let values = match deserialize_params(command.params(), if field == "guid" { &fields[..2] } else { &fields }) {
         Ok(values) => values,
         Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
     };
     if let Some(other) = string_field(&values, 1) && !has_context(other) {
         return Some(Err(Reply::error(Some(id), INVALID_PARAMS, &format!("Failed to find browser context for id {other}")).serialize()));
     }
-    let behavior = match string_field(&values, 0)? {
+    let value = string_field(&values, 0)?;
+    if field == "guid" { return Some(Ok((id, DownloadCommand::Cancel(value.to_owned())))); }
+    let behavior = match value {
         "allow" => DownloadBehavior::Allow, "allowAndName" => DownloadBehavior::AllowAndName,
         "deny" => DownloadBehavior::Deny, _ => DownloadBehavior::Default,
     };
@@ -99,7 +115,8 @@ pub(crate) fn download_behavior(message: &[u8], attached: bool, has_context: imp
             None => return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "downloadPath not provided").serialize())),
         }
     }
-    Some(Ok((id, behavior, values[3] == Some(FieldValue::Bool(true)))))
+    let events = values[3] == Some(FieldValue::Bool(true));
+    Some(Ok((id, DownloadCommand::Set(behavior, events))))
 }
 
 pub(crate) enum SessionControl {

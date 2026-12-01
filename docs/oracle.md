@@ -340,8 +340,11 @@ For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
 with its host-mounted downloads directory and access to the loopback fixture.
 Use an isolated share: the test replaces `résumé.txt` and leaves a GUID-named file.
-Six attachments exercise named downloads, replacement, gzip with GUID naming, denial,
-a transfer held open across target closure, and a short response whose retry receives 404.
+Seven attachments exercise named downloads, replacement, gzip with GUID naming, denial,
+a transfer held open across target closure, a short response whose retry receives 404, and
+explicit cancellation while the origin is waiting. The debugger receives a canceled terminal
+event before the peer is released. An unknown GUID returns the frozen invalid-parameters
+error. Canceling a completed download preserves its file.
 The client reads each published file from the share and matches its bytes and final progress.
 The assembly decodes compressed transfers from a private staging file before publishing.
 The separate HTTP/2 test receives the attachment in two DATA frames.
