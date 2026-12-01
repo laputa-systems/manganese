@@ -31,7 +31,6 @@ struct PageNetwork {
 }
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
-const MAX_PENDING_NAVIGATIONS: usize = 32;
 const MAX_DOCUMENT_REQUESTS: usize = 20;
 
 struct ActiveNavigation {
@@ -141,7 +140,8 @@ async fn consume(
         }
         pending.retain(|command| !command.target_lifetime().is_closed());
         while active.len() < MAX_ACTIVE_NAVIGATIONS {
-            let Some(command) = pending.pop_front() else { break; };
+            let Some(mut command) = pending.pop_front() else { break; };
+            command.start();
             let frame_id = command.target_id().to_owned();
             completed.lock().expect("navigation completions are not poisoned").remove(&frame_id);
             let loader_id = ids.target_id();
@@ -165,11 +165,8 @@ async fn consume(
             }).await;
             Next::TargetClosed
         };
-        let receive = async {
-            if pending.len() == MAX_PENDING_NAVIGATIONS { std::future::pending().await } else { Next::Command(receiver.recv().await) }
-        };
         let next = smol::future::or(stopping, smol::future::or(target_closed,
-            smol::future::or(completed_task, receive))).await;
+            smol::future::or(completed_task, async { Next::Command(receiver.recv().await) }))).await;
         let command = match next {
             Next::Stopped | Next::Command(None) => return,
             Next::Completed => continue,
@@ -181,7 +178,10 @@ async fn consume(
             Next::Command(Some(command)) => command,
         };
         let frame_id = command.target_id().to_owned();
-        pending.retain(|previous| previous.target_id() != frame_id);
+        if let Some(index) = pending.iter().position(|previous| previous.target_id() == frame_id) {
+            let previous = pending.remove(index).expect("the pending navigation exists");
+            previous.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
+        }
         if let Some(previous) = active.remove(&frame_id) {
             let _ = previous.trigger.fire(std::time::Duration::ZERO);
             previous.task.await;

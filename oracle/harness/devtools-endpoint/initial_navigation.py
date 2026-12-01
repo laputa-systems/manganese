@@ -1,6 +1,8 @@
 """Create a page with its initial URL through the appliance CDP client."""
 
+import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
@@ -34,6 +36,19 @@ def create(endpoint: str, url: str, attach: bool) -> None:
             if session is None:
                 raise ValueError('navigation needs an attached session')
             client.send('Page.navigate', {'url': url + '?replacement'}, session=session)
+        if action == 'supersede':
+            if session is None:
+                raise ValueError('navigation needs an attached session')
+            first = client.next_id + 1
+            for call_id in (first, first + 1):
+                message = {'id': call_id, 'method': 'Page.navigate', 'params': {'url': url + f'?{call_id}'}, 'sessionId': session}
+                client.socket.send_text(json.dumps(message))
+            while True:
+                reply = client._receive(time.monotonic() + 5)
+                if reply.get('id') == first:
+                    if reply.get('result', {}).get('errorText') != 'net::ERR_ABORTED':
+                        raise ValueError(f'queued navigation was not aborted: {reply}')
+                    break
         if action == 'close':
             result = client.send('Target.closeTarget', {'targetId': target})
             if result != {'success': True}:

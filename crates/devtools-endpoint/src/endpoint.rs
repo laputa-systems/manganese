@@ -4,6 +4,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use smol::Executor;
@@ -44,6 +45,28 @@ pub struct NavigationCommand {
     pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
     pub(crate) registry: Weak<Mutex<Registry>>,
+    pub(crate) admission: Option<NavigationAdmission>,
+}
+
+pub(crate) struct NavigationAdmission(Arc<AtomicUsize>);
+
+impl Drop for NavigationAdmission {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+}
+
+pub(crate) struct NavigationSender {
+    sender: Sender<NavigationCommand>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl NavigationSender {
+    pub(crate) fn try_send(&self, mut command: NavigationCommand) -> bool {
+        if self.queued.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            (count < NAVIGATION_CAPACITY).then_some(count + 1)
+        }).is_err() { return false; }
+        command.admission = Some(NavigationAdmission(Arc::clone(&self.queued)));
+        self.sender.try_send(command).is_ok()
+    }
 }
 
 pub(crate) enum NavigationReply {
@@ -70,6 +93,9 @@ impl std::fmt::Debug for NavigationCommand {
 }
 
 impl NavigationCommand {
+    /// Releases the bounded queue slot when the consumer starts this navigation.
+    pub fn start(&mut self) { self.admission.take(); }
+
     /// The page target receiving the navigation.
     pub fn target_id(&self) -> &str { &self.target_id }
     /// The URL requested by the DevTools client.
@@ -107,7 +133,8 @@ impl Drop for NavigationCommand {
 }
 
 /// Receives the endpoint's bounded stream of page navigation requests.
-/// Dropping it rejects queued and subsequent requests.
+/// Each request occupies a queue slot until it starts or is dropped.
+/// Dropping the receiver rejects queued and subsequent requests.
 #[derive(Debug)]
 pub struct NavigationReceiver(Receiver<NavigationCommand>);
 
@@ -218,10 +245,11 @@ impl Endpoint {
     /// A full or closed mailbox produces an error response for the affected request.
     pub fn start_with_navigation(address: SocketAddr, config: Config, registry: Registry) -> io::Result<(Self, NavigationReceiver)> {
         let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
+        let sender = NavigationSender { sender, queued: Arc::new(AtomicUsize::new(0)) };
         Ok((Self::start_inner(address, config, registry, Some(sender))?, NavigationReceiver(receiver)))
     }
 
-    fn start_inner(address: SocketAddr, config: Config, registry: Registry, navigation: Option<Sender<NavigationCommand>>) -> io::Result<Self> {
+    fn start_inner(address: SocketAddr, config: Config, registry: Registry, navigation: Option<NavigationSender>) -> io::Result<Self> {
         let std_listener = StdTcpListener::bind(address)?;
         std_listener.set_nonblocking(true)?;
         let address = std_listener.local_addr()?;

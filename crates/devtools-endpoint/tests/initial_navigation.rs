@@ -98,6 +98,25 @@ fn full_initial_navigation_queue_rejects_creation_without_leaving_a_target() {
 }
 
 #[test]
+fn received_but_unstarted_navigations_keep_their_admission_slots() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    let mut queued = Vec::new();
+    for id in 0..32 {
+        send(&mut socket, &format!(r#"{{"id":{id},"method":"Target.createTarget","params":{{"url":"http://example.test/{id}"}}}}"#));
+        assert!(recv(&mut socket).contains("\"targetId\""));
+        queued.push(smol::block_on(receiver.recv()).unwrap());
+    }
+    send(&mut socket, r#"{"id":32,"method":"Target.createTarget","params":{"url":"http://example.test/full"}}"#);
+    assert_eq!(recv(&mut socket), r#"{"id":32,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
+    queued[0].start();
+    send(&mut socket, r#"{"id":33,"method":"Target.createTarget","params":{"url":"http://example.test/free"}}"#);
+    assert!(recv(&mut socket).contains("\"targetId\""));
+}
+
+#[test]
 fn blank_target_needs_no_navigation_and_closed_consumer_rejects_http() {
     let (endpoint, receiver) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),

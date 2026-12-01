@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -21,7 +21,7 @@ fn create(service: &NavigationService, url: &str, mode: &str) -> (Probe, String)
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/initial_navigation.py");
     let address = format!("http://{}", service.endpoint().local_addr());
     let child = Command::new("python3").arg("-B").arg(script).args([&address, url, mode])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the appliance CDP client starts");
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the appliance CDP client starts");
     let mut probe = Probe(child);
     let mut target = String::new();
     BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut target).expect("the client returned a target");
@@ -200,6 +200,47 @@ fn created_target_waits_for_an_available_navigation_slot() {
     assert_eq!(completion(&service, &target).outcome.unwrap().body, b"ready");
     assert!(held[0].0.wait().unwrap().success());
     finish(&mut waiting, "close");
+    for probe in &mut held[1..] { finish(probe, "close"); }
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn saturated_backlog_rejects_a_replacement_without_stranding_it() {
+    let (sent, seen) = smol::channel::bounded(32);
+    let (closed, _observed) = smol::channel::bounded(32);
+    let origins = (0..32).map(|_| HttpsOrigin::new(OriginScript::HoldResponse {
+        request_seen: sent.clone(), observed: closed.clone(),
+    })).collect();
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(origins));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut held = Vec::new();
+    for index in 0..32 {
+        let mode = if index == 0 { "attach" } else { "unattached" };
+        let (probe, _) = create(&service, &format!("https://verified.https.test/held-{index}"), mode);
+        assert!(wait_signal(&seen));
+        held.push(probe);
+    }
+    let (mut superseded, _) = create(&service, "https://verified.https.test/superseded", "attach");
+    finish(&mut superseded, "supersede");
+    let mut waiting = Vec::new();
+    for index in 0..31 {
+        let (probe, _) = create(&service, &format!("https://verified.https.test/waiting-{index}"), "unattached");
+        waiting.push(probe);
+    }
+    writeln!(held[0].0.stdin.as_mut().unwrap(), "navigate").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = held[0].0.try_wait().unwrap() { break status; }
+        assert!(Instant::now() < deadline, "an admitted replacement did not receive a reply");
+        std::thread::yield_now();
+    };
+    assert!(!status.success());
+    let mut error = String::new();
+    held[0].0.stderr.take().unwrap().read_to_string(&mut error).unwrap();
+    assert!(error.contains("Navigation consumer unavailable"), "{error}");
+    for probe in &mut waiting { finish(probe, "close"); }
     for probe in &mut held[1..] { finish(probe, "close"); }
     drop(service);
     relay.stop_and_join();
