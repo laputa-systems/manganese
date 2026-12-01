@@ -258,6 +258,12 @@ impl<T> TlsStream<T> {
         self.conn.alpn_protocol().and_then(NextProto::from_alpn)
     }
 
+    /// The negotiated TLS protocol version as its wire number.
+    pub fn tls_version(&self) -> Option<u16> { self.conn.protocol_version().map(u16::from) }
+
+    /// The negotiated cipher suite as its wire number.
+    pub fn cipher_suite(&self) -> Option<u16> { self.conn.negotiated_cipher_suite().map(|suite| u16::from(suite.suite())) }
+
     /// The certificate path built by the successful verifier, when this handshake invoked it.
     pub fn verified_chain(&self) -> Option<&[Vec<u8>]> { self.verification.as_ref().map(|outcome| outcome.chain.as_slice()) }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asm_headless_fetch::{
-    Cdp, Closing, FetchError, HttpsOrigin, NavigationService, NetLog, OriginScript, Presented, RelayMode, endpoint, fixture_tls, http_get, https_navigate_through_traced, spawn_relay,
+    Cdp, Closing, Credential, FetchError, HttpsOrigin, NavigationService, NetLog, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, https_navigate_through_traced, rsa_fixture_tls, spawn_relay,
 };
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -65,6 +65,42 @@ fn certificate_lookup_uses_the_verified_committed_page_chain() {
     browser.close_and_expect_shutdown();
     drop(service);
     relay.stop_and_join();
+}
+
+#[test]
+fn document_security_details_match_the_negotiated_suite() {
+    let cases = [
+        (0x1301, Credential::Rsa, "TLS 1.3", "AES_128_GCM", ""),
+        (0x1302, Credential::Rsa, "TLS 1.3", "AES_256_GCM", ""),
+        (0x1303, Credential::Rsa, "TLS 1.3", "CHACHA20_POLY1305", ""),
+        (0xc02b, Credential::Ec, "TLS 1.2", "AES_128_GCM", "ECDHE_ECDSA"),
+        (0xc02f, Credential::Rsa, "TLS 1.2", "AES_128_GCM", "ECDHE_RSA"),
+        (0xc02c, Credential::Ec, "TLS 1.2", "AES_256_GCM", "ECDHE_ECDSA"),
+        (0xc030, Credential::Rsa, "TLS 1.2", "AES_256_GCM", "ECDHE_RSA"),
+        (0xcca9, Credential::Ec, "TLS 1.2", "CHACHA20_POLY1305", "ECDHE_ECDSA"),
+        (0xcca8, Credential::Rsa, "TLS 1.2", "CHACHA20_POLY1305", "ECDHE_RSA"),
+    ];
+    for (suite, credential, protocol, cipher, exchange) in cases {
+        let mut origin = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+        origin.forced_suite = Some(suite);
+        origin.credential = credential;
+        if protocol == "TLS 1.2" { origin.versions = Versions::Tls12Only; }
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let tls = if credential == Credential::Ec { fixture_tls } else { rsa_fixture_tls };
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), tls).unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let response = messages.iter().find(|message| message.contains("Network.responseReceived")).expect("a document response");
+        assert!(response.contains(&format!("\"protocol\":\"{protocol}\",\"cipher\":\"{cipher}\",\"keyExchange\":\"{exchange}\"")), "suite {suite:04x}: {response}");
+        assert!(response.contains("\"certificateTransparencyCompliance\":\"not-compliant\""));
+        assert!(completion(&service).outcome.is_ok());
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
 }
 
 fn capture() -> Vec<String> {

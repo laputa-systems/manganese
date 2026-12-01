@@ -1530,8 +1530,8 @@ async fn https_request_through(
                     }
                 };
                 match &dialed {
-                    Dialed::Http1(connected) => { cdp.set_verified_chain(connected.stream.verified_chain()); cdp.set_certificate_transparency(connected.stream.certificate_transparency()); }
-                    Dialed::Http2(stream) => { cdp.set_verified_chain(stream.verified_chain()); cdp.set_certificate_transparency(stream.certificate_transparency()); }
+                    Dialed::Http1(connected) => { cdp.set_verified_chain(connected.stream.verified_chain()); cdp.set_certificate_transparency(connected.stream.certificate_transparency()); cdp.set_tls_parameters(connected.stream.tls_version(), connected.stream.cipher_suite()); }
+                    Dialed::Http2(stream) => { cdp.set_verified_chain(stream.verified_chain()); cdp.set_certificate_transparency(stream.certificate_transparency()); cdp.set_tls_parameters(stream.tls_version(), stream.cipher_suite()); }
                 }
                 match dialed {
                     Dialed::Http1(_) if matches!(kind, HttpsRequest::Streamed(_)) => {
