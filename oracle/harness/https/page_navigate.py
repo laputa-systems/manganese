@@ -7,16 +7,31 @@ from h2_body_errors import PREFIX, TERMINATIONS
 from network import navigation
 
 
+def http1(status: str, headers: bytes, body: bytes = b'') -> bytes:
+    return (f'HTTP/1.1 {status}\r\nConnection: close\r\n'.encode('ascii') + headers
+            + f'Content-Length: {len(body)}\r\n\r\n'.encode('ascii') + body)
+
+
 def main() -> None:
     cases, policy, trust, moment = fixture.sample()
     template = cases[0]
     cases.append({**template, 'name': 'mismatch', 'host': 'mismatch.https.test'})
-    host = 'reset.https.test'
     intermediate = template['chain'][1]
-    leaf = fixture.issue(host, template['key'], intermediate, names=[('dns', host)],
+    html = b'<!doctype html><link rel="icon" href="data:,"><p>' + b'content ' * 100 + b'</p>'
+    peers = {
+        'reset': {'h2_response': PREFIX, 'h2_after_headers': [TERMINATIONS['reset-cancel']]},
+        'no-content': {'http1_response': b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n'},
+        'reset-content': {'http1_response': http1('205 Reset Content', b'')},
+        'attachment': {'http1_response': http1('200 OK', b'Content-Type: application/octet-stream\r\n'
+                                                b'Content-Disposition: attachment; filename="sample.bin"\r\n', b'probe')},
+        'missing-document': {'http1_response': http1('404 Not Found', b'Content-Type: text/html\r\n', html)},
+        'server-error': {'http1_response': http1('500 Internal Server Error', b'Content-Type: text/html\r\n', html)},
+    }
+    hosts = [f'{name}.https.test' for name in peers]
+    leaf = fixture.issue(hosts[0], template['key'], intermediate, names=[('dns', host) for host in hosts],
                          nb=moment - fixture.DAY, na=moment + fixture.DAY)
-    cases.append({**template, 'name': 'reset', 'host': host, 'chain': [leaf, intermediate],
-                  'h2_response': PREFIX, 'h2_after_headers': [TERMINATIONS['reset-cancel']]})
+    cases.extend({**template, 'name': name, 'host': host, 'chain': [leaf, intermediate], **response}
+                 for (name, response), host in zip(peers.items(), hosts, strict=True))
     template['supersede'] = True
     result = fixture.run(cases, policy, trust, label='https-page-navigate', pinned_time=moment,
                          capture_network=True, http2_cases=('reset',))
@@ -29,9 +44,11 @@ def main() -> None:
         frame, loader = request['frameId'], request['loaderId']
         if not frame or not loader or frame == loader or request['requestId'] != loader:
             raise SystemExit(f'{name}: invalid document request identifiers')
-        expected = {'frameId': frame, 'loaderId': loader, 'isDownload': False}
+        expected = {'frameId': frame, 'loaderId': loader, 'isDownload': name == 'attachment'}
         if name == 'mismatch':
             expected['errorText'] = 'net::ERR_CERT_COMMON_NAME_INVALID'
+        elif name in ('no-content', 'reset-content', 'attachment'):
+            expected['errorText'] = 'net::ERR_ABORTED'
         reply = raw['observed'][name]['navigate']
         if reply != expected:
             raise SystemExit(f'{name}: expected navigation reply {expected}, received {reply}')
@@ -45,6 +62,11 @@ def main() -> None:
         expected_error = 'net::ERR_HTTP2_PROTOCOL_ERROR' if name == 'reset' else expected.get('errorText', 'OK')
         if terminal != expected_error:
             raise SystemExit(f'{name}: expected network result {expected_error}, received {terminal}')
+        if name != 'mismatch':
+            expected_url = 'about:blank' if 'errorText' in expected else url
+            actual_url = raw['observed'][name]['target_url']
+            if actual_url != expected_url:
+                raise SystemExit(f'{name}: expected target URL {expected_url}, received {actual_url}')
         print(f'{name}: Page.navigate {reply.get("errorText", "OK")}, network {terminal}')
 
 

@@ -546,7 +546,7 @@ class Socks(socketserver.BaseRequestHandler):
                 tls.sendall(b'HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n')
                 tls.recv(1)
             else:
-                tls.sendall(PAGE)
+                tls.sendall(base64.b64decode(case['http1_response']) if case['http1_response'] is not None else PAGE)
             tls.close()
         except (OSError, ConnectionError, ValueError):
             return
@@ -708,7 +708,9 @@ try:
             if not IDLE_DONE.wait(timeout=5):
                 raise RuntimeError('H2 idle connection did not close during browser shutdown')
         else:
-            client.send('Target.closeTarget', {'targetId': client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']})
+            target = client.send('Target.getTargetInfo', session=page)['targetInfo']
+            observed[case['name']]['target_url'] = target['url']
+            client.send('Target.closeTarget', {'targetId': target['targetId']})
 finally:
     server.shutdown()
     server.server_close()
