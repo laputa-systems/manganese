@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -74,6 +74,21 @@ pub(crate) struct SessionSink {
     attachment_count: Option<Arc<AtomicUsize>>,
     attachment_target: Option<(String, Weak<Mutex<Registry>>)>,
     queue: Arc<SessionQueue>,
+    pub(crate) attachments: Mutex<HashMap<String, Attachment>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Attachment {
+    pub(crate) target: String,
+    pub(crate) sink: Arc<SessionSink>,
+    pub(crate) flattened: bool,
+    auto: bool,
+}
+
+struct AutoSubscription {
+    root: Weak<SessionSink>,
+    filter: crate::registry::DiscoveryFilter,
+    flattened: bool,
 }
 
 struct SessionQueue {
@@ -158,6 +173,7 @@ pub struct Handler {
     address: SocketAddr,
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
     navigation: Option<NavigationSender>,
+    auto: Mutex<Vec<AutoSubscription>>,
 }
 
 fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
@@ -184,7 +200,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), navigation }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), navigation, auto: Mutex::new(Vec::new()) }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -203,6 +219,7 @@ impl Handler {
             attachment_count: None,
             attachment_target: None,
             queue: Arc::new(SessionQueue { overflowed: AtomicBool::new(false), pending: Mutex::new(VecDeque::new()), wake }),
+            attachments: Mutex::new(HashMap::new()),
         });
         self.sessions.lock().expect("no code panics while holding the session registry").push((session, Arc::downgrade(&sink)));
         (sink, waking)
@@ -228,10 +245,62 @@ impl Handler {
             network_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
+            attachments: Mutex::new(HashMap::new()),
         });
         sessions.push((Session::Page(target.to_owned()), Arc::downgrade(&sink)));
         if changed { registry.publish_changed(target); }
         Some((id, sink, info))
+    }
+
+    pub(crate) fn store_attachment(&self, root: &Arc<SessionSink>, id: String, target: String, sink: Arc<SessionSink>, flattened: bool, auto: bool) {
+        root.attachments.lock().expect("attachment registry is not poisoned").insert(id, Attachment { target, sink, flattened, auto });
+    }
+
+    fn auto_attach(&self, root: &Arc<SessionSink>, target: &str, flattened: bool) {
+        if root.attachments.lock().expect("attachment registry is not poisoned").values().any(|attachment| attachment.auto && attachment.target == target && attachment.sink.is_active()) { return; }
+        if let Some((id, sink, info)) = self.attach(root, target) {
+            let mut event = String::from("{\"method\":\"Target.attachedToTarget\",\"params\":{\"sessionId\":");
+            crate::json::protocol_string(&id, &mut event);
+            event.push_str(",\"targetInfo\":");
+            event.push_str(&info);
+            event.push_str(",\"waitingForDebugger\":false}}");
+            self.store_attachment(root, id, target.to_owned(), sink, flattened, true);
+            root.push(event.as_bytes());
+        }
+    }
+
+    pub(crate) fn set_auto_attach(&self, root: &Arc<SessionSink>, request: crate::cdp::AutoAttachRequest) {
+        let mut subscriptions = self.auto.lock().expect("auto attachment registry is not poisoned");
+        subscriptions.retain(|subscription| subscription.root.strong_count() > 0 && !subscription.root.ptr_eq(&Arc::downgrade(root)));
+        let removed = if request.enabled { Vec::new() } else {
+            let mut attachments = root.attachments.lock().expect("attachment registry is not poisoned");
+            let ids: Vec<_> = attachments.iter().filter(|(_, attachment)| attachment.auto).map(|(id, _)| id.clone()).collect();
+            ids.into_iter().filter_map(|id| attachments.remove(&id).map(|attachment| (id, attachment))).collect::<Vec<_>>()
+        };
+        for (id, attachment) in removed {
+            if !attachment.sink.detach() { continue; }
+            let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
+            crate::json::protocol_string(&id, &mut event);
+            event.push_str(",\"targetId\":");
+            crate::json::protocol_string(&attachment.target, &mut event);
+            event.push_str("}}");
+            root.push(event.as_bytes());
+        }
+        if request.enabled {
+            let targets: Vec<_> = self.registry().targets().iter().filter(|target| request.filter.matches(target)).map(|target| target.id.clone()).collect();
+            for target in targets { self.auto_attach(root, &target, request.flattened); }
+            subscriptions.push(AutoSubscription { root: Arc::downgrade(root), filter: request.filter, flattened: request.flattened });
+        }
+    }
+
+    fn auto_created(&self, target: &Target) {
+        let mut subscriptions = self.auto.lock().expect("auto attachment registry is not poisoned");
+        subscriptions.retain(|subscription| subscription.root.strong_count() > 0);
+        for subscription in subscriptions.iter() {
+            if subscription.filter.matches(target) && let Some(root) = subscription.root.upgrade() {
+                self.auto_attach(&root, &target.id, subscription.flattened);
+            }
+        }
     }
 
     fn invalidate_target(&self, target: &str, snapshot: Option<&Target>) {
@@ -390,6 +459,8 @@ impl Handler {
         if !self.admit_target(&mut registry, &target) {
             return json_response(503, None, b"Navigation consumer unavailable");
         }
+        drop(registry);
+        self.auto_created(&target);
         json_response(200, Some(&self.descriptor(&target, host)), b"")
     }
 
@@ -486,14 +557,17 @@ impl Handler {
         let count = registry.targets().len();
         let current_target = match session { Session::Page(id) => Some(id.as_str()), Session::Browser => None };
         let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target);
-        if let Some(target) = registry.targets().get(count).cloned()
-            && !self.admit_target(&mut registry, &target)
-        {
-            let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
-            answer.reply = crate::cdp::navigation_error(id);
-        }
+        let created = registry.targets().get(count).cloned();
+        let created = created.filter(|target| {
+            if self.admit_target(&mut registry, target) { true } else {
+                let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
+                answer.reply = crate::cdp::navigation_error(id);
+                false
+            }
+        });
         let removed = closed.filter(|id| registry.get(id).is_none());
         drop(registry);
+        if let Some(target) = created { self.auto_created(&target); }
         if let Some(target) = removed { self.invalidate_target(&target, closed_target.as_ref()); self.registry().publish_destroyed(&target); }
         answer
     }

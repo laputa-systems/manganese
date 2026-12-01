@@ -301,6 +301,29 @@ fn the_assembly_publishes_the_captured_network_events_to_an_enabled_page_session
 }
 
 #[test]
+fn auto_attached_session_navigates_through_the_real_service() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nauto";
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+        response: response.to_vec(), closing: Closing::CloseNotify,
+    })));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    browser.send_text(br#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#);
+    let events: Vec<_> = (0..3).map(|_| browser.read_text()).collect();
+    let page = events.iter().find(|event| event.contains(&format!("\"targetId\":\"{}\"", launch::PAGE_ID))).unwrap();
+    let session = page.split_once("\"sessionId\":\"").unwrap().1.split('"').next().unwrap();
+    assert!(browser.read_text().contains("\"id\":1"));
+    browser.send_text(format!(r#"{{"id":2,"method":"Page.navigate","params":{{"url":"https://verified.https.test/witness"}},"sessionId":"{session}"}}"#).as_bytes());
+    let reply = browser.read_text();
+    assert!(reply.contains("\"id\":2") && reply.contains(session), "{reply}");
+    assert_eq!(completion(&service).outcome.unwrap().body, b"auto");
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
 fn page_navigate_uses_the_verified_https_response_and_correlates_its_reply() {
     let response = b"HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nactual";
     let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {

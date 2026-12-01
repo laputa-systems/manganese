@@ -98,6 +98,28 @@ fn full_initial_navigation_queue_rejects_creation_without_leaving_a_target() {
 }
 
 #[test]
+fn auto_attach_only_observes_admitted_initial_targets() {
+    let (endpoint, _receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    send(&mut socket, r#"{"id":100,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"page"}]}}"#);
+    assert!(recv(&mut socket).contains("Target.attachedToTarget"));
+    assert_eq!(recv(&mut socket), r#"{"id":100,"result":{}}"#);
+    for id in 0..32 {
+        send(&mut socket, &format!(r#"{{"id":{id},"method":"Target.createTarget","params":{{"url":"http://example.test/{id}"}}}}"#));
+        let event = recv(&mut socket);
+        assert!(event.contains("Target.attachedToTarget"), "{event}");
+        let reply = recv(&mut socket);
+        assert_eq!(target(&event), target(&reply));
+    }
+    send(&mut socket, r#"{"id":32,"method":"Target.createTarget","params":{"url":"http://example.test/full"}}"#);
+    assert_eq!(recv(&mut socket), r#"{"id":32,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
+    send(&mut socket, r#"{"id":33,"method":"Browser.getVersion"}"#);
+    assert!(recv(&mut socket).starts_with(r#"{"id":33,"result":{"protocolVersion":"#));
+}
+
+#[test]
 fn received_but_unstarted_navigations_keep_their_admission_slots() {
     let (endpoint, receiver) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
