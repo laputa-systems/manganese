@@ -1,5 +1,4 @@
 use std::error::Error;
-use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -15,8 +14,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let service = NavigationService::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 9221)),
         SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)), Arc::clone(&counter),
         move || BrowserTls::new(CertificatePolicy::new(vec![anchor])))?;
-    io::copy(&mut io::stdin().lock(), &mut io::sink())?;
-    drop(service);
+    service.wait_for_shutdown()?;
     if counter.active() != 0 { return Err("the document service retained a SOCKS connection after shutdown".into()); }
     Ok(())
 }

@@ -82,7 +82,7 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint or its consumer thread cannot start.
     pub fn start(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static) -> io::Result<Self> {
-        let (endpoint, receiver) = Endpoint::start_with_navigation(address, launch::config(), launch::random_registry())?;
+        let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
         let publisher = endpoint.event_publisher();
@@ -103,6 +103,12 @@ impl NavigationService {
 
     /// Returns the endpoint serving HTTP discovery and WebSocket sessions.
     pub fn endpoint(&self) -> &Endpoint { &self.endpoint }
+
+    /// Waits for browser shutdown, joins the document worker and releases the listener and sockets.
+    pub fn wait_for_shutdown(mut self) -> io::Result<()> {
+        self.worker.take().expect("the navigation service owns its worker").join()
+            .map_err(|_| io::Error::other("navigation worker failed during shutdown"))
+    }
 
     /// Takes the most recent completion for `frame_id`.
     /// A replacement navigation discards the previous completion for that frame.

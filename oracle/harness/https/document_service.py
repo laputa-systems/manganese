@@ -8,21 +8,24 @@ import sys
 
 
 def observe_service(config: str) -> None:
-    with subprocess.Popen(['/document-service', '/fixture/root.der'], stdin=subprocess.PIPE) as service:
+    sys.path.insert(0, '/launch')
+    from probe import readiness, shutdown
+
+    with subprocess.Popen(['/document-service', '/fixture/root.der']) as service:
         try:
             code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', config], timeout=150)
             if code:
                 raise RuntimeError(f'HTTPS fixture client exited with {code}')
+            endpoint = readiness()['version']['webSocketDebuggerUrl']
+            result = shutdown(endpoint)
+            if not result['ok'] or json.loads(result['reply']) != {'id': 1, 'result': {}}:
+                raise RuntimeError(f'appliance shutdown failed: {result}')
+            if service.wait(timeout=8):
+                raise RuntimeError('document service failed during shutdown')
         finally:
-            service.stdin.close()
-            try:
-                code = service.wait(timeout=10)
-            except subprocess.TimeoutExpired:
+            if service.poll() is None:
                 service.kill()
                 service.wait()
-                raise
-            if code:
-                raise RuntimeError(f'document service exited with {code}')
 
 
 def document(raw, case):

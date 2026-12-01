@@ -69,8 +69,16 @@ pub struct Outcome {
     pub close: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserClose {
+    Disabled,
+    Available,
+    Requested,
+}
+
 /// One client connection of net::HttpServer, as a state machine fed by reads.
 pub struct Connection {
+    pub(crate) browser_close: BrowserClose,
     buffer: ReadBuffer,
     phase: Phase,
     tasks: Vec<Task>,
@@ -86,7 +94,7 @@ impl Default for Connection {
 
 impl Connection {
     pub fn new() -> Self {
-        Self { buffer: ReadBuffer::default(), phase: Phase::Http, tasks: Vec::new(), out: Vec::new(), closed: false }
+        Self { browser_close: BrowserClose::Disabled, buffer: ReadBuffer::default(), phase: Phase::Http, tasks: Vec::new(), out: Vec::new(), closed: false }
     }
 
     /// How many bytes the next read may take, or `None` when the connection must be closed because its buffer is full.
@@ -292,7 +300,12 @@ impl Connection {
                     root.attachments.lock().expect("attachment registry is not poisoned").retain(|_, attachment| attachment.sink.is_active());
                     let mut before = root.take_pending();
                     let mut reply = Vec::new();
-                    if *session == Session::Browser && let Some(request) = crate::cdp::auto_attach_request(&message) {
+                    if *session == Session::Browser && self.browser_close == BrowserClose::Available
+                        && let Some(id) = crate::cdp::browser_close_id(&message)
+                    {
+                        reply = crate::cdp::discovery_reply(id);
+                        self.browser_close = BrowserClose::Requested;
+                    } else if *session == Session::Browser && let Some(request) = crate::cdp::auto_attach_request(&message) {
                         match request {
                             Ok(request) => { let id = request.id; handler.set_auto_attach(root, request); reply = crate::cdp::discovery_reply(id); }
                             Err(error) => reply = error,
