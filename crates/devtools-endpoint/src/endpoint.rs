@@ -14,6 +14,7 @@ use smol::prelude::*;
 use crate::connection::Connection;
 use crate::handler::Config;
 use crate::handler::Handler;
+use crate::handler::Session;
 use crate::registry::Registry;
 
 const READ_LIMIT: usize = 256 * 1024;
@@ -22,6 +23,7 @@ const READ_LIMIT: usize = 256 * 1024;
 /// Dropping it stops the listener and drops every open connection.
 pub struct Endpoint {
     address: SocketAddr,
+    handler: Arc<Handler>,
     executor: Arc<Executor<'static>>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<()>>,
@@ -31,6 +33,11 @@ impl std::fmt::Debug for Endpoint {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Endpoint").field("address", &self.address).finish_non_exhaustive()
     }
+}
+
+enum Arrival {
+    Read(io::Result<usize>),
+    Wake,
 }
 
 async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>) {
@@ -44,11 +51,22 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>) {
         if buffer.len() < size {
             buffer.resize(size, 0);
         }
-        let read = match stream.read(&mut buffer[..size]).await {
-            Ok(0) | Err(_) => return,
-            Ok(read) => read,
+        let arrival = match connection.wake() {
+            None => Arrival::Read(stream.read(&mut buffer[..size]).await),
+            Some(wake) => {
+                let read = async { Arrival::Read(stream.read(&mut buffer[..size]).await) };
+                let woken = async {
+                    let _ = wake.recv().await;
+                    Arrival::Wake
+                };
+                smol::future::or(read, woken).await
+            }
         };
-        let outcome = connection.receive(&handler, &buffer[..read]);
+        let outcome = match arrival {
+            Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => return,
+            Arrival::Read(Ok(read)) => connection.receive(&handler, &buffer[..read]),
+            Arrival::Wake => connection.deliver(),
+        };
         if !outcome.send.is_empty() && stream.write_all(&outcome.send).await.is_err() {
             return;
         }
@@ -76,7 +94,7 @@ impl Endpoint {
         let listener = TcpListener::try_from(std_listener)?;
         let handler = Arc::new(Handler::new(config, registry, address));
         let executor = Arc::new(Executor::new());
-        executor.spawn(accept_loop(listener, handler, Arc::downgrade(&executor))).detach();
+        executor.spawn(accept_loop(listener, Arc::clone(&handler), Arc::downgrade(&executor))).detach();
         let (stop, stopped) = smol::channel::bounded::<()>(1);
         let runner = Arc::clone(&executor);
         let thread = std::thread::Builder::new().name("devtools-endpoint".into()).spawn(move || {
@@ -84,11 +102,17 @@ impl Endpoint {
                 let _ = stopped.recv().await;
             }));
         })?;
-        Ok(Self { address, executor, stop: Some(stop), thread: Some(thread) })
+        Ok(Self { address, handler, executor, stop: Some(stop), thread: Some(thread) })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Publishes one CDP event message to every open connection for `session` that enabled the
+    /// `Network` domain, in publication order, and returns how many connections received it.
+    pub fn publish(&self, session: &Session, event: &str) -> usize {
+        self.handler.publish(session, event)
     }
 }
 

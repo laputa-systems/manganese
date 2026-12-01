@@ -4,12 +4,15 @@ use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::time::Duration;
 
+use devtools_endpoint::compression::Inflater;
 use devtools_endpoint::endpoint::Endpoint;
 use devtools_endpoint::handler::ProtocolSource;
+use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::SequenceIds;
 
 const FIXTURE: &[u8] = b"{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}";
+const EVENT: &str = r#"{"method":"Network.loadingFinished","params":{"requestId":"1","encodedDataLength":103}}"#;
 
 fn endpoint() -> Endpoint {
     let mut config = launch::config();
@@ -65,6 +68,55 @@ fn masked_text(payload: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&key);
     frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ key[index % 4]));
     frame
+}
+
+fn websocket(endpoint: &Endpoint, path: &str, extra: &str) -> TcpStream {
+    let mut stream = connect(endpoint);
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
+    )
+    .expect("the handshake is sent");
+    let mut handshake = Vec::new();
+    while !handshake.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        stream.read_exact(&mut byte).expect("the handshake answer");
+        handshake.push(byte[0]);
+    }
+    assert!(handshake.starts_with(b"HTTP/1.1 101"), "{}", String::from_utf8_lossy(&handshake));
+    stream
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head).ok()?;
+    assert_eq!(head[1] & 0x80, 0, "the endpoint writes unmasked frames");
+    let length = match head[1] & 0x7f {
+        126 => {
+            let mut bytes = [0u8; 2];
+            stream.read_exact(&mut bytes).expect("an extended length");
+            usize::from(u16::from_be_bytes(bytes))
+        }
+        127 => {
+            let mut bytes = [0u8; 8];
+            stream.read_exact(&mut bytes).expect("an extended length");
+            usize::try_from(u64::from_be_bytes(bytes)).expect("a frame length")
+        }
+        length => usize::from(length),
+    };
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload).expect("a frame payload");
+    Some((head[0], payload))
+}
+
+fn expect_no_frame(stream: &mut TcpStream) {
+    let mut byte = [0u8; 1];
+    match stream.read(&mut byte) {
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+        Ok(0) => panic!("the endpoint closed the session"),
+        Ok(_) => panic!("a frame arrived when none may be sent"),
+        Err(error) => panic!("the read failed: {error}"),
+    }
 }
 
 #[test]
@@ -184,6 +236,51 @@ fn upgraded_connection_closes_after_a_close_frame() {
     stream.read_to_end(&mut reply).expect("server closes the connection");
     assert_eq!(reply, [0x88, 0x02, 0x03, 0xe8]);
     assert!(get(&endpoint, "/json/version").starts_with(b"HTTP/1.1 200 OK\r\n"));
+}
+
+#[test]
+fn a_page_session_receives_published_events_only_after_network_enable() {
+    let endpoint = endpoint();
+    let mut stream = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    let page = Session::Page(launch::PAGE_ID.to_owned());
+
+    assert_eq!(endpoint.publish(&page, EVENT), 0, "no session has enabled Network");
+    expect_no_frame(&mut stream);
+
+    stream.write_all(&masked_text(br#"{"id":1,"method":"Network.enable"}"#)).expect("the enable is sent");
+    assert_eq!(read_frame(&mut stream).expect("the enable is answered"), (0x81, br#"{"id":1,"result":{}}"#.to_vec()));
+
+    let first = r#"{"method":"Network.requestWillBeSent","params":{}}"#;
+    assert_eq!(endpoint.publish(&Session::Page(launch::OMNIBOX_ID.to_owned()), EVENT), 0, "only the connection's own session receives events");
+    assert_eq!(endpoint.publish(&page, first), 1);
+    assert_eq!(endpoint.publish(&page, EVENT), 1);
+    assert_eq!(read_frame(&mut stream).expect("the first event"), (0x81, first.as_bytes().to_vec()));
+    assert_eq!(read_frame(&mut stream).expect("the second event"), (0x81, EVENT.as_bytes().to_vec()));
+
+    stream.write_all(&[0x88, 0x80, 1, 2, 3, 4]).expect("the close frame is sent");
+    assert_eq!(read_frame(&mut stream).expect("the close is answered"), (0x88, vec![0x03, 0xe8]));
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).expect("the endpoint closes the session");
+    assert!(rest.is_empty());
+    assert!(get(&endpoint, "/json/version").starts_with(b"HTTP/1.1 200 OK\r\n"), "the endpoint keeps serving");
+}
+
+#[test]
+fn a_deflate_session_receives_events_as_compressed_frames() {
+    let endpoint = endpoint();
+    let mut stream = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "Sec-WebSocket-Extensions: permessage-deflate\r\n");
+    let page = Session::Page(launch::PAGE_ID.to_owned());
+    let mut inflater = Inflater::new(15);
+
+    stream.write_all(&masked_text(br#"{"id":1,"method":"Network.enable"}"#)).expect("the enable is sent");
+    let (opcode, reply) = read_frame(&mut stream).expect("the enable is answered");
+    assert_eq!(opcode, 0xc1);
+    assert_eq!(inflater.inflate(&reply).expect("the reply inflates"), br#"{"id":1,"result":{}}"#);
+
+    assert_eq!(endpoint.publish(&page, EVENT), 1);
+    let (opcode, payload) = read_frame(&mut stream).expect("the event arrives");
+    assert_eq!(opcode, 0xc1, "the negotiated extension compresses the event frame");
+    assert_eq!(inflater.inflate(&payload).expect("the event inflates"), EVENT.as_bytes());
 }
 
 #[test]

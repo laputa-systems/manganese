@@ -1,8 +1,13 @@
+use std::sync::Arc;
+
+use smol::channel::Receiver;
+
 use crate::compression::Deflater;
 use crate::compression::Inflater;
 use crate::handler::Handler;
 use crate::handler::Route;
 use crate::handler::Session;
+use crate::handler::SessionSink;
 use crate::read_buffer::ReadBuffer;
 use crate::read_buffer::WEBSOCKET_MAX_CAPACITY;
 use crate::request::Parsed;
@@ -48,6 +53,8 @@ struct WebSocket {
     message_started: bool,
     inflater: Option<Inflater>,
     deflater: Option<Deflater>,
+    sink: Option<Arc<SessionSink>>,
+    wake: Option<Receiver<()>>,
 }
 
 enum Phase {
@@ -85,6 +92,41 @@ impl Connection {
     /// How many bytes the next read may take, or `None` when the connection must be closed because its buffer is full.
     pub fn prepare_read(&mut self) -> Option<usize> {
         self.buffer.prepare_read()
+    }
+
+    /// The channel that wakes this connection when its session publishes an event, once it has accepted one.
+    pub fn wake(&mut self) -> Option<&mut Receiver<()>> {
+        match &mut self.phase {
+            Phase::WebSocket(websocket) => websocket.wake.as_mut(),
+            Phase::Http => None,
+        }
+    }
+
+    /// Writes every event queued for this connection, in publication order. A connection that fell
+    /// further behind than `MAX_PENDING_EVENTS` is closed instead, because it is not reading them.
+    pub fn deliver(&mut self) -> Outcome {
+        let (events, overflowed) = match &self.phase {
+            Phase::WebSocket(websocket) if !self.closed => match &websocket.sink {
+                Some(sink) => (sink.take_pending(), sink.has_overflowed()),
+                None => (Vec::new(), false),
+            },
+            Phase::WebSocket(_) | Phase::Http => (Vec::new(), false),
+        };
+        if overflowed {
+            self.close();
+        } else {
+            for event in events {
+                let Phase::WebSocket(websocket) = &mut self.phase else {
+                    break;
+                };
+                let frame = match websocket.deflater.as_mut().and_then(|deflater| deflater.compress(&event)) {
+                    Some(payload) => compressed_text_frame(&payload),
+                    None => text_frame(&event),
+                };
+                self.out.extend_from_slice(&frame);
+            }
+        }
+        Outcome { send: std::mem::take(&mut self.out), close: self.closed }
     }
 
     pub fn receive(&mut self, handler: &Handler, data: &[u8]) -> Outcome {
@@ -226,7 +268,7 @@ impl Connection {
             Task::WebSocketRequest(request) => {
                 self.buffer.set_max_capacity(WEBSOCKET_MAX_CAPACITY);
                 match handler.open_websocket(&request) {
-                    Ok(session) => self.accept(&request, session),
+                    Ok(session) => self.accept(handler, &request, session),
                     Err(response) => self.send(&response),
                 }
             }
@@ -238,11 +280,16 @@ impl Connection {
                     return;
                 }
                 if let Some(session) = &websocket.session {
-                    let reply = handler.handle_message(session, &message);
-                    if !reply.is_empty() {
-                        let frame = match websocket.deflater.as_mut().and_then(|deflater| deflater.compress(&reply)) {
+                    let answer = handler.handle_message(session, &message);
+                    if let Some(sink) = &websocket.sink
+                        && answer.enabled_network
+                    {
+                        sink.enable_network();
+                    }
+                    if !answer.reply.is_empty() {
+                        let frame = match websocket.deflater.as_mut().and_then(|deflater| deflater.compress(&answer.reply)) {
                             Some(payload) => compressed_text_frame(&payload),
-                            None => text_frame(&reply),
+                            None => text_frame(&answer.reply),
                         };
                         self.out.extend_from_slice(&frame);
                     }
@@ -251,7 +298,7 @@ impl Connection {
         }
     }
 
-    fn accept(&mut self, request: &Request, session: Session) {
+    fn accept(&mut self, handler: &Handler, request: &Request, session: Session) {
         let version = request.header("sec-websocket-version");
         let key = request.header("sec-websocket-key");
         let failure: Option<&[u8]> = if version != b"8" && version != b"13" {
@@ -264,7 +311,7 @@ impl Connection {
         let Phase::WebSocket(websocket) = &mut self.phase else {
             return;
         };
-        websocket.session = Some(session);
+        websocket.session = Some(session.clone());
         if let Some(message) = failure {
             websocket.closed = true;
             self.send(&Response::internal_error(message));
@@ -286,6 +333,9 @@ impl Connection {
                 }
             }
         }
+        let (sink, wake) = handler.open_session(session);
+        websocket.sink = Some(sink);
+        websocket.wake = Some(wake);
         websocket.accepted = true;
         self.out.extend_from_slice(&handshake_response(&accept_key(key), extension.as_deref()));
     }
