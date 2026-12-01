@@ -146,7 +146,7 @@ def observed_view(observed):
 
 def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time=None, page=PAGE, files_dir=None,
         policy_dir=POLICY_DIR, policy_file=POLICY_FILE, capture_clienthello=False, http2_cases=(), sidecar_image=None,
-        capture_network=False, extra=(), bypass_cache=True):
+        capture_network=False, extra=(), bypass_cache=True, observe_idle_shutdown=False):
     """Drive the frozen browser through the sidecar. With ORACLE, also compare cert-verify."""
     if oracle is not None:
         oracle = pathlib.Path(oracle)
@@ -168,6 +168,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
         'capture_clienthello': capture_clienthello,
         'capture_network': capture_network,
         'bypass_cache': bypass_cache,
+        'observe_idle_shutdown': observe_idle_shutdown,
         'socks': {'host': SOCKS_HOST, 'port': SOCKS_PORT, 'https_port': HTTPS_PORT},
     }
     archive = launch.resolve_archive(run_dir, 'x86_64', None, None)
@@ -182,9 +183,12 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
         output = (session.sidecar(command, mounts, timeout=600) if sidecar_image is None
                   else session.sidecar(command, mounts, timeout=600, image=sidecar_image))
         (run_dir / 'observed.json').write_text(output)
-        shutdown = session.probe('--close')
-        if not shutdown.get('shutdown', {}).get('ok') or browser.wait(timeout=15) != 0:
-            raise RuntimeError('browser shutdown failed')
+        if not observe_idle_shutdown:
+            shutdown = session.probe('--close')
+            if not shutdown.get('shutdown', {}).get('ok'):
+                raise RuntimeError('browser shutdown failed')
+        if browser.wait(timeout=15) != 0:
+            raise RuntimeError('browser did not exit cleanly')
     finally:
         if browser is not None and browser.poll() is None:
             browser.kill()

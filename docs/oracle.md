@@ -251,8 +251,11 @@ RST_STREAM surfacing as a typed reset while the other stream completes; GOAWAY r
 unprocessed streams while the processed stream finishes; dropping a response mid-body resetting only
 that stream with CANCEL; and a controlled runtime deadline during an HTTP/2 response resetting the
 stream, sending GOAWAY(NO_ERROR), completing the connection future, dropping the tunnel and
-retaining no connection handle. The H2 client currently opens bodyless streams. Idle GOAWAY parity
-and the mapping from HTTP/2 transport failures to Chromium net errors remain open.
+retaining no connection handle. After a completed stream, `make https-h2-idle` probes the frozen
+browser's idle connection with an H2 PING, calls `Browser.close`, and checks for EOF without
+RST_STREAM or GOAWAY. The assembly's one-shot fetch closes its idle connection the same way
+when the fetch ends. The H2 client currently opens bodyless streams. The mapping from HTTP/2
+transport failures to Chromium net errors remains open.
 The `http2` box remains the source evidence for the initial profile; this client is the live
 implementation R1 C adds.
 
