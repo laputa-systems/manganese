@@ -4,6 +4,7 @@ use asm_headless_fetch::{
     Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
     https_fetch, https_fetch_through, spawn_relay, Versions,
 };
+use h2::decode_headers;
 use http1::client::SendError;
 use rustls::error::AlertDescription;
 use tls_client::{NetError, NextProto};
@@ -250,7 +251,7 @@ fn h2_oracle_headers(oracle: &[u8]) -> (u8, Vec<u8>) {
 }
 
 #[test]
-fn the_h2_request_headers_carry_the_oracle_priority() {
+fn the_h2_request_headers_carry_the_oracle_priority_and_field_order() {
     let body = b"h2-origin".to_vec();
     let mut origin = HttpsOrigin::new(OriginScript::H2Respond { body: body.clone(), closing: Closing::CloseNotify });
     origin.alpn = vec![b"h2".to_vec()];
@@ -262,4 +263,10 @@ fn the_h2_request_headers_carry_the_oracle_priority() {
     assert_eq!(headers.flags & 0x25, oracle_flags & 0x25, "END_STREAM, END_HEADERS and PRIORITY");
     assert_eq!(&headers.payload[..5], &oracle_payload[..5], "the HEADERS priority payload");
     assert_eq!(headers.payload.len(), oracle_payload.len(), "the encoded header block length");
+
+    let candidate = decode_headers(&headers.payload, headers.flags).expect("the candidate HEADERS block decodes");
+    let oracle = decode_headers(&oracle_payload, oracle_flags).expect("the oracle HEADERS block decodes");
+    let names: Vec<&str> = candidate.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, [":method", ":authority", ":scheme", ":path", "user-agent", "accept"], "Chromium's request field order");
+    assert_eq!(candidate, oracle, "the request header fields in wire order");
 }

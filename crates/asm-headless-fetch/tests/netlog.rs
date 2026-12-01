@@ -423,4 +423,18 @@ fn the_h2_witness_publishes_the_oracle_session_events() {
             "the comparison reaches {required}"
         );
     }
+    for kind in ["HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS", "HTTP2_SESSION_SEND_HEADERS"] {
+        let event = comparison.matched.iter().find(|event| event.kind == kind).expect("the compared request header event");
+        let headers: Vec<&str> = event
+            .params
+            .iter()
+            .filter(|(key, _)| key.starts_with("headers."))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            headers,
+            [":method: GET", ":authority: verified.https.test", ":scheme: https", ":path: /witness", "user-agent: manganese-assembly-witness/1", "accept: */*"],
+            "{kind}: the request header list in wire order"
+        );
+    }
 }

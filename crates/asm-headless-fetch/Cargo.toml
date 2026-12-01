@@ -8,6 +8,7 @@ publish = false
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }
+h2 = { package = "laputa-h2-futures-lite", path = "../../vendor/smolith/crates/laputa-h2-futures-lite" }
 http = "1.5.0"
 http1 = { path = "../http1" }
 h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
