@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::Weak;
 use std::thread::JoinHandle;
 
@@ -43,6 +44,7 @@ pub struct NavigationCommand {
     pub(crate) sink: Weak<SessionSink>,
     pub(crate) answered: bool,
     pub(crate) target_closed: Receiver<()>,
+    pub(crate) registry: Weak<Mutex<Registry>>,
 }
 
 /// The lifetime of a page target, independent of its debugger sessions.
@@ -70,6 +72,14 @@ impl NavigationCommand {
     pub fn url(&self) -> &str { &self.url }
     /// The page lifetime, which outlives a detached debugger session.
     pub fn target_lifetime(&self) -> TargetLifetime { TargetLifetime(self.target_closed.clone()) }
+
+    /// Commits the requested URL if the original target still exists.
+    pub fn commit(&self) -> bool {
+        self.registry.upgrade().is_some_and(|registry| {
+            registry.lock().expect("the target registry is not poisoned")
+                .commit_navigation(&self.target_id, &self.target_closed, &self.url)
+        })
+    }
 
     /// Sends the result to the requesting socket; returns false if it is gone or full.
     pub fn respond(mut self, result: NavigationResult) -> bool {

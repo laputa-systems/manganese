@@ -85,6 +85,15 @@ impl Registry {
         self.targets.iter().find(|target| target.id == id)
     }
 
+    pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>, url: &str) -> bool {
+        let Some(target) = self.targets.iter_mut().find(|target| target.id == id) else { return false; };
+        if target.kind != TargetKind::Page || !target.closed.same_channel(lifetime) || target.closed.is_closed() {
+            return false;
+        }
+        target.url = url.to_owned();
+        true
+    }
+
     /// Targets in creation order.
     pub fn targets(&self) -> &[Target] {
         &self.targets
@@ -222,5 +231,15 @@ mod tests {
         assert!(!closed.is_closed());
         assert!(registry.close(&created.id));
         assert!(closed.is_closed());
+    }
+
+    #[test]
+    fn a_closed_target_lifetime_cannot_commit_into_a_reused_identifier() {
+        let mut registry = launch();
+        let original = registry.get("1").expect("the first page").closed();
+        assert!(registry.close("1"));
+        registry.targets.push(Target::new("1", TargetKind::Page, "new", "about:blank"));
+        assert!(!registry.commit_navigation("1", &original, "https://old.test/"));
+        assert_eq!(registry.get("1").expect("the replacement page").url, "about:blank");
     }
 }

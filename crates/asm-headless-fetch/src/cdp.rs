@@ -24,12 +24,18 @@ struct State {
     events: Vec<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct ResponseHead {
+    pub status: i32,
+    pub is_attachment: bool,
+}
+
 /// Records the CDP `Network` events one request produces.
 #[derive(Debug)]
 pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
-    response_head: Option<smol::channel::Sender<i32>>,
+    response_head: Option<smol::channel::Sender<ResponseHead>>,
 }
 
 impl Default for Cdp {
@@ -47,7 +53,7 @@ impl Cdp {
         Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None }
     }
 
-    pub(crate) fn with_response_head(response_head: smol::channel::Sender<i32>) -> Self {
+    pub(crate) fn with_response_head(response_head: smol::channel::Sender<ResponseHead>) -> Self {
         Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head) }
     }
 
@@ -90,8 +96,16 @@ impl Cdp {
         let mut state = self.state.borrow_mut();
         let line = render(&state, "Network.responseReceived", &extra);
         state.events.push(line);
+    }
+
+    pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, _status_text: &str, headers: &[(&[u8], &[u8])]) {
+        self.response_received(status, mime_type, protocol, from_disk_cache);
         if let Some(head) = &self.response_head {
-            head.try_send(status).expect("the response head has a waiting receiver");
+            let is_attachment = headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(b"content-disposition")
+                    && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
+            });
+            head.try_send(ResponseHead { status, is_attachment }).expect("the response head has a waiting receiver");
         }
     }
 

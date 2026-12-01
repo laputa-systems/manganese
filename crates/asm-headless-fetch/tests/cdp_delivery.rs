@@ -12,6 +12,7 @@ use devtools_endpoint::launch;
 const CAPTURE: &str = include_str!("../data/cdp/browser-https.json");
 const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<!doctype html>ok!!!";
 const CLIENT_KEY: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+const WITNESS_URL: &str = "https://verified.https.test/witness";
 
 fn capture() -> Vec<String> {
     CAPTURE.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect()
@@ -62,6 +63,19 @@ fn create_page(browser: &mut Client) -> String {
 fn close_target(browser: &mut Client, target: &str) {
     browser.send_text(format!(r#"{{"id":51,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#).as_bytes());
     assert_eq!(browser.read_text(), r#"{"id":51,"result":{"success":true}}"#);
+}
+
+fn assert_discovered_url(service: &NavigationService, browser: &mut Client, target: &str, url: &str) {
+    browser.send_text(format!(r#"{{"id":52,"method":"Target.getTargetInfo","params":{{"targetId":"{target}"}}}}"#).as_bytes());
+    let reply = browser.read_text();
+    assert!(reply.contains(&format!("\"url\":\"{url}\"")), "{reply}");
+    browser.send_text(br#"{"id":53,"method":"Target.getTargets"}"#);
+    let targets = browser.read_text();
+    let entry = targets.split('{').find(|entry| entry.starts_with(&format!("\"targetId\":\"{target}\""))).expect("the target is listed");
+    assert!(entry.contains(&format!("\"url\":\"{url}\"")), "{targets}");
+    let listing = String::from_utf8(http_get(service.endpoint().local_addr(), "/json/list")).expect("UTF-8 discovery");
+    let entry = listing.split('{').find(|entry| entry.contains(&format!("\"id\": \"{target}\""))).expect("the target is listed");
+    assert!(entry.contains(&format!("\"url\": \"{url}\"")), "{listing}");
 }
 
 struct Client {
@@ -199,6 +213,7 @@ fn page_navigate_uses_the_verified_https_response_and_correlates_its_reply() {
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
         .expect("the navigation service starts");
     let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
     page.send_text(br#"{"id":17,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
     let reply = page.read_text();
     let completion = completion(&service);
@@ -209,6 +224,8 @@ fn page_navigate_uses_the_verified_https_response_and_correlates_its_reply() {
     assert_eq!(received.body, b"actual");
     assert!(received.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"content-type") && value == b"text/plain"));
     assert!(relay.observations().request.lock().expect("request lock").starts_with("GET /witness HTTP/1.1\r\n"));
+    assert_discovered_url(&service, &mut browser, launch::PAGE_ID, WITNESS_URL);
+    browser.close_and_expect_shutdown();
     page.close_and_expect_shutdown();
     drop(service);
     relay.stop_and_join();
@@ -223,15 +240,112 @@ fn page_navigate_reports_a_real_certificate_failure() {
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
         .expect("the navigation service starts");
     let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
     page.send_text(br#"{"id":18,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
     let reply = page.read_text();
     let completion = completion(&service);
     assert!(matches!(completion.outcome, Err(FetchError::Http1(_))));
     assert_eq!(reply, format!(r#"{{"id":18,"result":{{"frameId":"{}","loaderId":"{}","errorText":"net::ERR_CERT_AUTHORITY_INVALID","isDownload":false}}}}"#, launch::PAGE_ID, completion.loader_id));
+    assert_discovered_url(&service, &mut browser, launch::PAGE_ID, "about:blank");
+    browser.close_and_expect_shutdown();
     page.close_and_expect_shutdown();
     drop(service);
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_pre_header_failure_does_not_replace_an_earlier_committed_url() {
+    let first = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    second.presented = Presented::Untrusted;
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    page.send_text(br#"{"id":28,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let first = page.read_text();
+    assert!(first.contains("\"isDownload\":false") && !first.contains("errorText"));
+    page.send_text(br#"{"id":29,"method":"Page.navigate","params":{"url":"https://verified.https.test/failure"}}"#);
+    let second = page.read_text();
+    assert!(second.contains("net::ERR_CERT_AUTHORITY_INVALID"), "{second}");
+    assert_discovered_url(&service, &mut browser, launch::PAGE_ID, WITNESS_URL);
+    browser.close_and_expect_shutdown();
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn no_content_and_attachment_responses_do_not_commit_the_target_url() {
+    for (response, download) in [
+        (b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(), false),
+        (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n".as_slice(), false),
+        (b"HTTP/1.1 200 OK\r\nContent-Disposition: Attachment; filename=sample.bin\r\nContent-Length: 0\r\n\r\n".as_slice(), true),
+    ] {
+        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: response.to_vec(), closing: Closing::CloseNotify,
+        })));
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+            .expect("the navigation service starts");
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+        page.send_text(br#"{"id":25,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+        let reply = page.read_text();
+        assert!(reply.contains("\"errorText\":\"net::ERR_ABORTED\""), "{reply}");
+        assert!(reply.contains(&format!("\"isDownload\":{download}")), "{reply}");
+        assert_discovered_url(&service, &mut browser, launch::PAGE_ID, "about:blank");
+        browser.close_and_expect_shutdown();
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn verified_html_error_documents_commit_the_target_url() {
+    for status in [404, 500] {
+        let body = vec![b'x'; 600];
+        let mut response = format!("HTTP/1.1 {status} Error\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(&body);
+        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond { response, closing: Closing::CloseNotify })));
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+            .expect("the navigation service starts");
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+        page.send_text(br#"{"id":26,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+        let reply = page.read_text();
+        assert!(reply.contains("\"isDownload\":false") && !reply.contains("errorText"), "{reply}");
+        assert_discovered_url(&service, &mut browser, launch::PAGE_ID, WITNESS_URL);
+        assert_eq!(completion(&service).outcome.expect("the error document completes").status, status);
+        browser.close_and_expect_shutdown();
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn an_h2_attachment_does_not_commit_the_target_url() {
+    let mut frames = vec![0, 0, 14, 1, 4, 0, 0, 0, 1, 0x88, 0x0f, 10, 10];
+    frames.extend_from_slice(b"attachment");
+    frames.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 1]);
+    let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    page.send_text(br#"{"id":27,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let reply = page.read_text();
+    assert!(reply.contains("\"errorText\":\"net::ERR_ABORTED\"") && reply.contains("\"isDownload\":true"), "{reply}");
+    assert_discovered_url(&service, &mut browser, launch::PAGE_ID, "about:blank");
+    browser.close_and_expect_shutdown();
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
 }
 
 #[test]
@@ -247,6 +361,7 @@ fn page_navigate_replies_at_the_response_head_and_keeps_reading_the_body() {
         let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
             .expect("the navigation service starts");
         let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
         page.send_text(br#"{"id":19,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
         let sent = smol::block_on(smol::future::or(async { head.recv().await.is_ok() }, async {
             smol::Timer::after(Duration::from_secs(5)).await;
@@ -257,6 +372,7 @@ fn page_navigate_replies_at_the_response_head_and_keeps_reading_the_body() {
         assert!(reply.starts_with(&format!(r#"{{"id":19,"result":{{"frameId":"{}","loaderId":""#, launch::PAGE_ID)), "{reply}");
         assert!(reply.ends_with(r#"","isDownload":false}}"#), "{reply}");
         assert!(service.take_completion(launch::PAGE_ID).is_none(), "the deferred body has not completed");
+        assert_discovered_url(&service, &mut browser, launch::PAGE_ID, WITNESS_URL);
         release.send(()).expect("the origin waits for body release");
         let completion = completion(&service);
         if truncated {
@@ -267,6 +383,7 @@ fn page_navigate_replies_at_the_response_head_and_keeps_reading_the_body() {
             assert_eq!(response.body, b"actual");
         }
         page.assert_idle();
+        browser.close_and_expect_shutdown();
         page.close_and_expect_shutdown();
         drop(service);
         relay.stop_and_join();
@@ -288,12 +405,15 @@ fn page_navigate_keeps_the_response_after_an_h2_post_header_reset() {
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
         .expect("the navigation service starts");
     let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
     page.send_text(br#"{"id":20,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
     let reply = page.read_text();
     let completion = completion(&service);
     assert_eq!(reply, format!(r#"{{"id":20,"result":{{"frameId":"{}","loaderId":"{}","isDownload":false}}}}"#, launch::PAGE_ID, completion.loader_id));
     let error = completion.outcome.expect_err("the response body was reset");
     assert_eq!(error.net_error(), Some(-337));
+    assert_discovered_url(&service, &mut browser, launch::PAGE_ID, WITNESS_URL);
+    browser.close_and_expect_shutdown();
     page.assert_idle();
     page.close_and_expect_shutdown();
     drop(service);
@@ -471,6 +591,9 @@ fn detaching_the_debugger_does_not_cancel_the_document() {
     release.send(()).expect("the origin waits for release");
     let done = completion(&service);
     assert_eq!(done.outcome.expect("the document completes after debugger detachment").body, b"<!doctype html>ok!!!");
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    assert_discovered_url(&service, &mut browser, launch::PAGE_ID, WITNESS_URL);
+    browser.close_and_expect_shutdown();
     drop(service);
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);

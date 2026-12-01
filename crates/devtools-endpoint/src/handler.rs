@@ -103,7 +103,7 @@ impl SessionSink {
 
 pub struct Handler {
     config: Config,
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
     address: SocketAddr,
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
     navigation: Option<Sender<NavigationCommand>>,
@@ -133,7 +133,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<Sender<NavigationCommand>>) -> Self {
-        Self { config, registry: Mutex::new(registry), address, sessions: Mutex::new(Vec::new()), navigation }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), navigation }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -362,7 +362,8 @@ impl Handler {
         match crate::cdp::navigation_request(message)? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok((id, url)) => {
-                let command = NavigationCommand { target_id: target_id.clone(), url, id, sink: Arc::downgrade(sink), answered: false, target_closed };
+                let command = NavigationCommand { target_id: target_id.clone(), url, id, sink: Arc::downgrade(sink), answered: false, target_closed,
+                    registry: Arc::downgrade(&self.registry) };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })
             }
