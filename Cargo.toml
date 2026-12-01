@@ -7,4 +7,4 @@ exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzs
 edition = "2024"
 
 [patch.crates-io]
-rustls = { git = "https://github.com/laputa-systems/rustls", rev = "ad422ba5d5bcede52472196c748a25457c27a74a" }
+rustls = { git = "https://github.com/laputa-systems/rustls", rev = "eb334f849514ada44b0e4bed5a8bf7589d4c841b" }
