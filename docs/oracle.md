@@ -311,6 +311,17 @@ The two retries are shared with REFUSED_STREAM. The fixtures cover success after
 two GOAWAYs, exhaustion after three, and exhaustion after one refusal followed by two GOAWAYs.
 GOAWAY after the peer accepts a stream remains a separate case.
 
+The shared cache probe runs the same CDP navigation sequence on the candidate and a production
+bctl guest. The guest image receipt identifies the frozen x86-64 r2 archive and its embedded
+Chrome executable matches the SHA-256 in the frozen package manifest. With an isolated
+headless session permitting the loopback fixture, run
+`python3 -B oracle/harness/devtools-endpoint/document_cache.py --bctl-session NAME`.
+The candidate runs it in the `browser_session` assembly tests. Four new targets load one URL.
+The origin receives one GET after a cold and warm navigation, a second GET on DevTools bypass,
+and a third after its no-store response. Both endpoints return the origin's body and original
+status text, report zero transferred bytes on the hit, and account for the exact response
+bytes on the network loads.
+
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before
 rejecting its HTTP/2 stream. An EOF after the upload reports `ERR_CONNECTION_CLOSED` on the

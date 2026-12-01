@@ -448,20 +448,24 @@ fn forward(
     let Ok(mut client_read) = stream.try_clone() else {
         return;
     };
-    let Ok(hello) = https::read_record(&mut client_read) else {
-        return;
-    };
-    *observations.tls.client_hello.lock().expect("hello lock") = hello.clone();
-    if upstream.write_all(&hello).is_err() {
-        return;
-    }
+    let mut first = [0u8; 1];
+    let Ok(1) = client_read.peek(&mut first) else { return; };
+    if first[0] == 22 {
+        let Ok(hello) = https::read_record(&mut client_read) else {
+            return;
+        };
+        *observations.tls.client_hello.lock().expect("hello lock") = hello.clone();
+        if upstream.write_all(&hello).is_err() {
+            return;
+        }
 
-    let Ok(answer) = https::read_record(&mut upstream) else {
-        return;
-    };
-    *observations.tls.negotiated_suite.lock().expect("suite lock") = server_hello_suite(&answer);
-    if stream.write_all(&answer).is_err() {
-        return;
+        let Ok(answer) = https::read_record(&mut upstream) else {
+            return;
+        };
+        *observations.tls.negotiated_suite.lock().expect("suite lock") = server_hello_suite(&answer);
+        if stream.write_all(&answer).is_err() {
+            return;
+        }
     }
 
     let (Ok(mut upstream_read), Ok(mut upstream_write), Ok(mut client_write)) = (

@@ -83,3 +83,20 @@ fn completed_document(service: &NavigationService, frame: &str) -> NetworkRespon
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn the_appliance_client_observes_fresh_and_bypassed_document_gets() {
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cache.py");
+    let mut peer = Command::new("python3").arg("-B").arg(probe)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut origin = String::new();
+    BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
+    let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+        Arc::clone(relay.counter()), fixture_tls).unwrap();
+    writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
+    assert!(peer.wait().unwrap().success(), "the cache decisions and byte counts match at the origin and the client");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
