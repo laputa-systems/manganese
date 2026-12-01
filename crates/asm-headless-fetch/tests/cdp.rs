@@ -140,6 +140,40 @@ fn h2_eof_before_headers_publishes_connection_closed() {
 }
 
 #[test]
+fn h2_refused_stream_retries_twice_on_the_same_connection() {
+    for count in [2, 3] {
+        let mut origin = HttpsOrigin::new(OriginScript::H2Refuse { count, body: b"replayed".to_vec() });
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let cdp = Cdp::enabled();
+        let log = NetLog::enabled();
+        let fetched = https_navigate_through_traced(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &log, &cdp);
+        relay.stop_and_join();
+        assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http2)));
+        assert_eq!(*relay.observations().h2.request_streams.lock().expect("stream ids lock"), [1, 3, 5]);
+        let log = log.render();
+        let attempts: Vec<_> = log.iter().filter(|line| line.starts_with("HTTP2_SESSION_SEND_HEADERS|")).collect();
+        assert_eq!(attempts.len(), 3);
+        for (attempt, stream_id) in attempts.into_iter().zip([1, 3, 5]) {
+            assert!(attempt.contains(&format!("stream_id={stream_id}")));
+        }
+        let events = cdp.render();
+        assert_eq!(events.iter().filter(|line| line.contains("Network.requestWillBeSent")).count(), 1);
+        if count == 2 {
+            assert_eq!(fetched.outcome.expect("the third stream succeeds"), b"replayed");
+            assert_eq!(events.len(), 3);
+            assert!(events[1].contains(r#""status":200"#));
+            assert!(events[2].contains("Network.loadingFinished"));
+        } else {
+            assert_eq!(fetched.outcome.expect_err("a third refusal is terminal").net_error(), Some(-351));
+            assert_eq!(events.len(), 2);
+            assert!(events[1].contains(r#""errorText":"net::ERR_HTTP2_SERVER_REFUSED_STREAM""#));
+        }
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
 fn a_cancelled_https_navigation_publishes_loading_failed_as_cancelled() {
     let cdp = Cdp::enabled();
     let cancellation = cancel_https_traced(Phase::TlsHandshake, &cdp);

@@ -183,6 +183,14 @@ impl Client {
     /// Returns the engine error if it cannot open the stream, queue the body, or
     /// receive the response head.
     pub async fn request_with_body(&self, request: Request<Bytes>, priority: RequestPriority) -> Result<Response, Error> {
+        self.start_request_with_body(request, priority).await?.response().await
+    }
+
+    /// Opens a stream and queues its buffered body, without waiting for response headers.
+    ///
+    /// # Errors
+    /// Returns the engine error if it cannot open the stream or queue the body.
+    pub async fn start_request_with_body(&self, request: Request<Bytes>, priority: RequestPriority) -> Result<PendingResponse, Error> {
         let (mut parts, body) = request.into_parts();
         parts.extensions.insert(h2::ext::Priority::new(h2::StreamId::ZERO, priority.wire_weight(), true));
         let empty = body.is_empty();
@@ -192,7 +200,30 @@ impl Client {
             send_stream.send_data(body, true)?;
         }
         drop(send_stream);
-        let response = response.await?;
+        Ok(PendingResponse(response))
+    }
+}
+
+/// An open HTTP/2 request stream awaiting response headers.
+#[must_use = "the response head must be awaited or dropped to cancel the request"]
+#[derive(Debug)]
+pub struct PendingResponse(h2::client::ResponseFuture);
+
+impl PendingResponse {
+    /// The stream id assigned by the HTTP/2 connection.
+    ///
+    /// # Panics
+    /// If the lock on the stream store is poisoned.
+    pub fn stream_id(&self) -> u32 {
+        self.0.stream_id().as_u32()
+    }
+
+    /// Waits for the response head.
+    ///
+    /// # Errors
+    /// Returns the engine error if the stream ends before the response head arrives.
+    pub async fn response(self) -> Result<Response, Error> {
+        let response = self.0.await?;
         let (parts, body) = response.into_parts();
         Ok(Response { status: parts.status.as_u16(), headers: parts.headers, body, trailers: None })
     }

@@ -20,7 +20,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{Connection, ServerConfig, ServerSide, Tcp, VecInput};
 use smol::channel::{self, Sender as AsyncSender};
 use socks_egress::{ConnectError, Destination, SocksConnector, Tunnel};
-use crate::netlog::{NetLog, SourceType};
+use crate::netlog::{NetLog, Param, SourceType};
 use crate::cdp::Cdp;
 use tls_client::{BrowserTls, CertificatePolicy, NextProto, TlsFailure, TlsStream, TrustEntry, TrustKind};
 
@@ -44,6 +44,8 @@ const H2_FRAME_HEADERS: u8 = 0x1;
 const H2_FRAME_DATA: u8 = 0x0;
 const H2_FRAME_RESET: u8 = 0x3;
 const H2_FRAME_GOAWAY: u8 = 0x7;
+const H2_REFUSED_STREAM: u32 = 7;
+const MAX_H2_REFUSED_RETRIES: u8 = 2;
 const H2_FLAG_ACK: u8 = 0x1;
 const H2_FLAG_END_STREAM: u8 = 0x1;
 const H2_FLAG_END_HEADERS: u8 = 0x4;
@@ -123,6 +125,13 @@ pub enum OriginScript {
     H2WireResponse(Vec<u8>),
     /// Reads the complete request body before writing an H2 response.
     H2ReadUpload(Vec<u8>),
+    /// Refuses the first request streams, then completes on the same connection.
+    H2Refuse {
+        /// Number of stream resets before a success response is allowed.
+        count: u8,
+        /// Body returned if another stream opens after those refusals.
+        body: Vec<u8>,
+    },
     H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
 }
 
@@ -133,6 +142,8 @@ pub struct H2Observations {
     pub headers: Mutex<Option<H2Headers>>,
     /// DATA bytes recorded once the peer ends its upload stream.
     pub request_body: Mutex<Option<Vec<u8>>>,
+    /// Request stream ids in the refusal script, observed on one connection.
+    pub request_streams: Mutex<Vec<u32>>,
     pub reset: Mutex<Option<(u32, u32)>>,
     pub goaway: Mutex<Option<(u32, u32)>>,
 }
@@ -526,7 +537,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     }
     match &origin.script {
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) => {
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -562,7 +573,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) => unreachable!("the HTTP/2 origin served the tunnel"),
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -578,7 +589,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     }
     *observations.h2.preface.lock().expect("preface lock") = buffer.drain(..H2_PREFACE.len()).collect();
     let mut settings = Vec::new();
-    let (stream, request_flags) = loop {
+    let (mut stream, request_flags) = loop {
         match server.read_frame(&mut buffer) {
             Ok(Some(frame)) => {
                 if frame.kind == H2_FRAME_SETTINGS && frame.flags & H2_FLAG_ACK == 0 {
@@ -618,6 +629,22 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
         }
         *observations.h2.request_body.lock().expect("request body lock") = Some(body);
     }
+    if let OriginScript::H2Refuse { count, .. } = origin.script {
+        observations.h2.request_streams.lock().expect("stream ids lock").push(stream);
+        for _ in 0..count {
+            wire.extend_from_slice(&h2_frame(H2_FRAME_RESET, 0, stream, &H2_REFUSED_STREAM.to_be_bytes()));
+            server.write(&wire).expect("the origin refuses the stream");
+            wire.clear();
+            loop {
+                let Ok(Some(frame)) = server.read_frame(&mut buffer) else { return };
+                if frame.kind == H2_FRAME_HEADERS {
+                    stream = frame.stream;
+                    observations.h2.request_streams.lock().expect("stream ids lock").push(stream);
+                    break;
+                }
+            }
+        }
+    }
     let fails_before_headers = match origin.script {
         OriginScript::H2Reset { code } => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_RESET, 0, stream, &code.to_be_bytes()));
@@ -644,7 +671,8 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     hpack_header(&mut headers, 31, b"text/plain");
     wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream, &headers));
     match &origin.script {
-        OriginScript::H2Respond { body, .. } | OriginScript::H2Idle(body) | OriginScript::H2ReadUpload(body) => {
+        OriginScript::H2Respond { body, .. } | OriginScript::H2Idle(body) | OriginScript::H2ReadUpload(body)
+        | OriginScript::H2Refuse { body, .. } => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, stream, body));
             server.write(&wire).expect("the HTTP/2 origin writes its response");
             if let OriginScript::H2Respond { closing, .. } = &origin.script {
@@ -759,7 +787,6 @@ impl FetchError {
 
 fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     const NO_ERROR: u32 = 0;
-    const REFUSED_STREAM: u32 = 7;
     const HTTP_1_1_REQUIRED: u32 = 13;
 
     if let Some(transport) = error.transport() {
@@ -770,7 +797,8 @@ fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     }
 
     match (error.kind(), error.reason()) {
-        (h2_client::ErrorKind::StreamReset, Some(NO_ERROR | REFUSED_STREAM | HTTP_1_1_REQUIRED)) => None,
+        (h2_client::ErrorKind::StreamReset, Some(NO_ERROR | HTTP_1_1_REQUIRED)) => None,
+        (h2_client::ErrorKind::StreamReset, Some(H2_REFUSED_STREAM)) => Some(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM),
         (h2_client::ErrorKind::StreamReset, Some(_)) => Some(crate::cdp::ERR_HTTP2_PROTOCOL_ERROR),
         _ => None,
     }
@@ -1077,16 +1105,36 @@ fn https_request_through(
                                 h2_client::RequestPriority::Highest,
                             ),
                         };
-                        crate::netlog::h2_request_sent(log, &request, priority.wire_weight());
-                        let mut response = match client.request_with_body(request, priority).await {
-                            Ok(response) => response,
+                        let open = async {
+                            let mut refused_retries = 0;
+                            loop {
+                                let pending = client.start_request_with_body(request.clone(), priority).await?;
+                                let stream_id = pending.stream_id();
+                                crate::netlog::h2_request_sent(log, &request, priority.wire_weight(), stream_id);
+                                match pending.response().await {
+                                    Ok(response) => break Ok((response, stream_id)),
+                                    Err(error) if request.body().is_empty()
+                                        && refused_retries < MAX_H2_REFUSED_RETRIES
+                                        && error.kind() == h2_client::ErrorKind::StreamReset
+                                        && error.reason() == Some(H2_REFUSED_STREAM) =>
+                                    {
+                                        refused_retries += 1;
+                                        log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_AFTER_ERROR",
+                                            &[("net_error", Param::Int(i64::from(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM)))]);
+                                    }
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                        };
+                        let (mut response, stream_id) = match open.await {
+                            Ok(opened) => opened,
                             Err(error) => {
                                 let error = FetchError::Http2(error);
                                 cdp.loading_failed(&fetch_error_text(&error), false);
                                 return Err(error);
                             }
                         };
-                        crate::netlog::h2_response(log, response.status());
+                        crate::netlog::h2_response(log, response.status(), stream_id);
                         let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
                         cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
                         let mut body = Vec::new();

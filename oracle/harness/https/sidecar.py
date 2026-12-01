@@ -273,6 +273,7 @@ def h2_exchange(channel, case):
         return
     channel.send(h2_frame(4, 0, 0, b''))
     offset = 24
+    refusals = case['h2_refusals']
     while True:
         if not fill(offset + 9):
             return
@@ -284,6 +285,14 @@ def h2_exchange(channel, case):
         if kind == 4 and not flags & 1:
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
+            if case['h2_refusals']:
+                with LOCK:
+                    H2FRAMES[name] = bytes(data[:offset + 9 + length]).hex()
+            if refusals:
+                channel.send(h2_frame(3, 0, stream, struct.pack('>I', 7)))
+                refusals -= 1
+                offset += 9 + length
+                continue
             if case['h2_end'] == 'eof':
                 channel.request.shutdown(socket.SHUT_WR)
                 return
