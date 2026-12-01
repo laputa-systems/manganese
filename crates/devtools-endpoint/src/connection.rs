@@ -77,8 +77,16 @@ pub struct Outcome {
     pub close: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowserClose {
+    Disabled,
+    Available,
+    Requested,
+}
+
 /// One client connection of net::HttpServer, as a state machine fed by reads.
 pub struct Connection {
+    pub(crate) browser_close: BrowserClose,
     buffer: ReadBuffer,
     phase: Phase,
     tasks: Vec<Task>,
@@ -94,7 +102,7 @@ impl Default for Connection {
 
 impl Connection {
     pub fn new() -> Self {
-        Self { buffer: ReadBuffer::default(), phase: Phase::Http, tasks: Vec::new(), out: Vec::new(), closed: false }
+        Self { browser_close: BrowserClose::Disabled, buffer: ReadBuffer::default(), phase: Phase::Http, tasks: Vec::new(), out: Vec::new(), closed: false }
     }
 
     /// How many bytes the next read may take, or `None` when the connection must be closed because its buffer is full.
@@ -298,7 +306,12 @@ impl Connection {
                 if let (Some(session), Some(root)) = (&websocket.session, &websocket.sink) {
                     let mut before = root.take_pending();
                     let mut reply = Vec::new();
-                    if *session == Session::Browser && let Some(request) = crate::cdp::discovery_request(&message) {
+                    if *session == Session::Browser && self.browser_close == BrowserClose::Available
+                        && let Some(id) = crate::cdp::browser_close_id(&message)
+                    {
+                        reply = crate::cdp::discovery_reply(id);
+                        self.browser_close = BrowserClose::Requested;
+                    } else if *session == Session::Browser && let Some(request) = crate::cdp::discovery_request(&message) {
                         match request {
                             Ok((id, filter)) => { handler.set_discovery(root, filter); reply = crate::cdp::discovery_reply(id); }
                             Err(error) => reply = error,

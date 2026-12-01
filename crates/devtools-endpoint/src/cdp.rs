@@ -296,6 +296,12 @@ pub(crate) fn discovery_request(message: &[u8]) -> Option<Result<(i32, Option<Di
     Some(Ok((id, Some(DiscoveryFilter(filter)))))
 }
 
+pub(crate) fn browser_close_id(message: &[u8]) -> Option<i32> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    (command.method() == b"Browser.close" && command.session_id().is_empty()).then(|| command.call_id()).flatten()
+}
+
 pub(crate) fn discovery_reply(id: i32) -> Vec<u8> { Reply { call_id: Some(id), body: Ok("{}".into()) }.serialize() }
 
 pub(crate) fn close_target(message: &[u8]) -> Option<String> {

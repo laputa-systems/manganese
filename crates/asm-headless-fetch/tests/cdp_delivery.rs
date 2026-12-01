@@ -1039,3 +1039,54 @@ fn closing_a_target_discards_its_completed_and_active_navigation() {
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
 }
+
+#[test]
+fn browser_close_stops_the_endpoint_and_cancels_an_active_h2_document() {
+    let (request_sent, request_seen) = smol::channel::bounded(1);
+    let (closed_sent, closed_seen) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let mut origin = HttpsOrigin::new(OriginScript::H2Stall {
+        body: b"partial".to_vec(), request_seen: request_sent, release: released, observed: closed_sent,
+    });
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&request_seen));
+    assert!(page.read_text().contains(r#""id":2,"result""#));
+    let (finished, observed) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::spawn(move || finished.send(service.wait_for_shutdown()).unwrap());
+    browser.send_text(br#"{"id":1,"method":"Browser.close"}"#);
+    assert_eq!(browser.read_text(), r#"{"id":1,"result":{}}"#);
+    observed.recv_timeout(Duration::from_secs(5)).expect("the host wait is bounded").unwrap();
+    worker.join().unwrap();
+    assert!(TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
+    assert_eq!(relay.counter().active(), 0, "the active H2 tunnel was released");
+    release.send(()).unwrap();
+    assert!(wait_signal(&closed_seen));
+    assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
+    relay.stop_and_join();
+}
+
+#[test]
+fn browser_close_joins_the_service_after_a_completed_h2_navigation() {
+    let mut origin = HttpsOrigin::new(OriginScript::H2Idle(b"finished".to_vec()));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(page.read_text().contains(r#""id":2,"result""#));
+    assert_eq!(completion(&service).outcome.unwrap().body, b"finished");
+    browser.send_text(br#"{"id":1,"method":"Browser.close"}"#);
+    assert_eq!(browser.read_text(), r#"{"id":1,"result":{}}"#);
+    service.wait_for_shutdown().unwrap();
+    assert!(TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err());
+    assert_eq!(relay.counter().active(), 0);
+    relay.stop_and_join();
+}
