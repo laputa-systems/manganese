@@ -353,8 +353,9 @@ pub async fn open<D: RelayDialer>(relay: &SocksConnector<D>, tls: &BrowserTls, r
     let authority_header = if authority.port_u16() == Some(if secure { 443 } else { 80 }) { authority.host() } else { authority.as_str() };
     let encoding = if secure || super::is_loopback(host) { "gzip, deflate, br, zstd" } else { "gzip, deflate" };
     let mut handshake = WebSocketClientHandshake::new(authority_header, target)
-        .origin(&request.origin).user_agent(&request.user_agent).accept_encoding(encoding)
+        .origin(&request.origin).accept_encoding(encoding)
         .header("Pragma", "no-cache").header("Cache-Control", "no-cache")
+        .header("User-Agent", &request.user_agent)
         .extension_offer("permessage-deflate; client_max_window_bits");
     if let Some(language) = &request.accept_language { handshake = handshake.accept_language(language); }
     for (name, value) in &request.headers { handshake = handshake.header(name, value); }
