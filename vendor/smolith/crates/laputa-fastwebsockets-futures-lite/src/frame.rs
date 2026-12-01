@@ -318,6 +318,11 @@ impl<'f> Frame<'f> {
     Ok(())
   }
 
+  /// Reports whether the received frame carried a masking key.
+  pub fn is_masked(&self) -> bool {
+    self.mask.is_some()
+  }
+
   /// Unmasks the frame payload in-place. This method does nothing if the frame is not masked.
   ///
   /// Note: By default, the frame payload is unmasked by `WebSocket::read_frame`.

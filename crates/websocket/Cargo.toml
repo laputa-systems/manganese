@@ -15,4 +15,15 @@ path = "src/main.rs"
 fastwebsockets = { package = "laputa-fastwebsockets-futures-lite", path = "../../vendor/smolith/crates/laputa-fastwebsockets-futures-lite" }
 futures-lite = { package = "laputa-futures-lite", path = "../../vendor/smolith/crates/futures-lite", features = ["std"] }
 h12tiny-web = { path = "../../vendor/smolith/crates/h12tiny-web", features = ["websocket-client"] }
+http = "1.5.0"
+socks-egress = { path = "../socks-egress" }
+tls-client = { path = "../tls-client" }
 zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }
+
+[dev-dependencies]
+h12tiny-core = { path = "../../vendor/smolith/crates/h12tiny-core" }
+base64 = "0.23"
+sha1 = "0.11"
+rustls = { git = "https://github.com/laputa-systems/rustls", rev = "1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d", default-features = false, features = ["std"] }
+rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
+smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
