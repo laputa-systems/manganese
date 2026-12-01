@@ -277,7 +277,7 @@ impl HttpResponseHeaders {
     }
 
     pub fn is_redirect(&self) -> bool {
-        if !matches!(self.response_code, 301 | 302 | 303 | 307 | 308) {
+        if !crate::redirect::is_redirect_status(self.response_code) {
             return false;
         }
         let mut from = 0;

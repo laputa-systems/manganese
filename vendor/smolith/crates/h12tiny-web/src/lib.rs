@@ -52,7 +52,7 @@ use sha1::{Digest as _, Sha1};
 mod websocket_client;
 #[cfg(feature = "websocket-client")]
 pub use websocket_client::{
-    connect_websocket, connect_websocket_with, WebSocketClientConnection, WebSocketClientHandshake,
+    connect_websocket, connect_websocket_with, WebSocketClientConnection, WebSocketClientFrameReader, WebSocketClientHandshake, WebSocketClientRawConnection,
     WebSocketClientReader, WebSocketClientRequest, WebSocketClientWriter, WebSocketConnectError,
     WebSocketHandshakeOutcome,
 };

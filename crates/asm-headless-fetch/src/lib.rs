@@ -31,7 +31,7 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 mod https;
 pub use https::{
     CancellableHttpsRequest, Closing, Credential, FetchError, FormSource, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, HttpsPost, NetworkResponse, HttpsResponseFetch, HttpsStreamedRequest, InvalidForm, OriginScript, Phase,
-    Presented, ROOT, StreamingUploadFailure, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, https_fetch_through,
+    Presented, ROOT, RedirectFailure, StreamingUploadFailure, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, https_fetch_through,
     https_fetch_through_logged, https_fetch_through_traced, https_navigate_through_traced, https_post_through_traced, https_request_cancellable, https_streamed_request_through_traced, rsa_fixture_tls,
 };
 
@@ -759,6 +759,13 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
+    http_navigate(relay, counter, url, Some(deadline), log, cdp).await
+}
+
+async fn http_navigate(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
+    deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp,
+) -> Result<NetworkResponse, FetchError> {
     let valid = url.parse::<http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
     }) && RequestUrl::parse(url).is_ok();
@@ -780,13 +787,17 @@ pub async fn http_navigate_cancellable(
             fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None).await
                 .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
         };
-        let cancel = async {
-            match deadline.wait().await {
-                Ok(_) => Err(FetchError::Cancelled),
-                Err(_) => Err(FetchError::CancellationSourceClosed),
-            }
+        let result = if let Some(deadline) = deadline {
+            let cancel = async {
+                match deadline.wait().await {
+                    Ok(_) => Err(FetchError::Cancelled),
+                    Err(_) => Err(FetchError::CancellationSourceClosed),
+                }
+            };
+            smol::future::or(cancel, fetch).await
+        } else {
+            fetch.await
         };
-        let result = smol::future::or(cancel, fetch).await;
         match &result {
             Err(FetchError::Cancelled) => cdp.loading_failed(&cdp::error_text(cdp::ERR_ABORTED), true),
             Err(FetchError::CancellationSourceClosed) => cdp.loading_failed(&cdp::error_text(cdp::ERR_FAILED), false),
@@ -1008,7 +1019,7 @@ async fn fetch_prepared_events(
     netlog::response_headers(log, &response.headers);
     log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
     let status = response.headers.response_code();
-    cdp.http1_response_received(&response.headers);
+    if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
     let mut body = Vec::new();
     let mut signalled = false;
     loop {

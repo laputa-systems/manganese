@@ -82,6 +82,19 @@ fn created_http_target_loads_without_any_attachment() {
 }
 
 #[test]
+fn appliance_page_session_identifies_the_initially_loaded_document() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain";
+    let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "http://forms.test/initial");
+    assert_eq!(completion(&service, &target).outcome.unwrap().body, b"plain");
+    finish(&mut probe, "inspect-session");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
 fn appliance_page_returns_before_https_response_and_survives_debugger_disconnect() {
     let (sent, seen) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);

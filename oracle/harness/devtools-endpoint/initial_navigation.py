@@ -24,6 +24,12 @@ def create(endpoint: str, url: str, attach: bool) -> None:
             info = client.send('Target.getTargetInfo', {'targetId': target})['targetInfo']
             if info['targetId'] != target or info['url'] != url:
                 raise ValueError(f'target is not reachable at its requested URL: {info}')
+        if action == 'inspect-session':
+            if session is None:
+                raise ValueError('session inspection needs an attached session')
+            info = client.send('Target.getTargetInfo', session=session)['targetInfo']
+            if info['targetId'] != target or info['url'] != url or info['type'] != 'page':
+                raise ValueError(f'session does not refer to its page: {info}')
         if action == 'navigate':
             if session is None:
                 raise ValueError('navigation needs an attached session')
