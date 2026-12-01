@@ -873,3 +873,11 @@ framework's synthetic acceptance cases. `make assembly A=<id>` runs the named
 assembly crate's tests; each assembly owns its golden comparisons.
 
 `make cdp-trace` records the frozen client, extension, native automation and audio CDP exchanges through a loopback proxy and reduces them to the sorted inventory in `oracle/frozen/cdp/`. String values are recorded as types, and event counts are omitted.
+
+### Page lifecycle events
+
+Run `python3 -B oracle/harness/devtools-endpoint/page_lifecycle.py --bctl-session NAME`
+against a frozen guest with loopback access. The local origin serves one HTML document.
+The probe checks that the new loader emits init, DOMContentLoaded and load for the
+original frame. Enabling lifecycle events twice after load replays the same stored
+timestamps. Live and replayed DOMContentLoaded timestamps can differ.
