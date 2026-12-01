@@ -116,6 +116,7 @@ pub enum OriginScript {
     Answer(Vec<u8>),
     StallHandshake { hello_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallResponse { request_seen: AsyncSender<()>, observed: AsyncSender<()> },
+    HoldResponse { request_seen: AsyncSender<()>, observed: AsyncSender<()> },
     StallBody { partial: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
     /// Writes a response head and waits before sending the rest of its body.
     DeferredBody { partial: Vec<u8>, rest: Vec<u8>, head_sent: AsyncSender<()>, release: SyncReceiver<()> },
@@ -589,6 +590,12 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             server.observe_client_after_response();
         }
         OriginScript::StallResponse { request_seen, observed } => {
+            let _ = request_seen.try_send(());
+            crate::observe_client_close(server.stream, observations);
+            let _ = observed.try_send(());
+        }
+        OriginScript::HoldResponse { request_seen, observed } => {
+            server.stream.set_read_timeout(Some(Duration::from_secs(60))).expect("a bounded origin read");
             let _ = request_seen.try_send(());
             crate::observe_client_close(server.stream, observations);
             let _ = observed.try_send(());

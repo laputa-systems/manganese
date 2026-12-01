@@ -277,7 +277,7 @@ fn concurrent_https_relay(
     impl Drop for StopOnExit {
         fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
     }
-    assert!(origins.len() <= 32, "the concurrent fixture accepts at most 32 origins");
+    assert!(origins.len() <= 34, "the concurrent fixture accepts at most 34 origins");
     listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
     let mut origins = origins.into_iter();
     std::thread::scope(|scope| {
