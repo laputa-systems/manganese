@@ -741,6 +741,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fetch"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "cookies",
+ "futures-io",
+ "http-cache",
+ "http1",
+ "laputa-hyper-futures-lite",
+ "laputa-smol",
+ "profile-cookies",
+ "socks-egress",
+ "url",
+]
+
+[[package]]
 name = "ff"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

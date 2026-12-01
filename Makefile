@@ -250,6 +250,15 @@ http-cache-harness:
 http-cache-record:
 	PYTHONPATH=oracle/harness/http-cache python3 -B oracle/harness/http-cache/record.py
 
+.PHONY: fetch-harness
+fetch-harness:
+	mkdir -p .work/tmp/fetch
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane -e TMPDIR=/lane/.work/tmp/fetch "$$tag" python3 -B /lane/oracle/harness/fetch/build.py
+
+.PHONY: fetch-record
+fetch-record:
+	PYTHONPATH=oracle/harness/fetch python3 -B oracle/harness/fetch/record.py
+
 .PHONY: net-policy-harness
 net-policy-harness:
 	mkdir -p .work/tmp/net-policy

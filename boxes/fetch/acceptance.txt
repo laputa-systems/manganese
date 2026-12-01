@@ -1,0 +1,19 @@
+version 2
+box fetch
+revision 5feb1cdbe8e454023ca50f2cc1413e4c86879ddd
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:efc4759aceeb97047e74c4c76a687465040b5709dfeda2c40c7e9d8b61fc3cb1
+corpus sha256:9eb87ab97a654fdb08340b9f13328eb0ab05688affaa5b385ed14ac930bf299d seen 524 holdout 261
+oracle .work/tmp/fetch/oracle sha256:bd1dc33cc34e416092e9b41555b810963b7262e08a2dc54758271912bc83351c
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/fetch sha256:b7bf4396a12c12a5545c113d059598b007c5c95eef914137ddd5c3a0180363d8
+dependencies cargo-lock sha256:72e5d2a90676c34b43bda19642479754563c999ba8645674bc6fef3e5176a684 tree sha256:7cca72ba5f5e0d46676e17a962661550128b437beb2310a63e671f80fb96446f
+snapshot vendor/smolith tree 194cc6cb42ee830bac8740b04b3b779defd9ee97
+snapshot vendor/turso tree 76524fb105e699487054b7385ff846f60b47968d
+run seen exit 0 items 524 524
+run holdout exit 0 items 261 261
+run fuzz exit 0 seed 1796101738397623238 requested 20000 completed 20000
+level source-harness met
+level frozen-browser pending: no frozen-browser hook exposes net::URLRequest redirect, referrer, credential or cancellation behavior; CDP reports only the final response
+level integration pending: make closure has not run
