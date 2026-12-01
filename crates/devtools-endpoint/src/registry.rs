@@ -52,6 +52,7 @@ pub struct Target {
     pub title: String,
     pub url: String,
     pub description: String,
+    pub(crate) lifecycle: crate::lifecycle::Lifecycle,
     activity: u64,
     closed: smol::channel::Receiver<()>,
     close: smol::channel::Sender<()>,
@@ -62,7 +63,8 @@ pub struct Target {
 impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
-        Self { id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed,
+        let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
+        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed,
             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
     }
 
@@ -162,6 +164,8 @@ impl Registry {
     pub(crate) fn session_id(&mut self) -> String {
         self.ids.target_id()
     }
+
+    pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut Target> { self.targets.iter_mut().find(|target| target.id == id) }
 
     pub fn get(&self, id: &str) -> Option<&Target> {
         self.targets.iter().find(|target| target.id == id)

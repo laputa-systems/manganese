@@ -127,6 +127,8 @@ impl SessionSink {
         active
     }
 
+    pub(crate) fn page_enabled(&self) -> bool { self.page_enabled.load(Ordering::SeqCst) }
+
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::SeqCst)
     }
@@ -665,7 +667,16 @@ impl Handler {
                 if let Some(network) = network.as_mut() { network.configure(resource, total); }
                 else { *network = Some(crate::document_body::NetworkSession::new(resource, total)); }
             }
-            SessionControl::PageEnabled(enabled) => sink.page_enabled.store(enabled, Ordering::SeqCst),
+            SessionControl::LifecycleEnabled(enabled) => {
+                if let Some(page) = self.registry().get_mut(target) { page.lifecycle.subscribe(target, sink, enabled); }
+            }
+            SessionControl::PageEnabled(enabled) => {
+                let mut registry = self.registry();
+                sink.page_enabled.store(enabled, Ordering::SeqCst);
+                if !enabled && let Some(page) = registry.get_mut(target) {
+                    page.lifecycle.subscribe(target, sink, false);
+                }
+            }
             SessionControl::ResponseBody(request) => {
                 let result = sink.network.lock().expect("session network state is not poisoned").as_ref()
                     .ok_or(crate::document_body::UNKNOWN).and_then(|network| network.get(&request));

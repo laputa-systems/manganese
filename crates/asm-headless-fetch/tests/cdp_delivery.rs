@@ -965,9 +965,25 @@ fn page_subscriptions_observe_one_navigation_start_across_redirects() {
         if message.contains(r#""id":4,"#) { break; }
         assert!(!message.contains(r#""method":"Page."#));
     }
+    let mut lifecycle = Client::open(address, &format!("/devtools/page/{frame}"));
+    let subscribe = br#"{"id":7,"method":"Page.setLifecycleEventsEnabled","params":{"enabled":true}}"#;
+    lifecycle.send_text(subscribe);
+    let snapshot = lifecycle.read_text();
+    assert!(snapshot.contains("Page.lifecycleEvent") && snapshot.contains(r#""name":"commit""#) && snapshot.contains(loader), "{snapshot}");
+    assert_eq!(lifecycle.read_text(), r#"{"id":7,"result":{}}"#);
+    lifecycle.send_text(subscribe);
+    assert_eq!(lifecycle.read_text(), snapshot);
+    assert_eq!(lifecycle.read_text(), r#"{"id":7,"result":{}}"#);
+    lifecycle.send_text(br#"{"id":8,"method":"Page.enable"}"#);
+    assert_eq!(lifecycle.read_text(), r#"{"id":8,"result":{}}"#);
     page.send_text(br#"{"id":5,"method":"Page.navigate","params":{"url":"https://verified.https.test/again"}}"#);
     assert!(page.read_text().contains(r#""id":5,"result""#));
     assert_eq!(completion(&service).outcome.unwrap().status, 200);
+    assert!(lifecycle.read_text().contains("Page.frameStartedNavigating"));
+    assert!(lifecycle.read_text().contains("Page.frameStartedLoading"));
+    let init = lifecycle.read_text();
+    assert!(init.contains(r#""name":"init""#) && init.contains(frame) && !init.contains(loader), "{init}");
+    lifecycle.close_and_expect_shutdown();
     observer.send_text(br#"{"id":6,"method":"Target.getTargetInfo"}"#);
     assert!(observer.read_text().contains(r#""id":6,"result""#));
     page.close_and_expect_shutdown();

@@ -398,7 +398,7 @@ async fn navigate(
 fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture) -> bool {
     let aborted = head.aborts_document();
     if !aborted && head.status >= 200 {
-        if !command.commit_document(url, head.verified_chain) { return false; }
+        if !command.commit_loader(url, head.verified_chain, loader_id) { return false; }
         capture.commit();
     }
     command.respond(NavigationResult {

@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
-use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
 
@@ -387,11 +387,6 @@ impl Cdp {
         state.terminal = true;
         state.events.push(line);
     }
-}
-
-fn timestamp() -> f64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 fn header_object(headers: &[(&[u8], &[u8])], excluded: &[u8]) -> String {

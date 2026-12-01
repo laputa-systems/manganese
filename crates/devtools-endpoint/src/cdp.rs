@@ -125,6 +125,7 @@ pub(crate) enum SessionControl {
     CacheDisabled(bool),
     DisableNetwork,
     PageEnabled(bool),
+    LifecycleEnabled(bool),
 }
 
 pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(i32, SessionControl), Vec<u8>>> {
@@ -156,6 +157,10 @@ pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(
         b"Network.disable" => deserialize_params(command.params(), &[]).map(|_| SessionControl::DisableNetwork),
         b"Page.enable" => deserialize_params(command.params(), &[Field { name: "enableFileChooserOpenedEvent", kind: FieldKind::Bool, optional: true }])
             .map(|_| SessionControl::PageEnabled(true)),
+        b"Page.setLifecycleEventsEnabled" => deserialize_params(command.params(), &[Field { name: "enabled", kind: FieldKind::Bool, optional: false }]).map(|values| {
+            let Some(FieldValue::Bool(enabled)) = values.into_iter().next().flatten() else { unreachable!("the required boolean was validated") };
+            SessionControl::LifecycleEnabled(enabled)
+        }),
         b"Page.disable" => deserialize_params(command.params(), &[]).map(|_| SessionControl::PageEnabled(false)),
         _ => return None,
     };

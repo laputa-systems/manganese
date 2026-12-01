@@ -21,7 +21,8 @@ use crate::handler::Config;
 use crate::handler::Handler;
 use crate::handler::Session;
 use crate::handler::SessionSink;
-use crate::registry::Registry;
+use crate::registry::{IdSource, RandomIds, Registry};
+pub use crate::lifecycle::timestamp as monotonic_timestamp;
 
 const READ_LIMIT: usize = 256 * 1024;
 const NAVIGATION_CAPACITY: usize = 32;
@@ -145,10 +146,19 @@ impl NavigationCommand {
 
     /// Commits a document and the certificate chain verified for its connection.
     pub fn commit_document(&self, url: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
-        self.registry.upgrade().is_some_and(|registry| {
-            registry.lock().expect("the target registry is not poisoned")
-                .commit_navigation(&self.target_id, &self.target_closed, url, chain)
-        })
+        self.commit_loader(url, chain, &RandomIds.target_id())
+    }
+
+    /// Installs the committed document and announces its loader to lifecycle subscribers.
+    pub fn commit_loader(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str) -> bool {
+        let Some(registry) = self.registry.upgrade() else { return false; };
+        let mut registry = registry.lock().expect("the target registry is not poisoned");
+        if !registry.commit_navigation(&self.target_id, &self.target_closed, url, chain) { return false; }
+        let target = registry.get_mut(&self.target_id).expect("the committed target exists");
+        let sinks = target.lifecycle.replace(&self.target_id, loader);
+        drop(registry);
+        drop(sinks);
+        true
     }
 
     /// Commits the originally requested URL if the target remains open.

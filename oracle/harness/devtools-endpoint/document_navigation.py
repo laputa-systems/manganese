@@ -45,6 +45,10 @@ def navigate(endpoint: str, url: str, status: int, protocol: str, document_url: 
         discovered = client.send('Target.getTargetInfo', {'targetId': reply['frameId']})['targetInfo']
         if discovered['url'] != (document_url or url):
             raise ValueError(f'unexpected committed target URL: {discovered}')
+        client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
+        commit = client.wait_event('Page.lifecycleEvent', session=page, timeout=5)
+        if (commit['name'], commit['frameId'], commit['loaderId']) != ('commit', reply['frameId'], loader):
+            raise ValueError(f'committed lifecycle does not identify the fetched document: {commit}')
         return reply['frameId']
     finally:
         client.close()
