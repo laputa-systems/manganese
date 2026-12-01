@@ -916,6 +916,8 @@ fn navigation_follows_redirects_and_reports_one_document() {
 fn navigation_follows_an_h2_redirect_to_http1() {
     let mut frames = vec![0, 0, 14, 1, 4, 0, 0, 0, 1, 0x08, 3, b'3', b'0', b'2', 0x0f, 31, 6];
     frames.extend_from_slice(b"/final");
+    let goaway_after_stream_one = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    frames.extend_from_slice(&goaway_after_stream_one);
     let mut first = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
     first.alpn = vec![b"h2".to_vec()];
     let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
@@ -1342,6 +1344,11 @@ fn browser_close_joins_the_service_after_a_completed_h2_navigation() {
     page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
     assert!(page.read_text().contains(r#""id":2,"result""#));
     assert_eq!(completion(&service).outcome.unwrap().body, b"finished");
+    assert_eq!(relay.counter().active(), 1, "the completed H2 document keeps its session ready until browser shutdown");
+    page.send_text(br#"{"id":3,"method":"Page.navigate","params":{"url":"https://verified.https.test/next"}}"#);
+    assert!(page.read_text().contains(r#""id":3,"result""#));
+    assert_eq!(completion(&service).outcome.unwrap().body, b"finished");
+    assert_eq!(*relay.observations().h2.request_streams.lock().unwrap(), [1, 3]);
     browser.send_text(br#"{"id":1,"method":"Browser.close"}"#);
     assert_eq!(browser.read_text(), r#"{"id":1,"result":{}}"#);
     service.wait_for_shutdown().unwrap();

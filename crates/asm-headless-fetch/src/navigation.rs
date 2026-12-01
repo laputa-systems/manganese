@@ -28,6 +28,7 @@ struct PageNetwork {
     counter: Arc<ConnectionCounter>,
     tls: BrowserTls,
     publisher: EventPublisher,
+    sessions: crate::https::DocumentSessions,
 }
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
@@ -89,9 +90,10 @@ impl NavigationService {
         let (stop, stopped) = smol::channel::bounded(1);
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher });
+            let executor = Rc::new(smol::LocalExecutor::new());
+            let sessions = crate::https::DocumentSessions::new(&executor);
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions });
             let _ = ready.send(());
-            let executor = smol::LocalExecutor::new();
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
         if initialized.recv().is_err() {
@@ -224,7 +226,7 @@ async fn navigate(
             if url.starts_with("http://") {
                 http_navigate(network.relay, counter, &url, cache_load, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
             } else {
-                crate::https::https_navigation(network.relay, counter, &url, &network.tls, cache_load, &log, &cdp).await.outcome
+                crate::https::https_navigation(network.relay, counter, &url, &network.tls, &network.sessions, cache_load, &log, &cdp).await.outcome
             }
         });
         let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },

@@ -362,6 +362,10 @@ https-page-navigate:
 https-document-service:
 	python3 -B oracle/harness/https/document_service.py
 
+.PHONY: https-document-service-idle
+https-document-service-idle:
+	python3 -B oracle/harness/https/document_service.py --idle
+
 .PHONY: https-document-redirects
 https-document-redirects:
 	python3 -B oracle/harness/https/document_redirects.py
