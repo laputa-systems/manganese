@@ -16,10 +16,11 @@ def observe_service(config: str) -> None:
             code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', config], timeout=150)
             if code:
                 raise RuntimeError(f'HTTPS fixture client exited with {code}')
-            endpoint = readiness()['version']['webSocketDebuggerUrl']
-            result = shutdown(endpoint)
-            if not result['ok'] or json.loads(result['reply']) != {'id': 1, 'result': {}}:
-                raise RuntimeError(f'appliance shutdown failed: {result}')
+            if not json.loads(config)['observe_idle_shutdown']:
+                endpoint = readiness()['version']['webSocketDebuggerUrl']
+                result = shutdown(endpoint)
+                if not result['ok'] or json.loads(result['reply']) != {'id': 1, 'result': {}}:
+                    raise RuntimeError(f'appliance shutdown failed: {result}')
             if service.wait(timeout=8):
                 raise RuntimeError('document service failed during shutdown')
         finally:
@@ -44,9 +45,13 @@ def document(raw, case):
     if not any(c['host'] == case['host'] and c['port'] == 443 for c in raw['connects'][name]):
         raise ValueError(f'{name}: the document did not reach the SOCKS relay')
     result = raw['observed'][name]
-    if result['error'] == 'OK' and result['target_url'] != url:
-        raise ValueError(f'{name}: the completed document did not commit its URL')
-    if name != 'mismatch':
+    if 'idle_shutdown' in raw:
+        idle = raw['idle_shutdown']
+        if not (idle['closed'] and idle['ping_ack'] and idle['during_shutdown']) or {1, 3, 7}.intersection(idle['frames']):
+            raise ValueError(f'{name}: unexpected H2 shutdown {idle}')
+        if len(raw['connects'][name]) != 1:
+            raise ValueError(f'{name}: idle check opened another tunnel')
+    elif name != 'mismatch':
         expected_url = 'about:blank' if reply.get('errorText') else url
         if result['target_url'] != expected_url:
             raise ValueError(f'{name}: committed URL {result["target_url"]!r}, expected {expected_url!r}')
@@ -56,7 +61,7 @@ def document(raw, case):
         if not previous or previous == loader or superseded != {
                 'frameId': reply['frameId'], 'loaderId': previous, 'errorText': 'net::ERR_ABORTED', 'isDownload': False}:
             raise ValueError(f'{name}: previous navigation was not aborted on the same frame')
-    headers = bytes.fromhex(raw['first_headers'][name]) if name in ('verified-h2', 'reset') else None
+    headers = bytes.fromhex(raw['first_headers'][name]) if name in ('verified-h2', 'reset') or 'idle_shutdown' in raw else None
     return (reply.get('errorText'), reply['isDownload'], result.get('security'), headers,
             fixture.observed_view(result), normalize(events, url))
 
@@ -72,9 +77,11 @@ def main() -> None:
                     '-p', 'asm-headless-fetch', '--example', 'document_service'], cwd=root, env=env, check=True)
     binary = target / 'x86_64-unknown-linux-musl/debug/examples/document_service'
     from page_navigate import document_cases
-    cases, policy, trust, moment = document_cases()
-    result = fixture.run(cases, policy, trust, label='document-service', pinned_time=moment, capture_network=True,
-                         http2_cases=('verified-h2', 'reset'))
+    idle = sys.argv[1:] == ['--idle']
+    cases, policy, trust, moment = fixture.sample() if idle else document_cases()
+    result = fixture.run(cases, policy, trust, label='document-service-idle' if idle else 'document-service',
+                         pinned_time=moment, capture_network=True, bypass_cache=not idle,
+                         http2_cases=('verified',) if idle else ('verified-h2', 'reset'), observe_idle_shutdown=idle)
     files = result['run_dir'] / 'fixture'
     (files / 'root.der').write_bytes(trust[0].der)
     candidate = subprocess.run([
@@ -95,6 +102,8 @@ def main() -> None:
             differences.append(f'{case["name"]}: expected {want}, received {got}')
         else:
             print(f'{case["name"]}: matching navigation, certificate result and Network transfer')
+    if idle and not differences:
+        print('Both peers received a PING ACK on the completed document connection and EOF on Browser.close.')
     if differences:
         raise ValueError('\n'.join(differences))
 

@@ -426,11 +426,18 @@ impl Origin<'_> {
         }
     }
 
-    fn observe_client_frames(&mut self, observations: &RelayObservations) {
+    fn observe_client_frames(&mut self, observations: &RelayObservations, response: Option<(&[u8], &[u8])>) {
         let mut buffer = Vec::new();
         loop {
             match self.read_frame(&mut buffer) {
                 Ok(Some(frame)) => match frame.kind {
+                    H2_FRAME_HEADERS if response.is_some() => {
+                        let (headers, body) = response.expect("the idle origin has a document");
+                        observations.h2.request_streams.lock().expect("stream ids lock").push(frame.stream);
+                        let mut wire = h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, frame.stream, headers);
+                        wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, frame.stream, body));
+                        self.write(&wire).expect("the idle origin serves the next document");
+                    }
                     H2_FRAME_RESET if frame.payload.len() >= 4 => {
                         let code = u32::from_be_bytes([frame.payload[0], frame.payload[1], frame.payload[2], frame.payload[3]]);
                         *observations.h2.reset.lock().expect("reset lock") = Some((frame.stream, code));
@@ -729,14 +736,14 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     if fails_before_headers {
         server.write(&wire).expect("the HTTP/2 origin sends its final frames");
         server.stream.shutdown(std::net::Shutdown::Write).expect("the HTTP/2 origin half-closes");
-        server.observe_client_frames(observations);
+        server.observe_client_frames(observations, None);
         return;
     }
     if let OriginScript::H2WireResponse(frames) = &origin.script {
         assert_eq!(stream, 1, "the captured response belongs to the first stream");
         wire.extend_from_slice(frames);
         server.write(&wire).expect("the HTTP/2 origin sends the captured frames");
-        server.observe_client_frames(observations);
+        server.observe_client_frames(observations, None);
         return;
     }
     let mut headers = Vec::new();
@@ -755,14 +762,15 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
                 observations.server_closed.store(true, Ordering::SeqCst);
                 let _ = server.stream.shutdown(std::net::Shutdown::Write);
             }
-            server.observe_client_frames(observations);
+            let repeat = matches!(origin.script, OriginScript::H2Idle(_)).then_some((headers.as_slice(), body.as_slice()));
+            server.observe_client_frames(observations, repeat);
         }
         OriginScript::H2Stall { body, request_seen, release, observed } => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, 0, stream, body));
             server.write(&wire).expect("the HTTP/2 origin writes its partial response");
             let _ = request_seen.try_send(());
             wait_for_release(release, stop);
-            server.observe_client_frames(observations);
+            server.observe_client_frames(observations, None);
             let _ = observed.try_send(());
         }
         _ => unreachable!("only HTTP/2 scripts reach the HTTP/2 origin"),
@@ -1017,9 +1025,67 @@ impl From<HttpsDialError> for FetchError {
 
 type HttpsStream = TlsStream<Tunnel<TrackedStream>>;
 
-enum Dialed {
+enum Dialed<H2 = HttpsStream> {
     Http1(Connected<HttpsStream>),
-    Http2(HttpsStream),
+    Http2(H2),
+}
+
+struct SessionSecurity {
+    chain: Option<Vec<Vec<u8>>>,
+    ct: Option<tls_client::CtCompliance>,
+    version: Option<u16>,
+    suite: Option<u16>,
+}
+
+impl SessionSecurity {
+    fn from_stream(stream: &HttpsStream) -> Self {
+        Self { chain: stream.verified_chain().map(<[Vec<u8>]>::to_vec), ct: stream.certificate_transparency(),
+            version: stream.tls_version(), suite: stream.cipher_suite() }
+    }
+
+    fn report(&self, cdp: &Cdp) {
+        cdp.set_verified_chain(self.chain.as_deref());
+        cdp.set_certificate_transparency(self.ct);
+        cdp.set_tls_parameters(self.version, self.suite);
+    }
+}
+
+struct DocumentSession {
+    client: h2_client::Client,
+    driver: smol::Task<()>,
+    security: SessionSecurity,
+}
+
+pub(crate) struct DocumentSessions {
+    executor: std::rc::Weak<smol::LocalExecutor<'static>>,
+    origins: std::cell::RefCell<std::collections::VecDeque<(Destination, Rc<DocumentSession>)>>,
+}
+
+impl DocumentSessions {
+    pub(crate) fn new(executor: &Rc<smol::LocalExecutor<'static>>) -> Self {
+        Self { executor: Rc::downgrade(executor), origins: Default::default() }
+    }
+
+    fn get(&self, destination: &Destination) -> Option<Rc<DocumentSession>> {
+        let mut origins = self.origins.borrow_mut();
+        origins.retain(|(_, session)| !session.driver.is_finished());
+        let index = origins.iter().position(|(origin, _)| origin == destination)?;
+        let entry = origins.remove(index).expect("the origin was found");
+        let session = Rc::clone(&entry.1);
+        origins.push_back(entry);
+        Some(session)
+    }
+
+    fn store(&self, destination: Destination, session: Rc<DocumentSession>) {
+        let mut origins = self.origins.borrow_mut();
+        origins.retain(|(origin, cached)| origin != &destination && !cached.driver.is_finished());
+        if origins.len() == crate::MAX_RETAINED_CONNECTIONS { origins.pop_front(); }
+        origins.push_back((destination, session));
+    }
+
+    fn discard(&self, session: &Rc<DocumentSession>) {
+        self.origins.borrow_mut().retain(|(_, cached)| !Rc::ptr_eq(cached, session));
+    }
 }
 
 enum ConnectLogPhase {
@@ -1425,18 +1491,18 @@ pub async fn https_request_cancellable(
 
 pub(crate) async fn https_navigation(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    tls: &BrowserTls, cache_load: http1::request::CacheLoad, log: &NetLog, cdp: &Cdp,
+    tls: &BrowserTls, sessions: &DocumentSessions, cache_load: http1::request::CacheLoad, log: &NetLog, cdp: &Cdp,
 ) -> HttpsResponseFetch {
     if !canonical_https_target(url) {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     }
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(cache_load), None).await
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(cache_load, sessions), None).await
 }
 
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
-    Document(http1::request::CacheLoad),
+    Document(http1::request::CacheLoad, &'a DocumentSessions),
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1460,9 +1526,12 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
-    let body_mode = if matches!(kind, HttpsRequest::Document(_)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
+    let body_mode = if matches!(kind, HttpsRequest::Document(..)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let mut info = crate::navigation_request_info(url);
-    if let HttpsRequest::Document(cache_load) = &kind { info.cache_load = *cache_load; }
+    let sessions = if let HttpsRequest::Document(cache_load, sessions) = &kind {
+        info.cache_load = *cache_load;
+        Some(*sessions)
+    } else { None };
     if let HttpsRequest::Post(post) = &kind {
         info.method = b"POST".to_vec();
         info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
@@ -1532,18 +1601,44 @@ async fn https_request_through(
                 true
             };
             loop {
-                let dialed = match dial_https(&egress, &retained, relay, tls, request.destination(), protocols, &negotiated, log).await {
-                    Ok(dialed) => dialed,
-                    Err(error) => {
-                        let error = FetchError::from(error);
-                        cdp.loading_failed(&fetch_error_text(&error), false);
-                        return Err(error);
+                let destination = request.destination();
+                let cached = if protocols.contains(&NextProto::Http2) { sessions.and_then(|pool| pool.get(&destination)) } else { None };
+                let reused = cached.is_some();
+                let dialed = if let Some(session) = cached {
+                    negotiated.set(Some(Some(NextProto::Http2)));
+                    Dialed::Http2(session)
+                } else {
+                    match dial_https(&egress, &retained, relay, tls, destination.clone(), protocols, &negotiated, log).await {
+                        Ok(Dialed::Http1(connected)) => {
+                            SessionSecurity::from_stream(&connected.stream).report(cdp);
+                            Dialed::Http1(connected)
+                        }
+                        Ok(Dialed::Http2(stream)) => {
+                            let security = SessionSecurity::from_stream(&stream);
+                            let (client, connection) = match h2_client::connect(stream).await {
+                                Ok(connected) => connected,
+                                Err(error) => {
+                                    let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
+                                    cdp.loading_failed(&fetch_error_text(&error), false);
+                                    return Err(error);
+                                }
+                            };
+                            let drive = async move { let _ = connection.await; };
+                            let driver = match sessions {
+                                Some(pool) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
+                                None => executor.spawn(drive),
+                            };
+                            let session = Rc::new(DocumentSession { client, driver, security });
+                            if let Some(pool) = sessions { pool.store(destination.clone(), Rc::clone(&session)); }
+                            Dialed::Http2(session)
+                        }
+                        Err(error) => {
+                            let error = FetchError::from(error);
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
                     }
                 };
-                match &dialed {
-                    Dialed::Http1(connected) => { cdp.set_verified_chain(connected.stream.verified_chain()); cdp.set_certificate_transparency(connected.stream.certificate_transparency()); cdp.set_tls_parameters(connected.stream.tls_version(), connected.stream.cipher_suite()); }
-                    Dialed::Http2(stream) => { cdp.set_verified_chain(stream.verified_chain()); cdp.set_certificate_transparency(stream.certificate_transparency()); cdp.set_tls_parameters(stream.tls_version(), stream.cipher_suite()); }
-                }
                 match dialed {
                     Dialed::Http1(_) if matches!(kind, HttpsRequest::Streamed(_)) => {
                         let error = FetchError::StreamedUpload(StreamingUploadFailure::Alpn);
@@ -1602,23 +1697,13 @@ async fn https_request_through(
                             .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
                         return Ok(NetworkResponse { status: response.headers.response_code(), headers, body });
                     }
-                    Dialed::Http2(stream) => {
-                        let host = request.destination().host().to_owned();
+                    Dialed::Http2(session) => {
+                        session.security.report(cdp);
+                        let client = &session.client;
                         h2_session_id += 1;
-                        crate::netlog::h2_session_begin(log, h2_session_id, &host);
-                        let (client, connection) = match h2_client::connect(stream).await {
-                            Ok(connected) => connected,
-                            Err(error) => {
-                                let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
-                                cdp.loading_failed(&fetch_error_text(&error), false);
-                                return Err(error);
-                            }
-                        };
-                        spawn(Box::pin(async move {
-                            let _ = connection.await;
-                        }));
+                        crate::netlog::h2_session_begin(log, h2_session_id, destination.host());
                         if let HttpsRequest::Streamed(streamed) = &mut kind {
-                            return match send_h2_streamed(&client, streamed, log, h2_session_id).await {
+                            return match send_h2_streamed(client, streamed, log, h2_session_id).await {
                                 Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode).await,
                                 Err(error) => {
                                     cdp.loading_failed(&fetch_error_text(&error), false);
@@ -1629,7 +1714,7 @@ async fn https_request_through(
                         }
                         let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                            HttpsRequest::Navigation | HttpsRequest::Document(_) => (
+                            HttpsRequest::Navigation | HttpsRequest::Document(..) => (
                                 h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
                                 h2_client::RequestPriority::Highest,
                             ),
@@ -1657,21 +1742,24 @@ async fn https_request_through(
                         };
                         let (response, stream_id) = match open.await {
                             Ok(opened) => opened,
-                            Err(error) if h2_unprocessed_goaway(&error)
+                            Err(error) if (h2_unprocessed_goaway(&error) || (reused && error.kind() == h2_client::ErrorKind::Closed))
                                 && retry_unprocessed() =>
                             {
                                 crate::netlog::h2_session_close(log, h2_session_id);
+                                if let Some(pool) = sessions { pool.discard(&session); }
                                 close_attempt();
                                 continue;
                             }
                             Err(error) if h2_http1_required(&error) => {
                                 protocols = &HTTP1_ONLY;
                                 crate::netlog::h2_session_close(log, h2_session_id);
+                                if let Some(pool) = sessions { pool.discard(&session); }
                                 close_attempt();
                                 continue;
                             }
                             Err(error) => {
                                 if error.is_peer_goaway() {
+                                    if let Some(pool) = sessions { pool.discard(&session); }
                                     crate::netlog::h2_session_close(log, h2_session_id);
                                 }
                                 let error = FetchError::Http2(error);
