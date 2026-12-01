@@ -143,7 +143,7 @@ fn with_params(call_id: i32, params: Option<&[u8]>, fields: &[Field], run: impl 
     }
 }
 
-fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity) -> (Reply, bool) {
+fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity, current_target: Option<&str>) -> (Reply, bool) {
     let reply = match method {
         "Network.enable" => {
             let reply = with_params(call_id, params, &[], |_| Ok("{}".to_owned()));
@@ -178,7 +178,7 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
             if registry.close(id) { Ok("{\"success\":true}".to_owned()) } else { Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())) }
         }),
         "Target.getTargetInfo" => with_params(call_id, params, &[Field { name: "targetId", kind: FieldKind::String, optional: true }], |values| {
-            match string_field(values, 0) {
+            match string_field(values, 0).or(current_target) {
                 Some(id) => match registry.get(id) {
                     Some(target) => Ok(format!("{{\"targetInfo\":{}}}", target_info(target, registry.context_id()))),
                     None => Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())),
@@ -206,10 +206,10 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
 
 /// Answers one DevTools message the way Chromium's browser endpoint does.
 pub fn handle_message(message: &[u8], registry: &mut Registry, identity: &Identity) -> Answer {
-    handle_scoped_message(message, registry, identity, false)
+    handle_scoped_message(message, registry, identity, false, None)
 }
 
-pub(crate) fn handle_scoped_message(message: &[u8], registry: &mut Registry, identity: &Identity, attached: bool) -> Answer {
+pub(crate) fn handle_scoped_message(message: &[u8], registry: &mut Registry, identity: &Identity, attached: bool, current_target: Option<&str>) -> Answer {
     let answer = |reply: Reply| Answer { reply: reply.serialize(), enabled_network: false };
     let cbor = match to_cbor(message) {
         Ok(cbor) => cbor,
@@ -230,7 +230,7 @@ pub(crate) fn handle_scoped_message(message: &[u8], registry: &mut Registry, ide
         return answer(Reply::error(Some(call_id), SESSION_NOT_FOUND, "Session with given id not found."));
     }
     let method = String::from_utf8_lossy(dispatchable.method()).into_owned();
-    let (reply, enabled_network) = run_command(call_id, &method, dispatchable.params(), registry, identity);
+    let (reply, enabled_network) = run_command(call_id, &method, dispatchable.params(), registry, identity, current_target);
     Answer { reply: reply.serialize(), enabled_network }
 }
 

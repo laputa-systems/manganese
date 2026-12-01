@@ -14,7 +14,6 @@ use smol::channel::Sender;
 
 use crate::cdp::Answer;
 use crate::cdp::Identity;
-use crate::cdp::handle_message;
 use crate::json::Json;
 use crate::json::escape_html;
 use crate::json::pretty;
@@ -442,8 +441,8 @@ impl Handler {
         let closed = crate::cdp::close_target(message);
         let initial = self.navigation.as_ref().and_then(|_| crate::cdp::create_target_navigation(message));
         let count = registry.targets().len();
-        let mut answer = if attached { crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, true) }
-            else { handle_message(message, &mut registry, &self.config.identity) };
+        let current_target = match session { Session::Page(id) => Some(id.as_str()), Session::Browser => None };
+        let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target);
         if let Some((id, url)) = initial && registry.targets().len() > count {
             let target = registry.targets().last().expect("a successful creation added a target");
             let target_id = target.id.clone();
