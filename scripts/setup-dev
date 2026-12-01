@@ -30,7 +30,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # Consumers of each package are listed in docs/development.md.
 as_root apk add --no-cache \
     bash build-base ca-certificates curl docker docker-cli-buildx git llvm make mold \
-    python3 rustup shellcheck tar xz
+    openssl python3 rustup shellcheck tar xz
 
 docker_ready() { docker info >/dev/null 2>&1; }
 if ! docker_ready; then

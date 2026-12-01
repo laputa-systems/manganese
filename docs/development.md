@@ -22,6 +22,7 @@ make check lint
 | `rustup` | The pinned nightly toolchain and its `x86_64-unknown-linux-musl` target |
 | `curl`, `ca-certificates`, `git`, `tar`, `xz` | Fetching pinned inputs and artifacts |
 | `make`, `shellcheck` | `make check lint` |
+| `openssl` | The controlled `s_server` peer that terminates the static-RSA GCM suites in `crates/asm-headless-fetch/tests/tls_suites.rs` |
 
 ## Checks
 
