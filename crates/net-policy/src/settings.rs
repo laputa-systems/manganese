@@ -34,7 +34,7 @@ impl Default for CookieSettings {
 }
 
 #[derive(Clone, Debug)]
-pub enum AccessChoice {
+enum AccessChoice {
     AllowAllCookies(ThirdPartyCookieAllowMechanism),
     AllowPartitionedCookies,
     BlockAllCookies,
@@ -217,7 +217,7 @@ impl CookieSettings {
     }
 
     #[must_use]
-    pub fn decide_access(
+    fn decide_access(
         &self,
         url: &Url,
         first_party_url: Option<&Url>,
@@ -477,7 +477,7 @@ impl CookieSettings {
                     setting: rule.setting,
                     metadata: rule.metadata,
                     source: index.source(),
-                    incognito: false,
+                    incognito: index.off_the_record(),
                 });
             }
         }

@@ -52,13 +52,18 @@ impl HostIndexedContentSettings {
     }
 
     #[must_use]
-    pub fn with_source(source: ProviderType) -> Self {
+    pub(crate) fn with_source(source: ProviderType) -> Self {
         HostIndexedContentSettings { source, ..HostIndexedContentSettings::default() }
     }
 
     #[must_use]
     pub fn source(&self) -> ProviderType {
         self.source
+    }
+
+    #[must_use]
+    pub fn off_the_record(&self) -> bool {
+        self.off_the_record
     }
 
     pub fn set_value(&mut self, primary: ContentSettingsPattern, secondary: ContentSettingsPattern, setting: ContentSetting, metadata: RuleMetaData) {
@@ -94,11 +99,6 @@ impl HostIndexedContentSettings {
             .chain(self.secondary_host_indexed.values())
             .chain(std::iter::once(&self.wildcard_settings))
             .flatten()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.primary_host_indexed.is_empty() && self.secondary_host_indexed.is_empty() && self.wildcard_settings.is_empty()
     }
 }
 
@@ -161,7 +161,7 @@ fn matches_url(pattern: &ContentSettingsPattern, url: Option<&Url>) -> bool {
 }
 
 #[must_use]
-pub fn get_content_setting(
+pub(crate) fn get_content_setting(
     indices: &[HostIndexedContentSettings],
     primary_url: Option<&Url>,
     secondary_url: Option<&Url>,

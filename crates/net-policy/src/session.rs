@@ -117,8 +117,8 @@ impl Session {
         for (index, entry) in entries.iter().enumerate() {
             self.line(format!(
                 "rule {index} primary={} secondary={} setting={} source={} otr={} expiration={} lifetime={}",
-                hex(entry.primary_pattern.as_spec().as_bytes()),
-                hex(entry.secondary_pattern.as_spec().as_bytes()),
+                hex(entry.primary_pattern.to_spec().as_bytes()),
+                hex(entry.secondary_pattern.to_spec().as_bytes()),
                 setting_name(entry.setting),
                 source_name(entry.source),
                 u8::from(entry.incognito),
@@ -157,8 +157,8 @@ impl Session {
         self.line(format!("mechanism={}", mechanism.name()));
         self.line(format!(
             "primary={} secondary={} source={}",
-            hex(info.primary_pattern.as_spec().as_bytes()),
-            hex(info.secondary_pattern.as_spec().as_bytes()),
+            hex(info.primary_pattern.to_spec().as_bytes()),
+            hex(info.secondary_pattern.to_spec().as_bytes()),
             info.source.unwrap_or(crate::setting::SettingSource::None).name()
         ));
         self.line(format!(

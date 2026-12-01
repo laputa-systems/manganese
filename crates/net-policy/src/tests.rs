@@ -51,7 +51,7 @@ fn url_of(spec: &str) -> Url {
 #[test]
 fn the_wildcard_pattern_ignores_the_unused_file_path_flag() {
     assert_eq!(ContentSettingsPattern::from_string("*"), ContentSettingsPattern::wildcard());
-    assert_eq!(ContentSettingsPattern::from_string("*").as_spec(), "*");
+    assert_eq!(ContentSettingsPattern::from_string("*").to_spec(), "*");
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn malformed_patterns_match_nothing() {
         let pattern = ContentSettingsPattern::from_string(spec);
         assert!(!pattern.is_valid(), "{spec} should be invalid");
         assert!(!pattern.matches_url(&parse("http://foo.com/")), "{spec} should match nothing");
-        assert_eq!(pattern.as_spec(), "");
+        assert_eq!(pattern.to_spec(), "");
     }
 }
 
@@ -149,8 +149,7 @@ fn a_global_block_ignores_the_third_party_override() {
 #[test]
 fn the_force_disable_override_beats_the_force_enable_one() {
     let settings = cookie_settings(&[]);
-    let mut overrides = CookieSettingOverrides::default();
-    overrides = CookieSettingOverrides::from_mask(
+    let overrides = CookieSettingOverrides::from_mask(
         CookieSettingOverride::ForceDisableThirdPartyCookies.bit() | CookieSettingOverride::ForceEnableThirdPartyCookies.bit(),
     );
     assert!(settings.should_block_third_party_cookies(overrides));
@@ -361,6 +360,18 @@ fn a_webui_third_party_exception_is_skipped_by_delete_on_exit() {
     )]);
     let predicate = settings.create_delete_cookie_on_exit_predicate().expect("a session-only rule");
     assert!(!predicate.run("other.com", CookieSourceScheme::Secure));
+}
+
+#[test]
+fn a_delete_predicate_keeps_incognito_rules_in_their_own_index() {
+    let entries = [
+        rule("example.com", "http://foo.com", ContentSetting::SessionOnly),
+        ContentSettingPatternSource { incognito: true, ..rule("*", "*", ContentSetting::SessionOnly) },
+        rule("[*.]corp.example.com", "*", ContentSetting::Allow),
+    ];
+    let settings = cookie_settings(&entries);
+    let predicate = settings.create_delete_cookie_on_exit_predicate().expect("a session-only rule");
+    assert!(predicate.run("127.0.0.1", CookieSourceScheme::NonSecure));
 }
 
 #[test]

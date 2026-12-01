@@ -137,11 +137,11 @@ impl ContentSettingsPattern {
     }
 
     #[must_use]
-    pub fn as_spec(&self) -> String {
+    pub fn to_spec(&self) -> String {
         if !self.is_valid {
             return String::new();
         }
-        to_spec(&self.parts)
+        format_spec(&self.parts)
     }
 
     #[must_use]
@@ -366,7 +366,7 @@ fn validate(parts: &PatternParts) -> bool {
     parts.is_scheme_wildcard || parts.scheme == "http" || parts.scheme == "https"
 }
 
-fn to_spec(parts: &PatternParts) -> String {
+fn format_spec(parts: &PatternParts) -> String {
     if parts.is_scheme_wildcard && parts.has_domain_wildcard && parts.host.is_empty() && parts.is_port_wildcard {
         return "*".to_owned();
     }
