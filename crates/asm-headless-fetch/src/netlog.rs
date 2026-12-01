@@ -375,12 +375,24 @@ fn h2_request_headers<B>(request: &http::Request<B>) -> Vec<String> {
     headers
 }
 
-pub(crate) fn h2_request_sent<B: AsRef<[u8]>>(log: &NetLog, session_id: usize, request: &http::Request<B>, weight: u8, stream_id: u32) {
+pub(crate) enum H2RequestEnd {
+    Headers,
+    Data,
+}
+
+pub(crate) fn h2_request_sent<B>(
+    log: &NetLog,
+    session_id: usize,
+    request: &http::Request<B>,
+    weight: u8,
+    stream_id: u32,
+    request_end: H2RequestEnd,
+) {
     let headers = h2_request_headers(request);
     log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS", &[("headers", Param::List(&headers))]);
     log.event(SourceType::Http2Session, session_id, "HTTP2_SESSION_SEND_HEADERS", &[
         ("exclusive", Param::Bool(true)),
-        ("fin", Param::Bool(request.body().as_ref().is_empty())),
+        ("fin", Param::Bool(matches!(request_end, H2RequestEnd::Headers))),
         ("has_priority", Param::Bool(true)),
         ("headers", Param::List(&headers)),
         ("parent_stream_id", Param::Int(0)),

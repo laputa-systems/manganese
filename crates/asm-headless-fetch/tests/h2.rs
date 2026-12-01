@@ -416,6 +416,72 @@ fn an_upload_obeys_peer_stream_and_connection_windows() {
 }
 
 #[test]
+fn a_streaming_upload_waits_for_capacity_and_finishes_on_data() {
+    let executor = smol::LocalExecutor::new();
+    smol::block_on(executor.run(async {
+        let (client_io, peer_io) = duplex();
+        let (client, connection) = h2_client::connect(client_io).await.expect("the session opens");
+        let driver = executor.spawn(async move { connection.await });
+        let mut peer = Peer::new(peer_io);
+        peer.expect_preface().await;
+        peer.send(SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]).await;
+        while {
+            let frame = peer.read_frame().await;
+            frame.kind != SETTINGS || frame.flags & ACK == 0
+        } {}
+
+        let first = b"first streamed bytes\n";
+        let second = b"second streamed bytes";
+        let (advanced, more_input) = smol::channel::bounded::<()>(1);
+        let request = async {
+            let request = Request::post("https://origin.test/upload").version(http::Version::HTTP_2).body(()).unwrap();
+            let (pending, mut upload) = client.start_streaming_request(request, h2_client::RequestPriority::DEFAULT)
+                .await.expect("the request stream opens");
+            upload.send(first.as_slice().into()).await.expect("the first chunk is sent");
+            more_input.recv().await.expect("the next source bytes become available");
+            upload.send(second.as_slice().into()).await.expect("the second chunk is sent");
+            upload.finish().expect("the request DATA ends");
+            let mut response = pending.response().await.expect("the peer responds");
+            assert_eq!(response.status(), 200);
+            while let Some(chunk) = response.next_chunk().await {
+                assert!(chunk.expect("the response ends").is_empty());
+            }
+        };
+        let origin = async {
+            let head = peer.read_frame().await;
+            assert_eq!((head.kind, head.stream, head.flags & END_STREAM), (HEADERS, 1, 0));
+            let headers = h2::decode_headers(&head.payload, head.flags).expect("the HEADERS block decodes");
+            assert!(headers.iter().any(|(name, value)| name == ":method" && value == "POST"));
+            assert!(headers.iter().all(|(name, _)| name != "content-length"));
+            assert!(smol::future::poll_once(peer.read_frame_opt()).await.is_none());
+
+            peer.send(WINDOW_UPDATE, 0, 1, &(first.len() as u32).to_be_bytes()).await;
+            let frame = peer.read_frame().await;
+            assert_eq!((frame.kind, frame.stream, frame.flags), (DATA, 1, 0));
+            assert_eq!(frame.payload, first);
+            assert!(smol::future::poll_once(peer.read_frame_opt()).await.is_none());
+
+            advanced.send(()).await.expect("advance the producer");
+            peer.send(WINDOW_UPDATE, 0, 1, &(second.len() as u32).to_be_bytes()).await;
+            let frame = peer.read_frame().await;
+            assert_eq!((frame.kind, frame.stream, frame.flags), (DATA, 1, 0));
+            assert_eq!(frame.payload, second);
+            let end = peer.read_frame().await;
+            assert_eq!((end.kind, end.stream, end.flags), (DATA, 1, END_STREAM));
+            assert!(end.payload.is_empty());
+            peer.send_response(1, b"").await;
+        };
+        smol::future::or(async { smol::future::zip(request, origin).await; }, async {
+            smol::Timer::after(std::time::Duration::from_secs(5)).await;
+            panic!("the controlled streaming upload did not complete");
+        }).await;
+        drop(client);
+        let (result, _) = smol::future::zip(driver, peer.drain_until_close()).await;
+        result.expect("the session closes cleanly");
+    }));
+}
+
+#[test]
 fn trailers_after_the_body_are_surfaced() {
     let executor = smol::LocalExecutor::new();
     smol::block_on(executor.run(async {

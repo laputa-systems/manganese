@@ -5,6 +5,7 @@ use http1::response_headers::HttpResponseHeaders;
 
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
+pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
 pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
@@ -13,6 +14,7 @@ pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
 struct Request {
     method: String,
     url: String,
+    resource_type: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -22,7 +24,7 @@ struct State {
     events: Vec<String>,
 }
 
-/// Records the CDP `Network` events one document request produces.
+/// Records the CDP `Network` events one request produces.
 #[derive(Debug)]
 pub struct Cdp {
     enabled: bool,
@@ -49,18 +51,26 @@ impl Cdp {
     }
 
     pub fn request_will_be_sent(&self, method: &str, url: &str) {
+        self.request_started(method, url, "Document");
+    }
+
+    pub(crate) fn fetch_request_will_be_sent(&self, method: &str, url: &str) {
+        self.request_started(method, url, "Fetch");
+    }
+
+    fn request_started(&self, method: &str, url: &str, resource_type: &'static str) {
         if !self.enabled {
             return;
         }
         let mut state = self.state.borrow_mut();
-        assert!(state.request.is_none() && !state.terminal, "one CDP document request per recorder");
+        assert!(state.request.is_none() && !state.terminal, "one CDP request per recorder");
         let line = format!(
-            "{{\"kind\":\"Network.requestWillBeSent\",\"method\":{},\"url\":{},\"type\":\"Document\"}}",
+            "{{\"kind\":\"Network.requestWillBeSent\",\"method\":{},\"url\":{},\"type\":\"{resource_type}\"}}",
             string(method),
             string(url)
         );
         state.events.push(line);
-        state.request = Some(Request { method: method.to_owned(), url: url.to_owned() });
+        state.request = Some(Request { method: method.to_owned(), url: url.to_owned(), resource_type });
     }
 
     pub fn response_received(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool) {
@@ -99,7 +109,7 @@ impl Cdp {
 fn render(state: &State, kind: &str, extra: &str) -> String {
     let request = state.request.as_ref().expect("a CDP event follows requestWillBeSent");
     assert!(!state.terminal, "a CDP request has one terminal event");
-    format!("{{\"kind\":\"{kind}\",\"method\":{},\"url\":{},\"type\":\"Document\"{extra}}}", string(&request.method), string(&request.url))
+    format!("{{\"kind\":\"{kind}\",\"method\":{},\"url\":{},\"type\":\"{}\"{extra}}}", string(&request.method), string(&request.url), request.resource_type)
 }
 
 fn string(value: &str) -> String {
@@ -155,6 +165,7 @@ fn error_name(code: i32) -> &'static str {
         -113 => "ERR_SSL_VERSION_OR_CIPHER_MISMATCH",
         -117 => "ERR_BAD_SSL_CLIENT_AUTH_CERT",
         -120 => "ERR_SOCKS_CONNECTION_FAILED",
+        ERR_ALPN_NEGOTIATION_FAILED => "ERR_ALPN_NEGOTIATION_FAILED",
         -125 => "ERR_SSL_DECOMPRESSION_FAILURE_ALERT",
         -126 => "ERR_SSL_BAD_RECORD_MAC_ALERT",
         -130 => "ERR_PROXY_CONNECTION_FAILED",

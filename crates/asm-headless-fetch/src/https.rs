@@ -20,7 +20,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{Connection, ServerConfig, ServerSide, Tcp, VecInput};
 use smol::channel::{self, Sender as AsyncSender};
 use socks_egress::{ConnectError, Destination, SocksConnector, Tunnel};
-use crate::netlog::{NetLog, Param, SourceType};
+use crate::netlog::{H2RequestEnd, NetLog, Param, SourceType};
 use crate::cdp::Cdp;
 use tls_client::{BrowserTls, CertificatePolicy, NextProto, TlsFailure, TlsStream, TrustEntry, TrustKind};
 
@@ -37,6 +37,7 @@ const RSA_LEAF: &[u8] = include_bytes!("../data/rsa-leaf.der");
 const RSA_LEAF_KEY: &[u8] = include_bytes!("../data/rsa-leaf.key.der");
 const CHROMIUM_PROTOCOLS: [NextProto; 2] = [NextProto::Http2, NextProto::Http11];
 const HTTP1_ONLY: [NextProto; 1] = [NextProto::Http11];
+const HTTP2_ONLY: [NextProto; 1] = [NextProto::Http2];
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_millis(1000);
 const CONTENT_TYPE_HANDSHAKE: u8 = 22;
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -790,6 +791,45 @@ impl HttpsDialError {
 pub enum FetchError {
     Http1(SendError<HttpsDialError>),
     Http2(h2_client::Error),
+    /// A failure while starting or sending a streaming request.
+    StreamedUpload(StreamingUploadFailure),
+}
+
+/// A streamed request could not negotiate H2 or deliver its body.
+#[derive(Debug)]
+pub enum StreamingUploadFailure {
+    /// The request target is not a canonical absolute HTTPS URL.
+    InvalidTarget,
+    /// The caller declared a fixed length for a body delimited by EOF.
+    ContentLength,
+    /// The tunnel did not negotiate H2.
+    Alpn,
+    /// Reading the caller's upload source failed.
+    Read(io::Error),
+    /// The H2 engine could not send the request body.
+    Send(h2_client::UploadError),
+}
+
+impl std::fmt::Display for StreamingUploadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTarget => f.write_str("a streamed request requires a canonical HTTPS URL"),
+            Self::ContentLength => f.write_str("the streamed request body length is determined by EOF"),
+            Self::Alpn => f.write_str("a streamed request requires H2 ALPN"),
+            Self::Read(error) => write!(f, "reading the streamed request body failed: {error}"),
+            Self::Send(error) => write!(f, "sending the streamed request body failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamingUploadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidTarget | Self::ContentLength | Self::Alpn => None,
+            Self::Read(error) => Some(error),
+            Self::Send(error) => Some(error),
+        }
+    }
 }
 
 impl std::fmt::Display for FetchError {
@@ -799,6 +839,7 @@ impl std::fmt::Display for FetchError {
             FetchError::Http1(SendError::Net(error)) => write!(f, "the HTTP/1 fetch failed with {error}"),
             FetchError::Http1(SendError::Transport(error)) => write!(f, "the HTTP/1 transport failed: {error}"),
             FetchError::Http2(error) => write!(f, "the HTTP/2 fetch failed: {error}"),
+            FetchError::StreamedUpload(error) => error.fmt(f),
         }
     }
 }
@@ -808,6 +849,7 @@ impl std::error::Error for FetchError {
         match self {
             FetchError::Http1(_) => None,
             FetchError::Http2(error) => Some(error),
+            FetchError::StreamedUpload(error) => Some(error),
         }
     }
 }
@@ -820,6 +862,12 @@ impl FetchError {
             FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
             FetchError::Http1(SendError::Transport(_)) => None,
             FetchError::Http2(error) => h2_net_error(error),
+            FetchError::StreamedUpload(StreamingUploadFailure::Alpn) => Some(crate::cdp::ERR_ALPN_NEGOTIATION_FAILED),
+            FetchError::StreamedUpload(StreamingUploadFailure::InvalidTarget | StreamingUploadFailure::ContentLength | StreamingUploadFailure::Read(_)) => None,
+            FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Stream(error))) => h2_net_error(error),
+            FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed)) => {
+                Some(http1::net_error::NetError::ConnectionClosed.code() as i32)
+            }
         }
     }
 }
@@ -1046,10 +1094,56 @@ pub fn https_post_through_traced(
     https_request_through(relay, counter, post.url, tls, log, cdp, HttpsRequest::Post(post))
 }
 
+/// An HTTPS Fetch request head and a reader for a body with no fixed length.
+pub struct HttpsStreamedRequest<'a> {
+    /// The absolute, canonical HTTPS request head. Caller headers are used as supplied.
+    pub head: http::Request<()>,
+    /// Reads the body incrementally. EOF ends the request.
+    pub body: &'a mut (dyn futures_io::AsyncRead + Unpin),
+}
+
+impl std::fmt::Debug for HttpsStreamedRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpsStreamedRequest").field("method", self.head.method()).finish_non_exhaustive()
+    }
+}
+
+/// Sends a streamed request through SOCKS and verified TLS with H2 ALPN.
+///
+/// The reader is consumed once. A streaming request creates one CDP Fetch lifecycle.
+///
+/// Invalid targets and heads with Content-Length fail before any tunnel is opened.
+pub fn https_streamed_request_through_traced(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    streamed: HttpsStreamedRequest<'_>,
+    tls: &BrowserTls,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> HttpsFetch {
+    let uri = streamed.head.uri();
+    let url = uri.to_string();
+    let validation = if uri.scheme_str() != Some("https")
+        || uri.authority().is_some_and(|authority| authority.as_str().contains('@'))
+        || RequestUrl::parse(&url).is_err()
+    {
+        Err(StreamingUploadFailure::InvalidTarget)
+    } else if streamed.head.headers().contains_key(http::header::CONTENT_LENGTH) {
+        Err(StreamingUploadFailure::ContentLength)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = validation {
+        return HttpsFetch { outcome: Err(FetchError::StreamedUpload(error)), negotiated: None };
+    }
+    https_request_through(relay, counter, &url, tls, log, cdp, HttpsRequest::Streamed(streamed))
+}
+
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
     Post(HttpsPost<'a>),
+    Streamed(HttpsStreamedRequest<'a>),
 }
 
 fn https_request_through(
@@ -1059,7 +1153,7 @@ fn https_request_through(
     tls: &BrowserTls,
     log: &NetLog,
     cdp: &Cdp,
-    kind: HttpsRequest<'_>,
+    mut kind: HttpsRequest<'_>,
 ) -> HttpsFetch {
     let executor = smol::LocalExecutor::new();
     let mut info = crate::navigation_request_info(url);
@@ -1085,10 +1179,18 @@ fn https_request_through(
             retained.release();
         };
         let outcome = async {
-            cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url);
+            let mut protocols: &[NextProto] = match &kind {
+                HttpsRequest::Streamed(streamed) => {
+                    cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url);
+                    &HTTP2_ONLY
+                }
+                _ => {
+                    cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url);
+                    &CHROMIUM_PROTOCOLS
+                }
+            };
             crate::netlog::proxy_resolution(log, relay);
             let mut misdirection = Misdirection::Retry;
-            let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
             let mut h2_session_id = 0;
             let mut unprocessed_retries = 0;
             let mut retry_unprocessed = || {
@@ -1110,6 +1212,11 @@ fn https_request_through(
                     }
                 };
                 match dialed {
+                    Dialed::Http1(_) if matches!(kind, HttpsRequest::Streamed(_)) => {
+                        let error = FetchError::StreamedUpload(StreamingUploadFailure::Alpn);
+                        cdp.loading_failed(&fetch_error_text(&error), false);
+                        return Err(error);
+                    }
                     Dialed::Http1(connected) => {
                         let wire = request.wire_bytes();
                         crate::netlog::request_body(log, &wire);
@@ -1167,6 +1274,16 @@ fn https_request_through(
                         spawn(Box::pin(async move {
                             let _ = connection.await;
                         }));
+                        if let HttpsRequest::Streamed(streamed) = &mut kind {
+                            return match send_h2_streamed(&client, streamed, log, h2_session_id).await {
+                                Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp).await,
+                                Err(error) => {
+                                    cdp.loading_failed(&fetch_error_text(&error), false);
+                                    crate::netlog::h2_session_close(log, h2_session_id);
+                                    Err(error)
+                                }
+                            };
+                        }
                         let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
                             HttpsRequest::Navigation => (
@@ -1179,12 +1296,14 @@ fn https_request_through(
                                     .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
                                 h2_client::RequestPriority::Highest,
                             ),
+                            HttpsRequest::Streamed(_) => unreachable!("streaming requests use the send half"),
                         };
                         let open = async {
                             loop {
                                 let pending = client.start_request_with_body(request.clone(), priority).await?;
                                 let stream_id = pending.stream_id();
-                                crate::netlog::h2_request_sent(log, h2_session_id, &request, priority.wire_weight(), stream_id);
+                                let end = if request.body().is_empty() { H2RequestEnd::Headers } else { H2RequestEnd::Data };
+                                crate::netlog::h2_request_sent(log, h2_session_id, &request, priority.wire_weight(), stream_id, end);
                                 match pending.response().await {
                                     Ok(response) => break Ok((response, stream_id)),
                                     Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
@@ -1194,7 +1313,7 @@ fn https_request_through(
                                 }
                             }
                         };
-                        let (mut response, stream_id) = match open.await {
+                        let (response, stream_id) = match open.await {
                             Ok(opened) => opened,
                             Err(error) if h2_unprocessed_goaway(&error)
                                 && retry_unprocessed() =>
@@ -1218,25 +1337,7 @@ fn https_request_through(
                                 return Err(error);
                             }
                         };
-                        crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
-                        let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
-                        cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
-                        let mut body = Vec::new();
-                        while let Some(chunk) = response.next_chunk().await {
-                            match chunk {
-                                Ok(chunk) => body.extend_from_slice(&chunk),
-                                Err(error) => {
-                                    let error = FetchError::Http2(error);
-                                    cdp.loading_failed(&fetch_error_text(&error), false);
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        let encoded_bytes = usize::try_from(response.encoded_data_length())
-                            .expect("the transfer size fits the x86-64 target");
-                        cdp.loading_finished(encoded_bytes);
-                        crate::netlog::h2_session_close(log, h2_session_id);
-                        return Ok(body);
+                        return complete_h2_response(response, stream_id, h2_session_id, log, cdp).await;
                     }
                 }
             }
@@ -1246,6 +1347,63 @@ fn https_request_through(
         outcome
     }));
     HttpsFetch { outcome, negotiated: negotiated.get() }
+}
+
+async fn complete_h2_response(
+    mut response: h2_client::Response,
+    stream_id: u32,
+    h2_session_id: usize,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> Result<Vec<u8>, FetchError> {
+    crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
+    let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
+    cdp.response_received(i32::from(response.status()), &mime_type, "h2", false);
+    let mut body = Vec::new();
+    while let Some(chunk) = response.next_chunk().await {
+        match chunk {
+            Ok(chunk) => body.extend_from_slice(&chunk),
+            Err(error) => {
+                let error = FetchError::Http2(error);
+                cdp.loading_failed(&fetch_error_text(&error), false);
+                return Err(error);
+            }
+        }
+    }
+    let encoded_bytes = usize::try_from(response.encoded_data_length())
+        .expect("the transfer size fits the x86-64 target");
+    cdp.loading_finished(encoded_bytes);
+    crate::netlog::h2_session_close(log, h2_session_id);
+    Ok(body)
+}
+
+async fn send_h2_streamed(
+    client: &h2_client::Client,
+    streamed: &mut HttpsStreamedRequest<'_>,
+    log: &NetLog,
+    session_id: usize,
+) -> Result<(h2_client::Response, u32), FetchError> {
+    let priority = h2_client::RequestPriority::Medium;
+    let (pending, mut upload) = client.start_streaming_request(streamed.head.clone(), priority).await.map_err(FetchError::Http2)?;
+    let stream_id = pending.stream_id();
+    crate::netlog::h2_request_sent(log, session_id, &streamed.head, priority.wire_weight(), stream_id, H2RequestEnd::Data);
+
+    let send = async {
+        let mut buffer = [0; 16_384];
+        loop {
+            let count = smol::io::AsyncReadExt::read(&mut *streamed.body, &mut buffer).await
+                .map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Read(error)))?;
+            if count == 0 {
+                break;
+            }
+            upload.send(buffer[..count].to_vec().into()).await
+                .map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Send(error)))?;
+        }
+        upload.finish().map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Send(error)))
+    };
+    let head = async { pending.response().await.map_err(FetchError::Http2) };
+    let ((), response) = smol::future::try_zip(send, head).await?;
+    Ok((response, stream_id))
 }
 
 pub fn https_fetch(relay: &crate::Relay, tls: &BrowserTls) -> HttpsFetch {

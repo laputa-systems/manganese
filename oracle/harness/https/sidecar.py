@@ -293,7 +293,7 @@ def h2_exchange(channel, case):
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
             request_end = offset + 9 + length
-            if case['post_value'] is not None:
+            if case['post_value'] is not None or (case['stream_chunks'] is not None and not flags & 1):
                 upload = bytearray()
                 if not flags & 1:
                     while fill(request_end + 9):
@@ -313,6 +313,8 @@ def h2_exchange(channel, case):
                         return
                 with LOCK:
                     H2_UPLOADS.setdefault(name, []).append({'stream': stream, 'body': upload.hex()})
+                    if case['stream_chunks'] is not None:
+                        H2FRAMES[name] = bytes(data[:request_end]).hex()
             if case['h2_refusals']:
                 with LOCK:
                     H2FRAMES[name] = bytes(data[:request_end]).hex()
@@ -350,6 +352,8 @@ def h2_exchange(channel, case):
             with LOCK:
                 H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
             offset = request_end
+            if case['stream_chunks'] is not None and flags & 1:
+                continue
             if CONFIG['observe_idle_shutdown']:
                 observe_idle(offset)
                 return
@@ -528,10 +532,35 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url, events=None, *, post_value=None):
+def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
-    if post_value is None:
+    if stream_chunks is not None:
+        client.send('Page.enable', session=page)
+        client.send('Page.navigate', {'url': url + '?bootstrap'}, session=page)
+        client.wait_event('Page.loadEventFired', session=page)
+        expression = f'''(() => {{
+            const chunks = {json.dumps(stream_chunks)};
+            const encoder = new TextEncoder();
+            const body = new ReadableStream({{
+                async pull(controller) {{
+                    if (chunks.length === 0) {{
+                        controller.close();
+                    }} else {{
+                        controller.enqueue(encoder.encode(chunks.shift()));
+                        await new Promise(resolve => setTimeout(resolve, 0));
+                    }}
+                }}
+            }});
+            return fetch({json.dumps(url)}, {{
+                method: 'POST', body, duplex: 'half',
+                headers: {{'content-type': 'application/octet-stream'}}
+            }});
+        }})()'''
+        reply = client.send('Runtime.evaluate', {'expression': expression}, session=page)
+        if 'exceptionDetails' in reply:
+            raise RuntimeError(f'streamed fetch failed: {reply["exceptionDetails"]}')
+    elif post_value is None:
         client.send('Page.navigate', {'url': url}, session=page)
     else:
         expression = f'''(() => {{
@@ -600,7 +629,8 @@ try:
             client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(
-            client, page, f"https://{case['host']}{case['path']}", events, post_value=case['post_value'])}
+            client, page, f"https://{case['host']}{case['path']}", events,
+            post_value=case['post_value'], stream_chunks=case['stream_chunks'])}
         if events is not None:
             NETWORK[case['name']] = events
         if CONFIG['observe_idle_shutdown']:

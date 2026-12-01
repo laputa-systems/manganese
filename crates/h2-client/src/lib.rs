@@ -196,16 +196,110 @@ impl Client {
     /// # Errors
     /// Returns the engine error if it cannot open the stream or queue the body.
     pub async fn start_request_with_body(&self, request: Request<Bytes>, priority: RequestPriority) -> Result<PendingResponse, Error> {
-        let (mut parts, body) = request.into_parts();
-        parts.extensions.insert(h2::ext::Priority::new(h2::StreamId::ZERO, priority.wire_weight(), true));
+        let (parts, body) = request.into_parts();
         let empty = body.is_empty();
-        let mut send = self.send.clone().ready().await?;
-        let (response, mut send_stream) = send.send_request(Request::from_parts(parts, ()), empty)?;
+        let (response, mut send_stream) = self.open_stream(Request::from_parts(parts, ()), priority, empty).await?;
         if !empty {
             send_stream.send_data(body, true)?;
         }
-        drop(send_stream);
-        Ok(PendingResponse(response))
+        Ok(response)
+    }
+
+    /// Opens an HTTP/2 stream with a body supplied incrementally.
+    ///
+    /// Drive the connection while awaiting the response head or sending body
+    /// chunks. The send half ends when [UploadStream::finish] succeeds.
+    ///
+    /// # Errors
+    /// Returns the engine error if it cannot open the stream.
+    pub async fn start_streaming_request(
+        &self,
+        request: Request<()>,
+        priority: RequestPriority,
+    ) -> Result<(PendingResponse, UploadStream), Error> {
+        self.open_stream(request, priority, false).await.map(|(response, stream)| (response, UploadStream(stream)))
+    }
+
+    async fn open_stream(
+        &self,
+        mut request: Request<()>,
+        priority: RequestPriority,
+        end_on_headers: bool,
+    ) -> Result<(PendingResponse, h2::SendStream<Bytes>), Error> {
+        request.extensions_mut().insert(h2::ext::Priority::new(h2::StreamId::ZERO, priority.wire_weight(), true));
+        let mut send = self.send.clone().ready().await?;
+        let (response, stream) = send.send_request(request, end_on_headers)?;
+        Ok((PendingResponse(response), stream))
+    }
+}
+
+/// What prevented the request body from being sent.
+#[derive(Debug)]
+pub enum UploadError {
+    /// The H2 engine rejected the DATA or flow-control operation.
+    Stream(Error),
+    /// The send half closed while the upload was waiting for flow-control capacity.
+    Closed,
+}
+
+impl fmt::Display for UploadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stream(error) => error.fmt(f),
+            Self::Closed => f.write_str("the HTTP/2 upload stream closed while waiting for capacity"),
+        }
+    }
+}
+
+impl std::error::Error for UploadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Stream(error) => Some(error),
+            Self::Closed => None,
+        }
+    }
+}
+
+impl From<h2::Error> for UploadError {
+    fn from(error: h2::Error) -> Self {
+        Self::Stream(error.into())
+    }
+}
+
+/// The send half of a streaming HTTP/2 request body.
+#[derive(Debug)]
+pub struct UploadStream(h2::SendStream<Bytes>);
+
+impl UploadStream {
+    /// Queues a body chunk as the peer grants stream and connection capacity.
+    ///
+    /// Poll the connection concurrently. Empty chunks have no effect.
+    ///
+    /// # Errors
+    /// Returns an error if the stream closes or the engine rejects a DATA write.
+    pub async fn send(&mut self, mut chunk: Bytes) -> Result<(), UploadError> {
+        const MAX_H2_WINDOW: usize = 0x7fff_ffff;
+        while !chunk.is_empty() {
+            self.0.reserve_capacity(chunk.len().min(MAX_H2_WINDOW));
+            let credit = self.0.capacity();
+            let capacity = if credit == 0 {
+                std::future::poll_fn(|cx| self.0.poll_capacity(cx)).await.ok_or(UploadError::Closed)??
+            } else {
+                credit
+            };
+            let len = capacity.min(chunk.len());
+            self.0.send_data(chunk.split_to(len), false)?;
+        }
+        Ok(())
+    }
+
+    /// Marks the end of the request body on a final DATA frame.
+    ///
+    /// # Errors
+    /// Returns the engine error if it cannot queue the final DATA frame.
+    pub fn finish(mut self) -> Result<(), UploadError> {
+        self.0.send_data(Bytes::new(), true)?;
+        Ok(())
     }
 }
 
