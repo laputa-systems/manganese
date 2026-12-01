@@ -350,6 +350,10 @@ https-netlog-failures:
 https-network:
 	python3 -B oracle/harness/https/network.py
 
+.PHONY: https-page-navigate
+https-page-navigate:
+	python3 -B oracle/harness/https/page_navigate.py
+
 .PHONY: https-h2-navigation
 https-h2-navigation:
 	python3 -B oracle/harness/https/h2_navigation.py

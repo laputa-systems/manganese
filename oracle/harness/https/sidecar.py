@@ -600,7 +600,7 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
         client.send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'button': 'left', 'clickCount': 1, **point}, session=page)
         client.send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'button': 'left', 'clickCount': 1, **point}, session=page)
     elif post_value is None:
-        client.send('Page.navigate', {'url': url}, session=page)
+        results['navigate'] = client.send('Page.navigate', {'url': url}, session=page)
     else:
         expression = f'''(() => {{
             const form = document.createElement('form');
