@@ -180,6 +180,7 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
     let mut watch = ServerHelloWatch::default();
     let mut scratch = vec![0u8; READ_SIZE];
     let mut state = ClientHandshake::NeedsInput(start);
+    let mut verification = None;
     loop {
         write_all(&mut io, &mut tls).await.map_err(TlsFailure::Transport)?;
         state = match state {
@@ -205,7 +206,10 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
                     Err(error) => return Err(TlsFailure::handshake(error, false)),
                 };
                 match verified {
-                    Ok(identity) => verify.continue_with(Ok(identity), &mut tls).map_err(|error| TlsFailure::handshake(error, false))?,
+                    Ok((identity, outcome)) => {
+                        verification = Some(outcome);
+                        verify.continue_with(Ok(identity), &mut tls).map_err(|error| TlsFailure::handshake(error, false))?
+                    },
                     Err(failure) => {
                         let _alert = verify.continue_with(Err(rejection(&failure)), &mut tls);
                         let _flushed_alert = write_all(&mut io, &mut tls).await;
@@ -213,7 +217,7 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
                     }
                 }
             }
-            ClientHandshake::Complete(conn) => return Ok(TlsStream::new(io, conn, input)),
+            ClientHandshake::Complete(conn) => return Ok(TlsStream::new(io, conn, input, verification)),
             _ => unreachable!("rustls added a client handshake state this driver does not handle"),
         };
     }
@@ -230,10 +234,11 @@ pub struct TlsStream<T> {
     consumed: usize,
     scratch: Box<[u8]>,
     peer_closed: bool,
+    verification: Option<cert_verify::Outcome>,
 }
 
 impl<T> TlsStream<T> {
-    fn new(io: T, conn: Connection<ClientSide, Tcp>, input: VecInput) -> Self {
+    fn new(io: T, conn: Connection<ClientSide, Tcp>, input: VecInput, verification: Option<cert_verify::Outcome>) -> Self {
         Self {
             io,
             conn,
@@ -244,6 +249,7 @@ impl<T> TlsStream<T> {
             consumed: 0,
             scratch: vec![0u8; READ_SIZE].into_boxed_slice(),
             peer_closed: false,
+            verification,
         }
     }
 
@@ -251,6 +257,18 @@ impl<T> TlsStream<T> {
     pub fn negotiated_protocol(&self) -> Option<NextProto> {
         self.conn.alpn_protocol().and_then(NextProto::from_alpn)
     }
+
+    /// The negotiated TLS protocol version as its wire number.
+    pub fn tls_version(&self) -> Option<u16> { self.conn.protocol_version().map(u16::from) }
+
+    /// The negotiated cipher suite as its wire number.
+    pub fn cipher_suite(&self) -> Option<u16> { self.conn.negotiated_cipher_suite().map(|suite| u16::from(suite.suite())) }
+
+    /// The certificate path built by the successful verifier, when this handshake invoked it.
+    pub fn verified_chain(&self) -> Option<&[Vec<u8>]> { self.verification.as_ref().map(|outcome| outcome.chain.as_slice()) }
+
+    /// The successful verifier's certificate transparency result, when this handshake invoked it.
+    pub fn certificate_transparency(&self) -> Option<cert_verify::CtCompliance> { self.verification.as_ref().map(|outcome| outcome.ct) }
 
 }
 

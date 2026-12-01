@@ -56,13 +56,14 @@ pub struct Target {
     closed: smol::channel::Receiver<()>,
     close: smol::channel::Sender<()>,
     pub(crate) attachments: Arc<AtomicUsize>,
+    pub(crate) verified_chain: Option<Vec<Vec<u8>>>,
 }
 
 impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         Self { id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed,
-            attachments: Arc::new(AtomicUsize::new(0)) }
+            attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
     }
 
     pub(crate) fn closed(&self) -> smol::channel::Receiver<()> { self.closed.clone() }
@@ -166,13 +167,14 @@ impl Registry {
         self.targets.iter().find(|target| target.id == id)
     }
 
-    pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>, url: &str) -> bool {
+    pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>, url: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
         let Some(target) = self.targets.iter_mut().find(|target| target.id == id) else { return false; };
         if target.kind != TargetKind::Page || !target.closed.same_channel(lifetime) || target.closed.is_closed() {
             return false;
         }
         let changed = target.url != url;
         target.url = url.to_owned();
+        target.verified_chain = chain;
         if changed { self.publish_changed(id); }
         true
     }
@@ -340,7 +342,17 @@ mod tests {
         let original = registry.get("1").expect("the first page").closed();
         assert!(registry.close("1"));
         registry.targets.push(Target::new("1", TargetKind::Page, "new", "about:blank"));
-        assert!(!registry.commit_navigation("1", &original, "https://old.test/"));
+        assert!(!registry.commit_navigation("1", &original, "https://old.test/", Some(vec![vec![1]])));
         assert_eq!(registry.get("1").expect("the replacement page").url, "about:blank");
+    }
+
+    #[test]
+    fn a_new_document_clears_the_previous_verified_chain() {
+        let mut registry = launch();
+        let lifetime = registry.get("1").unwrap().closed();
+        assert!(registry.commit_navigation("1", &lifetime, "https://verified.test/", Some(vec![vec![1]])));
+        assert!(registry.get("1").unwrap().verified_chain.is_some());
+        assert!(registry.commit_navigation("1", &lifetime, "http://other.test/", None));
+        assert!(registry.get("1").unwrap().verified_chain.is_none());
     }
 }

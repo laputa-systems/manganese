@@ -20,7 +20,7 @@ use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::{DnsName, ServerName};
 use rustls::ClientConfig;
 
-pub use cert_verify::{TrustEntry, TrustKind};
+pub use cert_verify::{CtCompliance, TrustEntry, TrustKind};
 pub use net_error::NetError;
 pub use stream::{NextProto, TlsFailure, TlsStream};
 pub use verifier::{CertificateFailure, CertificatePolicy};

@@ -117,7 +117,7 @@ impl CertificatePolicy {
         Self { verifier: Verifier::new(cert_verify::load_trust_data()), trust }
     }
 
-    pub(crate) fn verify(&self, host: &str, identity: &ServerIdentity<'_, '_>) -> Result<VerifiedIdentity<'static>, CertificateFailure> {
+    pub(crate) fn verify(&self, host: &str, identity: &ServerIdentity<'_, '_>) -> Result<(VerifiedIdentity<'static>, cert_verify::Outcome), CertificateFailure> {
         let Identity::X509(certificates) = identity.identity else {
             return Err(CertificateFailure { net_error: cert_verify::ERR_SSL_SERVER_CERT_BAD_FORMAT, status: 0 });
         };
@@ -127,7 +127,7 @@ impl CertificatePolicy {
         let time = identity.now.as_secs() as i64;
         let outcome = self.verifier.verify(time, host.as_bytes(), &chain, &self.trust, identity.signed_certificate_timestamps, identity.ocsp_response);
         match outcome.error {
-            cert_verify::OK => Ok(VerifiedIdentity::assertion(identity.identity.clone().into_owned())),
+            cert_verify::OK => Ok((VerifiedIdentity::assertion(identity.identity.clone().into_owned()), outcome)),
             net_error => Err(CertificateFailure { net_error, status: outcome.status }),
         }
     }

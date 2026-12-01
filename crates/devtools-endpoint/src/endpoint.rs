@@ -105,9 +105,14 @@ impl NavigationCommand {
 
     /// Commits the final document URL if the original target still exists.
     pub fn commit_url(&self, url: &str) -> bool {
+        self.commit_document(url, None)
+    }
+
+    /// Commits a document and the certificate chain verified for its connection.
+    pub fn commit_document(&self, url: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
         self.registry.upgrade().is_some_and(|registry| {
             registry.lock().expect("the target registry is not poisoned")
-                .commit_navigation(&self.target_id, &self.target_closed, url)
+                .commit_navigation(&self.target_id, &self.target_closed, url, chain)
         })
     }
 
