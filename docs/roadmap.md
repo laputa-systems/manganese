@@ -4,12 +4,12 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Winding down:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Use native subagents for delegated work.
+- **Paused 2026-12-01:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Say “resume the roadmap” to continue. Use native subagents for delegated work.
 - **Last accepted source:** `5989871`. `make check lint assembly A=headless-fetch` passed all 69 tests. Frozen witnesses cover terminal peer errors before headers and H1-only verified fallback from HTTP_1_1_REQUIRED in RST_STREAM or GOAWAY. The fixed POST replay and shared GOAWAY/refusal budget remain covered.
-- **Next slice:** streamed H2 request bodies. Pin a same-origin frozen-browser Fetch with a ReadableStream source and compare the outgoing HEADERS, DATA, flow control and END_STREAM. Start at `Client::start_request_with_body` in `crates/h2-client/src/lib.rs` and the HTTPS oracle upload fixture. See [Oracle](oracle.md) and [Sequence](#sequence).
+- **Parked branch:** `lane/r1d-h2-stream-upload` at `76ed7f0` keeps the no-Content-Length POST witness, streaming API and regressions. `make check lint`, `make https-h2-stream-upload` and all 33 focused H2 and HTTPS tests passed on the lane. Standards review and integrated verification are pending.
+- **Resume first:** `git worktree add .work/wt/r1d-h2-stream-upload lane/r1d-h2-stream-upload`. Run the standards gate against `5ec407b`, then require `make check lint assembly A=headless-fetch` and `make https-h2-stream-upload https-h2-upload https-h2-upload-replay https-network` on the integrated tree. Continue with form-navigation headers. See [Oracle](oracle.md) and [Sequence](#sequence).
 - **Remaining R1 D:** form-navigation headers, post-header reset and local H2 error behavior, and the full frozen workloads. Four of the 15 Chromium-complete TLS suites remain open, all CBC. Full assembly acceptance and `make closure` remain open.
 - **SQLite regression:** `2bbac57` fixes the premature reader abort on deferred nested schema rollback. The 398 seen cases, 260 holdouts and all 5,436 cases from `make box-fuzz BOX=sqlite SEED=1796086922123610536 CASES=5436` passed. Case 5435 is the original failure. The Rust regression is `crates/sqlite/tests/nested_rollback.rs`.
-- **Parked branches:** None.
 - **Other open work:** file the owed `Upstream draft:` issues in the leveldb-rs fork at `9c32133` and the Turso fork at `f7f24ec99e`. On the next zstd oracle build, replay the empty compressed-block frame before filing the zstd-rs draft for `7745aae` or reverting it with a regression case.
 - **Environment:** [N4, N5, N6 and N8](#needs-environment) still apply. For N6, blobs added after `manganese/goldens:2026-11-27-goldens-full-c281747-p1` through `-p9` still need publication, including the SQLite additions and the WebSocket (633), cookies (1,519), HTTP cache (921), net-policy (1,719) and Fetch (785) corpora.
 
