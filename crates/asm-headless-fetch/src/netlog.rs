@@ -360,7 +360,7 @@ pub(crate) fn h2_session_begin(log: &NetLog, host: &str) {
     ]);
 }
 
-fn h2_request_headers(request: &http::Request<()>) -> Vec<String> {
+fn h2_request_headers<B>(request: &http::Request<B>) -> Vec<String> {
     let uri = request.uri();
     let mut headers = vec![format!(":method: {}", request.method())];
     if let Some(authority) = uri.authority() {
@@ -375,12 +375,12 @@ fn h2_request_headers(request: &http::Request<()>) -> Vec<String> {
     headers
 }
 
-pub(crate) fn h2_request_sent(log: &NetLog, request: &http::Request<()>, weight: u8) {
+pub(crate) fn h2_request_sent<B: AsRef<[u8]>>(log: &NetLog, request: &http::Request<B>, weight: u8) {
     let headers = h2_request_headers(request);
     log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS", &[("headers", Param::List(&headers))]);
     log.event(SourceType::Http2Session, 1, "HTTP2_SESSION_SEND_HEADERS", &[
         ("exclusive", Param::Bool(true)),
-        ("fin", Param::Bool(true)),
+        ("fin", Param::Bool(request.body().as_ref().is_empty())),
         ("has_priority", Param::Bool(true)),
         ("headers", Param::List(&headers)),
         ("parent_stream_id", Param::Int(0)),

@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
     Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
-    Cdp, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, spawn_relay, Versions,
+    Cdp, HttpsPost, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, spawn_relay, Versions,
 };
 use h2::decode_headers;
 use http1::client::SendError;
@@ -166,6 +166,69 @@ fn an_origin_that_selects_h2_is_served_by_the_http2_client() {
     assert_eq!(&h2.preface.lock().expect("preface lock")[..], b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     assert_eq!(*h2.settings.lock().expect("settings lock"), vec![(1, 65_536), (2, 0), (4, 6_291_456), (6, 262_144)]);
     assert_eq!(relay.counter().active(), 0, "the completed session closed its tunnel");
+}
+
+#[test]
+fn a_verified_h2_post_sends_the_frozen_browser_upload() {
+    let body = include_bytes!("../data/wire/browser-h2-post.body");
+    let mut origin = HttpsOrigin::new(OriginScript::H2ReadUpload(b"posted".to_vec()));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let log = NetLog::enabled();
+    let cdp = Cdp::enabled();
+    let fetched = https_post_through_traced(
+        relay.address(),
+        relay.counter().clone(),
+        HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+        &fixture_tls(),
+        &log,
+        &cdp,
+    );
+    relay.stop_and_join();
+
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+    assert_eq!(fetched.outcome.expect("the origin reads the complete upload"), b"posted");
+    let details = &relay.observations().h2;
+    assert_eq!(details.request_body.lock().expect("request body lock").as_deref(), Some(&body[..]));
+    let headers = details.headers.lock().expect("header lock");
+    let headers = headers.as_ref().expect("the verified client sent H2 HEADERS");
+    assert_eq!(headers.flags & 1, 0, "the upload is open after HEADERS");
+    let decoded = decode_headers(&headers.payload, headers.flags).expect("the upload's headers decode");
+    for (name, value) in [
+        (":method", "POST"),
+        (":path", "/witness"),
+        ("content-type", "application/x-www-form-urlencoded"),
+        ("content-length", &body.len().to_string()),
+    ] {
+        assert!(decoded.iter().any(|(key, actual)| key == name && actual == value), "missing {name}: {value}");
+    }
+    assert!(log.render().iter().any(|line| line.starts_with("HTTP2_SESSION_SEND_HEADERS|") && line.contains("fin=false")));
+    assert!(cdp.render()[0].contains(r#""method":"POST""#));
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn a_verified_http1_post_sends_the_same_fixed_length_body() {
+    let body = include_bytes!("../data/wire/browser-h2-post.body");
+    let mut relay = spawn_relay(RelayMode::Https(serving(b"posted", Closing::CloseNotify)));
+    let fetched = https_post_through_traced(
+        relay.address(),
+        relay.counter().clone(),
+        HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+        &fixture_tls(),
+        &NetLog::disabled(),
+        &Cdp::disabled(),
+    );
+    relay.stop_and_join();
+
+    assert_eq!(fetched.negotiated, Some(Some(NextProto::Http11)));
+    assert_eq!(fetched.outcome.expect("the origin responds after the POST"), b"posted");
+    let request = relay.observations().request.lock().expect("request lock");
+    let (headers, uploaded) = request.split_once("\r\n\r\n").expect("the origin read the request");
+    assert!(headers.starts_with("POST /witness HTTP/1.1\r\n"));
+    assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
+    assert_eq!(uploaded.as_bytes(), body);
+    assert_eq!(relay.counter().active(), 0);
 }
 
 #[test]

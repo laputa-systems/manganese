@@ -30,9 +30,9 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 
 mod https;
 pub use https::{
-    Closing, Credential, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
+    Closing, Credential, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, HttpsPost, OriginScript, Phase,
     Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, https_fetch_through,
-    https_fetch_through_logged, https_fetch_through_traced, https_navigate_through_traced, rsa_fixture_tls,
+    https_fetch_through_logged, https_fetch_through_traced, https_navigate_through_traced, https_post_through_traced, rsa_fixture_tls,
 };
 
 mod cdp;

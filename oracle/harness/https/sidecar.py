@@ -291,6 +291,20 @@ def h2_exchange(channel, case):
                 channel.send(h2_frame(3, 0, stream, struct.pack('>I', 8)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
+            if case['post_value'] is not None and not flags & 1:
+                upload_offset = offset + 9 + length
+                while fill(upload_offset + 9):
+                    upload_length = int.from_bytes(data[upload_offset:upload_offset + 3], 'big')
+                    upload_end = upload_offset + 9 + upload_length
+                    if not fill(upload_end):
+                        return
+                    next_kind, next_flags = data[upload_offset + 3:upload_offset + 5]
+                    next_stream = int.from_bytes(data[upload_offset + 5:upload_offset + 9], 'big')
+                    upload_offset = upload_end
+                    if next_kind == 0 and next_stream == stream and next_flags & 1:
+                        break
+                else:
+                    return
             if case['h2_response'] is None:
                 body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
                 content_length = str(len(body)).encode('ascii')
@@ -440,10 +454,26 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url, events=None):
+def observe(client, page, url, events=None, *, post_value=None):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
-    client.send('Page.navigate', {'url': url}, session=page)
+    if post_value is None:
+        client.send('Page.navigate', {'url': url}, session=page)
+    else:
+        expression = f'''(() => {{
+            const form = document.createElement('form');
+            form.method = 'POST';
+            form.action = {json.dumps(url)};
+            const input = document.createElement('input');
+            input.name = 'note';
+            input.value = {json.dumps(post_value)};
+            form.append(input);
+            document.body.append(form);
+            form.submit();
+        }})()'''
+        reply = client.send('Runtime.evaluate', {'expression': expression}, session=page)
+        if 'exceptionDetails' in reply:
+            raise RuntimeError(f'form submission failed: {reply["exceptionDetails"]}')
     while time.monotonic() < deadline:
         try:
             event = client.wait_event_any(page, deadline)
@@ -495,7 +525,8 @@ try:
         if CONFIG['bypass_cache']:
             client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
         events = [] if CONFIG.get('capture_network') else None
-        observed[case['name']] = {'started': int(time.time()), **observe(client, page, f"https://{case['host']}{case['path']}", events)}
+        observed[case['name']] = {'started': int(time.time()), **observe(
+            client, page, f"https://{case['host']}{case['path']}", events, post_value=case['post_value'])}
         if events is not None:
             NETWORK[case['name']] = events
         if CONFIG['observe_idle_shutdown']:

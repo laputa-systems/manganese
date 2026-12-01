@@ -12,7 +12,6 @@ use std::time::Duration;
 use http1::client::{self, Connected, SendError};
 use http1::request_url::RequestUrl;
 use http1::response_reader::{ConnectionVerdict, Misdirection};
-use h2_client::{self, Client as H2Client};
 use runtime::Deadline;
 use rustls::crypto::{Credentials, Identity, SingleCredential};
 use rustls::enums::ApplicationProtocol;
@@ -122,6 +121,8 @@ pub enum OriginScript {
     H2Eof,
     /// Writes encoded HTTP/2 response frames for the first stream.
     H2WireResponse(Vec<u8>),
+    /// Reads the complete request body before writing an H2 response.
+    H2ReadUpload(Vec<u8>),
     H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
 }
 
@@ -130,6 +131,8 @@ pub struct H2Observations {
     pub preface: Mutex<Vec<u8>>,
     pub settings: Mutex<Vec<(u16, u32)>>,
     pub headers: Mutex<Option<H2Headers>>,
+    /// DATA bytes recorded once the peer ends its upload stream.
+    pub request_body: Mutex<Option<Vec<u8>>>,
     pub reset: Mutex<Option<(u32, u32)>>,
     pub goaway: Mutex<Option<(u32, u32)>>,
 }
@@ -523,7 +526,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     }
     match &origin.script {
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) => {
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -559,7 +562,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) => unreachable!("the HTTP/2 origin served the tunnel"),
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -575,7 +578,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     }
     *observations.h2.preface.lock().expect("preface lock") = buffer.drain(..H2_PREFACE.len()).collect();
     let mut settings = Vec::new();
-    let stream = loop {
+    let (stream, request_flags) = loop {
         match server.read_frame(&mut buffer) {
             Ok(Some(frame)) => {
                 if frame.kind == H2_FRAME_SETTINGS && frame.flags & H2_FLAG_ACK == 0 {
@@ -583,7 +586,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
                 }
                 if frame.kind == H2_FRAME_HEADERS {
                     *observations.h2.headers.lock().expect("headers lock") = Some(H2Headers { flags: frame.flags, payload: frame.payload.clone() });
-                    break frame.stream;
+                    break (frame.stream, frame.flags);
                 }
             }
             _ => {
@@ -597,6 +600,24 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     let mut wire = Vec::new();
     wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, 0, 0, &[]));
     wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, &[]));
+    if matches!(origin.script, OriginScript::H2ReadUpload(_)) {
+        server.write(&wire).expect("the origin sends initial SETTINGS");
+        wire.clear();
+        let mut body = Vec::new();
+        if request_flags & H2_FLAG_END_STREAM == 0 {
+            loop {
+                let Ok(Some(frame)) = server.read_frame(&mut buffer) else { return };
+                if frame.kind != H2_FRAME_DATA || frame.stream != stream {
+                    continue;
+                }
+                body.extend_from_slice(&frame.payload);
+                if frame.flags & H2_FLAG_END_STREAM != 0 {
+                    break;
+                }
+            }
+        }
+        *observations.h2.request_body.lock().expect("request body lock") = Some(body);
+    }
     let fails_before_headers = match origin.script {
         OriginScript::H2Reset { code } => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_RESET, 0, stream, &code.to_be_bytes()));
@@ -623,7 +644,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     hpack_header(&mut headers, 31, b"text/plain");
     wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream, &headers));
     match &origin.script {
-        OriginScript::H2Respond { body, .. } | OriginScript::H2Idle(body) => {
+        OriginScript::H2Respond { body, .. } | OriginScript::H2Idle(body) | OriginScript::H2ReadUpload(body) => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, stream, body));
             server.write(&wire).expect("the HTTP/2 origin writes its response");
             if let OriginScript::H2Respond { closing, .. } = &origin.script {
@@ -857,8 +878,8 @@ fn h2_request(spec: &str) -> http::Request<()> {
         .expect("a valid HTTP/2 request")
 }
 
-fn h2_navigation_request(info: &http1::request::RequestInfo, prepared: &http1::client::PreparedRequest, url: &str) -> http::Request<()> {
-    let mut request = h2_request_builder(url);
+fn h2_navigation_builder(info: &http1::request::RequestInfo, prepared: &http1::client::PreparedRequest, url: &str) -> http::request::Builder {
+    let mut request = h2_request_builder(url).method(info.method.as_slice());
     for (name, value) in &info.caller_headers {
         request = request.header(name.as_slice(), value.as_slice());
     }
@@ -866,17 +887,6 @@ fn h2_navigation_request(info: &http1::request::RequestInfo, prepared: &http1::c
         .header("accept-encoding", prepared.header(b"Accept-Encoding").expect("the request advertises encodings"))
         .header("accept-language", &info.accept_language[..])
         .header("priority", "u=0, i")
-        .body(())
-        .expect("a valid HTTP/2 navigation")
-}
-
-async fn fetch_h2(client: &H2Client, url: &str) -> Result<Vec<u8>, h2_client::Error> {
-    let mut response = client.request(h2_request(url)).await?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response.next_chunk().await {
-        body.extend_from_slice(&chunk?);
-    }
-    Ok(body)
 }
 
 #[derive(Debug)]
@@ -909,7 +919,7 @@ pub fn https_fetch_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    https_get_through(relay, counter, url, tls, log, cdp, HttpsGet::Transaction)
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Transaction)
 }
 
 /// Runs a top-level navigation through SOCKS and verified TLS, tracing the negotiated HTTP protocol.
@@ -921,25 +931,57 @@ pub fn https_navigate_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    https_get_through(relay, counter, url, tls, log, cdp, HttpsGet::Navigation)
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation)
 }
 
-enum HttpsGet {
+/// The URL, media type, and buffered body for a fixed-length HTTPS POST.
+pub struct HttpsPost<'a> {
+    /// A canonical HTTPS URL.
+    pub url: &'a str,
+    /// The value to send in Content-Type.
+    pub content_type: &'a str,
+    /// The request body bytes.
+    pub body: &'a [u8],
+}
+
+/// Sends a fixed-length POST through SOCKS and verified TLS, using the protocol selected by ALPN.
+///
+/// # Panics
+/// If the URL or content type cannot form a valid request.
+pub fn https_post_through_traced(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    post: HttpsPost<'_>,
+    tls: &BrowserTls,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> HttpsFetch {
+    https_request_through(relay, counter, post.url, tls, log, cdp, HttpsRequest::Post(post))
+}
+
+enum HttpsRequest<'a> {
     Transaction,
     Navigation,
+    Post(HttpsPost<'a>),
 }
 
-fn https_get_through(
+fn https_request_through(
     relay: SocketAddr,
     counter: Arc<ConnectionCounter>,
     url: &str,
     tls: &BrowserTls,
     log: &NetLog,
     cdp: &Cdp,
-    kind: HttpsGet,
+    kind: HttpsRequest<'_>,
 ) -> HttpsFetch {
     let executor = smol::LocalExecutor::new();
-    let info = crate::navigation_request_info(url);
+    let mut info = crate::navigation_request_info(url);
+    if let HttpsRequest::Post(post) = &kind {
+        assert!(info.url.is_cryptographic(), "a fixed-length HTTPS POST requires an HTTPS URL");
+        info.method = b"POST".to_vec();
+        info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
+        info.caller_headers.push((b"Content-Type".to_vec(), post.content_type.as_bytes().to_vec()));
+    }
     let request = http1::client::PreparedRequest::new(&info).expect("the request builds");
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
@@ -952,7 +994,7 @@ fn https_get_through(
             handles.borrow_mut().push(exec.spawn(future));
         };
         let outcome = async {
-            cdp.request_will_be_sent(&crate::request_method(&request.wire_bytes()), url);
+            cdp.request_will_be_sent(std::str::from_utf8(&info.method).expect("the request method is ASCII"), url);
             crate::netlog::proxy_resolution(log, relay);
             let mut misdirection = Misdirection::Retry;
             loop {
@@ -1023,11 +1065,20 @@ fn https_get_through(
                             let _ = connection.await;
                         }));
                         let (request, priority) = match kind {
-                            HttpsGet::Transaction => (h2_request(url), h2_client::RequestPriority::DEFAULT),
-                            HttpsGet::Navigation => (h2_navigation_request(&info, &request, url), h2_client::RequestPriority::Highest),
+                            HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
+                            HttpsRequest::Navigation => (
+                                h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
+                                h2_client::RequestPriority::Highest,
+                            ),
+                            HttpsRequest::Post(post) => (
+                                h2_navigation_builder(&info, &request, url)
+                                    .header("content-length", post.body.len())
+                                    .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
+                                h2_client::RequestPriority::Highest,
+                            ),
                         };
                         crate::netlog::h2_request_sent(log, &request, priority.wire_weight());
-                        let mut response = match client.request_with_priority(request, priority).await {
+                        let mut response = match client.request_with_body(request, priority).await {
                             Ok(response) => response,
                             Err(error) => {
                                 let error = FetchError::Http2(error);

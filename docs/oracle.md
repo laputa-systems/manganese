@@ -254,7 +254,15 @@ stream, sending GOAWAY(NO_ERROR), completing the connection future, dropping the
 retaining no connection handle. After a completed stream, `make https-h2-idle` probes the frozen
 browser's idle connection with an H2 PING, calls `Browser.close`, and checks for EOF without
 RST_STREAM or GOAWAY. The assembly's one-shot fetch closes its idle connection the same way
-when the fetch ends. The H2 client currently opens bodyless streams.
+when the fetch ends.
+
+The HTTPS POST entry point sends a fixed-length body over the protocol selected by ALPN.
+`make https-h2-upload` submits a normal-cache HTML form through the frozen browser. It captures
+the request DATA bytes and verifies that END_STREAM is on DATA. The assembly replays those bytes
+through verified TLS and checks the method, path, content headers, origin bytes, and request
+completion. A controlled H2 peer separately withholds stream and connection capacity until it sends
+WINDOW_UPDATE, then checks the complete uploaded payload and its final DATA frame. Streaming
+uploads and the rest of the form navigation header profile remain open.
 
 `make https-h2-errors` pins two terminal failures through verified TLS. A peer
 RST_STREAM(CANCEL) before response headers reports `ERR_HTTP2_PROTOCOL_ERROR`.

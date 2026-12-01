@@ -370,6 +370,10 @@ https-h2-errors:
 https-h2-transfer:
 	python3 -B oracle/harness/https/h2_transfer.py
 
+.PHONY: https-h2-upload
+https-h2-upload:
+	python3 -B oracle/harness/https/h2_upload.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode

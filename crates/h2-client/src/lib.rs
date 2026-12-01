@@ -169,12 +169,28 @@ impl Client {
     /// # Errors
     ///
     /// Same as [`Self::request`].
-    pub async fn request_with_priority(&self, mut request: Request<()>, priority: RequestPriority) -> Result<Response, Error> {
-        request
-            .extensions_mut()
-            .insert(h2::ext::Priority::new(h2::StreamId::ZERO, priority.wire_weight(), true));
+    pub async fn request_with_priority(&self, request: Request<()>, priority: RequestPriority) -> Result<Response, Error> {
+        self.request_with_body(request.map(|()| Bytes::new()), priority).await
+    }
+
+    /// Sends a buffered request body with the selected Chromium stream priority.
+    ///
+    /// The caller supplies any content headers. The engine queues the owned body
+    /// and writes DATA as peer flow-control capacity becomes available. An
+    /// empty body ends the stream in HEADERS.
+    ///
+    /// # Errors
+    /// Returns the engine error if it cannot open the stream, queue the body, or
+    /// receive the response head.
+    pub async fn request_with_body(&self, request: Request<Bytes>, priority: RequestPriority) -> Result<Response, Error> {
+        let (mut parts, body) = request.into_parts();
+        parts.extensions.insert(h2::ext::Priority::new(h2::StreamId::ZERO, priority.wire_weight(), true));
+        let empty = body.is_empty();
         let mut send = self.send.clone().ready().await?;
-        let (response, send_stream) = send.send_request(request, true)?;
+        let (response, mut send_stream) = send.send_request(Request::from_parts(parts, ()), empty)?;
+        if !empty {
+            send_stream.send_data(body, true)?;
+        }
         drop(send_stream);
         let response = response.await?;
         let (parts, body) = response.into_parts();
@@ -210,6 +226,9 @@ impl Response {
     /// The H2 response byte count Chromium uses for CDP transfer size.
     ///
     /// Read until end of stream before calling this to include the complete response.
+    ///
+    /// # Panics
+    /// If the frame counts sum to more than a `u64` can hold.
     pub fn encoded_data_length(&self) -> u64 {
         let bytes = self.body.received_frame_bytes();
         bytes.header_block_ends.checked_add(bytes.data_headers_and_payloads)
