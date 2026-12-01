@@ -161,10 +161,11 @@ chunked uploads); a loopback destination goes to the relay as a SOCKS domain nam
 (`tests/https.rs`) runs the same SOCKS → TLS with ALPN `h2` → `h2-client` path and compares the first
 request HEADERS frame with the http2 oracle's: the flags and priority payload agree because
 `h2-client::RequestPriority` supplies Chromium's `Spdy3PriorityToHttp2Weight` value and Smolith's
-`ext::Priority` hook writes it into the RFC 7540 section 6.3 payload. The encoded header block still
-differs in pseudo-header order (`:method, :scheme, :authority, :path` against Chromium's
-`:method, :authority, :scheme, :path`); closing that needs a generic engine ordering hook, and the
-assembly still sends only `user-agent` and `accept`.
+`ext::Priority` hook writes it into the RFC 7540 section 6.3 payload. The engine writes pseudo-headers
+as `:method, :authority, :scheme, :path`, keeps a header string literal unless Huffman is strictly
+shorter, and the whole encoded block now matches the oracle byte for byte; `h2::decode_headers`
+decodes a block for the ordered comparison. The assembly still sends only `user-agent` and `accept`;
+the browser navigation's default header set is the remaining difference.
 
 The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a normalized `net::NetLog`
 capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
@@ -177,11 +178,12 @@ named as not comparable because the oracle's scripted socket has no transport or
 frozen-browser navigations, plain HTTP and verified HTTPS, match 26 and 31 emitted events by type,
 phase, source and order; their parameters are not compared because the browser navigates with its
 own header set. Timings, private source ids and address ports are normalized away. The H2
-`SEND_HEADERS` parameters remain uncompared until the pseudo-header order and the full request
-header set are closed; the error and cancellation sequences are emitted but not yet oracle-compared
-because the pinned http1 records have no failing or cancelled case. CDP `Network` events remain a
-later slice; they need request ids at the fetch path, `requestWillBeSent`, `responseReceived`,
-`dataReceived`, `loadingFinished` and `loadingFailed`.
+`SEND_HEADERS` header list now matches the oracle for the pinned witness; the frozen-browser
+navigations still compare only type, phase, source and order because the browser sends its default
+header set. The error and cancellation sequences are emitted but not yet oracle-compared because the
+pinned http1 records have no failing or cancelled case. CDP `Network` events remain a later slice;
+they need request ids at the fetch path, `requestWillBeSent`, `responseReceived`, `dataReceived`,
+`loadingFinished` and `loadingFailed`.
 
 The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
@@ -216,9 +218,9 @@ RST_STREAM surfacing as a typed reset while the other stream completes; GOAWAY r
 unprocessed streams while the processed stream finishes; dropping a response mid-body resetting only
 that stream with CANCEL; and a controlled runtime deadline during an HTTP/2 response resetting the
 stream, sending GOAWAY(NO_ERROR), completing the connection future, dropping the tunnel and
-retaining no connection handle. The limits are wire parity: the engine writes its own pseudo-header order and the assembly
-sends only `user-agent` and `accept` rather than Chromium's full request header set; request bodies
-are not implemented, so the client opens bodyless streams; an HTTP/1 misdirection retry that
+retaining no connection handle. The limits are wire parity: the assembly sends only `user-agent` and
+`accept` rather than Chromium's full request header set; request bodies are not implemented, so the
+client opens bodyless streams; an HTTP/1 misdirection retry that
 re-negotiates h2 fails with `ProtocolChanged` instead of switching stacks; the idle GOAWAY is
 unverified against Chromium; and HTTP/2 transport failures do not yet map to Chromium net errors.
 The `http2` box remains the source evidence for the initial profile; this client is the live
