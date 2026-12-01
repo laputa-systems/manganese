@@ -386,6 +386,10 @@ https-h2-http1-required:
 https-h2-goaway:
 	python3 -B oracle/harness/https/h2_goaway.py
 
+.PHONY: https-h2-upload-replay
+https-h2-upload-replay:
+	python3 -B oracle/harness/https/h2_upload_replay.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode

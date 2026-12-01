@@ -285,7 +285,12 @@ final HTTP/1.1 response in CDP.
 The frozen browser and assembly both open a fresh TLS connection for each GOAWAY retry.
 The two retries are shared with REFUSED_STREAM. The fixtures cover success after
 two GOAWAYs, exhaustion after three, and exhaustion after one refusal followed by two GOAWAYs.
-Upload replay and GOAWAY with an error code remain open.
+GOAWAY with an error code remains open.
+
+`make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
+GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before
+rejecting its HTTP/2 stream. An EOF after the upload reports `ERR_CONNECTION_CLOSED` on the
+original connection in both the browser and assembly. Streaming request bodies remain open.
 
 `make https-h2-transfer` captures the frozen browser's terminal CDP `encodedDataLength` and the
 response frames that produced it. Chromium counts the final frame of each header block and the

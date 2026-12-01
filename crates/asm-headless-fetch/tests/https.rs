@@ -189,7 +189,7 @@ fn a_verified_h2_post_sends_the_frozen_browser_upload() {
     assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
     assert_eq!(fetched.outcome.expect("the origin reads the complete upload"), b"posted");
     let details = &relay.observations().h2;
-    assert_eq!(details.request_body.lock().expect("request body lock").as_deref(), Some(&body[..]));
+    assert_eq!(*details.request_bodies.lock().expect("request bodies lock"), [body.to_vec()]);
     let headers = details.headers.lock().expect("header lock");
     let headers = headers.as_ref().expect("the verified client sent H2 HEADERS");
     assert_eq!(headers.flags & 1, 0, "the upload is open after HEADERS");
@@ -231,6 +231,67 @@ fn a_verified_http1_post_sends_the_same_fixed_length_body() {
         assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", body.len())));
         assert_eq!(uploaded.len(), body.len(), "the origin captured the complete request body");
         assert!(uploaded.as_bytes() == body, "the origin captured the uploaded bytes verbatim");
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn a_verified_buffered_post_replays_only_after_the_pinned_h2_signals() {
+    fn h2_origin(script: OriginScript) -> HttpsOrigin {
+        let mut origin = HttpsOrigin::new(script);
+        origin.alpn = vec![b"h2".to_vec()];
+        origin
+    }
+
+    let body = include_bytes!("../data/wire/browser-h2-post.body");
+    let response_body = b"posted";
+    let mut http1 = serving(response_body, Closing::CloseNotify);
+    http1.alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let cases = [
+        (vec![h2_origin(OriginScript::H2Refuse { count: 1, body: response_body.to_vec() })], vec![1, 3], NextProto::Http2, None),
+        (vec![
+            h2_origin(OriginScript::H2GoAway { prior_refusals: 0 }),
+            h2_origin(OriginScript::H2ReadUpload(response_body.to_vec())),
+        ], vec![1, 1], NextProto::Http2, None),
+        (vec![h2_origin(OriginScript::H2Reset { code: h2::Reason::HTTP_1_1_REQUIRED.into() }), http1],
+         vec![1], NextProto::Http11, None),
+        (vec![
+            h2_origin(OriginScript::H2Eof),
+            h2_origin(OriginScript::H2ReadUpload(response_body.to_vec())),
+        ], vec![1], NextProto::Http2, Some(-100)),
+    ];
+
+    for (origins, streams, protocol, expected_error) in cases {
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(origins));
+        let cdp = Cdp::enabled();
+        let fetched = https_post_through_traced(
+            relay.address(), relay.counter().clone(),
+            HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+            &fixture_tls(), &NetLog::disabled(), &cdp,
+        );
+        relay.stop_and_join();
+
+        let observed = relay.observations();
+        assert_eq!(*observed.h2.request_streams.lock().expect("stream ids lock"), streams);
+        assert_eq!(*observed.h2.request_bodies.lock().expect("request bodies lock"), vec![body.to_vec(); streams.len()]);
+        assert_eq!(fetched.negotiated, Some(Some(protocol)));
+        let events = cdp.render();
+        assert_eq!(events.iter().filter(|line| line.contains("Network.requestWillBeSent")).count(), 1);
+        if let Some(code) = expected_error {
+            assert_eq!(fetched.outcome.expect_err("transport EOF is terminal").net_error(), Some(code));
+            assert_eq!(events.len(), 2);
+            assert!(events[1].contains("ERR_CONNECTION_CLOSED"));
+        } else {
+            assert_eq!(fetched.outcome.expect("the replay completes"), response_body);
+            assert_eq!(events.len(), 3);
+            assert!(events[2].contains("Network.loadingFinished"));
+        }
+        if protocol == NextProto::Http11 {
+            let request = observed.request.lock().expect("HTTP/1 request lock");
+            let (head, uploaded) = request.split_once("\r\n\r\n").expect("the HTTP/1 POST");
+            assert!(head.starts_with("POST /witness HTTP/1.1\r\n"));
+            assert_eq!(uploaded.as_bytes(), body);
+        }
         assert_eq!(relay.counter().active(), 0);
     }
 }

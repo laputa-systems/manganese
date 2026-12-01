@@ -148,8 +148,8 @@ pub struct H2Observations {
     pub preface: Mutex<Vec<u8>>,
     pub settings: Mutex<Vec<(u16, u32)>>,
     pub headers: Mutex<Option<H2Headers>>,
-    /// DATA bytes recorded once the peer ends its upload stream.
-    pub request_body: Mutex<Option<Vec<u8>>>,
+    /// Complete DATA payloads received across the relay's request streams.
+    pub request_bodies: Mutex<Vec<Vec<u8>>>,
     /// Request stream ids observed on the relay's H2 connections.
     pub request_streams: Mutex<Vec<u32>>,
     pub reset: Mutex<Option<(u32, u32)>>,
@@ -596,6 +596,20 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     }
 }
 
+fn receive_h2_upload(server: &mut Origin<'_>, buffer: &mut Vec<u8>, stream: u32) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let frame = server.read_frame(buffer).ok()??;
+        if frame.kind != H2_FRAME_DATA || frame.stream != stream {
+            continue;
+        }
+        body.extend_from_slice(&frame.payload);
+        if frame.flags & H2_FLAG_END_STREAM != 0 {
+            return Some(body);
+        }
+    }
+}
+
 fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayObservations, stop: &AtomicBool) {
     if !server.wait_established() {
         observations.peer_closed.store(true, Ordering::SeqCst);
@@ -630,23 +644,14 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     let mut wire = Vec::new();
     wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, 0, 0, &[]));
     wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, &[]));
-    if matches!(origin.script, OriginScript::H2ReadUpload(_)) {
+    if request_flags & H2_FLAG_END_STREAM == 0
+        && matches!(origin.script, OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. }
+            | OriginScript::H2Reset { .. } | OriginScript::H2GoAway { .. } | OriginScript::H2Eof)
+    {
         server.write(&wire).expect("the origin sends initial SETTINGS");
         wire.clear();
-        let mut body = Vec::new();
-        if request_flags & H2_FLAG_END_STREAM == 0 {
-            loop {
-                let Ok(Some(frame)) = server.read_frame(&mut buffer) else { return };
-                if frame.kind != H2_FRAME_DATA || frame.stream != stream {
-                    continue;
-                }
-                body.extend_from_slice(&frame.payload);
-                if frame.flags & H2_FLAG_END_STREAM != 0 {
-                    break;
-                }
-            }
-        }
-        *observations.h2.request_body.lock().expect("request body lock") = Some(body);
+        let Some(body) = receive_h2_upload(server, &mut buffer, stream) else { return };
+        observations.h2.request_bodies.lock().expect("request bodies lock").push(body);
     }
     observations.h2.request_streams.lock().expect("stream ids lock").push(stream);
     let refusals = match origin.script {
@@ -663,6 +668,10 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
             if frame.kind == H2_FRAME_HEADERS {
                 stream = frame.stream;
                 observations.h2.request_streams.lock().expect("stream ids lock").push(stream);
+                if frame.flags & H2_FLAG_END_STREAM == 0 {
+                    let Some(body) = receive_h2_upload(server, &mut buffer, stream) else { return };
+                    observations.h2.request_bodies.lock().expect("request bodies lock").push(body);
+                }
                 break;
             }
         }
@@ -1007,6 +1016,9 @@ pub struct HttpsPost<'a> {
 
 /// Sends a fixed-length POST through SOCKS and verified TLS, using the protocol selected by ALPN.
 ///
+/// The client can replay the buffered upload when the peer explicitly rejects
+/// the H2 attempt before response headers.
+///
 /// # Panics
 /// If the URL or content type cannot form a valid request.
 pub fn https_post_through_traced(
@@ -1161,8 +1173,7 @@ fn https_request_through(
                                 crate::netlog::h2_request_sent(log, h2_session_id, &request, priority.wire_weight(), stream_id);
                                 match pending.response().await {
                                     Ok(response) => break Ok((response, stream_id)),
-                                    Err(error) if request.body().is_empty()
-                                        && error.kind() == h2_client::ErrorKind::StreamReset
+                                    Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
                                         && error.reason() == Some(H2_REFUSED_STREAM)
                                         && retry_unprocessed() => {}
                                     Err(error) => break Err(error),
@@ -1171,16 +1182,14 @@ fn https_request_through(
                         };
                         let (mut response, stream_id) = match open.await {
                             Ok(opened) => opened,
-                            Err(error) if request.body().is_empty()
-                                && h2_unprocessed_goaway(&error)
+                            Err(error) if h2_unprocessed_goaway(&error)
                                 && retry_unprocessed() =>
                             {
                                 crate::netlog::h2_session_close(log, h2_session_id);
                                 close_attempt();
                                 continue;
                             }
-                            Err(error) if request.body().is_empty()
-                                && error.kind() == h2_client::ErrorKind::StreamReset
+                            Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
                                 && error.reason() == Some(H2_HTTP_1_1_REQUIRED) =>
                             {
                                 protocols = &HTTP1_ONLY;
