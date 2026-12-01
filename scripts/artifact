@@ -57,15 +57,30 @@ case $cmd in
         [ "$repository" != "$target" ] && [ -n "$tag" ] || fail "target must be REPOSITORY:TAG"
         command -v oras >/dev/null 2>&1 || fail "publishing needs oras on PATH"
         command -v stuff >/dev/null 2>&1 || fail "publishing needs the stuff CLI and its credentials"
+        command -v jaq >/dev/null 2>&1 || fail "publishing needs jaq on PATH"
         mkdir -p "$root/.work/tmp"
         layout=$(mktemp -d "$root/.work/tmp/layout.XXXXXX")
         trap 'rm -rf "$layout"' EXIT
-        dir=$(dirname "$1")
+        case $1 in */*) dir=${1%/*}; [ -n "$dir" ] || dir=/ ;; *) dir=. ;; esac
         for file in "$@"; do
             [ -f "$file" ] || fail "$file is not a file"
-            [ "$(dirname "$file")" = "$dir" ] || fail "publish files from one directory at a time"
+            case $file in */*) file_dir=${file%/*}; [ -n "$file_dir" ] || file_dir=/ ;; *) file_dir=. ;; esac
+            [ "$file_dir" = "$dir" ] || fail "publish files from one directory at a time"
         done
-        (cd "$dir" && for file in "$@"; do basename "$file"; done | xargs oras push --oci-layout "$layout:$tag")
+        (
+            cd "$dir"
+            set -- "$@" ""
+            while [ -n "$1" ]; do
+                file=$1
+                shift
+                set -- "$@" "./${file##*/}:"
+            done
+            shift
+            oras push --oci-layout --export-manifest "$layout/manifest.json" "$layout:$tag" "$@"
+            layers=$(jaq -er '.layers | length' "$layout/manifest.json") \
+                || fail "cannot read the OCI layout manifest"
+            [ "$layers" = "$#" ] || fail "the OCI layout does not contain every requested file"
+        )
         if [ -n "${ARTIFACT_DRY_RUN:-}" ]; then
             stuff publish oci --layout "$layout" --repository "$repository" --tag "$tag" --dry-run
         else

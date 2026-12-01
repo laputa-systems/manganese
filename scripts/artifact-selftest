@@ -73,4 +73,72 @@ else
     esac
 fi
 
+if command -v oras >/dev/null 2>&1 && command -v jaq >/dev/null 2>&1; then
+    mkdir -p "$work/bin" "$work/files"
+    cat > "$work/bin/stuff" <<'STUFF'
+#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --layout) layout=$2; shift 2 ;;
+        --tag) tag=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+oras manifest fetch --oci-layout "$layout:$tag" > "$ARTIFACT_TEST_MANIFEST"
+STUFF
+    chmod +x "$work/bin/stuff"
+    set --
+    index=0
+    while [ "$index" -lt 1200 ]; do
+        file=$work/files/item-$index
+        printf '%s' "$index" > "$file"
+        set -- "$@" "$file"
+        index=$((index + 1))
+    done
+    for name in 'space name' 'colon:name' '-leading'; do
+        printf '%s' "$name" > "$work/files/$name"
+        set -- "$@" "$work/files/$name"
+    done
+    if PATH=$work/bin:$PATH ARTIFACT_TEST_MANIFEST=$work/manifest.json \
+        sh "$artifact" publish example/test:fixture "$@" > /dev/null 2>&1 \
+        && [ "$(jaq -r '.layers | length' "$work/manifest.json")" = 1203 ] \
+        && jaq -e '[.layers[].annotations["org.opencontainers.image.title"]] | index("space name") != null and index("colon:name") != null and index("-leading") != null' "$work/manifest.json" >/dev/null; then
+        pass "publish keeps all 1203 files and literal names in one manifest"
+    else
+        fail "publish omitted files or misread literal names"
+    fi
+    rm -f "$work/manifest.json"
+    if PATH=$work/bin:$PATH ARTIFACT_TEST_MANIFEST=$work/manifest.json \
+        sh "$artifact" publish example/test:fixture "$work/files/item-0" "$work/files/missing" >/dev/null 2>&1; then
+        fail "publish accepted a missing file"
+    elif [ -e "$work/manifest.json" ]; then
+        fail "publish sent an incomplete layout"
+    else
+        pass "publish rejects missing files before invoking stuff"
+    fi
+    cat > "$work/bin/oras" <<'ORAS'
+#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --export-manifest) printf '{"layers":[]}' > "$2"; exit 0 ;;
+        *) shift ;;
+    esac
+done
+exit 1
+ORAS
+    chmod +x "$work/bin/oras"
+    if PATH=$work/bin:$PATH ARTIFACT_TEST_MANIFEST=$work/manifest.json \
+        sh "$artifact" publish example/test:fixture "$work/files/item-0" >/dev/null 2>&1; then
+        fail "publish accepted an incomplete layout"
+    elif [ -e "$work/manifest.json" ]; then
+        fail "publish sent an incomplete layout"
+    else
+        pass "publish rejects an incomplete layout before invoking stuff"
+    fi
+else
+    fail "publish selftest needs oras and jaq"
+fi
+
 exit $failed
