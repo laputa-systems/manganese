@@ -268,8 +268,13 @@ uploads and the rest of the form navigation header profile remain open.
 RST_STREAM(CANCEL) before response headers reports `ERR_HTTP2_PROTOCOL_ERROR`.
 Early transport EOF reports `ERR_CONNECTION_CLOSED`. The assembly asserts both numeric
 errors and their terminal CDP events. Smolith preserves the distinction between peer EOF and
-an actual socket write failure. Retry and fallback on HTTP/2 stream and connection errors
-remain open, including REFUSED_STREAM, HTTP_1_1_REQUIRED and GOAWAY handling.
+an actual socket write failure.
+
+`make https-h2-refused` checks a bodyless navigation refused two or three times. Chromium
+reopens streams 3 and 5 after stream 1 on the same verified TLS tunnel. Two refusals can
+complete on stream 5, while a third reports `ERR_HTTP2_SERVER_REFUSED_STREAM`. The assembly
+replays the same sequence, records the actual stream ids in NetLog, and reports one terminal
+CDP result. Upload replay and fallback for HTTP_1_1_REQUIRED and GOAWAY remain open.
 
 `make https-h2-transfer` captures the frozen browser's terminal CDP `encodedDataLength` and the
 response frames that produced it. Chromium counts the final frame of each header block and the
