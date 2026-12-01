@@ -1,18 +1,19 @@
 version 2
 box websocket
-revision f47d51ebb4a3568192323af9dd7893798cf9f721
+revision b518354132d378670981e1690fd361ba20a7f857
 arch x86_64
 target x86_64-unknown-linux-musl
-spec sha256:f4e46f6adc9ede0d5d46bb48ecbd0691d3cfab1201ba52bd0e3f35af959a9944
-corpus sha256:edde10eefad040655a167befbcd4125fbfbf27a3cbde0487259326eca6a71fad seen 241 holdout 274
-oracle .work/tmp/websocket/oracle sha256:f96768dfadcfc37b94bb3f294bcb11e1791d66627fe45289af86ad69938842e0
+spec sha256:b00e43c69aa7c477a5e57e15cfacc8f8a27e791684d890230a4770264676fdc5
+corpus sha256:ff249bace5b8941b6fe1c0194593dc096e3940883c8788dc60c9f76ebc2b5afb seen 292 holdout 335
+oracle .work/tmp/websocket/oracle sha256:410e2c3865be35008fd9a1b91162541ee361e42124772cb656fe40a3a84ba529
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/websocket sha256:9b5f3ee11351d952c6c1fbd5971c00403daab2d93566b9e08cfa4c6ea07a9e21
-dependencies cargo-lock sha256:8ff298de97b5ad1aa37f0770ce70bca229fb166ed8109fefcb852d1f4a9ed490 tree sha256:ce46ac9ebbbed0422733cbfe700939dae8b2e5c994cb84263488f73db96cd987
-snapshot vendor/smolith tree d8058a477a645a47beeffdf695e7503ce79d5fc2
-run seen exit 0 items 241 241
-run holdout exit 0 items 274 274
-run fuzz exit 0 seed 1796077635448437174 requested 20000 completed 20000
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/websocket sha256:5d113213be0c6681fd42589306e40554f10191cdc7c19730bbac2ef1977ab7d4
+dependencies cargo-lock sha256:4a9076a9ab02d75d965e03ee95723842e9961badfa4ea30191e4f42b18c079a3 tree sha256:dc4781b5c1e348c5fa0d69acf5c22abf0f382e20ced79f694fd8b55c59ba8e22
+snapshot vendor/smolith tree 194cc6cb42ee830bac8740b04b3b779defd9ee97
+snapshot vendor/zlib-rs tree 8d7f4e37f1731a5863d449f6f2a90acd4c6d890c
+run seen exit 0 items 292 292
+run holdout exit 0 items 335 335
+run fuzz exit 0 seed 1796085681954519510 requested 20000 completed 20000
 run anchor make websocket-anchor exit 0
 level source-harness met
 level frozen-browser met: make websocket-anchor
