@@ -246,6 +246,12 @@ impl Headers {
         self.flags.set_end_stream()
     }
 
+    /// Sends a priority in the frame's payload.
+    pub fn set_priority(&mut self, dependency: StreamDependency) {
+        self.stream_dep = Some(dependency);
+        self.flags.set_priority();
+    }
+
     pub fn is_over_size(&self) -> bool {
         self.header_block.is_over_size
     }
@@ -286,10 +292,13 @@ impl Headers {
 
         // Get the HEADERS frame head
         let head = self.head();
+        let priority = self.stream_dep;
 
-        self.header_block
-            .into_encoding(encoder)
-            .encode(&head, dst, Some(encoder), |_| {})
+        self.header_block.into_encoding(encoder).encode(&head, dst, Some(encoder), |dst| {
+            if let Some(dependency) = priority {
+                dependency.encode(dst);
+            }
+        })
     }
 
     fn head(&self) -> Head {
@@ -780,6 +789,10 @@ impl HeadersFlag {
 
     pub fn is_priority(&self) -> bool {
         self.0 & PRIORITY == PRIORITY
+    }
+
+    pub fn set_priority(&mut self) {
+        self.0 |= PRIORITY;
     }
 }
 

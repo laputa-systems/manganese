@@ -111,6 +111,18 @@ pub struct SendStream<B> {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct StreamId(u32);
 
+impl StreamId {
+    /// Stream ID 0.
+    pub const ZERO: StreamId = StreamId(0);
+}
+
+impl From<u32> for StreamId {
+    fn from(src: u32) -> Self {
+        assert_eq!(src & (1 << 31), 0, "invalid stream ID -- MSB is set");
+        StreamId(src)
+    }
+}
+
 impl From<StreamId> for u32 {
     fn from(src: StreamId) -> Self {
         src.0

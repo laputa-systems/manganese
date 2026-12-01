@@ -52,6 +52,16 @@ impl StreamDependency {
         }
     }
 
+    /// Writes the RFC 7540 section 6.3 payload.
+    pub fn encode<B: bytes::BufMut>(&self, dst: &mut B) {
+        let mut dependency = u32::from(self.dependency_id) & 0x7fff_ffff;
+        if self.is_exclusive {
+            dependency |= 0x8000_0000;
+        }
+        dst.put_u32(dependency);
+        dst.put_u8(self.weight);
+    }
+
     pub fn load(src: &[u8]) -> Result<Self, Error> {
         if src.len() != 5 {
             return Err(Error::InvalidPayloadLength);
