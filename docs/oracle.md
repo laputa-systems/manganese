@@ -171,18 +171,20 @@ The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a norm
 capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
 `type|phase|source-type|source-ordinal|params` under `--netlog`; the assembly publishes the same
 vocabulary at its own seams, with values taken from the real request, response, proxy, socket,
-TLS and H2 engines. Four H1 cases and the H2 witness match every emitted event and parameter in
-order (26 to 33 emitted of 52 to 71 oracle events; the omitted events are the job, pool, resolver
-and cookie-store layers the assembly does not instantiate). The H2 proxy, connect and TLS events are
-named as not comparable because the oracle's scripted socket has no transport or TLS layer. Two
-frozen-browser navigations, plain HTTP and verified HTTPS, match 26 and 31 emitted events by type,
-phase, source and order; their parameters are not compared because the browser navigates with its
-own header set. Timings, private source ids and address ports are normalized away. The H2
-`SEND_HEADERS` header list now matches the oracle for the pinned witness; the frozen-browser
-navigations still compare only type, phase, source and order because the browser sends its default
-header set. The error and cancellation sequences are emitted but not yet oracle-compared because the
-pinned http1 records have no failing or cancelled case. Endpoint delivery of the CDP `Network` events
-remains a later slice.
+TLS and H2 engines. Five H1 cases (four complete, one cancelled) and the H2 witness match every
+emitted event and parameter in order (25 to 33 emitted of 51 to 71 oracle events; the omitted events
+are the job, pool, resolver and cookie-store layers the assembly does not instantiate). The H2 proxy,
+connect and TLS events are named as not comparable because the oracle's scripted socket has no
+transport or TLS layer. Two frozen-browser navigations, plain HTTP and verified HTTPS, match 26 and
+31 emitted events by type, phase, source and order; their parameters are not compared because the
+browser navigates with its own header set. Timings, private source ids and address ports are
+normalized away. The H2 `SEND_HEADERS` header list now matches the oracle for the pinned witness;
+the frozen-browser navigations still compare only type, phase, source and order because the browser
+sends its default header set. The cancellation capture runs the hanging `seen-end-length-short-2`
+record with the harness's `--cancel=body`, which destroys the transaction with the next body read
+outstanding; the assembly tears its fetch down at the same point, so the compared sequence ends with
+the same pending `READ_BODY` event. Failing connect and handshake cases have no pinned record yet and
+remain uncompared.
 
 The CDP `Network` events (`tests/cdp.rs`) compare the same navigation with the frozen browser's own
 DevTools trace. The HTTPS sidecar records every `Network.*` message for the document request when the
