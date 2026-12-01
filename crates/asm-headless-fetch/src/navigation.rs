@@ -10,7 +10,7 @@ use runtime::Deadline;
 use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
-use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, HttpsResponse, NetLog, https_request_cancellable};
+use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, https_request_cancellable};
 
 enum FirstNavigationResult {
     Stopped,
@@ -26,7 +26,7 @@ pub struct NavigationCompletion {
     /// The identifier allocated for this navigation.
     pub loader_id: String,
     /// The verified response or the typed request failure.
-    pub outcome: Result<HttpsResponse, FetchError>,
+    pub outcome: Result<NetworkResponse, FetchError>,
 }
 
 /// An endpoint whose page-navigation mailbox is consumed by verified HTTPS requests.

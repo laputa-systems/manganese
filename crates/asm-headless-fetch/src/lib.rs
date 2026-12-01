@@ -30,7 +30,7 @@ use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunne
 
 mod https;
 pub use https::{
-    CancellableHttpsRequest, Closing, Credential, FetchError, FormSource, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, HttpsPost, HttpsResponse, HttpsResponseFetch, HttpsStreamedRequest, InvalidForm, OriginScript, Phase,
+    CancellableHttpsRequest, Closing, Credential, FetchError, FormSource, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, HttpsPost, NetworkResponse, HttpsResponseFetch, HttpsStreamedRequest, InvalidForm, OriginScript, Phase,
     Presented, ROOT, StreamingUploadFailure, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, https_fetch_through,
     https_fetch_through_logged, https_fetch_through_traced, https_navigate_through_traced, https_post_through_traced, https_request_cancellable, https_streamed_request_through_traced, rsa_fixture_tls,
 };
@@ -705,6 +705,80 @@ pub fn fetch_through_traced(
     fetch_prepared_traced(relay, counter, &request, log, cdp)
 }
 
+/// Fetches a canonical HTTP document through the SOCKS relay until completion or cancellation.
+/// A fired deadline wins ties; dropping a polled future closes its resources and CDP lifecycle.
+///
+/// # Errors
+/// Returns a typed error for an invalid target, failed transport, or cancelled request.
+pub async fn http_navigate_cancellable(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
+    deadline: Deadline, log: &NetLog, cdp: &Cdp,
+) -> Result<NetworkResponse, FetchError> {
+    let valid = url.parse::<http::Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
+    }) && RequestUrl::parse(url).is_ok();
+    if !valid {
+        return Err(FetchError::InvalidTarget);
+    }
+    let request = make_request(url);
+    let executor = smol::LocalExecutor::new();
+    let retained = RetainedConnections::default();
+    let egress = egress(relay, counter, &retained);
+    executor.run(async {
+        let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
+        let handles = tasks.clone();
+        let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
+        cdp.request_will_be_sent("GET", url);
+        let _guard = https::CdpRequestGuard(cdp);
+        let fetch = async {
+            fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None).await
+                .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
+        };
+        let cancel = async {
+            match deadline.wait().await {
+                Ok(_) => Err(FetchError::Cancelled),
+                Err(_) => Err(FetchError::CancellationSourceClosed),
+            }
+        };
+        let result = smol::future::or(cancel, fetch).await;
+        match &result {
+            Err(FetchError::Cancelled) => cdp.loading_failed(&cdp::error_text(cdp::ERR_ABORTED), true),
+            Err(FetchError::CancellationSourceClosed) => cdp.loading_failed(&cdp::error_text(cdp::ERR_FAILED), false),
+            _ => {}
+        }
+        tasks.borrow_mut().clear();
+        retained.release();
+        result
+    }).await
+}
+
+#[cfg(test)]
+mod http_navigation_test {
+    use super::*;
+
+    #[test]
+    fn head_signal_precedes_a_stalled_body() {
+        let (sent, seen) = channel::bounded(1);
+        let (observed, closed) = channel::bounded(1);
+        let (release, released) = sync_channel::sync_channel(1);
+        let mut relay = spawn_relay(RelayMode::Stall { request_seen: sent, release: released, observed });
+        let (_trigger, deadline) = Deadline::controlled();
+        let (head_tx, head_rx) = channel::bounded(1);
+        let cdp = Cdp::with_response_head(head_tx);
+        let log = NetLog::disabled();
+        let head = smol::block_on(smol::future::or(
+            async { let _ = http_navigate_cancellable(relay.address(), relay.counter().clone(), "http://forms.test/workload", deadline, &log, &cdp).await; None },
+            async { smol::future::or(async { head_rx.recv().await.ok() }, async { smol::Timer::after(Duration::from_secs(5)).await; None }).await },
+        ));
+        assert_eq!(head, Some(200));
+        assert!(smol::block_on(seen.recv()).is_ok());
+        let _ = release.try_send(());
+        assert!(smol::block_on(closed.recv()).is_ok());
+        relay.stop_and_join();
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
 pub fn fetch_prepared(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest) -> Result<Fetched, SendError> {
     fetch_prepared_logged(relay, counter, request, &NetLog::disabled())
 }
@@ -728,20 +802,40 @@ fn send_error_text(error: &SendError) -> String {
 
 async fn connect_once(
     egress: &SocksConnector<TrackedRelay>,
+    retained: &RetainedConnections,
     relay: SocketAddr,
     destination: Destination,
     log: &NetLog,
 ) -> Result<Connected<Tunnel<TrackedStream>>, ConnectError> {
     netlog::connect_begin(log, relay, SourceType::SocksConnectJob);
+    let mut guard = PlainConnectGuard { log, retained, prior_connections: retained.len(), complete: false };
     match egress.connect(&destination).await {
         Ok(stream) => {
             netlog::connect_transport_complete(log, SourceType::SocksConnectJob);
             netlog::connect_job_end(log, SourceType::SocksConnectJob);
+            guard.complete = true;
             Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
         }
         Err(error) => {
             netlog::connect_failed(log, SourceType::SocksConnectJob, &error);
+            guard.complete = true;
             Err(error)
+        }
+    }
+}
+
+struct PlainConnectGuard<'a> {
+    log: &'a NetLog,
+    retained: &'a RetainedConnections,
+    prior_connections: usize,
+    complete: bool,
+}
+
+impl Drop for PlainConnectGuard<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            netlog::connect_transport_cancelled(self.log, SourceType::SocksConnectJob, self.retained.len() > self.prior_connections);
+            netlog::connect_job_end(self.log, SourceType::SocksConnectJob);
         }
     }
 }
@@ -764,10 +858,10 @@ fn fetch_prepared_traced(
             let task = exec.spawn(future);
             handles.borrow_mut().push(task);
         };
-        let outcome = fetch_prepared_events(&egress, relay, request, log, cdp, &spawn, None).await;
+        let outcome = fetch_prepared_events(&egress, &retained, relay, request, log, cdp, &spawn, None).await;
         retained.release();
         tasks.borrow_mut().clear();
-        outcome
+        outcome.map(|response| Fetched { status: response.status, body: response.body })
     }))
 }
 
@@ -806,7 +900,7 @@ pub fn fetch_prepared_cancelled(
         let cdp = Cdp::disabled();
         let progress = body_seen.as_ref();
         let fetch = async {
-            match fetch_prepared_events(&egress, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress })).await {
+            match fetch_prepared_events(&egress, &retained, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress })).await {
                 Ok(_) => "complete",
                 Err(_) => "failed",
             }
@@ -829,15 +923,16 @@ pub fn fetch_prepared_cancelled(
 
 async fn fetch_prepared_events(
     egress: &SocksConnector<TrackedRelay>,
+    retained: &RetainedConnections,
     relay: SocketAddr,
     request: &PreparedRequest,
     log: &NetLog,
     cdp: &Cdp,
     spawn: &dyn Fn(Pin<Box<dyn Future<Output = ()>>>),
     signal: Option<ChunkSignal<'_>>,
-) -> Result<Fetched, SendError> {
+) -> Result<NetworkResponse, SendError> {
     netlog::proxy_resolution(log, relay);
-    let mut first = match connect_once(egress, relay, request.destination(), log).await {
+    let mut first = match connect_once(egress, retained, relay, request.destination(), log).await {
         Ok(connected) => Some(connected),
         Err(error) => {
             cdp.loading_failed(&cdp::error_text(error.net_error().code()), false);
@@ -849,7 +944,7 @@ async fn fetch_prepared_events(
         async move {
             match first {
                 Some(connected) => Ok(connected),
-                None => connect_once(egress, relay, destination, log).await,
+                None => connect_once(egress, retained, relay, destination, log).await,
             }
         }
     };
@@ -894,7 +989,8 @@ async fn fetch_prepared_events(
         }
     }
     cdp.loading_finished(cdp::encoded_data_length(&response.headers, body.len()));
-    Ok(Fetched { status, body })
+    let headers = response.headers.header_lines().into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+    Ok(NetworkResponse { status, headers, body })
 }
 
 pub fn endpoint() -> Endpoint {
