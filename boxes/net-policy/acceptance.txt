@@ -1,17 +1,17 @@
 version 2
 box net-policy
-revision 30b669569151f5cf0298a1f71553afc398338e8e
+revision 587d27b12516b5e1ed38ffe23b246de3e83e2881
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:ef5e7f27c33cfcc4d4a9844b510ad4328800cbc55dd8cd4262020545fceab788
 corpus sha256:4f7286f6719ba4688cb178215451bcc00fb88eb04156174e753b7f78eeab492c seen 1149 holdout 570
 oracle .work/tmp/net-policy/oracle sha256:0c43897c4a83b84138383f2435fa82656c173b6ceaf5ddc8f23f23236563bc54
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/net-policy sha256:98a9a6cdc9d46d0fb2096522f90ecebd1ef42ed54a708ea33f17fa2f77341fc5
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/net-policy sha256:2469bf2d04838578f0ace3cde05cf9874736a8de01f0e5a8045101cad3c3a912
 dependencies cargo-lock sha256:e0f7edcee5b6921bcd02427106ac05d1f00d423c01c6eb92f59783ba431f2469 tree sha256:67f7ecf1ea69a5aff96809692c1892cf84c3c90d4168d25c2844af500240ebd2
 run seen exit 0 items 1149 1149
 run holdout exit 0 items 570 570
-run fuzz exit 0 seed 1796096607937667995 requested 20000 completed 20000
+run fuzz exit 0 seed 1796096929923701102 requested 20000 completed 20000
 level source-harness met
 level frozen-browser pending: CDP and the frozen browser expose no content-settings or cookie-policy decision surface; Network.getAllCookies and Storage.getCookies report jar contents, not GetCookieSetting or the third-party allow mechanism
 level integration pending: make closure has not run
