@@ -1,19 +1,20 @@
-version 1
+version 2
 box devtools-endpoint
-revision 35f8f1b9583650fddb136dd27f8d192b0599e75f
+revision 8fcde4519fb188b42c9f8accfdedd96f7d60c6a0
 arch x86_64
+target x86_64-unknown-linux-musl
 spec sha256:8204c124872782c012f34db51c86f60cb8dc08c5c2f96d16187a1ffbd6f11e4d
 corpus sha256:776b9657cf66883ae67ddf37b8412949505721d3e715d869eb4774a2c32ddf35 seen 98 holdout 48
-oracle .work/tmp/target/x86_64-unknown-linux-musl/debug/devtools-endpoint-oracle sha256:84cc4e22faf98954274411b80a6a2bc66f3b58b45e6abf8e299db0aabfa86fc4
-oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-8b03e6847e16
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/devtools-endpoint sha256:3e927d3a166f5541d90064510351fafd93aeaa945407d15a749850fd22e415a5
-dependencies cargo-lock sha256:3cc50ce8eea0555bb45a914eb79044cbc8e1e0fb9731ac61c62ab0a56acd8e89 tree sha256:d96a22bea5f32f314f8f034b879a2cf543b6e615b42a52c530d0d36a203d788c
-snapshot vendor/smolith tree b39d9c755f401cc55043f001fcace6f71405a393
+oracle .work/tmp/target/x86_64-unknown-linux-musl/debug/devtools-endpoint-oracle sha256:9f7fe8e93d95a9c06c01a28b38d367c49c1290d78e509f0c8ea069bc8d78bb97
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/devtools-endpoint sha256:00ce68ac086dc3afb7cd47066e48453672e1f4ffae24e8ba668f681de3ec1b75
+dependencies cargo-lock sha256:6cb0a394c189d452e025bdf3a2b2e935601bc23bea0438d1926882041689f5ad tree sha256:d96a22bea5f32f314f8f034b879a2cf543b6e615b42a52c530d0d36a203d788c
+snapshot vendor/smolith tree 2b49e20bee123443a608f56e84a2f5148635aa4a
 snapshot vendor/zlib-rs tree 8d7f4e37f1731a5863d449f6f2a90acd4c6d890c
 run seen exit 0 items 98 98
 run holdout exit 0 items 48 48
-run fuzz exit 0 seed 1795741149827840888 requested 20000 completed 20000
+run fuzz exit 0 seed 1796112415799964616 requested 20000 completed 20000
 run improvement boxes/devtools-endpoint/improvement exit 0
 level source-harness met
 level frozen-browser not applicable: the oracle is the frozen browser itself, driven through oracle/harness/devtools-endpoint/daemon.py, so every golden is a frozen-browser observation
-level integration pending: arm64 evidence (captures: the frozen arm64 CDP trace (oracle/frozen/cdp/) exercises the same endpoint) and make closure have not run
+level integration pending: make closure has not run
