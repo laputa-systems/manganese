@@ -263,6 +263,12 @@ The assembly matches both request heads and sends the captured body through veri
 A controlled peer separately withholds H2 stream and connection capacity until it sends
 WINDOW_UPDATE, then checks the full payload and END_STREAM on DATA.
 
+`make https-same-origin-form` clicks a form submit button in a verified HTTPS document.
+The assembly matches the HTTP/1 head and the ordered HTTP/2 fields, including Origin, Referer,
+and fetch metadata for the activated same-origin submission. Chromium reuses the bootstrap
+connection, so its HPACK block depends on that connection's history. The comparison uses the
+decoded fields on the assembly's fresh connection.
+
 `make https-h2-stream-upload` pins the frozen browser's lengthless streaming POST.
 The verified H2 assembly sends the body as flow control permits and ends the request on DATA.
 The reader is consumed once. When the tunnel negotiates no ALPN, the assembly reports

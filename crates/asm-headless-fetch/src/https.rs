@@ -791,9 +791,34 @@ impl HttpsDialError {
 pub enum FetchError {
     Http1(SendError<HttpsDialError>),
     Http2(h2_client::Error),
+    /// The form could not be prepared for either protocol.
+    InvalidForm(InvalidForm),
     /// A failure while starting or sending a streaming request.
     StreamedUpload(StreamingUploadFailure),
 }
+
+/// A form request rejected before opening a tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidForm {
+    /// The destination needs a canonical HTTPS URL.
+    Target,
+    /// The source needs a valid URL with the same origin as the destination.
+    Source,
+    /// The supplied Content-Type is not a valid field value.
+    ContentType,
+}
+
+impl std::fmt::Display for InvalidForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Target => f.write_str("a form destination requires a canonical HTTPS URL"),
+            Self::Source => f.write_str("the form source must have the same HTTPS origin as the destination"),
+            Self::ContentType => f.write_str("the form Content-Type is not a valid header value"),
+        }
+    }
+}
+
+impl std::error::Error for InvalidForm {}
 
 /// A streamed request could not negotiate H2 or deliver its body.
 #[derive(Debug)]
@@ -839,6 +864,7 @@ impl std::fmt::Display for FetchError {
             FetchError::Http1(SendError::Net(error)) => write!(f, "the HTTP/1 fetch failed with {error}"),
             FetchError::Http1(SendError::Transport(error)) => write!(f, "the HTTP/1 transport failed: {error}"),
             FetchError::Http2(error) => write!(f, "the HTTP/2 fetch failed: {error}"),
+            FetchError::InvalidForm(error) => error.fmt(f),
             FetchError::StreamedUpload(error) => error.fmt(f),
         }
     }
@@ -849,6 +875,7 @@ impl std::error::Error for FetchError {
         match self {
             FetchError::Http1(_) => None,
             FetchError::Http2(error) => Some(error),
+            FetchError::InvalidForm(error) => Some(error),
             FetchError::StreamedUpload(error) => Some(error),
         }
     }
@@ -862,6 +889,7 @@ impl FetchError {
             FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
             FetchError::Http1(SendError::Transport(_)) => None,
             FetchError::Http2(error) => h2_net_error(error),
+            FetchError::InvalidForm(_) => None,
             FetchError::StreamedUpload(StreamingUploadFailure::Alpn) => Some(crate::cdp::ERR_ALPN_NEGOTIATION_FAILED),
             FetchError::StreamedUpload(StreamingUploadFailure::InvalidTarget | StreamingUploadFailure::ContentLength | StreamingUploadFailure::Read(_)) => None,
             FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Stream(error))) => h2_net_error(error),
@@ -1021,6 +1049,9 @@ fn h2_navigation_builder(info: &http1::request::RequestInfo, prepared: &http1::c
     for (name, value) in &info.caller_headers {
         request = request.header(name.as_slice(), value.as_slice());
     }
+    if let Some(referrer) = &info.referrer {
+        request = request.header("referer", referrer);
+    }
     request
         .header("accept-encoding", prepared.header(b"Accept-Encoding").expect("the request advertises encodings"))
         .header("accept-language", &info.accept_language[..])
@@ -1072,24 +1103,37 @@ pub fn https_navigate_through_traced(
     https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation)
 }
 
-/// The URL, media type, and buffered body for a fixed-length HTTPS POST.
+/// The source of a fixed-length form navigation.
+#[derive(Clone, Copy, Debug)]
+pub enum FormSource<'a> {
+    /// A form submitted from an opaque document without user activation.
+    Opaque,
+    /// A user-activated form submitted from a same-origin HTTPS document.
+    SameOriginActivated {
+        /// The canonical URL of the source document.
+        document_url: &'a str,
+    },
+}
+
+/// The URL, source, media type, and buffered body for a fixed-length HTTPS POST.
 pub struct HttpsPost<'a> {
     /// A canonical HTTPS URL.
     pub url: &'a str,
+    /// The document and activation that initiated the form submission.
+    pub source: FormSource<'a>,
     /// The value to send in Content-Type.
     pub content_type: &'a str,
     /// The request body bytes.
     pub body: &'a [u8],
 }
 
-/// Sends a fixed-length form POST from an opaque origin through SOCKS and verified TLS,
+/// Sends a fixed-length form POST through SOCKS and verified TLS,
 /// using the protocol selected by ALPN.
 ///
 /// The client can replay the buffered upload when the peer explicitly rejects
 /// the H2 attempt before response headers.
 ///
-/// # Panics
-/// If the URL or content type cannot form a valid request.
+/// Invalid destinations, sources and media type field values fail before any tunnel is opened.
 pub fn https_post_through_traced(
     relay: SocketAddr,
     counter: Arc<ConnectionCounter>,
@@ -1098,7 +1142,19 @@ pub fn https_post_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
+    if !post.url.parse::<http::Uri>().is_ok_and(|uri| uri.scheme_str() == Some("https") && uri.host().is_some())
+        || RequestUrl::parse(post.url).is_err()
+    {
+        return invalid_form(InvalidForm::Target);
+    }
+    if http::HeaderValue::from_str(post.content_type).is_err() {
+        return invalid_form(InvalidForm::ContentType);
+    }
     https_request_through(relay, counter, post.url, tls, log, cdp, HttpsRequest::Post(post))
+}
+
+fn invalid_form(error: InvalidForm) -> HttpsFetch {
+    HttpsFetch { outcome: Err(FetchError::InvalidForm(error)), negotiated: None }
 }
 
 /// An HTTPS Fetch request head and a reader for a body with no fixed length.
@@ -1165,18 +1221,37 @@ fn https_request_through(
     let executor = smol::LocalExecutor::new();
     let mut info = crate::navigation_request_info(url);
     if let HttpsRequest::Post(post) = &kind {
-        assert!(info.url.is_cryptographic(), "a fixed-length HTTPS POST requires an HTTPS URL");
         info.method = b"POST".to_vec();
         info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
         info.cache_load = http1::request::CacheLoad::ValidateCache;
+        let (origin, site, activated) = match post.source {
+            FormSource::Opaque => ("null".to_owned(), b"cross-site".as_slice(), false),
+            FormSource::SameOriginActivated { document_url } => {
+                let Ok(source) = RequestUrl::parse(document_url) else {
+                    return invalid_form(InvalidForm::Source);
+                };
+                if source.scheme() != info.url.scheme() || source.host_and_optional_port() != info.url.host_and_optional_port() {
+                    return invalid_form(InvalidForm::Source);
+                }
+                let origin = format!("https://{}", source.host_and_optional_port());
+                let referrer = format!("{origin}{}", source.path_for_request());
+                if referrer.parse::<http::Uri>().is_err() {
+                    return invalid_form(InvalidForm::Source);
+                }
+                info.referrer = Some(referrer);
+                (origin, b"same-origin".as_slice(), true)
+            }
+        };
         let headers = &mut info.caller_headers;
         let user_agent = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case(b"User-Agent")).expect("navigation has a user agent");
         headers.insert(user_agent, (b"Content-Type".to_vec(), post.content_type.as_bytes().to_vec()));
         let accept = headers.iter().position(|(name, _)| name.eq_ignore_ascii_case(b"Accept")).expect("navigation has an accept header");
-        headers.insert(accept, (b"Origin".to_vec(), b"null".to_vec()));
-        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"Sec-Fetch-User"));
-        let site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
-        site.1 = b"cross-site".to_vec();
+        headers.insert(accept, (b"Origin".to_vec(), origin.into_bytes()));
+        if !activated {
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"Sec-Fetch-User"));
+        }
+        let fetch_site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
+        fetch_site.1 = site.to_vec();
     }
     let request = http1::client::PreparedRequest::new(&info).expect("the request builds");
     let retained = RetainedConnections::default();

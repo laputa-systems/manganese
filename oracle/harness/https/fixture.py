@@ -164,6 +164,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
                    'force': item.get('force'), 'failure': item.get('failure'), 'h2_end': item.get('h2_end'),
                    'h2_response': item.get('h2_response'), 'h2_after_headers': item.get('h2_after_headers'),
                    'post_value': item.get('post_value'),
+                   'same_origin_form': item.get('same_origin_form', False),
                    'h2_refusals': item.get('h2_refusals', 0), 'h2_goaways': item.get('h2_goaways', 0),
                    'stream_chunks': item.get('stream_chunks'),
                    'chain': f"{item['name']}.chain.pem", 'key': f"{item['name']}.key.pem"} for item in cases],

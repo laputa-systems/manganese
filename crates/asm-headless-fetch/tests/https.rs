@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
     Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
-    Cdp, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_streamed_request_through_traced, spawn_relay, Versions,
+    Cdp, FormSource, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_streamed_request_through_traced, spawn_relay, Versions,
 };
 use h2::decode_headers;
 use http1::client::SendError;
@@ -179,7 +179,7 @@ fn a_verified_h2_post_sends_the_frozen_browser_upload() {
     let fetched = https_post_through_traced(
         relay.address(),
         relay.counter().clone(),
-        HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+        HttpsPost { url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
         &fixture_tls(),
         &log,
         &cdp,
@@ -224,7 +224,7 @@ fn a_verified_http1_post_sends_the_same_fixed_length_body() {
         let fetched = https_post_through_traced(
             relay.address(),
             relay.counter().clone(),
-            HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+            HttpsPost { url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
             &fixture_tls(),
             &NetLog::disabled(),
             &Cdp::disabled(),
@@ -245,6 +245,70 @@ fn a_verified_http1_post_sends_the_same_fixed_length_body() {
         assert!(uploaded.as_bytes() == body, "the origin captured the uploaded bytes verbatim");
         assert_eq!(relay.counter().active(), 0);
     }
+}
+
+#[test]
+fn a_user_activated_same_origin_form_sends_the_browser_headers() {
+    let body = include_bytes!("../data/wire/browser-h2-post.body");
+    for h2 in [false, true] {
+        let mut origin = if h2 {
+            HttpsOrigin::new(OriginScript::H2ReadUpload(b"posted".to_vec()))
+        } else {
+            serving(b"posted", Closing::CloseNotify)
+        };
+        if h2 {
+            origin.alpn = vec![b"h2".to_vec()];
+        }
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let fetched = https_post_through_traced(
+            relay.address(), relay.counter().clone(),
+            HttpsPost {
+                url: asm_headless_fetch::HTTPS_URL,
+                source: FormSource::SameOriginActivated { document_url: "https://verified.https.test/witness?bootstrap#fragment" },
+                content_type: "application/x-www-form-urlencoded", body,
+            },
+            &fixture_tls(), &NetLog::disabled(), &Cdp::disabled(),
+        );
+        relay.stop_and_join();
+        assert_eq!(fetched.outcome.expect("the form submission completes"), b"posted");
+        let observed = relay.observations();
+        if h2 {
+            assert_eq!(fetched.negotiated, Some(Some(NextProto::Http2)));
+            assert_eq!(*observed.h2.request_bodies.lock().expect("request bodies lock"), [body.to_vec()]);
+            let headers = observed.h2.headers.lock().expect("headers lock");
+            let headers = headers.as_ref().expect("the form sent H2 HEADERS");
+            let fields = decode_headers(&headers.payload, headers.flags).expect("the form HEADERS decode");
+            let actual: Vec<String> = fields.iter().map(|(name, value)| format!("{name}: {value}")).collect();
+            let expected: Vec<&str> = include_str!("../data/wire/browser-h2-same-origin-form.headers").lines().collect();
+            assert_eq!(actual, expected, "the H2 form fields and wire order");
+        } else {
+            assert_eq!(fetched.negotiated, Some(Some(NextProto::Http11)));
+            let request = observed.request.lock().expect("request lock");
+            let (head, uploaded) = request.split_once("\r\n\r\n").expect("the origin read the request");
+            let oracle = include_str!("../data/wire/browser-h1-same-origin-form.headers").lines().collect::<Vec<_>>().join("\r\n");
+            assert_eq!(head, oracle, "the H1 form request head");
+            assert_eq!(uploaded.as_bytes(), body);
+        }
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn a_same_origin_form_rejects_a_different_source_origin() {
+    let mut relay = spawn_relay(RelayMode::Https(serving(b"unused", Closing::CloseNotify)));
+    let result = https_post_through_traced(
+        relay.address(), relay.counter().clone(),
+        HttpsPost {
+            url: asm_headless_fetch::HTTPS_URL,
+            source: FormSource::SameOriginActivated { document_url: "https://other.https.test/witness" },
+            content_type: "application/x-www-form-urlencoded", body: b"note=x",
+        },
+        &fixture_tls(), &NetLog::disabled(), &Cdp::disabled(),
+    );
+    relay.stop_and_join();
+    assert!(matches!(result.outcome, Err(FetchError::InvalidForm(asm_headless_fetch::InvalidForm::Source))));
+    assert!(!relay.observations().handshake.load(Ordering::SeqCst));
+    assert_eq!(relay.counter().active(), 0);
 }
 
 #[test]
@@ -278,7 +342,7 @@ fn a_verified_buffered_post_replays_only_after_the_pinned_h2_signals() {
         let cdp = Cdp::enabled();
         let fetched = https_post_through_traced(
             relay.address(), relay.counter().clone(),
-            HttpsPost { url: asm_headless_fetch::HTTPS_URL, content_type: "application/x-www-form-urlencoded", body },
+            HttpsPost { url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
             &fixture_tls(), &NetLog::disabled(), &cdp,
         );
         relay.stop_and_join();

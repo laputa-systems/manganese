@@ -378,6 +378,10 @@ https-h2-transfer:
 https-h2-upload:
 	python3 -B oracle/harness/https/h2_upload.py
 
+.PHONY: https-same-origin-form
+https-same-origin-form:
+	python3 -B oracle/harness/https/same_origin_form.py
+
 .PHONY: https-h2-refused
 https-h2-refused:
 	python3 -B oracle/harness/https/h2_refused.py
