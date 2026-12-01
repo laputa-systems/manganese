@@ -260,14 +260,19 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
         // Push a placeholder byte for the length header
         dst.put_u8(0);
 
-        // Encode with huffman
-        huffman::encode(val, dst);
+        let huffman = huffman::encoded_len(val) < val.len();
+        if huffman {
+            huffman::encode(val, dst);
+        } else {
+            dst.put_slice(val);
+        }
 
-        let huff_len = position(dst) - (idx + 1);
+        let len = position(dst) - (idx + 1);
+        let first_byte = if huffman { 0x80 } else { 0 };
 
-        if encode_int_one_byte(huff_len, 7) {
+        if encode_int_one_byte(len, 7) {
             // Write the string head
-            dst[idx] = 0x80 | huff_len as u8;
+            dst[idx] = first_byte | len as u8;
         } else {
             // Write the head to a placeholder
             const PLACEHOLDER_LEN: usize = 8;
@@ -275,7 +280,7 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
 
             let head_len = {
                 let mut head_dst = &mut buf[..];
-                encode_int(huff_len, 7, 0x80, &mut head_dst);
+                encode_int(len, 7, first_byte, &mut head_dst);
                 PLACEHOLDER_LEN - head_dst.remaining_mut()
             };
 
@@ -283,9 +288,9 @@ fn encode_str(val: &[u8], dst: &mut BytesMut) {
             dst.put_slice(&buf[1..head_len]);
 
             // Shift the header forward
-            for i in 0..huff_len {
-                let src_i = idx + 1 + (huff_len - (i + 1));
-                let dst_i = idx + head_len + (huff_len - (i + 1));
+            for i in 0..len {
+                let src_i = idx + 1 + (len - (i + 1));
+                let dst_i = idx + head_len + (len - (i + 1));
                 dst[dst_i] = dst[src_i];
             }
 
@@ -363,9 +368,8 @@ mod test {
         let res = encode(&mut encoder, vec![method("PATCH")]);
 
         assert_eq!(res[0], 0b01000000 | 2); // Incremental indexing w/ name pulled from table
-        assert_eq!(res[1], 0x80 | 5); // header value w/ huffman coding
-
-        assert_eq!("PATCH", huff_decode(&res[2..7]));
+        assert_eq!(res[1], 5); // literal value, Huffman would not be shorter
+        assert_eq!(&res[2..7], b"PATCH");
         assert_eq!(encoder.table.len(), 1);
 
         let res = encode(&mut encoder, vec![method("PATCH")]);
@@ -387,8 +391,25 @@ mod test {
         // Same name, new value should still use incremental
         let res = encode(&mut encoder, vec![header("content-language", "bar")]);
         assert_eq!(res[0], 0b01000000 | 27); // Indexed name
-        assert_eq!(res[1], 0x80 | 3); // header value w/ huffman coding
-        assert_eq!("bar", huff_decode(&res[2..5]));
+        assert_eq!(res[1], 3); // literal value, Huffman would not be shorter
+        assert_eq!(&res[2..5], b"bar");
+    }
+
+    #[test]
+    fn test_encode_string_uses_huffman_only_when_shorter() {
+        let mut dst = BytesMut::new();
+        encode_str(b"*/*", &mut dst);
+        assert_eq!(&dst[..], &[3, b'*', b'/', b'*']);
+
+        dst.clear();
+        encode_str(b"foo", &mut dst);
+        assert_eq!(dst[0], 0x80 | 2);
+        assert_eq!("foo", huff_decode(&dst[1..3]));
+
+        dst.clear();
+        encode_str(&[0u8; 128], &mut dst);
+        assert_eq!(&dst[..2], &[0x7f, 0x01]);
+        assert_eq!(&dst[2..], &[0u8; 128]);
     }
 
     #[test]
@@ -558,8 +579,8 @@ mod test {
 
         // Encode second one
         let res = encode(&mut encoder, vec![header(name, "two")]);
-        assert_eq!(&[0x40 | 62, 0x80 | 3], &res[0..2]);
-        assert_eq!("two", huff_decode(&res[2..]));
+        assert_eq!(&[0x40 | 62, 3], &res[0..2]);
+        assert_eq!(&res[2..5], b"two");
         assert_eq!(5, res.len());
 
         // Encode the first one again
@@ -585,7 +606,8 @@ mod test {
         // This will evict the first header, while still referencing the header
         // name
         let res = encode(&mut encoder, vec![header("foo", "baz")]);
-        assert_eq!(&[0x40 | 63, 0, 0x80 | 3], &res[..3]);
+        assert_eq!(&[0x40 | 63, 0, 3], &res[..3]);
+        assert_eq!(&res[3..6], b"baz");
         assert_eq!(2, encoder.table.len());
 
         // Try adding the same header again
@@ -605,8 +627,8 @@ mod test {
         let res = encode(&mut encoder, vec![header("foo", "bar")]);
         assert_eq!(&[0, 0x80 | 2], &res[..2]);
         assert_eq!("foo", huff_decode(&res[2..4]));
-        assert_eq!(0x80 | 3, res[4]);
-        assert_eq!("bar", huff_decode(&res[5..8]));
+        assert_eq!(3, res[4]);
+        assert_eq!(&res[5..8], b"bar");
         assert_eq!(0, encoder.table.len());
 
         // Encode a custom value

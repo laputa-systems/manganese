@@ -269,4 +269,5 @@ fn the_h2_request_headers_carry_the_oracle_priority_and_field_order() {
     let names: Vec<&str> = candidate.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, [":method", ":authority", ":scheme", ":path", "user-agent", "accept"], "Chromium's request field order");
     assert_eq!(candidate, oracle, "the request header fields in wire order");
+    assert_eq!(headers.payload, oracle_payload, "the encoded header block");
 }

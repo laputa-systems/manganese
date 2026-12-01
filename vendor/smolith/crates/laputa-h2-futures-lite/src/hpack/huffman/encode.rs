@@ -2,6 +2,12 @@ use crate::hpack::huffman::table::{ENCODE_CODES, ENCODE_CODE_LENGTHS};
 
 use bytes::{BufMut, BytesMut};
 
+/// The number of octets `encode` writes for `src`, including EOS padding.
+pub fn encoded_len(src: &[u8]) -> usize {
+    let bits: usize = src.iter().map(|&byte| ENCODE_CODE_LENGTHS[byte as usize] as usize).sum();
+    bits.div_ceil(8)
+}
+
 pub fn encode(src: &[u8], dst: &mut BytesMut) {
     let mut bits = 0u64;
     let mut bits_len = 0;
