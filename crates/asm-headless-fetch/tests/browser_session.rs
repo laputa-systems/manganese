@@ -1,10 +1,11 @@
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, HttpsOrigin, NavigationService, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
 
 #[test]
 fn the_appliance_client_navigates_http_and_https_through_flattened_sessions() {
@@ -26,15 +27,44 @@ fn the_appliance_client_navigates_http_and_https_through_flattened_sessions() {
             .output().expect("the appliance CDP client runs");
         assert!(output.status.success(), "{url}: {}", String::from_utf8_lossy(&output.stderr));
         let frame = std::str::from_utf8(&output.stdout).expect("the client returned a frame id").trim();
-        let before = Instant::now();
-        let response = loop {
-            if let Some(done) = service.take_completion(frame) { break done.outcome.expect("a completed document"); }
-            assert!(before.elapsed() < Duration::from_secs(5), "{url}: missing completion");
-            std::thread::yield_now();
-        };
+        let response = completed_document(&service, frame);
         assert_eq!(response.body, body, "{url}");
         drop(service);
         relay.stop_and_join();
         assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn the_appliance_workload_document_traverses_its_socks_fixture() {
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/workload_document.py");
+    let mut peer = Command::new("python3").arg("-B").arg(probe)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the workload fixture starts");
+    let mut output = BufReader::new(peer.stdout.take().unwrap());
+    let mut address = String::new();
+    output.read_line(&mut address).unwrap();
+    let counter = Arc::new(ConnectionCounter::default());
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), address.trim().parse().unwrap(),
+        Arc::clone(&counter), fixture_tls).unwrap();
+    writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
+    let mut frame = String::new();
+    output.read_line(&mut frame).unwrap();
+    let mut expected = Vec::new();
+    output.read_to_end(&mut expected).unwrap();
+    assert!(peer.wait().unwrap().success(), "the contract client must receive the fixture document");
+    let response = completed_document(&service, frame.trim());
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, expected);
+    drop(service);
+    assert_eq!(counter.active(), 0);
+}
+
+
+fn completed_document(service: &NavigationService, frame: &str) -> NetworkResponse {
+    let before = Instant::now();
+    loop {
+        if let Some(done) = service.take_completion(frame) { return done.outcome.expect("a completed document"); }
+        assert!(before.elapsed() < Duration::from_secs(5), "{frame}: missing completion");
+        std::thread::yield_now();
     }
 }

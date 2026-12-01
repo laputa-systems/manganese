@@ -71,6 +71,8 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 class Socks(socketserver.BaseRequestHandler):
+    http_address = ('127.0.0.1', 18080)
+
     def exact(self, size):
         data = b''
         while len(data) < size:
@@ -108,7 +110,7 @@ class Socks(socketserver.BaseRequestHandler):
             if version != 5 or command != 1 or kind != 3 or not (plain or secure):
                 self.request.sendall(b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00')
                 return
-            with socket.create_connection(('127.0.0.1', 18443 if secure else 18080), timeout=5) as upstream:
+            with socket.create_connection(('127.0.0.1', 18443) if secure else self.http_address, timeout=5) as upstream:
                 self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
                 self.request.settimeout(None)
                 upstream.settimeout(None)
@@ -124,12 +126,13 @@ class Socks(socketserver.BaseRequestHandler):
         except (OSError, ConnectionError, ValueError):
             return
 
-http = Server(('127.0.0.1', 18080), HTTP)
-threading.Thread(target=http.serve_forever, daemon=True).start()
-if (LOG.parent / 'tls-cert.pem').is_file():
-    secure_http = Server(('127.0.0.1', 18443), HTTP)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(LOG.parent / 'tls-cert.pem', LOG.parent / 'tls-key.pem')
-    secure_http.socket = context.wrap_socket(secure_http.socket, server_side=True)
-    threading.Thread(target=secure_http.serve_forever, daemon=True).start()
-Server(('127.0.0.1', 1080), Socks).serve_forever()
+if __name__ == '__main__':
+    http = Server(('127.0.0.1', 18080), HTTP)
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    if (LOG.parent / 'tls-cert.pem').is_file():
+        secure_http = Server(('127.0.0.1', 18443), HTTP)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(LOG.parent / 'tls-cert.pem', LOG.parent / 'tls-key.pem')
+        secure_http.socket = context.wrap_socket(secure_http.socket, server_side=True)
+        threading.Thread(target=secure_http.serve_forever, daemon=True).start()
+    Server(('127.0.0.1', 1080), Socks).serve_forever()
