@@ -48,6 +48,7 @@ struct PreparedStatement {
     reads_table: bool,
     last_result: Option<i32>,
     final_error: i32,
+    raze_invalidated: bool,
 }
 
 enum Connection {
@@ -181,14 +182,6 @@ impl Database {
         self.last_step_error = 0;
     }
 
-    pub fn consume_statement_errors(&mut self, code: i32) {
-        for statement in self.statements.values_mut() {
-            if statement.final_error == code {
-                statement.final_error = 0;
-            }
-        }
-    }
-
     pub fn final_error(&self, id: StatementId) -> i32 {
         self.statements.get(&id).map_or(0, |statement| statement.final_error)
     }
@@ -201,6 +194,15 @@ impl Database {
         self.statements
             .get(&id)
             .filter(|statement| statement.engine.is_some())
+            .and_then(|statement| statement.last_result)
+    }
+
+    /// The error a replaced statement leaves on the connection, or `None` when
+    /// a raze invalidated the statement first.
+    pub fn replacement_error(&self, id: StatementId) -> Option<i32> {
+        self.statements
+            .get(&id)
+            .filter(|statement| statement.engine.is_some() && !statement.raze_invalidated)
             .and_then(|statement| statement.last_result)
     }
 
@@ -477,7 +479,7 @@ impl Database {
                 Ok(None) | Err(_) => None,
             }
         };
-        self.statements.insert(id, PreparedStatement { engine, ran: false, halted: false, rc: 0, rollback_aborted: false, reads_table: reads_table(sql), last_result: None, final_error: 0 });
+        self.statements.insert(id, PreparedStatement { engine, ran: false, halted: false, rc: 0, rollback_aborted: false, reads_table: reads_table(sql), last_result: None, final_error: 0, raze_invalidated: false });
         id
     }
 
@@ -728,7 +730,13 @@ impl Database {
                 return false;
             }
         }
-        self.execute("PRAGMA user_version=0") && self.execute("PRAGMA application_id=0")
+        let razed = self.execute("PRAGMA user_version=0") && self.execute("PRAGMA application_id=0");
+        if razed {
+            for statement in self.statements.values_mut() {
+                statement.raze_invalidated = true;
+            }
+        }
+        razed
     }
 
     pub fn raze_and_poison(&mut self) -> bool {
