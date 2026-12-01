@@ -226,7 +226,8 @@ def h2_frame(kind, flags, stream, payload):
     return len(payload).to_bytes(3, 'big') + bytes([kind, flags]) + struct.pack('>I', stream) + payload
 
 
-def h2_exchange(channel, name):
+def h2_exchange(channel, case):
+    name = case['name']
     data = bytearray()
 
     def fill(length):
@@ -283,6 +284,13 @@ def h2_exchange(channel, name):
         if kind == 4 and not flags & 1:
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
+            if case['h2_end'] == 'eof':
+                channel.request.shutdown(socket.SHUT_WR)
+                return
+            if case['h2_end'] == 'cancel':
+                channel.send(h2_frame(3, 0, stream, struct.pack('>I', 8)))
+                channel.request.shutdown(socket.SHUT_WR)
+                return
             body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
             content_length = str(len(body)).encode('ascii')
             block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
@@ -397,7 +405,7 @@ class Socks(socketserver.BaseRequestHandler):
                 with LOCK:
                     HANDSHAKES[case['name']].append('handshake completed')
                 try:
-                    h2_exchange(channel, case['name'])
+                    h2_exchange(channel, case)
                 except Exception as error:
                     with LOCK:
                         if case['name'] not in H2FRAMES:

@@ -319,8 +319,8 @@ impl State {
             ref state => {
                 tracing::trace!("recv_eof; state={:?}", state);
                 let error = io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "stream closed because of a broken pipe",
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed the HTTP/2 stream",
                 )
                 .into();
                 self.inner = Closed(if recv_end_stream {

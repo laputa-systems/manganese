@@ -116,6 +116,10 @@ pub enum OriginScript {
     H2Respond { body: Vec<u8>, closing: Closing },
     /// Ends the response stream and keeps the origin socket open for the client's shutdown.
     H2Idle(Vec<u8>),
+    /// Resets the request stream before sending response headers.
+    H2Reset { code: u32 },
+    /// Closes the transport before sending response headers.
+    H2Eof,
     H2Stall { body: Vec<u8>, request_seen: AsyncSender<()>, release: SyncReceiver<()>, observed: AsyncSender<()> },
 }
 
@@ -516,7 +520,8 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         server.input.read(&mut bytes).expect("the ClientHello fits the input buffer");
     }
     match &origin.script {
-        OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. } => {
+        OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -551,7 +556,8 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
             let _ = observed.try_send(());
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
-        OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
+        OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -589,6 +595,20 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     let mut wire = Vec::new();
     wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, 0, 0, &[]));
     wire.extend_from_slice(&h2_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, &[]));
+    let fails_before_headers = match origin.script {
+        OriginScript::H2Reset { code } => {
+            wire.extend_from_slice(&h2_frame(H2_FRAME_RESET, 0, stream, &code.to_be_bytes()));
+            true
+        }
+        OriginScript::H2Eof => true,
+        _ => false,
+    };
+    if fails_before_headers {
+        server.write(&wire).expect("the HTTP/2 origin sends its final frames");
+        server.stream.shutdown(std::net::Shutdown::Write).expect("the HTTP/2 origin half-closes");
+        server.observe_client_frames(observations);
+        return;
+    }
     let mut headers = Vec::new();
     hpack_status_ok(&mut headers);
     hpack_header(&mut headers, 31, b"text/plain");
@@ -662,7 +682,7 @@ impl HttpsDialError {
             HttpsDialError::Connect(error) => Some(error.net_error().code()),
             HttpsDialError::Tls(TlsFailure::Transport(error)) => Some(socks_egress::NetError::from_io(error).code()),
             HttpsDialError::Tls(failure) => failure.net_error(),
-            HttpsDialError::Http2(error) => error.transport().map(|error| socks_egress::NetError::from_io(error).code()),
+            HttpsDialError::Http2(error) => h2_net_error(error),
             HttpsDialError::ProtocolChanged => None,
         }
     }
@@ -696,13 +716,33 @@ impl std::error::Error for FetchError {
 }
 
 impl FetchError {
+    /// Returns the Chromium net error for failures with a known mapping.
     pub fn net_error(&self) -> Option<i32> {
         match self {
             FetchError::Http1(SendError::Connect(error)) => error.net_error(),
             FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
             FetchError::Http1(SendError::Transport(_)) => None,
-            FetchError::Http2(_) => None,
+            FetchError::Http2(error) => h2_net_error(error),
         }
+    }
+}
+
+fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
+    const NO_ERROR: u32 = 0;
+    const REFUSED_STREAM: u32 = 7;
+    const HTTP_1_1_REQUIRED: u32 = 13;
+
+    if let Some(transport) = error.transport() {
+        return Some(match transport.kind() {
+            io::ErrorKind::UnexpectedEof => http1::net_error::NetError::ConnectionClosed.code() as i32,
+            _ => socks_egress::NetError::from_io(transport).code(),
+        });
+    }
+
+    match (error.kind(), error.reason()) {
+        (h2_client::ErrorKind::StreamReset, Some(NO_ERROR | REFUSED_STREAM | HTTP_1_1_REQUIRED)) => None,
+        (h2_client::ErrorKind::StreamReset, Some(_)) => Some(crate::cdp::ERR_HTTP2_PROTOCOL_ERROR),
+        _ => None,
     }
 }
 
@@ -849,11 +889,6 @@ pub fn https_fetch_through_logged(relay: SocketAddr, counter: Arc<ConnectionCoun
 }
 
 fn fetch_error_text(error: &FetchError) -> String {
-    if let FetchError::Http2(error) = error
-        && let Some(transport) = error.transport()
-    {
-        return crate::cdp::error_text(socks_egress::NetError::from_io(transport).code());
-    }
     crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED))
 }
 
