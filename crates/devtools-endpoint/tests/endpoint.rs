@@ -301,6 +301,25 @@ fn page_navigation_uses_a_bounded_correlated_mailbox() {
 }
 
 #[test]
+fn a_navigation_cannot_recreate_a_closed_target() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).expect("the endpoint starts");
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    page.write_all(&masked_text(br#"{"id":17,"method":"Page.navigate","params":{"url":"https://example.test/path"}}"#)).unwrap();
+    let command = smol::block_on(receiver.recv()).expect("the navigation request");
+    let close = format!(r#"{{"id":18,"method":"Target.closeTarget","params":{{"targetId":"{}"}}}}"#, launch::PAGE_ID);
+    browser.write_all(&masked_text(close.as_bytes())).unwrap();
+    assert_eq!(read_frame(&mut browser).unwrap().1, br#"{"id":18,"result":{"success":true}}"#);
+    assert!(!command.commit());
+    browser.write_all(&masked_text(br#"{"id":19,"method":"Target.getTargets"}"#)).unwrap();
+    let targets = String::from_utf8(read_frame(&mut browser).unwrap().1).unwrap();
+    assert!(!targets.contains(&format!("\"targetId\":\"{}\"", launch::PAGE_ID)), "{targets}");
+    assert!(!targets.contains("https://example.test/path"));
+}
+
+#[test]
 fn navigation_requests_are_correlated_and_abandoned_work_is_answered() {
     let mut config = launch::config();
     config.protocol = ProtocolSource::Bytes(FIXTURE.to_vec());

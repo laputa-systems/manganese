@@ -17,7 +17,7 @@ use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, Network
 
 enum FirstNavigationResult {
     TargetClosed,
-    Head(i32),
+    Head(crate::cdp::ResponseHead),
     Finished(Result<NetworkResponse, FetchError>),
 }
 
@@ -208,17 +208,19 @@ async fn navigate(
             async { FirstNavigationResult::Finished(request.as_mut().await) })).await;
     let result = match first {
         FirstNavigationResult::TargetClosed => { let _ = wake.try_send(()); return; }
-        FirstNavigationResult::Head(_status) => {
-            command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: None, is_download: false });
+        FirstNavigationResult::Head(head) => {
+            if !reply_to_head(command, &frame_id, &loader_id, head) { let _ = wake.try_send(()); return; }
             let result = smol::future::or(async { target_closed.wait_closed().await; None }, async { Some(request.await) }).await;
             let Some(result) = result else { let _ = wake.try_send(()); return; };
             result
         }
         FirstNavigationResult::Finished(result) => {
-            let error_text = if head_rx.try_recv().is_ok() { None } else {
-                result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)))
-            };
-            command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
+            if let Ok(head) = head_rx.try_recv() {
+                if !reply_to_head(command, &frame_id, &loader_id, head) { let _ = wake.try_send(()); return; }
+            } else {
+                let error_text = result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)));
+                command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
+            }
             result
         }
     };
@@ -226,4 +228,16 @@ async fn navigate(
         completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,
     });
     let _ = wake.try_send(());
+}
+
+fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, head: crate::cdp::ResponseHead) -> bool {
+    let aborted = head.is_attachment || head.status == 204 || head.status == 205;
+    if !aborted && ((200..300).contains(&head.status) || (400..600).contains(&head.status)) && !command.commit() {
+        return false;
+    }
+    command.respond(NavigationResult {
+        frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),
+        error_text: aborted.then(|| crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: head.is_attachment,
+    });
+    true
 }

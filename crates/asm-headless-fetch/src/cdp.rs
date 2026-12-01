@@ -38,12 +38,18 @@ impl std::fmt::Debug for NavigationEvents {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ResponseHead {
+    pub status: i32,
+    pub is_attachment: bool,
+}
+
 /// Records the CDP `Network` events one request produces.
 #[derive(Debug)]
 pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
-    response_head: Option<smol::channel::Sender<i32>>,
+    response_head: Option<smol::channel::Sender<ResponseHead>>,
     navigation: Option<NavigationEvents>,
 }
 
@@ -62,11 +68,12 @@ impl Cdp {
         Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None, navigation: None }
     }
 
-    pub(crate) fn with_response_head(response_head: smol::channel::Sender<i32>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_response_head(response_head: smol::channel::Sender<ResponseHead>) -> Self {
         Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: None }
     }
 
-    pub(crate) fn with_navigation(response_head: smol::channel::Sender<i32>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
+    pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
         Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish) }) }
     }
 
@@ -151,9 +158,6 @@ impl Cdp {
         let mut state = self.state.borrow_mut();
         let line = render(&state, "Network.responseReceived", &extra);
         state.events.push(line);
-        if let Some(head) = &self.response_head {
-            head.try_send(status).expect("the response head has a waiting receiver");
-        }
     }
 
     pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) {
@@ -167,6 +171,13 @@ impl Cdp {
             ));
         }
         self.response_received(status, mime_type, protocol, from_disk_cache);
+        if let Some(head) = &self.response_head {
+            let is_attachment = headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case(b"content-disposition")
+                    && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
+            });
+            head.try_send(ResponseHead { status, is_attachment }).expect("the response head has a waiting receiver");
+        }
     }
 
     pub fn loading_finished(&self, encoded_data_length: usize) {
@@ -334,7 +345,7 @@ mod tests {
         let cdp = super::Cdp::with_navigation(head, "frame".into(), "loader".into(), move |event| sink.borrow_mut().push(event.to_owned()));
         cdp.navigation_request_will_be_sent("GET", "https://example.test/a", &[(b"User-Agent".as_slice(), b"test".as_slice())], None);
         cdp.response_received_head(201, "text/plain", "http/1.1", false, "Created", &[(b"Content-Type".as_slice(), b"text/plain".as_slice()), (b"X-Test".as_slice(), b"one".as_slice())]);
-        assert_eq!(received.try_recv().unwrap(), 201);
+        assert_eq!(received.try_recv().unwrap().status, 201);
         cdp.loading_finished(46);
         let events = events.borrow();
         assert_eq!(events.len(), 3);

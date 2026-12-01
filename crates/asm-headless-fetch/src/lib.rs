@@ -816,7 +816,7 @@ mod http_navigation_test {
             async { let _ = http_navigate_cancellable(relay.address(), relay.counter().clone(), "http://forms.test/workload", deadline, &log, &cdp).await; None },
             async { smol::future::or(async { head_rx.recv().await.ok() }, async { smol::Timer::after(Duration::from_secs(5)).await; None }).await },
         ));
-        assert_eq!(head, Some(200));
+        assert_eq!(head.map(|head| head.status), Some(200));
         assert!(smol::block_on(seen.recv()).is_ok());
         let _ = release.try_send(());
         assert!(smol::block_on(closed.recv()).is_ok());
