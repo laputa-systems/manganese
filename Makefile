@@ -350,6 +350,10 @@ https-netlog-failures:
 https-network:
 	python3 -B oracle/harness/https/network.py
 
+.PHONY: https-h2-navigation
+https-h2-navigation:
+	python3 -B oracle/harness/https/h2_navigation.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use asm_headless_fetch::{
     Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, Phase, Presented, RelayMode, cancel_https_traced, fetch_through_traced, fixture_tls,
-    https_fetch_through_traced, spawn_relay,
+    https_fetch_through_traced, https_navigate_through_traced, spawn_relay,
 };
 
 const CAPTURE: &str = include_str!("../data/cdp/browser-https.json");
@@ -22,7 +22,7 @@ fn the_pinned_https_navigation_publishes_the_frozen_browser_events() {
     let origin = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
     let mut relay = spawn_relay(RelayMode::Https(origin));
     let cdp = Cdp::enabled();
-    let fetched = https_fetch_through_traced(
+    let fetched = https_navigate_through_traced(
         relay.address(),
         Arc::clone(relay.counter()),
         "https://verified.https.test/",

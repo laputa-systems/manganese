@@ -430,7 +430,8 @@ try:
     for case in CONFIG['cases']:
         page = client.page()
         client.send('Network.enable', session=page)
-        client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
+        if CONFIG['bypass_cache']:
+            client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(client, page, f"https://{case['host']}{case['path']}", events)}
         if events is not None:

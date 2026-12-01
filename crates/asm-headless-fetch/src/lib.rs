@@ -32,7 +32,7 @@ mod https;
 pub use https::{
     Closing, Credential, FetchError, HTTPS_URL, H2Cancellation, H2Observations, HttpsCancellation, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase,
     Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, https_fetch_through,
-    https_fetch_through_logged, https_fetch_through_traced, rsa_fixture_tls,
+    https_fetch_through_logged, https_fetch_through_traced, https_navigate_through_traced, rsa_fixture_tls,
 };
 
 mod cdp;
@@ -615,7 +615,7 @@ async fn dial(egress: &SocksConnector<TrackedRelay>, destination: Destination) -
     Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
 }
 
-pub(crate) fn make_request(url: &str) -> PreparedRequest {
+fn navigation_request_info(url: &str) -> RequestInfo {
     const NAVIGATION_ACCEPT: &[u8] = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
     const CLIENT_HINTS: &[(&[u8], &[u8])] = &[
         (b"sec-ch-ua", br#""Not:A-Brand";v="8", "Chromium";v="156""#),
@@ -644,7 +644,7 @@ pub(crate) fn make_request(url: &str) -> PreparedRequest {
     if trustworthy {
         headers.extend_from_slice(FETCH_METADATA);
     }
-    let info = RequestInfo {
+    RequestInfo {
         url,
         method: b"GET".to_vec(),
         cache_load: CacheLoad::Normal,
@@ -654,8 +654,11 @@ pub(crate) fn make_request(url: &str) -> PreparedRequest {
         user_agent: user_agent.to_vec(),
         accept_language: b"en-US,en;q=0.9".to_vec(),
         cookie_line: Vec::new(),
-    };
-    PreparedRequest::new(&info).expect("the request builds")
+    }
+}
+
+pub(crate) fn make_request(url: &str) -> PreparedRequest {
+    PreparedRequest::new(&navigation_request_info(url)).expect("the request builds")
 }
 
 pub fn fetch(relay: &Relay) -> Vec<u8> {

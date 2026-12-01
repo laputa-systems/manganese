@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use asm_headless_fetch::{
-    Cdp, Closing, HttpsOrigin, NetLog, OriginScript, RelayMode, endpoint, fixture_tls, http_get, https_fetch_through_traced, spawn_relay,
+    Cdp, Closing, HttpsOrigin, NetLog, OriginScript, RelayMode, endpoint, fixture_tls, http_get, https_navigate_through_traced, spawn_relay,
 };
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -108,7 +108,7 @@ impl Client {
 fn the_assembly_publishes_the_captured_network_events_to_an_enabled_page_session() {
     let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify })));
     let cdp = Cdp::enabled();
-    let fetched = https_fetch_through_traced(
+    let fetched = https_navigate_through_traced(
         relay.address(),
         Arc::clone(relay.counter()),
         "https://verified.https.test/",

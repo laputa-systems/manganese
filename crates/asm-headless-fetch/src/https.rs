@@ -789,7 +789,7 @@ fn retry_tls_handshake(failure: &TlsFailure) -> bool {
     }
 }
 
-fn h2_request(spec: &str) -> http::Request<()> {
+fn h2_request_builder(spec: &str) -> http::request::Builder {
     let url = RequestUrl::parse(spec).expect("a canonical request URL");
     let scheme = if url.is_cryptographic() { "https" } else { "http" };
     let target = format!("{scheme}://{}{}", url.host_and_optional_port(), url.path_for_request());
@@ -797,10 +797,27 @@ fn h2_request(spec: &str) -> http::Request<()> {
         .method("GET")
         .version(http::Version::HTTP_2)
         .uri(target)
+}
+
+fn h2_request(spec: &str) -> http::Request<()> {
+    h2_request_builder(spec)
         .header("user-agent", "manganese-assembly-witness/1")
         .header("accept", "*/*")
         .body(())
         .expect("a valid HTTP/2 request")
+}
+
+fn h2_navigation_request(info: &http1::request::RequestInfo, prepared: &http1::client::PreparedRequest, url: &str) -> http::Request<()> {
+    let mut request = h2_request_builder(url);
+    for (name, value) in &info.caller_headers {
+        request = request.header(name.as_slice(), value.as_slice());
+    }
+    request
+        .header("accept-encoding", prepared.header(b"Accept-Encoding").expect("the request advertises encodings"))
+        .header("accept-language", &info.accept_language[..])
+        .header("priority", "u=0, i")
+        .body(())
+        .expect("a valid HTTP/2 navigation")
 }
 
 async fn fetch_h2(client: &H2Client, url: &str) -> Result<Vec<u8>, h2_client::Error> {
@@ -851,8 +868,38 @@ pub fn https_fetch_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
+    https_get_through(relay, counter, url, tls, log, cdp, HttpsGet::Transaction)
+}
+
+/// Runs a top-level navigation through SOCKS and verified TLS, tracing the negotiated HTTP protocol.
+pub fn https_navigate_through_traced(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    url: &str,
+    tls: &BrowserTls,
+    log: &NetLog,
+    cdp: &Cdp,
+) -> HttpsFetch {
+    https_get_through(relay, counter, url, tls, log, cdp, HttpsGet::Navigation)
+}
+
+enum HttpsGet {
+    Transaction,
+    Navigation,
+}
+
+fn https_get_through(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    url: &str,
+    tls: &BrowserTls,
+    log: &NetLog,
+    cdp: &Cdp,
+    kind: HttpsGet,
+) -> HttpsFetch {
     let executor = smol::LocalExecutor::new();
-    let request = make_request(url);
+    let info = crate::navigation_request_info(url);
+    let request = http1::client::PreparedRequest::new(&info).expect("the request builds");
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
     let negotiated = Cell::new(None);
@@ -941,9 +988,12 @@ pub fn https_fetch_through_traced(
                     spawn(Box::pin(async move {
                         let _ = connection.await;
                     }));
-                    let request = h2_request(url);
-                    crate::netlog::h2_request_sent(log, &request, h2_client::RequestPriority::DEFAULT.wire_weight());
-                    let mut response = match client.request(request).await {
+                    let (request, priority) = match kind {
+                        HttpsGet::Transaction => (h2_request(url), h2_client::RequestPriority::DEFAULT),
+                        HttpsGet::Navigation => (h2_navigation_request(&info, &request, url), h2_client::RequestPriority::Highest),
+                    };
+                    crate::netlog::h2_request_sent(log, &request, priority.wire_weight());
+                    let mut response = match client.request_with_priority(request, priority).await {
                         Ok(response) => response,
                         Err(error) => {
                             let error = FetchError::Http2(error);

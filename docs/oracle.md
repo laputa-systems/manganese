@@ -164,8 +164,11 @@ request HEADERS frame with the http2 oracle's: the flags and priority payload ag
 `ext::Priority` hook writes it into the RFC 7540 section 6.3 payload. The engine writes pseudo-headers
 as `:method, :authority, :scheme, :path`, keeps a header string literal unless Huffman is strictly
 shorter, and the whole encoded block now matches the oracle byte for byte; `h2::decode_headers`
-decodes a block for the ordered comparison. The HTTP/2 source witness still uses only
-`user-agent` and `accept`. Frozen-browser HTTP/2 navigation headers remain open.
+decodes a block for the ordered comparison. The HTTP/2 source witness uses a transaction with
+`user-agent` and `accept`. The separate HTTPS navigation entry point uses the frozen
+headless browser's normal-cache profile when ALPN selects H2. Its first HEADERS flags and payload
+match the browser byte for byte, including HPACK field order, the `priority` header and weight
+256. Run `make https-h2-navigation` to capture the browser's first frame through the SOCKS relay.
 
 The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a normalized `net::NetLog`
 capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
