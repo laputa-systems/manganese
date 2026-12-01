@@ -38,6 +38,7 @@ H2_GOAWAY_REASONS = {'goaway': 0, 'goaway_protocol': 1, 'goaway_http1_required':
 FORCED = {case['name']: [] for case in CONFIG['cases']}
 NETWORK = {}
 H2_RESPONSE_SEEN = {case['name']: threading.Event() for case in CONFIG['cases'] if case['h2_after_headers']}
+PENDING_NAVIGATION = threading.Event()
 LOCK = threading.Lock()
 
 
@@ -536,6 +537,11 @@ class Socks(socketserver.BaseRequestHandler):
                 if not chunk:
                     return
                 request += chunk
+            if case['supersede'] and request.startswith(b'GET /pending HTTP/1.1\r\n'):
+                PENDING_NAVIGATION.set()
+                tls.recv(1)
+                tls.close()
+                return
             if case['misdirected_h2']:
                 tls.sendall(b'HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n')
                 tls.recv(1)
@@ -670,6 +676,14 @@ try:
         client.send('Network.enable', session=page)
         if CONFIG['bypass_cache']:
             client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
+        if case['supersede']:
+            PENDING_NAVIGATION.clear()
+            client.next_id += 1
+            pending_id = client.next_id
+            client.socket.send_text(json.dumps({'id': pending_id, 'method': 'Page.navigate', 'sessionId': page,
+                                                'params': {'url': f"https://{case['host']}/pending"}}))
+            if not PENDING_NAVIGATION.wait(5):
+                raise RuntimeError('the pending navigation did not reach the origin')
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(
             client, page, f"https://{case['host']}{case['path']}", events,
@@ -678,6 +692,12 @@ try:
             response_seen=H2_RESPONSE_SEEN.get(case['name']))}
         if events is not None:
             NETWORK[case['name']] = events
+        if case['supersede']:
+            deadline = time.monotonic() + 5
+            while not any(event.get('id') == pending_id and event.get('sessionId') == page for event in client.events):
+                client.events.append(client._receive(deadline))
+            observed[case['name']]['superseded'] = next(event for event in client.events
+                if event.get('id') == pending_id and event.get('sessionId') == page)
         if CONFIG['observe_idle_shutdown']:
             if not IDLE_READY.wait(timeout=5):
                 raise RuntimeError('browser did not answer the H2 PING on the completed connection')
