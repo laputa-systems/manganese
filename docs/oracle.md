@@ -195,7 +195,10 @@ is the encoded HTTP/1 response size (status line, header block and body, 103 oct
 reports it; the HTTP/2 path reports body bytes only because `h2-client` exposes no response
 header-block length. Request and response headers, ids, timestamps, frame and loader fields, security
 details, extra-info events and `dataReceived` boundaries are outside the comparison. Endpoint
-delivery, `Network.enable` and WebSocket event frames, remains the next slice.
+delivery is covered by `tests/cdp_delivery.rs`: a page session sends `Network.enable`, the endpoint
+answers `{}`, and the three events arrive as ordered WebSocket text frames, compressed when
+permessage-deflate was negotiated; events published before enable are dropped, the queue is bounded,
+and the endpoint's frozen-browser corpus is unchanged.
 
 The HTTP/1 HTTPS cases (`tests/https.rs`) run request → SOCKS5 → TLS → HTTP/1: the dial connects through
 `socks-egress`, runs `tls_client::BrowserTls::connect` over the tunnel offering Chromium's `h2` and
