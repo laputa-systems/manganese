@@ -87,6 +87,28 @@ fn next_message(stream: &mut TcpStream) -> String {
 }
 
 #[test]
+fn target_info_defaults_to_the_current_page_session() {
+    let endpoint = endpoint();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut browser, r#"{"id":1,"method":"Target.getTargetInfo"}"#);
+    assert_eq!(field(&next_message(&mut browser), "targetId"), launch::BROWSER_ID);
+    send_command(&mut page, r#"{"id":2,"method":"Target.getTargetInfo"}"#);
+    assert_eq!(field(&next_message(&mut page), "targetId"), launch::PAGE_ID);
+    send_command(&mut browser, &format!(r#"{{"id":3,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    let session = field(&next_message(&mut browser), "sessionId");
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+    send_command(&mut browser, &format!(r#"{{"id":4,"method":"Target.getTargetInfo","sessionId":"{session}"}}"#));
+    let reply = next_message(&mut browser);
+    assert_eq!(field(&reply, "targetId"), launch::PAGE_ID);
+    assert_eq!(field(&reply, "sessionId"), session);
+    send_command(&mut browser, &format!(r#"{{"id":5,"method":"Target.getTargetInfo","params":{{"targetId":"{}"}},"sessionId":"{session}"}}"#, launch::OMNIBOX_ID));
+    assert_eq!(field(&next_message(&mut browser), "targetId"), launch::OMNIBOX_ID);
+    send_command(&mut page, r#"{"id":6,"method":"Target.getTargetInfo","params":{"targetId":"missing"}}"#);
+    assert_eq!(next_message(&mut page), r#"{"id":6,"error":{"code":-32602,"message":"No target with given id found"}}"#);
+}
+
+#[test]
 fn flattened_sessions_route_navigation_events_and_detach_per_connection() {
     let (endpoint, receiver) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
