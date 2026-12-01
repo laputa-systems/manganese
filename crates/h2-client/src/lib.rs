@@ -70,6 +70,11 @@ impl Error {
         self.reason
     }
 
+    /// Whether the error came from a GOAWAY frame received from the peer.
+    pub fn is_peer_goaway(&self) -> bool {
+        self.source.is_go_away() && self.source.is_remote()
+    }
+
     /// The transport failure, when the exchange ended with one.
     pub fn transport(&self) -> Option<&io::Error> {
         self.source.get_io()

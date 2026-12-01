@@ -198,6 +198,59 @@ fn h2_http1_required_reconnects_with_http1_alpn() {
 }
 
 #[test]
+fn h2_goaway_reconnects_with_a_budget_shared_with_refused_stream() {
+    for (goaways, prior_refusals, streams, succeeds) in [
+        (2, 0, [1, 1, 1], true),
+        (3, 0, [1, 1, 1], false),
+        (2, 1, [1, 3, 1], false),
+    ] {
+        let mut origins: Vec<_> = (0..goaways).map(|index| {
+            let mut origin = HttpsOrigin::new(OriginScript::H2GoAway {
+                prior_refusals: if index == 0 { prior_refusals } else { 0 },
+            });
+            origin.alpn = vec![b"h2".to_vec()];
+            origin
+        }).collect();
+        let mut success = HttpsOrigin::new(OriginScript::H2Respond { body: b"replayed".to_vec(), closing: Closing::CloseNotify });
+        success.alpn = vec![b"h2".to_vec()];
+        origins.push(success);
+
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(origins));
+        let cdp = Cdp::enabled();
+        let log = NetLog::enabled();
+        let fetched = https_navigate_through_traced(
+            relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &log, &cdp,
+        );
+        relay.stop_and_join();
+        assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http2)));
+        assert_eq!(*relay.observations().h2.request_streams.lock().expect("stream ids lock"), streams, "{:?}", fetched.outcome);
+        let log = log.render();
+        let session_ids = |phase| log.iter().filter_map(|line| {
+            let mut fields = line.split('|');
+            if fields.next() == Some("HTTP2_SESSION") && fields.next() == Some(phase) && fields.next() == Some("HTTP2_SESSION") {
+                return fields.next().and_then(|id| id.parse::<u8>().ok());
+            }
+            None
+        }).collect::<Vec<_>>();
+        let sessions: Vec<_> = (1..=goaways + u8::from(succeeds)).collect();
+        assert_eq!(session_ids("PHASE_BEGIN"), sessions);
+        assert_eq!(session_ids("PHASE_END"), sessions);
+        let events = cdp.render();
+        assert_eq!(events.iter().filter(|line| line.contains("Network.requestWillBeSent")).count(), 1);
+        if succeeds {
+            assert_eq!(fetched.outcome.expect("the third connection succeeds"), b"replayed");
+            assert_eq!(events.len(), 3);
+            assert!(events[2].contains("Network.loadingFinished"));
+        } else {
+            assert_eq!(fetched.outcome.expect_err("the third unprocessed attempt is terminal").net_error(), Some(-351));
+            assert_eq!(events.len(), 2);
+            assert!(events[1].contains(r#""errorText":"net::ERR_HTTP2_SERVER_REFUSED_STREAM""#));
+        }
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
 fn a_cancelled_https_navigation_publishes_loading_failed_as_cancelled() {
     let cdp = Cdp::enabled();
     let cancellation = cancel_https_traced(Phase::TlsHandshake, &cdp);

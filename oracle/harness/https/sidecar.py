@@ -25,6 +25,7 @@ CLIENTHELLOS = {}
 H2FRAMES = {}
 H2SERVER = {}
 H1_FALLBACK = {}
+H2_GOAWAY_STREAMS = {}
 IDLE_READY = threading.Event()
 IDLE_SHUTDOWN = threading.Event()
 IDLE_DONE = threading.Event()
@@ -296,6 +297,12 @@ def h2_exchange(channel, case):
                 refusals -= 1
                 offset += 9 + length
                 continue
+            if case['h2_end'] == 'goaway':
+                with LOCK:
+                    H2_GOAWAY_STREAMS.setdefault(name, []).append(stream)
+                channel.send(h2_frame(7, 0, 0, bytes(8)))
+                channel.request.shutdown(socket.SHUT_WR)
+                return
             if case['h2_end'] == 'eof':
                 channel.request.shutdown(socket.SHUT_WR)
                 return
@@ -395,8 +402,9 @@ class Socks(socketserver.BaseRequestHandler):
             self.request.sendall(reply)
             with LOCK:
                 connects = CONNECTS[case['name']]
-                first = not connects
                 connects.append({'host': host, 'port': port, 'reply': reply.hex()})
+                attempt = len(connects)
+            first = attempt == 1
             if case.get('failure') == 'socks_rejected':
                 return
             if case.get('failure') == 'tls_alert':
@@ -449,6 +457,9 @@ class Socks(socketserver.BaseRequestHandler):
                 return
             if case['misdirected_h2'] and not first:
                 case = {**case, 'http2': True}
+            if case['h2_goaways']:
+                case = {**case, 'h2_end': 'goaway' if attempt <= case['h2_goaways'] else None,
+                        'h2_refusals': case['h2_refusals'] if first else 0}
             if case.get('http2'):
                 channel = Channel(case, self.request, deadline)
                 channel.handshake()
@@ -586,4 +597,6 @@ with LOCK:
         result['idle_shutdown'] = IDLE_RESULT
     if H1_FALLBACK:
         result['http1_fallback'] = H1_FALLBACK
+    if H2_GOAWAY_STREAMS:
+        result['h2_goaway_streams'] = H2_GOAWAY_STREAMS
     print(json.dumps(result))

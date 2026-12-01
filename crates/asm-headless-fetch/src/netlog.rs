@@ -342,19 +342,19 @@ fn h2_settings() -> Vec<String> {
     .collect()
 }
 
-pub(crate) fn h2_session_begin(log: &NetLog, host: &str) {
+pub(crate) fn h2_session_begin(log: &NetLog, session_id: usize, host: &str) {
     use h2_client::Profile;
     let source = SourceType::Http2Session;
     let host = format!("{host}:port");
-    log.begin_with(source, 1, "HTTP2_SESSION", &[("host", Param::Text(&host))]);
-    log.event(source, 1, "HTTP2_SESSION_INITIALIZED", &[("protocol", Param::Text("h2"))]);
+    log.begin_with(source, session_id, "HTTP2_SESSION", &[("host", Param::Text(&host))]);
+    log.event(source, session_id, "HTTP2_SESSION_INITIALIZED", &[("protocol", Param::Text("h2"))]);
     let settings = h2_settings();
-    log.event(source, 1, "HTTP2_SESSION_SEND_SETTINGS", &[("settings", Param::List(&settings))]);
-    log.event(source, 1, "HTTP2_SESSION_UPDATE_RECV_WINDOW", &[
+    log.event(source, session_id, "HTTP2_SESSION_SEND_SETTINGS", &[("settings", Param::List(&settings))]);
+    log.event(source, session_id, "HTTP2_SESSION_UPDATE_RECV_WINDOW", &[
         ("delta", Param::Int(i64::from(Profile::CONNECTION_WINDOW_UPDATE))),
         ("window_size", Param::Int(i64::from(Profile::CONNECTION_WINDOW_SIZE))),
     ]);
-    log.event(source, 1, "HTTP2_SESSION_SEND_WINDOW_UPDATE", &[
+    log.event(source, session_id, "HTTP2_SESSION_SEND_WINDOW_UPDATE", &[
         ("delta", Param::Int(i64::from(Profile::CONNECTION_WINDOW_UPDATE))),
         ("stream_id", Param::Int(0)),
     ]);
@@ -375,10 +375,10 @@ fn h2_request_headers<B>(request: &http::Request<B>) -> Vec<String> {
     headers
 }
 
-pub(crate) fn h2_request_sent<B: AsRef<[u8]>>(log: &NetLog, request: &http::Request<B>, weight: u8, stream_id: u32) {
+pub(crate) fn h2_request_sent<B: AsRef<[u8]>>(log: &NetLog, session_id: usize, request: &http::Request<B>, weight: u8, stream_id: u32) {
     let headers = h2_request_headers(request);
     log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_HTTP2_SEND_REQUEST_HEADERS", &[("headers", Param::List(&headers))]);
-    log.event(SourceType::Http2Session, 1, "HTTP2_SESSION_SEND_HEADERS", &[
+    log.event(SourceType::Http2Session, session_id, "HTTP2_SESSION_SEND_HEADERS", &[
         ("exclusive", Param::Bool(true)),
         ("fin", Param::Bool(request.body().as_ref().is_empty())),
         ("has_priority", Param::Bool(true)),
@@ -389,16 +389,16 @@ pub(crate) fn h2_request_sent<B: AsRef<[u8]>>(log: &NetLog, request: &http::Requ
     ]);
 }
 
-pub(crate) fn h2_response(log: &NetLog, status: u16, stream_id: u32) {
+pub(crate) fn h2_response(log: &NetLog, session_id: usize, status: u16, stream_id: u32) {
     let source = SourceType::Http2Session;
     let headers = [format!(":status: {status}")];
-    log.event(source, 1, "HTTP2_SESSION_RECV_SETTINGS", &[]);
-    log.event(source, 1, "HTTP2_SESSION_SEND_SETTINGS_ACK", &[]);
-    log.event(source, 1, "HTTP2_SESSION_RECV_HEADERS", &[("headers", Param::List(&headers)), ("stream_id", Param::Int(i64::from(stream_id)))]);
+    log.event(source, session_id, "HTTP2_SESSION_RECV_SETTINGS", &[]);
+    log.event(source, session_id, "HTTP2_SESSION_SEND_SETTINGS_ACK", &[]);
+    log.event(source, session_id, "HTTP2_SESSION_RECV_HEADERS", &[("headers", Param::List(&headers)), ("stream_id", Param::Int(i64::from(stream_id)))]);
 }
 
-pub(crate) fn h2_session_close(log: &NetLog) {
+pub(crate) fn h2_session_close(log: &NetLog, session_id: usize) {
     let source = SourceType::Http2Session;
-    log.event(source, 1, "HTTP2_SESSION_CLOSE", &[]);
-    log.end(source, 1, "HTTP2_SESSION");
+    log.event(source, session_id, "HTTP2_SESSION_CLOSE", &[]);
+    log.end(source, session_id, "HTTP2_SESSION");
 }
