@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -130,6 +130,7 @@ async fn consume(
 ) {
     let mut ids = RandomIds;
     let mut active: HashMap<String, ActiveNavigation> = HashMap::new();
+    let mut pending: VecDeque<NavigationCommand> = VecDeque::new();
     let (wake, finished) = smol::channel::bounded::<()>(1);
     loop {
         let finished_ids: Vec<_> = active.iter().filter(|(_, navigation)| navigation.task.is_finished())
@@ -137,10 +138,23 @@ async fn consume(
         for frame in finished_ids {
             active.remove(&frame).expect("the completed navigation is owned").task.await;
         }
+        pending.retain(|command| !command.target_lifetime().is_closed());
+        while active.len() < MAX_ACTIVE_NAVIGATIONS {
+            let Some(mut command) = pending.pop_front() else { break; };
+            command.start();
+            let frame_id = command.target_id().to_owned();
+            completed.lock().expect("navigation completions are not poisoned").remove(&frame_id);
+            let loader_id = ids.target_id();
+            let (trigger, deadline) = Deadline::controlled();
+            let task = executor.spawn(navigate(command, loader_id, Rc::clone(&network),
+                deadline, Arc::clone(&completed), wake.clone()));
+            active.insert(frame_id, ActiveNavigation { trigger, task });
+        }
         let stopping = async { let _ = stop.recv().await; Next::Stopped };
         let completed_task = async { let _ = finished.recv().await; Next::Completed };
-        let completion_targets: Vec<_> = completed.lock().expect("navigation completions are not poisoned")
+        let mut completion_targets: Vec<_> = completed.lock().expect("navigation completions are not poisoned")
             .values().map(|result| result.target_closed.clone()).collect();
+        completion_targets.extend(pending.iter().map(NavigationCommand::target_lifetime));
         let target_closed = async {
             let mut waits: Vec<_> = completion_targets.into_iter().map(|closed| Box::pin(async move { closed.wait_closed().await })).collect();
             std::future::poll_fn(|cx| {
@@ -164,20 +178,15 @@ async fn consume(
             Next::Command(Some(command)) => command,
         };
         let frame_id = command.target_id().to_owned();
-        if active.len() == MAX_ACTIVE_NAVIGATIONS && !active.contains_key(&frame_id) {
-            drop(command);
-            continue;
+        if let Some(index) = pending.iter().position(|previous| previous.target_id() == frame_id) {
+            let previous = pending.remove(index).expect("the pending navigation exists");
+            previous.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
         }
         if let Some(previous) = active.remove(&frame_id) {
             let _ = previous.trigger.fire(std::time::Duration::ZERO);
             previous.task.await;
         }
-        completed.lock().expect("navigation completions are not poisoned").remove(&frame_id);
-        let loader_id = ids.target_id();
-        let (trigger, deadline) = Deadline::controlled();
-        let task = executor.spawn(navigate(command, loader_id, Rc::clone(&network),
-            deadline, Arc::clone(&completed), wake.clone()));
-        active.insert(frame_id, ActiveNavigation { trigger, task });
+        pending.push_back(command);
     }
 }
 

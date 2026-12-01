@@ -22,6 +22,7 @@ use crate::registry::Target;
 use crate::registry::TargetKind;
 use crate::endpoint::NavigationCommand;
 use crate::endpoint::NavigationReply;
+use crate::endpoint::NavigationSender;
 use crate::request::Request;
 use crate::response::Response;
 use crate::url::host_is_safe;
@@ -155,7 +156,7 @@ pub struct Handler {
     registry: Arc<Mutex<Registry>>,
     address: SocketAddr,
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
-    navigation: Option<Sender<NavigationCommand>>,
+    navigation: Option<NavigationSender>,
 }
 
 fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
@@ -181,7 +182,7 @@ impl Handler {
         Self::with_navigation(config, registry, address, None)
     }
 
-    pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<Sender<NavigationCommand>>) -> Self {
+    pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
         Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), navigation }
     }
 
@@ -382,8 +383,28 @@ impl Handler {
         }
         let first = query.split(|byte| *byte == b'&').find(|component| !component.is_empty()).unwrap_or_default();
         let url = target_url(&lossy(first));
-        let target = self.registry().create(&url);
+        let mut registry = self.registry();
+        let target = registry.create(&url);
+        if !self.admit_target(&mut registry, &target) {
+            return json_response(503, None, b"Navigation consumer unavailable");
+        }
         json_response(200, Some(&self.descriptor(&target, host)), b"")
+    }
+
+    fn admit_target(&self, registry: &mut Registry, target: &Target) -> bool {
+        if let Some(sender) = &self.navigation
+            && (target.url.starts_with("http://") || target.url.starts_with("https://"))
+        {
+            let command = NavigationCommand { target_id: target.id.clone(), url: target.url.clone(),
+                reply: Some(NavigationReply::Initial), target_closed: target.closed(),
+                registry: Arc::downgrade(&self.registry), admission: None };
+            if !sender.try_send(command) {
+                registry.close(&target.id);
+                return false;
+            }
+        }
+        registry.publish_created(target);
+        true
     }
 
     fn activate_or_close(&self, activate: bool, target_id: &[u8]) -> Response {
@@ -463,19 +484,11 @@ impl Handler {
         let count = registry.targets().len();
         let current_target = match session { Session::Page(id) => Some(id.as_str()), Session::Browser => None };
         let mut answer = crate::cdp::handle_scoped_message(message, &mut registry, &self.config.identity, attached, current_target);
-        if let Some(sender) = &self.navigation
-            && let Some(target) = registry.targets().get(count)
-            && (target.url.starts_with("http://") || target.url.starts_with("https://"))
+        if let Some(target) = registry.targets().get(count).cloned()
+            && !self.admit_target(&mut registry, &target)
         {
-            let target_id = target.id.clone();
-            let command = NavigationCommand { target_id: target_id.clone(), url: target.url.clone(),
-                reply: Some(NavigationReply::Initial), target_closed: target.closed(), registry: Arc::downgrade(&self.registry) };
-            if sender.try_send(command).is_err() {
-                registry.close(&target_id);
-                registry.publish_destroyed(&target_id);
-                let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
-                answer.reply = crate::cdp::navigation_error(id);
-            }
+            let id = crate::cdp::create_target_call_id(message).expect("a created target has a command id");
+            answer.reply = crate::cdp::navigation_error(id);
         }
         let removed = closed.filter(|id| registry.get(id).is_none());
         drop(registry);
@@ -495,7 +508,7 @@ impl Handler {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok((id, url)) => {
                 let command = NavigationCommand { target_id: target_id.clone(), url, reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
-                    registry: Arc::downgrade(&self.registry) };
+                    registry: Arc::downgrade(&self.registry), admission: None };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })
             }

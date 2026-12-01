@@ -98,6 +98,25 @@ fn full_initial_navigation_queue_rejects_creation_without_leaving_a_target() {
 }
 
 #[test]
+fn received_but_unstarted_navigations_keep_their_admission_slots() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut socket = browser(&endpoint);
+    let mut queued = Vec::new();
+    for id in 0..32 {
+        send(&mut socket, &format!(r#"{{"id":{id},"method":"Target.createTarget","params":{{"url":"http://example.test/{id}"}}}}"#));
+        assert!(recv(&mut socket).contains("\"targetId\""));
+        queued.push(smol::block_on(receiver.recv()).unwrap());
+    }
+    send(&mut socket, r#"{"id":32,"method":"Target.createTarget","params":{"url":"http://example.test/full"}}"#);
+    assert_eq!(recv(&mut socket), r#"{"id":32,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
+    queued[0].start();
+    send(&mut socket, r#"{"id":33,"method":"Target.createTarget","params":{"url":"http://example.test/free"}}"#);
+    assert!(recv(&mut socket).contains("\"targetId\""));
+}
+
+#[test]
 fn blank_target_needs_no_navigation_and_closed_consumer_rejects_http() {
     let (endpoint, receiver) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
@@ -108,6 +127,33 @@ fn blank_target_needs_no_navigation_and_closed_consumer_rejects_http() {
     let request = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_millis(100)).await; None }));
     assert!(request.is_none());
     drop(receiver);
+    send(&mut socket, r#"{"id":8,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"}]}}"#);
+    for _ in 0..2 { assert!(recv(&mut socket).contains("Target.targetCreated")); }
+    assert_eq!(recv(&mut socket), r#"{"id":8,"result":{}}"#);
     send(&mut socket, r#"{"id":2,"method":"Target.createTarget","params":{"url":"https://example.test/"}}"#);
     assert_eq!(recv(&mut socket), r#"{"id":2,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
+}
+
+#[test]
+fn http_target_creation_admits_the_document_before_returning_its_descriptor() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let request = || {
+        let mut socket = TcpStream::connect(endpoint.local_addr()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        socket.write_all(b"PUT /json/new?http://example.test/page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut bytes = [0; 4096];
+        let count = socket.read(&mut bytes).unwrap();
+        String::from_utf8(bytes[..count].to_vec()).unwrap()
+    };
+    let response = request();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let command = smol::block_on(smol::future::or(receiver.recv(), async {
+        smol::Timer::after(Duration::from_secs(2)).await;
+        None
+    })).expect("HTTP target creation enqueues its document");
+    assert_eq!(command.url(), "http://example.test/page");
+    drop(receiver);
+    assert!(request().starts_with("HTTP/1.1 503"));
 }

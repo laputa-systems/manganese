@@ -121,7 +121,7 @@ impl Registry {
         }
     }
 
-    fn publish_created(&mut self, target: &Target) {
+    pub(crate) fn publish_created(&mut self, target: &Target) {
         self.discovery.retain(|entry| entry.sink.strong_count() > 0);
         for entry in &mut self.discovery {
             if entry.filter.matches(target) && entry.known.insert(target.id.clone())
@@ -198,7 +198,6 @@ impl Registry {
         let mut target = Target::new(&id, TargetKind::Page, "", url);
         target.activity = self.clock;
         self.targets.push(target.clone());
-        self.publish_created(&target);
         target
     }
 
