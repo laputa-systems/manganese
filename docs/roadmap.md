@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Active:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Use native subagents for delegated work.
+- **Winding down:** Manganese M3, R1 D oracle parity on native Linux x86-64 musl. Use native subagents for delegated work.
 - **Last accepted source:** `5989871`. `make check lint assembly A=headless-fetch` passed all 69 tests. Frozen witnesses cover terminal peer errors before headers and H1-only verified fallback from HTTP_1_1_REQUIRED in RST_STREAM or GOAWAY. The fixed POST replay and shared GOAWAY/refusal budget remain covered.
 - **Next slice:** streamed H2 request bodies. Pin a same-origin frozen-browser Fetch with a ReadableStream source and compare the outgoing HEADERS, DATA, flow control and END_STREAM. Start at `Client::start_request_with_body` in `crates/h2-client/src/lib.rs` and the HTTPS oracle upload fixture. See [Oracle](oracle.md) and [Sequence](#sequence).
 - **Remaining R1 D:** form-navigation headers, post-header reset and local H2 error behavior, and the full frozen workloads. Four of the 15 Chromium-complete TLS suites remain open, all CBC. Full assembly acceptance and `make closure` remain open.
