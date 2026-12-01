@@ -69,6 +69,39 @@ impl Reply {
     }
 }
 
+pub(crate) fn download_behavior(message: &[u8], attached: bool, has_context: impl FnOnce(&str) -> bool) -> Option<Result<(i32, crate::endpoint::DownloadBehavior, bool), Vec<u8>>> {
+    use crate::endpoint::DownloadBehavior;
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Browser.setDownloadBehavior" || (!attached && !command.session_id().is_empty()) { return None; }
+    let id = command.call_id()?;
+    let fields = [
+        Field { name: "behavior", kind: FieldKind::String, optional: false },
+        Field { name: "browserContextId", kind: FieldKind::String, optional: true },
+        Field { name: "downloadPath", kind: FieldKind::String, optional: true },
+        Field { name: "eventsEnabled", kind: FieldKind::Bool, optional: true },
+    ];
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    if let Some(other) = string_field(&values, 1) && !has_context(other) {
+        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, &format!("Failed to find browser context for id {other}")).serialize()));
+    }
+    let behavior = match string_field(&values, 0)? {
+        "allow" => DownloadBehavior::Allow, "allowAndName" => DownloadBehavior::AllowAndName,
+        "deny" => DownloadBehavior::Deny, _ => DownloadBehavior::Default,
+    };
+    if matches!(behavior, DownloadBehavior::Allow | DownloadBehavior::AllowAndName) {
+        match string_field(&values, 2) {
+            Some(crate::endpoint::DOWNLOAD_DIRECTORY) => {}
+            Some(_) => return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Download path is outside the appliance share").serialize())),
+            None => return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "downloadPath not provided").serialize())),
+        }
+    }
+    Some(Ok((id, behavior, values[3] == Some(FieldValue::Bool(true)))))
+}
+
 pub(crate) enum SessionControl {
     EnableNetwork { resource: Option<i32>, total: Option<i32> },
     ResponseBody(String),

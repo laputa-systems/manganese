@@ -140,6 +140,8 @@ impl Pending {
         let Self { cache, slot, request_time } = self;
         slot.borrow_mut().document.take();
         if response.status != 200 || response.body.len() > MAX_CACHE_BYTES / 8 { return response; }
+        let fields: Vec<_> = response.headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
+        if crate::download::disposition(&fields).is_some() { return response; }
         let Some(info) = cdp.take_cache_response() else { return response; };
         let version = match info.protocol.as_str() {
             "h2" => "HTTP/2.0", "http/1.1" => "HTTP/1.1", "http/1.0" => "HTTP/1.0", _ => return response,

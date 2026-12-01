@@ -41,6 +41,7 @@ struct NavigationEvents {
     terminal: Cell<bool>,
     cache_response: RefCell<Option<crate::document_cache::ResponseInfo>>,
     validation: RefCell<Validation>,
+    download: Option<crate::download::DownloadStream>,
 }
 
 impl std::fmt::Debug for NavigationEvents {
@@ -122,7 +123,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), cache_response: RefCell::new(None), validation: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), cache_response: RefCell::new(None), validation: RefCell::default(), download: None }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
@@ -285,10 +286,13 @@ impl Cdp {
         if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
         let following = redirect.is_some();
         if let Some(head) = &self.response_head {
-            let is_attachment = headers.iter().any(|(name, value)| {
-                name.eq_ignore_ascii_case(b"content-disposition")
-                    && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
-            });
+            let disposition = crate::download::disposition(headers);
+            let is_attachment = disposition.is_some();
+            if let Some(value) = disposition && (200..300).contains(&status) && !matches!(status, 204 | 205)
+                && let Some(download) = self.navigation.as_ref().and_then(|nav| nav.download.as_ref()) {
+                let state = self.state.borrow();
+                download.begin(&state.request.as_ref().expect("a download has a request").url, value, headers);
+            }
             let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
             let response = ResponseHead { status, is_attachment, set_cookies, redirect, verified_chain: self.verified_chain.borrow().clone() };
             if !following && self.navigation.is_some() && response.aborts_document() {
@@ -297,6 +301,22 @@ impl Cdp {
             head.try_send(response).expect("the response head has a waiting receiver");
         }
         following
+    }
+
+    pub(crate) fn receive_downloads(&mut self, download: crate::download::DownloadStream) {
+        self.navigation.as_mut().expect("only navigations receive downloads").download = Some(download);
+    }
+
+    pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) {
+        if let Some(download) = self.navigation.as_ref().and_then(|nav| nav.download.as_ref()) && download.consumes_response() {
+            download.append(chunk).await;
+        } else {
+            body.extend_from_slice(chunk);
+        }
+    }
+
+    pub(crate) async fn finish_download(&self) {
+        if let Some(download) = self.navigation.as_ref().and_then(|nav| nav.download.as_ref()) { download.finish().await; }
     }
 
     pub(crate) fn capture_document(&mut self, capture: devtools_endpoint::endpoint::DocumentCapture) {
@@ -394,7 +414,7 @@ fn render(state: &State, kind: &str, extra: &str) -> String {
     format!("{{\"kind\":\"{kind}\",\"method\":{},\"url\":{},\"type\":\"{}\"{extra}}}", string(&request.method), string(&request.url), request.resource_type)
 }
 
-fn string(value: &str) -> String {
+pub(crate) fn string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for character in value.chars() {

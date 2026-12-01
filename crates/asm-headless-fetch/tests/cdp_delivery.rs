@@ -243,7 +243,7 @@ struct Client {
 impl Client {
     fn open(address: SocketAddr, path: &str) -> Self {
         let stream = TcpStream::connect(address).expect("the endpoint accepts the session");
-        stream.set_read_timeout(Some(Duration::from_millis(500))).expect("a bounded session read");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("a bounded session read");
         let mut client = Self { stream };
         client.handshake(path);
         client
@@ -304,6 +304,8 @@ impl Client {
     }
 
     fn assert_idle(&mut self) {
+        let previous = self.stream.read_timeout().unwrap();
+        self.stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         let mut byte = [0u8; 1];
         match self.stream.read(&mut byte) {
             Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
@@ -311,6 +313,7 @@ impl Client {
             Ok(_) => panic!("the session received a frame it must not receive"),
             Err(error) => panic!("the session read failed: {error}"),
         }
+        self.stream.set_read_timeout(previous).unwrap();
     }
 
     fn close_and_expect_shutdown(&mut self) {
@@ -1346,6 +1349,47 @@ fn cache_override_combines_live_sessions_and_clears_on_disable_or_detach() {
     browser.close_and_expect_shutdown();
     drop(service);
     relay.stop_and_join();
+}
+
+#[test]
+fn an_http2_attachment_publishes_the_data_frames_in_the_appliance_share() {
+    let share = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("h2-download-{}", std::process::id()));
+    std::fs::create_dir(&share).unwrap();
+    let disposition = b"attachment; filename=observation.bin";
+    let mut fields = vec![0x88, 0x0f, 10, disposition.len() as u8];
+    fields.extend(disposition);
+    let mut frames = vec![0, 0, fields.len() as u8, 1, 4, 0, 0, 0, 1];
+    frames.extend(fields);
+    for (flags, bytes) in [(0, &b"part"[..]), (1, &b" two\x00"[..])] {
+        frames.extend([0, 0, bytes.len() as u8, 0, flags, 0, 0, 0, 1]);
+        frames.extend(bytes);
+    }
+    let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start_with_download_directory(SocketAddr::from(([127, 0, 0, 1], 0)),
+        relay.address(), Arc::clone(relay.counter()), fixture_tls, share.clone()).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    browser.send_text(br#"{"id":1,"method":"Browser.setDownloadBehavior","params":{"behavior":"allow","downloadPath":"/home/browser/Downloads","eventsEnabled":true}}"#);
+    assert_eq!(browser.read_text(), r#"{"id":1,"result":{}}"#);
+    let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/transfer"}}"#);
+    assert!(page.read_text().contains(r#""isDownload":true"#));
+    assert!(browser.read_text().contains(r#""suggestedFilename":"observation.bin""#));
+    loop {
+        let progress = browser.read_text();
+        if progress.contains(r#""state":"completed""#) { break; }
+        assert!(progress.contains(r#""state":"inProgress""#), "{progress}");
+    }
+    assert_eq!(std::fs::read(share.join("observation.bin")).unwrap(), b"part two\x00");
+    assert_eq!(std::fs::read_dir(&share).unwrap().count(), 1);
+    page.close_and_expect_shutdown();
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    std::fs::remove_dir_all(share).unwrap();
 }
 
 #[test]

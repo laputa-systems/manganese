@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{self, BufRead, Read, Write};
 
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc};
 use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
@@ -9,12 +9,9 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 pub(crate) enum BodyMode { Raw, Document }
 
 #[derive(Clone, Copy)]
-enum Coding { Gzip, Deflate, Brotli, Zstd }
+pub(crate) enum Coding { Gzip, Deflate, Brotli, Zstd }
 
-pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Result<Vec<u8>, ()> {
-    if mode == BodyMode::Raw || (300..400).contains(&status) || status == 204 || status == 205 || headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case(b"content-disposition") && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
-    }) { return Ok(body); }
+pub(crate) fn codings(headers: &[(&[u8], &[u8])]) -> Vec<Coding> {
     let mut codings = Vec::new();
     for (_, value) in headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding")) {
         for token in value.split(|byte| *byte == b',') {
@@ -28,12 +25,70 @@ pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8]
             } else if token.eq_ignore_ascii_case(b"zstd") {
                 Coding::Zstd
             } else {
-                return Ok(body);
+                return Vec::new();
             };
             codings.push(coding);
         }
     }
-    for coding in codings.into_iter().rev() {
+    codings
+}
+
+impl Coding {
+    pub(crate) fn write_decoded(self, input: &mut impl BufRead, output: &mut impl Write) -> io::Result<u64> {
+        match self {
+            Self::Brotli => io::copy(&mut brotli::Decompressor::new(input, 32768), output),
+            Self::Zstd => {
+                let mut written = 0;
+                while !input.fill_buf()?.is_empty() {
+                    let mut frame = match ruzstd::decoding::StreamingDecoder::new_with_max_window_size(&mut *input, 1 << 23) {
+                        Ok(frame) => frame,
+                        Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame { length, .. })) => {
+                            if io::copy(&mut input.take(u64::from(length)), &mut io::sink())? != u64::from(length) {
+                                return Err(io::ErrorKind::UnexpectedEof.into());
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(io::Error::other(error)),
+                    };
+                    written += io::copy(&mut frame, output)?;
+                    if frame.decoder.get_checksum_from_data().is_some_and(|check| frame.decoder.get_calculated_checksum() != Some(check)) {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                }
+                Ok(written)
+            }
+            Self::Gzip | Self::Deflate => {
+                let mut stream = Inflate::new(true, if matches!(self, Self::Gzip) { 31 } else { 15 });
+                let mut raw_fallback = matches!(self, Self::Deflate);
+                let mut chunk = vec![0u8; 32768];
+                loop {
+                    let bytes = input.fill_buf()?;
+                    let before = (stream.total_in(), stream.total_out());
+                    let status = match stream.decompress(bytes, &mut chunk, InflateFlush::NoFlush) {
+                        Ok(status) => status,
+                        Err(_) if raw_fallback => {
+                            stream = Inflate::new(false, 15);
+                            raw_fallback = false;
+                            continue;
+                        }
+                        Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+                    };
+                    raw_fallback = false;
+                    let consumed = (stream.total_in() - before.0) as usize;
+                    let produced = (stream.total_out() - before.1) as usize;
+                    input.consume(consumed);
+                    output.write_all(&chunk[..produced])?;
+                    if status == Status::StreamEnd { return Ok(stream.total_out()); }
+                    if consumed == 0 && produced == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Result<Vec<u8>, ()> {
+    if mode == BodyMode::Raw || (300..400).contains(&status) || status == 204 || status == 205 || crate::download::disposition(headers).is_some() { return Ok(body); }
+    for coding in codings(headers).into_iter().rev() {
         body = match coding {
             Coding::Gzip => match gzip_body(&body)? {
                 Some(input) => Box::pin(inflate(input, false, false)).await?,

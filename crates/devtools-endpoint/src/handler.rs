@@ -69,6 +69,7 @@ const MAX_PENDING_EVENTS: usize = 1024;
 pub(crate) struct SessionSink {
     pub(crate) network: Mutex<Option<crate::document_body::NetworkSession>>,
     page_enabled: AtomicBool,
+    download_events: AtomicBool,
     cache_disabled: AtomicBool,
     active: AtomicBool,
     session_id: Option<String>,
@@ -174,6 +175,7 @@ pub struct Handler {
     address: SocketAddr,
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
     navigation: Option<NavigationSender>,
+    download: Mutex<crate::endpoint::DownloadBehavior>,
     auto: Mutex<Vec<AutoSubscription>>,
 }
 
@@ -201,7 +203,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), navigation, auto: Mutex::new(Vec::new()) }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), navigation, auto: Mutex::new(Vec::new()) }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -214,7 +216,7 @@ impl Handler {
         let (wake, waking) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network: Mutex::new(None),
-            page_enabled: AtomicBool::new(false),
+            page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             active: AtomicBool::new(true),
             session_id: None,
@@ -244,7 +246,7 @@ impl Handler {
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network: Mutex::new(None), page_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            network: Mutex::new(None), page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),
@@ -336,6 +338,18 @@ impl Handler {
     /// not enabled `Network`, or has no open connection, drops the event as Chromium does.
     pub fn publish(&self, session: &Session, event: &str) -> usize {
         self.publish_subscribed(session, event, |sink| sink.network.lock().expect("session network state is not poisoned").is_some())
+    }
+
+    pub(crate) fn download_behavior(&self) -> crate::endpoint::DownloadBehavior {
+        *self.download.lock().expect("the download policy is not poisoned")
+    }
+
+    pub(crate) fn publish_download(&self, event: &str) {
+        let recipients: Vec<_> = self.sessions.lock().expect("the session registry is not poisoned").iter()
+            .filter_map(|(_, sink)| sink.upgrade()).collect();
+        for sink in recipients {
+            if sink.download_events.load(Ordering::SeqCst) { sink.push(event.as_bytes()); }
+        }
     }
 
     pub(crate) fn publish_page(&self, session: &Session, event: &str) -> usize {
@@ -598,6 +612,17 @@ impl Handler {
     }
 
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
+        if self.navigation.is_some() && sink.is_active() && let Some(result) = crate::cdp::download_behavior(message, sink.session_id.is_some(), |id| id == self.registry().context_id()) {
+            let reply = match result {
+                Ok((id, policy, events)) => {
+                    *self.download.lock().expect("the download policy is not poisoned") = policy;
+                    sink.download_events.store(events, Ordering::SeqCst);
+                    crate::cdp::discovery_reply(id)
+                }
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
         use crate::cdp::SessionControl;

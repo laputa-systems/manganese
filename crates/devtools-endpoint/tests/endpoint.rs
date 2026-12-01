@@ -93,7 +93,7 @@ fn unchanged_appliance_native_workload_reaches_the_next_unsupported_command() {
         .env("CDP_ENDPOINT", format!("http://{}", endpoint.local_addr())).output().unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("Page.enable") && error.contains("wasn't found"), "{error}");
+    assert!(error.contains("Page.setLifecycleEventsEnabled: 'Page.setLifecycleEventsEnabled' wasn't found (-32601)"), "{error}");
 }
 
 fn endpoint() -> Endpoint {

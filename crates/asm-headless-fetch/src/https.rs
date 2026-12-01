@@ -1677,12 +1677,16 @@ async fn https_request_through(
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
                         if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
                         let mut body = Vec::new();
+                        let mut transferred = 0;
                         loop {
                             log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                             let next = response.next_chunk().await;
                             log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                             match next {
-                                Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                                Some(Ok(chunk)) => {
+                                    transferred += chunk.len();
+                                    cdp.receive_chunk(&chunk, &mut body).await;
+                                }
                                 Some(Err(error)) => {
                                     let error = body_error(error);
                                     cdp.loading_failed(&fetch_error_text(&error), false);
@@ -1691,7 +1695,7 @@ async fn https_request_through(
                                 None => break,
                             }
                         }
-                        let encoded_length = crate::cdp::encoded_data_length(&response.headers, body.len());
+                        let encoded_length = crate::cdp::encoded_data_length(&response.headers, transferred);
                         let body = match crate::content_decoding::decode(body_mode, response.headers.response_code(), &response.headers.header_lines(), body).await {
                             Ok(body) => body,
                             Err(()) => {
@@ -1700,6 +1704,7 @@ async fn https_request_through(
                                 return Err(error);
                             }
                         };
+                        cdp.finish_download().await;
                         cdp.body_finished(encoded_length, &response.headers.header_lines(), &body);
                         let headers = response.headers.header_lines().into_iter()
                             .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
@@ -1818,7 +1823,7 @@ async fn complete_h2_response(
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {
         match chunk {
-            Ok(chunk) => body.extend_from_slice(&chunk),
+            Ok(chunk) => cdp.receive_chunk(&chunk, &mut body).await,
             Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
                 && error.reason() == Some(H2_NO_ERROR) => break,
             Err(error) => {
@@ -1840,6 +1845,7 @@ async fn complete_h2_response(
             return Err(error);
         }
     };
+    cdp.finish_download().await;
     cdp.body_finished(encoded_bytes, &headers, &body);
     crate::netlog::h2_session_close(log, h2_session_id);
     let headers = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec())).collect();

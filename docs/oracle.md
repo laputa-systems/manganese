@@ -335,6 +335,17 @@ Last-Modified date. Both browsers send the validators, expose the original 200 b
 The next fresh load makes no origin request. A DevTools bypass sends the cookie and omits
 both validators.
 
+The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
+For the guest run
+`python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
+with its host-mounted downloads directory and access to the loopback fixture.
+Use an isolated share: the test replaces `résumé.txt` and leaves a GUID-named file.
+Six attachments exercise named downloads, replacement, gzip with GUID naming, denial,
+a transfer held open across target closure, and a short response whose retry receives 404.
+The client reads each published file from the share and matches its bytes and final progress.
+The assembly decodes compressed transfers from a private staging file before publishing.
+The separate HTTP/2 test receives the attachment in two DATA frames.
+
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before
 rejecting its HTTP/2 stream. An EOF after the upload reports `ERR_CONNECTION_CLOSED` on the

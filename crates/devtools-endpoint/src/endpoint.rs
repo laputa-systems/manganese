@@ -25,6 +25,18 @@ use crate::registry::Registry;
 const READ_LIMIT: usize = 256 * 1024;
 const NAVIGATION_CAPACITY: usize = 32;
 
+/// Attachment handling for the appliance's default browser context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownloadBehavior {
+    #[default]
+    Default,
+    Deny,
+    Allow,
+    AllowAndName,
+}
+
+pub const DOWNLOAD_DIRECTORY: &str = "/home/browser/Downloads";
+
 /// Result of a top-level page navigation.
 #[derive(Debug)]
 pub struct NavigationResult {
@@ -199,6 +211,16 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// The download override in effect for new attachments.
+    pub fn download_behavior(&self) -> DownloadBehavior {
+        self.0.upgrade().map_or(DownloadBehavior::Default, |handler| handler.download_behavior())
+    }
+
+    /// Delivers download notifications to debugger sessions that requested them.
+    pub fn publish_download(&self, event: &str) {
+        if let Some(handler) = self.0.upgrade() { handler.publish_download(event); }
+    }
+
     /// Begins response-body capture for the Network sessions observing this document request.
     pub fn observe_document(&self, frame: &str, request: &str) -> DocumentCapture {
         let mut sessions = Vec::new();

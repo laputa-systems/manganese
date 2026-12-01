@@ -100,3 +100,24 @@ fn the_appliance_client_observes_fresh_and_bypassed_document_gets() {
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
 }
+
+#[test]
+fn the_appliance_client_saves_received_attachments_in_its_download_share() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("document-downloads-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_download.py");
+    let mut peer = Command::new("python3").arg("-B").arg(probe).arg(&root)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut origin = String::new();
+    BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
+    let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
+    let service = NavigationService::start_with_download_directory(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+        Arc::clone(relay.counter()), fixture_tls, root.clone()).unwrap();
+    writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
+    assert!(peer.wait().unwrap().success(), "the appliance client should observe the downloaded files and their terminal events");
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}

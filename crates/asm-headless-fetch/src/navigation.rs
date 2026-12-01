@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
@@ -33,6 +33,7 @@ struct PageNetwork {
     cookies: RefCell<cookies::CookieJar>,
     cache: Rc<crate::document_cache::DocumentCache>,
     sessions: crate::https::DocumentSessions,
+    downloads: PathBuf,
 }
 
 impl PageNetwork {
@@ -48,6 +49,7 @@ const MAX_ACTIVE_NAVIGATIONS: usize = 32;
 const MAX_DOCUMENT_REQUESTS: usize = 20;
 
 struct ActiveNavigation {
+    delivery: Rc<Cell<crate::download::Delivery>>,
     trigger: DeadlineTrigger,
     task: smol::Task<()>,
 }
@@ -96,15 +98,20 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint or its consumer thread cannot start.
     pub fn start(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, None)
+        Self::start_for_profile(address, relay, counter, tls, None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
     /// Starts with the cookie database in a Chromium profile's Default directory.
     pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, Some(profile))
+        Self::start_for_profile(address, relay, counter, tls, Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
-    fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<PathBuf>) -> io::Result<Self> {
+    /// Starts with an in-memory profile and a host directory mounted as the appliance download share.
+    pub fn start_with_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, downloads: PathBuf) -> io::Result<Self> {
+        Self::start_for_profile(address, relay, counter, tls, None, downloads)
+    }
+
+    fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<PathBuf>, downloads: PathBuf) -> io::Result<Self> {
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
@@ -125,7 +132,7 @@ impl NavigationService {
                 }
                 None => cookies::CookieJar::in_memory(),
             };
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, cache: Rc::default(), cookies: RefCell::new(cookies) });
+            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, downloads, cache: Rc::default(), cookies: RefCell::new(cookies) });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
@@ -147,6 +154,7 @@ impl NavigationService {
 
     /// Takes the most recent completion for `frame_id`.
     /// A replacement navigation discards the previous completion for that frame.
+    /// An explicit download override delivers attachments through the download manager.
     pub fn take_completion(&self, frame_id: &str) -> Option<NavigationCompletion> {
         let mut completed = self.completed.lock().expect("navigation completions are not poisoned");
         completed.remove(frame_id).filter(|result| !result.target_closed.is_closed()).map(|result| result.completion)
@@ -171,6 +179,7 @@ async fn consume(
 ) {
     let mut ids = RandomIds;
     let mut active: HashMap<String, ActiveNavigation> = HashMap::new();
+    let mut downloads: Vec<ActiveNavigation> = Vec::new();
     let mut pending: VecDeque<NavigationCommand> = VecDeque::new();
     let (wake, finished) = smol::channel::bounded::<()>(1);
     loop {
@@ -180,16 +189,20 @@ async fn consume(
             active.remove(&frame).expect("the completed navigation is owned").task.await;
         }
         pending.retain(|command| !command.target_lifetime().is_closed());
-        while active.len() < MAX_ACTIVE_NAVIGATIONS {
+        for index in (0..downloads.len()).rev() {
+            if downloads[index].task.is_finished() { downloads.swap_remove(index).task.await; }
+        }
+        while active.len() + downloads.len() < MAX_ACTIVE_NAVIGATIONS {
             let Some(mut command) = pending.pop_front() else { break; };
             command.start();
             let frame_id = command.target_id().to_owned();
             completed.lock().expect("navigation completions are not poisoned").remove(&frame_id);
             let loader_id = ids.target_id();
             let (trigger, deadline) = Deadline::controlled();
+            let delivery = Rc::new(Cell::default());
             let task = executor.spawn(navigate(command, loader_id, Rc::clone(&network),
-                deadline, Arc::clone(&completed), wake.clone()));
-            active.insert(frame_id, ActiveNavigation { trigger, task });
+                deadline, Arc::clone(&completed), wake.clone(), Rc::clone(&delivery)));
+            active.insert(frame_id, ActiveNavigation { trigger, task, delivery });
         }
         let stopping = async { let _ = stop.recv().await; Next::Stopped };
         let completed_task = async { let _ = finished.recv().await; Next::Completed };
@@ -224,8 +237,12 @@ async fn consume(
             previous.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
         }
         if let Some(previous) = active.remove(&frame_id) {
-            let _ = previous.trigger.fire(std::time::Duration::ZERO);
-            previous.task.await;
+            if previous.delivery.get() == crate::download::Delivery::Download {
+                downloads.push(previous);
+            } else {
+                let _ = previous.trigger.fire(std::time::Duration::ZERO);
+                previous.task.await;
+            }
         }
         pending.push_back(command);
     }
@@ -233,7 +250,7 @@ async fn consume(
 
 async fn navigate(
     command: NavigationCommand, loader_id: String, network: Rc<PageNetwork>,
-    deadline: Deadline, completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>, wake: Sender<()>,
+    deadline: Deadline, completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>, wake: Sender<()>, delivery: Rc<Cell<crate::download::Delivery>>,
 ) {
     let frame_id = command.target_id().to_owned();
     let cache_load = match command.cache_policy() {
@@ -257,6 +274,8 @@ async fn navigate(
         let page = Session::Page(frame_id.clone());
         let mut cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
         cdp.capture_document(capture.clone());
+        cdp.receive_downloads(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
+            frame_id.clone(), Rc::clone(&delivery)));
         cdp.set_redirect_response(redirect_response.take());
         let mut request = Box::pin(async {
             let counter = Arc::clone(&network.counter);
@@ -266,7 +285,11 @@ async fn navigate(
                 crate::https::https_navigation(network.relay, counter, &url, &network.tls, &network.sessions, headers, &log, &cdp).await.outcome
             }
         });
-        let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },
+        let closed = || async {
+            target_closed.wait_closed().await;
+            if delivery.get() == crate::download::Delivery::Download { std::future::pending::<()>().await; }
+        };
+        let first = smol::future::or(async { closed().await; FirstNavigationResult::TargetClosed },
             smol::future::or(async { let _ = cancellation.as_mut().await; FirstNavigationResult::Cancelled },
             smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
                 async { FirstNavigationResult::Finished(request.as_mut().await) }))).await;
@@ -298,7 +321,7 @@ async fn navigate(
             }
             FirstNavigationResult::Head(head) => {
                 if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
-                let result = smol::future::or(async { target_closed.wait_closed().await; None }, smol::future::or(async { let _ = cancellation.as_mut().await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
+                let result = smol::future::or(async { closed().await; None }, smol::future::or(async { let _ = cancellation.as_mut().await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
                 let Some(result) = result else { let _ = wake.try_send(()); return; };
                 break result;
             }
@@ -314,9 +337,11 @@ async fn navigate(
             }
         }
     };
-    completed.lock().expect("navigation completions are not poisoned").insert(frame_id.clone(), CompletedNavigation {
-        completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,
-    });
+    if delivery.get() == crate::download::Delivery::Document && !target_closed.is_closed() {
+        completed.lock().expect("navigation completions are not poisoned").insert(frame_id.clone(), CompletedNavigation {
+            completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,
+        });
+    }
     let _ = wake.try_send(());
 }
 

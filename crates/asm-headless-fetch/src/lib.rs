@@ -40,6 +40,7 @@ pub use cdp::Cdp;
 
 mod content_decoding;
 mod document_cache;
+mod download;
 
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
@@ -1047,6 +1048,7 @@ async fn fetch_prepared_events(
     let status = response.headers.response_code();
     if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
     let mut body = Vec::new();
+    let mut transferred = 0;
     let mut signalled = false;
     loop {
         log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
@@ -1054,7 +1056,8 @@ async fn fetch_prepared_events(
         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
         match next {
             Some(Ok(chunk)) => {
-                body.extend_from_slice(&chunk);
+                transferred += chunk.len();
+                cdp.receive_chunk(&chunk, &mut body).await;
                 if let Some(ChunkSignal { first, progress }) = signal {
                     progress.store(body.len(), Ordering::SeqCst);
                     if !signalled {
@@ -1070,7 +1073,7 @@ async fn fetch_prepared_events(
             None => break,
         }
     }
-    let encoded_length = cdp::encoded_data_length(&response.headers, body.len());
+    let encoded_length = cdp::encoded_data_length(&response.headers, transferred);
     let body = match content_decoding::decode(mode, status, &response.headers.header_lines(), body).await {
         Ok(body) => body,
         Err(()) => {
@@ -1079,6 +1082,7 @@ async fn fetch_prepared_events(
             return Err(error);
         }
     };
+    cdp.finish_download().await;
     cdp.body_finished(encoded_length, &response.headers.header_lines(), &body);
     let headers = response.headers.header_lines().into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
     Ok(NetworkResponse { status, headers, body })
