@@ -67,6 +67,31 @@ impl Reply {
     }
 }
 
+pub(crate) enum NetworkControl {
+    CacheDisabled(bool),
+    Disable,
+}
+
+pub(crate) fn network_control(message: &[u8], attached: bool) -> Option<Result<(Vec<u8>, NetworkControl), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if !attached && !command.session_id().is_empty() { return None; }
+    let id = command.call_id().expect("a parsed command has an id");
+    let fields = [Field { name: "cacheDisabled", kind: FieldKind::Bool, optional: false }];
+    let result = match command.method() {
+        b"Network.setCacheDisabled" => deserialize_params(command.params(), &fields).map(|values| {
+            let Some(FieldValue::Bool(disabled)) = values.into_iter().next().flatten() else { unreachable!("the required boolean was validated") };
+            NetworkControl::CacheDisabled(disabled)
+        }),
+        b"Network.disable" => deserialize_params(command.params(), &[]).map(|_| NetworkControl::Disable),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(action) => Ok((Reply { call_id: Some(id), body: Ok("{}".to_owned()) }.serialize(), action)),
+        Err(data) => Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
+    })
+}
+
 pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Result<(i32, String), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;

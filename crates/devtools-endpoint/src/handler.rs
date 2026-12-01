@@ -67,6 +67,7 @@ const MAX_PENDING_EVENTS: usize = 1024;
 /// the connection, which drains the queue in publication order.
 pub(crate) struct SessionSink {
     network_enabled: AtomicBool,
+    cache_disabled: AtomicBool,
     active: AtomicBool,
     session_id: Option<String>,
     attachment_count: Option<Arc<AtomicUsize>>,
@@ -190,6 +191,7 @@ impl Handler {
         let (wake, waking) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network_enabled: AtomicBool::new(false),
+            cache_disabled: AtomicBool::new(false),
             active: AtomicBool::new(true),
             session_id: None,
             attachment_count: None,
@@ -212,7 +214,7 @@ impl Handler {
         count.fetch_add(1, Ordering::SeqCst);
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network_enabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            network_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count), queue: Arc::clone(&root.queue),
         });
         sessions.push((Session::Page(target.to_owned()), Arc::downgrade(&sink)));
@@ -447,7 +449,7 @@ impl Handler {
             && (target.url.starts_with("http://") || target.url.starts_with("https://"))
         {
             let target_id = target.id.clone();
-            let command = NavigationCommand { target_id: target_id.clone(), url: target.url.clone(),
+            let command = NavigationCommand { target_id: target_id.clone(), url: target.url.clone(), cache_policy: crate::endpoint::CachePolicy::Default,
                 reply: Some(NavigationReply::Initial), target_closed: target.closed(), registry: Arc::downgrade(&self.registry) };
             if sender.try_send(command).is_err() {
                 registry.close(&target_id);
@@ -461,6 +463,36 @@ impl Handler {
         answer
     }
 
+    fn cache_policy(&self, target: &str) -> crate::endpoint::CachePolicy {
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        if sessions.iter().any(|(session, sink)| {
+            matches!(session, Session::Page(id) if id == target)
+                && sink.upgrade().is_some_and(|sink| sink.is_active() && sink.cache_disabled.load(Ordering::SeqCst))
+        }) {
+            crate::endpoint::CachePolicy::Bypass
+        } else {
+            crate::endpoint::CachePolicy::Default
+        }
+    }
+
+    pub(crate) fn handle_network_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
+        let Session::Page(target) = session else { return None; };
+        if !sink.is_active() || self.registry().get(target).is_none() { return None; }
+        Some(match crate::cdp::network_control(message, sink.session_id.is_some())? {
+            Ok((reply, crate::cdp::NetworkControl::CacheDisabled(disabled))) => {
+                sink.cache_disabled.store(disabled, Ordering::SeqCst);
+                Answer { reply, enabled_network: false }
+            }
+            Ok((reply, crate::cdp::NetworkControl::Disable)) => {
+                sink.network_enabled.store(false, Ordering::SeqCst);
+                sink.cache_disabled.store(false, Ordering::SeqCst);
+                Answer { reply, enabled_network: false }
+            }
+            Err(reply) => Answer { reply, enabled_network: false },
+        })
+    }
+
     pub(crate) fn handle_navigation(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let (Some(sender), Session::Page(target_id)) = (&self.navigation, session) else { return None; };
         let target_closed = {
@@ -472,7 +504,7 @@ impl Handler {
         match crate::cdp::navigation_request(message, sink.session_id.is_some())? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok((id, url)) => {
-                let command = NavigationCommand { target_id: target_id.clone(), url, reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
+                let command = NavigationCommand { target_id: target_id.clone(), url, cache_policy: self.cache_policy(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
                     registry: Arc::downgrade(&self.registry) };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })

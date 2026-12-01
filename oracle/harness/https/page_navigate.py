@@ -12,13 +12,14 @@ def http1(status: str, headers: bytes, body: bytes = b'') -> bytes:
             + f'Content-Length: {len(body)}\r\n\r\n'.encode('ascii') + body)
 
 
-def main() -> None:
+def document_cases():
     cases, policy, trust, moment = fixture.sample()
     template = cases[0]
     cases.append({**template, 'name': 'mismatch', 'host': 'mismatch.https.test'})
     intermediate = template['chain'][1]
     html = b'<!doctype html><link rel="icon" href="data:,"><p>' + b'content ' * 100 + b'</p>'
     peers = {
+        'verified-h2': {},
         'reset': {'h2_response': PREFIX, 'h2_after_headers': [TERMINATIONS['reset-cancel']]},
         'no-content': {'http1_response': b'HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n'},
         'reset-content': {'http1_response': http1('205 Reset Content', b'')},
@@ -36,8 +37,13 @@ def main() -> None:
     cases.extend({**template, 'name': name, 'host': host, 'chain': [leaf, intermediate], **response}
                  for (name, response), host in zip(peers.items(), hosts, strict=True))
     template['supersede'] = True
+    return cases, policy, trust, moment
+
+
+def main() -> None:
+    cases, policy, trust, moment = document_cases()
     result = fixture.run(cases, policy, trust, label='https-page-navigate', pinned_time=moment,
-                         capture_network=True, http2_cases=('reset',))
+                         capture_network=True, http2_cases=('verified-h2', 'reset'))
     raw = json.loads(result['output'])
     for case in cases:
         name = case['name']

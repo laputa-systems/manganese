@@ -1,0 +1,103 @@
+"""Compare the live document service with the frozen browser using the same CDP client, SOCKS relay and TLS origins."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def observe_service(config: str) -> None:
+    with subprocess.Popen(['/document-service', '/fixture/root.der'], stdin=subprocess.PIPE) as service:
+        try:
+            code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', config], timeout=150)
+            if code:
+                raise RuntimeError(f'HTTPS fixture client exited with {code}')
+        finally:
+            service.stdin.close()
+            try:
+                code = service.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                service.kill()
+                service.wait()
+                raise
+            if code:
+                raise RuntimeError(f'document service exited with {code}')
+
+
+def document(raw, case):
+    import fixture
+    from network import navigation, normalize
+
+    name, url = case['name'], f"https://{case['host']}/"
+    events = raw['network'][name]
+    request = navigation(events, url)
+    reply = raw['observed'][name]['navigate']
+    loader = reply['loaderId']
+    if not loader or request['requestId'] != loader or request['loaderId'] != loader or request['frameId'] != reply['frameId']:
+        raise ValueError(f'{name}: document identifiers differ between Network and Page')
+    if any(m['params']['requestId'] != loader for m in events):
+        raise ValueError(f'{name}: a document event belongs to another loader')
+    if not any(c['host'] == case['host'] and c['port'] == 443 for c in raw['connects'][name]):
+        raise ValueError(f'{name}: the document did not reach the SOCKS relay')
+    result = raw['observed'][name]
+    if result['error'] == 'OK' and result['target_url'] != url:
+        raise ValueError(f'{name}: the completed document did not commit its URL')
+    if name != 'mismatch':
+        expected_url = 'about:blank' if reply.get('errorText') else url
+        if result['target_url'] != expected_url:
+            raise ValueError(f'{name}: committed URL {result["target_url"]!r}, expected {expected_url!r}')
+    if case.get('supersede'):
+        superseded = result['superseded']['result']
+        previous = superseded.get('loaderId')
+        if not previous or previous == loader or superseded != {
+                'frameId': reply['frameId'], 'loaderId': previous, 'errorText': 'net::ERR_ABORTED', 'isDownload': False}:
+            raise ValueError(f'{name}: previous navigation was not aborted on the same frame')
+    headers = bytes.fromhex(raw['first_headers'][name]) if name in ('verified-h2', 'reset') else None
+    return (reply.get('errorText'), reply['isDownload'], result.get('security'), headers,
+            fixture.observed_view(result), normalize(events, url))
+
+
+def main() -> None:
+    import fixture
+    import launch
+
+    root = fixture.ROOT
+    target = Path(os.environ.get('CARGO_TARGET_DIR', root / '.work/tmp/target')).resolve()
+    env = {**os.environ, 'CARGO_TARGET_DIR': str(target), 'TMPDIR': str(root / '.work/tmp'), 'RUSTC_WRAPPER': 'kache'}
+    subprocess.run(['cargo', 'build', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
+                    '-p', 'asm-headless-fetch', '--example', 'document_service'], cwd=root, env=env, check=True)
+    binary = target / 'x86_64-unknown-linux-musl/debug/examples/document_service'
+    from page_navigate import document_cases
+    cases, policy, trust, moment = document_cases()
+    result = fixture.run(cases, policy, trust, label='document-service', pinned_time=moment, capture_network=True,
+                         http2_cases=('verified-h2', 'reset'))
+    files = result['run_dir'] / 'fixture'
+    (files / 'root.der').write_bytes(trust[0].der)
+    candidate = subprocess.run([
+        'docker', 'run', '--rm', '--network', 'none',
+        '-v', f'{binary}:/document-service:ro', '-v', f'{files}:/fixture:ro',
+        '-v', f'{root / "oracle/launch"}:/launch:ro', '-v', f'{Path(__file__).resolve().parent}:/https:ro',
+        launch.PROBE_IMAGE, 'python3', '-B', '/https/document_service.py', '--observe', json.dumps(result['config']),
+    ], stdout=subprocess.PIPE, text=True)
+    if candidate.returncode:
+        raise RuntimeError(f'document service observation exited with {candidate.returncode}')
+    (result['run_dir'] / 'candidate.json').write_text(candidate.stdout)
+    raw = json.loads(candidate.stdout)
+    reference = json.loads(result['output'])
+    differences = []
+    for case in cases:
+        want, got = document(reference, case), document(raw, case)
+        if got != want:
+            differences.append(f'{case["name"]}: expected {want}, received {got}')
+        else:
+            print(f'{case["name"]}: matching navigation, certificate result and Network transfer')
+    if differences:
+        raise ValueError('\n'.join(differences))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--observe']:
+        observe_service(sys.argv[2])
+    else:
+        main()

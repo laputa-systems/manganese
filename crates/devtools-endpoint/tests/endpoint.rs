@@ -561,3 +561,39 @@ fn dropping_endpoint_closes_an_idle_keep_alive_connection() {
     let mut byte = [0u8; 1];
     assert_eq!(stream.read(&mut byte).expect("connection closes"), 0);
 }
+
+#[test]
+fn flattened_cache_overrides_combine_and_detach_with_their_session() {
+    use devtools_endpoint::endpoint::CachePolicy;
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        "127.0.0.1:0".parse().unwrap(), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    let mut sessions = Vec::new();
+    for id in [1, 2] {
+        send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+        let session = field(&next_message(&mut browser), "sessionId");
+        assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+        sessions.push(session);
+    }
+    for (id, session, disabled) in [(3, &sessions[0], true), (4, &sessions[1], false)] {
+        send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Network.setCacheDisabled","params":{{"cacheDisabled":{disabled}}},"sessionId":"{session}"}}"#));
+        let reply = next_message(&mut browser);
+        assert!(reply.contains(&format!("\"id\":{id},\"result\":{{}}")), "{reply}");
+        assert_eq!(field(&reply, "sessionId"), *session);
+    }
+    for (id, expected) in [(5, CachePolicy::Bypass), (7, CachePolicy::Default)] {
+        if id == 7 {
+            send_command(&mut browser, &format!(r#"{{"id":6,"method":"Target.detachFromTarget","params":{{"sessionId":"{}"}}}}"#, sessions[0]));
+            assert!(next_message(&mut browser).contains(r#""method":"Target.detachedFromTarget""#));
+            assert_eq!(next_message(&mut browser), r#"{"id":6,"result":{}}"#);
+        }
+        send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"http://cache.test/"}},"sessionId":"{}"}}"#, sessions[1]));
+        let navigation = smol::block_on(receiver.recv()).expect("the navigation reaches its consumer");
+        assert_eq!(navigation.cache_policy(), expected);
+        assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
+        let reply = next_message(&mut browser);
+        assert_eq!(field(&reply, "sessionId"), sessions[1]);
+        assert!(reply.contains(&format!("\"id\":{id},\"result\":")), "{reply}");
+    }
+}
