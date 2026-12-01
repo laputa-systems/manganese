@@ -971,6 +971,31 @@ enum Dialed {
     Http2(HttpsStream),
 }
 
+enum ConnectLogPhase {
+    Transport,
+    Tls,
+    Complete,
+}
+
+struct ConnectLogGuard<'a> {
+    log: &'a NetLog,
+    retained: &'a RetainedConnections,
+    phase: ConnectLogPhase,
+}
+
+impl Drop for ConnectLogGuard<'_> {
+    fn drop(&mut self) {
+        match self.phase {
+            ConnectLogPhase::Transport => {
+                crate::netlog::connect_transport_cancelled(self.log, SourceType::SslConnectJob, self.retained.len() != 0);
+                crate::netlog::tls_connect_failed(self.log, Some(crate::cdp::ERR_ABORTED));
+            }
+            ConnectLogPhase::Tls => crate::netlog::tls_connect_failed(self.log, Some(crate::cdp::ERR_ABORTED)),
+            ConnectLogPhase::Complete => {}
+        }
+    }
+}
+
 async fn dial_https(
     egress: &SocksConnector<TrackedRelay>,
     retained: &RetainedConnections,
@@ -982,15 +1007,18 @@ async fn dial_https(
     log: &NetLog,
 ) -> Result<Dialed, HttpsDialError> {
     crate::netlog::connect_begin(log, relay, SourceType::SslConnectJob);
+    let mut connect_log = ConnectLogGuard { log, retained, phase: ConnectLogPhase::Transport };
     let mut attempt = 1;
     let stream = loop {
         let tunnel = match egress.connect(&destination).await {
             Ok(tunnel) => {
                 crate::netlog::connect_transport_complete(log, SourceType::SslConnectJob);
+                connect_log.phase = ConnectLogPhase::Tls;
                 tunnel
             }
             Err(error) => {
                 crate::netlog::connect_failed(log, SourceType::SslConnectJob, &error);
+                connect_log.phase = ConnectLogPhase::Complete;
                 return Err(HttpsDialError::Connect(error));
             }
         };
@@ -998,6 +1026,7 @@ async fn dial_https(
         match tls.connect(tunnel, destination.host(), protocols).await {
             Ok(stream) => {
                 crate::netlog::tls_handshake_complete(log, attempt);
+                connect_log.phase = ConnectLogPhase::Complete;
                 break stream;
             }
             Err(failure) => {
@@ -1009,10 +1038,12 @@ async fn dial_https(
                 retained.release();
                 if !retry {
                     crate::netlog::tls_connect_failed(log, code);
+                    connect_log.phase = ConnectLogPhase::Complete;
                     return Err(error);
                 }
                 attempt += 1;
                 crate::netlog::connect_attempt(log, relay, SourceType::SslConnectJob);
+                connect_log.phase = ConnectLogPhase::Transport;
             }
         }
     };

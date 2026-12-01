@@ -204,6 +204,16 @@ pub(crate) fn connect_job_end(log: &NetLog, source: SourceType) {
     log.end(source, 1, "CONNECT_JOB");
 }
 
+pub(crate) fn connect_transport_cancelled(log: &NetLog, source: SourceType, connected: bool) {
+    let code = Some(crate::cdp::ERR_ABORTED);
+    if connected {
+        relay_connected(log, source);
+    } else {
+        end_with_error(log, source, 1, "TCP_CONNECT_JOB_CONNECT", code);
+    }
+    end_with_error(log, source, 1, "SOCKS_CONNECT_JOB_CONNECT", code);
+}
+
 pub(crate) fn connect_failed(log: &NetLog, source: SourceType, error: &ConnectError) {
     if matches!(error, ConnectError::Socks(_) | ConnectError::Transport(_) | ConnectError::HandshakeTimedOut) {
         relay_connected(log, source);
