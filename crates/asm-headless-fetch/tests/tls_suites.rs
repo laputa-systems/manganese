@@ -9,14 +9,14 @@ use asm_headless_fetch::{
     rsa_fixture_tls, spawn_relay,
 };
 use http1::client::SendError;
-use rustls::error::{AlertDescription, PeerIncompatible};
+use rustls::error::{AlertDescription, PeerMisbehaved};
 use tls_client::{BrowserTls, NetError, TlsFailure};
 
 const ERR_SSL_PROTOCOL_ERROR: i32 = -107;
 const OPENSSL_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
 // (wire code, TLS version, credential) for the suites the advertised list shares with the provider.
-const SUPPORTED: [(u16, &str, Credential); 11] = [
+const SUPPORTED: [(u16, &str, Credential); 15] = [
     (0x1301, "tls1.3", Credential::Rsa),
     (0x1302, "tls1.3", Credential::Rsa),
     (0x1303, "tls1.3", Credential::Rsa),
@@ -26,16 +26,19 @@ const SUPPORTED: [(u16, &str, Credential); 11] = [
     (0xc030, "tls1.2", Credential::Rsa),
     (0xcca9, "tls1.2", Credential::Ec),
     (0xcca8, "tls1.2", Credential::Rsa),
+    (0xc013, "tls1.2", Credential::Rsa),
+    (0xc014, "tls1.2", Credential::Rsa),
     (0x009c, "tls1.2", Credential::Rsa),
     (0x009d, "tls1.2", Credential::Rsa),
+    (0x002f, "tls1.2", Credential::Rsa),
+    (0x0035, "tls1.2", Credential::Rsa),
 ];
 
-// Advertised by the browser profile, absent from the rustls-graviola provider.
-const UNIMPLEMENTED: [u16; 4] = [0xc013, 0xc014, 0x002f, 0x0035];
-
-// The static-RSA GCM suites need a peer that holds the certificate key and can
-// decrypt the premaster; the in-process rustls server never selects them.
-const OPENSSL_CIPHERS: [(u16, &str); 2] = [(0x009c, "AES128-GCM-SHA256"), (0x009d, "AES256-GCM-SHA384")];
+const OPENSSL_CIPHERS: [(u16, &str); 6] = [
+    (0x009c, "AES128-GCM-SHA256"), (0x009d, "AES256-GCM-SHA384"),
+    (0xc013, "ECDHE-RSA-AES128-SHA"), (0xc014, "ECDHE-RSA-AES256-SHA"),
+    (0x002f, "AES128-SHA"), (0x0035, "AES256-SHA"),
+];
 
 fn response(body: &[u8]) -> Vec<u8> {
     let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
@@ -179,30 +182,19 @@ fn every_supported_suite_completes_and_carries_application_data() {
 }
 
 #[test]
-fn every_unimplemented_suite_is_refused_at_selection() {
-    for suite in UNIMPLEMENTED {
-        let (fetched, relay) = fetch(HttpsOrigin::new(OriginScript::Answer(server_hello_selecting(suite))), &fixture_tls());
-        match &fetched.outcome {
-            Err(FetchError::Http1(SendError::Connect(HttpsDialError::Tls(TlsFailure::Handshake { net_error, source })))) => {
-                assert_eq!(*net_error, NetError::SslProtocolError, "{suite:04x}");
-                match source {
-                    rustls::Error::PeerIncompatible(PeerIncompatible::ServerSelectedUnimplementedCipherSuite(selected)) => {
-                        assert_eq!(selected.0, suite, "{suite:04x} refused at suite selection");
-                    }
-                    other => panic!("{suite:04x} must be refused at suite selection, got {other:?}"),
-                }
-            }
-            other => panic!("{suite:04x} must be refused, got {other:?}"),
+fn a_suite_outside_the_browser_profile_is_refused_at_selection() {
+    let suite = 0xc009;
+    let (fetched, relay) = fetch(HttpsOrigin::new(OriginScript::Answer(server_hello_selecting(suite))), &fixture_tls());
+    match &fetched.outcome {
+        Err(FetchError::Http1(SendError::Connect(HttpsDialError::Tls(TlsFailure::Handshake { net_error, source })))) => {
+            assert_eq!(*net_error, NetError::SslProtocolError);
+            assert!(matches!(source, rustls::Error::PeerMisbehaved(PeerMisbehaved::SelectedUnofferedCipherSuite)), "{source:?}");
         }
-        assert_eq!(fetched.outcome.as_ref().err().and_then(FetchError::net_error), Some(ERR_SSL_PROTOCOL_ERROR), "{suite:04x}");
-        let observations = relay.observations();
-        assert_eq!(
-            *observations.tls.client_alert.lock().expect("alert lock"),
-            Some(AlertDescription::HandshakeFailure),
-            "{suite:04x} alerts handshake_failure"
-        );
-        assert!(!observations.request_seen.load(Ordering::SeqCst), "{suite:04x} sends no request");
-        assert_eq!(relay.counter().active(), 0, "{suite:04x} closes the tunnel");
-        println!("{suite:04x} refused: ServerSelectedUnimplementedCipherSuite, handshake_failure, {ERR_SSL_PROTOCOL_ERROR}");
+        other => panic!("{suite:04x} must be refused, got {other:?}"),
     }
+    assert_eq!(fetched.outcome.as_ref().err().and_then(FetchError::net_error), Some(ERR_SSL_PROTOCOL_ERROR));
+    let observations = relay.observations();
+    assert_eq!(*observations.tls.client_alert.lock().expect("alert lock"), Some(AlertDescription::IllegalParameter));
+    assert!(!observations.request_seen.load(Ordering::SeqCst));
+    assert_eq!(relay.counter().active(), 0);
 }
