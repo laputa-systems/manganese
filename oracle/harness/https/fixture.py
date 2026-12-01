@@ -144,11 +144,13 @@ def observed_view(observed):
     return {'error': 'OK', 'ct': observed.get('ct'), 'chain': [hashlib.sha256(base64.b64decode(c)).hexdigest() for c in observed['chain']]}
 
 
-def run(cases, policy, trust, *, oracle, label='https-fixture', pinned_time=None, page=PAGE, files_dir=None,
-        policy_dir=POLICY_DIR, policy_file=POLICY_FILE, capture_clienthello=False, http2_cases=()):
-    oracle = pathlib.Path(oracle)
-    if not oracle.is_file():
-        raise SystemExit(f'{oracle} is missing; run make cert-verify-harness')
+def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time=None, page=PAGE, files_dir=None,
+        policy_dir=POLICY_DIR, policy_file=POLICY_FILE, capture_clienthello=False, http2_cases=(), sidecar_image=None):
+    """Drive the frozen browser through the sidecar. With ORACLE, also compare cert-verify."""
+    if oracle is not None:
+        oracle = pathlib.Path(oracle)
+        if not oracle.is_file():
+            raise SystemExit(f'{oracle} is missing; run make cert-verify-harness')
     run_dir = launch.new_run_dir(label, 'headless')
     files = pathlib.Path(files_dir) if files_dir is not None else run_dir / 'fixture'
     files.mkdir(parents=True, exist_ok=True)
@@ -157,7 +159,7 @@ def run(cases, policy, trust, *, oracle, label='https-fixture', pinned_time=None
         (files / f"{item['name']}.key.pem").write_bytes(item['key'].path.read_bytes())
     config = {
         'cases': [{'name': item['name'], 'host': item['host'], 'path': item.get('path', '/'),
-                   'http2': item['name'] in http2_cases,
+                   'http2': item['name'] in http2_cases, 'force': item.get('force'),
                    'chain': f"{item['name']}.chain.pem", 'key': f"{item['name']}.key.pem"} for item in cases],
         'page': b64(page),
         'pinned_time': pinned_time,
@@ -171,8 +173,10 @@ def run(cases, policy, trust, *, oracle, label='https-fixture', pinned_time=None
         encoded = b64(json.dumps(policy).encode())
         session.root(f'mkdir -p {policy_dir} && echo {encoded} | base64 -d > {policy_dir}/{policy_file} && chmod 644 {policy_dir}/{policy_file}')
         _, browser = session.start_browser('headless')
-        output = session.sidecar(['python3', '-B', '/https-fixture/sidecar.py', json.dumps(config)],
-                                 {ROOT / 'oracle/harness/https': '/https-fixture:ro', files: '/fixture:ro'}, timeout=600)
+        command = ['python3', '-B', '/https-fixture/sidecar.py', json.dumps(config)]
+        mounts = {ROOT / 'oracle/harness/https': '/https-fixture:ro', files: '/fixture:ro'}
+        output = (session.sidecar(command, mounts, timeout=600) if sidecar_image is None
+                  else session.sidecar(command, mounts, timeout=600, image=sidecar_image))
         (run_dir / 'observed.json').write_text(output)
         shutdown = session.probe('--close')
         if not shutdown.get('shutdown', {}).get('ok') or browser.wait(timeout=15) != 0:
@@ -184,22 +188,32 @@ def run(cases, policy, trust, *, oracle, label='https-fixture', pinned_time=None
         session.close()
     result = json.loads(output)
     times = [pinned_time if pinned_time is not None else result['observed'][item['name']]['started'] for item in cases]
-    records = [encode(Record(moment, item['host'].encode(), [cert.der for cert in item['chain']], trust))
-               for item, moment in zip(cases, times)]
-    outputs = harness(oracle, records)
-    failures, comparisons = [], []
-    for item, moment, output_text in zip(cases, times, outputs):
-        observed = observed_view(result['observed'][item['name']])
-        expected = expected_view(output_text)
-        if observed != expected:
-            failures.append(f"{item['name']}: browser {json.dumps(observed)} harness {json.dumps(expected)} handshakes "
-                             f"{result['handshakes'][item['name']]}")
-        comparisons.append({
-            'name': item['name'], 'host': item['host'], 'pinned_time': moment,
-            'browser': observed, 'harness': expected,
-            'handshakes': result['handshakes'][item['name']],
-            'socks_connect': result['connects'][item['name']],
-        })
+    if oracle is None:
+        comparisons = [{'name': item['name'], 'host': item['host'], 'pinned_time': moment,
+                        'browser': observed_view(result['observed'][item['name']]),
+                        'handshakes': result['handshakes'][item['name']],
+                        'forced': result.get('forced', {}).get(item['name'], []),
+                        'socks_connect': result['connects'][item['name']]}
+                       for item, moment in zip(cases, times)]
+        failures = []
+    else:
+        records = [encode(Record(moment, item['host'].encode(), [cert.der for cert in item['chain']], trust))
+                   for item, moment in zip(cases, times)]
+        outputs = harness(oracle, records)
+        failures, comparisons = [], []
+        for item, moment, output_text in zip(cases, times, outputs):
+            observed = observed_view(result['observed'][item['name']])
+            expected = expected_view(output_text)
+            if observed != expected:
+                failures.append(f"{item['name']}: browser {json.dumps(observed)} harness {json.dumps(expected)} handshakes "
+                                 f"{result['handshakes'][item['name']]}")
+            comparisons.append({
+                'name': item['name'], 'host': item['host'], 'pinned_time': moment,
+                'browser': observed, 'harness': expected,
+                'handshakes': result['handshakes'][item['name']],
+                'forced': result.get('forced', {}).get(item['name'], []),
+                'socks_connect': result['connects'][item['name']],
+            })
     evidence = {
         'fixture': 'oracle/harness/https',
         'run_dir': str(run_dir.relative_to(ROOT)),
@@ -215,6 +229,7 @@ def run(cases, policy, trust, *, oracle, label='https-fixture', pinned_time=None
         'clienthellos': result.get('clienthellos', {}),
         'http2': result.get('http2', {}),
         'http2_server': result.get('http2_server', {}),
+        'forced': result.get('forced', {}),
         'failures': failures,
     }
     (run_dir / 'evidence.json').write_text(json.dumps(evidence, indent=2, sort_keys=True))
