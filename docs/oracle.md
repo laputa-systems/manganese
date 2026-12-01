@@ -27,6 +27,15 @@ The campaign target is `x86_64-unknown-linux-musl` (owner, 2026-11-28; requireme
 
 Large inputs and outputs never enter git. They are content-addressed blobs in the owner's OCI registry (owner, 2026-11-24): fetched anonymously from `https://oci-blobs.17166969.xyz/sha256/<hex>` and published with `stuff publish oci --layout <dir> --repository <name> --tag <tag>`. The repositories are `manganese/oracle-inputs` (archives, Chromium and toolchain source inputs, builder packages), `manganese/corpora` and `manganese/goldens`. `scripts/artifact fetch` verifies the SHA-256 and size of every download into `$MANGANESE_STORE` (default `$HOME/.local/share/manganese/store`). That store is durable; `.work/` is disposable. Publishing needs `stuff` credentials and the registry's private endpoint. Without them, new blobs stay in the local store and are listed for the owner to publish.
 
+On 2026-12-01 all 79,135 distinct input and output digests in `goldens.lock` at
+`a7461c6` passed anonymous hash and size verification. The initial readback found 67,777
+blobs available. Two immutable `manganese/goldens` tags restored the missing 11,358.
+The manifest for `2026-12-01-n6-a7461c6-v2-p01` contains 100 layers and
+`2026-12-01-n6-a7461c6-v2-p02` contains 11,258. Each public manifest matched its
+expected digest and size listing, and every added layer passed anonymous download and
+rehashing. To recover a single value, use its digest and size from the lock with
+`scripts/artifact fetch`. The November numbered tags alone omit pinned values.
+
 ## Golden boxes
 
 A golden box wraps one oracle subsystem behind a seam Chromium already has. Seams where Chromium already serializes data come first, because their formats exist and every real page exercises them:

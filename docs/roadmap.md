@@ -15,7 +15,7 @@ This is the single plan for this repository: all current and future work, and th
 - **TLS:** The candidate and frozen browser completed all 15 forced suites. Graviola `d86c811bd` and Rustls `1ddccc5e` are pushed and pinned. The initial ClientHello comparison passed twice after tying each captured handshake to the document request. TLS 1.2 resumed documents reverify the authenticated session chain. The frozen browser also retains certificate transparency details across resumption. Carrying that evidence through Rustls, further resumption and ticket behavior, retained client authentication and the remaining handshake profile stay open under O03. See [Oracle](oracle.md).
 - **SQLite regression:** `2bbac57` fixes the premature reader abort on deferred nested schema rollback. The 398 seen cases, 260 holdouts and all 5,436 cases from `make box-fuzz BOX=sqlite SEED=1796086922123610536 CASES=5436` passed. Case 5435 is the original failure. The Rust regression is `crates/sqlite/tests/nested_rollback.rs`.
 - **Other open work:** file the owed `Upstream draft:` issues in the leveldb-rs fork at `9c32133` and the Turso fork at `f7f24ec99e`. On the next zstd oracle build, replay the empty compressed-block frame before filing the zstd-rs draft for `7745aae` or reverting it with a regression case.
-- **Environment:** N5 is available here. The pinned Shadowdriver SDK passed all eleven workload categories on frozen Hydrogen. The crawler completed its ten fixture captures and released all CDP sockets. Candidate client qualification remains open. [N4, N6 and N8](#needs-environment) remain. N6 has publishing credentials on this host. Anonymous reads verified 67,777 of the 79,135 distinct pinned inputs and outputs. The 11,358 missing blobs comprise 10 baseline selftest values and 11,348 later additions. The first tag published at generation `efdf19ae984d685cbcba0be9` and all 100 blobs passed public readback. The remaining 11,258 inputs are staged as one manifest and await promotion and verification.
+- **Environment:** N5 is available here. The pinned Shadowdriver SDK passed all eleven workload categories on frozen Hydrogen. The crawler completed its ten fixture captures and released all CDP sockets. Candidate client qualification remains open. [N4 and N8](#needs-environment) remain. N6 is complete for the current lock. Anonymous downloads verified the SHA-256 and size of all 79,135 distinct pinned inputs and outputs. [Artifact recovery](oracle.md#artifact-store) lists the two repair tags.
 
 ## Resume: owner reorientation (2026-11-28)
 
@@ -356,8 +356,9 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 | ID | Proof | Command the owner runs |
 |---|---|---|
 | N4 | Appliance acceptance | Build the x86_64 production appliance image from the Manganese archive, then run the appliance's interop, profile-mode, audio-worklet, render-pass, egress, adblock and soak suites |
-| N6 | Publish corpora and goldens | On a host with `stuff` credentials: `scripts/artifact publish manganese/goldens:<tag> <files>` for the store entries the executor lists |
 | N8 | Appliance-kernel platform check | After `process-host` is accepted: run that assembly under the x86_64 appliance kernel (role launch, sandbox, IPC and shared memory, the census's synchronization and mapping operations, clean shutdown). It is a disposable diagnostic fixture, not a shipped image |
+
+N6 was resolved on 2026-12-01 for the corpus in `a7461c6`. New or changed pins still need publication and public readback.
 
 N5 was resolved on 2026-12-01. The frozen Shadowdriver image's 796 tracked inputs matched revision `ee03cdbd33ef3d096ef41d855c8a670444baa4a5`. Both the SDK and crawler passed ten attach/detach cycles with zero live sockets before and after. Clause 7.5 runs the pinned clients with `make contract CLAUSES=7.5` on the selected archive.
 
