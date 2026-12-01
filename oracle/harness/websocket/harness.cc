@@ -522,11 +522,12 @@ class Events : public net::WebSocketEventInterface {
 };
 
 std::string DecodeFrameHeader(std::string_view frame, size_t* header_length, size_t* payload_length, bool* fin,
-                              bool* masked, int* length_bits, std::optional<uint32_t>* mask) {
+                              bool* rsv1, bool* masked, int* length_bits, std::optional<uint32_t>* mask) {
   if (frame.size() < 2) return "short";
   const auto* bytes = reinterpret_cast<const unsigned char*>(frame.data());
   *fin = (bytes[0] & 0x80) != 0;
-  if (bytes[0] & 0x70) return "reserved";
+  *rsv1 = (bytes[0] & 0x40) != 0;
+  if (bytes[0] & 0x30) return "reserved";
   uint8_t opcode = bytes[0] & 0x0f;
   if (opcode != 0x0 && opcode != 0x1 && opcode != 0x2 && opcode != 0x8 && opcode != 0x9 && opcode != 0xa) return "opcode";
   *masked = (bytes[1] & 0x80) != 0;
@@ -560,10 +561,10 @@ std::string DecodeFrameHeader(std::string_view frame, size_t* header_length, siz
 void RecordFrames(Recorder* recorder, std::string* rest) {
   while (!rest->empty()) {
     size_t header_length = 0, payload_length = 0;
-    bool fin = false, masked = false;
+    bool fin = false, rsv1 = false, masked = false;
     int length_bits = 0;
     std::optional<uint32_t> mask;
-    std::string error = DecodeFrameHeader(*rest, &header_length, &payload_length, &fin, &masked, &length_bits, &mask);
+    std::string error = DecodeFrameHeader(*rest, &header_length, &payload_length, &fin, &rsv1, &masked, &length_bits, &mask);
     if (!error.empty()) {
       recorder->Line("badframe " + error);
       return;
@@ -575,7 +576,7 @@ void RecordFrames(Recorder* recorder, std::string* rest) {
       payload[i] = static_cast<char>(static_cast<unsigned char>(payload[i]) ^ ((*mask >> (24 - 8 * (i % 4))) & 0xff));
     }
     recorder->Line("frame " + std::string(fin ? "1" : "0") + " " + std::to_string(opcode) + " " +
-                   std::to_string(length_bits) + " " + (masked ? "1" : "0"));
+                   std::to_string(length_bits) + " " + (masked ? "1" : "0") + (rsv1 ? " rsv1" : ""));
     recorder->HexBlock("payload", payload);
     rest->erase(0, header_length + payload_length);
   }

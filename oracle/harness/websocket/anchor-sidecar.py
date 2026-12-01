@@ -6,6 +6,7 @@ import struct
 import sys
 import threading
 import time
+import zlib
 
 sys.path.insert(0, '/launch')
 from cdp import Cdp
@@ -130,9 +131,11 @@ class Socks(socketserver.BaseRequestHandler):
 
     def websocket(self, head, rest):
         key = header(head, b'sec-websocket-key')
-        response = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept_key(key) + b'\r\nSec-WebSocket-Protocol: chat\r\n\r\n'
+        response = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept_key(key) + b'\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n'
         self.request.sendall(response)
-        self.request.sendall(b'\x81\x06server')
+        stream = zlib.compressobj(level=-1, wbits=-15, memLevel=8, strategy=zlib.Z_DEFAULT_STRATEGY)
+        compressed = stream.compress(b'server') + stream.flush(zlib.Z_SYNC_FLUSH)
+        self.request.sendall(b'\xc1' + bytes([len(compressed) - 4]) + compressed[:-4])
         frames = read_frames(self.request, rest)
         with LOCK:
             CAPTURED['request'] = base64.b64encode(head).decode()

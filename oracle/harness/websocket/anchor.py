@@ -9,7 +9,7 @@ root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / 'oracle/launch'))
 sys.path.insert(0, str(root / 'oracle/harness/websocket'))
 import launch
-from cases import accept, close_frame, text
+from cases import accept, close_frame, compressor, deflate, frame
 from wire import encode
 
 ORACLE = root / '.work/tmp/websocket/oracle'
@@ -77,7 +77,8 @@ def canonical_frames(data):
         payload = bytearray(data[start:start + length])
         for index in range(len(payload)):
             payload[index] ^= mask[index % 4]
-        lines.append(f'frame {1 if fin else 0} {opcode} {bits} {1 if masked else 0}')
+        rsv1 = data[position] & 0x40 != 0
+        lines.append(f'frame {1 if fin else 0} {opcode} {bits} {1 if masked else 0}{" rsv1" if rsv1 else ""}')
         lines.append(f'payload {len(payload)} {bytes(payload).hex()}')
         position = start + length
     return lines
@@ -150,7 +151,8 @@ def main():
         'accept_language': field(headers, b'accept-language').decode('latin-1'),
         'subprotocols': protocols,
         'headers': [('User-Agent', field(headers, b'user-agent').decode('latin-1'))] + caller,
-        'segments': [accept() if not protocols else accept([('Sec-WebSocket-Protocol', protocols[0])]), text(b'server'), close_frame(3000, b'bye')],
+        'segments': [accept([('Sec-WebSocket-Extensions', 'permessage-deflate')] + ([('Sec-WebSocket-Protocol', protocols[0])] if protocols else [])),
+                     frame(True, 1, deflate(b'server', compressor()), rsv1=True), close_frame(3000, b'bye')],
         'actions': [('send', True, 1, b'hello'), ('send', True, 2, b'\x01\x02\x03'), ('close', 3000, b'bye')],
         'end': 'close',
     })
