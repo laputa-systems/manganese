@@ -131,9 +131,6 @@ impl Session {
         let code = if ok { 0 } else { self.db().error_code() };
         if !ok {
             self.db().clear_step_error();
-            if code > 25 {
-                self.db().consume_statement_errors(code);
-            }
         }
         out.i32(code);
     }
@@ -273,7 +270,7 @@ impl Session {
                 let slot = input.u8();
                 let sql = input.bytes();
                 if let Some(previous) = self.statements.remove(&slot) {
-                    let old_error = self.db().last_result(previous);
+                    let old_error = self.db().replacement_error(previous);
                     let id = self.db().unique_statement(&sql);
                     self.drop_statement(previous);
                     self.statements.insert(slot, id);
