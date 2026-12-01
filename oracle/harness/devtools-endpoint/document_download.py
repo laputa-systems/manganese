@@ -80,6 +80,45 @@ def compare(endpoint: str, url: str, directory: Path, suggested: str, payloads: 
         client.close()
 
 
+RESUME_PREFIX = 114688
+RESUME_BODY = bytes(range(251)) * 2300
+OLD_DATE = 'Sat, 01 Nov 2025 00:00:00 GMT'
+
+
+def compare_recovery(client: Cdp, base: str, directory: Path, requests: dict[str, list]) -> None:
+    for kind, validator in [('etag', '"revision-1"'), ('date', OLD_DATE), ('restart', None), ('changed', '"revision-1"'), ('exhaust', None)]:
+        address = base + '/recovery/' + kind
+        page = client.page()
+        target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
+        try:
+            client.send('Page.navigate', {'url': address}, session=page)
+            guid = client.wait_event('Browser.downloadWillBegin', timeout=5)['guid']
+            while True:
+                progress = client.wait_event('Browser.downloadProgress', timeout=10)
+                if progress['guid'] != guid:
+                    raise ValueError(f'{kind}: transfer identity changed on retry')
+                if progress['state'] != 'inProgress':
+                    break
+            if kind == 'exhaust':
+                if (progress['state'], progress['receivedBytes']) != ('canceled', 0) or requests[kind] != [(None, None, 'document')] + [(None, None, 'empty')] * 5:
+                    raise ValueError(f'{kind}: unexpected retry budget {requests[kind]}, {progress}')
+                if (directory / 'recovered.bin').read_bytes() != RESUME_BODY[::-1]:
+                    raise ValueError('retry exhaustion replaced the previous download')
+                continue
+            expected = RESUME_BODY[::-1] if kind == 'changed' else RESUME_BODY
+            if (progress['state'], progress['receivedBytes'], progress.get('filePath')) != (
+                    'completed', len(expected), '/home/browser/Downloads/recovered.bin'):
+                raise ValueError(f'{kind}: interrupted file did not recover {progress}')
+            if (directory / 'recovered.bin').read_bytes() != expected:
+                raise ValueError(f'{kind}: received inconsistent representation after recovery')
+            resume_range = f'bytes={RESUME_PREFIX}-' if validator else None
+            if requests[kind] != [(None, None, 'document'), (resume_range, validator, 'empty')]:
+                raise ValueError(f'{kind}: wrong request sequence {requests[kind]}')
+        finally:
+            if any(t['targetId'] == target for t in client.send('Target.getTargets')['targetInfos']):
+                client.send('Target.closeTarget', {'targetId': target})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
@@ -87,12 +126,44 @@ def main() -> None:
     args = parser.parse_args()
     payloads = [(f'attachment-{n}\n'.encode() * 14000) for n in range(7)]
     requests = []
+    recovery = {}
     name = 'résumé.txt'
     release = threading.Event()
     canceled = threading.Event()
 
     class Origin(BaseHTTPRequestHandler):
+        def recovery(self, kind: str) -> None:
+            self.protocol_version = 'HTTP/1.1'
+            attempts = recovery.setdefault(kind, [])
+            attempts.append((self.headers.get('Range'), self.headers.get('If-Range'), self.headers.get('Sec-Fetch-Dest')))
+            if len(attempts) > (6 if kind == 'exhaust' else 2):
+                self.send_error(404)
+                return
+            retry = len(attempts) > 1
+            partial = retry and kind in ('etag', 'date')
+            body = RESUME_BODY[::-1] if retry and kind == 'changed' else RESUME_BODY
+            start = RESUME_PREFIX if partial else 0
+            self.send_response(206 if partial else 200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Disposition', 'attachment; filename=recovered.bin')
+            self.send_header('Connection', 'close')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(body) - start))
+            if partial:
+                self.send_header('Content-Range', f'bytes {start}-{len(body) - 1}/{len(body)}')
+            if kind in ('etag', 'changed'):
+                self.send_header('ETag', '"revision-2"' if retry and kind == 'changed' else '"revision-1"')
+            if kind == 'date':
+                self.send_header('Last-Modified', OLD_DATE)
+            if kind == 'restart':
+                self.send_header('ETag', 'W/"revision-1"')
+            self.end_headers()
+            self.wfile.write(body[start:] if retry and kind != 'exhaust' else body[:RESUME_PREFIX])
+
         def do_GET(self) -> None:
+            if self.path.startswith('/recovery/'):
+                self.recovery(self.path.rsplit('/', 1)[1])
+                return
             if self.path == '/attachment/document':
                 self.send_response(200)
                 self.send_header('Content-Type', 'text/html')
@@ -142,6 +213,12 @@ def main() -> None:
                 endpoint = input()
             try:
                 compare(endpoint, f'http://127.0.0.1:{server.server_port}/attachment', args.directory, name, payloads, release, canceled)
+                client = Cdp.connect(endpoint)
+                try:
+                    client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': '/home/browser/Downloads', 'eventsEnabled': True})
+                    compare_recovery(client, f'http://127.0.0.1:{server.server_port}', args.directory, recovery)
+                finally:
+                    client.close()
             finally:
                 if args.bctl_session:
                     subprocess.run(['bctl', 'cdp-revoke', args.bctl_session, '--url', endpoint], check=True, stdout=subprocess.DEVNULL)

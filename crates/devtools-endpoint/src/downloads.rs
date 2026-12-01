@@ -19,7 +19,8 @@ impl Default for DownloadCancellation {
 }
 
 impl DownloadCancellation {
-    pub(crate) fn cancel(&self) {
+    /// Stops pending network and file work unless the final rename already committed.
+    pub fn cancel(&self) {
         let committed = self.committed.lock().expect("download publication is not poisoned");
         if !*committed { self.sender.close(); }
     }

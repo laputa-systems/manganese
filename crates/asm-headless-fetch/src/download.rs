@@ -48,6 +48,56 @@ fn filename(disposition: &[u8], url: &str) -> String {
     if name.is_empty() { "download".into() } else { name.to_owned() }
 }
 
+fn field<'a>(fields: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
+    fields.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim_ascii())
+}
+
+fn length(fields: &[(&[u8], &[u8])]) -> Option<u64> {
+    std::str::from_utf8(field(fields, b"content-length")?).ok()?.parse().ok()
+}
+
+fn range_validator(protocol: &str, fields: &[(&[u8], &[u8])]) -> Option<Vec<u8>> {
+    if !matches!(protocol, "http/1.1" | "h2") { return None; }
+    if let Some(tag) = field(fields, b"etag") && tag.len() >= 2 && tag.starts_with(b"\"") && tag.ends_with(b"\"") {
+        return Some(tag.to_vec());
+    }
+    let modified = field(fields, b"last-modified")?;
+    let date = http_cache::headers::parse_http_date(field(fields, b"date")?)?;
+    let modified_at = http_cache::headers::parse_http_date(modified)?;
+    (date.saturating_sub(modified_at) >= 60_000_000).then(|| modified.to_vec())
+}
+
+fn resumed_size(fields: &[(&[u8], &[u8])], written: u64, previous: Option<u64>) -> Option<u64> {
+    let value = std::str::from_utf8(field(fields, b"content-range")?).ok()?;
+    let (span, size) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let size = size.parse::<u64>().ok()?;
+    if start.parse::<u64>().ok()? != written || end.parse::<u64>().ok()?.checked_add(1)? != size { return None; }
+    if written >= size || previous.is_some_and(|old| old != size) { return None; }
+    if length(fields).is_some_and(|count| count != size - written) { return None; }
+    Some(size)
+}
+
+pub(crate) struct DownloadRequest {
+    range: Option<(u64, Vec<u8>)>,
+}
+
+impl DownloadRequest {
+    pub(crate) fn apply(&self, request: &mut http1::request::RequestInfo) {
+        let headers = &mut request.caller_headers;
+        headers.clear();
+        if let Some((start, validator)) = &self.range {
+            headers.push((b"Range".to_vec(), format!("bytes={start}-").into_bytes()));
+            headers.push((b"If-Range".to_vec(), validator.clone()));
+        }
+        headers.push((b"Accept-Encoding".to_vec(), b"identity".to_vec()));
+        if request.url.is_cryptographic() || request.url.is_localhost() {
+            headers.extend([(b"Sec-Fetch-Site".to_vec(), b"none".to_vec()), (b"Sec-Fetch-Mode".to_vec(), b"navigate".to_vec()),
+                (b"Sec-Fetch-Dest".to_vec(), b"empty".to_vec())]);
+        }
+    }
+}
+
 struct Staging {
     directory: File,
     name: String,
@@ -104,6 +154,9 @@ struct Transfer {
     root: PathBuf,
     name: String,
     total: u64,
+    wire_length: Option<u64>,
+    written: u64,
+    validator: Option<Vec<u8>>,
     received: u64,
     staging: Option<Staging>,
     codings: Vec<Coding>,
@@ -127,6 +180,7 @@ impl Transfer {
     fn append(mut self, chunk: Vec<u8>) -> io::Result<Self> {
         if self.cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
         self.file()?.file.write_all(&chunk)?;
+        self.written += chunk.len() as u64;
         if !self.codings.is_empty() { return Ok(self); }
         self.received += chunk.len() as u64;
         if self.last_progress.is_none_or(|time| time.elapsed() >= std::time::Duration::from_millis(500)) {
@@ -137,6 +191,7 @@ impl Transfer {
     }
 
     fn finish(mut self) -> io::Result<()> {
+        if self.wire_length.is_some_and(|length| self.written != length) { return Err(io::ErrorKind::UnexpectedEof.into()); }
         let cancellation = Arc::clone(&self.cancellation);
         while let Some(coding) = self.codings.pop() {
             let next = format!(".{}.{}.crdownload", self.guid, self.codings.len());
@@ -165,6 +220,7 @@ impl Drop for Transfer {
     fn drop(&mut self) {
         self.publisher.end_download(&self.guid);
         if !self.completed {
+            self.cancellation.cancel();
             drop(self.staging.take());
             self.progress("canceled", None);
         }
@@ -188,12 +244,18 @@ pub(crate) struct DownloadStream {
     transfer: RefCell<Option<Transfer>>,
 }
 
+impl std::fmt::Debug for DownloadStream {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("DownloadStream").field("frame", &self.frame).finish_non_exhaustive()
+    }
+}
+
 impl DownloadStream {
     pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>) -> Self {
         Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default() }
     }
 
-    pub(crate) fn begin(&self, url: &str, disposition: &[u8], fields: &[(&[u8], &[u8])]) {
+    pub(crate) fn begin(&self, url: &str, protocol: &str, disposition: &[u8], fields: &[(&[u8], &[u8])]) {
         let policy = self.publisher.download_behavior();
         if policy == DownloadBehavior::Default { return; }
         let guid = RandomIds.browser_id();
@@ -203,10 +265,10 @@ impl DownloadStream {
             "{{\"method\":\"Browser.downloadWillBegin\",\"params\":{{\"frameId\":{},\"guid\":{},\"url\":{},\"suggestedFilename\":{}}}}}",
             string(&self.frame), string(&guid), string(url), string(&suggested)));
         let codings = content_decoding::codings(fields);
-        let total = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-length"))
-            .and_then(|(_, value)| std::str::from_utf8(value).ok()?.trim().parse().ok()).filter(|_| codings.is_empty()).unwrap_or(0);
+        let wire_length = length(fields);
+        let total = if codings.is_empty() { wire_length.unwrap_or(0) } else { 0 };
         let name = if policy == DownloadBehavior::AllowAndName { guid.clone() } else { suggested };
-        let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), name, total, received: 0,
+        let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), name, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
             staging: None, codings, completed: false, last_progress: None };
         transfer.progress("inProgress", None);
         if policy == DownloadBehavior::Deny {
@@ -215,6 +277,48 @@ impl DownloadStream {
             self.delivery.set(Delivery::Download);
             self.transfer.replace(Some(transfer));
         }
+    }
+
+    pub(crate) fn recovery(&self) -> Option<DownloadRequest> {
+        if self.cancellation.is_canceled() { return None; }
+        let mut transfer = self.transfer.borrow_mut();
+        let active = transfer.as_mut()?;
+        let range = active.validator.as_ref().filter(|_| active.written > 0 && active.codings.is_empty())
+            .map(|value| (active.written, value.clone()));
+        if range.is_none() && active.written > 0 {
+            drop(active.staging.take());
+            active.received = 0;
+            active.written = 0;
+            active.progress("inProgress", None);
+        }
+        Some(DownloadRequest { range })
+    }
+
+    pub(crate) fn recovery_head(&self, status: i32, protocol: &str, fields: &[(&[u8], &[u8])]) {
+        let Some(mut transfer) = self.transfer.take() else { return; };
+        match status {
+            200 => {
+                drop(transfer.staging.take());
+                transfer.received = 0;
+                transfer.written = 0;
+                transfer.codings = content_decoding::codings(fields);
+                transfer.wire_length = length(fields);
+                transfer.total = if transfer.codings.is_empty() { transfer.wire_length.unwrap_or(0) } else { 0 };
+                transfer.validator = range_validator(protocol, fields);
+                transfer.progress("inProgress", None);
+            }
+            206 => {
+                let Some(validator) = &transfer.validator else { return; };
+                let name = if validator.starts_with(b"\"") { b"etag".as_slice() } else { b"last-modified" };
+                if field(fields, name).is_some_and(|value| value != validator) { return; }
+                if !transfer.codings.is_empty() || !content_decoding::codings(fields).is_empty() { return; }
+                let Some(size) = resumed_size(fields, transfer.written, transfer.wire_length) else { return; };
+                transfer.wire_length = Some(size);
+                transfer.total = size;
+            }
+            _ => return,
+        }
+        self.transfer.replace(Some(transfer));
     }
 
     pub(crate) fn consumes_response(&self) -> bool { self.delivery.get() != Delivery::Document }

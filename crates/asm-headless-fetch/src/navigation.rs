@@ -37,6 +37,15 @@ struct PageNetwork {
 }
 
 impl PageNetwork {
+    async fn request(&self, url: &str, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+        let counter = Arc::clone(&self.counter);
+        if url.starts_with("http://") {
+            http_navigate(self.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
+        } else {
+            crate::https::https_navigation(self.relay, counter, url, &self.tls, &self.sessions, headers, log, cdp).await.outcome
+        }
+    }
+
     fn receive_cookies(&self, url: &str, head: &crate::cdp::ResponseHead) {
         let mut jar = self.cookies.borrow_mut();
         for value in &head.set_cookies {
@@ -47,6 +56,7 @@ impl PageNetwork {
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
 const MAX_DOCUMENT_REQUESTS: usize = 20;
+const MAX_DOWNLOAD_RETRIES: usize = 5;
 
 struct ActiveNavigation {
     delivery: Rc<Cell<crate::download::Delivery>>,
@@ -265,27 +275,21 @@ async fn navigate(
     let log = NetLog::disabled();
     let mut cancellation = Box::pin(deadline.wait());
     let download_cancel = Arc::new(devtools_endpoint::endpoint::DownloadCancellation::default());
+    let download = Rc::new(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
+        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel)));
     let mut redirect_response = None;
     let mut hops = 0;
     let result = loop {
         hops += 1;
-        let headers = crate::DocumentHeaders { cache: Some(Rc::clone(&network.cache)), cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
+        let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
         let (head_tx, head_rx) = smol::channel::bounded(1);
         let publisher = network.publisher.clone();
         let page = Session::Page(frame_id.clone());
         let mut cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
         cdp.capture_document(capture.clone());
-        cdp.receive_downloads(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
-            frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel)));
+        cdp.receive_downloads(Rc::clone(&download));
         cdp.set_redirect_response(redirect_response.take());
-        let mut request = Box::pin(async {
-            let counter = Arc::clone(&network.counter);
-            if url.starts_with("http://") {
-                http_navigate(network.relay, counter, &url, headers, None, &log, &cdp, crate::content_decoding::BodyMode::Document).await
-            } else {
-                crate::https::https_navigation(network.relay, counter, &url, &network.tls, &network.sessions, headers, &log, &cdp).await.outcome
-            }
-        });
+        let mut request = Box::pin(network.request(&url, headers, &log, &cdp));
         let closed = || async {
             target_closed.wait_closed().await;
             if delivery.get() == crate::download::Delivery::Download { std::future::pending::<()>().await; }
@@ -340,6 +344,25 @@ async fn navigate(
             }
         }
     };
+    let mut result = result;
+    if delivery.get() == crate::download::Delivery::Download {
+        for attempt in 0..=MAX_DOWNLOAD_RETRIES {
+            let resumable = result.as_ref().err().and_then(FetchError::net_error).is_some_and(|code| {
+                use http1::net_error::NetError::*;
+                [ContentLengthMismatch, IncompleteChunkedEncoding, ConnectionClosed, ConnectionAborted, ConnectionReset]
+                    .iter().any(|kind| kind.code() as i32 == code)
+            });
+            if !resumable { break; }
+            let Some(recovery) = download.recovery() else { break; };
+            if attempt == MAX_DOWNLOAD_RETRIES { break; }
+            let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
+                download: Some(recovery), cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
+            let mut cdp = Cdp::disabled();
+            cdp.receive_downloads(Rc::clone(&download));
+            result = smol::future::or(async { download_cancel.wait_canceled().await; Err(FetchError::Cancelled) },
+                network.request(&url, headers, &log, &cdp)).await;
+        }
+    }
     if delivery.get() == crate::download::Delivery::Document && !target_closed.is_closed() {
         completed.lock().expect("navigation completions are not poisoned").insert(frame_id.clone(), CompletedNavigation {
             completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,

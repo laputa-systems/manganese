@@ -339,7 +339,7 @@ The `browser_session` download test uses the same CDP and HTTP fixture as the fr
 For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
 with its host-mounted downloads directory and access to the loopback fixture.
-Use an isolated share: the test replaces `résumé.txt` and leaves a GUID-named file.
+Use an isolated share: the test replaces `résumé.txt` and `recovered.bin` and leaves a GUID-named file.
 Seven attachments exercise named downloads, replacement, gzip with GUID naming, denial,
 a transfer held open across target closure, a short response whose retry receives 404, and
 explicit cancellation while the origin is waiting. The debugger receives a canceled terminal
@@ -348,6 +348,13 @@ error. Canceling a completed download preserves its file.
 The client reads each published file from the share and matches its bytes and final progress.
 The assembly decodes compressed transfers from a private staging file before publishing.
 The separate HTTP/2 test receives the attachment in two DATA frames.
+
+Five interrupted HTTP/1.1 fixtures compare automatic download recovery in the same client.
+The frozen browser and candidate send a byte range and If-Range for a strong ETag or an
+old Last-Modified date. A weak ETag causes a full GET. A 206 supplies the missing suffix,
+and a 200 carrying a different representation replaces the entire staged file. Both peers
+request identity encoding on recovery. Five unsuccessful retries exhaust the budget and
+leave the existing file intact.
 
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before
