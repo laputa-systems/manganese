@@ -107,3 +107,17 @@ fn invalid_and_pre_cancelled_navigation_do_not_dial() {
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
 }
+
+#[test]
+fn public_transport_retains_encoded_bytes_with_or_without_cdp() {
+    let encoded = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    for cdp in [Cdp::enabled(), Cdp::disabled()] {
+        let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", encoded.len()).into_bytes();
+        wire.extend_from_slice(encoded);
+        let mut relay = spawn_relay(RelayMode::Capture { response: wire });
+        let (_trigger, deadline) = Deadline::controlled();
+        let result = smol::block_on(http_navigate_cancellable(relay.address(), relay.counter().clone(), URL, deadline, &NetLog::disabled(), &cdp));
+        relay.stop_and_join();
+        assert_eq!(result.unwrap().body, encoded);
+    }
+}

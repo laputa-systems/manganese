@@ -676,6 +676,8 @@ try:
     for case in CONFIG['cases']:
         page = client.page()
         client.send('Network.enable', session=page)
+        if CONFIG.get('capture_document'):
+            client.send('Page.enable', session=page)
         if CONFIG['bypass_cache']:
             client.send('Network.setCacheDisabled', {'cacheDisabled': True}, session=page)
         if case['supersede']:
@@ -694,6 +696,10 @@ try:
             response_seen=H2_RESPONSE_SEEN.get(case['name']))}
         if events is not None:
             NETWORK[case['name']] = events
+        if CONFIG.get('capture_document') and observed[case['name']].get('error') == 'OK':
+            client.wait_event('Page.loadEventFired', session=page)
+            observed[case['name']]['title'] = client.evaluate(page, 'document.title')
+            observed[case['name']]['text'] = client.evaluate(page, 'document.body.textContent')
         if case['supersede']:
             deadline = time.monotonic() + 5
             while not any(event.get('id') == pending_id and event.get('sessionId') == page for event in client.events):

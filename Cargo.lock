@@ -157,13 +157,16 @@ dependencies = [
  "h2-client",
  "http",
  "http1",
+ "laputa-brotli",
  "laputa-h2-futures-lite",
  "laputa-smol",
  "runtime",
  "rustls",
  "rustls-graviola",
+ "ruzstd",
  "socks-egress",
  "tls-client",
+ "zlib-rs 0.6.8",
 ]
 
 [[package]]

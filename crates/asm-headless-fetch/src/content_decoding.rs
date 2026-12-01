@@ -1,0 +1,257 @@
+use std::io::Read;
+
+use brotli::{BrotliDecompressStream, BrotliResult, BrotliState, HeapAlloc};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+use ruzstd::decoding::errors::FrameDecoderError;
+use zlib_rs::{Inflate, InflateFlush, Status};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyMode { Raw, Document }
+
+#[derive(Clone, Copy)]
+enum Coding { Gzip, Deflate, Brotli, Zstd }
+
+pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Result<Vec<u8>, ()> {
+    if mode == BodyMode::Raw || (300..400).contains(&status) || status == 204 || status == 205 || headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case(b"content-disposition") && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
+    }) { return Ok(body); }
+    let mut codings = Vec::new();
+    for (_, value) in headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding")) {
+        for token in value.split(|byte| *byte == b',') {
+            let token = token.trim_ascii();
+            let coding = if token.eq_ignore_ascii_case(b"gzip") || token.eq_ignore_ascii_case(b"x-gzip") {
+                Coding::Gzip
+            } else if token.eq_ignore_ascii_case(b"deflate") {
+                Coding::Deflate
+            } else if token.eq_ignore_ascii_case(b"br") {
+                Coding::Brotli
+            } else if token.eq_ignore_ascii_case(b"zstd") {
+                Coding::Zstd
+            } else {
+                return Ok(body);
+            };
+            codings.push(coding);
+        }
+    }
+    for coding in codings.into_iter().rev() {
+        body = match coding {
+            Coding::Gzip => match gzip_body(&body)? {
+                Some(input) => Box::pin(inflate(input, false, false)).await?,
+                None => Vec::new(),
+            },
+            Coding::Deflate => Box::pin(inflate(&body, true, true)).await?,
+            Coding::Brotli => Box::pin(decode_brotli(&body)).await?,
+            Coding::Zstd => Box::pin(decode_zstd(&body)).await?,
+        };
+    }
+    Ok(body)
+}
+
+fn gzip_body(input: &[u8]) -> Result<Option<&[u8]>, ()> {
+    for (index, expected) in [0x1f, 0x8b, 8].into_iter().enumerate() {
+        match input.get(index) {
+            Some(actual) if *actual != expected => return Err(()),
+            None => return Ok(None),
+            _ => {}
+        }
+    }
+    if input.len() < 10 { return Ok(None); }
+    let flags = input[3];
+    let mut offset = 10;
+    if flags & 4 != 0 {
+        let Some(bytes) = input.get(offset..offset + 2) else { return Ok(None); };
+        offset += 2 + usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+        if offset > input.len() { return Ok(None); }
+    }
+    for flag in [8, 16] {
+        if flags & flag != 0 {
+            let Some(end) = input[offset..].iter().position(|byte| *byte == 0) else { return Ok(None); };
+            offset += end + 1;
+        }
+    }
+    if flags & 2 != 0 { offset += 2; }
+    Ok(input.get(offset..))
+}
+
+async fn inflate(input: &[u8], header: bool, raw_fallback: bool) -> Result<Vec<u8>, ()> {
+    let mut stream = Inflate::new(header, 15);
+    let mut output = Vec::new();
+    let mut offset = 0;
+    let mut first = true;
+    let mut pending = false;
+    let mut chunk = vec![0u8; 32768];
+    while offset < input.len() || pending {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = match stream.decompress(&input[offset..], &mut chunk, InflateFlush::NoFlush) {
+            Ok(status) => status,
+            Err(_) if first && raw_fallback => {
+                stream = Inflate::new(false, 15);
+                first = false;
+                continue;
+            }
+            Err(_) => return Err(()),
+        };
+        let consumed = usize::try_from(stream.total_in() - before_in).map_err(|_| ())?;
+        let produced = usize::try_from(stream.total_out() - before_out).map_err(|_| ())?;
+        offset += consumed;
+        output.try_reserve(produced).map_err(|_| ())?;
+        output.extend_from_slice(&chunk[..produced]);
+        if status == Status::StreamEnd { break; }
+        if consumed == 0 && produced == 0 {
+            return if offset == input.len() { Ok(output) } else { Err(()) };
+        }
+        pending = produced == chunk.len();
+        first = false;
+        smol::future::yield_now().await;
+    }
+    Ok(output)
+}
+
+async fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut state = BrotliState::new_strict(HeapAlloc::default(), HeapAlloc::default(), HeapAlloc::default());
+    let mut output = Vec::new();
+    let mut chunk = vec![0u8; 32768];
+    let mut offset = 0;
+    let mut total = 0;
+    loop {
+        let before = offset;
+        let mut available_in = input.len() - offset;
+        let mut available_out = chunk.len();
+        let mut written = 0;
+        let status = BrotliDecompressStream(&mut available_in, &mut offset, input, &mut available_out, &mut written, &mut chunk, &mut total, &mut state);
+        output.try_reserve(written).map_err(|_| ())?;
+        output.extend_from_slice(&chunk[..written]);
+        match status {
+            BrotliResult::ResultFailure => return Err(()),
+            BrotliResult::ResultSuccess => return Ok(output),
+            BrotliResult::NeedsMoreInput if available_in == 0 => return Ok(output),
+            _ if written == 0 && available_in == 0 => return Ok(output),
+            _ if written == 0 && offset == before => return Err(()),
+            _ => {}
+        }
+        smol::future::yield_now().await;
+    }
+}
+
+async fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut source = std::io::Cursor::new(input);
+    let mut output = Vec::new();
+    let mut chunk = vec![0u8; 32768];
+    while (source.position() as usize) < input.len() {
+        let frame_start = source.position() as usize;
+        let mut decoder = FrameDecoder::new();
+        decoder.set_max_window_size(1 << 23);
+        match decoder.init(&mut source) {
+            Ok(_) => {}
+            Err(error) => return if truncated_zstd(&error) { Ok(output) } else { Err(()) },
+        }
+        while !decoder.is_finished() {
+            let at = source.position() as usize;
+            let remaining = &input[at..];
+            if remaining.len() >= 3 {
+                let block = u32::from_le_bytes([remaining[0], remaining[1], remaining[2], 0]);
+                let size = (block >> 3) as usize;
+                if (block >> 1) & 3 == 0 && remaining.len() - 3 < size {
+                    let descriptor = input[frame_start + 4];
+                    let window = if descriptor & 0x20 != 0 { decoder.content_size() } else {
+                        let descriptor = input[frame_start + 5];
+                        let base = 1u64 << (10 + (descriptor >> 3));
+                        base + base / 8 * u64::from(descriptor & 7)
+                    };
+                    if size as u64 > window.min(131072) { return Err(()); }
+                    decoder.append_raw_content(&remaining[3..]).map_err(|_| ())?;
+                    let mut end = if descriptor & 4 != 0 { &[1u8, 0, 0, 0, 0, 0, 0][..] } else { &[1u8, 0, 0][..] };
+                    decoder.decode_blocks(&mut end, BlockDecodingStrategy::UptoBlocks(1)).map_err(|_| ())?;
+                    while decoder.can_collect() != 0 {
+                        let count = decoder.read(&mut chunk).map_err(|_| ())?;
+                        if count == 0 { return Err(()); }
+                        output.try_reserve(count).map_err(|_| ())?;
+                        output.extend_from_slice(&chunk[..count]);
+                        smol::future::yield_now().await;
+                    }
+                    return Ok(output);
+                }
+            }
+            let result = decoder.decode_blocks(&mut source, BlockDecodingStrategy::UptoBlocks(1));
+            while decoder.can_collect() != 0 {
+                let count = decoder.read(&mut chunk).map_err(|_| ())?;
+                if count == 0 { return Err(()); }
+                output.try_reserve(count).map_err(|_| ())?;
+                output.extend_from_slice(&chunk[..count]);
+                smol::future::yield_now().await;
+            }
+            if let Err(error) = result {
+                return if truncated_zstd(&error) { Ok(output) } else { Err(()) };
+            }
+        }
+        if decoder.get_checksum_from_data().is_some_and(|expected| decoder.get_calculated_checksum() != Some(expected)) { return Err(()); }
+    }
+    Ok(output)
+}
+
+fn truncated_zstd(error: &FrameDecoderError) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof) { return true; }
+        source = error.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HTML: &[u8] = b"<!doctype html><title>decoded</title><p>body marker</p>";
+    const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xb3\x51\x4c\xc9\x4f\x2e\xa9\x2c\x48\x55\xc8\x28\xc9\xcd\xb1\xb3\x29\xc9\x2c\xc9\x49\xb5\x4b\x49\x4d\xce\x4f\x49\x4d\xb1\xd1\x87\x70\x6d\x0a\xec\x92\xf2\x53\x2a\x15\x72\x13\x8b\xb2\x53\x8b\x6c\xf4\x0b\xec\x00\xca\x7c\xa1\xec\x37\x00\x00\x00";
+    const BR: &[u8] = b"\x1f\x36\x00\x00\x14\xa1\xd2\x3d\x65\x31\x0a\xc5\xb4\x82\xec\x3b\x38\xe4\x48\x0f\xc4\x6d\x81\xa4\x65\x54\x61\x5e\x0b\x53\xe5\x79\xe2\x4c\xea\x2d\x04\xe5\xe9\x04\xe9\xe9\xa7\x04";
+    const ZSTD: &[u8] = b"\x28\xb5\x2f\xfd\x04\x58\xb9\x01\x00<!doctype html><title>decoded</title><p>body marker</p>\x99\xac\x5d\x10";
+
+    fn zlib_stored(data: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(data.len()).unwrap();
+        let mut bytes = vec![0x78, 0x01, 0x01];
+        bytes.extend_from_slice(&len.to_le_bytes());
+        bytes.extend_from_slice(&(!len).to_le_bytes());
+        bytes.extend_from_slice(data);
+        bytes.extend_from_slice(&zlib_rs::adler32::adler32(1, data).to_be_bytes());
+        bytes
+    }
+
+    fn run(coding: &[u8], input: &[u8]) -> Result<Vec<u8>, ()> {
+        smol::block_on(decode(BodyMode::Document, 200, &[(b"content-encoding", coding)], input.to_vec()))
+    }
+
+    #[test]
+    fn frozen_browser_codings_and_unknown_passthrough() {
+        for (coding, input) in [(b"gzip".as_slice(), GZIP), (b"x-gzip", GZIP), (b"br", BR), (b"zstd", ZSTD)] {
+            assert_eq!(run(coding, input).unwrap(), HTML, "{}", String::from_utf8_lossy(coding));
+        }
+        let zlib = zlib_stored(HTML);
+        assert_eq!(run(b"deflate", &zlib).unwrap(), HTML);
+        assert_eq!(run(b"deflate", &GZIP[10..GZIP.len()-8]).unwrap(), HTML);
+        assert_eq!(run(b"gzip, deflate", &zlib_stored(GZIP)).unwrap(), HTML);
+        assert_eq!(run(b"unknown", GZIP).unwrap(), GZIP);
+        assert_eq!(run(b"gzip, unknown", GZIP).unwrap(), GZIP);
+        assert_eq!(run(b"identity", GZIP).unwrap(), GZIP);
+        assert_eq!(smol::block_on(decode(BodyMode::Raw, 200, &[(b"content-encoding", b"gzip")], GZIP.to_vec())).unwrap(), GZIP);
+    }
+
+    #[test]
+    fn frozen_browser_handles_truncation_checksums_and_bad_input() {
+        assert!(run(b"gzip", b"not gzip").is_err());
+        assert!(run(b"deflate", b"not deflate").is_err());
+        assert!(run(b"br", b"not brotli").is_err());
+        assert!(run(b"zstd", b"not zstd").is_err());
+        assert_eq!(run(b"gzip", &GZIP[..GZIP.len()-5]).unwrap(), HTML);
+        let mut bad_crc = GZIP.to_vec();
+        let footer = bad_crc.len() - 8;
+        bad_crc[footer..].fill(0);
+        assert_eq!(run(b"gzip", &bad_crc).unwrap(), HTML);
+        assert_eq!(run(b"gzip", &[GZIP, GZIP].concat()).unwrap(), HTML);
+        assert_eq!(run(b"gzip", &[]).unwrap(), b"");
+        assert_eq!(run(b"br", &BR[..BR.len()-4]).unwrap(), b"<!doctype html><title>decoded</title><p>body ");
+        assert_eq!(run(b"zstd", &ZSTD[..ZSTD.len()-5]).unwrap(), &HTML[..HTML.len()-1]);
+        assert_eq!(run(b"zstd", &[ZSTD, ZSTD].concat()).unwrap(), [HTML, HTML].concat());
+    }
+}

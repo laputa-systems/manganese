@@ -38,6 +38,8 @@ pub use https::{
 mod cdp;
 pub use cdp::Cdp;
 
+mod content_decoding;
+
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
 
@@ -759,12 +761,12 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, Some(deadline), log, cdp).await
+    http_navigate(relay, counter, url, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
 }
 
 async fn http_navigate(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp,
+    deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp, mode: content_decoding::BodyMode,
 ) -> Result<NetworkResponse, FetchError> {
     let valid = url.parse::<http::Uri>().is_ok_and(|uri| {
         uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
@@ -784,7 +786,7 @@ async fn http_navigate(
         cdp.document_request(url, &info, &request);
         let _guard = https::CdpRequestGuard(cdp);
         let fetch = async {
-            fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None).await
+            fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None, mode).await
                 .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
         };
         let result = if let Some(deadline) = deadline {
@@ -915,7 +917,7 @@ fn fetch_prepared_traced(
             let task = exec.spawn(future);
             handles.borrow_mut().push(task);
         };
-        let outcome = fetch_prepared_events(&egress, &retained, relay, request, log, cdp, &spawn, None).await;
+        let outcome = fetch_prepared_events(&egress, &retained, relay, request, log, cdp, &spawn, None, content_decoding::BodyMode::Raw).await;
         retained.release();
         tasks.borrow_mut().clear();
         outcome.map(|response| Fetched { status: response.status, body: response.body })
@@ -957,7 +959,7 @@ pub fn fetch_prepared_cancelled(
         let cdp = Cdp::disabled();
         let progress = body_seen.as_ref();
         let fetch = async {
-            match fetch_prepared_events(&egress, &retained, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress })).await {
+            match fetch_prepared_events(&egress, &retained, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress }), content_decoding::BodyMode::Raw).await {
                 Ok(_) => "complete",
                 Err(_) => "failed",
             }
@@ -987,6 +989,7 @@ async fn fetch_prepared_events(
     cdp: &Cdp,
     spawn: &dyn Fn(Pin<Box<dyn Future<Output = ()>>>),
     signal: Option<ChunkSignal<'_>>,
+    mode: content_decoding::BodyMode,
 ) -> Result<NetworkResponse, SendError> {
     netlog::proxy_resolution(log, relay);
     let mut first = match connect_once(egress, retained, relay, request.destination(), log).await {
@@ -1044,7 +1047,16 @@ async fn fetch_prepared_events(
             None => break,
         }
     }
-    cdp.loading_finished(cdp::encoded_data_length(&response.headers, body.len()));
+    let encoded_length = cdp::encoded_data_length(&response.headers, body.len());
+    let body = match content_decoding::decode(mode, status, &response.headers.header_lines(), body).await {
+        Ok(body) => body,
+        Err(()) => {
+            let error = SendError::Net(http1::net_error::NetError::ContentDecodingFailed);
+            cdp.loading_failed(&send_error_text(&error), false);
+            return Err(error);
+        }
+    };
+    cdp.loading_finished(encoded_length);
     let headers = response.headers.header_lines().into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
     Ok(NetworkResponse { status, headers, body })
 }

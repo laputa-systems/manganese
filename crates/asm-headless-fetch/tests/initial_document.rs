@@ -95,6 +95,41 @@ fn appliance_page_session_identifies_the_initially_loaded_document() {
 }
 
 #[test]
+fn gzip_document_is_decoded_at_the_navigation_boundary() {
+    let gzip = [31,139,8,0,0,0,0,0,0,3,179,81,76,201,79,46,169,44,72,85,200,40,201,205,177,179,41,176,75,73,77,206,79,73,77,81,72,175,202,44,80,0,74,150,230,166,230,149,216,232,23,216,1,0,24,80,50,127,43,0,0,0];
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", gzip.len()).into_bytes();
+    response.extend_from_slice(&gzip);
+    let mut relay = spawn_relay(RelayMode::Capture { response });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "http://forms.test/gzip");
+    let response = completion(&service, &target).outcome.unwrap();
+    assert_eq!(response.body, b"<!doctype html><p>decoded gzip document</p>");
+    finish(&mut probe, "inspect");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn gzip_document_is_decoded_after_http2_data_frames() {
+    let gzip = [31,139,8,0,0,0,0,0,0,3,179,81,76,201,79,46,169,44,72,85,200,40,201,205,177,179,41,176,75,73,77,206,79,73,77,81,72,175,202,44,80,0,74,150,230,166,230,149,216,232,23,216,1,0,24,80,50,127,43,0,0,0];
+    let headers = [0x88, 0x0f, 0x0b, 4, b'g', b'z', b'i', b'p'];
+    let mut frames = vec![0, 0, headers.len() as u8, 1, 4, 0, 0, 0, 1];
+    frames.extend_from_slice(&headers);
+    frames.extend_from_slice(&[0, 0, gzip.len() as u8, 0, 1, 0, 0, 0, 1]);
+    frames.extend_from_slice(&gzip);
+    let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, target) = page(&service, "https://verified.https.test/gzip");
+    let response = completion(&service, &target).outcome.unwrap();
+    assert_eq!(response.body, b"<!doctype html><p>decoded gzip document</p>");
+    finish(&mut probe, "inspect");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn appliance_page_returns_before_https_response_and_survives_debugger_disconnect() {
     let (sent, seen) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
