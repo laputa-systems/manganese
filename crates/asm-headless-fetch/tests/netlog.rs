@@ -1,12 +1,13 @@
 use asm_headless_fetch::{
-    Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_cancelled, fetch_prepared_logged, fixture_tls, https_fetch_through_logged,
-    spawn_relay,
+    Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_cancelled, fetch_prepared_logged, fixture_tls,
+    https_fetch_through_logged, https_fetch_through_traced, spawn_relay,
 };
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 struct Record {
     url: String,
@@ -435,6 +436,68 @@ fn the_frozen_browser_https_navigation_publishes_the_same_tls_lifecycle() {
             "the comparison reaches {required}"
         );
     }
+}
+
+#[test]
+fn a_rejected_socks_connect_matches_the_frozen_browser() {
+    assert_https_failure(
+        RelayMode::RejectConnect,
+        "https://socks-rejected.https.test/",
+        include_str!("../data/netlog/browser-socks-rejected.netlog"),
+        "SOCKS_CONNECT_JOB_CONNECT",
+    );
+}
+
+#[test]
+fn a_fatal_tls_alert_matches_the_frozen_browser() {
+    let origin = HttpsOrigin::new(OriginScript::Answer(vec![0x15, 0x03, 0x03, 0, 2, 2, 0x32]));
+    assert_https_failure(
+        RelayMode::Https(origin),
+        "https://tls-alert.https.test/",
+        include_str!("../data/netlog/browser-tls-alert.netlog"),
+        "SSL_CONNECT",
+    );
+}
+
+fn assert_https_failure(mode: RelayMode, url: &str, capture: &str, failure_event: &str) {
+    let mut relay = spawn_relay(mode);
+    let log = NetLog::enabled();
+    let cdp = Cdp::enabled();
+    let fetched = https_fetch_through_traced(relay.address(), Arc::clone(relay.counter()), url, &fixture_tls(), &log, &cdp);
+    relay.stop_and_join();
+    let error = fetched.outcome.expect_err("the fixture stops the fetch before HTTP");
+    let code = error.net_error().expect("the connection failure maps to a Chromium net error");
+    let expected = capture.lines().find_map(|line| line.strip_prefix("# error ")).expect("the browser reported a network error");
+    assert_eq!(
+        cdp.render(),
+        [
+            format!(r#"{{"kind":"Network.requestWillBeSent","method":"GET","url":"{url}","type":"Document"}}"#),
+            format!(r#"{{"kind":"Network.loadingFailed","method":"GET","url":"{url}","type":"Document","errorText":"{expected}","canceled":false}}"#),
+        ],
+    );
+    assert!(!relay.observations().request_seen.load(Ordering::SeqCst));
+    assert!(relay.observations().peer_closed.load(Ordering::SeqCst));
+    assert!(!relay.observations().timed_out.load(Ordering::SeqCst));
+    assert_eq!(relay.counter().active(), 0);
+
+    let oracle = parse_capture(capture);
+    let candidate = parse_capture(&log.render().join("\n"));
+    let comparison = compare(&oracle, &candidate, true);
+    report(url, &comparison, oracle.len(), candidate.len());
+    assert_incomparable(url, &comparison, &[]);
+    let code = code.to_string();
+    for kind in [failure_event, "SSL_CONNECT_JOB_CONNECT"] {
+        let failed = |event: &Event| {
+            event.kind == kind && event.phase == "PHASE_END" && event.params.get("net_error") == Some(&code)
+        };
+        assert_eq!(
+            comparison.matched.iter().filter(|event| failed(event)).count(),
+            oracle.iter().filter(|event| failed(event)).count(),
+            "{url}: {kind} failure count"
+        );
+        assert!(comparison.matched.iter().any(failed), "{url}: {kind} records the typed failure");
+    }
+    assert!(!candidate.iter().any(|event| event.kind.starts_with("HTTP_TRANSACTION")));
 }
 
 #[test]

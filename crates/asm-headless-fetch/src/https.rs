@@ -726,6 +726,7 @@ enum Dialed {
 
 async fn dial_https(
     egress: &SocksConnector<TrackedRelay>,
+    retained: &RetainedConnections,
     relay: SocketAddr,
     tls: &BrowserTls,
     destination: Destination,
@@ -733,30 +734,58 @@ async fn dial_https(
     log: &NetLog,
 ) -> Result<Dialed, HttpsDialError> {
     crate::netlog::connect_begin(log, relay, SourceType::SslConnectJob);
-    let tunnel = match egress.connect(&destination).await {
-        Ok(tunnel) => {
-            crate::netlog::connect_transport_complete(log, SourceType::SslConnectJob);
-            tunnel
-        }
-        Err(error) => {
-            crate::netlog::connect_failed(log, SourceType::SslConnectJob);
-            return Err(HttpsDialError::Connect(error));
+    let mut attempt = 1;
+    let stream = loop {
+        let tunnel = match egress.connect(&destination).await {
+            Ok(tunnel) => {
+                crate::netlog::connect_transport_complete(log, SourceType::SslConnectJob);
+                tunnel
+            }
+            Err(error) => {
+                crate::netlog::connect_failed(log, SourceType::SslConnectJob, &error);
+                return Err(HttpsDialError::Connect(error));
+            }
+        };
+        crate::netlog::tls_handshake_begin(log, attempt);
+        match tls.connect(tunnel, destination.host(), &CHROMIUM_PROTOCOLS).await {
+            Ok(stream) => {
+                crate::netlog::tls_handshake_complete(log, attempt);
+                break stream;
+            }
+            Err(failure) => {
+                let retry = attempt == 1 && retry_tls_handshake(&failure);
+                let error = HttpsDialError::Tls(failure);
+                let code = error.net_error();
+                crate::netlog::tls_handshake_failed(log, attempt, code);
+                // The witness retains a duplicate socket handle until the attempt ends.
+                retained.release();
+                if !retry {
+                    crate::netlog::tls_connect_failed(log, code);
+                    return Err(error);
+                }
+                attempt += 1;
+                crate::netlog::connect_attempt(log, relay, SourceType::SslConnectJob);
+            }
         }
     };
-    crate::netlog::tls_handshake_begin(log);
-    let stream = match tls.connect(tunnel, destination.host(), &CHROMIUM_PROTOCOLS).await {
-        Ok(stream) => stream,
-        Err(error) => {
-            crate::netlog::tls_handshake_failed(log);
-            return Err(HttpsDialError::Tls(error));
-        }
-    };
-    crate::netlog::tls_handshake_complete(log);
     let protocol = stream.negotiated_protocol();
     negotiated.set(Some(protocol));
     match protocol {
         Some(NextProto::Http2) => Ok(Dialed::Http2(stream)),
         _ => Ok(Dialed::Http1(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })),
+    }
+}
+
+fn retry_tls_handshake(failure: &TlsFailure) -> bool {
+    // Chromium's SSLConnectJob still retries these errors once after removing its SHA-1 fallback.
+    match failure {
+        TlsFailure::Closed => true,
+        TlsFailure::Transport(error) => socks_egress::NetError::from_io(error) == socks_egress::NetError::ConnectionReset,
+        TlsFailure::Handshake { net_error, .. } => matches!(
+            net_error,
+            tls_client::NetError::SslProtocolError | tls_client::NetError::SslVersionOrCipherMismatch
+        ),
+        TlsFailure::Certificate(_) => false,
     }
 }
 
@@ -837,7 +866,7 @@ pub fn https_fetch_through_traced(
         let outcome = async {
             cdp.request_will_be_sent(&crate::request_method(&request.wire_bytes()), url);
             crate::netlog::proxy_resolution(log, relay);
-            let dialed = match dial_https(&egress, relay, tls, request.destination(), &negotiated, log).await {
+            let dialed = match dial_https(&egress, &retained, relay, tls, request.destination(), &negotiated, log).await {
                 Ok(dialed) => dialed,
                 Err(error) => {
                     let error = FetchError::from(error);
@@ -849,6 +878,7 @@ pub fn https_fetch_through_traced(
                 Dialed::Http1(connected) => {
                     let mut first = Some(connected);
                     let egress = &egress;
+                    let retained = &retained;
                     let tls = tls;
                     let negotiated = &negotiated;
                     let dial = move |destination| {
@@ -856,7 +886,7 @@ pub fn https_fetch_through_traced(
                         async move {
                             match first {
                                 Some(connected) => Ok(connected),
-                                None => match dial_https(egress, relay, tls, destination, negotiated, log).await? {
+                                None => match dial_https(egress, retained, relay, tls, destination, negotiated, log).await? {
                                     Dialed::Http1(connected) => Ok(connected),
                                     Dialed::Http2(_) => Err(HttpsDialError::ProtocolChanged),
                                 },
@@ -1007,13 +1037,14 @@ pub fn cancel_https_traced(phase: Phase, cdp: &Cdp) -> HttpsCancellation {
         };
         let fetch = async {
             let egress = &egress;
+            let retained = &retained;
             let tls = &tls;
             let negotiated = &negotiated;
             cdp.request_will_be_sent(&crate::request_method(&request.wire_bytes()), HTTPS_URL);
             let mut response = match client::send(
                 &request,
                 |destination| async move {
-                    match dial_https(egress, address, tls, destination, negotiated, &NetLog::disabled()).await {
+                    match dial_https(egress, retained, address, tls, destination, negotiated, &NetLog::disabled()).await {
                         Ok(Dialed::Http1(connected)) => Ok(connected),
                         Ok(Dialed::Http2(_)) => Err(HttpsDialError::ProtocolChanged),
                         Err(error) => Err(error),
@@ -1117,7 +1148,7 @@ pub fn cancel_h2() -> H2Cancellation {
             handles.borrow_mut().push(exec.spawn(future));
         };
         let fetch = async {
-            let Ok(Dialed::Http2(stream)) = dial_https(&egress, address, &tls, request.destination(), &negotiated, &NetLog::disabled()).await else {
+            let Ok(Dialed::Http2(stream)) = dial_https(&egress, &retained, address, &tls, request.destination(), &negotiated, &NetLog::disabled()).await else {
                 return "failed";
             };
             let Ok((mut client, connection)) = h2_client::connect(stream).await else {

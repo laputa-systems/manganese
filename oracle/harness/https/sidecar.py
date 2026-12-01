@@ -307,10 +307,22 @@ class Socks(socketserver.BaseRequestHandler):
                 reply = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
                 self.request.sendall(reply)
                 return
-            reply = b'\x05\x00\x00\x01\x7f\x00\x00\x01' + struct.pack('!H', SOCKS['https_port'])
+            if case.get('failure') == 'socks_rejected':
+                reply = b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00'
+            else:
+                reply = b'\x05\x00\x00\x01\x7f\x00\x00\x01' + struct.pack('!H', SOCKS['https_port'])
             self.request.sendall(reply)
             with LOCK:
                 CONNECTS[case['name']].append({'host': host, 'port': port, 'reply': reply.hex()})
+            if case.get('failure') == 'socks_rejected':
+                return
+            if case.get('failure') == 'tls_alert':
+                header = self.exact(5)
+                self.exact(int.from_bytes(header[3:], 'big'))
+                if header[0] != 22:
+                    raise ValueError('expected a TLS handshake record')
+                self.request.sendall(b'\x15\x03\x03\x00\x02\x02\x32')
+                return
             if case.get('force'):
                 try:
                     serve_forced(case, self.request)
