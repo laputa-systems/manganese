@@ -183,8 +183,12 @@ the frozen-browser navigations still compare only type, phase, source and order 
 sends its default header set. The cancellation capture runs the hanging `seen-end-length-short-2`
 record with the harness's `--cancel=body`, which destroys the transaction with the next body read
 outstanding; the assembly tears its fetch down at the same point, so the compared sequence ends with
-the same pending `READ_BODY` event. Failing connect and handshake cases have no pinned record yet and
-remain uncompared.
+the same pending `READ_BODY` event. The frozen HTTPS failure captures cover a relay that rejects
+SOCKS CONNECT and a peer that sends a fatal TLS `decode_error` alert on each attempt. The assembly
+matches its emitted event order and parameters, the number of failing SOCKS or TLS attempts, and
+the terminal CDP error text. It releases the failed tunnel before Chromium's one permitted TLS
+retry and sends no HTTP request on either failure path. Reproduce these captures with
+`python3 -B oracle/harness/https/netlog.py --failures`.
 
 The CDP `Network` events (`tests/cdp.rs`) compare the same navigation with the frozen browser's own
 DevTools trace. The HTTPS sidecar records every `Network.*` message for the document request when the

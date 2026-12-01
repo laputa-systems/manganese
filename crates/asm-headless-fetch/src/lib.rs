@@ -152,6 +152,7 @@ pub struct RelayObservations {
 
 #[derive(Debug)]
 pub enum RelayMode {
+    RejectConnect,
     Complete(Vec<u8>),
     Capture {
         response: Vec<u8>,
@@ -289,9 +290,14 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         }
         other => panic!("unsupported SOCKS address type {other}"),
     };
+    *observations.connect_target.lock().expect("target lock") = format!("{host}:{port}");
+    if matches!(mode, RelayMode::RejectConnect) {
+        stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).expect("a SOCKS rejection reply");
+        observe_client_close(stream, observations);
+        return;
+    }
     stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).expect("a SOCKS success reply");
     observations.handshake.store(true, Ordering::SeqCst);
-    *observations.connect_target.lock().expect("target lock") = format!("{host}:{port}");
     if let RelayMode::Https(origin) = mode {
         https::serve(stream, origin, observations, stop);
         return;
@@ -351,6 +357,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
             observe_client_close(stream, observations);
             let _ = observed.try_send(());
         }
+        RelayMode::RejectConnect => unreachable!("the CONNECT was rejected above"),
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
         RelayMode::Https(_) => unreachable!("the HTTPS origin served the tunnel"),
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
@@ -685,7 +692,7 @@ async fn connect_once(
             Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
         }
         Err(error) => {
-            netlog::connect_failed(log, SourceType::SocksConnectJob);
+            netlog::connect_failed(log, SourceType::SocksConnectJob, &error);
             Err(error)
         }
     }

@@ -1,11 +1,11 @@
-"""Capture the frozen browser's NetLog for one verified HTTPS navigation.
+"""Capture the frozen browser's NetLog for verified HTTPS, SOCKS rejection and a fatal TLS alert.
 
-The navigation is the shared HTTPS fixture's verified case through the SOCKS5 egress, with the
-browser started on --log-net-log into its writable Downloads directory. The events under the
-navigation's request are normalized like the http1 capture, so one comparison reads both.
-Writes crates/asm-headless-fetch/data/netlog/browser-https.netlog.
+The browser uses the shared SOCKS5 sidecar and writes its NetLog into Downloads. The request
+events are normalized like the http1 capture and stored in the assembly's data/netlog directory.
+Use --failures to capture the SOCKS rejection and the fatal TLS alert.
 """
 
+import argparse
 import json
 import pathlib
 import re
@@ -15,7 +15,7 @@ root = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(root / 'oracle/harness/https'))
 import fixture
 
-OUT = root / 'crates/asm-headless-fetch/data/netlog/browser-https.netlog'
+OUT = root / 'crates/asm-headless-fetch/data/netlog'
 NETLOG = '/home/browser/Downloads/netlog.json'
 HEADER = '# type|phase|source|order|key=value;key=value'
 PORT_KEYS = ('address', 'address_list', 'proxy_info', 'proxy_chain', 'host', 'ip_end_point', 'local_address',
@@ -96,21 +96,46 @@ def normalize(path, url):
     return [render_event(event, ordinal, counts) for event in events if event['source']['id'] in members]
 
 
-def main():
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--failures', action='store_true', help='capture the two failure cases')
+    args = parser.parse_args()
     cases, policy, trust, moment = fixture.sample()
+    expected = {'verified': ('browser-https', 'OK')}
+    if args.failures:
+        expected = {
+            'socks_rejected': ('browser-socks-rejected', 'net::ERR_SOCKS_CONNECTION_FAILED'),
+            'tls_alert': ('browser-tls-alert', 'net::ERR_SSL_PROTOCOL_ERROR'),
+        }
+        verified = cases[0]
+        cases = [
+            dict(verified, name=failure, host=f"{failure.replace('_', '-')}.https.test", failure=failure)
+            for failure in expected
+        ]
     result = fixture.run(cases, policy, trust, label='https-netlog', pinned_time=moment,
                          extra=(f'--log-net-log={NETLOG}',))
-    url = f"https://{cases[0]['host']}{cases[0].get('path', '/')}"
-    run_dir = pathlib.Path(result['evidence']['run_dir'])
+    run_dir = result['run_dir']
     captured = run_dir / 'downloads' / 'netlog.json'
     if not captured.is_file():
         raise SystemExit(f'the browser wrote no NetLog at {NETLOG}; the run is in {run_dir}')
-    lines = normalize(captured, url)
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    staged = OUT.with_name('.' + OUT.name)
-    staged.write_text('\n'.join([HEADER, f'# case browser-https {url}', *lines]) + '\n')
-    staged.replace(OUT)
-    print(f'{url}: {len(lines)} events, {sum(event.startswith("SSL_") for event in lines)} SSL events')
+    OUT.mkdir(parents=True, exist_ok=True)
+    for case, comparison in zip(cases, result['evidence']['comparisons'], strict=True):
+        name, error = expected[case['name']]
+        if comparison['browser'].get('error') != error or not comparison['socks_connect']:
+            raise SystemExit(f"{name}: expected {error} through SOCKS, observed {comparison}")
+        url = f"https://{case['host']}{case.get('path', '/')}"
+        lines = normalize(captured, url)
+        header = [HEADER, f'# case {name} {url}']
+        if error != 'OK':
+            header.append(f'# error {error}')
+        output = OUT / f'{name}.netlog'
+        staged = output.with_name('.' + output.name)
+        try:
+            staged.write_text('\n'.join([*header, *lines]) + '\n')
+            staged.replace(output)
+        finally:
+            staged.unlink(missing_ok=True)
+        print(f'{url}: {len(lines)} events, {error}')
 
 
 if __name__ == '__main__':
