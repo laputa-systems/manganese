@@ -51,10 +51,10 @@ def cases():
     names = [('dns', host(code)) for code, *_ in SUITES]
     rsa_leaf = fixture.issue('RSA suite leaf', Key('rsa', 'anchor-leaf'), intermediate, names=names,
                              nb=moment - 30 * DAY, na=moment + 3650 * DAY)
-    ec_leaf = fixture.issue('ECDSA suite leaf', Key('ec', 'asm-ec-leaf', curve='P-256'), intermediate, names=names,
+    ec_leaf = fixture.issue('ECDSA suite leaf', Key('ec', 'anchor-leaf', curve='P-256'), intermediate, names=names,
                             nb=moment - 30 * DAY, na=moment + 3650 * DAY)
     leaves = {'rsa': (rsa_leaf, Key('rsa', 'anchor-leaf')),
-              'ec': (ec_leaf, Key('ec', 'asm-ec-leaf', curve='P-256'))}
+              'ec': (ec_leaf, Key('ec', 'anchor-leaf', curve='P-256'))}
     built = []
     for code, name, version, cipher, credential in SUITES:
         leaf, key = leaves[credential]
