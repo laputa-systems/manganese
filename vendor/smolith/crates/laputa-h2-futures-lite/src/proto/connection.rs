@@ -112,6 +112,7 @@ pub(crate) struct Config {
     pub local_error_reset_streams_max: Option<usize>,
     pub settings: frame::Settings,
     pub data_frame_budget: DataFrameBudget,
+    pub allow_response_content_length_mismatch: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -177,6 +178,7 @@ where
                     .map(|max| max as usize),
                 local_max_error_reset_streams: config.local_error_reset_streams_max,
                 data_frame_budget: config.data_frame_budget,
+                allow_response_content_length_mismatch: config.allow_response_content_length_mismatch,
             }
         }
         let streams = Streams::new(streams_config(&config));

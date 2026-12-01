@@ -186,7 +186,11 @@ impl Header {
         }
     }
 
-    pub fn skip_value_index(&self) -> bool {
+    pub fn is_content_length(&self) -> bool {
+        matches!(self, Header::Field { name, .. } if *name == http::header::CONTENT_LENGTH)
+    }
+
+    pub fn skip_value_index(&self, index_content_length: bool) -> bool {
         use http::header;
 
         match *self {
@@ -194,14 +198,13 @@ impl Header {
                 *name,
                 header::AGE
                     | header::AUTHORIZATION
-                    | header::CONTENT_LENGTH
                     | header::ETAG
                     | header::IF_MODIFIED_SINCE
                     | header::IF_NONE_MATCH
                     | header::LOCATION
                     | header::COOKIE
                     | header::SET_COOKIE
-            ),
+            ) || (!index_content_length && *name == header::CONTENT_LENGTH),
             Header::Path(..) => true,
             _ => false,
         }

@@ -323,6 +323,10 @@ impl<B> Encoder<B> {
 }
 
 impl<T, B> FramedWrite<T, B> {
+    pub fn index_content_length(&mut self, enabled: bool) {
+        self.encoder.hpack.index_content_length(enabled);
+    }
+
     /// Returns the max frame size that can be sent
     pub fn max_frame_size(&self) -> usize {
         self.encoder.max_frame_size()

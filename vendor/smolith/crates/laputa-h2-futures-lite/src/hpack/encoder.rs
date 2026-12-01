@@ -27,6 +27,10 @@ enum SizeUpdate {
 }
 
 impl Encoder {
+    pub fn index_content_length(&mut self, enabled: bool) {
+        self.table.index_content_length(enabled);
+    }
+
     pub fn new(max_size: usize, capacity: usize) -> Encoder {
         let max_size = max_size.min(DEFAULT_MAX_ALLOWED_SIZE);
 
@@ -567,6 +571,22 @@ mod test {
         assert_eq!(&[15, 13, 0x80 | 3], &res[0..3]);
         assert_eq!("1234", huff_decode(&res[3..]));
         assert_eq!(6, res.len());
+    }
+
+    #[test]
+    fn content_length_indexing_tracks_dynamic_entries_and_sensitivity() {
+        let mut encoder = Encoder::default();
+        encoder.index_content_length(true);
+        assert_eq!(&encode(&mut encoder, vec![header("content-length", "25")])[..], &[0x5c, 2, b'2', b'5']);
+        assert_eq!(&encode(&mut encoder, vec![header("content-length", "25")])[..], &[0xbe]);
+        let mut value = HeaderValue::from_static("25");
+        value.set_sensitive(true);
+        let sensitive = Header::Field { name: Some(http::header::CONTENT_LENGTH), value };
+        assert_eq!(&encode(&mut encoder, vec![sensitive])[..], &[0x1f, 13, 2, b'2', b'5']);
+        assert_eq!(&encode(&mut encoder, vec![header("content-length", "25")])[..], &[0xbe]);
+        encoder.update_max_size(0);
+        let after_eviction = encode(&mut encoder, vec![header("content-length", "25")]);
+        assert_eq!(&after_eviction[..], &[0x20, 0x0f, 13, 2, b'2', b'5']);
     }
 
     #[test]

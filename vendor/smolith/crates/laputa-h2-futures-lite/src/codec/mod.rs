@@ -60,6 +60,10 @@ where
 }
 
 impl<T, B> Codec<T, B> {
+    pub fn index_content_length(&mut self, enabled: bool) {
+        self.framed_write().index_content_length(enabled);
+    }
+
     /// Updates the max received frame size.
     ///
     /// The change takes effect the next time a frame is decoded. In other

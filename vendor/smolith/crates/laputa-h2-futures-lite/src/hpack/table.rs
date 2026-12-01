@@ -18,6 +18,7 @@ pub struct Table {
     // Size is in bytes
     size: usize,
     max_size: usize,
+    index_content_length: bool,
 }
 
 #[derive(Debug)]
@@ -81,6 +82,7 @@ impl Table {
                 inserted: 0,
                 size: 0,
                 max_size,
+                index_content_length: false,
             }
         } else {
             let capacity = cmp::max(to_raw_capacity(capacity).next_power_of_two(), 8);
@@ -92,6 +94,7 @@ impl Table {
                 inserted: 0,
                 size: 0,
                 max_size,
+                index_content_length: false,
             }
         }
     }
@@ -103,6 +106,10 @@ impl Table {
 
     pub fn max_size(&self) -> usize {
         self.max_size
+    }
+
+    pub fn index_content_length(&mut self, enabled: bool) {
+        self.index_content_length = enabled;
     }
 
     /// Gets the header stored in the table
@@ -136,7 +143,13 @@ impl Table {
         let statik = index_static(&header);
 
         // Don't index certain headers. This logic is borrowed from nghttp2.
-        if header.skip_value_index() {
+        if header.is_sensitive() && self.index_content_length && header.is_content_length() {
+            return match statik {
+                Some((name, _)) => Index::Name(name, header),
+                None => Index::NotIndexed(header),
+            };
+        }
+        if header.skip_value_index(self.index_content_length) {
             // Right now, if this is true, the header name is always in the
             // static table. At some point in the future, this might not be true
             // and this logic will need to be updated.

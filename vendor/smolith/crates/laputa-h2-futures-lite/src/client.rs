@@ -304,6 +304,7 @@ pub struct PushPromises {
 /// ```
 #[derive(Clone, Debug)]
 pub struct Builder {
+    index_content_length: bool,
     /// Time to keep locally reset streams around before reaping.
     reset_stream_duration: Duration,
 
@@ -345,6 +346,8 @@ pub struct Builder {
     ///
     /// When this gets exhausted, we issue a GOAWAY with `ENHANCE_YOUR_CALM`.
     data_frame_budget: proto::DataFrameBudget,
+
+    allow_response_content_length_mismatch: bool,
 }
 
 #[derive(Debug)]
@@ -656,6 +659,7 @@ impl Builder {
     /// ```
     pub fn new() -> Builder {
         Builder {
+            index_content_length: false,
             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
             reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
@@ -666,7 +670,25 @@ impl Builder {
             stream_id: 1.into(),
             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
             data_frame_budget: proto::DataFrameBudget::Auto,
+            allow_response_content_length_mismatch: false,
         }
+    }
+
+    /// Enables dynamic HPACK indexing for non-sensitive Content-Length values.
+    /// The default is disabled. Sensitive values are never indexed.
+    pub fn index_content_length(&mut self) -> &mut Self {
+        self.index_content_length = true;
+        self
+    }
+
+    /// Allows response bodies to differ from their declared content length.
+    ///
+    /// This does not change header validation, HTTP/2 framing, or responses to
+    /// HEAD requests, informational responses, or 204 and 304 responses.
+    /// Disabled by default.
+    pub fn allow_response_content_length_mismatch(&mut self) -> &mut Self {
+        self.allow_response_content_length_mismatch = true;
+        self
     }
 
     /// Indicates the initial window size (in octets) for stream-level
@@ -1337,6 +1359,7 @@ where
 
         // Create the codec
         let mut codec = Codec::new(io);
+        codec.index_content_length(builder.index_content_length);
 
         if let Some(max) = builder.settings.max_frame_size() {
             codec.set_max_recv_frame_size(max as usize);
@@ -1363,6 +1386,7 @@ where
                 local_error_reset_streams_max: builder.local_max_error_reset_streams,
                 settings: builder.settings,
                 data_frame_budget: builder.data_frame_budget,
+                allow_response_content_length_mismatch: builder.allow_response_content_length_mismatch,
             },
         );
         let send_request = SendRequest {

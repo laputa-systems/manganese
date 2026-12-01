@@ -1521,6 +1521,7 @@ where
                                 .local_max_error_reset_streams,
                             settings: self.builder.settings.clone(),
                             data_frame_budget: self.builder.data_frame_budget,
+                            allow_response_content_length_mismatch: false,
                         },
                     );
 

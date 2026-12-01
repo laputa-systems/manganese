@@ -56,6 +56,7 @@ pub(super) struct Recv {
 
     /// If extended connect protocol is enabled.
     is_extended_connect_protocol_enabled: bool,
+    allow_response_content_length_mismatch: bool,
 }
 
 #[derive(Debug)]
@@ -110,6 +111,7 @@ impl Recv {
             buffer: Buffer::new(),
             is_push_enabled: config.local_push_enabled,
             is_extended_connect_protocol_enabled: config.extended_connect_protocol_enabled,
+            allow_response_content_length_mismatch: config.allow_response_content_length_mismatch && !peer.is_server(),
         }
     }
 
@@ -202,10 +204,17 @@ impl Recv {
             if let Some(content_length) =
                 first_content_length.filter(|_| !stream.content_length.is_head())
             {
-                stream.content_length = ContentLength::Remaining(content_length);
-                // END_STREAM on headers frame with non-zero content-length is malformed.
-                // https://datatracker.ietf.org/doc/html/rfc9113#section-8.1.1
-                if frame.is_end_stream()
+                let allow_mismatch = self.allow_response_content_length_mismatch
+                    && frame.pseudo().status.is_some_and(|status| {
+                        status.as_u16() >= 200 && status != 204 && status != 304
+                    });
+                stream.content_length = if allow_mismatch {
+                    ContentLength::Omitted
+                } else {
+                    ContentLength::Remaining(content_length)
+                };
+                if !allow_mismatch
+                    && frame.is_end_stream()
                     && content_length > 0
                     && frame
                         .pseudo()
@@ -1317,6 +1326,7 @@ mod tests {
             remote_max_initiated: None,
             local_max_error_reset_streams: None,
             data_frame_budget: DataFrameBudget::Configured(DEFAULT_DATA_FRAME_BUDGET),
+            allow_response_content_length_mismatch: false,
         };
         let mut recv = Recv::new(peer::Dyn::Server, &config);
         let mut store = Store::new();

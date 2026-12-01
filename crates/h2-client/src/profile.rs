@@ -67,6 +67,8 @@ impl Profile {
             .enable_push(Self::ENABLE_PUSH)
             .initial_window_size(Self::INITIAL_WINDOW_SIZE)
             .max_header_list_size(Self::MAX_HEADER_LIST_SIZE)
-            .initial_connection_window_size(Self::CONNECTION_WINDOW_SIZE);
+            .initial_connection_window_size(Self::CONNECTION_WINDOW_SIZE)
+            .index_content_length()
+            .allow_response_content_length_mismatch();
     }
 }

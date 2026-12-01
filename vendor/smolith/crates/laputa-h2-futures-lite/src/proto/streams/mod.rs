@@ -81,6 +81,7 @@ pub struct Config {
 
     /// Connection-level budget policy for DATA framing overhead.
     pub(crate) data_frame_budget: DataFrameBudget,
+    pub(crate) allow_response_content_length_mismatch: bool,
 }
 
 trait DebugStructExt<'a, 'b> {
