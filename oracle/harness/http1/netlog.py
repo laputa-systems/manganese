@@ -72,8 +72,9 @@ def main():
             print(f'{name}: {len(lines)} events')
     finally:
         process.stdin.close()
-        if process.wait():
-            raise SystemExit('the harness failed')
+        status = process.wait()
+    if status:
+        raise SystemExit('the harness failed')
 
 
 if __name__ == '__main__':

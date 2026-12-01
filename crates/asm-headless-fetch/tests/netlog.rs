@@ -252,7 +252,7 @@ fn assert_case(name: &str, record: &[u8], capture: &str) {
     let decoded = decode(record);
     let request = PreparedRequest::new(&request_info(&decoded)).expect("the oracle request builds");
     let response = decoded.segments.concat();
-    let mut relay = spawn_relay(RelayMode::Replay { response, hold: decoded.end == 2 });
+    let mut relay = spawn_relay(RelayMode::Replay { response, hold_open: decoded.end == 2 });
     let log = NetLog::enabled();
     let fetched = fetch_prepared_logged(relay.address(), Arc::clone(relay.counter()), &request, &log).expect("the assembled fetch completes");
     relay.stop_and_join();

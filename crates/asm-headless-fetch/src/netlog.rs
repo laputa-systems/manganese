@@ -5,8 +5,6 @@ use std::net::SocketAddr;
 
 use http1::response_headers::HttpResponseHeaders;
 
-pub const FORMAT: &str = "type|phase|source|order|key=value;key=value";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceType {
     UrlRequest,
@@ -45,6 +43,7 @@ impl Phase {
     }
 }
 
+#[derive(Debug)]
 pub enum Param<'a> {
     Text(&'a str),
     Int(i64),
@@ -52,13 +51,14 @@ pub enum Param<'a> {
     List(&'a [String]),
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct State {
     ordinals: HashMap<(SourceType, usize), usize>,
     counts: HashMap<SourceType, usize>,
     lines: Vec<String>,
 }
 
+#[derive(Debug)]
 pub struct NetLog {
     enabled: bool,
     state: RefCell<State>,
@@ -77,10 +77,6 @@ impl NetLog {
 
     pub fn disabled() -> Self {
         NetLog { enabled: false, state: RefCell::new(State::default()) }
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
     }
 
     pub fn begin(&self, source: SourceType, id: usize, kind: &str) {

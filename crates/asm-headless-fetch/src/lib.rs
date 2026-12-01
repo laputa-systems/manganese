@@ -155,7 +155,7 @@ pub enum RelayMode {
     },
     Replay {
         response: Vec<u8>,
-        hold: bool,
+        hold_open: bool,
     },
     Stall {
         request_seen: AsyncSender<()>,
@@ -306,14 +306,14 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         observations.server_closed.store(true, Ordering::SeqCst);
         return;
     }
-    if let RelayMode::Replay { response, hold } = mode {
+    if let RelayMode::Replay { response, hold_open } = mode {
         let captured = read_http_request(stream);
         *observations.request_bytes.lock().expect("request bytes lock") = captured;
         observations.request_seen.store(true, Ordering::SeqCst);
         stream.write_all(response).expect("the replayed response");
         stream.flush().expect("a replayed response");
         observations.server_closed.store(true, Ordering::SeqCst);
-        while *hold && !stop.load(Ordering::SeqCst) {
+        while *hold_open && !stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(10));
         }
         return;
