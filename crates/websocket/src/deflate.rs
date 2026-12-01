@@ -100,21 +100,29 @@ impl Inflater {
     }
 
     pub fn add(&mut self, data: &[u8]) -> bool {
+        self.add_bounded(data, usize::MAX)
+    }
+
+    pub fn add_bounded(&mut self, data: &[u8], limit: usize) -> bool {
         if data.is_empty() {
             return true;
         }
         let before = self.output.len();
-        if !self.inflate(data, InflateFlush::NoFlush) {
+        if !self.inflate(data, InflateFlush::NoFlush, limit) {
             return false;
         }
         if self.output.len() == before {
-            return self.inflate(&[], InflateFlush::SyncFlush);
+            return self.inflate(&[], InflateFlush::SyncFlush, limit);
         }
         true
     }
 
     pub fn finish(&mut self) -> bool {
         self.add(&TAIL)
+    }
+
+    pub fn finish_bounded(&mut self, limit: usize) -> bool {
+        self.add_bounded(&TAIL, limit)
     }
 
     pub fn output_len(&self) -> usize {
@@ -126,7 +134,7 @@ impl Inflater {
         self.output.drain(..size).collect()
     }
 
-    fn inflate(&mut self, data: &[u8], flush: InflateFlush) -> bool {
+    fn inflate(&mut self, data: &[u8], flush: InflateFlush, limit: usize) -> bool {
         let mut offset = 0;
         loop {
             let mut buffer = [0u8; OUTPUT_BUFFER];
@@ -139,6 +147,7 @@ impl Inflater {
             let consumed = (self.stream.total_in() - before_in) as usize;
             let produced = (self.stream.total_out() - before_out) as usize;
             offset += consumed;
+            if produced > limit.saturating_sub(self.output.len()) { return false; }
             self.output.extend_from_slice(&buffer[..produced]);
             match status {
                 Status::Ok => {}

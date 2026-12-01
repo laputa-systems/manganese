@@ -6,7 +6,7 @@ use std::pin::pin;
 use base64::Engine as _;
 use bytes::Bytes;
 use fastwebsockets::{
-    after_handshake_split, FragmentCollectorRead, Role, WebSocketWrite,
+    after_handshake_split, FragmentCollectorRead, Role, WebSocketRead, WebSocketWrite,
 };
 use futures_lite::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Chain, Cursor, ReadHalf, WriteHalf,
@@ -289,8 +289,24 @@ impl WebSocketClientRequest {
     /// and the response or I/O variants for a head that cannot be read.
     pub async fn connect<T>(
         self,
-        mut io: T,
+        io: T,
     ) -> Result<(WebSocketClientConnection<T>, WebSocketHandshakeOutcome), WebSocketConnectError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (connection, outcome) = self.connect_raw(io).await?;
+        Ok((WebSocketClientConnection { reader: FragmentCollectorRead::new(connection.reader), writer: connection.writer }, outcome))
+    }
+
+    /// Opens a connection whose reader yields individual frames for extension processing.
+    /// Bytes buffered after the response head are retained in the reader.
+    ///
+    /// # Errors
+    /// Returns the same opening errors as [`Self::connect`].
+    pub async fn connect_raw<T>(
+        self,
+        mut io: T,
+    ) -> Result<(WebSocketClientRawConnection<T>, WebSocketHandshakeOutcome), WebSocketConnectError>
     where
         T: AsyncRead + AsyncWrite + Unpin,
     {
@@ -328,9 +344,40 @@ impl WebSocketClientRequest {
         let (read, write) = futures_lite::io::split(io);
         let (reader, writer) = after_handshake_split(Cursor::new(leftover).chain(read), write, Role::Client);
         Ok((
-            WebSocketClientConnection { reader: FragmentCollectorRead::new(reader), writer },
+            WebSocketClientRawConnection { reader, writer },
             WebSocketHandshakeOutcome { subprotocol, extensions, response_head_len },
         ))
+    }
+}
+
+/// The frame reader of a raw client connection, including bytes buffered during the handshake.
+pub type WebSocketClientFrameReader<T> = WebSocketRead<Chain<Cursor<Vec<u8>>, ReadHalf<T>>>;
+
+/// A client connection exposing frames for caller-owned extension processing.
+pub struct WebSocketClientRawConnection<T>
+where
+    T: AsyncRead + AsyncWrite,
+{
+    reader: WebSocketClientFrameReader<T>,
+    writer: WebSocketClientWriter<T>,
+}
+
+impl<T> WebSocketClientRawConnection<T>
+where
+    T: AsyncRead + AsyncWrite,
+{
+    /// Splits the raw connection into its reader and writer.
+    pub fn split(self) -> (WebSocketClientFrameReader<T>, WebSocketClientWriter<T>) {
+        (self.reader, self.writer)
+    }
+}
+
+impl<T> fmt::Debug for WebSocketClientRawConnection<T>
+where
+    T: AsyncRead + AsyncWrite,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("WebSocketClientRawConnection").finish_non_exhaustive()
     }
 }
 
@@ -867,6 +914,29 @@ mod tests {
         let (mut script, _) = Script::new(move |_| build(&accept));
         script.failure = failure;
         futures_lite::future::block_on(prepared.connect(script)).err().unwrap()
+    }
+
+    #[test]
+    fn raw_connection_retains_post_handshake_extension_frames() {
+        let prepared = WebSocketClientHandshake::new("example.test", "/")
+            .extension_offer("permessage-deflate; client_max_window_bits").prepare().unwrap();
+        let accept = prepared.accept().to_owned();
+        let (script, _) = Script::new(move |_| {
+            let mut bytes = with_headers(&accept, "Sec-WebSocket-Extensions: permessage-deflate\r\n");
+            bytes.extend_from_slice(b"\xc1\x02\x01\x02\x82\x81\x01\x02\x03\x04\x79");
+            bytes
+        });
+        let (connection, outcome) = futures_lite::future::block_on(prepared.connect_raw(script)).unwrap();
+        assert_eq!(outcome.extensions(), "permessage-deflate");
+        let (mut reader, _) = connection.split();
+        reader.set_allow_rsv1(true);
+        let frame = futures_lite::future::block_on(reader.read_frame(&mut |_| async { Ok::<(), io::Error>(()) })).unwrap();
+        assert!(frame.rsv1());
+        assert_eq!(frame.opcode, fastwebsockets::OpCode::Text);
+        assert_eq!(&*frame.payload, &[1, 2]);
+        assert!(!frame.is_masked());
+        let frame = futures_lite::future::block_on(reader.read_frame(&mut |_| async { Ok::<(), io::Error>(()) })).unwrap();
+        assert!(frame.is_masked());
     }
 
     #[test]
