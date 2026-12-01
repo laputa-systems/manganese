@@ -26,6 +26,7 @@ H2FRAMES = {}
 H2SERVER = {}
 H1_FALLBACK = {}
 H2_GOAWAY_STREAMS = {}
+H2_UPLOADS = {}
 IDLE_READY = threading.Event()
 IDLE_SHUTDOWN = threading.Event()
 IDLE_DONE = threading.Event()
@@ -289,13 +290,34 @@ def h2_exchange(channel, case):
         if kind == 4 and not flags & 1:
             channel.send(h2_frame(4, 1, 0, b''))
         if kind == 1:
+            request_end = offset + 9 + length
+            if case['post_value'] is not None:
+                upload = bytearray()
+                if not flags & 1:
+                    while fill(request_end + 9):
+                        size = int.from_bytes(data[request_end:request_end + 3], 'big')
+                        end = request_end + 9 + size
+                        if not fill(end):
+                            return
+                        next_kind, next_flags = data[request_end + 3:request_end + 5]
+                        next_stream = int.from_bytes(data[request_end + 5:request_end + 9], 'big')
+                        if next_kind == 0 and next_stream == stream:
+                            upload.extend(data[request_end + 9:end])
+                            if next_flags & 1:
+                                request_end = end
+                                break
+                        request_end = end
+                    else:
+                        return
+                with LOCK:
+                    H2_UPLOADS.setdefault(name, []).append({'stream': stream, 'body': upload.hex()})
             if case['h2_refusals']:
                 with LOCK:
-                    H2FRAMES[name] = bytes(data[:offset + 9 + length]).hex()
+                    H2FRAMES[name] = bytes(data[:request_end]).hex()
             if refusals:
                 channel.send(h2_frame(3, 0, stream, struct.pack('>I', 7)))
                 refusals -= 1
-                offset += 9 + length
+                offset = request_end
                 continue
             if case['h2_end'] == 'goaway':
                 with LOCK:
@@ -311,20 +333,6 @@ def h2_exchange(channel, case):
                 channel.send(h2_frame(3, 0, stream, struct.pack('>I', reset)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
-            if case['post_value'] is not None and not flags & 1:
-                upload_offset = offset + 9 + length
-                while fill(upload_offset + 9):
-                    upload_length = int.from_bytes(data[upload_offset:upload_offset + 3], 'big')
-                    upload_end = upload_offset + 9 + upload_length
-                    if not fill(upload_end):
-                        return
-                    next_kind, next_flags = data[upload_offset + 3:upload_offset + 5]
-                    next_stream = int.from_bytes(data[upload_offset + 5:upload_offset + 9], 'big')
-                    upload_offset = upload_end
-                    if next_kind == 0 and next_stream == stream and next_flags & 1:
-                        break
-                else:
-                    return
             if case['h2_response'] is None:
                 body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] else b''
                 content_length = str(len(body)).encode('ascii')
@@ -338,7 +346,7 @@ def h2_exchange(channel, case):
                 channel.send(frame)
             with LOCK:
                 H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
-            offset += 9 + length
+            offset = request_end
             if CONFIG['observe_idle_shutdown']:
                 observe_idle(offset)
                 return
@@ -450,8 +458,28 @@ class Socks(socketserver.BaseRequestHandler):
                         if not chunk:
                             return
                         request += chunk
+                    headers, body = request.split(b'\r\n\r\n', 1)
+                    content_length = None
+                    for line in headers.split(b'\r\n')[1:]:
+                        name, _, value = line.partition(b':')
+                        if name.lower() == b'content-length':
+                            content_length = int(value)
+                            break
+                    if content_length is None:
+                        if case['post_value'] is not None:
+                            raise ValueError('the fallback POST did not declare a Content-Length')
+                        content_length = 0
+                    if content_length < 0:
+                        raise ValueError('negative fallback Content-Length')
+                    while len(body) < content_length:
+                        chunk = channel.recv()
+                        if not chunk:
+                            return
+                        body += chunk
                     with LOCK:
-                        H1_FALLBACK[case['name']]['request_line'] = request.split(b'\r\n', 1)[0].decode('ascii')
+                        observation = H1_FALLBACK[case['name']]
+                        observation['request_line'] = headers.split(b'\r\n', 1)[0].decode('ascii')
+                        observation['body'] = body.hex()
                     channel.send(PAGE)
                 channel.close()
                 return
@@ -599,4 +627,6 @@ with LOCK:
         result['http1_fallback'] = H1_FALLBACK
     if H2_GOAWAY_STREAMS:
         result['h2_goaway_streams'] = H2_GOAWAY_STREAMS
+    if H2_UPLOADS:
+        result['h2_uploads'] = H2_UPLOADS
     print(json.dumps(result))
