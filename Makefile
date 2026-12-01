@@ -202,6 +202,14 @@ socks-egress-record:
 http1-anchor:
 	PYTHONPATH=oracle/harness/http1 python3 -B oracle/harness/http1/anchor.py
 
+.PHONY: http1-netlog
+http1-netlog:
+	python3 -B oracle/harness/http1/netlog.py
+
+.PHONY: http1-netlog-browser
+http1-netlog-browser:
+	python3 -B oracle/harness/http1/netlog-browser.py
+
 .PHONY: http2-harness
 http2-harness:
 	mkdir -p .work/tmp/http2
@@ -214,6 +222,10 @@ http2-record:
 .PHONY: http2-anchor
 http2-anchor:
 	PYTHONPATH=oracle/harness/http2 python3 -B oracle/harness/http2/anchor.py
+
+.PHONY: http2-netlog
+http2-netlog:
+	python3 -B oracle/harness/http2/netlog.py
 
 .PHONY: websocket-harness
 websocket-harness:
@@ -325,6 +337,10 @@ https-fixture-inspect:
 .PHONY: https-fixture-witness
 https-fixture-witness:
 	python3 -B oracle/harness/https/witness.py
+
+.PHONY: https-netlog
+https-netlog:
+	python3 -B oracle/harness/https/netlog.py
 
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
