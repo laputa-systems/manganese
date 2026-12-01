@@ -12,10 +12,12 @@ fn rejects_non_websocket_urls_before_dialing() {
     let request = OpenRequest::new("https://example.test/", "https://example.test", "test");
     let error = block_on(open(&relay, &tls, &request)).unwrap_err();
     assert!(matches!(error, websocket::OpenError::InvalidUrl));
+    let request = OpenRequest::new("ws://example.test/", "https://example.test/path", "test");
+    let error = block_on(open(&relay, &tls, &request)).unwrap_err();
+    assert!(matches!(error, websocket::OpenError::InvalidOrigin));
 }
 
 use base64::Engine as _;
-use fastwebsockets::{Frame, OpCode, Payload};
 use sha1::{Digest, Sha1};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -125,7 +127,7 @@ impl Drop for Worker {
     }
 }
 
-fn peer(secure: bool) -> (std::net::SocketAddr, Worker) {
+fn peer(secure: bool, compressed: bool, no_context: bool, corrupt: bool, masked: bool, pause: Option<(smol::channel::Sender<()>, std::sync::mpsc::Receiver<()>)>) -> (std::net::SocketAddr, Worker) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = Worker::start(listener, move |listener| {
@@ -150,14 +152,55 @@ fn peer(secure: bool) -> (std::net::SocketAddr, Worker) {
         let head = std::str::from_utf8(&request).unwrap();
         assert!(head.starts_with("GET /socket?q=1 HTTP/1.1\r\n"));
         assert!(head.contains("Origin: https://source.test\r\n"));
+        assert!(head.contains("Host: verified.https.test\r\n"));
+        let encoding = if secure { "gzip, deflate, br, zstd" } else { "gzip, deflate" };
+        assert!(head.contains(&format!("Accept-Encoding: {encoding}\r\n")));
         let key = head.lines().find_map(|line| line.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
         let mut hash = Sha1::new();
         hash.update(key.as_bytes());
         hash.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
         let accept = base64::engine::general_purpose::STANDARD.encode(hash.finalize());
-        write!(io, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").unwrap();
-        assert_eq!(read_masked(io.as_mut()), (0x81, b"hello".to_vec()));
-        io.write_all(&[0x01, 2, b'h', b'e', 0x80, 3, b'l', b'l', b'o']).unwrap();
+        assert!(head.contains("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n"));
+        let extension = if no_context { "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n" } else if compressed { "Sec-WebSocket-Extensions: permessage-deflate\r\n" } else { "" };
+        write!(io, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n{extension}\r\n").unwrap();
+        let (opcode, sent) = read_masked(io.as_mut());
+        if masked {
+            io.write_all(&[0x81, 0x81, 1, 2, 3, 4, b'x' ^ 1]).unwrap();
+            let (opcode, close) = read_masked(io.as_mut());
+            assert_eq!(opcode, 0x88);
+            assert_eq!(close, 1002u16.to_be_bytes());
+            return;
+        }
+        if corrupt {
+            assert_eq!(opcode, 0xc1);
+            io.write_all(&[0xc1, 1, 0xff]).unwrap();
+            let (opcode, close) = read_masked(io.as_mut());
+            assert_eq!(opcode, 0x88);
+            assert_eq!(close, 1002u16.to_be_bytes());
+            return;
+        }
+        if compressed {
+            assert_eq!(opcode, 0xc1);
+            assert_eq!(sent, [0xca, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00]);
+            io.write_all(&[0x41, 3, 0xca, 0x48, 0xcd]).unwrap();
+            if let Some((signal, release)) = pause {
+                signal.try_send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            io.write_all(&[0x89, 1, b'!', 0x80, 4, 0xc9, 0xc9, 0x07, 0x00]).unwrap();
+            assert_eq!(read_masked(io.as_mut()), (0x8a, b"!".to_vec()));
+        } else {
+            assert_eq!((opcode, sent), (0x81, b"hello".to_vec()));
+            io.write_all(&[0x01, 2, b'h', b'e', 0x80, 3, b'l', b'l', b'o']).unwrap();
+        }
+        if compressed {
+            let (opcode, second) = read_masked(io.as_mut());
+            assert_eq!(opcode, 0xc1);
+            let expected: &[u8] = if no_context { &[0xca, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00] } else { &[0xca, 0x00, 0x11, 0x00, 0x00] };
+            assert_eq!(second, expected);
+            io.write_all(&[0xc1, expected.len() as u8]).unwrap();
+            io.write_all(expected).unwrap();
+        }
         let (opcode, close) = read_masked(io.as_mut());
         assert_eq!(opcode, 0x88);
         assert_eq!(close, 1000u16.to_be_bytes());
@@ -168,24 +211,75 @@ fn peer(secure: bool) -> (std::net::SocketAddr, Worker) {
 
 #[test]
 fn real_ws_and_wss_echo_fragmented_messages_and_close_through_socks() {
-    for secure in [false, true] {
-        let (address, worker) = peer(secure);
+    for (secure, compressed, no_context) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, true, true), (true, true, true)] {
+        let (address, worker) = peer(secure, compressed, no_context, false, false, None);
         let relay = SocksConnector::new(address, TcpRelay, Arc::new(AsyncIoTimer));
-        let url = format!("{}://verified.https.test/socket?q=1", if secure { "wss" } else { "ws" });
+        let url = format!("{}://verified.https.test:{}/socket?q=1", if secure { "wss" } else { "ws" }, if secure { 443 } else { 80 });
         let request = OpenRequest::new(url, "https://source.test", "test-browser");
         block_on(async {
-            let (channel, _) = open(&relay, &fixture_tls(), &request).await.unwrap();
-            let (mut reader, mut writer) = channel.split();
-            writer.write_frame(Frame::text(Payload::Borrowed(b"hello"))).await.unwrap();
-            let frame = reader.read_frame(&mut |_| async { Ok::<(), io::Error>(()) }).await.unwrap();
-            assert_eq!(frame.opcode, OpCode::Text);
-            assert_eq!(&*frame.payload, b"hello");
-            writer.write_frame(Frame::close(1000, b"")).await.unwrap();
-            let frame = reader.read_frame(&mut |_| async { Ok::<(), io::Error>(()) }).await.unwrap();
-            assert_eq!(frame.opcode, OpCode::Close);
+            let (mut channel, _) = open(&relay, &fixture_tls(), &request).await.unwrap();
+            channel.send_text("hello").await.unwrap();
+            assert_eq!(channel.receive().await.unwrap(), websocket::Message::Text("hello".into()));
+            if compressed {
+                channel.send_text("hello").await.unwrap();
+                assert_eq!(channel.receive().await.unwrap(), websocket::Message::Text("hello".into()));
+            }
+            channel.close(1000, "").await.unwrap();
+            assert!(matches!(channel.receive().await.unwrap(), websocket::Message::Close(_)));
         });
         worker.join();
     }
+}
+
+#[test]
+fn malformed_compressed_message_closes_the_live_channel() {
+    let (address, worker) = peer(false, true, false, true, false, None);
+    let relay = SocksConnector::new(address, TcpRelay, Arc::new(AsyncIoTimer));
+    let request = OpenRequest::new("ws://verified.https.test/socket?q=1", "https://source.test", "test-browser");
+    block_on(async {
+        let (mut channel, _) = open(&relay, &fixture_tls(), &request).await.unwrap();
+        channel.send_text("hello").await.unwrap();
+        assert!(matches!(channel.receive().await, Err(websocket::ChannelError::Compression)));
+        assert!(matches!(channel.receive().await, Err(websocket::ChannelError::Closed)));
+    });
+    worker.join();
+}
+
+#[test]
+fn canceling_a_fragmented_read_preserves_the_message() {
+    let (signal, seen) = smol::channel::bounded(1);
+    let (resume, release) = std::sync::mpsc::sync_channel(1);
+    let (address, worker) = peer(false, true, false, false, false, Some((signal, release)));
+    let relay = SocksConnector::new(address, TcpRelay, Arc::new(AsyncIoTimer));
+    let request = OpenRequest::new("ws://verified.https.test/socket?q=1", "https://source.test", "test-browser");
+    block_on(async {
+        let (mut channel, _) = open(&relay, &fixture_tls(), &request).await.unwrap();
+        channel.send_text("hello").await.unwrap();
+        let mut read = Box::pin(channel.receive());
+        smol::future::or(async { read.as_mut().await.unwrap(); panic!("the final fragment is withheld") }, async { seen.recv().await.unwrap() }).await;
+        drop(read);
+        resume.send(()).unwrap();
+        assert_eq!(channel.receive().await.unwrap(), websocket::Message::Text("hello".into()));
+        channel.send_text("hello").await.unwrap();
+        assert_eq!(channel.receive().await.unwrap(), websocket::Message::Text("hello".into()));
+        channel.close(1000, "").await.unwrap();
+        assert!(matches!(channel.receive().await.unwrap(), websocket::Message::Close(_)));
+    });
+    worker.join();
+}
+
+#[test]
+fn masked_server_frames_are_rejected() {
+    let (address, worker) = peer(false, false, false, false, true, None);
+    let relay = SocksConnector::new(address, TcpRelay, Arc::new(AsyncIoTimer));
+    let request = OpenRequest::new("ws://verified.https.test/socket?q=1", "https://source.test", "test-browser");
+    block_on(async {
+        let (mut channel, _) = open(&relay, &fixture_tls(), &request).await.unwrap();
+        channel.send_text("hello").await.unwrap();
+        assert!(matches!(channel.receive().await, Err(websocket::ChannelError::Protocol)));
+        assert!(matches!(channel.receive().await, Err(websocket::ChannelError::Closed)));
+    });
+    worker.join();
 }
 
 fn accept_socks(listener: TcpListener) -> TcpStream {

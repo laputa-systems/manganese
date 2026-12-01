@@ -24,7 +24,7 @@ use h12tiny_web::{WebSocketClientHandshake, WebSocketConnectError};
 
 mod deflate;
 mod live;
-pub use live::{OpenError, OpenRequest, Transport, open};
+pub use live::{ChannelError, LiveChannel, Message, OpenError, OpenRequest, open};
 
 use deflate::{Deflater, Inflater};
 
