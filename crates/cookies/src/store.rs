@@ -9,6 +9,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct PersistentStore {
     directory: PathBuf,
     store: Option<CookieStore>,
+    owned: bool,
 }
 
 impl PersistentStore {
@@ -24,8 +25,13 @@ impl PersistentStore {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&directory).ok()?;
-        let store = CookieStore::open(&database(&directory), StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix()))).ok()?;
-        Some(Self { directory, store: Some(store) })
+        Self::at(&directory, StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix())), true)
+    }
+
+    pub fn at(directory: &Path, config: StoreConfig, owned: bool) -> Option<Self> {
+        fs::create_dir_all(directory).ok()?;
+        let store = CookieStore::open(&database(directory), config).ok()?;
+        Some(Self { directory: directory.to_path_buf(), store: Some(store), owned })
     }
 
     pub fn add(&mut self, cookie: &CanonicalCookie) {
@@ -69,7 +75,9 @@ impl Drop for PersistentStore {
         if let Some(store) = self.store.take() {
             let _ = store.close();
         }
-        let _ = fs::remove_dir_all(&self.directory);
+        if self.owned {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 //! Chromium canonical cookie and CookieMonster semantics behind the MGB1 peer protocol.
 
+mod client;
 mod cookie;
 mod jar;
 mod parsed;
@@ -7,6 +8,8 @@ mod session;
 mod status;
 mod store;
 
+#[doc(inline)]
+pub use client::CookieJar;
 #[doc(inline)]
 pub use session::Session;
 
