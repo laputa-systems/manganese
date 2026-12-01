@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
@@ -61,7 +62,7 @@ pub struct NavigationCompletion {
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
-    completed: Arc<Mutex<Option<CompletedNavigation>>>,
+    completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -80,7 +81,7 @@ impl NavigationService {
     /// Returns an I/O error if the endpoint or its consumer thread cannot start.
     pub fn start(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static) -> io::Result<Self> {
         let (endpoint, receiver) = Endpoint::start_with_navigation(address, launch::config(), launch::random_registry())?;
-        let completed = Arc::new(Mutex::new(None));
+        let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
         let publisher = endpoint.event_publisher();
         let (stop, stopped) = smol::channel::bounded(1);
@@ -101,17 +102,11 @@ impl NavigationService {
     /// Returns the endpoint serving HTTP discovery and WebSocket sessions.
     pub fn endpoint(&self) -> &Endpoint { &self.endpoint }
 
-    /// Takes the most recent completion if it belongs to `frame_id`.
-    /// A later completion replaces an earlier one, including for another frame.
+    /// Takes the most recent completion for `frame_id`.
+    /// A replacement navigation discards the previous completion for that frame.
     pub fn take_completion(&self, frame_id: &str) -> Option<NavigationCompletion> {
         let mut completed = self.completed.lock().expect("navigation completions are not poisoned");
-        if completed.as_ref().is_some_and(|result| result.target_closed.is_closed()) {
-            completed.take();
-            return None;
-        }
-        if completed.as_ref().is_some_and(|result| result.completion.frame_id == frame_id) {
-            completed.take().map(|result| result.completion)
-        } else { None }
+        completed.remove(frame_id).filter(|result| !result.target_closed.is_closed()).map(|result| result.completion)
     }
 }
 
@@ -128,7 +123,7 @@ impl Drop for NavigationService {
 
 async fn consume(
     receiver: NavigationReceiver, stop: Receiver<()>, network: Rc<PageNetwork>,
-    completed: Arc<Mutex<Option<CompletedNavigation>>>,
+    completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     executor: &smol::LocalExecutor<'_>,
 ) {
     let mut ids = RandomIds;
@@ -142,13 +137,16 @@ async fn consume(
         }
         let stopping = async { let _ = stop.recv().await; Next::Stopped };
         let completed_task = async { let _ = finished.recv().await; Next::Completed };
-        let completion_target = completed.lock().expect("navigation completions are not poisoned")
-            .as_ref().map(|result| result.target_closed.clone());
+        let completion_targets: Vec<_> = completed.lock().expect("navigation completions are not poisoned")
+            .values().map(|result| result.target_closed.clone()).collect();
         let target_closed = async {
-            match completion_target {
-                Some(closed) => closed.wait_closed().await,
-                None => std::future::pending::<()>().await,
-            }
+            let mut waits: Vec<_> = completion_targets.into_iter().map(|closed| Box::pin(async move { closed.wait_closed().await })).collect();
+            std::future::poll_fn(|cx| {
+                for wait in &mut waits {
+                    if wait.as_mut().poll(cx).is_ready() { return std::task::Poll::Ready(()); }
+                }
+                std::task::Poll::Pending
+            }).await;
             Next::TargetClosed
         };
         let next = smol::future::or(stopping, smol::future::or(target_closed,
@@ -157,8 +155,8 @@ async fn consume(
             Next::Stopped | Next::Command(None) => return,
             Next::Completed => continue,
             Next::TargetClosed => {
-                let mut result = completed.lock().expect("navigation completions are not poisoned");
-                if result.as_ref().is_some_and(|entry| entry.target_closed.is_closed()) { result.take(); }
+                completed.lock().expect("navigation completions are not poisoned")
+                    .retain(|_, result| !result.target_closed.is_closed());
                 continue;
             }
             Next::Command(Some(command)) => command,
@@ -172,6 +170,7 @@ async fn consume(
             let _ = previous.trigger.fire(std::time::Duration::ZERO);
             previous.task.await;
         }
+        completed.lock().expect("navigation completions are not poisoned").remove(&frame_id);
         let loader_id = ids.target_id();
         let (trigger, deadline) = Deadline::controlled();
         let task = executor.spawn(navigate(command, loader_id, Rc::clone(&network),
@@ -182,7 +181,7 @@ async fn consume(
 
 async fn navigate(
     command: NavigationCommand, loader_id: String, network: Rc<PageNetwork>,
-    deadline: Deadline, completed: Arc<Mutex<Option<CompletedNavigation>>>, wake: Sender<()>,
+    deadline: Deadline, completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>, wake: Sender<()>,
 ) {
     let frame_id = command.target_id().to_owned();
     let target_closed = command.target_lifetime();
@@ -224,7 +223,7 @@ async fn navigate(
             result
         }
     };
-    *completed.lock().expect("navigation completions are not poisoned") = Some(CompletedNavigation {
+    completed.lock().expect("navigation completions are not poisoned").insert(frame_id.clone(), CompletedNavigation {
         completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,
     });
     let _ = wake.try_send(());
