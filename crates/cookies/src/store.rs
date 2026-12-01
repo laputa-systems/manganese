@@ -9,6 +9,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 pub struct PersistentStore {
     directory: PathBuf,
     store: Option<CookieStore>,
+    config: StoreConfig,
     owned: bool,
 }
 
@@ -38,8 +39,8 @@ impl PersistentStore {
 
     fn open_at(directory: &Path, config: StoreConfig, owned: bool) -> Option<Self> {
         fs::create_dir_all(directory).ok()?;
-        let store = CookieStore::open(&database(directory), config).ok()?;
-        Some(Self { directory: directory.to_path_buf(), store: Some(store), owned })
+        let store = CookieStore::open(&database(directory), config.clone()).ok()?;
+        Some(Self { directory: directory.to_path_buf(), store: Some(store), config, owned })
     }
     pub fn add(&mut self, cookie: &CanonicalCookie) {
         if let Some(store) = self.store.as_mut() {
@@ -66,9 +67,7 @@ impl PersistentStore {
         if let Some(store) = self.store.take() {
             let _ = store.close();
         }
-        let Some(mut store) =
-            CookieStore::open(&database(&self.directory), StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix()))).ok()
-        else {
+        let Ok(mut store) = CookieStore::open(&database(&self.directory), self.config.clone()) else {
             return Vec::new();
         };
         let loaded = store.load().map(|loaded| loaded.cookies).unwrap_or_default();

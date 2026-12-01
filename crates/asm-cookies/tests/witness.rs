@@ -18,6 +18,26 @@ fn names_of(lines: &[String]) -> BTreeSet<String> {
 }
 
 #[test]
+fn reopening_a_profile_preserves_its_cookie_storage_configuration() {
+    use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
+
+    let directory = scratch("plaintext-profile");
+    let config = StoreConfig::new(SessionCookies::Discard, None);
+    let mut jar = CookieJar::open(&directory, config.clone()).unwrap();
+    jar.set(ORIGIN, "first=one; Max-Age=600", SourceType::Http, None).unwrap();
+    assert_eq!(jar.reopen(), 1);
+    jar.set(ORIGIN, "second=two; Max-Age=600", SourceType::Http, None).unwrap();
+    drop(jar);
+
+    let mut store = CookieStore::open(&directory.join("Cookies"), config).unwrap();
+    let loaded = store.load().unwrap();
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    assert_eq!(names(&loaded.cookies), BTreeSet::from(["first".into(), "second".into()]));
+    store.close().unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn the_cookie_path_runs_from_a_response_through_reopen_and_the_frozen_browser() {
     let relay = Relay::start();
     let fetched = fetch(relay.address(), ORIGIN, "");
