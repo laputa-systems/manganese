@@ -1,7 +1,26 @@
 use std::fmt;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use crate::handler::SessionSink;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscoveryFilter(pub Vec<(Option<String>, bool)>);
+
+impl DiscoveryFilter {
+    fn matches(&self, target: &Target) -> bool {
+        self.0.iter().find(|(kind, _)| kind.as_deref().is_none_or(|kind| kind == target.kind.as_str()))
+            .is_some_and(|(_, exclude)| !exclude)
+    }
+}
+
+struct DiscoverySubscription {
+    sink: Weak<SessionSink>,
+    filter: DiscoveryFilter,
+    known: HashSet<String>,
+}
 
 /// Where the endpoint gets the random identifiers a browser generates: its UUID, its default
 /// browser context and the targets it creates.
@@ -62,6 +81,7 @@ pub struct Registry {
     targets: Vec<Target>,
     clock: u64,
     ids: Box<dyn IdSource>,
+    discovery: Vec<DiscoverySubscription>,
 }
 
 impl fmt::Debug for Registry {
@@ -76,7 +96,58 @@ impl Registry {
         let browser_id = browser_id.unwrap_or_else(|| ids.browser_id());
         let context_id = ids.context_id();
         let clock = targets.iter().map(|target| target.activity).max().unwrap_or(0);
-        Self { browser_id, context_id, targets, clock, ids }
+        Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new() }
+    }
+
+    pub(crate) fn set_discovery(&mut self, sink: &Arc<SessionSink>, filter: Option<DiscoveryFilter>) {
+        self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+        let index = self.discovery.iter().position(|entry| entry.sink.ptr_eq(&Arc::downgrade(sink)));
+        let Some(filter) = filter else {
+            if let Some(index) = index { self.discovery.remove(index); }
+            return;
+        };
+        let index = index.unwrap_or_else(|| {
+            self.discovery.push(DiscoverySubscription { sink: Arc::downgrade(sink), filter: filter.clone(), known: HashSet::new() });
+            self.discovery.len() - 1
+        });
+        let entry = &mut self.discovery[index];
+        entry.filter = filter;
+        let mut targets: Vec<_> = self.targets.iter().collect();
+        targets.sort_by_key(|target| target.kind == TargetKind::Page);
+        for target in targets {
+            if entry.filter.matches(target) && entry.known.insert(target.id.clone()) {
+                sink.push(discovery_target_event("Target.targetCreated", target, &self.context_id).as_bytes());
+            }
+        }
+    }
+
+    fn publish_created(&mut self, target: &Target) {
+        self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+        for entry in &mut self.discovery {
+            if entry.filter.matches(target) && entry.known.insert(target.id.clone())
+                && let Some(sink) = entry.sink.upgrade() {
+                sink.push(discovery_target_event("Target.targetCreated", target, &self.context_id).as_bytes());
+            }
+        }
+    }
+
+    pub(crate) fn publish_changed(&mut self, id: &str) {
+        let Some(target) = self.targets.iter().find(|target| target.id == id) else { return; };
+        self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+        for entry in &self.discovery {
+            if entry.known.contains(id) && entry.filter.matches(target) && let Some(sink) = entry.sink.upgrade() {
+                sink.push(discovery_target_event("Target.targetInfoChanged", target, &self.context_id).as_bytes());
+            }
+        }
+    }
+
+    pub(crate) fn publish_detached(&mut self, target: &Target) {
+        self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+        for entry in &self.discovery {
+            if entry.known.contains(&target.id) && entry.filter.matches(target) && let Some(sink) = entry.sink.upgrade() {
+                sink.push(discovery_target_event("Target.targetInfoChanged", target, &self.context_id).as_bytes());
+            }
+        }
     }
 
     pub fn browser_id(&self) -> &str {
@@ -100,7 +171,9 @@ impl Registry {
         if target.kind != TargetKind::Page || !target.closed.same_channel(lifetime) || target.closed.is_closed() {
             return false;
         }
+        let changed = target.url != url;
         target.url = url.to_owned();
+        if changed { self.publish_changed(id); }
         true
     }
 
@@ -125,6 +198,7 @@ impl Registry {
         let mut target = Target::new(&id, TargetKind::Page, "", url);
         target.activity = self.clock;
         self.targets.push(target.clone());
+        self.publish_created(&target);
         target
     }
 
@@ -142,6 +216,20 @@ impl Registry {
         self.targets.retain(|target| target.id != id);
         self.targets.len() != before
     }
+
+    pub(crate) fn publish_destroyed(&mut self, id: &str) {
+        self.discovery.retain(|entry| entry.sink.strong_count() > 0);
+        let mut event = String::from("{\"method\":\"Target.targetDestroyed\",\"params\":{\"targetId\":");
+        crate::json::protocol_string(id, &mut event);
+        event.push_str("}}");
+        for entry in &mut self.discovery {
+            if entry.known.remove(id) && let Some(sink) = entry.sink.upgrade() { sink.push(event.as_bytes()); }
+        }
+    }
+}
+
+fn discovery_target_event(method: &str, target: &Target, context_id: &str) -> String {
+    format!("{{\"method\":\"{method}\",\"params\":{{\"targetInfo\":{}}}}}", crate::cdp::target_info(target, context_id))
 }
 
 /// Identifiers from the operating system's random source, as a browser generates them.

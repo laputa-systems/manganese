@@ -8,6 +8,17 @@ use std::time::{Duration, Instant};
 use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
 
 #[test]
+fn the_appliance_client_discovers_real_target_lifetimes() {
+    let relay = spawn_relay(RelayMode::Capture { response: Vec::new() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+        Arc::clone(relay.counter()), fixture_tls).expect("the navigation service starts");
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/discovery.py");
+    let output = Command::new("python3").arg("-B").arg(probe).arg(format!("http://{}", service.endpoint().local_addr()))
+        .output().expect("the appliance CDP client runs");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn the_appliance_client_navigates_http_and_https_through_flattened_sessions() {
     let mut h2 = HttpsOrigin::new(OriginScript::H2Respond { body: b"secure".to_vec(), closing: Closing::CloseNotify });
     h2.alpn = vec![b"h2".to_vec()];

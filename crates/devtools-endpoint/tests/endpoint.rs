@@ -109,6 +109,97 @@ fn target_info_defaults_to_the_current_page_session() {
 }
 
 #[test]
+fn discovery_delivers_inventory_and_target_changes_per_browser_connection() {
+    let endpoint = endpoint();
+    let path = format!("/devtools/browser/{}", launch::BROWSER_ID);
+    let mut first = websocket(&endpoint, &path, "");
+    let mut second = websocket(&endpoint, &path, "");
+    send_command(&mut first, r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"}]}}"#);
+    let initial = next_message(&mut first);
+    assert!(initial.contains(r#""method":"Target.targetCreated""#));
+    assert_eq!(field(&initial, "targetId"), launch::PAGE_ID);
+    assert_eq!(next_message(&mut first), r#"{"id":1,"result":{}}"#);
+    send_command(&mut first, r#"{"id":2,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"}]}}"#);
+    assert_eq!(next_message(&mut first), r#"{"id":2,"result":{}}"#);
+    send_command(&mut second, r#"{"id":3,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"browser_ui"}]}}"#);
+    for _ in 0..2 { assert!(next_message(&mut second).contains(r#""method":"Target.targetCreated""#)); }
+    assert_eq!(next_message(&mut second), r#"{"id":3,"result":{}}"#);
+    send_command(&mut first, r#"{"id":4,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let created = next_message(&mut first);
+    assert!(created.contains(r#""method":"Target.targetCreated""#));
+    let target = field(&created, "targetId");
+    assert_eq!(field(&next_message(&mut first), "targetId"), target);
+    expect_no_frame(&mut second);
+    send_command(&mut first, &format!(r#"{{"id":5,"method":"Target.attachToTarget","params":{{"targetId":"{target}","flatten":true}}}}"#));
+    let changed = next_message(&mut first);
+    assert!(changed.contains(r#""method":"Target.targetInfoChanged""#) && changed.contains(r#""attached":true"#));
+    let session = field(&next_message(&mut first), "sessionId");
+    assert_eq!(field(&next_message(&mut first), "sessionId"), session);
+    send_command(&mut first, &format!(r#"{{"id":6,"method":"Target.detachFromTarget","params":{{"sessionId":"{session}"}}}}"#));
+    let changed = next_message(&mut first);
+    assert!(changed.contains(r#""method":"Target.targetInfoChanged""#) && changed.contains(r#""attached":false"#));
+    assert!(next_message(&mut first).contains(r#""method":"Target.detachedFromTarget""#));
+    assert_eq!(next_message(&mut first), r#"{"id":6,"result":{}}"#);
+    send_command(&mut first, &format!(r#"{{"id":7,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
+    let destroyed = next_message(&mut first);
+    assert!(destroyed.contains(r#""method":"Target.targetDestroyed""#));
+    assert_eq!(field(&destroyed, "targetId"), target);
+    assert_eq!(next_message(&mut first), r#"{"id":7,"result":{"success":true}}"#);
+    send_command(&mut first, r#"{"id":8,"method":"Target.setDiscoverTargets","params":{"discover":false}}"#);
+    assert_eq!(next_message(&mut first), r#"{"id":8,"result":{}}"#);
+    send_command(&mut second, r#"{"id":9,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    assert!(next_message(&mut second).contains(r#""id":9,"result""#));
+    expect_no_frame(&mut first);
+}
+
+#[test]
+fn discovery_closing_an_attached_target_reports_detach_before_destruction() {
+    let endpoint = endpoint();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    send_command(&mut browser, r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"}]}}"#);
+    next_message(&mut browser);
+    next_message(&mut browser);
+    send_command(&mut browser, r#"{"id":2,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let target = field(&next_message(&mut browser), "targetId");
+    next_message(&mut browser);
+    send_command(&mut browser, &format!(r#"{{"id":3,"method":"Target.attachToTarget","params":{{"targetId":"{target}","flatten":true}}}}"#));
+    assert!(next_message(&mut browser).contains(r#""method":"Target.targetInfoChanged""#));
+    next_message(&mut browser);
+    next_message(&mut browser);
+    send_command(&mut browser, &format!(r#"{{"id":4,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
+    assert!(next_message(&mut browser).contains(r#""method":"Inspector.detached""#));
+    let changed = next_message(&mut browser);
+    assert!(changed.contains(r#""method":"Target.targetInfoChanged""#) && changed.contains(r#""attached":false"#));
+    assert!(next_message(&mut browser).contains(r#""method":"Target.detachedFromTarget""#));
+    assert!(next_message(&mut browser).contains(r#""method":"Target.targetDestroyed""#));
+    assert!(next_message(&mut browser).contains(r#""id":4,"result""#));
+}
+
+#[test]
+fn discovery_validates_filters_and_uses_ordered_first_match() {
+    let endpoint = endpoint();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    send_command(&mut browser, r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page","exclude":true},{}]}}"#);
+    for _ in 0..2 { assert!(next_message(&mut browser).contains(r#""type":"browser_ui""#)); }
+    assert_eq!(next_message(&mut browser), r#"{"id":1,"result":{}}"#);
+    send_command(&mut browser, r#"{"id":2,"method":"Target.setDiscoverTargets","params":{"discover":false,"filter":[]}}"#);
+    assert!(next_message(&mut browser).contains("Filter should not be present"));
+    send_command(&mut browser, r#"{"id":3,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page","exclude":"bad"}]}}"#);
+    assert!(next_message(&mut browser).contains("Invalid parameters"));
+    send_command(&mut browser, r#"{"id":4,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"}]}}"#);
+    let initial = next_message(&mut browser);
+    assert_eq!(field(&initial, "targetId"), launch::PAGE_ID);
+    assert_eq!(next_message(&mut browser), r#"{"id":4,"result":{}}"#);
+    send_command(&mut browser, r#"{"id":5,"method":"Target.setDiscoverTargets","params":{"discover":false}}"#);
+    assert_eq!(next_message(&mut browser), r#"{"id":5,"result":{}}"#);
+    send_command(&mut browser, r#"{"id":6,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[]}}"#);
+    assert_eq!(next_message(&mut browser), r#"{"id":6,"result":{}}"#);
+    send_command(&mut browser, r#"{"id":7,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    assert!(next_message(&mut browser).contains(r#""id":7,"result""#));
+    expect_no_frame(&mut browser);
+}
+
+#[test]
 fn flattened_sessions_route_navigation_events_and_detach_per_connection() {
     let (endpoint, receiver) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),

@@ -109,6 +109,7 @@ pub enum FieldKind {
     String,
     Bool,
     Int,
+    Array,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +124,7 @@ pub enum FieldValue {
     String(String),
     Bool(bool),
     Int(i32),
+    Array(Vec<u8>),
 }
 
 fn failure(path: &[&str], status: Status) -> String {
@@ -175,6 +177,16 @@ pub fn deserialize_params(params: Option<&[u8]>, fields: &[Field]) -> Result<Vec
                     (FieldKind::Bool, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsBoolValueExpected))),
                     (FieldKind::Int, Token::Int32(value)) => FieldValue::Int(value),
                     (FieldKind::Int, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsInt32ValueExpected))),
+                    (FieldKind::Array, Token::Envelope) => {
+                        let bytes = tokenizer.envelope();
+                        let mut array = Tokenizer::new(bytes);
+                        array.enter_envelope();
+                        if array.token() != Token::ArrayStart {
+                            return Err(failure(&[field.name], tokenizer.status(Error::BindingsArrayValueExpected)));
+                        }
+                        FieldValue::Array(bytes.to_vec())
+                    }
+                    (FieldKind::Array, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsArrayValueExpected))),
                 };
                 values[index] = Some(value);
                 tokenizer.next();
