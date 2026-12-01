@@ -53,6 +53,12 @@ fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
     }))
 }
 
+fn assert_same_request(messages: &[&String]) {
+    let id = messages[0].split_once("\"requestId\":\"").and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(id, _)| id).expect("the first event has a request ID");
+    assert!(messages.iter().all(|message| message.contains(&format!("\"requestId\":\"{id}\""))), "{messages:?}");
+}
+
 fn create_page(browser: &mut Client) -> String {
     browser.send_text(br#"{"id":50,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
     let reply = browser.read_text();
@@ -304,6 +310,124 @@ fn no_content_and_attachment_responses_do_not_commit_the_target_url() {
 }
 
 #[test]
+fn document_no_content_and_attachment_publish_one_aborted_network_terminal() {
+    for (response, download) in [
+        (b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(), false),
+        (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n".as_slice(), false),
+        (b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Length: 0\r\n\r\n".as_slice(), true),
+    ] {
+        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: response.to_vec(), closing: Closing::CloseNotify,
+        })));
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+            .expect("the navigation service starts");
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
+        page.send_text(br#"{"id":25,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let network: Vec<_> = messages.iter().filter(|message| message.contains("\"method\":\"Network.")).collect();
+        assert_eq!(network.len(), 3, "{messages:?}");
+        assert!(network[0].contains("Network.requestWillBeSent"), "{messages:?}");
+        assert!(network[1].contains("Network.responseReceived"), "{messages:?}");
+        assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"errorText\":\"net::ERR_ABORTED\"")
+            && network[2].contains("\"canceled\":true"), "{messages:?}");
+        assert_same_request(&network);
+        assert!(messages.iter().any(|message| message.contains("\"id\":25") && message.contains(&format!("\"isDownload\":{download}"))));
+        assert!(completion(&service).outcome.is_ok(), "the underlying transport still returns its response");
+        page.assert_idle();
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
+    for truncated in [false, true] {
+        let (head_sent, head) = smol::channel::bounded(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
+            partial: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
+            rest: if truncated { b"cut".to_vec() } else { b"actual".to_vec() }, head_sent, release: released,
+        })));
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+            .expect("the navigation service starts");
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
+        page.send_text(br#"{"id":25,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+        assert!(wait_signal(&head), "the origin sent the response head");
+        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let network: Vec<_> = messages.iter().filter(|message| message.contains("\"method\":\"Network.")).collect();
+        assert_eq!(network.len(), 3, "{messages:?}");
+        assert!(network[0].contains("Network.requestWillBeSent"));
+        assert!(network[1].contains("Network.responseReceived"));
+        assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"canceled\":true"), "{messages:?}");
+        assert_same_request(&network);
+        assert!(service.take_completion(launch::PAGE_ID).is_none(), "the body is still pending");
+        release.send(()).expect("the origin waits for body release");
+        let outcome = completion(&service).outcome;
+        if truncated {
+            assert!(matches!(outcome, Err(FetchError::Http1(_))), "the underlying body failure remains visible");
+        } else {
+            assert_eq!(outcome.expect("the underlying transfer completes").body, b"actual");
+        }
+        page.assert_idle();
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn a_plain_http_no_content_navigation_publishes_an_aborted_terminal() {
+    let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 204 No Content\r\n\r\n".to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
+    page.send_text(br#"{"id":25,"method":"Page.navigate","params":{"url":"http://forms.test/workload"}}"#);
+    let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+    let network: Vec<_> = messages.iter().filter(|message| message.contains("\"method\":\"Network.")).collect();
+    assert_eq!(network.len(), 3, "{messages:?}");
+    assert!(network[1].contains("Network.responseReceived"));
+    assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"errorText\":\"net::ERR_ABORTED\"")
+        && network[2].contains("\"canceled\":true"), "{messages:?}");
+    assert_same_request(&network);
+    assert_eq!(completion(&service).outcome.expect("the response completes").status, 204);
+    page.assert_idle();
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
+    let (head_sent, head) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
+        partial: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
+        rest: b"actual".to_vec(), head_sent, release: released,
+    })));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        .expect("the navigation service starts");
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":25,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(wait_signal(&head), "the origin sent the response head");
+    assert!(page.read_text().contains("\"isDownload\":true"));
+    page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
+    release.send(()).expect("the origin waits for body release");
+    assert_eq!(completion(&service).outcome.expect("the underlying transfer completes").body, b"actual");
+    page.assert_idle();
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn verified_html_error_documents_commit_the_target_url() {
     for status in [404, 500] {
         let body = vec![b'x'; 600];
@@ -338,10 +462,21 @@ fn an_h2_attachment_does_not_commit_the_target_url() {
         .expect("the navigation service starts");
     let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
     let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
     page.send_text(br#"{"id":27,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
-    let reply = page.read_text();
+    let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+    let network: Vec<_> = messages.iter().filter(|message| message.contains("\"method\":\"Network.")).collect();
+    assert_eq!(network.len(), 3, "{messages:?}");
+    assert!(network[0].contains("Network.requestWillBeSent"));
+    assert!(network[1].contains("Network.responseReceived") && network[1].contains("\"protocol\":\"h2\""));
+    assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"canceled\":true"));
+    assert_same_request(&network);
+    let reply = messages.iter().find(|message| message.contains("\"id\":27")).expect("the navigation reply");
     assert!(reply.contains("\"errorText\":\"net::ERR_ABORTED\"") && reply.contains("\"isDownload\":true"), "{reply}");
     assert_discovered_url(&service, &mut browser, launch::PAGE_ID, "about:blank");
+    assert!(completion(&service).outcome.is_ok());
+    page.assert_idle();
     browser.close_and_expect_shutdown();
     page.close_and_expect_shutdown();
     drop(service);

@@ -231,7 +231,7 @@ async fn navigate(
 }
 
 fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, head: crate::cdp::ResponseHead) -> bool {
-    let aborted = head.is_attachment || head.status == 204 || head.status == 205;
+    let aborted = head.aborts_document();
     if !aborted && ((200..300).contains(&head.status) || (400..600).contains(&head.status)) && !command.commit() {
         return false;
     }

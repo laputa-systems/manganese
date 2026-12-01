@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,7 @@ struct NavigationEvents {
     frame_id: String,
     loader_id: String,
     publish: Box<dyn Fn(&str)>,
+    terminal: Cell<bool>,
 }
 
 impl std::fmt::Debug for NavigationEvents {
@@ -42,6 +43,12 @@ impl std::fmt::Debug for NavigationEvents {
 pub(crate) struct ResponseHead {
     pub status: i32,
     pub is_attachment: bool,
+}
+
+impl ResponseHead {
+    pub(crate) fn aborts_document(&self) -> bool {
+        self.is_attachment || self.status == 204 || self.status == 205
+    }
 }
 
 /// Records the CDP `Network` events one request produces.
@@ -74,7 +81,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish) }) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false) }) }
     }
 
     pub fn render(&self) -> Vec<String> {
@@ -176,7 +183,11 @@ impl Cdp {
                 name.eq_ignore_ascii_case(b"content-disposition")
                     && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
             });
-            head.try_send(ResponseHead { status, is_attachment }).expect("the response head has a waiting receiver");
+            let response = ResponseHead { status, is_attachment };
+            if self.navigation.is_some() && response.aborts_document() {
+                self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
+            }
+            head.try_send(response).expect("the response head has a waiting receiver");
         }
     }
 
@@ -207,6 +218,7 @@ impl Cdp {
 
     fn publish_terminal(&self, method: &str, extra: &str) {
         if let Some(navigation) = &self.navigation {
+            if navigation.terminal.replace(true) { return; }
             let timestamp = timestamp();
             (navigation.publish)(&format!("{{\"method\":{},\"params\":{{\"requestId\":{},\"timestamp\":{timestamp}{extra}}}}}", string(method), string(&navigation.loader_id)));
         }
@@ -334,6 +346,32 @@ fn error_name(code: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::error_text;
+
+    #[test]
+    fn aborted_document_keeps_the_transport_recorder_and_suppresses_later_live_terminals() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        for body_failed in [false, true] {
+            let events = Rc::new(RefCell::new(Vec::<String>::new()));
+            let sink = Rc::clone(&events);
+            let (head, _received) = smol::channel::bounded(1);
+            let cdp = super::Cdp::with_navigation(head, "frame".into(), "loader".into(), move |event| sink.borrow_mut().push(event.to_owned()));
+            cdp.navigation_request_will_be_sent("GET", "https://example.test/", &[], None);
+            cdp.response_received_head(200, "application/octet-stream", "h2", false, "", &[(b"content-disposition", b"attachment")]);
+            if body_failed {
+                cdp.loading_failed("net::ERR_CONNECTION_RESET", false);
+            } else {
+                cdp.loading_finished(42);
+            }
+            let live = events.borrow();
+            assert_eq!(live.len(), 3);
+            assert!(live[1].contains("Network.responseReceived"));
+            assert!(live[2].contains("Network.loadingFailed") && live[2].contains("\"errorText\":\"net::ERR_ABORTED\"")
+                && live[2].contains("\"canceled\":true"));
+            let normalized = cdp.render();
+            assert!(normalized.last().expect("the transport terminates").contains(if body_failed { "net::ERR_CONNECTION_RESET" } else { "Network.loadingFinished" }));
+        }
+    }
 
     #[test]
     fn navigation_events_preserve_request_response_and_terminal_fields() {
