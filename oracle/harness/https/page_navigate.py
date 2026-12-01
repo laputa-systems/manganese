@@ -24,6 +24,9 @@ def main() -> None:
         'reset-content': {'http1_response': http1('205 Reset Content', b'')},
         'attachment': {'http1_response': http1('200 OK', b'Content-Type: application/octet-stream\r\n'
                                                 b'Content-Disposition: attachment; filename="sample.bin"\r\n', b'probe')},
+        'multiple-choices': {'http1_response': http1('300 Multiple Choices', b'Content-Type: text/html\r\n', html)},
+        'missing-location': {'http1_response': http1('302 Found', b'Content-Type: text/html\r\n', html)},
+        'not-modified': {'http1_response': http1('304 Not Modified', b'Content-Type: text/html\r\n')},
         'missing-document': {'http1_response': http1('404 Not Found', b'Content-Type: text/html\r\n', html)},
         'server-error': {'http1_response': http1('500 Internal Server Error', b'Content-Type: text/html\r\n', html)},
     }
@@ -47,8 +50,10 @@ def main() -> None:
         expected = {'frameId': frame, 'loaderId': loader, 'isDownload': name == 'attachment'}
         if name == 'mismatch':
             expected['errorText'] = 'net::ERR_CERT_COMMON_NAME_INVALID'
-        elif name in ('no-content', 'reset-content', 'attachment'):
+        elif name in ('no-content', 'reset-content', 'attachment', 'not-modified'):
             expected['errorText'] = 'net::ERR_ABORTED'
+        if name == 'not-modified' and any(m['method'] == 'Network.responseReceived' for m in messages):
+            raise SystemExit('an unsolicited 304 supplied a document response')
         reply = raw['observed'][name]['navigate']
         if reply != expected:
             raise SystemExit(f'{name}: expected navigation reply {expected}, received {reply}')

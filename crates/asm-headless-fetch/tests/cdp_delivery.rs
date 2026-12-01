@@ -311,10 +311,11 @@ fn no_content_and_attachment_responses_do_not_commit_the_target_url() {
 
 #[test]
 fn document_no_content_and_attachment_publish_one_aborted_network_terminal() {
-    for (response, download) in [
-        (b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(), false),
-        (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n".as_slice(), false),
-        (b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Length: 0\r\n\r\n".as_slice(), true),
+    for (response, download, publishes_head) in [
+        (b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(), false, true),
+        (b"HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n".as_slice(), false, true),
+        (b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=sample.bin\r\nContent-Length: 0\r\n\r\n".as_slice(), true, true),
+        (b"HTTP/1.1 304 Not Modified\r\n\r\n".as_slice(), false, false),
     ] {
         let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
             response: response.to_vec(), closing: Closing::CloseNotify,
@@ -325,13 +326,15 @@ fn document_no_content_and_attachment_publish_one_aborted_network_terminal() {
         page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
         assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
         page.send_text(br#"{"id":25,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
-        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let event_count = if publishes_head { 3 } else { 2 };
+        let messages: Vec<_> = (0..=event_count).map(|_| page.read_text()).collect();
         let network: Vec<_> = messages.iter().filter(|message| message.contains("\"method\":\"Network.")).collect();
-        assert_eq!(network.len(), 3, "{messages:?}");
+        assert_eq!(network.len(), event_count, "{messages:?}");
         assert!(network[0].contains("Network.requestWillBeSent"), "{messages:?}");
-        assert!(network[1].contains("Network.responseReceived"), "{messages:?}");
-        assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"errorText\":\"net::ERR_ABORTED\"")
-            && network[2].contains("\"canceled\":true"), "{messages:?}");
+        if publishes_head { assert!(network[1].contains("Network.responseReceived"), "{messages:?}"); }
+        let terminal = network.last().unwrap();
+        assert!(terminal.contains("Network.loadingFailed") && terminal.contains("\"errorText\":\"net::ERR_ABORTED\"")
+            && terminal.contains("\"canceled\":true"), "{messages:?}");
         assert_same_request(&network);
         assert!(messages.iter().any(|message| message.contains("\"id\":25") && message.contains(&format!("\"isDownload\":{download}"))));
         assert!(completion(&service).outcome.is_ok(), "the underlying transport still returns its response");
@@ -428,8 +431,8 @@ fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
 }
 
 #[test]
-fn verified_html_error_documents_commit_the_target_url() {
-    for status in [404, 500] {
+fn final_html_documents_commit_the_target_url() {
+    for status in [300, 302, 404, 500] {
         let body = vec![b'x'; 600];
         let mut response = format!("HTTP/1.1 {status} Error\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
         response.extend_from_slice(&body);

@@ -48,7 +48,7 @@ pub(crate) struct ResponseHead {
 
 impl ResponseHead {
     pub(crate) fn aborts_document(&self) -> bool {
-        self.is_attachment || self.status == 204 || self.status == 205
+        self.is_attachment || matches!(self.status, 204 | 205 | 304)
     }
 }
 
@@ -187,7 +187,7 @@ impl Cdp {
             let timestamp = timestamp();
             let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}}}", string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
-            else { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
+            else if status != 304 { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
         }
         if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
         let following = redirect.is_some();
