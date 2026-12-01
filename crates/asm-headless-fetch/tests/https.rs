@@ -257,9 +257,9 @@ fn the_h2_request_headers_carry_the_oracle_priority() {
     let (fetched, relay) = fetch_from(origin);
     assert_eq!(fetched.outcome.expect("the h2 fetch completes"), body);
     let h2 = &relay.observations().h2;
-    let (flags, payload) = h2.headers.lock().expect("headers lock").clone().expect("the client sent HEADERS");
+    let headers = h2.headers.lock().expect("headers lock").clone().expect("the client sent HEADERS");
     let (oracle_flags, oracle_payload) = h2_oracle_headers(include_bytes!("../data/wire/h2-witness.oracle"));
-    assert_eq!(flags & 0x25, oracle_flags & 0x25, "END_STREAM, END_HEADERS and PRIORITY");
-    assert_eq!(&payload[..5], &oracle_payload[..5], "the HEADERS priority payload");
-    assert_eq!(payload.len(), oracle_payload.len(), "the encoded header block length");
+    assert_eq!(headers.flags & 0x25, oracle_flags & 0x25, "END_STREAM, END_HEADERS and PRIORITY");
+    assert_eq!(&headers.payload[..5], &oracle_payload[..5], "the HEADERS priority payload");
+    assert_eq!(headers.payload.len(), oracle_payload.len(), "the encoded header block length");
 }
