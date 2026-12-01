@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use asm_headless_fetch::{
     Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
-    Cdp, FormSource, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_streamed_request_through_traced, spawn_relay, Versions,
+    CancellableHttpsRequest, Cdp, FormSource, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_request_cancellable, https_streamed_request_through_traced, spawn_relay, Versions,
 };
 use h2::decode_headers;
 use http1::client::SendError;
@@ -71,6 +71,247 @@ fn verified_https_fetch_returns_the_body_through_the_relay() {
     let suites = hello_cipher_suites(&hello);
     assert_eq!(suites[0] & 0x0f0f, 0x0a0a, "a GREASE suite leads");
     assert_eq!(suites[1..], CHROME_CIPHER_SUITES);
+}
+
+#[test]
+fn cancellable_requests_return_received_status_headers_and_body_on_both_protocols() {
+    for h2 in [false, true] {
+        let mut origin = if h2 {
+            HttpsOrigin::new(OriginScript::H2Respond { body: b"received".to_vec(), closing: Closing::CloseNotify })
+        } else {
+            HttpsOrigin::new(OriginScript::Respond {
+                response: b"HTTP/1.1 201 Created\r\nContent-Length: 8\r\nX-Result: first\r\nX-Result: second\r\n\r\nreceived".to_vec(),
+                closing: Closing::CloseNotify,
+            })
+        };
+        if h2 { origin.alpn = vec![b"h2".to_vec()]; }
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let (_trigger, deadline) = runtime::Deadline::controlled();
+        let response = smol::block_on(https_request_cancellable(
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::HTTPS_URL),
+            &fixture_tls(), deadline, &NetLog::disabled(), &Cdp::disabled(),
+        ));
+        relay.stop_and_join();
+        let response = response.outcome.expect("the verified response completes");
+        assert_eq!(response.status, if h2 { 200 } else { 201 });
+        assert_eq!(response.body, b"received");
+        if h2 {
+            assert!(response.headers.iter().any(|(name, value)| name == b"content-type" && value == b"text/plain"));
+        } else {
+            let values: Vec<_> = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"x-result"))
+                .map(|(_, value)| value.as_slice()).collect();
+            assert_eq!(values, [b"first".as_slice(), b"second".as_slice()]);
+        }
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn cancellable_form_uses_the_existing_buffered_upload_path() {
+    let mut relay = spawn_relay(RelayMode::Https(serving(b"posted", Closing::CloseNotify)));
+    let (_trigger, deadline) = runtime::Deadline::controlled();
+    let response = smol::block_on(https_request_cancellable(
+        relay.address(), relay.counter().clone(),
+        CancellableHttpsRequest::Form(HttpsPost {
+            url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque,
+            content_type: "application/x-www-form-urlencoded", body: b"note=sent",
+        }),
+        &fixture_tls(), deadline, &NetLog::disabled(), &Cdp::disabled(),
+    ));
+    relay.stop_and_join();
+    let response = response.outcome.expect("the form completes");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"posted");
+    let request = relay.observations().request.lock().expect("request lock").clone();
+    assert!(request.starts_with("POST /witness HTTP/1.1\r\n"));
+    assert!(request.ends_with("\r\n\r\nnote=sent"));
+    assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn caller_deadline_cancels_the_normal_response_path_and_closes_the_tunnel() {
+    for h2 in [false, true] {
+        let (sent, seen) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let script = if h2 {
+            OriginScript::H2Stall { body: b"partial".to_vec(), request_seen: sent, release: released, observed }
+        } else {
+            OriginScript::StallBody { partial: b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial".to_vec(), request_seen: sent, release: released, observed }
+        };
+        let mut origin = HttpsOrigin::new(script);
+        if h2 { origin.alpn = vec![b"h2".to_vec()]; }
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let (trigger, deadline) = runtime::Deadline::controlled();
+        std::thread::scope(|scope| {
+            let arm = scope.spawn(move || {
+                let received = smol::block_on(smol::future::or(async { seen.recv().await.is_ok() }, async {
+                    smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                    false
+                }));
+                trigger.fire(std::time::Duration::ZERO).expect("the request still owns the deadline");
+                let _ = release.try_send(());
+                received
+            });
+            let cdp = Cdp::enabled();
+            let result = smol::block_on(https_request_cancellable(
+                relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL),
+                &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
+            ));
+            assert!(arm.join().expect("the deadline trigger finished"), "the origin received the request and sent a partial response");
+            let observed = smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                false
+            }));
+            relay.stop_and_join();
+            assert!(observed, "the origin observed the closed tunnel");
+            assert!(matches!(result.outcome, Err(FetchError::Cancelled)));
+            let events = cdp.render();
+            assert_eq!(events.iter().filter(|event| event.contains("Network.loadingFailed")).count(), 1);
+            assert!(events.last().expect("a terminal event").contains("\"canceled\":true"));
+            assert!(!events.iter().any(|event| event.contains("Network.loadingFinished")));
+            assert!(relay.observations().peer_closed.load(Ordering::SeqCst), "h2={h2}, timed_out={}, active={}",
+                relay.observations().timed_out.load(Ordering::SeqCst), relay.counter().active());
+            assert_eq!(relay.counter().active(), 0);
+        });
+    }
+}
+
+#[test]
+fn fired_and_closed_deadlines_finish_before_opening_a_tunnel() {
+    for fire in [false, true] {
+        let mut relay = spawn_relay(RelayMode::Https(serving(b"unused", Closing::CloseNotify)));
+        let (trigger, deadline) = runtime::Deadline::controlled();
+        if fire { trigger.fire(std::time::Duration::ZERO).expect("the deadline is live"); } else { drop(trigger); }
+        let cdp = Cdp::enabled();
+        let result = smol::block_on(https_request_cancellable(
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::HTTPS_URL),
+            &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
+        ));
+        relay.stop_and_join();
+        assert!(if fire { matches!(result.outcome, Err(FetchError::Cancelled)) } else { matches!(result.outcome, Err(FetchError::CancellationSourceClosed)) });
+        assert_eq!(result.negotiated, None);
+        let events = cdp.render();
+        assert_eq!(events.len(), 2);
+        assert!(events[1].contains(if fire { "\"canceled\":true" } else { "\"canceled\":false" }));
+        assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn caller_deadline_interrupts_a_stalled_streamed_upload() {
+    struct StalledUpload(Option<std::sync::mpsc::SyncSender<()>>);
+    impl futures_io::AsyncRead for StalledUpload {
+        fn poll_read(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+            if let Some(signal) = self.0.take() {
+                signal.send(()).expect("the deadline trigger is waiting");
+            }
+            std::task::Poll::Pending
+        }
+    }
+    let (signal, polled) = std::sync::mpsc::sync_channel(1);
+    let mut reader = StalledUpload(Some(signal));
+    let mut origin = HttpsOrigin::new(OriginScript::H2ReadUpload(b"unused".to_vec()));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let (trigger, deadline) = runtime::Deadline::controlled();
+    std::thread::scope(|scope| {
+        let arm = scope.spawn(move || {
+            let was_polled = polled.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            trigger.fire(std::time::Duration::ZERO).expect("the request still owns the deadline");
+            was_polled
+        });
+        let cdp = Cdp::enabled();
+        let head = http::Request::builder().method("POST").uri(asm_headless_fetch::HTTPS_URL)
+            .body(()).expect("a valid streamed request");
+        let result = smol::block_on(https_request_cancellable(
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Streamed(HttpsStreamedRequest { head, body: &mut reader }),
+            &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
+        ));
+        assert!(arm.join().expect("the deadline trigger finished"), "the upload reader was polled");
+        relay.stop_and_join();
+        assert!(matches!(result.outcome, Err(FetchError::Cancelled)));
+        let events = cdp.render();
+        assert_eq!(events.iter().filter(|event| event.contains("Network.loadingFailed")).count(), 1);
+        assert!(events.last().expect("a terminal event").contains("\"canceled\":true"));
+        assert_eq!(relay.counter().active(), 0);
+    });
+}
+
+#[test]
+fn caller_deadline_interrupts_the_verified_tls_handshake() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallHandshake {
+        hello_seen: sent, observed,
+    })));
+    let (trigger, deadline) = runtime::Deadline::controlled();
+    std::thread::scope(|scope| {
+        let arm = scope.spawn(move || {
+            let hello = smol::block_on(smol::future::or(async { seen.recv().await.is_ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                false
+            }));
+            trigger.fire(std::time::Duration::ZERO).expect("the request still owns the deadline");
+            hello
+        });
+        let cdp = Cdp::enabled();
+        let result = smol::block_on(https_request_cancellable(
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL),
+            &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
+        ));
+        assert!(arm.join().expect("the deadline trigger finished"), "the origin saw the TLS ClientHello");
+        let observed = smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
+            smol::Timer::after(std::time::Duration::from_secs(5)).await;
+            false
+        }));
+        relay.stop_and_join();
+        assert!(observed && relay.observations().peer_closed.load(Ordering::SeqCst));
+        assert!(matches!(result.outcome, Err(FetchError::Cancelled)));
+        assert_eq!(relay.counter().active(), 0);
+        let events = cdp.render();
+        assert_eq!(events.iter().filter(|event| event.contains("Network.loadingFailed")).count(), 1);
+        assert!(events.last().expect("a terminal event").contains("\"canceled\":true"));
+    });
+}
+
+#[test]
+fn dropping_the_async_request_cancels_its_cdp_lifecycle_and_tunnel() {
+    let (sent, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallResponse {
+        request_seen: sent, observed,
+    })));
+    let (_trigger, deadline) = runtime::Deadline::controlled();
+    let cdp = Cdp::enabled();
+    let tls = fixture_tls();
+    let log = NetLog::disabled();
+    let reached = smol::block_on(smol::future::or(
+        async {
+            let _ = https_request_cancellable(
+                relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::HTTPS_URL),
+                &tls, deadline, &log, &cdp,
+            ).await;
+            false
+        },
+        async {
+            smol::future::or(async { seen.recv().await.is_ok() }, async {
+                smol::Timer::after(std::time::Duration::from_secs(5)).await;
+                false
+            }).await
+        },
+    ));
+    let observed = smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
+        smol::Timer::after(std::time::Duration::from_secs(5)).await;
+        false
+    }));
+    relay.stop_and_join();
+    assert!(reached, "the request reached the origin before the future was dropped");
+    assert!(observed && relay.observations().peer_closed.load(Ordering::SeqCst));
+    assert_eq!(relay.counter().active(), 0);
+    let events = cdp.render();
+    assert_eq!(events.iter().filter(|event| event.contains("Network.loadingFailed")).count(), 1);
+    assert!(events.last().expect("a terminal event").contains("\"canceled\":true"));
 }
 
 #[test]

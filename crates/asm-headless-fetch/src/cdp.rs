@@ -95,6 +95,19 @@ impl Cdp {
         self.terminal("Network.loadingFailed", &format!(",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
     }
 
+    pub(crate) fn cancel_if_pending(&self) {
+        if !self.enabled {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        if state.request.is_some() && !state.terminal {
+            let extra = format!(",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED)));
+            let line = render(&state, "Network.loadingFailed", &extra);
+            state.terminal = true;
+            state.events.push(line);
+        }
+    }
+
     fn terminal(&self, kind: &str, extra: &str) {
         if !self.enabled {
             return;
