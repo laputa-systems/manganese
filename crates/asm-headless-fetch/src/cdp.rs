@@ -42,6 +42,7 @@ impl std::fmt::Debug for NavigationEvents {
 pub(crate) struct ResponseHead {
     pub status: i32,
     pub is_attachment: bool,
+    pub redirect: Option<(Vec<u8>, String)>,
 }
 
 /// Records the CDP `Network` events one request produces.
@@ -51,6 +52,8 @@ pub struct Cdp {
     state: RefCell<State>,
     response_head: Option<smol::channel::Sender<ResponseHead>>,
     navigation: Option<NavigationEvents>,
+    redirect_response: RefCell<Option<String>>,
+    redirect_followed: std::cell::Cell<bool>,
 }
 
 impl Default for Cdp {
@@ -61,21 +64,24 @@ impl Default for Cdp {
 
 impl Cdp {
     pub fn enabled() -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None, navigation: None }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None, navigation: None }
+        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
     }
 
     #[cfg(test)]
     pub(crate) fn with_response_head(response_head: smol::channel::Sender<ResponseHead>) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: None }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish) }) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish) }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
     }
+
+    pub(crate) fn set_redirect_response(&self, response: Option<String>) { *self.redirect_response.borrow_mut() = response; }
+    pub(crate) fn follow_redirect(&self) { self.redirect_followed.set(true); }
 
     pub fn render(&self) -> Vec<String> {
         self.state.borrow().events.clone()
@@ -106,13 +112,13 @@ impl Cdp {
         self.navigation_request_will_be_sent(method, url, &headers, body);
     }
 
-    pub(crate) fn http1_response_received(&self, headers: &HttpResponseHeaders) {
+    pub(crate) fn http1_response_received(&self, headers: &HttpResponseHeaders) -> bool {
         let mime_type = media_type(&headers.normalized_header(b"content-type").unwrap_or_default());
         let status_text = headers.status_line().splitn(3, |byte| *byte == b' ').nth(2).unwrap_or_default();
         let version = headers.version();
         let protocol = format!("http/{}.{}", version.major, version.minor);
         self.response_received_head(headers.response_code(), &mime_type, &protocol, false,
-            &String::from_utf8_lossy(status_text), &headers.header_lines());
+            &String::from_utf8_lossy(status_text), &headers.header_lines())
     }
 
     pub(crate) fn navigation_request_will_be_sent(&self, method: &str, url: &str, headers: &[(&[u8], &[u8])], body: Option<&[u8]>) {
@@ -124,8 +130,9 @@ impl Cdp {
             });
             let timestamp = timestamp();
             let wall_time = SystemTime::now().duration_since(UNIX_EPOCH).expect("the system clock follows the Unix epoch").as_secs_f64();
+            let redirect = self.redirect_response.borrow().as_ref().map(|response| format!(",\"redirectHasExtraInfo\":false,\"redirectResponse\":{response}")).unwrap_or_default();
             (navigation.publish)(&format!(
-                "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"}}}}",
+                "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"{redirect}}}}}",
                 string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers)
             ));
         }
@@ -160,24 +167,29 @@ impl Cdp {
         state.events.push(line);
     }
 
-    pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) {
+    pub(crate) fn response_received_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        let location = if self.navigation.is_some() && http1::redirect::is_redirect_status(status) {
+            headers.iter().find(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty()).map(|(_, value)| value.to_vec())
+        } else { None };
+        let mut redirect = None;
         if let Some(navigation) = &self.navigation {
             let state = self.state.borrow();
             let request = state.request.as_ref().expect("a response follows its request");
             let timestamp = timestamp();
-            (navigation.publish)(&format!(
-                "{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}}},\"hasExtraInfo\":false}}}}",
-                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol)
-            ));
+            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}}}", string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol));
+            if let Some(location) = location { redirect = Some((location, response)); }
+            else { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
         }
-        self.response_received(status, mime_type, protocol, from_disk_cache);
+        if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
+        let following = redirect.is_some();
         if let Some(head) = &self.response_head {
             let is_attachment = headers.iter().any(|(name, value)| {
                 name.eq_ignore_ascii_case(b"content-disposition")
                     && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
             });
-            head.try_send(ResponseHead { status, is_attachment }).expect("the response head has a waiting receiver");
+            head.try_send(ResponseHead { status, is_attachment, redirect }).expect("the response head has a waiting receiver");
         }
+        following
     }
 
     pub fn loading_finished(&self, encoded_data_length: usize) {
@@ -191,7 +203,7 @@ impl Cdp {
     }
 
     pub(crate) fn cancel_if_pending(&self) {
-        if !self.enabled {
+        if !self.enabled || self.redirect_followed.get() {
             return;
         }
         let mut state = self.state.borrow_mut();
@@ -324,6 +336,9 @@ fn error_name(code: i32) -> &'static str {
         -212 => "ERR_CERT_NAME_CONSTRAINT_VIOLATION",
         -213 => "ERR_CERT_VALIDITY_TOO_LONG",
         -217 => "ERR_CERT_KNOWN_INTERCEPTION_BLOCKED",
+        -303 => "ERR_INVALID_REDIRECT",
+        -310 => "ERR_TOO_MANY_REDIRECTS",
+        -311 => "ERR_UNSAFE_REDIRECT",
         ERR_HTTP2_PROTOCOL_ERROR => "ERR_HTTP2_PROTOCOL_ERROR",
         ERR_HTTP2_SERVER_REFUSED_STREAM => "ERR_HTTP2_SERVER_REFUSED_STREAM",
         ERR_HTTP_1_1_REQUIRED => "ERR_HTTP_1_1_REQUIRED",

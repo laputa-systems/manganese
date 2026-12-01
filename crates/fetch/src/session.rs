@@ -598,13 +598,10 @@ impl<'a> Run<'a> {
     }
 
     fn redirect(&mut self, session: &mut Session, hop: &Hop, location: &[u8]) -> Result<(), i32> {
-        let Ok(base) = Url::parse(&self.url) else { return Err(ERR_INVALID_URL) };
-        let location = String::from_utf8_lossy(location);
-        let Ok(mut new_url) = base.join(&location) else { return Err(ERR_INVALID_REDIRECT) };
-        if base.fragment().is_some() && new_url.fragment().is_none() {
-            new_url.set_fragment(base.fragment());
-        }
-        let new_url = new_url.to_string();
+        let new_url = http1::redirect::resolve(&self.url, location).map_err(|error| match error {
+            http1::redirect::RedirectError::InvalidUrl => ERR_INVALID_URL,
+            http1::redirect::RedirectError::InvalidRedirect => ERR_INVALID_REDIRECT,
+        })?;
         if self.redirects_left <= 0 {
             return Err(ERR_TOO_MANY_REDIRECTS);
         }
@@ -704,7 +701,7 @@ fn same_origin(a: &str, b: &str) -> bool {
 }
 
 fn redirect_location(hop: &Hop) -> Option<Vec<u8>> {
-    if !matches!(hop.status, 301 | 302 | 303 | 307 | 308) {
+    if !http1::redirect::is_redirect_status(hop.status) {
         return None;
     }
     hop.headers
@@ -718,7 +715,7 @@ fn is_redirect_status(status: &str) -> bool {
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<i32>().ok())
-        .is_some_and(|code| matches!(code, 301 | 302 | 303 | 307 | 308))
+        .is_some_and(http1::redirect::is_redirect_status)
 }
 
 fn has_etag(hop: &Hop) -> bool {

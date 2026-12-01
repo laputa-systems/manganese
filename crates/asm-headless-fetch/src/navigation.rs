@@ -13,10 +13,11 @@ use runtime::{Deadline, DeadlineTrigger};
 use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
-use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, http_navigate_cancellable, https_request_cancellable};
+use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
 
 enum FirstNavigationResult {
     TargetClosed,
+    Cancelled,
     Head(crate::cdp::ResponseHead),
     Finished(Result<NetworkResponse, FetchError>),
 }
@@ -29,6 +30,7 @@ struct PageNetwork {
 }
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
+const MAX_DOCUMENT_REQUESTS: usize = 20;
 
 struct ActiveNavigation {
     trigger: DeadlineTrigger,
@@ -186,42 +188,69 @@ async fn navigate(
 ) {
     let frame_id = command.target_id().to_owned();
     let target_closed = command.target_lifetime();
-    let url = command.url().to_owned();
+    let mut url = command.url().to_owned();
+    let mut command = Some(command);
     let log = NetLog::disabled();
-    let (head_tx, head_rx) = smol::channel::bounded(1);
-    let publisher = network.publisher.clone();
-    let page = Session::Page(frame_id.clone());
-    let cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| {
-        publisher.publish(&page, event);
-    });
-    let mut request = std::pin::pin!(async {
-        let counter = Arc::clone(&network.counter);
-        if url.starts_with("http://") {
-            http_navigate_cancellable(network.relay, counter, &url, deadline, &log, &cdp).await
-        } else {
-            https_request_cancellable(network.relay, counter, CancellableHttpsRequest::Navigation(&url),
-                &network.tls, deadline, &log, &cdp).await.outcome
-        }
-    });
-    let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },
-        smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
-            async { FirstNavigationResult::Finished(request.as_mut().await) })).await;
-    let result = match first {
-        FirstNavigationResult::TargetClosed => { let _ = wake.try_send(()); return; }
-        FirstNavigationResult::Head(head) => {
-            if !reply_to_head(command, &frame_id, &loader_id, head) { let _ = wake.try_send(()); return; }
-            let result = smol::future::or(async { target_closed.wait_closed().await; None }, async { Some(request.await) }).await;
-            let Some(result) = result else { let _ = wake.try_send(()); return; };
-            result
-        }
-        FirstNavigationResult::Finished(result) => {
-            if let Ok(head) = head_rx.try_recv() {
-                if !reply_to_head(command, &frame_id, &loader_id, head) { let _ = wake.try_send(()); return; }
+    let mut cancellation = Box::pin(deadline.wait());
+    let mut redirect_response = None;
+    let mut hops = 0;
+    let result = loop {
+        hops += 1;
+        let (head_tx, head_rx) = smol::channel::bounded(1);
+        let publisher = network.publisher.clone();
+        let page = Session::Page(frame_id.clone());
+        let cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
+        cdp.set_redirect_response(redirect_response.take());
+        let mut request = Box::pin(async {
+            let counter = Arc::clone(&network.counter);
+            if url.starts_with("http://") {
+                http_navigate(network.relay, counter, &url, None, &log, &cdp).await
             } else {
-                let error_text = result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)));
-                command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
+                crate::https::https_navigation(network.relay, counter, &url, &network.tls, &log, &cdp).await.outcome
             }
-            result
+        });
+        let first = smol::future::or(async { target_closed.wait_closed().await; FirstNavigationResult::TargetClosed },
+            smol::future::or(async { let _ = cancellation.as_mut().await; FirstNavigationResult::Cancelled },
+            smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
+                async { FirstNavigationResult::Finished(request.as_mut().await) }))).await;
+        match first {
+            FirstNavigationResult::TargetClosed => { let _ = wake.try_send(()); return; }
+            FirstNavigationResult::Cancelled => {
+                drop(request);
+                command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
+                break Err(FetchError::Cancelled);
+            }
+            FirstNavigationResult::Head(mut head) if head.redirect.is_some() => {
+                let (location, response) = head.redirect.take().expect("a redirect has a location");
+                let next = http1::redirect::resolve(&url, &location).map_err(|_| RedirectFailure::Invalid)
+                    .and_then(|next| if !next.starts_with("http://") && !next.starts_with("https://") { Err(RedirectFailure::Unsafe) } else if hops >= MAX_DOCUMENT_REQUESTS { Err(RedirectFailure::TooMany) } else { Ok(next) });
+                match next {
+                    Ok(next) => { cdp.follow_redirect(); drop(request); url = next; redirect_response = Some(response); continue; }
+                    Err(reason) => {
+                        let error_text = crate::cdp::error_text(reason.net_error());
+                        cdp.loading_failed(&error_text, false);
+                        cdp.follow_redirect();
+                        drop(request);
+                        command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: Some(error_text), is_download: false });
+                        break Err(FetchError::Redirect(reason));
+                    }
+                }
+            }
+            FirstNavigationResult::Head(head) => {
+                if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head) { let _ = wake.try_send(()); return; }
+                let result = smol::future::or(async { target_closed.wait_closed().await; None }, smol::future::or(async { let _ = cancellation.as_mut().await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
+                let Some(result) = result else { let _ = wake.try_send(()); return; };
+                break result;
+            }
+            FirstNavigationResult::Finished(result) => {
+                if let Ok(head) = head_rx.try_recv() {
+                    if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head) { let _ = wake.try_send(()); return; }
+                } else {
+                    let error_text = result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)));
+                    command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
+                }
+                break result;
+            }
         }
     };
     *completed.lock().expect("navigation completions are not poisoned") = Some(CompletedNavigation {
@@ -230,9 +259,9 @@ async fn navigate(
     let _ = wake.try_send(());
 }
 
-fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, head: crate::cdp::ResponseHead) -> bool {
+fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead) -> bool {
     let aborted = head.is_attachment || head.status == 204 || head.status == 205;
-    if !aborted && ((200..300).contains(&head.status) || (400..600).contains(&head.status)) && !command.commit() {
+    if !aborted && ((200..300).contains(&head.status) || (400..600).contains(&head.status)) && !command.commit_url(url) {
         return false;
     }
     command.respond(NavigationResult {

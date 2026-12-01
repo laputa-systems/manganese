@@ -475,6 +475,134 @@ fn successive_navigations_use_distinct_loaders_and_current_responses() {
 }
 
 #[test]
+fn navigation_follows_redirects_and_reports_one_document() {
+    let origins = [
+        b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 999\r\nConnection: close\r\n\r\n".as_slice(),
+        b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://verified.https.test:444/final\r\nContent-Length: 999\r\nConnection: close\r\n\r\n".as_slice(),
+        PAGE,
+    ].into_iter().map(|response| HttpsOrigin::new(OriginScript::Respond { response: response.to_vec(), closing: Closing::CloseNotify })).collect();
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(origins));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+    assert!(page.read_text().contains(r#""result":{}"#));
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+    let mut messages = Vec::new();
+    while !messages.iter().any(|message: &String| message.contains(r#""method":"Network.loadingFinished""#)) {
+        messages.push(page.read_text());
+    }
+    let requests: Vec<_> = messages.iter().filter(|message| message.contains(r#""method":"Network.requestWillBeSent""#)).collect();
+    assert_eq!(requests.len(), 3, "{messages:?}");
+    let request_id = |message: &str| message.split_once(r#""requestId":""#).unwrap().1.split_once('"').unwrap().0.to_owned();
+    let loader = request_id(requests[0]);
+    assert!(requests.iter().all(|message| request_id(message) == loader && message.contains(&format!(r#""loaderId":"{loader}""#)) && message.contains(&format!(r#""frameId":"{}""#, launch::PAGE_ID))));
+    assert!(requests[1].contains(r#""redirectResponse":{"url":"https://verified.https.test/start","status":302"#));
+    assert!(requests[2].contains(r#""redirectResponse":{"url":"https://verified.https.test/second","status":307"#));
+    assert_eq!(messages.iter().filter(|message| message.contains(r#""method":"Network.responseReceived""#)).count(), 1);
+    let done = completion(&service);
+    assert_eq!(done.outcome.unwrap().body, b"<!doctype html>ok!!!");
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn navigation_follows_an_h2_redirect_to_http1() {
+    let mut frames = vec![0, 0, 14, 1, 4, 0, 0, 0, 1, 0x08, 3, b'3', b'0', b'2', 0x0f, 31, 6];
+    frames.extend_from_slice(b"/final");
+    let mut first = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    first.alpn = vec![b"h2".to_vec()];
+    let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+    page.read_text();
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+    let mut messages = Vec::new();
+    while !messages.iter().any(|message: &String| message.contains(r#""method":"Network.loadingFinished""#)) { messages.push(page.read_text()); }
+    assert!(messages.iter().any(|message| message.contains(r#""redirectResponse":{"url":"https://verified.https.test/start","status":302"#) && message.contains(r#""protocol":"h2""#)), "{messages:?}");
+    assert!(messages.iter().any(|message| message.contains(r#""method":"Network.responseReceived""#) && message.contains(r#""protocol":"http/1.1""#)), "{messages:?}");
+    assert_eq!(completion(&service).outcome.unwrap().body, b"<!doctype html>ok!!!");
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn redirect_does_not_wait_for_the_previous_body() {
+    let (sent, head) = smol::channel::bounded(1);
+    let (closed_sent, closed) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let first = HttpsOrigin::new(OriginScript::StallBody {
+        partial: b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
+        request_seen: sent, release: released, observed: closed_sent,
+    });
+    let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+    assert!(wait_signal(&head));
+    assert!(page.read_text().contains(r#""id":1,"result""#));
+    assert_eq!(completion(&service).outcome.unwrap().body, b"<!doctype html>ok!!!");
+    release.send(()).unwrap();
+    assert!(wait_signal(&closed));
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn replacement_cancels_a_redirected_request() {
+    let (sent, request) = smol::channel::bounded(1);
+    let (closed_sent, closed) = smol::channel::bounded(1);
+    let first = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(), closing: Closing::CloseNotify,
+    });
+    let second = HttpsOrigin::new(OriginScript::StallResponse { request_seen: sent, observed: closed_sent });
+    let third = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second, third]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+    assert!(wait_signal(&request));
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/final"}}"#);
+    assert!(page.read_text().contains("ERR_ABORTED"));
+    let reply = page.read_text();
+    assert!(reply.contains(r#""id":2,"result""#));
+    assert!(wait_signal(&closed));
+    assert_eq!(completion_for_loader(&service, &reply).outcome.unwrap().body, b"<!doctype html>ok!!!");
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn navigation_rejects_invalid_unsafe_and_excess_redirects() {
+    for (location, count, error) in [("http://[", 1, "ERR_INVALID_REDIRECT"), ("file:///document", 1, "ERR_UNSAFE_REDIRECT"), ("/again", 20, "ERR_TOO_MANY_REDIRECTS")] {
+        let response = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 999\r\nConnection: close\r\n\r\n");
+        let origins = (0..count).map(|_| HttpsOrigin::new(OriginScript::Respond { response: response.as_bytes().to_vec(), closing: Closing::CloseNotify })).collect();
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(origins));
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        page.read_text();
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/start"}}"#);
+        let mut messages = Vec::new();
+        while !messages.iter().any(|message: &String| message.contains(r#""id":2,"result""#)) { messages.push(page.read_text()); }
+        assert_eq!(messages.iter().filter(|message| message.contains(r#""method":"Network.requestWillBeSent""#)).count(), count, "{messages:?}");
+        assert!(messages.iter().any(|message| message.contains(error) && message.contains(r#""canceled":false"#)), "{messages:?}");
+        assert!(messages.iter().any(|message| message.contains(error) && message.contains(r#""id":2"#)), "{messages:?}");
+        assert!(!messages.iter().any(|message| message.contains(r#""method":"Network.responseReceived""#)));
+        assert!(completion(&service).outcome.is_err());
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn a_stalled_page_does_not_block_a_different_page_and_closed_targets_cancel() {
     let (sent, head) = smol::channel::bounded(1);
     let (closed_sent, closed) = smol::channel::bounded(1);
