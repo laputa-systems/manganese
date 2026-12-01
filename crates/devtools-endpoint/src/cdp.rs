@@ -70,18 +70,35 @@ impl Reply {
 }
 
 pub(crate) enum SessionControl {
+    EnableNetwork { resource: Option<i32>, total: Option<i32> },
+    ResponseBody(String),
     CacheDisabled(bool),
     DisableNetwork,
     PageEnabled(bool),
 }
 
-pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(Vec<u8>, SessionControl), Vec<u8>>> {
+pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(i32, SessionControl), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
     if !attached && !command.session_id().is_empty() { return None; }
     let id = command.call_id().expect("a parsed command has an id");
     let fields = [Field { name: "cacheDisabled", kind: FieldKind::Bool, optional: false }];
     let result = match command.method() {
+        b"Network.getResponseBody" => deserialize_params(command.params(), &[Field { name: "requestId", kind: FieldKind::String, optional: false }])
+            .map(|values| SessionControl::ResponseBody(string_field(&values, 0).expect("the required request ID was validated").to_owned())),
+        b"Network.enable" => {
+            let fields = [
+                Field { name: "maxTotalBufferSize", kind: FieldKind::Int, optional: true },
+                Field { name: "maxResourceBufferSize", kind: FieldKind::Int, optional: true },
+                Field { name: "maxPostDataSize", kind: FieldKind::Int, optional: true },
+                Field { name: "reportDirectSocketTraffic", kind: FieldKind::Bool, optional: true },
+                Field { name: "enableDurableMessages", kind: FieldKind::Bool, optional: true },
+            ];
+            deserialize_params(command.params(), &fields).map(|values| {
+                let integer = |index: usize| match &values[index] { Some(FieldValue::Int(value)) => Some(*value), _ => None };
+                SessionControl::EnableNetwork { resource: integer(1), total: integer(0) }
+            })
+        }
         b"Network.setCacheDisabled" => deserialize_params(command.params(), &fields).map(|values| {
             let Some(FieldValue::Bool(disabled)) = values.into_iter().next().flatten() else { unreachable!("the required boolean was validated") };
             SessionControl::CacheDisabled(disabled)
@@ -93,7 +110,7 @@ pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(
         _ => return None,
     };
     Some(match result {
-        Ok(action) => Ok((Reply { call_id: Some(id), body: Ok("{}".to_owned()) }.serialize(), action)),
+        Ok(action) => Ok((id, action)),
         Err(data) => Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
     })
 }
@@ -119,6 +136,13 @@ pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Resul
             .map(|url| (id, url.into()))
             .map_err(|_| Reply::error(Some(id), -32000, "Cannot navigate to invalid URL").serialize()),
     })
+}
+
+pub(crate) fn body_reply(id: i32, result: Result<std::sync::Arc<crate::document_body::Body>, &'static str>) -> Vec<u8> {
+    match result {
+        Ok(body) => Reply { call_id: Some(id), body: Ok(body.result()) }.serialize(),
+        Err(message) => Reply::error(Some(id), -32000, message).serialize(),
+    }
 }
 
 pub(crate) fn navigation_error(id: i32) -> Vec<u8> {

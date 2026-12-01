@@ -1069,7 +1069,7 @@ async fn fetch_prepared_events(
             return Err(error);
         }
     };
-    cdp.loading_finished(encoded_length);
+    cdp.body_finished(encoded_length, &response.headers.header_lines(), &body);
     let headers = response.headers.header_lines().into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
     Ok(NetworkResponse { status, headers, body })
 }

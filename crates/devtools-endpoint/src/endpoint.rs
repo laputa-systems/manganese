@@ -199,6 +199,20 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Begins response-body capture for the Network sessions observing this document request.
+    pub fn observe_document(&self, frame: &str, request: &str) -> DocumentCapture {
+        let mut sessions = Vec::new();
+        if let Some(handler) = self.0.upgrade() {
+            for sink in handler.subscribers(&Session::Page(frame.to_owned())) {
+                if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
+                    network.start(request);
+                    sessions.push(Arc::downgrade(&sink));
+                }
+            }
+        }
+        DocumentCapture { request: request.to_owned(), sessions }
+    }
+
     /// Delivers a Page notification to the enabled sessions attached to this target.
     pub fn publish_page(&self, target: &Session, event: &str) -> usize {
         self.0.upgrade().map_or(0, |handler| handler.publish_page(target, event))
@@ -207,6 +221,34 @@ impl EventPublisher {
     /// Returns the number of Network-enabled sessions that accepted the event.
     pub fn publish(&self, session: &Session, event: &str) -> usize {
         self.0.upgrade().map_or(0, |handler| handler.publish(session, event))
+    }
+}
+
+/// The observing sessions of one document request, across its redirects.
+#[derive(Clone, Debug)]
+pub struct DocumentCapture {
+    request: String,
+    sessions: Vec<Weak<SessionSink>>,
+}
+
+impl DocumentCapture {
+    /// Discards the previous loader's retained response when this document commits.
+    pub fn commit(&self) {
+        for sink in self.sessions.iter().filter_map(Weak::upgrade) {
+            if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
+                network.commit(&self.request);
+            }
+        }
+    }
+
+    /// Makes the received, decompressed document available before loadingFinished is delivered.
+    pub fn finish(&self, content_type: &[u8], bytes: &[u8]) {
+        let body = std::cell::OnceCell::new();
+        for sink in self.sessions.iter().filter_map(Weak::upgrade) {
+            if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
+                network.finish(&self.request, bytes, || Arc::clone(body.get_or_init(|| Arc::new(crate::document_body::Body::new(content_type, bytes)))));
+            }
+        }
     }
 }
 

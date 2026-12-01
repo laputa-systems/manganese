@@ -6,6 +6,7 @@ pub mod cdp;
 pub mod compression;
 pub mod connection;
 pub mod dispatchable;
+mod document_body;
 pub mod endpoint;
 pub mod handler;
 pub mod json;

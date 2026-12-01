@@ -1692,7 +1692,7 @@ async fn https_request_through(
                                 return Err(error);
                             }
                         };
-                        cdp.loading_finished(encoded_length);
+                        cdp.body_finished(encoded_length, &response.headers.header_lines(), &body);
                         let headers = response.headers.header_lines().into_iter()
                             .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
                         return Ok(NetworkResponse { status: response.headers.response_code(), headers, body });
@@ -1832,7 +1832,7 @@ async fn complete_h2_response(
             return Err(error);
         }
     };
-    cdp.loading_finished(encoded_bytes);
+    cdp.body_finished(encoded_bytes, &headers, &body);
     crate::netlog::h2_session_close(log, h2_session_id);
     let headers = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes().to_vec(), value.as_bytes().to_vec())).collect();
     Ok(NetworkResponse { status: i32::from(response.status()), headers, body })

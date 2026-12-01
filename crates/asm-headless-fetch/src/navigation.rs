@@ -242,6 +242,7 @@ async fn navigate(
     let target_closed = command.target_lifetime();
     let mut url = command.url().to_owned();
     crate::cdp::navigation_started(&network.publisher, &frame_id, &url, &loader_id);
+    let capture = network.publisher.observe_document(&frame_id, &loader_id);
     let mut command = Some(command);
     let log = NetLog::disabled();
     let mut cancellation = Box::pin(deadline.wait());
@@ -253,7 +254,8 @@ async fn navigate(
         let (head_tx, head_rx) = smol::channel::bounded(1);
         let publisher = network.publisher.clone();
         let page = Session::Page(frame_id.clone());
-        let cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
+        let mut cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
+        cdp.capture_document(capture.clone());
         cdp.set_redirect_response(redirect_response.take());
         let mut request = Box::pin(async {
             let counter = Arc::clone(&network.counter);
@@ -294,7 +296,7 @@ async fn navigate(
                 }
             }
             FirstNavigationResult::Head(head) => {
-                if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head) { let _ = wake.try_send(()); return; }
+                if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
                 let result = smol::future::or(async { target_closed.wait_closed().await; None }, smol::future::or(async { let _ = cancellation.as_mut().await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
                 let Some(result) = result else { let _ = wake.try_send(()); return; };
                 break result;
@@ -302,7 +304,7 @@ async fn navigate(
             FirstNavigationResult::Finished(result) => {
                 if let Ok(head) = head_rx.try_recv() {
                     network.receive_cookies(&url, &head);
-                    if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head) { let _ = wake.try_send(()); return; }
+                    if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
                 } else {
                     let error_text = result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)));
                     command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
@@ -317,10 +319,11 @@ async fn navigate(
     let _ = wake.try_send(());
 }
 
-fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead) -> bool {
+fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture) -> bool {
     let aborted = head.aborts_document();
-    if !aborted && head.status >= 200 && !command.commit_document(url, head.verified_chain) {
-        return false;
+    if !aborted && head.status >= 200 {
+        if !command.commit_document(url, head.verified_chain) { return false; }
+        capture.commit();
     }
     command.respond(NavigationResult {
         frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),

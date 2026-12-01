@@ -881,6 +881,56 @@ fn compressed_document_terminal_uses_wire_bytes_and_reports_decoder_errors() {
 }
 
 #[test]
+fn response_bodies_belong_to_the_network_session_that_observed_the_document() {
+    let bytes = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=windows-1252\r\nContent-Length: 6\r\nConnection: close\r\n\r\ncaf\xe9 \x80";
+    let origin = HttpsOrigin::new(OriginScript::Respond { response: bytes.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let path = format!("/devtools/page/{}", launch::PAGE_ID);
+    let mut page = Client::open(address, &path);
+    let mut limited = Client::open(address, &path);
+    page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+    limited.send_text(br#"{"id":1,"method":"Network.enable","params":{"maxResourceBufferSize":3}}"#);
+    assert_eq!(limited.read_text(), r#"{"id":1,"result":{}}"#);
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let mut reply_seen = false;
+    let loader = loop {
+        let message = page.read_text();
+        reply_seen |= message.contains(r#""id":2,"result""#);
+        if message.contains("Network.loadingFinished") {
+            break message.split_once(r#""requestId":""#).unwrap().1.split_once('"').unwrap().0.to_owned();
+        }
+    };
+    if !reply_seen { assert!(page.read_text().contains(r#""id":2,"result""#)); }
+    let get = format!(r#"{{"id":3,"method":"Network.getResponseBody","params":{{"requestId":"{loader}"}}}}"#);
+    page.send_text(get.as_bytes());
+    assert_eq!(page.read_text(), r#"{"id":3,"result":{"body":"caf\u00e9 \u20ac","base64Encoded":false}}"#);
+    page.send_text(br#"{"id":4,"method":"Network.enable","params":{"maxTotalBufferSize":3}}"#);
+    assert_eq!(page.read_text(), r#"{"id":4,"result":{}}"#);
+    page.send_text(get.as_bytes());
+    assert!(page.read_text().contains("Request content was evicted from inspector cache"));
+    while !limited.read_text().contains("Network.loadingFinished") {}
+    limited.send_text(get.as_bytes());
+    assert!(limited.read_text().contains("Request content was evicted from inspector cache"));
+    let mut late = Client::open(address, &path);
+    late.send_text(br#"{"id":4,"method":"Network.enable"}"#);
+    late.read_text();
+    late.send_text(get.as_bytes());
+    assert!(late.read_text().contains("No resource with given identifier found"));
+    page.send_text(br#"{"id":5,"method":"Network.disable"}"#);
+    page.read_text();
+    page.send_text(get.as_bytes());
+    assert!(page.read_text().contains("No resource with given identifier found"));
+    page.close_and_expect_shutdown();
+    late.close_and_expect_shutdown();
+    limited.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn page_subscriptions_observe_one_navigation_start_across_redirects() {
     let redirect = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),

@@ -656,7 +656,7 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
             results['security'] = {name: details.get(name) for name in ('protocol', 'cipher', 'keyExchange')}
         elif request_id in requests and method == 'Network.loadingFinished':
             results['error'] = 'OK'
-            if CONFIG.get('capture_document'):
+            if CONFIG.get('capture_document') or CONFIG.get('capture_response_body'):
                 results['body'] = client.send('Network.getResponseBody', {'requestId': request_id}, session=page)
             chain = client.send('Network.getCertificate', {'origin': url.rstrip('/')}, session=page)
             results['chain'] = chain['tableNames']

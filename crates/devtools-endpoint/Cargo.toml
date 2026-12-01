@@ -13,6 +13,7 @@ name = "devtools-endpoint"
 path = "src/bin/candidate.rs"
 
 [dependencies]
+encoding_rs = "0.8.35"
 url-parser = { package = "url", version = "=2.5.8" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
 fastwebsockets = { package = "laputa-fastwebsockets-futures-lite", path = "../../vendor/smolith/crates/laputa-fastwebsockets-futures-lite" }

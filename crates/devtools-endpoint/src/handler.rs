@@ -67,7 +67,7 @@ const MAX_PENDING_EVENTS: usize = 1024;
 /// The events one open WebSocket connection has not written yet. Publishing appends here and wakes
 /// the connection, which drains the queue in publication order.
 pub(crate) struct SessionSink {
-    network_enabled: AtomicBool,
+    pub(crate) network: Mutex<Option<crate::document_body::NetworkSession>>,
     page_enabled: AtomicBool,
     cache_disabled: AtomicBool,
     active: AtomicBool,
@@ -139,7 +139,7 @@ impl SessionSink {
     }
 
     pub(crate) fn enable_network(&self) {
-        self.network_enabled.store(true, Ordering::SeqCst);
+        self.network.lock().expect("session network state is not poisoned").get_or_insert_with(|| crate::document_body::NetworkSession::new(None, None));
     }
 }
 
@@ -213,7 +213,7 @@ impl Handler {
     pub(crate) fn open_session(&self, session: Session) -> (Arc<SessionSink>, Receiver<()>) {
         let (wake, waking) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
-            network_enabled: AtomicBool::new(false),
+            network: Mutex::new(None),
             page_enabled: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             active: AtomicBool::new(true),
@@ -244,7 +244,7 @@ impl Handler {
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network_enabled: AtomicBool::new(false), page_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            network: Mutex::new(None), page_enabled: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),
@@ -335,7 +335,7 @@ impl Handler {
     /// domain, in publication order, and returns how many connections queued it. A session that has
     /// not enabled `Network`, or has no open connection, drops the event as Chromium does.
     pub fn publish(&self, session: &Session, event: &str) -> usize {
-        self.publish_subscribed(session, event, |sink| sink.network_enabled.load(Ordering::SeqCst))
+        self.publish_subscribed(session, event, |sink| sink.network.lock().expect("session network state is not poisoned").is_some())
     }
 
     pub(crate) fn publish_page(&self, session: &Session, event: &str) -> usize {
@@ -343,11 +343,7 @@ impl Handler {
     }
 
     fn publish_subscribed(&self, session: &Session, event: &str, enabled: impl Fn(&SessionSink) -> bool) -> usize {
-        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
-        sessions.retain(|(_, sink)| sink.strong_count() > 0);
-        let recipients: Vec<_> = sessions.iter().filter(|(attached, _)| attached == session)
-            .filter_map(|(_, sink)| sink.upgrade()).collect();
-        drop(sessions);
+        let recipients = self.subscribers(session);
         let mut delivered = 0;
         for sink in recipients {
             if enabled(&sink) && sink.push(event.as_bytes()) {
@@ -355,6 +351,12 @@ impl Handler {
             }
         }
         delivered
+    }
+
+    pub(crate) fn subscribers(&self, target: &Session) -> Vec<Arc<SessionSink>> {
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        sessions.iter().filter(|(attached, _)| attached == target).filter_map(|(_, sink)| sink.upgrade()).collect()
     }
 
     pub fn is_safe_to_serve(&self, request: &Request) -> bool {
@@ -598,22 +600,30 @@ impl Handler {
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
-        Some(match crate::cdp::session_control(message, sink.session_id.is_some())? {
-            Ok((reply, crate::cdp::SessionControl::CacheDisabled(disabled))) => {
-                sink.cache_disabled.store(disabled, Ordering::SeqCst);
-                Answer { reply, enabled_network: false }
-            }
-            Ok((reply, crate::cdp::SessionControl::DisableNetwork)) => {
-                sink.network_enabled.store(false, Ordering::SeqCst);
+        use crate::cdp::SessionControl;
+        let (id, action) = match crate::cdp::session_control(message, sink.session_id.is_some())? {
+            Ok(action) => action,
+            Err(reply) => return Some(Answer { reply, enabled_network: false }),
+        };
+        match action {
+            SessionControl::CacheDisabled(disabled) => sink.cache_disabled.store(disabled, Ordering::SeqCst),
+            SessionControl::DisableNetwork => {
+                sink.network.lock().expect("session network state is not poisoned").take();
                 sink.cache_disabled.store(false, Ordering::SeqCst);
-                Answer { reply, enabled_network: false }
             }
-            Ok((reply, crate::cdp::SessionControl::PageEnabled(enabled))) => {
-                sink.page_enabled.store(enabled, Ordering::SeqCst);
-                Answer { reply, enabled_network: false }
+            SessionControl::EnableNetwork { resource, total } => {
+                let mut network = sink.network.lock().expect("session network state is not poisoned");
+                if let Some(network) = network.as_mut() { network.configure(resource, total); }
+                else { *network = Some(crate::document_body::NetworkSession::new(resource, total)); }
             }
-            Err(reply) => Answer { reply, enabled_network: false },
-        })
+            SessionControl::PageEnabled(enabled) => sink.page_enabled.store(enabled, Ordering::SeqCst),
+            SessionControl::ResponseBody(request) => {
+                let result = sink.network.lock().expect("session network state is not poisoned").as_ref()
+                    .ok_or(crate::document_body::UNKNOWN).and_then(|network| network.get(&request));
+                return Some(Answer { reply: crate::cdp::body_reply(id, result), enabled_network: false });
+            }
+        }
+        Some(Answer { reply: crate::cdp::discovery_reply(id), enabled_network: false })
     }
 
     pub(crate) fn handle_navigation(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {

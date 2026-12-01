@@ -66,6 +66,33 @@ def document(raw, case):
             fixture.observed_view(result), normalize(events, url))
 
 
+def response_body_cases():
+    import gzip
+    import fixture
+
+    cases, policy, trust, moment = fixture.sample()
+    template = cases.pop()
+    intermediate = template['chain'][1]
+    payloads = [
+        ('utf8', 'text/html; charset=utf-8', 'café 🥥'.encode()),
+        ('invalid-utf8', 'text/html; charset=utf-8', b'<p>caf\xe9</p>'),
+        ('gzip', 'text/html; charset=utf-8', gzip.compress(b'<p>decoded</p>', mtime=0)),
+        ('plain', 'text/plain; charset=windows-1252', b'caf\xe9 \x80'),
+        ('image', 'image/png', b'\x89PNG\r\n\x1a\n'),
+        ('empty', 'text/plain', b''),
+    ]
+    for name, mime, payload in payloads:
+        host = f'{name}.body.test'
+        leaf = fixture.issue(host, template['key'], intermediate, names=[('dns', host)],
+                             nb=moment - fixture.DAY, na=moment + fixture.DAY)
+        head = f'HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n'.encode()
+        if name == 'gzip':
+            head += b'Content-Encoding: gzip\r\n'
+        cases.append({**template, 'host': host, 'name': name, 'chain': [leaf, intermediate],
+                      'http1_response': head + b'\r\n' + payload})
+    return cases, policy, trust, moment
+
+
 def main() -> None:
     import fixture
     import launch
@@ -79,7 +106,11 @@ def main() -> None:
     from page_navigate import document_cases
     idle = sys.argv[1:] == ['--idle']
     cookies = sys.argv[1:] == ['--cookies']
-    cases, policy, trust, moment = fixture.sample() if idle or cookies else document_cases()
+    bodies = sys.argv[1:] == ['--bodies']
+    if bodies:
+        cases, policy, trust, moment = response_body_cases()
+    else:
+        cases, policy, trust, moment = fixture.sample() if idle or cookies else document_cases()
     if cookies:
         case = cases[0]
         other = 'separate.cookie.test'
@@ -101,7 +132,7 @@ def main() -> None:
     result = fixture.run(cases, policy, trust, label='document-service-idle' if idle else 'document-service',
                          pinned_time=moment, capture_network=True, bypass_cache=not idle,
                          http2_cases=('verified',) if idle else ('verified-h2', 'reset'), observe_idle_shutdown=idle,
-                         capture_request_cookies=cookies)
+                         capture_request_cookies=cookies, capture_response_body=bodies)
     files = result['run_dir'] / 'fixture'
     (files / 'root.der').write_bytes(trust[0].der)
     candidate = subprocess.run([
@@ -115,6 +146,15 @@ def main() -> None:
     (result['run_dir'] / 'candidate.json').write_text(candidate.stdout)
     raw = json.loads(candidate.stdout)
     reference = json.loads(result['output'])
+    if bodies:
+        for case in cases:
+            name = case['name']
+            want = reference['observed'][name]['body']
+            got = raw['observed'][name]['body']
+            if got != want:
+                raise ValueError(f'{name}: expected {want}, received {got}')
+            print(f'{name}: matching response body and base64 flag')
+        return
     if cookies:
         host = cases[0]['host']
         expected = [[host, '/start', []], [host, '/app/next', ['scoped=b; host=a; strict=d']],
