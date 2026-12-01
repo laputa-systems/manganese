@@ -119,14 +119,12 @@ fn string(value: &str) -> String {
     out
 }
 
-/// The media type Chromium's `response.mimeType` reports: the `Content-Type`
-/// value before its parameters, lowercased, empty when the header is absent.
+/// Chromium's `response.mimeType`: the lowercased `Content-Type` media type without parameters, empty when absent.
 pub fn media_type(value: &[u8]) -> String {
     String::from_utf8_lossy(value).split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
 }
 
-/// The bytes received for an HTTP/1 response: its header block on the wire plus
-/// the body the assembly read.
+/// The bytes Chromium counts for an HTTP/1 response: its header block on the wire plus the body it read.
 pub fn encoded_data_length(headers: &HttpResponseHeaders, body: usize) -> usize {
     let head = headers.status_line().len()
         + headers.header_lines().iter().map(|(name, value)| name.len() + 2 + value.len() + 2).sum::<usize>()
