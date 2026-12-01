@@ -52,7 +52,8 @@ pub use self::data::Data;
 pub use self::go_away::GoAway;
 pub use self::head::{Head, Kind};
 pub use self::headers::{
-    parse_u64, Continuation, Headers, Pseudo, PushPromise, PushPromiseHeaderError,
+    decode_headers, parse_u64, Continuation, Headers, Pseudo, PushPromise,
+    PushPromiseHeaderError,
 };
 pub use self::ping::Ping;
 pub use self::priority::{Priority, StreamDependency};
@@ -172,3 +173,23 @@ pub enum Error {
     /// Failed to perform HPACK decoding
     Hpack(hpack::DecoderError),
 }
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            Error::BadFrameSize => f.write_str("the frame type does not allow this payload size"),
+            Error::TooMuchPadding => f.write_str("the padding length exceeds the payload"),
+            Error::InvalidSettingValue => f.write_str("a setting has an invalid value"),
+            Error::InvalidWindowUpdateValue => f.write_str("a window update has an invalid value"),
+            Error::InvalidPayloadLength => f.write_str("a frame has a payload length the frame type does not allow"),
+            Error::InvalidPayloadAckSettings => f.write_str("a SETTINGS acknowledgement carries a payload"),
+            Error::InvalidStreamId => f.write_str("a frame carries an invalid stream identifier"),
+            Error::MalformedMessage => f.write_str("a message is malformed"),
+            Error::HeaderListWayTooLarge => f.write_str("the decoded header list is too large"),
+            Error::InvalidDependencyId => f.write_str("a frame carries an invalid dependency identifier"),
+            Error::Hpack(ref error) => write!(f, "HPACK decoding failed: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
