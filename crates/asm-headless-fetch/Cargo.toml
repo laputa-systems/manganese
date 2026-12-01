@@ -15,5 +15,5 @@ socks-egress = { path = "../socks-egress" }
 smol = { package = "laputa-smol", path = "../../vendor/smolith/crates/smol" }
 futures-io = "0.3.34"
 tls-client = { path = "../tls-client" }
-rustls = { git = "https://github.com/laputa-systems/rustls", rev = "7163c12aabb799a2c2c8d960c6102a64f684d57e", default-features = false, features = ["std"] }
-rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "bc43d869c822e7ccc7204c7a2679fb7c55f65c8a" }
+rustls = { git = "https://github.com/laputa-systems/rustls", rev = "eb334f849514ada44b0e4bed5a8bf7589d4c841b", default-features = false, features = ["std"] }
+rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "f3c7cf66238870d2f856a5954325839aac1ad6b8" }

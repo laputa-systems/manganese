@@ -159,6 +159,7 @@ pub enum RelayMode {
         observed: AsyncSender<()>,
     },
     Https(HttpsOrigin),
+    Forward(SocketAddr),
 }
 
 #[derive(Debug)]
@@ -284,6 +285,10 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         https::serve(stream, origin, observations, stop);
         return;
     }
+    if let RelayMode::Forward(target) = mode {
+        forward(stream, *target, observations, stop);
+        return;
+    }
     if let RelayMode::Capture { response } = mode {
         let captured = read_http_request(stream);
         *observations.request_bytes.lock().expect("request bytes lock") = captured;
@@ -325,8 +330,101 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         }
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
         RelayMode::Https(_) => unreachable!("the HTTPS origin served the tunnel"),
+        RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
     }
+}
+
+fn forward(
+    stream: &mut StdTcpStream,
+    target: SocketAddr,
+    observations: &RelayObservations,
+    stop: &AtomicBool,
+) {
+    let Ok(mut upstream) = StdTcpStream::connect(target) else {
+        observations.peer_closed.store(true, Ordering::SeqCst);
+        return;
+    };
+    upstream
+        .set_read_timeout(Some(Duration::from_millis(1000)))
+        .expect("a bounded forwarding read");
+
+    let Ok(mut client_read) = stream.try_clone() else {
+        return;
+    };
+    let Ok(hello) = https::read_record(&mut client_read) else {
+        return;
+    };
+    *observations.tls.client_hello.lock().expect("hello lock") = hello.clone();
+    if upstream.write_all(&hello).is_err() {
+        return;
+    }
+
+    let Ok(answer) = https::read_record(&mut upstream) else {
+        return;
+    };
+    *observations.tls.negotiated_suite.lock().expect("suite lock") = server_hello_suite(&answer);
+    if stream.write_all(&answer).is_err() {
+        return;
+    }
+
+    let (Ok(mut upstream_read), Ok(mut upstream_write), Ok(mut client_write)) = (
+        upstream.try_clone(),
+        upstream.try_clone(),
+        stream.try_clone(),
+    ) else {
+        return;
+    };
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| splice(&mut client_read, &mut upstream_write, stop));
+        splice(&mut upstream_read, &mut client_write, stop);
+    });
+}
+
+fn splice(source: &mut StdTcpStream, sink: &mut StdTcpStream, stop: &AtomicBool) {
+    let mut buffer = [0u8; 4096];
+    while !stop.load(Ordering::SeqCst) {
+        match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                if sink
+                    .write_all(&buffer[..read])
+                    .and_then(|()| sink.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+
+    let _ = sink.shutdown(std::net::Shutdown::Write);
+}
+
+fn server_hello_suite(record: &[u8]) -> Option<u16> {
+    const RECORD_HEADER: usize = 5;
+    const HANDSHAKE_HEADER: usize = 4;
+    const SERVER_HELLO_PREFIX: usize = 2 + 32;
+    const CONTENT_TYPE_HANDSHAKE: u8 = 22;
+    const HANDSHAKE_TYPE_SERVER_HELLO: u8 = 2;
+
+    if record.get(..RECORD_HEADER)?[0] != CONTENT_TYPE_HANDSHAKE
+        || *record.get(RECORD_HEADER)? != HANDSHAKE_TYPE_SERVER_HELLO
+    {
+        return None;
+    }
+
+    let session_id_len_at = RECORD_HEADER + HANDSHAKE_HEADER + SERVER_HELLO_PREFIX;
+    let suite_at = session_id_len_at + 1 + usize::from(*record.get(session_id_len_at)?);
+    let suite = record.get(suite_at..suite_at + 2)?;
+    Some(u16::from_be_bytes([suite[0], suite[1]]))
 }
 
 fn read_http_request(stream: &mut StdTcpStream) -> Vec<u8> {

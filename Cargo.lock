@@ -922,7 +922,7 @@ version = "0.1.0"
 [[package]]
 name = "graviola"
 version = "0.4.5"
-source = "git+https://github.com/laputa-systems/graviola?rev=bc43d869c822e7ccc7204c7a2679fb7c55f65c8a#bc43d869c822e7ccc7204c7a2679fb7c55f65c8a"
+source = "git+https://github.com/laputa-systems/graviola?rev=f3c7cf66238870d2f856a5954325839aac1ad6b8#f3c7cf66238870d2f856a5954325839aac1ad6b8"
 dependencies = [
  "cfg-if",
  "getrandom 0.4.3",
@@ -2469,7 +2469,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.24.0-dev.3"
-source = "git+https://github.com/laputa-systems/rustls?rev=7163c12aabb799a2c2c8d960c6102a64f684d57e#7163c12aabb799a2c2c8d960c6102a64f684d57e"
+source = "git+https://github.com/laputa-systems/rustls?rev=eb334f849514ada44b0e4bed5a8bf7589d4c841b#eb334f849514ada44b0e4bed5a8bf7589d4c841b"
 dependencies = [
  "rustls-pki-types",
  "subtle",
@@ -2479,7 +2479,7 @@ dependencies = [
 [[package]]
 name = "rustls-graviola"
 version = "0.4.0"
-source = "git+https://github.com/laputa-systems/graviola?rev=bc43d869c822e7ccc7204c7a2679fb7c55f65c8a#bc43d869c822e7ccc7204c7a2679fb7c55f65c8a"
+source = "git+https://github.com/laputa-systems/graviola?rev=f3c7cf66238870d2f856a5954325839aac1ad6b8#f3c7cf66238870d2f856a5954325839aac1ad6b8"
 dependencies = [
  "graviola",
  "rustls",
