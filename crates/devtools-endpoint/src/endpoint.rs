@@ -31,6 +31,8 @@ pub struct NavigationResult {
     pub loader_id: Option<String>,
     /// A user-facing navigation failure, if one occurred.
     pub error_text: Option<String>,
+    /// Whether the navigation became a download.
+    pub is_download: bool,
 }
 
 /// One page navigation request with a single-use response. Dropping it reports an error.

@@ -29,6 +29,7 @@ struct State {
 pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
+    response_head: Option<smol::channel::Sender<i32>>,
 }
 
 impl Default for Cdp {
@@ -39,11 +40,15 @@ impl Default for Cdp {
 
 impl Cdp {
     pub fn enabled() -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None }
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None }
+    }
+
+    pub(crate) fn with_response_head(response_head: smol::channel::Sender<i32>) -> Self {
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head) }
     }
 
     pub fn render(&self) -> Vec<String> {
@@ -85,6 +90,9 @@ impl Cdp {
         let mut state = self.state.borrow_mut();
         let line = render(&state, "Network.responseReceived", &extra);
         state.events.push(line);
+        if let Some(head) = &self.response_head {
+            head.try_send(status).expect("the response head has a waiting receiver");
+        }
     }
 
     pub fn loading_finished(&self, encoded_data_length: usize) {

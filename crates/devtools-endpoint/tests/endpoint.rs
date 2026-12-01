@@ -133,9 +133,9 @@ fn page_navigation_uses_a_bounded_correlated_mailbox() {
     let command = smol::block_on(receiver.recv()).expect("a navigation request");
     assert_eq!(command.target_id(), launch::PAGE_ID);
     assert_eq!(command.url(), "https://example.test/path");
-    command.respond(NavigationResult { frame_id: "frame\"1".into(), loader_id: Some("loader".into()), error_text: None });
+    command.respond(NavigationResult { frame_id: "frame\"1".into(), loader_id: Some("loader".into()), error_text: None, is_download: false });
     let (_, reply) = read_frame(&mut page).expect("a correlated response");
-    assert_eq!(reply, br#"{"id":17,"result":{"frameId":"frame\"1","loaderId":"loader"}}"#);
+    assert_eq!(reply, br#"{"id":17,"result":{"frameId":"frame\"1","loaderId":"loader","isDownload":false}}"#);
     browser.write_all(&masked_text(br#"{"id":18,"method":"Page.navigate","params":{"url":"https://example.test"}}"#)).unwrap();
     assert!(String::from_utf8(read_frame(&mut browser).unwrap().1).unwrap().contains("wasn't found"));
     page.write_all(&masked_text(br#"{"id":19,"method":"Page.navigate","params":{}}"#)).unwrap();
@@ -163,9 +163,9 @@ fn navigation_requests_are_correlated_and_abandoned_work_is_answered() {
     }
     let first = smol::block_on(receiver.recv()).unwrap();
     let second = smol::block_on(receiver.recv()).unwrap();
-    assert!(second.respond(NavigationResult { frame_id: "frame".into(), loader_id: None, error_text: Some("net error".into()) }));
+    assert!(second.respond(NavigationResult { frame_id: "frame".into(), loader_id: None, error_text: Some("net error".into()), is_download: false }));
     drop(first);
-    assert_eq!(read_frame(&mut page).unwrap().1, br#"{"id":32,"result":{"frameId":"frame","errorText":"net error"}}"#);
+    assert_eq!(read_frame(&mut page).unwrap().1, br#"{"id":32,"result":{"frameId":"frame","errorText":"net error","isDownload":false}}"#);
     assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains(r#""id":31,"error""#));
     drop(endpoint);
     assert!(smol::block_on(receiver.recv()).is_none());

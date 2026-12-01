@@ -102,6 +102,7 @@ pub(crate) fn navigation_result(id: i32, result: &crate::endpoint::NavigationRes
         out.push_str(",\"errorText\":");
         protocol_string(error, &mut out);
     }
+    out.push_str(if result.is_download { ",\"isDownload\":true" } else { ",\"isDownload\":false" });
     out.push('}');
     Reply { call_id: Some(id), body: Ok(out) }.serialize()
 }

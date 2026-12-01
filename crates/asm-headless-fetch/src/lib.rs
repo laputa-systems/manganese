@@ -41,6 +41,9 @@ pub use cdp::Cdp;
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
 
+mod navigation;
+pub use navigation::{NavigationCompletion, NavigationService};
+
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
 const FULL_BODY_LEN: usize = 64;
 const PARTIAL_BODY: &[u8] = b"partial-body";
