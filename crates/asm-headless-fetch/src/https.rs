@@ -731,28 +731,26 @@ async fn dial_https(
     negotiated: &Cell<Option<Option<NextProto>>>,
     log: &NetLog,
 ) -> Result<Dialed, HttpsDialError> {
-    crate::netlog::connect_begin(log, relay);
+    crate::netlog::connect_begin(log, relay, SourceType::SslConnectJob);
     let tunnel = match egress.connect(&destination).await {
         Ok(tunnel) => {
-            crate::netlog::connect_complete(log);
+            crate::netlog::connect_transport_complete(log, SourceType::SslConnectJob);
             tunnel
         }
         Err(error) => {
-            crate::netlog::connect_failed(log);
+            crate::netlog::connect_failed(log, SourceType::SslConnectJob);
             return Err(HttpsDialError::Connect(error));
         }
     };
     crate::netlog::tls_handshake_begin(log);
     let stream = match tls.connect(tunnel, destination.host(), &CHROMIUM_PROTOCOLS).await {
-        Ok(stream) => {
-            crate::netlog::tls_handshake_complete(log);
-            stream
-        }
+        Ok(stream) => stream,
         Err(error) => {
             crate::netlog::tls_handshake_complete(log);
             return Err(HttpsDialError::Tls(error));
         }
     };
+    crate::netlog::tls_handshake_complete(log);
     let protocol = stream.negotiated_protocol();
     negotiated.set(Some(protocol));
     match protocol {

@@ -11,6 +11,7 @@ pub enum SourceType {
     HttpStreamJobController,
     SocksConnectJob,
     SslConnectJob,
+    Socket,
     Http2Session,
 }
 
@@ -21,6 +22,7 @@ impl SourceType {
             SourceType::HttpStreamJobController => "HTTP_STREAM_JOB_CONTROLLER",
             SourceType::SocksConnectJob => "SOCKS_CONNECT_JOB",
             SourceType::SslConnectJob => "SSL_CONNECT_JOB",
+            SourceType::Socket => "SOCKET",
             SourceType::Http2Session => "HTTP2_SESSION",
         }
     }
@@ -168,8 +170,7 @@ pub(crate) fn proxy_resolution(log: &NetLog, relay: SocketAddr) {
     log.event(source, 1, "HTTP_STREAM_JOB_CONTROLLER_PROXY_SERVER_RESOLVED", &[("proxy_chain", Param::Text(&format!("[socks5://{address}]")))]);
 }
 
-pub(crate) fn connect_begin(log: &NetLog, relay: SocketAddr) {
-    let source = SourceType::SocksConnectJob;
+pub(crate) fn connect_begin(log: &NetLog, relay: SocketAddr, source: SourceType) {
     let address = proxy_address(relay);
     log.begin(source, 1, "CONNECT_JOB");
     log.begin(source, 1, "SOCKS_CONNECT_JOB_CONNECT");
@@ -177,8 +178,7 @@ pub(crate) fn connect_begin(log: &NetLog, relay: SocketAddr) {
     log.event(source, 1, "TCP_CONNECT_JOB_CONNECTOR_CONNECT_START", &[("address", Param::Text(&address)), ("connector", Param::Text("first"))]);
 }
 
-pub(crate) fn connect_complete(log: &NetLog) {
-    let source = SourceType::SocksConnectJob;
+pub(crate) fn connect_transport_complete(log: &NetLog, source: SourceType) {
     log.event(source, 1, "TCP_CONNECT_JOB_CONNECTOR_CONNECT_COMPLETE", &[("connector", Param::Text("first"))]);
     log.event(source, 1, "TCP_CONNECT_JOB_VERIFY_IP_ENDPOINT_USABLE", &[("connector", Param::Text("first")), ("is_usable", Param::Bool(true))]);
     log.event(source, 1, "TCP_CONNECT_JOB_CONNECTOR_DONE", &[("connector", Param::Text("first"))]);
@@ -186,28 +186,28 @@ pub(crate) fn connect_complete(log: &NetLog) {
     log.end(source, 1, "TCP_CONNECT_JOB_CONNECT");
     log.event(source, 1, "CONNECT_JOB_SET_SOCKET", &[]);
     log.end(source, 1, "SOCKS_CONNECT_JOB_CONNECT");
+}
+
+pub(crate) fn connect_job_end(log: &NetLog, source: SourceType) {
     log.end(source, 1, "CONNECT_JOB");
 }
 
-pub(crate) fn connect_failed(log: &NetLog) {
-    let source = SourceType::SocksConnectJob;
+pub(crate) fn connect_failed(log: &NetLog, source: SourceType) {
     log.end(source, 1, "TCP_CONNECT_JOB_CONNECT");
     log.end(source, 1, "SOCKS_CONNECT_JOB_CONNECT");
     log.end(source, 1, "CONNECT_JOB");
 }
 
 pub(crate) fn tls_handshake_begin(log: &NetLog) {
-    let source = SourceType::SslConnectJob;
-    log.begin(source, 1, "CONNECT_JOB");
-    log.begin(source, 1, "SSL_CONNECT_JOB_CONNECT");
-    log.begin(source, 1, "SSL_CONNECT");
+    log.event(SourceType::SslConnectJob, 1, "SSL_CONNECT_JOB_SSL_CONNECT", &[]);
+    log.begin(SourceType::Socket, 1, "SSL_CONNECT");
 }
 
 pub(crate) fn tls_handshake_complete(log: &NetLog) {
-    let source = SourceType::SslConnectJob;
-    log.end(source, 1, "SSL_CONNECT");
-    log.end(source, 1, "SSL_CONNECT_JOB_CONNECT");
-    log.end(source, 1, "CONNECT_JOB");
+    log.end(SourceType::Socket, 1, "SSL_CONNECT");
+    log.event(SourceType::SslConnectJob, 1, "CONNECT_JOB_SET_SOCKET", &[]);
+    log.end(SourceType::SslConnectJob, 1, "SSL_CONNECT_JOB_CONNECT");
+    log.end(SourceType::SslConnectJob, 1, "CONNECT_JOB");
 }
 
 pub(crate) fn request_body(log: &NetLog, wire: &[u8]) {

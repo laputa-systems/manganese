@@ -645,14 +645,15 @@ async fn connect_once(
     destination: Destination,
     log: &NetLog,
 ) -> Result<Connected<Tunnel<TrackedStream>>, ConnectError> {
-    netlog::connect_begin(log, relay);
+    netlog::connect_begin(log, relay, SourceType::SocksConnectJob);
     match egress.connect(&destination).await {
         Ok(stream) => {
-            netlog::connect_complete(log);
+            netlog::connect_transport_complete(log, SourceType::SocksConnectJob);
+            netlog::connect_job_end(log, SourceType::SocksConnectJob);
             Ok(Connected { stream, liveness: Arc::new(TestLiveness), verdict: Arc::new(ConnectionVerdict::default()) })
         }
         Err(error) => {
-            netlog::connect_failed(log);
+            netlog::connect_failed(log, SourceType::SocksConnectJob);
             Err(error)
         }
     }

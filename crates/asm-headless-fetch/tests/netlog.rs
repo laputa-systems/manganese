@@ -180,21 +180,21 @@ fn parse_capture(capture: &str) -> Vec<Event> {
         .collect()
 }
 
-fn compatible(candidate: &Event, oracle: &Event) -> bool {
-    candidate.kind == oracle.kind
-        && candidate.phase == oracle.phase
-        && candidate.source == oracle.source
-        && candidate.order == oracle.order
-        && candidate.params.iter().all(|(key, value)| oracle.params.get(key) == Some(value))
-}
-
 struct Comparison {
     matched: Vec<Event>,
     omitted: Vec<Event>,
     incomparable: Vec<Event>,
 }
 
-fn compare(oracle: &[Event], candidate: &[Event]) -> Comparison {
+fn same_event(candidate: &Event, oracle: &Event, with_params: bool) -> bool {
+    candidate.kind == oracle.kind
+        && candidate.phase == oracle.phase
+        && candidate.source == oracle.source
+        && candidate.order == oracle.order
+        && (!with_params || candidate.params.iter().all(|(key, value)| oracle.params.get(key) == Some(value)))
+}
+
+fn compare(oracle: &[Event], candidate: &[Event], with_params: bool) -> Comparison {
     let kinds: Vec<&str> = oracle.iter().map(|event| event.kind.as_str()).collect();
     let mut comparable = Vec::new();
     let mut incomparable = Vec::new();
@@ -209,7 +209,7 @@ fn compare(oracle: &[Event], candidate: &[Event]) -> Comparison {
     let mut omitted = Vec::new();
     let mut at = 0;
     for event in comparable {
-        let found = oracle[at..].iter().position(|oracle_event| compatible(event, oracle_event));
+        let found = oracle[at..].iter().position(|oracle_event| same_event(event, oracle_event, with_params));
         let Some(offset) = found else {
             panic!("the candidate emitted an event the oracle does not record in this position: {}", event.describe());
         };
@@ -260,7 +260,7 @@ fn assert_case(name: &str, record: &[u8], capture: &str) {
 
     let oracle = parse_capture(capture);
     let candidate = parse_capture(&log.render().join("\n"));
-    let comparison = compare(&oracle, &candidate);
+    let comparison = compare(&oracle, &candidate, true);
     report(name, &comparison, oracle.len(), candidate.len());
     assert_incomparable(name, &comparison, &[]);
     for required in [
@@ -305,6 +305,41 @@ fn an_empty_chunked_upload_publishes_the_oracle_transaction_events() {
     assert_case("seen-upload-chunked-00", include_bytes!("../data/wire/seen-upload-chunked-00.request"), include_str!("../data/netlog/seen-upload-chunked-00.netlog"));
 }
 
+const BROWSER_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
+
+#[test]
+fn the_frozen_browser_navigation_publishes_the_same_lifecycle() {
+    let request = PreparedRequest::new(&RequestInfo {
+        url: RequestUrl::parse("http://c01.http1.test/").expect("the anchor's navigation URL"),
+        method: b"GET".to_vec(),
+        cache_load: CacheLoad::Normal,
+        upload: UploadBody::None,
+        caller_headers: Vec::new(),
+        referrer: None,
+        user_agent: b"manganese-assembly-witness/1".to_vec(),
+        accept_language: Vec::new(),
+        cookie_line: Vec::new(),
+    })
+    .expect("the navigation request builds");
+    let mut relay = spawn_relay(RelayMode::Replay { response: BROWSER_RESPONSE.to_vec(), hold_open: true });
+    let log = NetLog::enabled();
+    let fetched = fetch_prepared_logged(relay.address(), Arc::clone(relay.counter()), &request, &log).expect("the assembled fetch completes");
+    relay.stop_and_join();
+    assert_eq!(fetched.body, b"hello".to_vec());
+
+    let oracle = parse_capture(include_str!("../data/netlog/browser-http1.netlog"));
+    let candidate = parse_capture(&log.render().join("\n"));
+    let comparison = compare(&oracle, &candidate, false);
+    report("browser-http1", &comparison, oracle.len(), candidate.len());
+    assert_incomparable("browser-http1", &comparison, &[]);
+    for required in ["HTTP_TRANSACTION_SEND_REQUEST_HEADERS", "HTTP_TRANSACTION_READ_RESPONSE_HEADERS", "HTTP_TRANSACTION_READ_BODY", "CONNECT_JOB", "SOCKS_CONNECT_JOB_CONNECT"] {
+        assert!(
+            comparison.matched.iter().any(|event| event.kind == required),
+            "the comparison reaches {required}"
+        );
+    }
+}
+
 const H2_SEAM_GAP: &[&str] = &[
     "CONNECT_JOB",
     "CONNECT_JOB_SET_SOCKET",
@@ -314,12 +349,46 @@ const H2_SEAM_GAP: &[&str] = &[
     "SOCKS_CONNECT_JOB_CONNECT",
     "SSL_CONNECT",
     "SSL_CONNECT_JOB_CONNECT",
+    "SSL_CONNECT_JOB_SSL_CONNECT",
     "TCP_CONNECT_JOB_CONNECT",
     "TCP_CONNECT_JOB_CONNECTOR_CONNECT_COMPLETE",
     "TCP_CONNECT_JOB_CONNECTOR_CONNECT_START",
     "TCP_CONNECT_JOB_CONNECTOR_DONE",
     "TCP_CONNECT_JOB_VERIFY_IP_ENDPOINT_USABLE",
 ];
+
+const HTTPS_PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<!doctype html>ok!!!";
+
+#[test]
+fn the_frozen_browser_https_navigation_publishes_the_same_tls_lifecycle() {
+    let origin = HttpsOrigin::new(OriginScript::Respond { response: HTTPS_PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let log = NetLog::enabled();
+    let fetched =
+        https_fetch_through_logged(relay.address(), Arc::clone(relay.counter()), "https://verified.https.test/", &fixture_tls(), &log);
+    relay.stop_and_join();
+    assert_eq!(fetched.outcome.expect("the assembled HTTPS fetch completes"), b"<!doctype html>ok!!!".to_vec());
+
+    let oracle = parse_capture(include_str!("../data/netlog/browser-https.netlog"));
+    let candidate = parse_capture(&log.render().join("\n"));
+    let comparison = compare(&oracle, &candidate, false);
+    report("browser-https", &comparison, oracle.len(), candidate.len());
+    assert_incomparable("browser-https", &comparison, &[]);
+    for required in [
+        "CONNECT_JOB",
+        "SSL_CONNECT_JOB_CONNECT",
+        "SSL_CONNECT_JOB_SSL_CONNECT",
+        "SSL_CONNECT",
+        "HTTP_TRANSACTION_SEND_REQUEST_HEADERS",
+        "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+        "HTTP_TRANSACTION_READ_BODY",
+    ] {
+        assert!(
+            comparison.matched.iter().any(|event| event.kind == required),
+            "the comparison reaches {required}"
+        );
+    }
+}
 
 #[test]
 fn the_h2_witness_publishes_the_oracle_session_events() {
@@ -333,7 +402,7 @@ fn the_h2_witness_publishes_the_oracle_session_events() {
 
     let oracle = parse_capture(include_str!("../data/netlog/h2-witness.netlog"));
     let candidate = parse_capture(&log.render().join("\n"));
-    let comparison = compare(&oracle, &candidate);
+    let comparison = compare(&oracle, &candidate, true);
     report("h2-witness", &comparison, oracle.len(), candidate.len());
     assert_incomparable("h2-witness", &comparison, H2_SEAM_GAP);
     for required in [
