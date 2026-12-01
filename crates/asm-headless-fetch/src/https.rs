@@ -206,7 +206,7 @@ fn send(stream: &mut StdTcpStream, bytes: &[u8], segment: Option<usize>) -> io::
     stream.flush()
 }
 
-fn read_record(stream: &mut StdTcpStream) -> io::Result<Vec<u8>> {
+pub(crate) fn read_record(stream: &mut StdTcpStream) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let mut record = header.to_vec();
