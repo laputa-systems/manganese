@@ -808,8 +808,9 @@ async fn http_navigate(
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
         cdp.document_request(url, &info, &request);
         let _guard = https::CdpRequestGuard(cdp);
-        let pending = match crate::document_cache::lookup(headers.cache.as_ref(), url, &mut info, &mut request, cdp) {
+        let pending = match crate::document_cache::lookup(headers.cache.as_ref(), url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
+            crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
         let fetch = async {
@@ -834,7 +835,7 @@ async fn http_navigate(
         }
         tasks.borrow_mut().clear();
         retained.release();
-        result.map(|response| match pending { Some(write) => write.finish(response, &request, cdp), None => response })
+        result.map(|response| match pending { Some(write) => write.finish(response, cdp), None => response })
     }).await
 }
 

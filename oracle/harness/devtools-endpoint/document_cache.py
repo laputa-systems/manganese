@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -94,6 +95,74 @@ def clear_during_transfer(endpoint: str, url: str, release: Event, hits: list[No
             client.close()
 
 
+def navigate_before_headers(client: Cdp, endpoint: str, url: str, targets: dict[str, str],
+                            origin_entered: Event, release_headers: Event) -> dict:
+    first, second = targets
+    other = Cdp.connect(endpoint)
+    observer = Cdp.connect(endpoint)
+    try:
+        attach = {'targetId': targets[second], 'flatten': True}
+        issuer = other.send('Target.attachToTarget', attach)['sessionId']
+        watch = observer.send('Target.attachToTarget', attach)['sessionId']
+        observer.send('Network.enable', session=watch)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(client.send, 'Page.navigate', {'url': url}, first, 6)
+            try:
+                if not origin_entered.wait(5):
+                    raise TimeoutError('the first request did not reach the origin')
+                two = pool.submit(other.send, 'Page.navigate', {'url': url}, issuer, 6)
+                observer.wait_event('Network.requestWillBeSent', session=watch, timeout=5)
+            finally:
+                release_headers.set()
+            return {first: one.result(), second: two.result()}
+    finally:
+        other.close()
+        observer.close()
+
+
+def concurrent_readers(endpoint: str, url: str, release: Event, hits: list[None], close_first: bool, truncated: bool, head_gate: tuple[Event, Event] | None) -> None:
+    client = Cdp.connect(endpoint)
+    targets = {}
+    try:
+        for _ in range(2):
+            page = client.page()
+            targets[page] = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
+            client.send('Network.enable', session=page)
+        first, second = targets
+        replies = navigate_before_headers(client, endpoint, url, targets, *head_gate) if head_gate else {}
+        loaders = {}
+        for page in (first, second):
+            navigation = replies.get(page) or client.send('Page.navigate', {'url': url}, session=page, timeout=5)
+            loaders[page] = navigation['loaderId']
+            response = client.wait_event('Network.responseReceived', session=page, timeout=5)
+            if response['requestId'] != loaders[page] or response['response']['fromDiskCache'] != (page == second):
+                raise ValueError(f'unexpected concurrent response on reader {1 if page == first else 2}, origin requests={len(hits)}')
+        if loaders[first] == loaders[second]:
+            raise ValueError('concurrent pages reused a loader identifier')
+        if close_first:
+            client.send('Target.closeTarget', {'targetId': targets.pop(first)})
+        release.set()
+        for page in targets:
+            if truncated:
+                failed = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+                if failed['requestId'] != loaders[page] or failed['errorText'] != 'net::ERR_CONTENT_LENGTH_MISMATCH':
+                    raise ValueError(f'unexpected concurrent failure {failed}')
+                continue
+            terminal = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+            body = client.send('Network.getResponseBody', {'requestId': loaders[page]}, session=page)
+            if terminal['requestId'] != loaders[page] or body != {'body': 'q' * 65536, 'base64Encoded': False}:
+                raise ValueError('a concurrent reader lost the document')
+        if len(hits) != 1:
+            raise ValueError(f'concurrent pages made {len(hits)} origin requests')
+    finally:
+        release.set()
+        try:
+            for target in targets.values():
+                client.send('Target.closeTarget', {'targetId': target})
+        finally:
+            client.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bctl-session', help='an isolated headless session permitting the loopback fixture')
@@ -101,11 +170,19 @@ def main() -> None:
     requests = []
     release = Event()
     outstanding = []
+    head_gate = (Event(), Event())
+    transfers = {path: (Event(), []) for path in ('/parallel', '/close-first', '/truncated', '/before-head')}
+    transfers['/outstanding'] = (release, outstanding)
 
     class Origin(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path == '/outstanding':
-                outstanding.append(None)
+            if self.path in transfers:
+                resume, hits = transfers[self.path]
+                hits.append(None)
+                if self.path == '/before-head':
+                    head_gate[0].set()
+                    if not head_gate[1].wait(10):
+                        return
                 self.send_response(200)
                 self.send_header('Cache-Control', 'max-age=3600')
                 self.send_header('Content-Type', 'text/plain')
@@ -113,7 +190,7 @@ def main() -> None:
                 self.end_headers()
                 self.wfile.write(b'q' * 8192)
                 self.wfile.flush()
-                if release.wait(10):
+                if resume.wait(10) and self.path != '/truncated':
                     self.wfile.write(b'q' * (65536 - 8192))
                 return
             if self.path not in ('/document', '/validate'):
@@ -155,6 +232,10 @@ def main() -> None:
                 requests.clear()
                 compare(endpoint, origin, requests, True)
                 clear_during_transfer(endpoint, f'http://127.0.0.1:{origin.server_port}/outstanding', release, outstanding)
+                for path in ('/parallel', '/close-first', '/truncated', '/before-head'):
+                    concurrent_readers(endpoint, f'http://127.0.0.1:{origin.server_port}{path}', *transfers[path],
+                                       close_first=path == '/close-first', truncated=path == '/truncated',
+                                       head_gate=head_gate if path == '/before-head' else None)
             finally:
                 if args.bctl_session:
                     subprocess.run(['bctl', 'cdp-revoke', args.bctl_session, '--url', endpoint], check=True, stdout=subprocess.DEVNULL)

@@ -39,7 +39,8 @@ struct NavigationEvents {
     loader_id: String,
     publish: Box<dyn Fn(&str)>,
     terminal: Cell<bool>,
-    cache_response: RefCell<Option<crate::document_cache::ResponseInfo>>,
+    detached: Cell<bool>,
+    flight: std::rc::Rc<crate::document_cache::Flight>,
     validation: RefCell<Validation>,
 }
 
@@ -123,7 +124,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), cache_response: RefCell::new(None), validation: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
@@ -142,8 +143,13 @@ impl Cdp {
         }
     }
 
-    pub(crate) fn take_cache_response(&self) -> Option<crate::document_cache::ResponseInfo> {
-        self.navigation.as_ref()?.cache_response.take()
+    pub(crate) fn cache_flight(&self) -> &std::rc::Rc<crate::document_cache::Flight> {
+        &self.navigation.as_ref().expect("the shared cache belongs to a navigation").flight
+    }
+
+    pub(crate) fn detach_document(&self) {
+        self.cancel_if_pending();
+        self.navigation.as_ref().expect("a navigation has an observer").detached.set(true);
     }
 
     pub(crate) fn set_redirect_response(&self, response: Option<String>) { *self.redirect_response.borrow_mut() = response; }
@@ -277,11 +283,14 @@ impl Cdp {
             }
             let security = if security_fields.is_empty() { String::new() } else { format!(",\"securityDetails\":{{{}}}", security_fields.join(",")) };
             if status == 200 && !from_disk_cache {
-                navigation.cache_response.replace(Some(crate::document_cache::ResponseInfo {
+                let info = crate::document_cache::ResponseInfo {
                     protocol: protocol.to_owned(), status_text: status_text.to_owned(), mime_type: mime_type.to_owned(),
                     response_time: crate::document_cache::now(), chain: self.verified_chain.borrow().clone(),
                     ct: self.certificate_transparency.get(), tls: self.tls_parameters.get(),
-                }));
+                };
+                navigation.flight.response(info, headers);
+            } else {
+                navigation.flight.unavailable();
             }
             let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{security}}}", string(&request.url), string(status_text), header_object(headers, b"set-cookie"), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
@@ -346,11 +355,13 @@ impl Cdp {
     }
 
     pub fn loading_finished(&self, encoded_data_length: usize) {
+        if self.navigation.as_ref().is_some_and(|nav| nav.detached.get()) { return; }
         self.terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{encoded_data_length}"));
         self.publish_terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{encoded_data_length}"));
     }
 
     pub fn loading_failed(&self, error_text: &str, canceled: bool) {
+        if self.navigation.as_ref().is_some_and(|nav| nav.detached.get()) { return; }
         self.terminal("Network.loadingFailed", &format!(",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
         self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
     }

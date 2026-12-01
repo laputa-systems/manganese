@@ -830,6 +830,8 @@ impl HttpsDialError {
 /// Why a fetch through the assembly failed.
 #[derive(Debug)]
 pub enum FetchError {
+    /// The shared origin transfer failed with this Chromium network error.
+    SharedDocument(i32),
     Http1(SendError<HttpsDialError>),
     Http2(h2_client::Error),
     /// The caller's cancellation deadline fired.
@@ -926,6 +928,7 @@ impl std::error::Error for StreamingUploadFailure {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            FetchError::SharedDocument(code) => write!(f, "shared document failed with {code}"),
             FetchError::Http1(SendError::Connect(error)) => write!(f, "the HTTP/1 connection failed: {error}"),
             FetchError::Http1(SendError::Net(error)) => write!(f, "the HTTP/1 fetch failed with {error}"),
             FetchError::Http1(SendError::Transport(error)) => write!(f, "the HTTP/1 transport failed: {error}"),
@@ -943,7 +946,7 @@ impl std::fmt::Display for FetchError {
 impl std::error::Error for FetchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            FetchError::Http1(_) => None,
+            FetchError::Http1(_) | FetchError::SharedDocument(_) => None,
             FetchError::Http2(error) => Some(error),
             FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::Redirect(_) => None,
             FetchError::InvalidForm(error) => Some(error),
@@ -956,6 +959,7 @@ impl FetchError {
     /// Returns the Chromium net error for failures with a known mapping.
     pub fn net_error(&self) -> Option<i32> {
         match self {
+            FetchError::SharedDocument(code) => Some(*code),
             FetchError::Http1(SendError::Connect(error)) => error.net_error(),
             FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
             FetchError::Http1(SendError::Transport(_)) => None,
@@ -1589,8 +1593,9 @@ async fn https_request_through(
             _ => cdp.document_request(url, &info, &request),
         }
         let _cdp_guard = CdpRequestGuard(cdp);
-        let pending = match crate::document_cache::lookup(cache.as_ref(), url, &mut info, &mut request, cdp) {
+        let pending = match crate::document_cache::lookup(cache.as_ref(), url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
+            crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
         let fetch = async {
@@ -1803,7 +1808,7 @@ async fn https_request_through(
             fetch.await
         };
         close_attempt();
-        outcome.map(|response| match pending { Some(write) => write.finish(response, &request, cdp), None => response })
+        outcome.map(|response| match pending { Some(write) => write.finish(response, cdp), None => response })
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
 }

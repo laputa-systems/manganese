@@ -1,14 +1,15 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo};
 use http_cache::cache::Cached;
 
-use crate::{Cdp, NetworkResponse};
+use crate::{Cdp, FetchError, NetworkResponse};
 
+const ENTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 
@@ -30,14 +31,19 @@ pub(crate) struct ResponseInfo {
 
 #[derive(Debug)]
 pub(crate) struct Document {
-    policy: Cached,
-    info: ResponseInfo,
+    head: Rc<CachedHead>,
     body: Vec<u8>,
     size: usize,
 }
 
-impl Document {
-    fn serve(&self, cdp: &Cdp) -> NetworkResponse {
+#[derive(Debug)]
+struct CachedHead {
+    policy: Cached,
+    info: ResponseInfo,
+}
+
+impl CachedHead {
+    fn publish(&self, cdp: &Cdp) {
         let info = &self.info;
         cdp.set_verified_chain(info.chain.as_deref());
         cdp.set_certificate_transparency(info.ct);
@@ -46,20 +52,31 @@ impl Document {
         let stored = self.policy.headers();
         let fields = stored.header_lines();
         cdp.response_received_head(stored.response_code(), &info.mime_type, &info.protocol, true, &info.status_text, &fields);
-        cdp.body_finished(0, &fields, &self.body);
-        NetworkResponse { status: stored.response_code(), headers: http_cache::headers::lines(stored), body: self.body.clone() }
+    }
+
+    fn deliver(&self, body: Vec<u8>, cdp: &Cdp) -> NetworkResponse {
+        let fields = self.policy.headers();
+        cdp.body_finished(0, &fields.header_lines(), &body);
+        NetworkResponse { status: fields.response_code(), headers: http_cache::headers::lines(fields), body }
+    }
+}
+
+impl Document {
+    fn serve(&self, cdp: &Cdp) -> NetworkResponse {
+        self.head.publish(cdp);
+        self.head.deliver(self.body.clone(), cdp)
     }
 
     pub(crate) fn revalidate(&self, fields: &[(&[u8], &[u8])], cdp: &Cdp) -> NetworkResponse {
         let updated: Vec<_> = fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
         let head = http_cache::headers::build(b"HTTP/1.1 304 Not Modified", &updated);
-        let merged = http_cache::headers::update(self.policy.headers(), &head);
+        let merged = http_cache::headers::update(self.head.policy.headers(), &head);
         let mut headers = http_cache::headers::lines(&merged);
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"set-cookie"));
         headers.extend(updated.into_iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")));
         let lines: Vec<_> = headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
         let mime = crate::cdp::media_type(&merged.normalized_header(b"content-type").unwrap_or_default());
-        cdp.publish_response_head(merged.response_code(), &mime, &self.info.protocol, false, &self.info.status_text, &lines);
+        cdp.publish_response_head(merged.response_code(), &mime, &self.head.info.protocol, false, &self.head.info.status_text, &lines);
         NetworkResponse { status: merged.response_code(), headers, body: self.body.clone() }
     }
 }
@@ -67,6 +84,8 @@ impl Document {
 struct Entry {
     key: String,
     document: Option<Rc<Document>>,
+    flight: Weak<Flight>,
+    headers_ready: smol::channel::Receiver<()>,
 }
 
 impl Entry {
@@ -79,6 +98,7 @@ fn evict(entries: &mut Slots) {
     let mut bytes: usize = entries.iter().map(|entry| entry.borrow().size()).sum();
     while bytes > MAX_CACHE_BYTES || entries.len() > MAX_CACHE_ENTRIES {
         let oldest = entries.pop_front().expect("a full cache contains entries");
+        oldest.borrow().headers_ready.close();
         bytes -= oldest.borrow().size();
     }
 }
@@ -89,38 +109,61 @@ pub(crate) struct DocumentCache {
 }
 
 impl DocumentCache {
-    pub(crate) fn clear(&self) { self.entries.borrow_mut().clear(); }
+    pub(crate) fn clear(&self) {
+        for entry in self.entries.borrow_mut().drain(..) { entry.borrow().headers_ready.close(); }
+    }
+
+    fn pending_headers(&self, key: &str) -> Option<smol::channel::Receiver<()>> {
+        self.entries.borrow().iter().find_map(|entry| {
+            let entry = entry.borrow();
+            (entry.key == key && !entry.headers_ready.is_closed()).then(|| entry.headers_ready.clone())
+        })
+    }
 }
 
 pub(crate) enum Lookup {
     Hit(NetworkResponse),
+    Reading(SharedRead),
     Fetch(Option<Pending>),
 }
 
 pub(crate) struct Pending {
     cache: Rc<DocumentCache>,
     slot: Rc<RefCell<Entry>>,
-    request_time: i64,
+    flight: Rc<Flight>,
 }
 
-pub(crate) fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut RequestInfo, request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
+pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut RequestInfo, request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
     let Some(cache) = cache else { return Lookup::Fetch(None); };
     let Some(key) = http_cache::key::cache_key(url, http_cache::cache::load_flags::NORMAL) else { return Lookup::Fetch(None); };
     if key.len() > MAX_CACHE_BYTES / 8 { return Lookup::Fetch(None); }
+    if info.cache_load == CacheLoad::Normal {
+        while let Some(headers) = cache.pending_headers(&key) {
+            let ready = smol::future::or(async { let _ = headers.recv().await; true },
+                async { smol::Timer::after(ENTRY_LOCK_TIMEOUT).await; false }).await;
+            if !ready { return Lookup::Fetch(None); }
+        }
+    }
     let request_time = now();
     let mut entries = cache.entries.borrow_mut();
     entries.retain(|entry| Rc::strong_count(entry) > 1 || entry.borrow().document.is_some());
     let existing = entries.iter().position(|entry| entry.borrow().key == key)
         .and_then(|index| entries.remove(index));
+    if info.cache_load == CacheLoad::Normal && let Some(entry) = &existing
+        && let Some(flight) = entry.borrow().flight.upgrade()
+        && let Some(reader) = flight.join(request, request_time) {
+        entries.push_back(Rc::clone(entry));
+        return Lookup::Reading(reader);
+    }
     let previous = existing.as_ref().and_then(|entry| entry.borrow().document.clone())
         .filter(|_| info.cache_load != CacheLoad::BypassCache);
     if let Some(stored) = &previous {
-        if info.cache_load == CacheLoad::Normal && stored.policy.fresh_for(|name| request.header(name), request_time) {
+        if info.cache_load == CacheLoad::Normal && stored.head.policy.fresh_for(|name| request.header(name), request_time) {
             let hit = stored.serve(cdp);
             entries.push_back(existing.expect("a stored representation has an entry"));
             return Lookup::Hit(hit);
         }
-        let validators = stored.policy.validation_headers(|name| request.header(name));
+        let validators = stored.head.policy.validation_headers(|name| request.header(name));
         if !validators.lines().is_empty() {
             let original = info.caller_headers.len();
             info.caller_headers.extend_from_slice(validators.lines());
@@ -132,35 +175,114 @@ pub(crate) fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut Re
             }
         }
     }
-    let slot = Rc::new(RefCell::new(Entry { key, document: previous }));
+    let flight = cdp.cache_flight();
+    if let Some(entry) = existing { entry.borrow().headers_ready.close(); }
+    let headers_ready = flight.prepare(request, request_time);
+    let slot = Rc::new(RefCell::new(Entry { key, document: previous, headers_ready, flight: Rc::downgrade(flight) }));
     entries.push_back(Rc::clone(&slot));
     evict(&mut entries);
-    Lookup::Fetch(Some(Pending { cache: Rc::clone(cache), slot, request_time }))
+    Lookup::Fetch(Some(Pending { cache: Rc::clone(cache), slot, flight: Rc::clone(flight) }))
 }
 
 impl Pending {
-    pub(crate) fn finish(self, response: NetworkResponse, request: &PreparedRequest, cdp: &Cdp) -> NetworkResponse {
+    pub(crate) fn finish(self, response: NetworkResponse, cdp: &Cdp) -> NetworkResponse {
         let response = cdp.take_validated().unwrap_or(response);
-        let Self { cache, slot, request_time } = self;
+        let Self { cache, slot, flight } = self;
         slot.borrow_mut().document.take();
         if response.status != 200 || response.body.len() > MAX_CACHE_BYTES / 8 { return response; }
-        let fields: Vec<_> = response.headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
-        let Some(info) = cdp.take_cache_response() else { return response; };
-        if crate::download::is_download(response.status, &fields, &info.mime_type) { return response; }
-        let version = match info.protocol.as_str() {
-            "h2" => "HTTP/2.0", "http/1.1" => "HTTP/1.1", "http/1.0" => "HTTP/1.0", _ => return response,
-        };
-        let status = format!("{version} {} {}", response.status, info.status_text);
-        let fields = http_cache::headers::build(status.as_bytes(), &response.headers);
-        let Some(policy) = Cached::complete_get(&fields, |name| request.header(name), request_time, info.response_time) else { return response; };
+        let Some(head) = flight.head.borrow().clone() else { return response; };
+        let info = &head.info;
         let certs = info.chain.iter().flatten().map(Vec::len).sum::<usize>();
-        let size = response.body.len() + policy.metadata_length() + certs
+        let size = response.body.len() + head.policy.metadata_length() + certs
             + info.status_text.len() + info.mime_type.len() + info.protocol.len();
         if size + slot.borrow().key.len() > MAX_CACHE_BYTES / 8 { return response; }
         let mut entries = cache.entries.borrow_mut();
         if !entries.iter().any(|entry| Rc::ptr_eq(entry, &slot)) { return response; }
-        slot.borrow_mut().document = Some(Rc::new(Document { policy, info, body: response.body.clone(), size }));
+        slot.borrow_mut().document = Some(Rc::new(Document { head, body: response.body.clone(), size }));
         evict(&mut entries);
         response
+    }
+}
+
+
+impl CachedHead {
+    fn new(info: ResponseInfo, fields: &[(&[u8], &[u8])], request: &PreparedRequest, request_time: i64) -> Option<Self> {
+        if crate::download::is_download(200, fields, &info.mime_type) { return None; }
+        let version = match info.protocol.as_str() {
+            "h2" => "HTTP/2.0", "http/1.1" => "HTTP/1.1", "http/1.0" => "HTTP/1.0", _ => return None,
+        };
+        let status = format!("{version} 200 {}", info.status_text);
+        let lines = fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect::<Vec<_>>();
+        let headers = http_cache::headers::build(status.as_bytes(), &lines);
+        let policy = Cached::complete_get(&headers, |name| request.header(name), request_time, info.response_time)?;
+        Some(Self { policy, info })
+    }
+}
+
+type SharedBody = Result<Rc<Vec<u8>>, i32>;
+
+#[derive(Debug, Default)]
+pub(crate) struct Flight {
+    task: std::cell::OnceCell<Weak<smol::Task<()>>>,
+    request: RefCell<Option<(PreparedRequest, i64, smol::channel::Sender<()>)>>,
+    head: RefCell<Option<Rc<CachedHead>>>,
+    readers: RefCell<Vec<smol::channel::Sender<SharedBody>>>,
+}
+
+impl Flight {
+    pub(crate) fn bind(&self, task: &Rc<smol::Task<()>>) { self.task.set(Rc::downgrade(task)).expect("one transport owns the request"); }
+
+    fn prepare(&self, request: &PreparedRequest, time: i64) -> smol::channel::Receiver<()> {
+        let (ready, headers) = smol::channel::bounded(1);
+        self.request.replace(Some((request.clone(), time, ready)));
+        headers
+    }
+
+    pub(crate) fn unavailable(&self) { self.request.take(); }
+
+    pub(crate) fn response(&self, info: ResponseInfo, fields: &[(&[u8], &[u8])]) {
+        if let Some((request, time, _ready)) = self.request.take() {
+            self.head.replace(CachedHead::new(info, fields, &request, time).map(Rc::new));
+        }
+    }
+
+    fn join(&self, request: &PreparedRequest, time: i64) -> Option<SharedRead> {
+        let head = self.head.borrow().clone()?;
+        if !head.policy.fresh_for(|name| request.header(name), time) { return None; }
+        let task = self.task.get()?.upgrade()?;
+        let (send, body) = smol::channel::bounded(1);
+        let mut readers = self.readers.borrow_mut();
+        readers.retain(|reader| !reader.is_closed());
+        readers.push(send);
+        Some(SharedRead { head, body, _task: task })
+    }
+
+    pub(crate) fn finish(&self, result: &Result<NetworkResponse, FetchError>) {
+        self.unavailable();
+        self.head.take();
+        let readers = self.readers.take();
+        if readers.is_empty() { return; }
+        let body = result.as_ref().map(|response| Rc::new(response.body.clone()))
+            .map_err(|err| err.net_error().unwrap_or(crate::cdp::ERR_FAILED));
+        for reader in readers { let _ = reader.try_send(body.clone()); }
+    }
+}
+
+pub(crate) struct SharedRead {
+    head: Rc<CachedHead>,
+    body: smol::channel::Receiver<SharedBody>,
+    _task: Rc<smol::Task<()>>,
+}
+
+impl SharedRead {
+    pub(crate) async fn receive(self, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+        self.head.publish(cdp);
+        match self.body.recv().await.unwrap_or(Err(crate::cdp::ERR_ABORTED)) {
+            Ok(body) => Ok(self.head.deliver(Rc::unwrap_or_clone(body), cdp)),
+            Err(code) => {
+                cdp.loading_failed(&crate::cdp::error_text(code), code == crate::cdp::ERR_ABORTED);
+                Err(FetchError::SharedDocument(code))
+            }
+        }
     }
 }

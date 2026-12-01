@@ -26,6 +26,7 @@ enum FirstNavigationResult {
 }
 
 struct PageNetwork {
+    executor: std::rc::Weak<smol::LocalExecutor<'static>>,
     relay: SocketAddr,
     counter: Arc<ConnectionCounter>,
     tls: BrowserTls,
@@ -166,7 +167,7 @@ impl NavigationService {
             let cache = Rc::new(crate::document_cache::DocumentCache::default());
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
-            let network = Rc::new(PageNetwork { relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, cookies: RefCell::new(cookies) });
+            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, cookies: RefCell::new(cookies) });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
@@ -315,7 +316,20 @@ async fn navigate(
         cdp.capture_document(capture.clone());
         cdp.receive_downloads(Rc::clone(&download));
         cdp.set_redirect_response(redirect_response.take());
-        let mut request = Box::pin(network.request(&url, headers, &log, &cdp));
+        let flight = Rc::clone(cdp.cache_flight());
+        let cdp = Rc::new(cdp);
+        let transport = Rc::clone(&network);
+        let observer = Rc::clone(&cdp);
+        let address = url.clone();
+        let (complete, response) = smol::channel::bounded(1);
+        let writer = Rc::clone(&flight);
+        let task = Rc::new(network.executor.upgrade().expect("the navigation executor is running").spawn(async move {
+            let result = transport.request(&address, headers, &NetLog::disabled(), &observer).await;
+            writer.finish(&result);
+            let _ = complete.try_send(result);
+        }));
+        flight.bind(&task);
+        let mut request = Box::pin(async { response.recv().await.expect("the request worker returns its result") });
         let closed = || async {
             target_closed.wait_closed().await;
             if delivery.get() == crate::download::Delivery::Download { std::future::pending::<()>().await; }
@@ -355,7 +369,8 @@ async fn navigate(
                 let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, download_cancel.wait_canceled());
                 let result = smol::future::or(async { closed().await; None },
                     smol::future::or(async { canceled.await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
-                let Some(result) = result else { let _ = wake.try_send(()); return; };
+                let Some(result) = result else { cdp.detach_document(); let _ = wake.try_send(()); return; };
+                if matches!(result, Err(FetchError::Cancelled)) { cdp.detach_document(); }
                 break result;
             }
             FirstNavigationResult::Finished(result) => {

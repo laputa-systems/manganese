@@ -336,6 +336,10 @@ The next fresh load makes no origin request. A DevTools bypass sends the cookie 
 both validators. Clearing the cache from a second page evicts the shared representation.
 When the origin pauses a response, both browsers acknowledge eviction before the body
 finishes. The first page receives the full body and a later navigation contacts the origin.
+Concurrent page loads of a fresh response receive distinct loader IDs and use one origin
+request. The second page receives headers while the origin holds the body open and can
+finish after the first page closes. A short response reports a content-length mismatch
+to both readers. A separate case holds the headers until both pages issue their requests.
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run

@@ -1686,3 +1686,34 @@ fn an_h2_not_modified_response_revalidates_the_stored_entity() {
     drop(service);
     relay.stop_and_join();
 }
+
+#[test]
+fn a_cookie_vary_miss_fetches_an_independent_response_while_the_first_body_is_open() {
+    let (head_sent, head) = smol::channel::bounded(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let first = HttpsOrigin::new(OriginScript::DeferredBody {
+        partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nVary: Cookie\r\nSet-Cookie: version=2; Path=/\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\n\r\no".to_vec(),
+        rest: b"ne".to_vec(), head_sent, release: released,
+    });
+    let second = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\ntwo".to_vec(), closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, second]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let other = create_page(&mut browser);
+    let mut writer = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut reader = Client::open(address, &format!("/devtools/page/{other}"));
+    let navigate = br#"{"id":1,"method":"Page.navigate","params":{"url":"https://verified.https.test/vary"}}"#;
+    writer.send_text(navigate);
+    assert!(wait_signal(&head));
+    assert!(writer.read_text().contains(r#""id":1,"result""#));
+    reader.send_text(navigate);
+    assert!(reader.read_text().contains(r#""id":1,"result""#));
+    assert_eq!(completion_for(&service, &other).outcome.unwrap().body, b"two");
+    release.send(()).unwrap();
+    assert_eq!(completion(&service).outcome.unwrap().body, b"one");
+    drop(service);
+    relay.stop_and_join();
+}
