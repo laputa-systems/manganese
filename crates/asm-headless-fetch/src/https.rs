@@ -89,6 +89,7 @@ pub enum OriginScript {
 pub struct H2Observations {
     pub preface: Mutex<Vec<u8>>,
     pub settings: Mutex<Vec<(u16, u32)>>,
+    pub headers: Mutex<Option<(u8, Vec<u8>)>>,
     pub reset: Mutex<Option<(u32, u32)>>,
     pub goaway: Mutex<Option<(u32, u32)>>,
 }
@@ -515,6 +516,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
                     settings = h2_decode_settings(&frame.payload);
                 }
                 if frame.kind == H2_FRAME_HEADERS {
+                    *observations.h2.headers.lock().expect("headers lock") = Some((frame.flags, frame.payload.clone()));
                     break frame.stream;
                 }
             }

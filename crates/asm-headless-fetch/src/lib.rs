@@ -137,6 +137,7 @@ pub struct RelayObservations {
     pub connect_address_type: Mutex<Option<u8>>,
     pub connect_target: Mutex<String>,
     pub request: Mutex<String>,
+    pub request_bytes: Mutex<Vec<u8>>,
     pub tls: TlsObservations,
     pub h2: H2Observations,
 }
@@ -144,6 +145,9 @@ pub struct RelayObservations {
 #[derive(Debug)]
 pub enum RelayMode {
     Complete(Vec<u8>),
+    Capture {
+        response: Vec<u8>,
+    },
     Stall {
         request_seen: AsyncSender<()>,
         release: SyncReceiver<()>,
@@ -279,6 +283,15 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         https::serve(stream, origin, observations, stop);
         return;
     }
+    if let RelayMode::Capture { response } = mode {
+        let captured = read_http_request(stream);
+        *observations.request_bytes.lock().expect("request bytes lock") = captured;
+        observations.request_seen.store(true, Ordering::SeqCst);
+        stream.write_all(response).expect("the scripted response");
+        stream.flush().expect("a flushed response");
+        observations.server_closed.store(true, Ordering::SeqCst);
+        return;
+    }
 
     let mut buffer = [0u8; 4096];
     let read = stream.read(&mut buffer).expect("an HTTP request through the relay");
@@ -311,6 +324,96 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, observations: 
         }
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
         RelayMode::Https(_) => unreachable!("the HTTPS origin served the tunnel"),
+        RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
+    }
+}
+
+fn read_http_request(stream: &mut StdTcpStream) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let mut head_end = None;
+    loop {
+        if let Some(end) = head_end
+            && request_complete(&captured[..end], &captured[end..])
+        {
+            break;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                captured.extend_from_slice(&buffer[..read]);
+                if head_end.is_none() {
+                    head_end = captured.windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4);
+                }
+            }
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+            Err(error) => panic!("the relay reading a request failed: {error}"),
+        }
+    }
+    captured
+}
+
+fn request_complete(head: &[u8], body: &[u8]) -> bool {
+    if transfer_encoding_chunked(head) {
+        return chunked_body_complete(body);
+    }
+    match content_length(head) {
+        Some(length) => body.len() >= length,
+        None => true,
+    }
+}
+
+fn header_value<'a>(head: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    head.split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_suffix(b"\r"))
+        .find_map(|line| {
+            let (field, value) = line.split_once(|byte| *byte == b':')?;
+            field.eq_ignore_ascii_case(name).then(|| trim_bytes(value))
+        })
+}
+
+fn trim_bytes(mut value: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = value
+        && (*first == b' ' || *first == b'\t')
+    {
+        value = rest;
+    }
+    while let [rest @ .., last] = value
+        && (*last == b' ' || *last == b'\t')
+    {
+        value = rest;
+    }
+    value
+}
+
+fn content_length(head: &[u8]) -> Option<usize> {
+    std::str::from_utf8(header_value(head, b"Content-Length")?).ok()?.trim().parse().ok()
+}
+
+fn transfer_encoding_chunked(head: &[u8]) -> bool {
+    header_value(head, b"Transfer-Encoding").is_some_and(|value| value.eq_ignore_ascii_case(b"chunked"))
+}
+
+fn chunked_body_complete(mut body: &[u8]) -> bool {
+    loop {
+        let Some(line_end) = body.windows(2).position(|window| window == b"\r\n") else {
+            return false;
+        };
+        let size_field = body[..line_end].split(|byte| *byte == b';').next().unwrap_or_default();
+        let Ok(text) = std::str::from_utf8(size_field) else {
+            return false;
+        };
+        let Ok(size) = usize::from_str_radix(text.trim(), 16) else {
+            return false;
+        };
+        body = &body[line_end + 2..];
+        if size == 0 {
+            return body.starts_with(b"\r\n");
+        }
+        if body.len() < size + 2 {
+            return false;
+        }
+        body = &body[size + 2..];
     }
 }
 
@@ -379,9 +482,18 @@ pub fn fetch(relay: &Relay) -> Vec<u8> {
     fetch_through(relay.address(), relay.counter().clone(), WITNESS_URL).expect("the accepted client completes the fetch")
 }
 
+#[derive(Debug)]
+pub struct Fetched {
+    pub status: i32,
+    pub body: Vec<u8>,
+}
+
 pub fn fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str) -> Result<Vec<u8>, SendError> {
+    fetch_prepared(relay, counter, &make_request(url)).map(|fetched| fetched.body)
+}
+
+pub fn fetch_prepared(relay: SocketAddr, counter: Arc<ConnectionCounter>, request: &PreparedRequest) -> Result<Fetched, SendError> {
     let executor = smol::LocalExecutor::new();
-    let request = make_request(url);
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
     smol::block_on(executor.run(async {
@@ -393,12 +505,13 @@ pub fn fetch_through(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &s
             handles.borrow_mut().push(task);
         };
         let outcome = async {
-            let mut response = client::send(&request, |destination| dial(&egress, destination), &spawn).await?;
+            let mut response = client::send(request, |destination| dial(&egress, destination), &spawn).await?;
+            let status = response.headers.response_code();
             let mut body = Vec::new();
             while let Some(chunk) = response.next_chunk().await {
                 body.extend_from_slice(&chunk?);
             }
-            Ok(body)
+            Ok(Fetched { status, body })
         }
         .await;
         retained.release();
