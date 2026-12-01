@@ -709,64 +709,137 @@ fn fetch_prepared_traced(
             let task = exec.spawn(future);
             handles.borrow_mut().push(task);
         };
-        let outcome = async {
-            netlog::proxy_resolution(log, relay);
-            let mut first = match connect_once(&egress, relay, request.destination(), log).await {
-                Ok(connected) => Some(connected),
-                Err(error) => {
-                    cdp.loading_failed(&cdp::error_text(error.net_error().code()), false);
-                    return Err(SendError::Connect(error));
-                }
-            };
-            let egress = &egress;
-            let log = log;
-            let dial = move |destination| {
-                let first = first.take();
-                async move {
-                    match first {
-                        Some(connected) => Ok(connected),
-                        None => connect_once(egress, relay, destination, log).await,
-                    }
-                }
-            };
-            let wire = request.wire_bytes();
-            netlog::request_body(log, &wire);
-            netlog::request_sent(log, &wire);
-            log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-            let mut response = match client::send(request, dial, &spawn).await {
-                Ok(response) => response,
-                Err(error) => {
-                    cdp.loading_failed(&send_error_text(&error), false);
-                    return Err(error);
-                }
-            };
-            netlog::response_headers(log, &response.headers);
-            log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-            let status = response.headers.response_code();
-            let mime_type = cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
-            cdp.response_received(status, &mime_type, "http/1.1", false);
-            let mut body = Vec::new();
-            loop {
-                log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                let next = response.next_chunk().await;
-                log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                match next {
-                    Some(Ok(chunk)) => body.extend_from_slice(&chunk),
-                    Some(Err(error)) => {
-                        cdp.loading_failed(&send_error_text(&error), false);
-                        return Err(error);
-                    }
-                    None => break,
-                }
-            }
-            cdp.loading_finished(cdp::encoded_data_length(&response.headers, body.len()));
-            Ok(Fetched { status, body })
-        }
-        .await;
+        let outcome = fetch_prepared_events(&egress, relay, request, log, cdp, &spawn, None).await;
         retained.release();
         tasks.borrow_mut().clear();
         outcome
     }))
+}
+
+#[derive(Debug)]
+pub struct FetchCancellation {
+    pub outcome: &'static str,
+    pub body_seen: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ChunkSignal<'a> {
+    first: &'a AsyncSender<()>,
+    progress: &'a AtomicUsize,
+}
+
+pub fn fetch_prepared_cancelled(
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    request: &PreparedRequest,
+    log: &NetLog,
+) -> FetchCancellation {
+    let (first_chunk_tx, first_chunk_rx) = channel::bounded(1);
+    let (cancel_trigger, deadline) = Deadline::controlled();
+    let executor = smol::LocalExecutor::new();
+    let retained = RetainedConnections::default();
+    let egress = egress(relay, counter, &retained);
+    let body_seen = Arc::new(AtomicUsize::new(0));
+    let outcome = smol::block_on(executor.run(async {
+        let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
+        let handles = tasks.clone();
+        let exec = &executor;
+        let spawn = move |future: Pin<Box<dyn Future<Output = ()>>>| {
+            let task = exec.spawn(future);
+            handles.borrow_mut().push(task);
+        };
+        let cdp = Cdp::disabled();
+        let progress = body_seen.as_ref();
+        let fetch = async {
+            match fetch_prepared_events(&egress, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress })).await {
+                Ok(_) => "complete",
+                Err(_) => "failed",
+            }
+        };
+        let cancel = async {
+            let _ = deadline.wait().await;
+            "canceled"
+        };
+        let arm = async {
+            let _ = first_chunk_rx.recv().await;
+            cancel_trigger.fire(TRIGGER_ELAPSED).expect("the controlled trigger is live");
+        };
+        let (outcome, ()) = smol::future::zip(smol::future::or(fetch, cancel), arm).await;
+        retained.release();
+        tasks.borrow_mut().clear();
+        outcome
+    }));
+    FetchCancellation { outcome, body_seen: body_seen.load(Ordering::SeqCst) }
+}
+
+async fn fetch_prepared_events(
+    egress: &SocksConnector<TrackedRelay>,
+    relay: SocketAddr,
+    request: &PreparedRequest,
+    log: &NetLog,
+    cdp: &Cdp,
+    spawn: &dyn Fn(Pin<Box<dyn Future<Output = ()>>>),
+    signal: Option<ChunkSignal<'_>>,
+) -> Result<Fetched, SendError> {
+    netlog::proxy_resolution(log, relay);
+    let mut first = match connect_once(egress, relay, request.destination(), log).await {
+        Ok(connected) => Some(connected),
+        Err(error) => {
+            cdp.loading_failed(&cdp::error_text(error.net_error().code()), false);
+            return Err(SendError::Connect(error));
+        }
+    };
+    let dial = move |destination| {
+        let first = first.take();
+        async move {
+            match first {
+                Some(connected) => Ok(connected),
+                None => connect_once(egress, relay, destination, log).await,
+            }
+        }
+    };
+    let wire = request.wire_bytes();
+    netlog::request_body(log, &wire);
+    netlog::request_sent(log, &wire);
+    log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+    let mut response = match client::send(request, dial, spawn).await {
+        Ok(response) => response,
+        Err(error) => {
+            cdp.loading_failed(&send_error_text(&error), false);
+            return Err(error);
+        }
+    };
+    netlog::response_headers(log, &response.headers);
+    log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+    let status = response.headers.response_code();
+    let mime_type = cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+    cdp.response_received(status, &mime_type, "http/1.1", false);
+    let mut body = Vec::new();
+    let mut signalled = false;
+    loop {
+        log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+        let next = response.next_chunk().await;
+        log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+        match next {
+            Some(Ok(chunk)) => {
+                body.extend_from_slice(&chunk);
+                if let Some(ChunkSignal { first, progress }) = signal {
+                    progress.store(body.len(), Ordering::SeqCst);
+                    if !signalled {
+                        signalled = true;
+                        let _ = first.try_send(());
+                    }
+                }
+            }
+            Some(Err(error)) => {
+                cdp.loading_failed(&send_error_text(&error), false);
+                return Err(error);
+            }
+            None => break,
+        }
+    }
+    cdp.loading_finished(cdp::encoded_data_length(&response.headers, body.len()));
+    Ok(Fetched { status, body })
 }
 
 pub fn endpoint() -> Endpoint {

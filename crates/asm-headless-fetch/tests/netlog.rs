@@ -1,5 +1,6 @@
 use asm_headless_fetch::{
-    Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_logged, fixture_tls, https_fetch_through_logged, spawn_relay,
+    Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_cancelled, fetch_prepared_logged, fixture_tls, https_fetch_through_logged,
+    spawn_relay,
 };
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
@@ -303,6 +304,52 @@ fn a_chunked_upload_publishes_the_oracle_transaction_events() {
 #[test]
 fn an_empty_chunked_upload_publishes_the_oracle_transaction_events() {
     assert_case("seen-upload-chunked-00", include_bytes!("../data/wire/seen-upload-chunked-00.request"), include_str!("../data/netlog/seen-upload-chunked-00.netlog"));
+}
+
+#[test]
+fn a_cancelled_body_read_leaves_the_oracle_pending_read() {
+    let record = include_bytes!("../data/wire/seen-end-length-short-2.request");
+    let decoded = decode(record);
+    assert_eq!(decoded.end, 2, "{record:?}: the corpus case's server hangs");
+    let request = PreparedRequest::new(&request_info(&decoded)).expect("the oracle request builds");
+    let response = decoded.segments.concat();
+    let mut relay = spawn_relay(RelayMode::Replay { response, hold_open: true });
+    let log = NetLog::enabled();
+    let cancelled = fetch_prepared_cancelled(relay.address(), Arc::clone(relay.counter()), &request, &log);
+    relay.stop_and_join();
+    assert_eq!(cancelled.outcome, "canceled", "the fetch is torn down at the declared point");
+    assert_eq!(cancelled.body_seen, 5, "the first body chunk arrived before the cancellation");
+
+    let oracle = parse_capture(include_str!("../data/netlog/seen-end-length-short-2.netlog"));
+    let candidate = parse_capture(&log.render().join("\n"));
+    let comparison = compare(&oracle, &candidate, true);
+    report("seen-end-length-short-2", &comparison, oracle.len(), candidate.len());
+    assert_incomparable("seen-end-length-short-2", &comparison, &[]);
+    for required in [
+        "HTTP_TRANSACTION_SEND_REQUEST_HEADERS",
+        "HTTP_TRANSACTION_READ_RESPONSE_HEADERS",
+        "HTTP_TRANSACTION_READ_BODY",
+        "CONNECT_JOB",
+        "SOCKS_CONNECT_JOB_CONNECT",
+        "PROXY_RESOLUTION_SERVICE",
+    ] {
+        assert!(
+            comparison.matched.iter().any(|event| event.kind == required),
+            "the comparison reaches {required}"
+        );
+    }
+    let oracle_last = oracle.last().expect("the oracle cancellation leaves a read outstanding");
+    assert_eq!(
+        (oracle_last.kind.as_str(), oracle_last.phase.as_str()),
+        ("HTTP_TRANSACTION_READ_BODY", "PHASE_BEGIN"),
+        "the oracle cancels with a read outstanding"
+    );
+    let candidate_last = candidate.last().expect("the candidate cancellation leaves a read outstanding");
+    assert_eq!(
+        (candidate_last.kind.as_str(), candidate_last.phase.as_str()),
+        ("HTTP_TRANSACTION_READ_BODY", "PHASE_BEGIN"),
+        "the candidate cancels with a read outstanding"
+    );
 }
 
 const BROWSER_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
