@@ -14,6 +14,59 @@ const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Leng
 const CLIENT_KEY: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 const WITNESS_URL: &str = "https://verified.https.test/witness";
 
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let value = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(ALPHABET[((value >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((value >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { ALPHABET[((value >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { ALPHABET[(value & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[test]
+fn certificate_lookup_uses_the_verified_committed_page_chain() {
+    let origin = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = service.endpoint().local_addr();
+    let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+    let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    let other = create_page(&mut browser);
+    let mut other_page = Client::open(address, &format!("/devtools/page/{other}"));
+    let query = br#"{"id":1,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test/path"}}"#;
+    page.send_text(query);
+    assert_eq!(page.read_text(), r#"{"id":1,"result":{"tableNames":[]}}"#);
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    assert!(page.read_text().contains("\"isDownload\":false"));
+    completion(&service).outcome.expect("the document verifies");
+    page.send_text(query);
+    let leaf = base64(include_bytes!("../data/leaf.der"));
+    let root = base64(include_bytes!("../data/root.der"));
+    let expected = format!(r#"{{"id":1,"result":{{"tableNames":["{leaf}","{root}"]}}}}"#);
+    assert_eq!(page.read_text(), expected);
+    other_page.send_text(query);
+    assert_eq!(other_page.read_text(), r#"{"id":1,"result":{"tableNames":[]}}"#);
+    page.send_text(br#"{"id":3,"method":"Network.getCertificate","params":{"origin":"http://verified.https.test"}}"#);
+    assert_eq!(page.read_text(), r#"{"id":3,"result":{"tableNames":[]}}"#);
+    page.send_text(br#"{"id":3,"method":"Network.getCertificate","params":{"origin":"https://different.test"}}"#);
+    assert_eq!(page.read_text(), r#"{"id":3,"result":{"tableNames":[]}}"#);
+    browser.send_text(format!(r#"{{"id":4,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID).as_bytes());
+    let event = browser.read_text();
+    let session = event.split_once("\"sessionId\":\"").and_then(|(_, rest)| rest.split_once('"')).unwrap().0.to_owned();
+    assert!(browser.read_text().contains(&session));
+    browser.send_text(format!(r#"{{"id":1,"method":"Network.getCertificate","params":{{"origin":"https://verified.https.test"}},"sessionId":"{session}"}}"#).as_bytes());
+    assert_eq!(browser.read_text(), format!(r#"{{"id":1,"result":{{"tableNames":["{leaf}","{root}"]}},"sessionId":"{session}"}}"#));
+    other_page.close_and_expect_shutdown();
+    page.close_and_expect_shutdown();
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
 fn capture() -> Vec<String> {
     CAPTURE.lines().filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect()
 }
@@ -115,8 +168,9 @@ impl Client {
     }
 
     fn send_text(&mut self, payload: &[u8]) {
-        assert!(payload.len() <= 125, "a short test message");
-        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        let mut frame = vec![0x81];
+        if payload.len() <= 125 { frame.push(0x80 | payload.len() as u8); }
+        else { frame.push(0x80 | 126); frame.extend_from_slice(&u16::try_from(payload.len()).expect("a bounded test message").to_be_bytes()); }
         frame.extend_from_slice(&CLIENT_KEY);
         frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ CLIENT_KEY[index % 4]));
         self.stream.write_all(&frame).expect("the message is sent");
@@ -252,6 +306,8 @@ fn page_navigate_reports_a_real_certificate_failure() {
     let completion = completion(&service);
     assert!(matches!(completion.outcome, Err(FetchError::Http1(_))));
     assert_eq!(reply, format!(r#"{{"id":18,"result":{{"frameId":"{}","loaderId":"{}","errorText":"net::ERR_CERT_AUTHORITY_INVALID","isDownload":false}}}}"#, launch::PAGE_ID, completion.loader_id));
+    page.send_text(br#"{"id":19,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test"}}"#);
+    assert_eq!(page.read_text(), r#"{"id":19,"result":{"tableNames":[]}}"#);
     assert_discovered_url(&service, &mut browser, launch::PAGE_ID, "about:blank");
     browser.close_and_expect_shutdown();
     page.close_and_expect_shutdown();
@@ -366,6 +422,7 @@ fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
         assert_eq!(network.len(), 3, "{messages:?}");
         assert!(network[0].contains("Network.requestWillBeSent"));
         assert!(network[1].contains("Network.responseReceived"));
+        assert!(network[1].contains("\"certificateTransparencyCompliance\":\"not-compliant\""), "{}", network[1]);
         assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"canceled\":true"), "{messages:?}");
         assert_same_request(&network);
         assert!(service.take_completion(launch::PAGE_ID).is_none(), "the body is still pending");

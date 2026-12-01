@@ -44,6 +44,7 @@ pub(crate) struct ResponseHead {
     pub status: i32,
     pub is_attachment: bool,
     pub redirect: Option<(Vec<u8>, String)>,
+    pub verified_chain: Option<Vec<Vec<u8>>>,
 }
 
 impl ResponseHead {
@@ -61,6 +62,8 @@ pub struct Cdp {
     navigation: Option<NavigationEvents>,
     redirect_response: RefCell<Option<String>>,
     redirect_followed: std::cell::Cell<bool>,
+    verified_chain: RefCell<Option<Vec<Vec<u8>>>>,
+    certificate_transparency: Cell<Option<tls_client::CtCompliance>>,
 }
 
 impl Default for Cdp {
@@ -71,21 +74,24 @@ impl Default for Cdp {
 
 impl Cdp {
     pub fn enabled() -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None) }
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None) }
     }
 
     #[cfg(test)]
     pub(crate) fn with_response_head(response_head: smol::channel::Sender<ResponseHead>) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None) }
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false) }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false) }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None) }
     }
+
+    pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
+    pub(crate) fn set_certificate_transparency(&self, ct: Option<tls_client::CtCompliance>) { self.certificate_transparency.set(ct); }
 
     pub(crate) fn set_redirect_response(&self, response: Option<String>) { *self.redirect_response.borrow_mut() = response; }
     pub(crate) fn follow_redirect(&self) { self.redirect_followed.set(true); }
@@ -185,7 +191,12 @@ impl Cdp {
             let state = self.state.borrow();
             let request = state.request.as_ref().expect("a response follows its request");
             let timestamp = timestamp();
-            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}}}", string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol));
+            let security = self.certificate_transparency.get().map(|ct| match ct {
+                tls_client::CtCompliance::Complies => ",\"securityDetails\":{\"certificateTransparencyCompliance\":\"compliant\"}",
+                tls_client::CtCompliance::NotEnoughScts | tls_client::CtCompliance::NotDiverseScts => ",\"securityDetails\":{\"certificateTransparencyCompliance\":\"not-compliant\"}",
+                tls_client::CtCompliance::BuildNotTimely | tls_client::CtCompliance::DetailsNotAvailable => ",\"securityDetails\":{\"certificateTransparencyCompliance\":\"unknown\"}",
+            }).unwrap_or("");
+            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{security}}}", string(&request.url), string(status_text), header_object(headers), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
             else if status != 304 { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
         }
@@ -196,7 +207,7 @@ impl Cdp {
                 name.eq_ignore_ascii_case(b"content-disposition")
                     && value.split(|byte| *byte == b';').next().is_some_and(|kind| kind.trim_ascii().eq_ignore_ascii_case(b"attachment"))
             });
-            let response = ResponseHead { status, is_attachment, redirect };
+            let response = ResponseHead { status, is_attachment, redirect, verified_chain: self.verified_chain.borrow().clone() };
             if !following && self.navigation.is_some() && response.aborts_document() {
                 self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
             }

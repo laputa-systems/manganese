@@ -1529,6 +1529,10 @@ async fn https_request_through(
                         return Err(error);
                     }
                 };
+                match &dialed {
+                    Dialed::Http1(connected) => { cdp.set_verified_chain(connected.stream.verified_chain()); cdp.set_certificate_transparency(connected.stream.certificate_transparency()); }
+                    Dialed::Http2(stream) => { cdp.set_verified_chain(stream.verified_chain()); cdp.set_certificate_transparency(stream.certificate_transparency()); }
+                }
                 match dialed {
                     Dialed::Http1(_) if matches!(kind, HttpsRequest::Streamed(_)) => {
                         let error = FetchError::StreamedUpload(StreamingUploadFailure::Alpn);

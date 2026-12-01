@@ -8,6 +8,7 @@ use crate::json_parser::to_cbor;
 use crate::registry::Registry;
 use crate::registry::Target;
 use url_parser::Url;
+use base64::Engine as _;
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -147,6 +148,18 @@ fn with_params(call_id: i32, params: Option<&[u8]>, fields: &[Field], run: impl 
 
 fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity, current_target: Option<&str>) -> (Reply, bool) {
     let reply = match method {
+        "Network.getCertificate" if current_target.is_some() => with_params(call_id, params, &[Field { name: "origin", kind: FieldKind::String, optional: false }], |values| {
+            let requested = string_field(values, 0).and_then(|value| Url::parse(value).ok());
+            let target = current_target.and_then(|id| registry.get(id));
+            let chain = target.and_then(|target| {
+                let current = Url::parse(&target.url).ok()?;
+                let requested = requested.as_ref()?;
+                if current.scheme() != "https" || current.origin() != requested.origin() { return None; }
+                target.verified_chain.as_ref()
+            });
+            let entries = chain.into_iter().flatten().map(|cert| format!("\"{}\"", base64::engine::general_purpose::STANDARD.encode(cert))).collect::<Vec<_>>();
+            Ok(format!("{{\"tableNames\":[{}]}}", entries.join(",")))
+        }),
         "Network.enable" => {
             let reply = with_params(call_id, params, &[], |_| Ok("{}".to_owned()));
             let enabled = matches!(reply.body, Ok(_));
