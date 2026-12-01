@@ -115,8 +115,10 @@ impl Client {
     }
 
     fn send_text(&mut self, payload: &[u8]) {
-        assert!(payload.len() <= 125, "a short test message");
-        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        assert!(payload.len() <= u16::MAX as usize, "a bounded test message");
+        let mut frame = vec![0x81];
+        if payload.len() < 126 { frame.push(0x80 | payload.len() as u8); }
+        else { frame.push(0xfe); frame.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
         frame.extend_from_slice(&CLIENT_KEY);
         frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ CLIENT_KEY[index % 4]));
         self.stream.write_all(&frame).expect("the message is sent");
@@ -208,6 +210,29 @@ fn the_assembly_publishes_the_captured_network_events_to_an_enabled_page_session
 
     client.close_and_expect_shutdown();
     assert!(http_get(service.local_addr(), "/json/version").starts_with(b"HTTP/1.1 200 OK\r\n"), "the endpoint keeps serving");
+}
+
+#[test]
+fn auto_attached_session_navigates_through_the_real_service() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nauto";
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+        response: response.to_vec(), closing: Closing::CloseNotify,
+    })));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut browser = Client::open(service.endpoint().local_addr(), &format!("/devtools/browser/{}", launch::BROWSER_ID));
+    browser.send_text(br#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#);
+    let events: Vec<_> = (0..3).map(|_| browser.read_text()).collect();
+    let page = events.iter().find(|event| event.contains(&format!("\"targetId\":\"{}\"", launch::PAGE_ID))).unwrap();
+    let session = page.split_once("\"sessionId\":\"").unwrap().1.split('"').next().unwrap();
+    assert!(browser.read_text().contains("\"id\":1"));
+    browser.send_text(format!(r#"{{"id":2,"method":"Page.navigate","params":{{"url":"https://verified.https.test/witness"}},"sessionId":"{session}"}}"#).as_bytes());
+    let reply = browser.read_text();
+    assert!(reply.contains("\"id\":2") && reply.contains(session), "{reply}");
+    assert_eq!(completion(&service).outcome.unwrap().body, b"auto");
+    browser.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(relay.counter().active(), 0);
 }
 
 #[test]

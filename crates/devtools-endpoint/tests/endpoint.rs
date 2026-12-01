@@ -15,6 +15,87 @@ use devtools_endpoint::registry::SequenceIds;
 const FIXTURE: &[u8] = b"{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}";
 const EVENT: &str = r#"{"method":"Network.loadingFinished","params":{"requestId":"1","encodedDataLength":103}}"#;
 
+#[test]
+fn auto_attach_tracks_cross_connection_targets_and_preserves_explicit_sessions() {
+    let endpoint = endpoint();
+    let path = format!("/devtools/browser/{}", launch::BROWSER_ID);
+    let mut owner = websocket(&endpoint, &path, "");
+    let mut creator = websocket(&endpoint, &path, "");
+    let enable = r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"page"}]}}"#;
+    send_command(&mut owner, enable);
+    let initial = next_message(&mut owner);
+    assert!(initial.contains("Target.attachedToTarget"), "{initial}");
+    assert_eq!(field(&initial, "targetId"), launch::PAGE_ID);
+    assert_eq!(next_message(&mut owner), r#"{"id":1,"result":{}}"#);
+    send_command(&mut owner, enable);
+    assert_eq!(next_message(&mut owner), r#"{"id":1,"result":{}}"#);
+    send_command(&mut owner, &format!(r#"{{"id":2,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    let explicit = field(&next_message(&mut owner), "sessionId");
+    assert_eq!(field(&next_message(&mut owner), "sessionId"), explicit);
+    send_command(&mut creator, r#"{"id":3,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let target = field(&next_message(&mut creator), "targetId");
+    let created = next_message(&mut owner);
+    assert!(created.contains("Target.attachedToTarget"), "{created}");
+    assert_eq!(field(&created, "targetId"), target);
+    let auto = field(&created, "sessionId");
+    send_command(&mut owner, &format!(r#"{{"id":4,"method":"Target.getTargetInfo","sessionId":"{auto}"}}"#));
+    assert_eq!(field(&next_message(&mut owner), "targetId"), target);
+    send_command(&mut owner, &format!(r#"{{"id":10,"method":"Network.enable","sessionId":"{auto}"}}"#));
+    assert!(next_message(&mut owner).contains("\"id\":10"));
+    assert_eq!(endpoint.publish(&Session::Page(target.clone()), EVENT), 1);
+    let event = next_message(&mut owner);
+    assert!(event.contains("Network.loadingFinished"), "{event}");
+    assert_eq!(field(&event, "sessionId"), auto);
+    send_command(&mut creator, r#"{"id":8,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let closed_target = field(&next_message(&mut creator), "targetId");
+    let closed_session = field(&next_message(&mut owner), "sessionId");
+    send_command(&mut creator, &format!(r#"{{"id":9,"method":"Target.closeTarget","params":{{"targetId":"{closed_target}"}}}}"#));
+    assert!(next_message(&mut creator).contains("\"success\":true"));
+    let closed = next_message(&mut owner);
+    assert!(closed.contains("Inspector.detached"), "{closed}");
+    assert_eq!(field(&closed, "sessionId"), closed_session);
+    let detached = next_message(&mut owner);
+    assert!(detached.contains("Target.detachedFromTarget"), "{detached}");
+    assert_eq!(field(&detached, "sessionId"), closed_session);
+    send_command(&mut owner, r#"{"id":5,"method":"Target.setAutoAttach","params":{"autoAttach":false,"waitForDebuggerOnStart":false,"flatten":true}}"#);
+    let one = next_message(&mut owner);
+    let two = next_message(&mut owner);
+    assert!(one.contains("Target.detachedFromTarget") && two.contains("Target.detachedFromTarget"));
+    assert_eq!(next_message(&mut owner), r#"{"id":5,"result":{}}"#);
+    send_command(&mut owner, &format!(r#"{{"id":6,"method":"Target.getTargetInfo","sessionId":"{explicit}"}}"#));
+    assert_eq!(field(&next_message(&mut owner), "targetId"), launch::PAGE_ID);
+    send_command(&mut owner, &format!(r#"{{"id":7,"method":"Target.getTargetInfo","sessionId":"{auto}"}}"#));
+    assert!(next_message(&mut owner).contains("Session with given id not found"));
+}
+
+#[test]
+fn auto_attach_defaults_to_supported_targets_and_rejects_unimplemented_wait() {
+    let endpoint = endpoint();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    send_command(&mut browser, r#"{"id":1,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}}"#);
+    let events: Vec<_> = (0..3).map(|_| next_message(&mut browser)).collect();
+    assert!(events.iter().all(|event| event.contains("Target.attachedToTarget") && event.contains("\"waitingForDebugger\":false")));
+    assert_eq!(events.iter().filter(|event| event.contains("\"type\":\"page\"")).count(), 1);
+    assert_eq!(events.iter().filter(|event| event.contains("\"type\":\"browser_ui\"")).count(), 2);
+    assert_eq!(next_message(&mut browser), r#"{"id":1,"result":{}}"#);
+    send_command(&mut browser, r#"{"id":2,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}}"#);
+    assert!(next_message(&mut browser).contains("Waiting for debugger is not supported"));
+    send_command(&mut browser, r#"{"id":3,"method":"Target.setAutoAttach","params":{"autoAttach":true,"waitForDebuggerOnStart":false}}"#);
+    assert!(next_message(&mut browser).contains("Only flatten protocol is supported"));
+}
+
+#[test]
+fn unchanged_appliance_native_workload_reaches_the_next_unsupported_command() {
+    let endpoint = endpoint();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new("python3").arg("-B").arg(root.join("oracle/launch/contract/native.py"))
+        .env("PYTHONPATH", root.join("oracle/launch"))
+        .env("CDP_ENDPOINT", format!("http://{}", endpoint.local_addr())).output().unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Page.enable") && error.contains("wasn't found"), "{error}");
+}
+
 fn endpoint() -> Endpoint {
     let mut config = launch::config();
     config.protocol = ProtocolSource::Bytes(FIXTURE.to_vec());

@@ -285,6 +285,58 @@ pub(crate) fn discovery_request(message: &[u8]) -> Option<Result<(i32, Option<Di
 
 pub(crate) fn discovery_reply(id: i32) -> Vec<u8> { Reply { call_id: Some(id), body: Ok("{}".into()) }.serialize() }
 
+pub(crate) struct AutoAttachRequest {
+    pub id: i32,
+    pub enabled: bool,
+    pub flattened: bool,
+    pub filter: DiscoveryFilter,
+}
+
+pub(crate) fn auto_attach_request(message: &[u8]) -> Option<Result<AutoAttachRequest, Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Target.setAutoAttach" || !command.session_id().is_empty() { return None; }
+    let id = command.call_id()?;
+    let fields = [
+        Field { name: "autoAttach", kind: FieldKind::Bool, optional: false },
+        Field { name: "waitForDebuggerOnStart", kind: FieldKind::Bool, optional: false },
+        Field { name: "flatten", kind: FieldKind::Bool, optional: true },
+        Field { name: "filter", kind: FieldKind::Array, optional: true },
+    ];
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    if values[2] != Some(FieldValue::Bool(true)) {
+        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Only flatten protocol is supported with browser level auto-attach").serialize()));
+    }
+    if values[1] == Some(FieldValue::Bool(true)) {
+        return Some(Err(Reply::error(Some(id), -32000, "Waiting for debugger is not supported").serialize()));
+    }
+    let mut filter = Vec::new();
+    if let Some(FieldValue::Array(bytes)) = &values[3] {
+        let mut tokenizer = Tokenizer::new(bytes);
+        tokenizer.enter_envelope();
+        tokenizer.next();
+        while tokenizer.token() != Token::Stop {
+            if tokenizer.token() != Token::Envelope { return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize())); }
+            let fields = [
+                Field { name: "type", kind: FieldKind::String, optional: true },
+                Field { name: "exclude", kind: FieldKind::Bool, optional: true },
+            ];
+            let Ok(entry) = deserialize_params(Some(tokenizer.envelope()), &fields) else {
+                return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid parameters").serialize()));
+            };
+            filter.push((string_field(&entry, 0).map(str::to_owned), entry[1] == Some(FieldValue::Bool(true))));
+            tokenizer.next();
+        }
+    } else {
+        filter = vec![(Some("browser".into()), true), (Some("tab".into()), true), (None, false)];
+    }
+    Some(Ok(AutoAttachRequest { id, enabled: values[0] == Some(FieldValue::Bool(true)),
+        flattened: values[2] == Some(FieldValue::Bool(true)), filter: DiscoveryFilter(filter) }))
+}
+
 pub(crate) fn close_target(message: &[u8]) -> Option<String> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;

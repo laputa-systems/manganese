@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::collections::HashMap;
 
 use smol::channel::Receiver;
 
@@ -56,13 +55,6 @@ struct WebSocket {
     deflater: Option<Deflater>,
     sink: Option<Arc<SessionSink>>,
     wake: Option<Receiver<()>>,
-    attachments: HashMap<String, Attachment>,
-}
-
-struct Attachment {
-    target: String,
-    sink: Arc<SessionSink>,
-    flattened: bool,
 }
 
 enum Phase {
@@ -113,8 +105,8 @@ impl Connection {
     /// Writes every event queued for this connection, in publication order. A connection that fell
     /// further behind than `MAX_PENDING_EVENTS` is closed instead, because it is not reading them.
     pub fn deliver(&mut self) -> Outcome {
-        if let Phase::WebSocket(websocket) = &mut self.phase {
-            websocket.attachments.retain(|_, attachment| attachment.sink.is_active());
+        if let Phase::WebSocket(websocket) = &mut self.phase && let Some(root) = &websocket.sink {
+            root.attachments.lock().expect("attachment registry is not poisoned").retain(|_, attachment| attachment.sink.is_active());
         }
         let (events, overflowed) = match &self.phase {
             Phase::WebSocket(websocket) if !self.closed => match &websocket.sink {
@@ -159,8 +151,10 @@ impl Connection {
         self.closed = true;
         self.tasks.clear();
         if let Phase::WebSocket(websocket) = &mut self.phase {
-            websocket.attachments.clear();
-            if let Some(sink) = websocket.sink.take() { sink.detach(); }
+            if let Some(sink) = websocket.sink.take() {
+                sink.attachments.lock().expect("attachment registry is not poisoned").clear();
+                sink.detach();
+            }
         }
     }
 
@@ -294,11 +288,16 @@ impl Connection {
                 if websocket.closed {
                     return;
                 }
-                websocket.attachments.retain(|_, attachment| attachment.sink.is_active());
                 if let (Some(session), Some(root)) = (&websocket.session, &websocket.sink) {
+                    root.attachments.lock().expect("attachment registry is not poisoned").retain(|_, attachment| attachment.sink.is_active());
                     let mut before = root.take_pending();
                     let mut reply = Vec::new();
-                    if *session == Session::Browser && let Some(request) = crate::cdp::discovery_request(&message) {
+                    if *session == Session::Browser && let Some(request) = crate::cdp::auto_attach_request(&message) {
+                        match request {
+                            Ok(request) => { let id = request.id; handler.set_auto_attach(root, request); reply = crate::cdp::discovery_reply(id); }
+                            Err(error) => reply = error,
+                        }
+                    } else if *session == Session::Browser && let Some(request) = crate::cdp::discovery_request(&message) {
                         match request {
                             Ok((id, filter)) => { handler.set_discovery(root, filter); reply = crate::cdp::discovery_reply(id); }
                             Err(error) => reply = error,
@@ -317,7 +316,7 @@ impl Connection {
                                         event.push_str(",\"waitingForDebugger\":false}}");
                                         before.push(event.into_bytes());
                                         reply = crate::cdp::attachment_reply(id, Some(&session_id));
-                                        websocket.attachments.insert(session_id, Attachment { target, sink, flattened });
+                                        handler.store_attachment(root, session_id, target, sink, flattened, false);
                                     }
                                     None => reply = crate::cdp::attachment_error(id, "No target with given id found"),
                                 }
@@ -327,13 +326,14 @@ impl Connection {
                                 let (session_id, conflict) = if let Some(session) = session {
                                     (session, false)
                                 } else {
-                                    let mut matches = websocket.attachments.iter().filter(|(_, attachment)| Some(&attachment.target) == target.as_ref() && attachment.sink.is_active());
+                                    let attachments = root.attachments.lock().expect("attachment registry is not poisoned");
+                                    let mut matches = attachments.iter().filter(|(_, attachment)| Some(&attachment.target) == target.as_ref() && attachment.sink.is_active());
                                     let found = matches.next().map(|(id, _)| id.clone()).unwrap_or_default();
                                     (found, matches.next().is_some())
                                 };
                                 if conflict {
                                     reply = crate::cdp::attachment_conflict(id);
-                                } else if let Some(attachment) = websocket.attachments.remove(&session_id).filter(|attachment| attachment.sink.is_active()) {
+                                } else if let Some(attachment) = root.attachments.lock().expect("attachment registry is not poisoned").remove(&session_id).filter(|attachment| attachment.sink.is_active()) {
                                     attachment.sink.detach();
                                     before.extend(root.take_pending());
                                     let mut event = String::from("{\"method\":\"Target.detachedFromTarget\",\"params\":{\"sessionId\":");
@@ -349,7 +349,8 @@ impl Connection {
                             }
                         }
                     } else if let Some(session_id) = crate::cdp::session_id(&message) {
-                        if let Some(attachment) = websocket.attachments.get(&session_id).filter(|attachment| attachment.flattened && attachment.sink.is_active()) {
+                        let attachment = root.attachments.lock().expect("attachment registry is not poisoned").get(&session_id).filter(|attachment| attachment.flattened && attachment.sink.is_active()).cloned();
+                        if let Some(attachment) = attachment {
                             let page = Session::Page(attachment.target.clone());
                             let answer = handler.handle_navigation(&page, &attachment.sink, &message)
                                 .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true));
