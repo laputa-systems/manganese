@@ -902,7 +902,9 @@ fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
 
     match (error.kind(), error.reason()) {
         (h2_client::ErrorKind::StreamReset, Some(H2_REFUSED_STREAM)) => Some(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM),
-        (h2_client::ErrorKind::StreamReset, Some(_)) => Some(crate::cdp::ERR_HTTP2_PROTOCOL_ERROR),
+        (h2_client::ErrorKind::StreamReset | h2_client::ErrorKind::Protocol | h2_client::ErrorKind::GoAway, Some(_)) => {
+            Some(crate::cdp::ERR_HTTP2_PROTOCOL_ERROR)
+        }
         _ => None,
     }
 }
@@ -1375,6 +1377,8 @@ async fn complete_h2_response(
     while let Some(chunk) = response.next_chunk().await {
         match chunk {
             Ok(chunk) => body.extend_from_slice(&chunk),
+            Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
+                && error.reason() == Some(H2_NO_ERROR) => break,
             Err(error) => {
                 let error = FetchError::Http2(error);
                 cdp.loading_failed(&fetch_error_text(&error), false);

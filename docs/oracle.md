@@ -256,13 +256,17 @@ browser's idle connection with an H2 PING, calls `Browser.close`, and checks for
 RST_STREAM or GOAWAY. The assembly's one-shot fetch closes its idle connection the same way
 when the fetch ends.
 
-The HTTPS POST entry point sends a fixed-length body over the protocol selected by ALPN.
-`make https-h2-upload` submits a normal-cache HTML form through the frozen browser. It captures
-the request DATA bytes and verifies that END_STREAM is on DATA. The assembly replays those bytes
-through verified TLS and checks the method, path, content headers, origin bytes, and request
-completion. A controlled H2 peer separately withholds stream and connection capacity until it sends
-WINDOW_UPDATE, then checks the complete uploaded payload and its final DATA frame. Streaming
-uploads and the rest of the form navigation header profile remain open.
+The HTTPS POST entry point sends a fixed-length form body over the protocol selected by ALPN.
+`make https-h2-upload` submits a form from the frozen browser's opaque initial document. It records
+the ordered HTTP/1 request head in NetLog and captures the first HTTP/2 HEADERS frame and DATA.
+The assembly matches both request heads and sends the captured body through verified TLS.
+A controlled peer separately withholds H2 stream and connection capacity until it sends
+WINDOW_UPDATE, then checks the full payload and END_STREAM on DATA.
+
+`make https-h2-stream-upload` pins the frozen browser's lengthless streaming POST.
+The verified H2 assembly sends the body as flow control permits and ends the request on DATA.
+The reader is consumed once. When the tunnel negotiates no ALPN, the assembly reports
+`ERR_ALPN_NEGOTIATION_FAILED` before it reads the body.
 
 `make https-h2-errors` pins terminal failures through verified TLS. RST_STREAM(CANCEL),
 RST_STREAM(NO_ERROR) and GOAWAY(PROTOCOL_ERROR, last stream 0) before response headers each
@@ -270,6 +274,13 @@ report `ERR_HTTP2_PROTOCOL_ERROR`.
 Early transport EOF reports `ERR_CONNECTION_CLOSED`. The assembly asserts both numeric
 errors and their terminal CDP events. Smolith preserves the distinction between peer EOF and
 an actual socket write failure.
+
+`make https-h2-body-errors` supplies DATA and waits for the frozen browser to publish the H2
+response before sending the terminal frame. A peer NO_ERROR reset ends the body successfully.
+CANCEL and REFUSED_STREAM report a failure after the response with no retry. Invalid DATA padding
+produces a local protocol error. In the browser profile, H2 DATA and END_STREAM determine the
+body length even when Content-Length differs. The assembly replays all six responses and checks
+the terminal CDP event and the body bytes and transfer sizes of successful cases.
 
 `make https-h2-refused` checks a bodyless navigation refused two or three times. Chromium
 reopens streams 3 and 5 after stream 1 on the same verified TLS tunnel. Two refusals can
@@ -292,7 +303,7 @@ GOAWAY after the peer accepts a stream remains a separate case.
 `make https-h2-upload-replay` verifies the same buffered POST bytes across REFUSED_STREAM,
 GOAWAY(NO_ERROR) and HTTP_1_1_REQUIRED recovery. The peer records each complete body before
 rejecting its HTTP/2 stream. An EOF after the upload reports `ERR_CONNECTION_CLOSED` on the
-original connection in both the browser and assembly. Streaming request bodies remain open.
+original connection in both the browser and assembly.
 
 `make https-h2-transfer` captures the frozen browser's terminal CDP `encodedDataLength` and the
 response frames that produced it. Chromium counts the final frame of each header block and the

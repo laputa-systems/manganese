@@ -5,14 +5,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import fixture
+from h2_goaway import BODY, HEAD
 from h2_navigation import PREFACE, first_headers
 from netlog import NETLOG, OUT, component
 
 
-def main():
+def main() -> None:
     cases, policy, trust, moment = fixture.sample()
     cases[0]['path'] = '/witness'
     cases[0]['post_value'] = 'manganese h2+proof'
+    cases[0]['h2_response'] = [(1, 4, HEAD.hex()), (0, 1, BODY.hex())]
     result = fixture.run(cases, policy, trust, label='https-h2-upload', pinned_time=moment,
                          http2_cases=('verified',), capture_network=True, bypass_cache=False)
     observed = json.loads(result['output'])
@@ -22,7 +24,8 @@ def main():
     ]
     comparison = result['evidence']['comparisons'][0]
     wire = bytes.fromhex(observed['http2']['verified'])
-    if not wire.startswith(PREFACE) or methods != ['POST'] or comparison['browser'].get('error') != 'OK':
+    if (not wire.startswith(PREFACE) or methods != ['POST'] or comparison['browser'].get('error') != 'OK'
+            or len(comparison['socks_connect']) != 1):
         raise SystemExit(f'unexpected POST result: {comparison}, methods={methods}')
     frames = wire[len(PREFACE):]
     request_flags, data_frames = None, []
@@ -56,7 +59,7 @@ def main():
                 if event['source']['id'] in members and event['type'] == 'HTTP_TRANSACTION_SEND_REQUEST_HEADERS']
     if len(requests) != 1 or requests[0]['line'] != 'POST /witness HTTP/1.1\r\n':
         raise SystemExit(f'unexpected H1 request headers: {requests}')
-    head = requests[0]['line'] + '\r\n'.join(requests[0]['headers']) + '\r\n\r\n'
+    head = '\n'.join([requests[0]['line'].removesuffix('\r\n'), *requests[0]['headers']]) + '\n'
     outputs = {
         'browser-h2-post.body': body,
         'browser-h2-post.headers': (first_headers(wire).hex() + '\n').encode('ascii'),

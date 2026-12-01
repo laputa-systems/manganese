@@ -36,6 +36,7 @@ H2_RESET_REASONS = {'cancel': 8, 'http1_required': 13, 'rst_no_error': 0}
 H2_GOAWAY_REASONS = {'goaway': 0, 'goaway_protocol': 1, 'goaway_http1_required': 13}
 FORCED = {case['name']: [] for case in CONFIG['cases']}
 NETWORK = {}
+H2_RESPONSE_SEEN = {case['name']: threading.Event() for case in CONFIG['cases'] if case['h2_after_headers']}
 LOCK = threading.Lock()
 
 
@@ -349,6 +350,13 @@ def h2_exchange(channel, case):
                           for kind, flags, payload in case['h2_response']]
             for frame in frames:
                 channel.send(frame)
+            if after_headers := case['h2_after_headers']:
+                if not H2_RESPONSE_SEEN[name].wait(5):
+                    raise TimeoutError('the browser did not publish the H2 response headers')
+                for kind, flags, payload in after_headers:
+                    frame = h2_frame(kind, flags, stream, bytes.fromhex(payload))
+                    channel.send(frame)
+                    frames.append(frame)
             with LOCK:
                 H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
             offset = request_end
@@ -532,7 +540,7 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None):
+def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None, response_seen: threading.Event | None = None):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
     if stream_chunks is not None:
@@ -590,6 +598,8 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
         if navigation:
             requests.add(request_id)
         elif request_id in requests and method == 'Network.responseReceived':
+            if response_seen is not None:
+                response_seen.set()
             details = params['response'].get('securityDetails', {})
             results['ct'] = details.get('certificateTransparencyCompliance')
             results['security'] = {name: details.get(name) for name in ('protocol', 'cipher', 'keyExchange')}
@@ -630,7 +640,8 @@ try:
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(
             client, page, f"https://{case['host']}{case['path']}", events,
-            post_value=case['post_value'], stream_chunks=case['stream_chunks'])}
+            post_value=case['post_value'], stream_chunks=case['stream_chunks'],
+            response_seen=H2_RESPONSE_SEEN.get(case['name']))}
         if events is not None:
             NETWORK[case['name']] = events
         if CONFIG['observe_idle_shutdown']:

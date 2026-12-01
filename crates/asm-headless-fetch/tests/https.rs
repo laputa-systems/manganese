@@ -236,7 +236,7 @@ fn a_verified_http1_post_sends_the_same_fixed_length_body() {
         let request = relay.observations().request.lock().expect("request lock");
         let (headers, uploaded) = request.split_once("\r\n\r\n").expect("the origin read the request");
         if body == include_bytes!("../data/wire/browser-h2-post.body") {
-            let oracle = include_str!("../data/wire/browser-h1-post.headers");
+            let oracle = format!("{}\r\n\r\n", include_str!("../data/wire/browser-h1-post.headers").lines().collect::<Vec<_>>().join("\r\n"));
             assert_eq!(format!("{headers}\r\n\r\n"), oracle, "the form request head");
         }
         assert!(headers.starts_with("POST /witness HTTP/1.1\r\n"));

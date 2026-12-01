@@ -135,6 +135,58 @@ fn a_peer_h2_cancel_publishes_a_protocol_error() {
 }
 
 #[test]
+fn accepted_h2_responses_finish_or_fail_as_in_the_frozen_browser() {
+    let capture = include_str!("../data/cdp/browser-h2-body-errors.txt");
+    let partial = br#"<link rel="icon" href="data:,">"#;
+    for record in capture.lines() {
+        let [name, result, body_size, encoded_size, wire]: [&str; 5] =
+            record.split('|').collect::<Vec<_>>().try_into().expect("five captured fields");
+        let frames = wire.as_bytes().chunks(2).map(|pair| {
+            let pair = std::str::from_utf8(pair).expect("an ASCII hex pair");
+            u8::from_str_radix(pair, 16).expect("a frame byte")
+        }).collect();
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let cdp = Cdp::enabled();
+        let fetched = https_navigate_through_traced(
+            relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &fixture_tls(), &NetLog::disabled(), &cdp,
+        );
+        relay.stop_and_join();
+
+        assert_eq!(fetched.negotiated, Some(Some(tls_client::NextProto::Http2)), "{name}");
+        let terminal = if result == "OK" {
+            let mut expected = partial.to_vec();
+            if name == "long-body" {
+                expected.extend_from_slice(b"++");
+            }
+            assert_eq!(expected.len(), body_size.parse::<usize>().expect("a byte count"));
+            assert_eq!(fetched.outcome.unwrap_or_else(|error| panic!("{name}: {error}")), expected, "{name}");
+            format!(r#"{{"kind":"Network.loadingFinished","method":"GET","url":"{HTTPS_URL}","type":"Document","encodedDataLength":{encoded_size}}}"#)
+        } else {
+            let error = fetched.outcome.expect_err("the accepted response fails while reading its body");
+            let code = match result {
+                "net::ERR_HTTP2_PROTOCOL_ERROR" => -337,
+                "net::ERR_HTTP2_SERVER_REFUSED_STREAM" => -351,
+                _ => panic!("{name}: unrecognized capture result {result}"),
+            };
+            assert_eq!(error.net_error(), Some(code), "{name}: {error:?}");
+            format!(r#"{{"kind":"Network.loadingFailed","method":"GET","url":"{HTTPS_URL}","type":"Document","errorText":"{result}","canceled":false}}"#)
+        };
+        assert_eq!(
+            cdp.render(),
+            [
+                format!(r#"{{"kind":"Network.requestWillBeSent","method":"GET","url":"{HTTPS_URL}","type":"Document"}}"#),
+                format!(r#"{{"kind":"Network.responseReceived","method":"GET","url":"{HTTPS_URL}","type":"Document","status":200,"mimeType":"text/html","protocol":"h2","fromDiskCache":false}}"#),
+                terminal,
+            ],
+            "{name}",
+        );
+        assert_eq!(relay.counter().active(), 0, "{name}");
+    }
+}
+
+#[test]
 fn h2_no_error_reset_before_headers_publishes_a_protocol_error() {
     assert_h2_loading_failed(
         OriginScript::H2Reset { code: h2::Reason::NO_ERROR.into() },

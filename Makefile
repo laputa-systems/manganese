@@ -366,6 +366,10 @@ https-h2-idle:
 https-h2-errors:
 	python3 -B oracle/harness/https/h2_errors.py
 
+.PHONY: https-h2-body-errors
+https-h2-body-errors:
+	python3 -B oracle/harness/https/h2_body_errors.py
+
 .PHONY: https-h2-transfer
 https-h2-transfer:
 	python3 -B oracle/harness/https/h2_transfer.py
