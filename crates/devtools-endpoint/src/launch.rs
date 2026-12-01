@@ -14,6 +14,8 @@ pub const PAGE_ID: &str = "00000000000000000000000000000001";
 pub const OMNIBOX_ID: &str = "00000000000000000000000000000002";
 pub const OMNIBOX_AIM_ID: &str = "00000000000000000000000000000003";
 pub const PROTOCOL_ENV: &str = "MANGANESE_PROTOCOL_JSON";
+/// The user agent of the frozen Linux x86-64 headless browser.
+pub const HEADLESS_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36";
 
 const REVISION: &str = "@a21ce95c24ce3964416f09ae1862f53f319eb4d0";
 
@@ -22,7 +24,7 @@ pub fn identity() -> Identity {
         protocol_version: "1.3".into(),
         product: "Chrome/156.0.8078.79".into(),
         revision: REVISION.into(),
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/156.0.0.0 Safari/537.36".into(),
+        user_agent: HEADLESS_USER_AGENT.into(),
         js_version: "15.6.75.27".into(),
     }
 }

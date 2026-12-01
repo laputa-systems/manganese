@@ -42,7 +42,6 @@ mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
-const USER_AGENT: &[u8] = b"manganese-assembly-witness/1";
 const FULL_BODY_LEN: usize = 64;
 const PARTIAL_BODY: &[u8] = b"partial-body";
 const MAX_RETAINED_CONNECTIONS: usize = 8;
@@ -617,15 +616,43 @@ async fn dial(egress: &SocksConnector<TrackedRelay>, destination: Destination) -
 }
 
 pub(crate) fn make_request(url: &str) -> PreparedRequest {
+    const NAVIGATION_ACCEPT: &[u8] = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+    const CLIENT_HINTS: &[(&[u8], &[u8])] = &[
+        (b"sec-ch-ua", br#""Not:A-Brand";v="8", "Chromium";v="156""#),
+        (b"sec-ch-ua-mobile", b"?0"),
+        (b"sec-ch-ua-platform", br#""Linux""#),
+    ];
+    const FETCH_METADATA: &[(&[u8], &[u8])] = &[
+        (b"Sec-Fetch-Site", b"none"),
+        (b"Sec-Fetch-Mode", b"navigate"),
+        (b"Sec-Fetch-User", b"?1"),
+        (b"Sec-Fetch-Dest", b"document"),
+    ];
+
+    let url = RequestUrl::parse(url).expect("a canonical request URL");
+    let user_agent = devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes();
+    let trustworthy = url.is_cryptographic() || url.is_localhost();
+    let mut headers = Vec::<(&[u8], &[u8])>::new();
+    if trustworthy {
+        headers.extend_from_slice(CLIENT_HINTS);
+    }
+    headers.extend_from_slice(&[
+        (b"Upgrade-Insecure-Requests", b"1"),
+        (b"User-Agent", user_agent),
+        (b"Accept", NAVIGATION_ACCEPT),
+    ]);
+    if trustworthy {
+        headers.extend_from_slice(FETCH_METADATA);
+    }
     let info = RequestInfo {
-        url: RequestUrl::parse(url).expect("a canonical request URL"),
+        url,
         method: b"GET".to_vec(),
         cache_load: CacheLoad::Normal,
         upload: UploadBody::None,
-        caller_headers: Vec::new(),
+        caller_headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
         referrer: None,
-        user_agent: USER_AGENT.to_vec(),
-        accept_language: Vec::new(),
+        user_agent: user_agent.to_vec(),
+        accept_language: b"en-US,en;q=0.9".to_vec(),
         cookie_line: Vec::new(),
     };
     PreparedRequest::new(&info).expect("the request builds")

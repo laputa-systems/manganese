@@ -164,8 +164,8 @@ request HEADERS frame with the http2 oracle's: the flags and priority payload ag
 `ext::Priority` hook writes it into the RFC 7540 section 6.3 payload. The engine writes pseudo-headers
 as `:method, :authority, :scheme, :path`, keeps a header string literal unless Huffman is strictly
 shorter, and the whole encoded block now matches the oracle byte for byte; `h2::decode_headers`
-decodes a block for the ordered comparison. The assembly still sends only `user-agent` and `accept`;
-the browser navigation's default header set is the remaining difference.
+decodes a block for the ordered comparison. The HTTP/2 source witness still uses only
+`user-agent` and `accept`. Frozen-browser HTTP/2 navigation headers remain open.
 
 The NetLog cases (`tests/netlog.rs`) compare the assembled lifecycle with a normalized `net::NetLog`
 capture. The http1 and http2 source harnesses attach a thread-safe observer and render each event as
@@ -176,11 +176,12 @@ emitted event and parameter in order (25 to 33 emitted of 51 to 71 oracle events
 are the job, pool, resolver and cookie-store layers the assembly does not instantiate). The H2 proxy,
 connect and TLS events are named as not comparable because the oracle's scripted socket has no
 transport or TLS layer. Two frozen-browser navigations, plain HTTP and verified HTTPS, match 26 and
-31 emitted events by type, phase, source and order; their parameters are not compared because the
-browser navigates with its own header set. Timings, private source ids and address ports are
-normalized away. The H2 `SEND_HEADERS` header list now matches the oracle for the pinned witness;
-the frozen-browser navigations still compare only type, phase, source and order because the browser
-sends its default header set. The cancellation capture runs the hanging `seen-end-length-short-2`
+31 emitted events by type, phase, source and order. The relay also captures each HTTP/1 request.
+Its request line and ordered headers match the frozen navigation after removing the two
+cache-bypass headers introduced by the capture's `Network.setCacheDisabled`. The assembly sends
+the normal-cache, top-level navigation profile. Timings, private source ids and address ports are
+normalized away. The H2 `SEND_HEADERS` header list matches the oracle for the pinned source
+witness. The cancellation capture runs the hanging `seen-end-length-short-2`
 record with the harness's `--cancel=body`, which destroys the transaction with the next body read
 outstanding; the assembly tears its fetch down at the same point, so the compared sequence ends with
 the same pending `READ_BODY` event. The frozen HTTPS failure captures cover a relay that rejects
