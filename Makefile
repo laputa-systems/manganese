@@ -342,6 +342,10 @@ https-fixture-witness:
 https-netlog:
 	python3 -B oracle/harness/https/netlog.py
 
+.PHONY: https-network
+https-network:
+	python3 -B oracle/harness/https/network.py
+
 .PHONY: jpeg-decode-harness
 jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode
