@@ -1,5 +1,5 @@
 use asm_headless_fetch::{
-    Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_cancelled, fetch_prepared_logged, fixture_tls,
+    Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_cancelled, fetch_prepared_logged, fetch_through_traced, fixture_tls,
     https_fetch_through_logged, https_fetch_through_traced, spawn_relay,
 };
 use http1::client::PreparedRequest;
@@ -355,27 +355,33 @@ fn a_cancelled_body_read_leaves_the_oracle_pending_read() {
 
 const BROWSER_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello";
 
+fn browser_navigation_request(oracle: &[Event]) -> Vec<u8> {
+    let sent = oracle.iter().find(|event| event.kind == "HTTP_TRANSACTION_SEND_REQUEST_HEADERS").expect("the browser sends its request");
+    let mut request = sent.params["line"].as_bytes().to_vec();
+    for index in 0.. {
+        let Some(header) = sent.params.get(&format!("headers.{index}")) else { break };
+        if header == "Pragma: no-cache" || header == "Cache-Control: no-cache" {
+            continue;
+        }
+        request.extend_from_slice(header.as_bytes());
+        request.extend_from_slice(b"\r\n");
+    }
+    request.extend_from_slice(b"\r\n");
+    request
+}
+
 #[test]
 fn the_frozen_browser_navigation_publishes_the_same_lifecycle() {
-    let request = PreparedRequest::new(&RequestInfo {
-        url: RequestUrl::parse("http://c01.http1.test/").expect("the anchor's navigation URL"),
-        method: b"GET".to_vec(),
-        cache_load: CacheLoad::Normal,
-        upload: UploadBody::None,
-        caller_headers: Vec::new(),
-        referrer: None,
-        user_agent: b"manganese-assembly-witness/1".to_vec(),
-        accept_language: Vec::new(),
-        cookie_line: Vec::new(),
-    })
-    .expect("the navigation request builds");
     let mut relay = spawn_relay(RelayMode::Replay { response: BROWSER_RESPONSE.to_vec(), hold_open: true });
     let log = NetLog::enabled();
-    let fetched = fetch_prepared_logged(relay.address(), Arc::clone(relay.counter()), &request, &log).expect("the assembled fetch completes");
+    let fetched = fetch_through_traced(
+        relay.address(), Arc::clone(relay.counter()), "http://c01.http1.test/", &log, &Cdp::disabled(),
+    ).expect("the assembled fetch completes");
     relay.stop_and_join();
     assert_eq!(fetched.body, b"hello".to_vec());
 
     let oracle = parse_capture(include_str!("../data/netlog/browser-http1.netlog"));
+    assert_eq!(*relay.observations().request_bytes.lock().unwrap(), browser_navigation_request(&oracle));
     let candidate = parse_capture(&log.render().join("\n"));
     let comparison = compare(&oracle, &candidate, false);
     report("browser-http1", &comparison, oracle.len(), candidate.len());
@@ -418,6 +424,7 @@ fn the_frozen_browser_https_navigation_publishes_the_same_tls_lifecycle() {
     assert_eq!(fetched.outcome.expect("the assembled HTTPS fetch completes"), b"<!doctype html>ok!!!".to_vec());
 
     let oracle = parse_capture(include_str!("../data/netlog/browser-https.netlog"));
+    assert_eq!(relay.observations().request.lock().unwrap().as_bytes(), browser_navigation_request(&oracle));
     let candidate = parse_capture(&log.render().join("\n"));
     let comparison = compare(&oracle, &candidate, false);
     report("browser-https", &comparison, oracle.len(), candidate.len());

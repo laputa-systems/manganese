@@ -25,7 +25,7 @@ use crate::netlog::{NetLog, SourceType};
 use crate::cdp::Cdp;
 use tls_client::{BrowserTls, CertificatePolicy, NextProto, TlsFailure, TlsStream, TrustEntry, TrustKind};
 
-use crate::{ConnectionCounter, RelayObservations, RetainedConnections, TestLiveness, TrackedRelay, TrackedStream, USER_AGENT, egress, make_request, spawn_relay, RelayMode, OBSERVATION_TIMEOUT, RELAY_POLL_INTERVAL, TRIGGER_ELAPSED};
+use crate::{ConnectionCounter, RelayObservations, RetainedConnections, TestLiveness, TrackedRelay, TrackedStream, egress, make_request, spawn_relay, RelayMode, OBSERVATION_TIMEOUT, RELAY_POLL_INTERVAL, TRIGGER_ELAPSED};
 
 pub const HTTPS_URL: &str = "https://verified.https.test/witness";
 pub const ROOT: &[u8] = include_bytes!("../data/root.der");
@@ -797,7 +797,7 @@ fn h2_request(spec: &str) -> http::Request<()> {
         .method("GET")
         .version(http::Version::HTTP_2)
         .uri(target)
-        .header("user-agent", USER_AGENT)
+        .header("user-agent", "manganese-assembly-witness/1")
         .header("accept", "*/*")
         .body(())
         .expect("a valid HTTP/2 request")
