@@ -63,6 +63,7 @@ pub enum Route {
 
 /// How many events one connection may fall behind before it is closed for not reading them.
 const MAX_PENDING_EVENTS: usize = 1024;
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
 /// The events one open WebSocket connection has not written yet. Publishing appends here and wakes
 /// the connection, which drains the queue in publication order.
@@ -94,24 +95,19 @@ struct AutoSubscription {
 }
 
 struct SessionQueue {
-    overflowed: AtomicBool,
-    pending: Mutex<VecDeque<Vec<u8>>>,
+    pending: Mutex<PendingEvents>,
     wake: Sender<()>,
+}
+
+struct PendingEvents {
+    events: VecDeque<Vec<u8>>,
+    bytes: usize,
+    overflowed: bool,
 }
 
 impl SessionSink {
     pub(crate) fn push(&self, event: &[u8]) -> bool {
-        let event = match &self.session_id {
-            Some(id) => crate::cdp::scoped(event, id),
-            None => event.to_vec(),
-        };
-        let mut pending = self.queue.pending.lock().expect("no code panics while holding a session queue");
-        if !self.active.load(Ordering::SeqCst) { return false; }
-        let accepted = pending.len() < MAX_PENDING_EVENTS;
-        if accepted { pending.push_back(event); }
-        drop(pending);
-        self.queue.wake(accepted);
-        accepted
+        self.queue.push_event(event, self.session_id.as_deref(), Some(&self.active))
     }
 
     pub(crate) fn detach(&self) -> bool {
@@ -134,11 +130,13 @@ impl SessionSink {
     }
 
     pub(crate) fn take_pending(&self) -> Vec<Vec<u8>> {
-        self.queue.pending.lock().expect("no code panics while holding a session queue").drain(..).collect()
+        let mut pending = self.queue.pending.lock().expect("no code panics while holding a session queue");
+        pending.bytes = 0;
+        pending.events.drain(..).collect()
     }
 
     pub(crate) fn has_overflowed(&self) -> bool {
-        self.queue.overflowed.load(Ordering::SeqCst)
+        self.queue.pending.lock().expect("no code panics while holding a session queue").overflowed
     }
 
     pub(crate) fn enable_network(&self) {
@@ -152,21 +150,25 @@ impl Drop for SessionSink {
 
 impl SessionQueue {
     fn push(&self, event: &[u8]) -> bool {
-        let accepted = {
-            let mut pending = self.pending.lock().expect("no code panics while holding a session queue");
-            let accepted = pending.len() < MAX_PENDING_EVENTS;
-            if accepted {
-                pending.push_back(event.to_vec());
-            }
-            accepted
-        };
-        self.wake(accepted);
-        accepted
+        self.push_event(event, None, None)
     }
 
-    fn wake(&self, accepted: bool) {
-        if !accepted { self.overflowed.store(true, Ordering::SeqCst); }
+    fn push_event(&self, event: &[u8], session: Option<&str>, active: Option<&AtomicBool>) -> bool {
+        let size = session.map_or(event.len(), |id| crate::cdp::scoped_len(event, id));
+        let mut pending = self.pending.lock().expect("no code panics while holding a session queue");
+        if active.is_some_and(|active| !active.load(Ordering::SeqCst)) { return false; }
+        let accepted = !pending.overflowed && pending.events.len() < MAX_PENDING_EVENTS
+            && size <= MAX_PENDING_BYTES.saturating_sub(pending.bytes);
+        if accepted {
+            let event = session.map_or_else(|| event.to_vec(), |id| crate::cdp::scoped(event, id));
+            pending.bytes += event.len();
+            pending.events.push_back(event);
+        } else {
+            pending.overflowed = true;
+        }
+        drop(pending);
         let _ = self.wake.try_send(());
+        accepted
     }
 
 }
@@ -226,10 +228,12 @@ impl Handler {
             session_id: None,
             attachment_count: None,
             attachment_target: None,
-            queue: Arc::new(SessionQueue { overflowed: AtomicBool::new(false), pending: Mutex::new(VecDeque::new()), wake }),
+            queue: Arc::new(SessionQueue { pending: Mutex::new(PendingEvents { events: VecDeque::new(), bytes: 0, overflowed: false }), wake }),
             attachments: Mutex::new(HashMap::new()),
         });
-        self.sessions.lock().expect("no code panics while holding the session registry").push((session, Arc::downgrade(&sink)));
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        sessions.push((session, Arc::downgrade(&sink)));
         (sink, waking)
     }
 
@@ -747,6 +751,19 @@ mod tests {
             assert_eq!(handler.publish(&page, "{}"), 1);
         }
         assert_eq!(handler.publish(&page, "{}"), 0, "a full queue accepts no more events");
+        assert!(sink.has_overflowed());
+    }
+
+    #[test]
+    fn pending_events_have_a_byte_budget_and_release_it_when_drained() {
+        let handler = handler();
+        let (sink, _wake) = handler.open_session(Session::Page("T1".into()));
+        let legal = vec![b'x'; 32 * 1024 * 1024];
+        assert!(sink.push(&legal));
+        assert_eq!(sink.take_pending(), vec![legal.clone()]);
+        assert!(sink.push(&legal));
+        assert!(sink.push(&legal));
+        assert!(!sink.push(&legal));
         assert!(sink.has_overflowed());
     }
 

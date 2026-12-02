@@ -538,6 +538,14 @@ pub(crate) fn attachment_conflict(id: i32) -> Vec<u8> {
     Reply::error(Some(id), -32000, "Multiple sessions attached, specify id.").serialize()
 }
 
+pub(crate) fn scoped_len(message: &[u8], session: &str) -> usize {
+    let Some(end) = message.iter().rposition(|byte| !byte.is_ascii_whitespace()) else { return message.len(); };
+    if message[end] != b'}' { return message.len(); }
+    let mut encoded = String::new();
+    protocol_string(session, &mut encoded);
+    message.len().saturating_add(b",\"sessionId\":".len()).saturating_add(encoded.len())
+}
+
 pub(crate) fn scoped(message: &[u8], session: &str) -> Vec<u8> {
     let Some(end) = message.iter().rposition(|byte| !byte.is_ascii_whitespace()) else { return message.to_vec(); };
     if message[end] != b'}' { return message.to_vec(); }
@@ -553,6 +561,14 @@ pub(crate) fn scoped(message: &[u8], session: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scoped_size_accounts_for_escaping_and_trailing_whitespace() {
+        for message in [&b"{}  "[..], &b"not json"[..], &b"  "[..]] {
+            let session = "\"\n";
+            assert_eq!(super::scoped_len(message, session), super::scoped(message, session).len());
+        }
+    }
+
     use super::*;
     use crate::registry::SequenceIds;
     use crate::registry::TargetKind;
