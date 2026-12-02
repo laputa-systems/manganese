@@ -19,6 +19,7 @@ use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
+use crate::event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream, ResponseHead, ResponseStream};
 use crate::http_allowance::HttpAllowance;
 use crate::network_role::{DocumentTransfer, NetworkRole, RequestError, RequestFields, RequestParameters};
 use crate::process_documents::ProcessDocuments;
@@ -195,7 +196,7 @@ impl PageNetwork {
         };
         let capture_cache_body = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
         let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, capture_cache_body };
-        let reply = process.request_with_download(url, parameters, cdp.document_capture(), |response| async move {
+        let reply = process.request_with_body(url, parameters, cdp.document_capture(), |response| async move {
             let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
             if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
@@ -346,9 +347,37 @@ impl std::error::Error for DocumentResourceError {
 
 struct ResourceJob {
     document: CommittedDocument,
-    request: DocumentResourceRequest,
-    deadline: Deadline,
-    reply: Sender<Result<ResourceResponse, DocumentResourceError>>,
+    task: ResourceTask,
+}
+
+struct ResourceRequest {
+    url: String,
+    method: http::Method,
+    headers: http::HeaderMap,
+    body: Vec<u8>,
+    credentials: net_policy::cors::CredentialsMode,
+    mode: ResourceMode,
+    redirect: ResourceRedirectMode,
+}
+
+impl From<DocumentResourceRequest> for ResourceRequest {
+    fn from(request: DocumentResourceRequest) -> Self {
+        let DocumentResourceRequest { url, method, headers, body, credentials, mode, redirect, .. } = request;
+        Self { url, method, headers, body, credentials, mode, redirect }
+    }
+}
+
+enum ResourceTask {
+    Fetch {
+        request: ResourceRequest,
+        deadline: Deadline,
+        reply: Sender<Result<ResourceResponse, DocumentResourceError>>,
+    },
+    EventSource {
+        url: url::Url,
+        credentials: EventSourceCredentials,
+        events: Sender<EventSourceEvent>,
+    },
 }
 
 struct ResumeJob {
@@ -579,10 +608,31 @@ impl NavigationService {
     pub async fn fetch_document_resource(&self, request: DocumentResourceRequest, deadline: Deadline) -> Result<ResourceResponse, DocumentResourceError> {
         let document = self.endpoint.committed_document(&request.frame_id, &request.loader_id).ok_or(DocumentResourceError::DocumentClosed)?;
         let (reply, outcome) = smol::channel::bounded(1);
-        self.resources.try_send(ResourceJob { document, request, deadline, reply }).map_err(|error| {
-            if error.is_full() { DocumentResourceError::QueueFull } else { DocumentResourceError::ServiceClosed }
-        })?;
+        self.queue_resource(ResourceJob { document, task: ResourceTask::Fetch { request: request.into(), deadline, reply } })?;
         outcome.recv().await.map_err(|_| DocumentResourceError::ServiceClosed)?
+    }
+
+    /// Opens a GET event stream with the origin, lifetime and policy of the committed document.
+    ///
+    /// # Errors
+    /// Rejects a stale document, an invalid HTTP(S) URL, or admission failure.
+    pub fn open_event_source(&self, request: EventSourceRequest) -> Result<EventSourceStream, DocumentResourceError> {
+        let document = self.endpoint.committed_document(&request.frame_id, &request.loader_id).ok_or(DocumentResourceError::DocumentClosed)?;
+        let invalid = || DocumentResourceError::Fetch(CorsResourceError::InvalidRequest);
+        let base = url::Url::parse(document.url()).map_err(|_| invalid())?;
+        let url = base.join(&request.url).map_err(|_| invalid())?;
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            return Err(invalid());
+        }
+        let (send, events) = smol::channel::bounded(8);
+        self.queue_resource(ResourceJob { document, task: ResourceTask::EventSource { url, credentials: request.credentials, events: send } })?;
+        Ok(EventSourceStream { events })
+    }
+
+    fn queue_resource(&self, job: ResourceJob) -> Result<(), DocumentResourceError> {
+        self.resources.try_send(job).map_err(|error| {
+            if error.is_full() { DocumentResourceError::QueueFull } else { DocumentResourceError::ServiceClosed }
+        })
     }
 
     /// Explicitly resumes a crash-interrupted download and waits for file publication.
@@ -648,20 +698,76 @@ async fn serve_resources(jobs: Receiver<ResourceJob>, network: Rc<PageNetwork>) 
         let network = Rc::clone(&network);
         let wake = wake.clone();
         active.push(executor.spawn(async move {
-            let ResourceJob { document, request, deadline, reply } = job;
-            let gone = async { document.wait_closed().await; Err(DocumentResourceError::DocumentClosed) };
-            let abandoned = async { reply.closed().await; Err(DocumentResourceError::ServiceClosed) };
-            let timed = async { Err(DocumentResourceError::Fetch(crate::resource_fetch::cancelled(deadline).await)) };
-            let stop = smol::future::or(smol::future::or(gone, abandoned), timed);
-            let result = smol::future::or(stop, network.resource(&document, request)).await;
-            let _ = reply.try_send(result);
+            let ResourceJob { document, task } = job;
+            match task {
+                ResourceTask::Fetch { request, deadline, reply } => {
+                    let gone = async { document.wait_closed().await; Err(DocumentResourceError::DocumentClosed) };
+                    let abandoned = async { reply.closed().await; Err(DocumentResourceError::ServiceClosed) };
+                    let timed = async { Err(DocumentResourceError::Fetch(crate::resource_fetch::cancelled(deadline).await)) };
+                    let stop = smol::future::or(smol::future::or(gone, abandoned), timed);
+                    let result = smol::future::or(stop, network.resource(&document, request, None)).await;
+                    let _ = reply.try_send(result);
+                }
+                ResourceTask::EventSource { url, credentials, events } => {
+                    let stop = smol::future::or(document.wait_closed(), events.closed());
+                    smol::future::or(stop, network.event_source(&document, url, credentials, &events)).await;
+                }
+            }
             let _ = wake.try_send(());
         }));
     }
 }
 
 impl PageNetwork {
-    async fn resource(&self, document: &CommittedDocument, mut request: DocumentResourceRequest) -> Result<ResourceResponse, DocumentResourceError> {
+    async fn event_source(&self, document: &CommittedDocument, mut url: url::Url, credentials: EventSourceCredentials, events: &Sender<EventSourceEvent>) {
+        use net_policy::cors::CredentialsMode;
+
+        let credentials = match credentials {
+            EventSourceCredentials::SameOrigin => CredentialsMode::SameOrigin,
+            EventSourceCredentials::Include => CredentialsMode::Include,
+        };
+        let mut parser = event_source::EventSource::default();
+        loop {
+            let (head, heads) = smol::channel::bounded(1);
+            let (chunks, body) = smol::channel::bounded(1);
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::ACCEPT, http::HeaderValue::from_static("text/event-stream"));
+            let request = ResourceRequest { url: url.to_string(), method: http::Method::GET,
+                headers, body: Vec::new(), credentials, mode: ResourceMode::Cors, redirect: ResourceRedirectMode::Follow };
+            let stream = ResponseStream { last_event_id: parser.last_event_id().to_owned(), chunks, head };
+            let request = async move { self.resource(document, request, Some(&stream)).await };
+            let receive = crate::event_stream::consume(heads, body, &mut parser, events);
+            let (result, head) = smol::future::zip(request, receive).await;
+            let close = match head {
+                Some(ResponseHead::Refused(reason)) => Some(reason),
+                head => {
+                    if let Some(ResponseHead::Open(final_url)) = head { url = final_url; }
+                    match result {
+                        Ok(_) | Err(DocumentResourceError::Fetch(CorsResourceError::Network(
+                            FetchError::Http1(_) | FetchError::Http2(_) | FetchError::NetworkRole(RequestError::Network(_)),
+                        ))) => None,
+                        Err(DocumentResourceError::Fetch(error)) => Some(EventSourceClose::Fetch(error)),
+                        Err(_) => return,
+                    }
+                }
+            };
+            if let Some(close) = close {
+                let _ = events.send(EventSourceEvent::Closed(close)).await;
+                return;
+            }
+            let retry_at = Instant::now().checked_add(Duration::from_millis(parser.retry_millis()));
+            if events.send(EventSourceEvent::Reconnecting).await.is_err() { return; }
+            if let Some(retry_at) = retry_at {
+                smol::Timer::at(retry_at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    async fn resource(
+        &self, document: &CommittedDocument, mut request: ResourceRequest, stream: Option<&ResponseStream>,
+    ) -> Result<ResourceResponse, DocumentResourceError> {
         use net_policy::site::SiteForCookies;
         use cookies::{ResourceCookieContext, ResourceSameSite};
 
@@ -709,7 +815,7 @@ impl PageNetwork {
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
                 transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref() };
-            let hop = transport.fetch(fetch, policy).await
+            let hop = transport.fetch(fetch, policy, stream).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else { return Ok(hop.response); };
             match request.redirect {

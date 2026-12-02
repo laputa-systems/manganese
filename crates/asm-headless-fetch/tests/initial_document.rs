@@ -5,7 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, CorsResourceError, DocumentResourceError, DocumentResourceRequest, FetchError, HTTPS_URL,
+use asm_headless_fetch::{Closing, CorsResourceError, DocumentResourceError, DocumentResourceRequest, EventSourceClose,
+    EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream, FetchError, HTTPS_URL,
     HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, ResourceMode, ResourceRedirectMode, ResourceResponse, fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use net_policy::cors::{CorsError, CredentialsMode};
@@ -59,6 +60,162 @@ fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
 fn resource_request(frame: &str, loader: &str, url: &str, mode: ResourceMode) -> DocumentResourceRequest {
     DocumentResourceRequest { frame_id: frame.into(), loader_id: loader.into(), url: url.into(), method: http::Method::GET,
         headers: http::HeaderMap::new(), body: Vec::new(), credentials: CredentialsMode::SameOrigin, mode, redirect: ResourceRedirectMode::Follow }
+}
+
+fn event_stream(service: &NavigationService, frame: &str, loader: &str, url: &str) -> EventSourceStream {
+    service.open_event_source(EventSourceRequest { frame_id: frame.into(), loader_id: loader.into(), url: url.into(),
+        credentials: EventSourceCredentials::SameOrigin }).unwrap()
+}
+
+fn next_event(stream: &EventSourceStream) -> Option<EventSourceEvent> {
+    smol::block_on(smol::future::or(stream.next(), async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        panic!("event delivery did not advance");
+    }))
+}
+
+fn event_source_service(relay: &asm_headless_fetch::Relay, process: bool) -> NavigationService {
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    if process {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.args(["--network-role", &relay.address().to_string()]);
+        NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
+    } else {
+        NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
+    }
+}
+
+#[test]
+fn event_source_streams_before_eof_and_reconnects_to_the_final_url() {
+    for process in [false, true] {
+        let (head_sent, head) = smol::channel::bounded(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let (stop_seen, stopped) = smol::channel::bounded(1);
+        let (finish_response, hold_response) = std::sync::mpsc::sync_channel(1);
+        let initial = RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() };
+        let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: https://verified.https.test/events\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
+        let first = concat!("HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=\"UTF-8\"\r\n",
+            "Access-Control-Allow-Origin: http://forms.test\r\nConnection: close\r\n\r\n",
+            "retry: 0\r\nid: resume:ü\r\nevent: note\r\ndata: first\r\n\r\n");
+        let stream = RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
+            partial: first.as_bytes().to_vec(), rest: b"data: ignored before EOF".to_vec(), head_sent, release: held,
+        }));
+        let stop = RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredResponse {
+            response: b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: http://forms.test\r\nConnection: close\r\n\r\n".to_vec(),
+            request_seen: stop_seen, release: hold_response,
+        }));
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![initial, redirect, stream, stop]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "http://forms.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let stream = event_stream(&service, &frame, &document.loader_id, "/redirect");
+        assert!(wait_signal(&head));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Open)));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { origin, event_type, last_event_id, data })
+            if origin == "https://verified.https.test" && event_type == "note" && last_event_id == "resume:ü" && data == "first"));
+        let first = relay.observations().request.lock().unwrap().clone();
+        assert!(first.starts_with("GET /events HTTP/1.1\r\n"));
+        assert!(!first.contains("Last-Event-ID"));
+        release.send(()).unwrap();
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Reconnecting)));
+        assert!(wait_signal(&stopped));
+        let reconnect = relay.observations().request.lock().unwrap().clone();
+        assert!(reconnect.starts_with("GET /events HTTP/1.1\r\n"));
+        for (name, value) in [("Origin", "http://forms.test"), ("Accept", "text/event-stream"),
+            ("Last-Event-ID", "resume:ü"), ("Cache-Control", "no-cache"), ("Pragma", "no-cache")] {
+            assert!(reconnect.lines().filter_map(|line| line.split_once(':'))
+                .any(|(field, actual)| field.eq_ignore_ascii_case(name) && actual.trim() == value), "missing {name}: {reconnect}");
+        }
+        finish_response.send(()).unwrap();
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Closed(EventSourceClose::HttpStatus(204)))));
+        assert!(next_event(&stream).is_none());
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn event_source_rechecks_cors_and_releases_an_open_stream_on_page_close() {
+    for process in [false, true] {
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let (request_seen, seen) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
+        let initial = HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        });
+        let blocked = HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: private\n\n".to_vec(),
+            closing: Closing::CloseNotify,
+        });
+        let stalled = HttpsOrigin::new(OriginScript::StallBody {
+            partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: public\n\n".to_vec(),
+            request_seen, release: held, observed,
+        });
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![initial, blocked, stalled]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let rejected = event_stream(&service, &frame, &document.loader_id, "https://verified.https.test:444/events");
+        assert!(matches!(next_event(&rejected), Some(EventSourceEvent::Closed(EventSourceClose::Fetch(CorsResourceError::Access(_))))));
+        assert!(next_event(&rejected).is_none());
+        let stream = event_stream(&service, &frame, &document.loader_id, "/events");
+        assert!(wait_signal(&seen));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Open)));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { data, .. }) if data == "public"));
+        finish(&mut probe, "close");
+        release.send(()).unwrap();
+        assert!(next_event(&stream).is_none());
+        assert!(wait_signal(&closed));
+        assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn event_source_delivers_h2_data_without_end_stream_and_resets_on_drop() {
+    for process in [false, true] {
+        let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        }));
+        let mime = b"text/event-stream";
+        let mut headers = vec![0x88, 0x0f, 16, mime.len() as u8];
+        headers.extend_from_slice(mime);
+        let mut frames = vec![0, 0, headers.len() as u8, 1, 4, 0, 0, 0, 1];
+        frames.extend_from_slice(&headers);
+        let data = b"data: h2 live\n\n";
+        frames.extend_from_slice(&[0, 0, data.len() as u8, 0, 0, 0, 0, 0, 1]);
+        frames.extend_from_slice(data);
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(origin)]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://h2.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let stream = event_stream(&service, &frame, &document.loader_id, "/events");
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Open)));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { data, .. }) if data == "h2 live"));
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let observations = relay.observations();
+        loop {
+            if let Some(reset) = *observations.h2.reset.lock().unwrap() {
+                assert_eq!(reset, (1, 8));
+                break;
+            }
+            assert!(Instant::now() < deadline, "the H2 origin did not observe cancellation");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
 }
 
 #[test]

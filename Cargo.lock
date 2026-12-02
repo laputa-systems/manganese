@@ -186,6 +186,7 @@ dependencies = [
  "cookies",
  "devtools-endpoint",
  "diagnostics",
+ "event-source",
  "fetch",
  "futures-io",
  "graviola",

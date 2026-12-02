@@ -50,6 +50,8 @@ class Handler(BaseHTTPRequestHandler):
             self.server.release.set()
             body = b''
         elif self.path in self.server.requests:
+            assert self.headers.get('Accept') == 'text/event-stream'
+            assert self.headers.get('Cache-Control') == self.headers.get('Pragma') == 'no-cache'
             with self.server.lock:
                 requests = self.server.requests[self.path]
                 requests.append((self.headers.get('Last-Event-ID'), time.monotonic()))

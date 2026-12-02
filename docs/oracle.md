@@ -733,6 +733,30 @@ python3 -B oracle/harness/devtools-endpoint/document_cors_frozen.py \
   /absolute/path/to/browser/chrome .work/tmp --preflight-cache
 ```
 
+### EventSource
+
+`NavigationService::open_event_source` opens a GET stream for a committed
+loader. The document worker applies the resource origin, cookie, redirect, and
+transport policies before it accepts a response body. Bounded channels deliver
+bytes to the parser as they arrive. Closing or replacing the document, or
+dropping the stream, cancels the connection and any pending reconnect.
+
+Run `cargo test --locked --offline --target x86_64-unknown-linux-musl -p
+asm-headless-fetch --test initial_document event_source_` for the local and
+separate network transports. The relay holds an HTTP/1.1 response open until
+the consumer receives a complete event. A reconnect goes directly to the final
+redirect URL, carries the UTF-8 event ID and stops at HTTP 204. The tests cover
+rejection of a cross-origin stream, cancellation on page close, and delivery
+over verified HTTP/2 before END_STREAM, followed by the origin observing a
+cancellation reset.
+
+Run `MANGANESE_FROZEN_CHROME=/path/to/verified/chrome python3 -B
+oracle/harness/event-source/witness.py` for the frozen browser parser and retry
+comparison. It checks the GET headers, events delivered before EOF, the
+reconnect IDs, and invalid, reset and maximum retry values. The assembly
+currently requests identity content coding. Compressed streams and the renderer
+binding remain open.
+
 ### Resource redirects
 
 The resource service follows redirects on the original document lifetime and deadline. The

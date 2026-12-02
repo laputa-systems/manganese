@@ -42,6 +42,7 @@ mod adblock_seed;
 mod http_auth;
 mod content_decoding;
 mod document_cache;
+mod event_stream;
 mod http_allowance;
 mod download;
 mod download_checkpoints;
@@ -61,6 +62,8 @@ mod process_documents;
 mod resource_fetch;
 mod transport_security;
 pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource};
+#[doc(inline)]
+pub use event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream};
 pub use navigation::{DocumentResourceError, DocumentResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
