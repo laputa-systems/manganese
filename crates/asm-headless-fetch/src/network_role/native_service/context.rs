@@ -55,7 +55,7 @@ impl NetworkContextHeaders {
             |headers| (&headers.user_agent, &headers.accept_language))
     }
 
-    fn validate(&self) -> io::Result<()> {
+    pub(super) fn validate(&self) -> io::Result<()> {
         if ![&self.user_agent, &self.accept_language].iter().all(|s| http::HeaderValue::from_bytes(s.as_bytes()).is_ok()) {
             return Err(protocol("invalid network context header value"));
         }

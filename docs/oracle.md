@@ -1369,6 +1369,16 @@ It rejects other process types and settings, including disabled web security.
 The candidate omits the optional network observer and network restrictions ID.
 The wire comparison uses an inline browser-owned factory in the frozen Digest
 capture. The managed document's own factory transfer uses shared memory.
+For a canonical initial HTTP(S) navigation, `NetworkContextHeaders::document_get_message`
+encodes the URL, redirect chain, caller headers and trusted first-party isolation
+into a CreateLoaderAndStart payload. The caller supplies the signed request ID
+and attaches the loader receiver and client remote in that order. Frame origins
+include the effective port. Cookie sites use the registrable domain and scheme's
+default port. The encoder omits optional observers and the header-client option.
+Its musl test compares the navigation and isolation bytes against the recorded
+Hydrogen request and reconstructs the exact GET received by the origin.
+The running launcher still dispatches document loads over the assembly protocol.
+
 The captured start transfers nine endpoints. The loader and client start at
 outgoing sequence zero. The other seven resume at one. The services router
 decoder preserves that outgoing number, and the child uses it on its first

@@ -1,6 +1,6 @@
 use std::io::{self, Read};
 
-use crate::network_role::mojo::{message, notification, wide};
+use crate::network_role::mojo::{field, message, notification, object, wide};
 use super::{Route, protocol};
 
 pub(in crate::network_role) const CREATE_FACTORY: u32 = 0x6e5bda1c;
@@ -10,18 +10,6 @@ pub(in crate::network_role) const CLONE: u32 = 0x73a2c0de;
 pub(super) struct BrowserFactory {
     pub(super) receivers: Vec<Route>,
     _opaque_site: [u8; 16],
-}
-
-fn field(bytes: &mut [u8], at: usize, value: u64) {
-    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn object(bytes: &mut Vec<u8>, pointer: usize, size: usize) -> usize {
-    let start = bytes.len();
-    field(bytes, pointer, (start - pointer) as u64);
-    bytes.resize(start + size, 0);
-    field(bytes, start, size as u64);
-    start
 }
 
 fn browser_parameters(mut bytes: Vec<u8>, opaque_site: [u8; 16]) -> Vec<u8> {

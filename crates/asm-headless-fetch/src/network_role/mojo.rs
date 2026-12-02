@@ -49,3 +49,15 @@ pub(super) fn notification(method: u32, size: usize) -> Vec<u8> {
     payload[32..40].copy_from_slice(&24u64.to_le_bytes());
     payload
 }
+
+pub(super) fn field(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+pub(super) fn object(bytes: &mut Vec<u8>, pointer: usize, size: usize) -> usize {
+    let start = bytes.len();
+    field(bytes, pointer, (start - pointer) as u64);
+    bytes.resize(start + size, 0);
+    field(bytes, start, size as u64);
+    start
+}

@@ -3,13 +3,9 @@ use std::io;
 use services::parcel::{HEADER_BYTES, InlineParcel, RouterTransfer};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::mojo::{message, notification, wide};
+use super::mojo::{field, message, notification, wide};
 use super::native_service::{BIND_SERVICE, CONFIGURE_HTTP_AUTH_PREFS, SET_PARAMS, SET_UP_HTTP_AUTH};
 use super::{NETWORK_SERVICE_PORTAL, Socket, advance, protocol};
-
-fn field(bytes: &mut [u8], at: usize, value: u64) {
-    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
 
 fn string_array(bytes: &mut Vec<u8>, at: usize, strings: &[&str]) {
     let array = bytes.len();

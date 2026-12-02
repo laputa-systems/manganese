@@ -212,13 +212,18 @@ fn navigation_request_info(url: &str) -> RequestInfo {
 }
 
 fn navigation_info_with_defaults(url: &str, user_agent: &[u8], language: &[u8]) -> RequestInfo {
+    let url = RequestUrl::parse(url).expect("a canonical request URL");
+    let headers = navigation_caller_headers(&url, user_agent);
+    navigation_info_from_headers(url, user_agent, language, UserActivation::Active, headers)
+}
+
+fn navigation_caller_headers(url: &RequestUrl, user_agent: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     const NAVIGATION_ACCEPT: &[u8] = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
     const CLIENT_HINTS: &[(&[u8], &[u8])] = &[
         (b"sec-ch-ua", br#""Not:A-Brand";v="8", "Chromium";v="156""#),
         (b"sec-ch-ua-mobile", b"?0"),
         (b"sec-ch-ua-platform", br#""Linux""#),
     ];
-    let url = RequestUrl::parse(url).expect("a canonical request URL");
     let trustworthy = url.is_cryptographic() || url.is_localhost();
     let mut headers = Vec::<(&[u8], &[u8])>::new();
     if trustworthy {
@@ -229,7 +234,7 @@ fn navigation_info_with_defaults(url: &str, user_agent: &[u8], language: &[u8]) 
         (b"User-Agent", user_agent),
         (b"Accept", NAVIGATION_ACCEPT),
     ]);
-    navigation_info_from_headers(url, user_agent, language, UserActivation::Active, headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect())
+    headers.into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
