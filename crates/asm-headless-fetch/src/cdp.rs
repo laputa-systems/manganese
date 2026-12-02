@@ -97,6 +97,8 @@ pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
     response_head: Option<smol::channel::Sender<ResponseHead>>,
+    transport_head: Option<smol::channel::Sender<crate::network_role::NetworkHead>>,
+    transport_length: Cell<Option<usize>>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
     navigation: Option<NavigationEvents>,
@@ -115,21 +117,27 @@ impl Default for Cdp {
 
 impl Cdp {
     pub fn enabled() -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Self { enabled: true, ..Self::disabled() }
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: None, navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: None, transport_head: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
     pub(crate) fn with_response_head(response_head: smol::channel::Sender<ResponseHead>) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: Some(response_head), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Self { response_head: Some(response_head), ..Self::enabled() }
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
     }
+
+    pub(crate) fn with_transport_head(transport_head: smol::channel::Sender<crate::network_role::NetworkHead>) -> Self {
+        Self { transport_head: Some(transport_head), ..Self::disabled() }
+    }
+
+    pub(crate) fn transport_length(&self) -> Option<usize> { self.transport_length.get() }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
     pub(crate) fn set_certificate_transparency(&self, ct: Option<tls_client::CtCompliance>) { self.certificate_transparency.set(ct); }
@@ -278,6 +286,11 @@ impl Cdp {
     }
 
     pub(crate) fn publish_response_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        if let Some(sender) = &self.transport_head {
+            let _ = sender.try_send(crate::network_role::NetworkHead { status, status_text: status_text.into(), protocol: protocol.into(),
+                mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
+                verified_chain: self.verified_chain.borrow().clone() });
+        }
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
             "text/plain"
         } else { mime_type };
@@ -362,6 +375,7 @@ impl Cdp {
     }
 
     pub(crate) fn body_finished(&self, encoded_length: usize, fields: &[(&[u8], &[u8])], body: &[u8]) {
+        if self.transport_head.is_some() { self.transport_length.set(Some(encoded_length)); }
         if let Some(capture) = &self.document_capture && self.navigation.as_ref().is_some_and(|navigation| !navigation.terminal.get()) {
             let navigation = self.navigation.as_ref().expect("an observed document has navigation state");
             match &*navigation.validation.borrow() {

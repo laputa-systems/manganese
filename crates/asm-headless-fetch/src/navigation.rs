@@ -20,6 +20,8 @@ use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
 use crate::http_allowance::HttpAllowance;
+use crate::network_role::{DocumentParameters, NetworkRole, RequestError};
+use crate::process_documents::ProcessDocuments;
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
 use crate::transport_security::TransportSecurity;
 
@@ -33,9 +35,7 @@ enum FirstNavigationResult {
 
 struct PageNetwork {
     executor: std::rc::Weak<smol::LocalExecutor<'static>>,
-    relay: SocketAddr,
-    counter: Arc<ConnectionCounter>,
-    tls: BrowserTls,
+    transport: Transport,
     publisher: EventPublisher,
     cookies: RefCell<cookies::CookieJar>,
     cache: Rc<crate::document_cache::DocumentCache>,
@@ -44,9 +44,31 @@ struct PageNetwork {
     preflights: BrowserPreflights,
     transport_security: TransportSecurity,
     https_upgrades: HttpAllowance,
-    sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+}
+
+struct LocalTransport {
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    tls: BrowserTls,
+    sessions: crate::https::DocumentSessions,
+}
+
+enum Transport {
+    Local(LocalTransport),
+    Process(ProcessDocuments),
+}
+
+enum TransportConfig {
+    Local { relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: Box<dyn FnOnce() -> BrowserTls + Send> },
+    Process(NetworkRole),
+}
+
+impl TransportConfig {
+    fn local(relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static) -> Self {
+        Self::Local { relay, counter, tls: Box::new(tls) }
+    }
 }
 
 impl PageNetwork {
@@ -62,15 +84,55 @@ impl PageNetwork {
                 .filter(|rewritten| http1::request_url::RequestUrl::parse(rewritten).is_ok()).unwrap_or(url),
             _ => url,
         };
-        let counter = Arc::clone(&self.counter);
+        let Transport::Local(local) = &self.transport else {
+            return self.process_request(url, headers, cdp).await;
+        };
+        let counter = Arc::clone(&local.counter);
         if url.starts_with("http://") {
-            http_navigate(self.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
+            http_navigate(local.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
         } else {
             let head = |_, fields: &[(&[u8], &[u8])]| {
                 self.transport_security.authenticated_head(url, fields);
                 crate::resource_fetch::HeadAction::Read
             };
-            crate::https::https_navigation(self.relay, counter, url, &self.tls, &self.sessions, headers, log, cdp, &head).await.outcome
+            crate::https::https_navigation(local.relay, counter, url, &local.tls, &local.sessions, headers, log, cdp, &head).await.outcome
+        }
+    }
+
+    async fn process_request(&self, url: &str, headers: crate::DocumentHeaders, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+        let Transport::Process(process) = &self.transport else { unreachable!("process requests use the process transport"); };
+        if headers.download.is_some() { return Err(FetchError::BlockedByClient); }
+        let mut expected = crate::navigation_request_info(url);
+        expected.cache_load = headers.cache_load;
+        expected.cookie_line = headers.cookie_line.clone();
+        expected.referrer.clone_from(&headers.referrer);
+        let request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
+        cdp.document_request(url, &expected, &request);
+        let parameters = DocumentParameters::new(headers.cache_load, headers.cookie_line, headers.referrer);
+        let reply = process.request(url, parameters, |head| {
+            let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+            if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
+            if crate::download::is_download(head.status, &fields, &head.mime_type) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "the document process witness does not stream downloads"));
+            }
+            cdp.set_verified_chain(head.verified_chain.as_deref());
+            cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
+            Ok(())
+        }).await;
+        match reply {
+            Ok(reply) => {
+                let fields: Vec<_> = reply.response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+                cdp.body_finished(reply.encoded_length, &fields, &reply.response.body);
+                Ok(reply.response)
+            }
+            Err(error) => {
+                let error = match error {
+                    RequestError::Control(error) if error.kind() == io::ErrorKind::Unsupported => FetchError::BlockedByClient,
+                    error => FetchError::NetworkRole(error),
+                };
+                cdp.loading_failed(&crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)), false);
+                Err(error)
+            }
         }
     }
 
@@ -215,7 +277,15 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint or its consumer thread cannot start.
     pub fn start(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+        Self::start_for_profile(address, TransportConfig::local(relay, counter, tls), None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+    }
+
+    /// Starts the in-memory document witness with egress owned by the network role.
+    ///
+    /// # Errors
+    /// Returns an error if the CDP listener or its document service cannot start.
+    pub fn start_with_network_role(address: SocketAddr, role: NetworkRole) -> io::Result<Self> {
+        Self::start_for_profile(address, TransportConfig::Process(role), None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
     /// Starts with the Cookies, History, TransportSecurity and HTTP cache stores in the profile's Default directory.
@@ -231,12 +301,12 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile_storage(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: NavigationProfile) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+        Self::start_for_profile(address, TransportConfig::local(relay, counter, tls), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
     /// Starts with an in-memory profile and a host directory mounted as the appliance download share.
     pub fn start_with_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, downloads: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, None, downloads)
+        Self::start_for_profile(address, TransportConfig::local(relay, counter, tls), None, downloads)
     }
 
     /// Starts with the specified profile and the host directory mounted as the appliance download share.
@@ -244,10 +314,10 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile_and_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf, downloads: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, Some(NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None }), downloads)
+        Self::start_for_profile(address, TransportConfig::local(relay, counter, tls), Some(NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None }), downloads)
     }
 
-    fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
+    fn start_for_profile(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let clears = endpoint.register_cache_owner()?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
@@ -258,7 +328,6 @@ impl NavigationService {
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
-            let sessions = crate::https::DocumentSessions::new(&executor);
             let (https_upgrades, allowance_writer) = match profile.as_ref().map(|profile| HttpAllowance::open(profile.directory.clone())).transpose() {
                 Ok(Some((policy, writer))) => (policy, Some(writer)),
                 Ok(None) => (HttpAllowance::default(), None),
@@ -304,7 +373,15 @@ impl NavigationService {
             let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
-            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
+            let (transport, process_worker) = match transport {
+                TransportConfig::Local { relay, counter, tls } => (Transport::Local(LocalTransport {
+                    relay, counter, tls: tls(), sessions: crate::https::DocumentSessions::new(&executor) }), None),
+                TransportConfig::Process(role) => {
+                    let (process, worker) = ProcessDocuments::start(&executor, role);
+                    (Transport::Process(process), Some(worker))
+                }
+            };
+            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
                 downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
@@ -320,11 +397,13 @@ impl NavigationService {
             smol::block_on(executor.run(async {
                 consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
                 resource_worker.cancel().await;
+                if let Transport::Process(process) = &network.transport { process.close(); }
                 network.transport_security.close();
                 network.https_upgrades.close();
                 let hsts = match writer { Some(writer) => writer.await, None => Ok(()) };
                 let allowance = match allowance_writer { Some(writer) => writer.await, None => Ok(()) };
-                hsts.and(allowance)
+                let process = match process_worker { Some(worker) => worker.await, None => Ok(()) };
+                hsts.and(allowance).and(process)
             }))
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
@@ -416,6 +495,7 @@ impl PageNetwork {
         use net_policy::site::SiteForCookies;
         use cookies::{ResourceCookieContext, ResourceSameSite};
 
+        let Transport::Local(local) = &self.transport else { return Err(DocumentResourceError::ServiceClosed); };
         let invalid = |_| DocumentResourceError::Fetch(CorsResourceError::InvalidRequest);
         let document_url = url::Url::parse(document.url()).map_err(invalid)?;
         let mut destination = url::Url::parse(&request.url).map_err(invalid)?;
@@ -455,7 +535,7 @@ impl PageNetwork {
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
                 transport_security: Some(&self.transport_security) };
-            let hop = crate::resource_fetch::fetch_hop(self.relay, Arc::clone(&self.counter), &self.tls, fetch, policy).await
+            let hop = crate::resource_fetch::fetch_hop(local.relay, Arc::clone(&local.counter), &local.tls, fetch, policy).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else { return Ok(hop.response); };
             match request.redirect {
@@ -721,7 +801,8 @@ async fn navigate(
                     if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
                 } else {
                     if hops < MAX_DOCUMENT_REQUESTS
-                        && matches!(result, Err(FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)))
+                        && matches!(result, Err(FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)
+                            | FetchError::NetworkRole(RequestError::Network(_))))
                         && let Some(UpgradeAttempt { original, .. }) = fallback.take() {
                         network.https_upgrades.allow_fallback(&original);
                         redirect_response = Some(synthetic_redirect(&cdp, &head_rx, &original, NavigationRedirect::HttpsUpgrades));

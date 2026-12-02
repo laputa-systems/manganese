@@ -622,12 +622,21 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 
 The musl assembly execs a separate network role with a private inherited Unix socket.
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
-and receives the completed response status, ordered header fields and body over the
-bounded control channel. Fixtures exercise HTTP/1, verified TLS over HTTP/1 and HTTP/2,
-hostname rejection and cancellation while TLS is stalled. After cancellation, the
-same child accepts another request and then exits when the parent closes the channel.
-The production CDP browser still needs to use this boundary and pass the sandbox,
-process-role and appliance checks.
+and receives the response head, then the body over the bounded control channel.
+The child preserves the HTTP/1 reason phrase, ordered duplicate fields, negotiated
+protocol and verified certificate chain in the head. Fixtures exercise HTTP/1,
+verified TLS over HTTP/1 and HTTP/2, and hostname rejection.
+
+`NavigationService::start_with_network_role` connects the in-memory CDP document
+witness to that child. The appliance client observes the loader and response head
+while the peer still holds the body. It reads the completed body and sends the
+learned cookie on the next request. Closing a CDP target cancels its pending relay
+connection, after which the same child accepts another request. Browser shutdown
+closes the control connection and reaps the child.
+
+The witness uses one active document per child. Process-backed cache, connection
+pooling, subresources, downloads, persistence and the production sandbox remain
+open, along with the GPU worker and appliance role checks.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel

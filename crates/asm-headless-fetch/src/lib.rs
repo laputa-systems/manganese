@@ -50,6 +50,7 @@ pub use netlog::{NetLog, Param, SourceType};
 
 mod navigation;
 pub mod network_role;
+mod process_documents;
 mod resource_fetch;
 mod transport_security;
 pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource};

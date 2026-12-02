@@ -832,6 +832,8 @@ impl HttpsDialError {
 pub enum FetchError {
     /// The shared origin transfer failed with this Chromium network error.
     SharedDocument(i32),
+    /// The separate network role's document request failed.
+    NetworkRole(crate::network_role::RequestError),
     Http1(SendError<HttpsDialError>),
     Http2(h2_client::Error),
     /// The caller's cancellation deadline fired.
@@ -931,6 +933,7 @@ impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FetchError::SharedDocument(code) => write!(f, "shared document failed with {code}"),
+            FetchError::NetworkRole(error) => error.fmt(f),
             FetchError::Http1(SendError::Connect(error)) => write!(f, "the HTTP/1 connection failed: {error}"),
             FetchError::Http1(SendError::Net(error)) => write!(f, "the HTTP/1 fetch failed with {error}"),
             FetchError::Http1(SendError::Transport(error)) => write!(f, "the HTTP/1 transport failed: {error}"),
@@ -950,6 +953,7 @@ impl std::error::Error for FetchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             FetchError::Http1(_) | FetchError::SharedDocument(_) => None,
+            FetchError::NetworkRole(error) => Some(error),
             FetchError::Http2(error) => Some(error),
             FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::BlockedByClient | FetchError::Redirect(_) => None,
             FetchError::InvalidForm(error) => Some(error),
@@ -963,6 +967,9 @@ impl FetchError {
     pub fn net_error(&self) -> Option<i32> {
         match self {
             FetchError::SharedDocument(code) => Some(*code),
+            FetchError::NetworkRole(crate::network_role::RequestError::Network(code)) => Some(*code),
+            FetchError::NetworkRole(crate::network_role::RequestError::Cancelled) => Some(crate::cdp::ERR_ABORTED),
+            FetchError::NetworkRole(crate::network_role::RequestError::Control(_)) => None,
             FetchError::Http1(SendError::Connect(error)) => error.net_error(),
             FetchError::Http1(SendError::Net(error)) => Some(error.code() as i32),
             FetchError::Http1(SendError::Transport(_)) => None,
@@ -1523,10 +1530,19 @@ pub(crate) async fn https_resource(
     Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), HttpsRequest::Resource { info, head_gate }, None)).await.outcome
 }
 
+pub(crate) async fn https_isolated_document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
+    tls: &BrowserTls, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> HttpsResponseFetch {
+    if !canonical_https_target(url) {
+        return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
+    }
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::IsolatedDocument(headers), None).await
+}
+
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
     Document(crate::DocumentHeaders, &'a DocumentSessions, &'a crate::resource_fetch::ResponseHeadGate<'a>),
+    IsolatedDocument(crate::DocumentHeaders),
     Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a> },
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
@@ -1551,7 +1567,7 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
-    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
+    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(_) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let (mut info, head_gate) = match &kind {
         HttpsRequest::Resource { info, head_gate } => ((*info).clone(), Some(*head_gate)),
         HttpsRequest::Document(_, _, head_gate) => (crate::navigation_request_info(url), Some(*head_gate)),
@@ -1561,10 +1577,11 @@ async fn https_request_through(
         HttpsRequest::Document(headers, ..) => headers.cache.clone(),
         _ => None,
     };
-    let sessions = if let HttpsRequest::Document(headers, sessions, _) = &mut kind {
-        headers.apply(&mut info);
-        Some(*sessions)
-    } else { None };
+    let sessions = match &mut kind {
+        HttpsRequest::Document(headers, sessions, _) => { headers.apply(&mut info); Some(*sessions) }
+        HttpsRequest::IsolatedDocument(headers) => { headers.apply(&mut info); None }
+        _ => None,
+    };
     if let HttpsRequest::Post(post) = &kind {
         info.method = b"POST".to_vec();
         info.upload = http1::request::UploadBody::Bytes(post.body.to_vec());
@@ -1768,7 +1785,7 @@ async fn https_request_through(
                         }
                         let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                            HttpsRequest::Navigation | HttpsRequest::Document(..) => (
+                            HttpsRequest::Navigation | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(_) => (
                                 h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
                                 h2_client::RequestPriority::Highest,
                             ),

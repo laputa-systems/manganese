@@ -1,9 +1,11 @@
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use asm_headless_fetch::network_role::{NetworkRole, RequestError};
-use asm_headless_fetch::{Closing, HttpsOrigin, OriginScript, RelayMode, spawn_relay};
+use asm_headless_fetch::{Closing, HttpsOrigin, NavigationService, OriginScript, RelayMode, spawn_relay};
 use runtime::Deadline;
 
 fn spawn(relay: SocketAddr) -> NetworkRole {
@@ -12,6 +14,16 @@ fn spawn(relay: SocketAddr) -> NetworkRole {
     let role = NetworkRole::spawn(command).unwrap();
     assert_ne!(role.pid(), std::process::id());
     role
+}
+
+struct CdpProbe(Child);
+
+impl Drop for CdpProbe {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(Some(_))) { return; }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
@@ -56,6 +68,95 @@ fn the_network_role_propagates_certificate_rejection() {
     let result = smol::block_on(worker.fetch("https://wrong-host.test/certificate", Deadline::after(Duration::from_secs(5)).unwrap()));
     assert!(matches!(result, Err(RequestError::Network(-200))), "{result:?}");
     assert!(worker.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
+fn the_browser_receives_the_network_heads_before_the_body_can_finish() {
+    let (head_sent, _origin) = smol::channel::bounded(1);
+    let (release, body_wait) = std::sync::mpsc::sync_channel(1);
+    let origin = HttpsOrigin::new(OriginScript::DeferredBody {
+        partial: b"HTTP/1.1 201 Fine\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".to_vec(),
+        rest: b"ok".to_vec(), head_sent, release: body_wait,
+    });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let mut worker = spawn(relay.address());
+    let response = smol::block_on(worker.fetch_with_head("https://verified.https.test/deferred", Deadline::after(Duration::from_secs(5)).unwrap(), |head| {
+        assert_eq!(head.status, 201);
+        assert_eq!(head.status_text, "Fine");
+        assert_eq!(head.protocol, "http/1.1");
+        assert_eq!(head.mime_type, "text/plain");
+        assert!(head.verified_chain.as_ref().is_some_and(|chain| !chain.is_empty()));
+        release.send(()).unwrap();
+    })).unwrap();
+    assert_eq!(response.body, b"ok");
+    assert!(worker.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
+fn cdp_navigation_commits_the_network_childs_head_before_reading_its_body() {
+    let (head_sent, _origin) = smol::channel::bounded(1);
+    let (release, body_wait) = std::sync::mpsc::sync_channel(1);
+    let first = HttpsOrigin::new(OriginScript::DeferredBody {
+        partial: b"HTTP/1.1 201 Fine\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nSet-Cookie: role=witness; Path=/; Secure\r\nConnection: close\r\n\r\n".to_vec(),
+        rest: b"ok".to_vec(), head_sent, release: body_wait,
+    });
+    let second = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nagain".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
+    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), spawn(relay.address())).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_network_role.py");
+    let child = Command::new("python3").arg("-B").arg(script).arg(format!("http://{}", service.endpoint().local_addr()))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut probe = CdpProbe(child);
+    let mut output = String::new();
+    BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut output).unwrap();
+    assert_eq!(output.trim(), "head");
+    release.send(()).unwrap();
+    writeln!(probe.0.stdin.take().unwrap(), "body released").unwrap();
+    assert!(probe.0.wait().unwrap().success());
+    service.wait_for_shutdown().unwrap();
+    let wire = relay.observations().request.lock().unwrap();
+    assert!(wire.starts_with("GET /reopen "));
+    assert!(wire.contains("\r\nCookie: role=witness\r\n"));
+    drop(wire);
+    relay.stop_and_join();
+}
+
+#[test]
+fn closing_a_cdp_target_cancels_the_childs_document_and_reuses_the_role() {
+    let (request_seen, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let first = HttpsOrigin::new(OriginScript::StallResponse { request_seen, observed });
+    let second = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nagain".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
+    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), spawn(relay.address())).unwrap();
+    let endpoint = format!("http://{}", service.endpoint().local_addr());
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint");
+    let child = Command::new("python3").arg("-B").arg(harness.join("initial_navigation.py"))
+        .args([&endpoint, "https://verified.https.test/stalled", "attach"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut probe = CdpProbe(child);
+    let mut target = String::new();
+    BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut target).unwrap();
+    assert!(!target.trim().is_empty());
+    let signal = |receiver: smol::channel::Receiver<()>| smol::block_on(smol::future::or(async { receiver.recv().await.unwrap(); true },
+        async { smol::Timer::after(Duration::from_secs(5)).await; false }));
+    assert!(signal(seen));
+    writeln!(probe.0.stdin.take().unwrap(), "close").unwrap();
+    assert!(probe.0.wait().unwrap().success());
+    assert!(signal(closed));
+    let url = "https://verified.https.test/after-close";
+    let output = Command::new("python3").arg("-B").arg(harness.join("document_navigation.py"))
+        .args([&endpoint, url, "200", "http/1.1", url]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    drop(service);
     relay.stop_and_join();
 }
 
