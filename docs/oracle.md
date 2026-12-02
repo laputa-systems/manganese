@@ -876,12 +876,18 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 The musl assembly execs a separate network role with a private inherited Unix socket.
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
 and receives the response head, then the body over the bounded control channel.
-The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its socket filter,
-and selects Smol's level-triggered stream reactor before accepting control
-traffic.
+The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its socket and exec
+filter, and selects Smol's level-triggered stream reactor before accepting
+control traffic. The filter denies `execve` with `EPERM` and traps
+`execveat`. With execution denied, the worker creates its epoll instance
+with `epoll_create1(0)`, sets `FD_CLOEXEC` with `fcntl`, and transfers
+ownership to Smol. Chromium's fine-grained out-of-process network policy
+delegates these execution decisions to its Linux baseline. [Pinned Chromium
+baseline](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc)
+
 The process-host test transfers a real HTTP response, reads `NoNewPrivs: 1`
-from the child, checks the child's filters and open descriptors, compares the
-parent's before and after state, and reaps the child. Run it with:
+from the child, checks the child's filter count and epoll descriptor flags,
+compares the parent's before and after state, and reaps the child. Run it with:
 
 ```sh
 cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
@@ -1027,13 +1033,13 @@ from timerfd creation or arming. The IPC and SOCKS byte streams use
 `read(2)` through the Smol readiness registration. This removed the
 `recvfrom` entry with flags zero and null address arguments. The
 stream reactor registers read and write interest as each waiter arrives.
-The same trace reported no `epoll_ctl` mismatches. Of 94 observed
-network-role ABI entries, 15 remain outside the census, including
-`EPOLL_CLOEXEC` at descriptor creation and runtime signal setup.
+The same trace reported no epoll creation or registration mismatches.
+Of 93 observed network-role ABI entries, 14 remain outside the census,
+including runtime signal setup and SOCKS socket creation.
 To trace all nine network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run also matched all observed
-`epoll_ctl` calls and reported 16 of 95 entries outside the census, adding
-`prctl(PR_GET_AUXV)`.
+test name with `--test-threads=1`. That run also matched all observed epoll
+calls and reported 15 of 96 entries outside the census, adding
+`prctl(PR_GET_AUXV)` to the out-of-census entries.
 
 ### Network diagnostics
 

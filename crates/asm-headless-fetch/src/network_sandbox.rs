@@ -1,5 +1,6 @@
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::fd::OwnedFd;
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64")))]
 compile_error!("the network socket filter requires Linux x86-64");
@@ -8,8 +9,11 @@ use libc::{
     AF_INET, AF_INET6, AF_UNIX, BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD,
     BPF_RET, BPF_W, EPERM, IPPROTO_TCP, IPPROTO_UDP, SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_RET_ALLOW,
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_TRAP, SECCOMP_SET_MODE_FILTER, SOCK_CLOEXEC,
-    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SYS_seccomp, SYS_socket, seccomp_data, sock_filter, sock_fprog,
+    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SYS_execve, SYS_execveat, SYS_seccomp, SYS_socket,
+    seccomp_data, sock_filter, sock_fprog,
 };
+use rustix::event::epoll;
+use rustix::io::{FdFlags, fcntl_setfd};
 
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
@@ -38,10 +42,10 @@ const UDP_PROTOCOL: u8 = 35;
 const DEFAULT_PROTOCOL: u8 = 39;
 const ALLOW: u8 = 40;
 const TRAP: u8 = 41;
+const DENY_EXEC: u8 = 42;
 
-// Chromium 156.0.8078.79 RestrictSocketForNetworkService on Linux. The worker installs this
-// filter before serving requests. Other syscall classes are owned by subsequent policy layers.
-static SOCKET_FILTER: [sock_filter; 42] = [
+// Chromium 156.0.8078.79 Linux network and baseline policy decisions for sockets and exec.
+static NETWORK_FILTER: [sock_filter; 46] = [
     load(ARCH),
     equal(AUDIT_ARCH_X86_64, 1, 3, 2),
     result(SECCOMP_RET_KILL_PROCESS),
@@ -49,7 +53,7 @@ static SOCKET_FILTER: [sock_filter; 42] = [
     sock_filter { code: (BPF_JMP | BPF_JSET | BPF_K) as u16, jt: 0, jf: 1, k: X32_SYSCALL_BIT },
     result(SECCOMP_RET_KILL_PROCESS),
     equal(SYS_socket as u32, 6, 8, 7),
-    result(SECCOMP_RET_ALLOW),
+    equal(SYS_execve as u32, 7, DENY_EXEC, 43),
     load(arg(0) + 4),
     equal(0, 9, 10, TRAP),
     load(arg(0)),
@@ -84,15 +88,30 @@ static SOCKET_FILTER: [sock_filter; 42] = [
     equal(0, 39, ALLOW, TRAP),
     result(SECCOMP_RET_ALLOW),
     result(SECCOMP_RET_TRAP),
+    result(SECCOMP_RET_ERRNO | EPERM as u32),
+    equal(SYS_execveat as u32, 43, 44, 45),
+    result(SECCOMP_RET_TRAP),
+    result(SECCOMP_RET_ALLOW),
 ];
 
-pub(crate) fn install_socket_filter() -> io::Result<()> {
-    let program = sock_fprog { len: SOCKET_FILTER.len() as u16, filter: SOCKET_FILTER.as_ptr().cast_mut() };
+pub(crate) struct NetworkSandbox(());
+
+impl NetworkSandbox {
+    pub(crate) fn new_epoll(&self) -> io::Result<OwnedFd> {
+        let descriptor = epoll::create(epoll::CreateFlags::empty())?;
+        fcntl_setfd(&descriptor, FdFlags::CLOEXEC)?;
+        Ok(descriptor)
+    }
+}
+
+pub(crate) fn install() -> io::Result<NetworkSandbox> {
+    rustix::thread::set_no_new_privs(true)?;
+    let program = sock_fprog { len: NETWORK_FILTER.len() as u16, filter: NETWORK_FILTER.as_ptr().cast_mut() };
     // SAFETY: seccomp copies this valid UAPI descriptor and the static instruction array
     // synchronously. The kernel never writes through the program's instruction pointer.
     let result = unsafe { libc::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &raw const program) };
     match result {
-        0 => Ok(()),
+        0 => Ok(NetworkSandbox(())),
         -1 => Err(io::Error::last_os_error()),
         thread => Err(io::Error::other(format!("seccomp could not synchronize thread {thread}"))),
     }
@@ -101,11 +120,12 @@ pub(crate) fn install_socket_filter() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::FromRawFd;
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
 
     const PROBE: &str = "MANGANESE_SOCKET_POLICY_CASE";
+    const EXEC_PROBE: &str = "MANGANESE_EXEC_POLICY_CASE";
 
     fn socket(domain: u64, kind: u64, protocol: u64) -> io::Result<OwnedFd> {
         // SAFETY: socket takes integer values and returns a fresh descriptor on success.
@@ -131,8 +151,7 @@ mod tests {
         if case == "unsupported-type" || case == "allowed" {
             assert!(socket(domain, kind, protocol).is_ok());
         }
-        rustix::thread::set_no_new_privs(true).unwrap();
-        install_socket_filter().unwrap();
+        install().unwrap();
         if case == "allowed" {
             assert_eq!(socket(domain, kind, protocol).unwrap_err().raw_os_error(), Some(EPERM));
             assert!(socket(AF_UNIX as u64, (SOCK_STREAM | SOCK_CLOEXEC) as u64, 0).is_ok());
@@ -158,6 +177,48 @@ mod tests {
                 .args(["--exact", "network_sandbox::tests::socket_probe", "--ignored"])
                 .env(PROBE, case).output().unwrap();
             if case == "allowed" {
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            } else {
+                assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{case}: {}", String::from_utf8_lossy(&output.stdout));
+            }
+        }
+    }
+
+    fn invalid_exec(case: &str) -> io::Error {
+        let path = std::ptr::null::<libc::c_char>();
+        let arguments = std::ptr::null::<*const libc::c_char>();
+        // SAFETY: these invalid pointers are only passed to the kernel, which rejects them.
+        let result = unsafe {
+            match case {
+                "execve" => libc::syscall(SYS_execve, path, arguments, arguments),
+                "execveat" => libc::syscall(SYS_execveat, libc::AT_FDCWD, path, arguments, arguments, 0),
+                _ => panic!("unrecognized exec policy case"),
+            }
+        };
+        assert_eq!(result, -1);
+        io::Error::last_os_error()
+    }
+
+    #[test]
+    #[ignore = "execed by the network execution policy test"]
+    fn exec_probe() {
+        let case = std::env::var(EXEC_PROBE).unwrap();
+        if case == "execve" {
+            assert_eq!(invalid_exec(&case).raw_os_error(), Some(libc::EFAULT));
+        }
+        install().unwrap();
+        let error = invalid_exec(&case);
+        assert_eq!(case, "execve");
+        assert_eq!(error.raw_os_error(), Some(EPERM));
+    }
+
+    #[test]
+    fn the_kernel_denies_execution_after_startup() {
+        for case in ["execve", "execveat"] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "network_sandbox::tests::exec_probe", "--ignored"])
+                .env(EXEC_PROBE, case).output().unwrap();
+            if case == "execve" {
                 assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
             } else {
                 assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{case}: {}", String::from_utf8_lossy(&output.stdout));

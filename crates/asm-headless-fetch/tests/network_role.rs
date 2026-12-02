@@ -110,15 +110,26 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
     let mut worker = spawn(relay.address());
     let response = smol::block_on(worker.fetch("http://forms.test/platform", Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
     assert_eq!(response.body, b"platform witness");
-    let child = format!("/proc/{}/status", worker.pid());
-    let child = std::fs::read_to_string(child).unwrap();
-    assert_eq!(field(&child, "NoNewPrivs:").as_deref(), Some("1"));
-    assert_eq!(field(&child, "Seccomp:").as_deref(), Some("2"));
+    let child_path = format!("/proc/{}", worker.pid());
+    let child = Path::new(&child_path);
+    let child_status = std::fs::read_to_string(child.join("status")).unwrap();
+    assert_eq!(field(&child_status, "NoNewPrivs:").as_deref(), Some("1"));
+    assert_eq!(field(&child_status, "Seccomp:").as_deref(), Some("2"));
     let count = |status: &str| field(status, "Seccomp_filters:").unwrap().parse::<u32>().unwrap();
-    assert_eq!(count(&child), count(&parent_before) + 1);
-    for fd in std::fs::read_dir(format!("/proc/{}/fd", worker.pid())).unwrap() {
-        assert_ne!(std::fs::read_link(fd.unwrap().path()).unwrap(), Path::new("anon_inode:[timerfd]"));
+    assert_eq!(count(&child_status), count(&parent_before) + 1);
+    let mut epoll_count = 0;
+    for fd in std::fs::read_dir(child.join("fd")).unwrap() {
+        let fd = fd.unwrap();
+        let target = std::fs::read_link(fd.path()).unwrap();
+        assert_ne!(target, Path::new("anon_inode:[timerfd]"));
+        if target == Path::new("anon_inode:[eventpoll]") {
+            let info = std::fs::read_to_string(child.join("fdinfo").join(fd.file_name())).unwrap();
+            let flags = u32::from_str_radix(&field(&info, "flags:").unwrap(), 8).unwrap();
+            assert_ne!(flags & libc::O_CLOEXEC as u32, 0);
+            epoll_count += 1;
+        }
     }
+    assert_eq!(epoll_count, 1);
     let parent_after = std::fs::read_to_string("/proc/self/status").unwrap();
     assert_eq!(field(&parent_before, "NoNewPrivs:"), field(&parent_after, "NoNewPrivs:"));
     assert_eq!(count(&parent_before), count(&parent_after));

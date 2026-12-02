@@ -462,6 +462,30 @@ impl Poller {
         Ok(Self::from_backend(poller))
     }
 
+    /// Takes ownership of an empty Linux epoll instance.
+    ///
+    /// The instance must be exclusively owned by this poller. Deadlines go
+    /// directly to the epoll wait operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the descriptor lacks close-on-exec, if the instance
+    /// cannot register its notifier, or if the test poll backend is selected.
+    #[cfg(target_os = "linux")]
+    pub fn from_epoll(
+        epoll_fd: std::os::fd::OwnedFd,
+    ) -> io::Result<Poller> {
+        #[cfg(not(polling_test_poll_backend))]
+        {
+            Ok(Self::from_backend(sys::Poller::from_epoll(epoll_fd)?))
+        }
+        #[cfg(polling_test_poll_backend)]
+        {
+            drop(epoll_fd);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     fn from_backend(poller: sys::Poller) -> Self {
         Self {
             poller,

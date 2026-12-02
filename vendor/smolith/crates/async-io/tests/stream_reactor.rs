@@ -6,13 +6,19 @@ use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::time::Duration;
 
-use async_io::{block_on, initialize_stream_reactor, Async, Timer};
+use async_io::{block_on, initialize_stream_reactor_with_epoll, Async, Timer};
 use futures_lite::future::{or, poll_once};
 use futures_lite::io::AsyncReadExt;
+use rustix::event::epoll;
 
 #[test]
 fn waits_for_both_directions_and_observes_peer_eof() -> io::Result<()> {
-    initialize_stream_reactor()?;
+    let without_cloexec = epoll::create(epoll::CreateFlags::empty())?;
+    let error = initialize_stream_reactor_with_epoll(without_cloexec).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+
+    let poller = epoll::create(epoll::CreateFlags::CLOEXEC)?;
+    initialize_stream_reactor_with_epoll(poller)?;
     let (mut local, mut peer) = UnixStream::pair()?;
     local.set_nonblocking(true)?;
     let mut queued = 0;

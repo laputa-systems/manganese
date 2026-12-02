@@ -47,6 +47,7 @@ impl Poller {
     /// Creates a new poller.
     pub fn new() -> io::Result<Poller> {
         Self::new_with_timer(
+            epoll::create(epoll::CreateFlags::CLOEXEC)?,
             WakeMode::Oneshot,
             #[cfg(not(target_os = "redox"))]
             || {
@@ -61,18 +62,22 @@ impl Poller {
 
     #[cfg(not(target_os = "redox"))]
     pub fn new_without_timerfd() -> io::Result<Poller> {
-        Self::new_with_timer(WakeMode::Level, || None)
+        Self::new_with_timer(epoll::create(epoll::CreateFlags::CLOEXEC)?, WakeMode::Level, || None)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn from_epoll(epoll_fd: OwnedFd) -> io::Result<Poller> {
+        if !fcntl_getfd(&epoll_fd)?.contains(FdFlags::CLOEXEC) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "epoll descriptor must be close-on-exec"));
+        }
+        Self::new_with_timer(epoll_fd, WakeMode::Level, || None)
     }
 
     fn new_with_timer(
+        epoll_fd: OwnedFd,
         notifier_mode: WakeMode,
         #[cfg(not(target_os = "redox"))] create_timer: impl FnOnce() -> Option<OwnedFd>,
     ) -> io::Result<Poller> {
-        // Create an epoll instance.
-        //
-        // Use `epoll_create1` with `EPOLL_CLOEXEC`.
-        let epoll_fd = epoll::create(epoll::CreateFlags::CLOEXEC)?;
-
         // Set up notifier and timerfd.
         let notifier = Notifier::new()?;
         #[cfg(not(target_os = "redox"))]

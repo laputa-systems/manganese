@@ -118,7 +118,21 @@ pub fn initialize_reactor_without_timerfd() -> io::Result<()> {
 /// or an I/O error if epoll initialization fails.
 #[cfg(target_os = "linux")]
 pub fn initialize_stream_reactor() -> io::Result<()> {
-    Reactor::initialize_stream_reactor()
+    Reactor::initialize_stream_reactor(polling::Poller::new_without_timerfd)
+}
+
+/// Initializes the Linux byte-stream reactor using an owned epoll descriptor.
+///
+/// Supply an empty, exclusively owned epoll instance with close-on-exec set.
+/// Call at startup before using async I/O or timers.
+///
+/// # Errors
+///
+/// Returns an error if the reactor is already initialized, the supplied
+/// descriptor cannot initialize the reactor, or the test backend is selected.
+#[cfg(target_os = "linux")]
+pub fn initialize_stream_reactor_with_epoll(epoll: std::os::fd::OwnedFd) -> io::Result<()> {
+    Reactor::initialize_stream_reactor(|| polling::Poller::from_epoll(epoll))
 }
 
 /// A future or stream that emits timed events.

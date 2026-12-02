@@ -109,22 +109,30 @@ impl Reactor {
     }
 
     pub(crate) fn initialize_without_timerfd() -> io::Result<()> {
-        Self::initialize(Readiness::Oneshot)
+        Self::initialize(Readiness::Oneshot, Poller::new_without_timerfd)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn initialize_stream_reactor() -> io::Result<()> {
+    pub(crate) fn initialize_stream_reactor(create_poller: impl FnOnce() -> io::Result<Poller>) -> io::Result<()> {
         #[cfg(not(polling_test_poll_backend))]
-        return Self::initialize(Readiness::LevelStreams);
+        {
+            Self::initialize(Readiness::LevelStreams, create_poller)
+        }
         #[cfg(polling_test_poll_backend)]
-        Err(io::ErrorKind::Unsupported.into())
+        {
+            drop(create_poller);
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
-    fn initialize(readiness: Readiness) -> io::Result<()> {
+    fn initialize(
+        readiness: Readiness,
+        create_poller: impl FnOnce() -> io::Result<Poller>,
+    ) -> io::Result<()> {
         if REACTOR.get().is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        let poller = Poller::new_without_timerfd()?;
+        let poller = create_poller()?;
         REACTOR
             .set(Self::new(poller, readiness))
             .map_err(|_| io::ErrorKind::AlreadyExists)?;

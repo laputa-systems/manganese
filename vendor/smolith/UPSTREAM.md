@@ -5,14 +5,14 @@ Base: 20cbbd098753faac48542ea346606fc0a8ccd87d
 Branch: main
 Pushed commits
 
-- `c7868ee5456ef918fae47eb8fd683da624834155` on `main` for laputa-async-io, laputa-polling and laputa-smol (2026-12-02).
+- `93194018419f221db3ed6a06ebda44f57ecf5719` on `main` for laputa-async-io, laputa-polling and laputa-smol (2026-12-02).
 - `fa5abf200b282e6e99faf4002c5226058e672e9b` on `main` for laputa-h2-futures-lite (2026-12-01).
 - `d8d423717b49d2c1a213e5dc5d05028c204254b9` on `lane/manganese-websocket-raw` for h12tiny-web and laputa-fastwebsockets-futures-lite (2026-12-01).
 - `294d6c3ed53537aa50493c1a0bd20fc82fc37332` on `main` for the other crates (2026-11-26).
 
-The network child selects Smol's level-triggered stream reactor. The reactor
-registers read and write interest when waiters arrive and passes deadlines
-directly to the epoll wait operation.
+The network child gives its close-on-exec epoll descriptor to Smol's
+level-triggered stream reactor. The reactor registers read and write interest
+when waiters arrive and passes deadlines directly to the epoll wait operation.
 
 Patch: HTTP/1 client wire hooks in laputa-hyper-futures-lite. `hyper::ext::Http1RequestHead` writes a request head byte for byte and frames its body as declared; `hyper::ext::frame_response` hands every transport read of a response, including end of stream and read errors before the first byte, to a caller's `ResponseFraming`, which parses the head, frames the body and decides whether the connection is kept. laputa-fastwebsockets-futures-lite carries the reserved1 bit through `Frame::rsv1`, `set_rsv1` and `is_masked` and accepts it on reads only through `WebSocketRead::set_allow_rsv1`, so an extension such as permessage-deflate can read and write compressed frames while reserved2 and reserved3 stay rejected. h12tiny-web adds the generic `websocket-client` opening handshake: `WebSocketClientHandshake` writes the exact request head from the target, authority, Origin, User-Agent, Accept-Encoding, Accept-Language, subprotocols, caller headers and extension offer, and `WebSocketClientRequest::connect` validates the 101 response over a non-Send stream before returning the framed connection, while `connect_raw` preserves individual frames for extension processing; `connect_websocket` keeps its hyper-based behavior. laputa-h2-futures-lite writes a request's pseudo-headers as `:method, :authority, :scheme, :path`, Chromium's order, keeps a header string's literal representation unless Huffman is strictly shorter as Chromium's HPACK encoder does, and `frame::decode_headers` decodes a HEADERS payload's HPACK block, skipping its priority prefix and padding, into the fields in wire order. It reports peer EOF as `UnexpectedEof` on pending responses and client readiness. Its receive stream exposes per-stream byte counts for final header-block frames and DATA frame headers plus unpadded payload.
 
