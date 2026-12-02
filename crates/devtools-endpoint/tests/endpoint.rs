@@ -955,3 +955,67 @@ fn browser_close_stops_the_endpoint_after_the_requester_disconnects() {
     ));
     assert!(stopped, "browser did not stop after the requester disconnected");
 }
+
+#[test]
+fn streams_document_progress_per_network_session() {
+    let endpoint = endpoint();
+    let mut first = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    let mut second = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    for page in [&mut first, &mut second] {
+        send_command(page, r#"{"id":1,"method":"Network.enable"}"#);
+        assert!(next_message(page).contains(r#""id":1,"result""#));
+    }
+    send_command(&mut first, r#"{"id":2,"method":"Network.streamResourceContent","params":{"requestId":"absent"}}"#);
+    assert!(next_message(&mut first).contains("Request with the provided ID does not exists"));
+    let capture = endpoint.event_publisher().observe_document(launch::PAGE_ID, "request");
+    capture.receive_chunk(b"prefix", 1.0);
+    assert!(!next_message(&mut first).contains("\"data\":"));
+    assert!(!next_message(&mut second).contains("\"data\":"));
+    for id in [3, 4] {
+        send_command(&mut first, &format!(r#"{{"id":{id},"method":"Network.streamResourceContent","params":{{"requestId":"request"}}}}"#));
+        assert!(next_message(&mut first).contains(r#""bufferedData":"cHJlZml4""#));
+    }
+    capture.receive_chunk(b"tail", 2.0);
+    let event = next_message(&mut first);
+    assert!(event.contains(r#""dataLength":4,"encodedDataLength":0,"data":"dGFpbA==""#), "{event}");
+    let event = next_message(&mut second);
+    assert!(!event.contains("\"data\":"), "{event}");
+    send_command(&mut second, r#"{"id":5,"method":"Network.streamResourceContent","params":{"requestId":"request"}}"#);
+    assert!(next_message(&mut second).contains(r#""bufferedData":"cHJlZml4dGFpbA==""#));
+    capture.fail();
+    send_command(&mut first, r#"{"id":6,"method":"Network.streamResourceContent","params":{"requestId":"request"}}"#);
+    assert!(next_message(&mut first).contains(r#""bufferedData":"cHJlZml4dGFpbA==""#));
+    let complete = endpoint.event_publisher().observe_document(launch::PAGE_ID, "complete");
+    complete.receive_chunk(b"done", 3.0);
+    next_message(&mut first);
+    next_message(&mut second);
+    complete.finish(b"text/plain", b"done");
+    send_command(&mut first, r#"{"id":7,"method":"Network.streamResourceContent","params":{"requestId":"complete"}}"#);
+    assert!(next_message(&mut first).contains("Request with the provided ID has already finished loading"));
+    send_command(&mut first, r#"{"id":8,"method":"Network.getResponseBody","params":{"requestId":"complete"}}"#);
+    assert!(next_message(&mut first).contains(r#""body":"done","base64Encoded":false"#));
+}
+
+#[test]
+fn stream_buffer_eviction_and_network_disable_are_explicit() {
+    let endpoint = endpoint();
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut page, r#"{"id":1,"method":"Network.enable","params":{"maxResourceBufferSize":3}}"#);
+    next_message(&mut page);
+    let capture = endpoint.event_publisher().observe_document(launch::PAGE_ID, "limited");
+    capture.receive_chunk(b"four", 1.0);
+    next_message(&mut page);
+    send_command(&mut page, r#"{"id":2,"method":"Network.streamResourceContent","params":{"requestId":"limited"}}"#);
+    assert!(next_message(&mut page).contains("Request content was evicted from inspector cache"));
+    send_command(&mut page, r#"{"id":3,"method":"Network.enable"}"#);
+    next_message(&mut page);
+    send_command(&mut page, r#"{"id":4,"method":"Network.streamResourceContent","params":{"requestId":"limited"}}"#);
+    assert!(next_message(&mut page).contains("Request content was evicted from inspector cache"));
+    send_command(&mut page, r#"{"id":5,"method":"Network.disable"}"#);
+    next_message(&mut page);
+    send_command(&mut page, r#"{"id":6,"method":"Network.enable"}"#);
+    next_message(&mut page);
+    capture.receive_chunk(b"ignored", 2.0);
+    send_command(&mut page, r#"{"id":7,"method":"Network.streamResourceContent","params":{"requestId":"limited"}}"#);
+    assert!(next_message(&mut page).contains("Request with the provided ID does not exists"));
+}

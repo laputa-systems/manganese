@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 
@@ -6,22 +6,73 @@ const DEFAULT_RESOURCE_LIMIT: usize = 20_000_000;
 const DEFAULT_TOTAL_LIMIT: usize = 200_000_000;
 pub(crate) const UNKNOWN: &str = "No resource with given identifier found";
 const EVICTED: &str = "Request content was evicted from inspector cache";
+pub(crate) const STREAM_UNKNOWN: &str = "Request with the provided ID does not exists";
+pub(crate) const STREAM_FINISHED: &str = "Request with the provided ID has already finished loading";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StreamStatus { Loading, Finished, Failed }
+
+#[derive(Debug)]
+pub(crate) struct StreamProgress {
+    pub(crate) bytes: Option<Vec<u8>>,
+    pub(crate) status: StreamStatus,
+}
+
+impl StreamProgress {
+    pub(crate) fn new() -> Self { Self { bytes: Some(Vec::new()), status: StreamStatus::Loading } }
+    pub(crate) fn receive(&mut self, bytes: &[u8]) {
+        if let Some(buffer) = &mut self.bytes {
+            if bytes.len() > DEFAULT_RESOURCE_LIMIT.saturating_sub(buffer.len()) { self.bytes = None; }
+            else { buffer.extend_from_slice(bytes); }
+        }
+    }
+}
+
+struct StreamSession {
+    id: String,
+    progress: Arc<Mutex<StreamProgress>>,
+    active: bool,
+    evicted: bool,
+}
 
 pub(crate) struct NetworkSession {
     limit: usize,
     loading: Option<String>,
     completed: Option<(String, CapturedBody)>,
+    stream: Option<StreamSession>,
 }
 
 enum CapturedBody { Available(Arc<Body>), Evicted }
 
 impl NetworkSession {
     pub(crate) fn new(resource: Option<i32>, total: Option<i32>) -> Self {
-        Self { limit: buffer_limit(resource, total), loading: None, completed: None }
+        Self { limit: buffer_limit(resource, total), loading: None, completed: None, stream: None }
     }
 
-    pub(crate) fn start(&mut self, id: &str) {
+    pub(crate) fn start(&mut self, id: &str, progress: Arc<Mutex<StreamProgress>>) {
         self.loading = Some(id.to_owned());
+        self.stream = Some(StreamSession { id: id.to_owned(), progress, active: false, evicted: false });
+    }
+
+    pub(crate) fn stream_progress(&self, id: &str) -> Result<Arc<Mutex<StreamProgress>>, &'static str> {
+        if let Some(stream) = &self.stream && stream.id == id { return Ok(Arc::clone(&stream.progress)); }
+        if self.completed.as_ref().is_some_and(|(request, _)| request == id) { return Err(STREAM_FINISHED); }
+        Err(STREAM_UNKNOWN)
+    }
+
+    pub(crate) fn stream(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>, data: &StreamProgress) -> Result<String, &'static str> {
+        let stream = self.stream.as_mut().filter(|stream| stream.id == id && Arc::ptr_eq(&stream.progress, progress)).ok_or(STREAM_UNKNOWN)?;
+        if data.status == StreamStatus::Finished { return Err(STREAM_FINISHED); }
+        if data.bytes.as_ref().is_none_or(|bytes| bytes.len() > self.limit) { stream.evicted = true; }
+        let bytes = data.bytes.as_ref().filter(|bytes| !stream.evicted && bytes.len() <= self.limit).ok_or(EVICTED)?;
+        stream.active = true;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    pub(crate) fn receive(&mut self, id: &str, progress: &Arc<Mutex<StreamProgress>>, data: &StreamProgress) -> Option<bool> {
+        let stream = self.stream.as_mut().filter(|stream| stream.id == id && Arc::ptr_eq(&stream.progress, progress))?;
+        if data.bytes.as_ref().is_none_or(|bytes| bytes.len() > self.limit) { stream.evicted = true; }
+        Some(stream.active)
     }
 
     pub(crate) fn configure(&mut self, resource: Option<i32>, total: Option<i32>) {

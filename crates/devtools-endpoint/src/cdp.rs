@@ -122,6 +122,7 @@ pub(crate) fn download_command(message: &[u8], attached: bool, has_context: impl
 pub(crate) enum SessionControl {
     EnableNetwork { resource: Option<i32>, total: Option<i32> },
     ResponseBody(String),
+    StreamResource(String),
     CacheDisabled(bool),
     DisableNetwork,
     ClearCache,
@@ -253,6 +254,8 @@ pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(
     let result = match command.method() {
         b"Network.getResponseBody" => deserialize_params(command.params(), &[Field { name: "requestId", kind: FieldKind::String, optional: false }])
             .map(|values| SessionControl::ResponseBody(string_field(&values, 0).expect("the required request ID was validated").to_owned())),
+        b"Network.streamResourceContent" => deserialize_params(command.params(), &[Field { name: "requestId", kind: FieldKind::String, optional: false }])
+            .map(|values| SessionControl::StreamResource(string_field(&values, 0).expect("the required request ID was validated").to_owned())),
         b"Network.enable" => {
             let fields = [
                 Field { name: "maxTotalBufferSize", kind: FieldKind::Int, optional: true },
@@ -337,6 +340,13 @@ pub(crate) fn body_reply(id: i32, result: Result<std::sync::Arc<crate::document_
     match result {
         Ok(body) => Reply { call_id: Some(id), body: Ok(body.result()) }.serialize(),
         Err(message) => Reply::error(Some(id), -32000, message).serialize(),
+    }
+}
+
+pub(crate) fn stream_reply(id: i32, result: Result<String, &'static str>) -> Vec<u8> {
+    match result {
+        Ok(data) => Reply { call_id: Some(id), body: Ok(format!("{{\"bufferedData\":\"{data}\"}}")) }.serialize(),
+        Err(message) => Reply::error(Some(id), INVALID_PARAMS, message).serialize(),
     }
 }
 

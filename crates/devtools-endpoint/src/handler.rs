@@ -120,6 +120,7 @@ impl SessionSink {
             (active, changed)
         };
         self.fetch.lock().expect("fetch session state is not poisoned").disable();
+        self.network.lock().expect("session network state is not poisoned").take();
         if changed && let Some((target, registry)) = &self.attachment_target && let Some(registry) = registry.upgrade() {
             registry.lock().expect("no code panics while holding the registry").publish_changed(target);
         }
@@ -752,6 +753,20 @@ impl Handler {
                 let result = sink.network.lock().expect("session network state is not poisoned").as_ref()
                     .ok_or(crate::document_body::UNKNOWN).and_then(|network| network.get(&request));
                 return Some(Answer { reply: crate::cdp::body_reply(id, result), enabled_network: false });
+            }
+            SessionControl::StreamResource(request) => {
+                let progress = sink.network.lock().expect("session network state is not poisoned").as_ref()
+                    .ok_or(crate::document_body::STREAM_UNKNOWN).and_then(|network| network.stream_progress(&request));
+                let progress = match progress {
+                    Ok(progress) => progress,
+                    Err(error) => return Some(Answer { reply: crate::cdp::stream_reply(id, Err(error)), enabled_network: false }),
+                };
+                let state = progress.lock().expect("document stream state is not poisoned");
+                let mut network = sink.network.lock().expect("session network state is not poisoned");
+                let result = network.as_mut().ok_or(crate::document_body::STREAM_UNKNOWN)
+                    .and_then(|network| network.stream(&request, &progress, &state));
+                sink.push(&crate::cdp::stream_reply(id, result));
+                return Some(Answer { reply: Vec::new(), enabled_network: false });
             }
         }
         Some(Answer { reply: crate::cdp::discovery_reply(id), enabled_network: false })

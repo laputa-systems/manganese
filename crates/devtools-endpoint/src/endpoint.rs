@@ -6,6 +6,7 @@ use std::sync::Mutex;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use base64::Engine as _;
 
 use smol::Executor;
 use smol::channel::Sender;
@@ -364,15 +365,16 @@ impl EventPublisher {
     /// Begins response-body capture for the Network sessions observing this document request.
     pub fn observe_document(&self, frame: &str, request: &str) -> DocumentCapture {
         let mut sessions = Vec::new();
+        let progress = Arc::new(Mutex::new(crate::document_body::StreamProgress::new()));
         if let Some(handler) = self.0.upgrade() {
             for sink in handler.subscribers(&Session::Page(frame.to_owned())) {
                 if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
-                    network.start(request);
+                    network.start(request, Arc::clone(&progress));
                     sessions.push(Arc::downgrade(&sink));
                 }
             }
         }
-        DocumentCapture { request: request.to_owned(), sessions }
+        DocumentCapture { request: request.to_owned(), sessions, progress }
     }
 
     /// Delivers a Page notification to the enabled sessions attached to this target.
@@ -387,13 +389,52 @@ impl EventPublisher {
 }
 
 /// The observing sessions of one document request, across its redirects.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DocumentCapture {
     request: String,
     sessions: Vec<Weak<SessionSink>>,
+    progress: Arc<Mutex<crate::document_body::StreamProgress>>,
+}
+
+impl std::fmt::Debug for DocumentCapture {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("DocumentCapture").finish_non_exhaustive()
+    }
 }
 
 impl DocumentCapture {
+    /// Retains document bytes and emits a data event to each observing Network session.
+    ///
+    /// # Panics
+    /// Panics if `timestamp` is not finite.
+    pub fn receive_chunk(&self, bytes: &[u8], timestamp: f64) {
+        assert!(timestamp.is_finite(), "document event timestamps must be finite");
+        if bytes.is_empty() { return; }
+        let mut progress = self.progress.lock().expect("document stream state is not poisoned");
+        if progress.status != crate::document_body::StreamStatus::Loading { return; }
+        progress.receive(bytes);
+        let mut request = String::new();
+        crate::json::protocol_string(&self.request, &mut request);
+        let prefix = format!("{{\"method\":\"Network.dataReceived\",\"params\":{{\"requestId\":{request},\"timestamp\":{timestamp},\"dataLength\":{},\"encodedDataLength\":0", bytes.len());
+        let encoded = std::cell::OnceCell::new();
+        for sink in self.sessions.iter().filter_map(Weak::upgrade) {
+            let mut network = sink.network.lock().expect("session network state is not poisoned");
+            if let Some(active) = network.as_mut().and_then(|network| network.receive(&self.request, &self.progress, &progress)) {
+                let event = if active {
+                    let data = encoded.get_or_init(|| base64::engine::general_purpose::STANDARD.encode(bytes));
+                    format!("{prefix},\"data\":\"{data}\"}}}}")
+                } else { format!("{prefix}}}}}") };
+                sink.push(event.as_bytes());
+            }
+        }
+    }
+
+    /// Marks an unsuccessful transfer while retaining any received bytes.
+    pub fn fail(&self) {
+        let mut progress = self.progress.lock().expect("document stream state is not poisoned");
+        if progress.status == crate::document_body::StreamStatus::Loading { progress.status = crate::document_body::StreamStatus::Failed; }
+    }
+
     /// Discards the previous loader's retained response when this document commits.
     pub fn commit(&self) {
         for sink in self.sessions.iter().filter_map(Weak::upgrade) {
@@ -405,6 +446,11 @@ impl DocumentCapture {
 
     /// Makes the received, decompressed document available before loadingFinished is delivered.
     pub fn finish(&self, content_type: &[u8], bytes: &[u8]) {
+        {
+            let mut progress = self.progress.lock().expect("document stream state is not poisoned");
+            progress.status = crate::document_body::StreamStatus::Finished;
+            progress.bytes = None;
+        }
         let body = std::cell::OnceCell::new();
         for sink in self.sessions.iter().filter_map(Weak::upgrade) {
             if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
