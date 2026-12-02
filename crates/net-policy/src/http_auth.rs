@@ -7,15 +7,36 @@ pub struct BasicChallenge {
 }
 
 /// Finds a Basic server challenge in a 401 response, preserving its decoded realm.
+/// Only the first challenge in each field is considered.
 #[must_use]
 pub fn basic_server_challenge(status: u16, headers: &[(&str, &str)]) -> Option<BasicChallenge> {
     if status != 401 { return None; }
     headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
-        .find_map(|(_, value)| parse_basic(value))
+        .find_map(|(_, value)| parse_basic(first_challenge(value)))
 }
 
 fn token(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+fn first_challenge(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if escaped { escaped = false; continue; }
+        if quoted && byte == b'\\' { escaped = true; continue; }
+        if byte == b'"' { quoted = !quoted; continue; }
+        if quoted || byte != b',' { continue; }
+        let mut next = index + 1;
+        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') { next += 1; }
+        let start = next;
+        while next < bytes.len() && token(bytes[next]) { next += 1; }
+        if next == start { continue; }
+        while next < bytes.len() && matches!(bytes[next], b' ' | b'\t') { next += 1; }
+        if bytes.get(next) != Some(&b'=') { return &value[..index]; }
+    }
+    value
 }
 
 fn parse_basic(value: &str) -> Option<BasicChallenge> {
@@ -123,12 +144,13 @@ pub struct DigestChallenge {
     stale: bool,
 }
 
-/// Parses an individual Digest challenge from a 401 response header.
+/// Finds a Digest server challenge in a 401 response.
+/// Only the first challenge in each field is considered.
 #[must_use]
 pub fn digest_server_challenge(status: u16, headers: &[(&str, &str)]) -> Option<DigestChallenge> {
     if status != 401 { return None; }
     headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("www-authenticate"))
-        .find_map(|(_, value)| parse_digest(value))
+        .find_map(|(_, value)| parse_digest(first_challenge(value)))
 }
 
 fn parse_digest(value: &str) -> Option<DigestChallenge> {

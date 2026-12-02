@@ -2,7 +2,7 @@ use net_policy::http_auth::{basic_server_challenge, BasicCredentials, BasicChall
 
 #[test]
 fn recognizes_server_challenge_and_quoted_realm() {
-    let headers = [("wWw-AuThEnTiCaTe", "Digest realm=other, bAsIc realm=\"witness, \\\"realm\\\"\"")];
+    let headers = [("wWw-AuThEnTiCaTe", "bAsIc realm=\"witness, \\\"realm\\\"\"")];
     assert_eq!(basic_server_challenge(401, &headers), Some(BasicChallenge { realm: "witness, \"realm\"".into() }));
     assert_eq!(basic_server_challenge(401, &[("WWW-Authenticate", "Basic realm=\"bad\\\rvalue\"")]), None);
     assert_eq!(basic_server_challenge(407, &headers), None);
@@ -48,4 +48,23 @@ fn digest_renews_only_a_replacement_nonce_for_the_same_realm_and_algorithm() {
     assert!(!parse("Digest realm=account, nonce=original, algorithm=SHA-256, stale=true").refreshes(&used));
     assert!(!parse("Digest realm=other, nonce=renewed, algorithm=SHA-256, stale=true").refreshes(&used));
     assert!(!parse("Digest realm=account, nonce=renewed, algorithm=MD5, stale=true").refreshes(&used));
+}
+
+#[test]
+fn combined_fields_use_only_the_first_challenge() {
+    use net_policy::http_auth::digest_server_challenge;
+    let digest = "Digest realm=\"witness\", nonce=\"testnonce\", qop=\"auth,auth-int\", algorithm=MD5";
+    let basic_first = format!("Basic realm=\"basic, realm\", {digest}");
+    let digest_first = format!("{digest}, Basic realm=basic");
+    assert_eq!(basic_server_challenge(401, &[("WWW-Authenticate", &basic_first)]).unwrap().realm, "basic, realm");
+    assert!(digest_server_challenge(401, &[("WWW-Authenticate", &basic_first)]).is_none());
+    assert!(basic_server_challenge(401, &[("WWW-Authenticate", &digest_first)]).is_none());
+    assert_eq!(digest_server_challenge(401, &[("WWW-Authenticate", &digest_first)]).unwrap().realm(), "witness");
+    for field in ["Digest realm=x, nonce=\"\", Basic realm=basic", "Negotiate YWJjZA==, Basic realm=basic"] {
+        assert!(basic_server_challenge(401, &[("WWW-Authenticate", field)]).is_none());
+        assert!(digest_server_challenge(401, &[("WWW-Authenticate", field)]).is_none());
+    }
+    let separate = [("WWW-Authenticate", "Digest realm=x, nonce=\"\""), ("WWW-Authenticate", "Basic realm=basic")];
+    assert!(digest_server_challenge(401, &separate).is_none());
+    assert_eq!(basic_server_challenge(401, &separate).unwrap().realm, "basic");
 }
