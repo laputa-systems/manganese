@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 WORK = ROOT / '.work/tmp/indexeddb-scope-recovery'
@@ -17,7 +18,7 @@ def run(*args: str, env: dict[str, str] | None = None) -> str:
 
 def fixture(profile: Path, mode: str) -> None:
     env = dict(os.environ, SCOPE_RECOVERY_PROFILE=str(profile), SCOPE_RECOVERY_MODE=mode)
-    run('cargo', 'test', '--locked', '--offline', '-p', 'profile-indexeddb',
+    run('cargo', 'test', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl', '-p', 'profile-indexeddb',
         'scope_recovery_oracle_fixture', '--', '--ignored', env=env)
 
 
@@ -27,23 +28,23 @@ def observe(profile: Path) -> list[str]:
 
 def main() -> None:
     WORK.mkdir(parents=True, exist_ok=True)
-    seed = WORK / 'seed'
-    run('python3', '-B', str(SESSION), 'idb-write', str(seed))
-    baseline = observe(seed)
-    profiles = {}
-    for mode in ('control', 'native', 'rust'):
-        path = WORK / mode
-        if path.exists():
-            shutil.rmtree(path)
-        shutil.copytree(seed, path)
-        fixture(path, 'control' if mode == 'control' else 'inject')
-        profiles[mode] = path
-    fixture(profiles['rust'], 'recover')
-    control = observe(profiles['control'])
-    native = observe(profiles['native'])
-    rust = observe(profiles['rust'])
-    assert control != baseline and control[0] == 'database "handoff-records" version 9'
-    assert native == baseline == rust
+    with tempfile.TemporaryDirectory(dir=WORK) as scratch:
+        root = Path(scratch)
+        seed = root / 'seed'
+        run('python3', '-B', str(SESSION), 'idb-write', str(seed))
+        baseline = observe(seed)
+        for mode in ('control', 'native', 'rust'):
+            path = root / mode
+            shutil.copytree(seed, path)
+            fixture(path, 'control' if mode == 'control' else 'inject')
+        fixture(root / 'rust', 'recover')
+        control = observe(root / 'control')
+        native = observe(root / 'native')
+        rust = observe(root / 'rust')
+        if control == baseline or control[0] != 'database "handoff-records" version 9':
+            raise ValueError('the negative control did not retain the interrupted version')
+        if not native == baseline == rust:
+            raise ValueError('Hydrogen and Rust did not restore the same records')
     print('Hydrogen and Rust restore the same interrupted database version and records')
 
 

@@ -509,6 +509,15 @@ and a 200 carrying a different representation replaces the entire staged file. B
 request identity encoding on recovery. Five unsuccessful retries exhaust the budget and
 leave the existing file intact.
 
+The [download restart witness](../oracle/harness/download-restart/witness.py)
+starts Hydrogen with a disposable profile and verifies the bytes already written before
+closing it. A clean close removes the partial, leaves a canceled History entry, and
+offers Retry after reopening. Retry starts a full GET with a new GUID. In the native
+host SIGKILL run, the partial survived and History had no entry at restart. Hydrogen
+offered Resume and kept the original GUID, issuing a full GET with identity encoding
+in that fixture. It made no automatic request in the five-second observation window.
+Abrupt appliance-container and candidate restart qualification remain open.
+
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,
 extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
@@ -919,6 +928,8 @@ use standard known-answer vectors. Key generation uses system entropy for the
 supported AES-GCM and HMAC algorithms. The frozen browser matches 22 observations
 of usages, lengths, extractability and the `getRandomValues` byte quota. The Rust
 byte-storage API relies on the binding to validate the JavaScript array type.
+Another 32 observations match HMAC raw and JWK import with a bit length, including
+masking unused bits, exported keys and signatures.
 Blink and V8 bindings, additional algorithms and formats, origin isolation and the
 full qualification corpus remain open.
 
@@ -978,8 +989,14 @@ after `0x01` passes for ASCII but mangles non-ASCII text in the browser, so step
 changed string including a lambda. Internal database byte layout is not compared: the evidence is
 cross-reader and cross-writer reopen, semantics and recovery, as the owner's storage rule requires.
 
-The Local Storage cases needed no change to `crates/leveldb` and exposed no new API. They consume
-the already public `leveldb::open_db`, `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
+The Local Storage assembly consumes the reusable `profile-local-storage` owner. Its atomic
+operations preserve JavaScript UTF-16 code units, canonical first-party HTTP and HTTPS storage
+keys, and per-area metadata. A separate native witness reads two Hydrogen-written origins,
+writes a third, and has Hydrogen reopen the profile. It checks lone surrogates and isolates
+clears and mutations to one origin. Partitioned and opaque storage keys remain open.
+
+The owner makes no change to `crates/leveldb`. It consumes the public `leveldb::open_db`,
+`leveldb::ChromiumOptions`, `leveldb::engine::{DB,
 ReadOptions, WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
 `DB::flush_background_work`, `DB::close` and iterator methods. The IndexedDB store added one
 option: `ChromiumOptions::comparator`, a `leveldb::Comparator` that is `Bytewise` by default or
@@ -1137,9 +1154,11 @@ What the frozen browser writes, observed in its log and matched by the store:
   whose version equals the record's.
 
 The store's lifecycle follows the backing store. `BackingStore::open` writes the scopes metadata
-if it is absent and refuses another version; it refuses a scope whose metadata still holds locks
-(`StoreError::UncommittedScope`), because reverting it needs the undo-log replay that is not
-ported, while committed scopes awaiting cleanup do not block it. It requires schema version 5,
+if it is absent and refuses another version. It rolls back scopes that still hold locks before
+exposing the store or reading its schema version. It validates the undo log and applies each
+operation in reverse sequence order. Range deletion uses bounded, synchronized batches and
+retains its undo record until the range is empty, allowing an interrupted rollback to repeat.
+Committed scopes awaiting cleanup do not block opening. The store requires schema version 5,
 refuses a data format newer than `(16, 21)` and raises an older one, as `Initialize` does.
 `database_names` and `database` read the database, object store and index metadata as
 `GetDatabaseNamesAndVersions`, `ReadObjectStores` and `ReadIndexes` do. `records` and
@@ -1216,6 +1235,13 @@ wrote: they read a one-record database built from the browser's rows and re-enco
 name key and value byte for byte. They also check the two-byte string padding and Chromium's
 `ComparisonTest` key order. Table pages are not compared.
 
+The [scope recovery witness](../oracle/harness/indexeddb-scope-recovery/witness.py)
+adds an interrupted put to a copy of a Hydrogen-written profile. Hydrogen and
+the Rust owner restore the same prior version and exact records. A copy without
+the undo record retains the interrupted version. Rust tests cover malformed
+records, delete and range undo, and resuming partially completed range deletion.
+The Hydrogen comparison covers the put path.
+
 ### Preferences
 
 The consumer is `crates/profile-preferences`, which reads and writes Chromium's `Default/Preferences`
@@ -1261,8 +1287,7 @@ The crate reads the whole document into the accepted JSON stack and refuses file
 
 ### What remains for the full M3 `profile-format` box
 
-- IndexedDB: the store does not revert an uncommitted scope from its undo log, so a profile left
-  by a browser that died inside a transaction is refused instead of recovered. It does not migrate
+- IndexedDB: a Hydrogen comparison for delete and range undo remains open. The store does not migrate
   schema versions 3 and 4, run version-change transactions (creating, renaming or deleting
   databases, object stores and indexes), inject generated keys into inline key paths, handle blobs
   and the blob journals, read values over 64 KiB (blob-wrapped or Snappy-compressed) or value
@@ -1272,9 +1297,9 @@ The crate reads the whole document into the accepted JSON stack and refuses file
   keys by bytes rather than by the comparator, which differs from LevelDB only for distinct
   encodings that `idb_cmp1` calls equal (for example the number keys 0 and -0); no case writes
   such keys.
-- The Rust side writes the Local Storage LevelDB and the cookie database directly. The full box
-  needs the M3 storage service (P03, P04, P07, P10) and cookie jar (N11) to write through their own
-  paths, and a browser-side writer that consumes a Manganese-written profile through them.
+- The Local Storage owner and live cookie jar have bidirectional profile evidence. The full box
+  still needs the browser storage service (P03, P04, P07, P10), including partitioned keys and
+  renderer consumers, and qualification of signed-in profiles.
 - Contract 5.3 also names service workers, cache and signed-in sessions, and contract
   8.4 names a full profile disk and restart; none of those surfaces are part of this bounded
   witness. The other SQLite stores in a Hydrogen profile (History, Favicons, Top Sites, Shortcuts,
