@@ -97,9 +97,14 @@ impl PageNetwork {
         let original = result?;
         self.save_cookies(url, original.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
             .map(|(_, value)| value.as_slice()));
-        let auth_url = auth_url.as_ref().expect("an intercepted HTTP request has an absolute URL");
-        let identity = self.basic_auth.borrow_mut().remember(auth_url, auth_retry);
-        let authorization = cdp.prepare_basic_identity(&self.basic_auth, identity);
+        let authorization = match auth_retry {
+            crate::cdp::AuthRetry::Basic(retry) => {
+                let url = auth_url.as_ref().expect("an intercepted HTTP request has an absolute URL");
+                let identity = self.basic_auth.borrow_mut().remember(url, retry);
+                cdp.prepare_basic_identity(&self.basic_auth, identity)
+            }
+            crate::cdp::AuthRetry::Digest(field) => field,
+        };
         let retry = crate::DocumentHeaders { download: None, cache: None, cache_load, referrer, authorization: Some(authorization),
             cookie_line: self.cookies.borrow_mut().navigation_header(url).into_bytes() };
         self.transport_request(url, retry, log, cdp).await

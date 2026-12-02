@@ -2,12 +2,13 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
-use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentInterception, DocumentRequest, EventPublisher};
+use devtools_endpoint::endpoint::{AuthenticationResponse, AuthenticationScheme, DocumentInterception, DocumentRequest, EventPublisher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
+use net_policy::http_auth::{BasicChallenge, BasicCredentials, DigestChallenge, basic_server_challenge, digest_server_challenge};
 
-use crate::basic_auth::{BasicAuthCache, BasicRetry, Identity as BasicIdentity, basic_challenge};
+use crate::basic_auth::{BasicAuthCache, BasicRetry, Identity as BasicIdentity};
 use crate::content_decoding::BodyMode;
 use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
@@ -126,8 +127,40 @@ enum Authentication {
     #[default]
     Unintercepted,
     Intercepted(DocumentInterception),
-    Retry(BasicRetry),
+    Retry(AuthRetry),
     Retried,
+}
+
+pub(crate) enum AuthRetry {
+    Basic(BasicRetry),
+    Digest(String),
+}
+
+enum Challenge {
+    Basic(BasicChallenge),
+    Digest(DigestChallenge),
+}
+
+impl Challenge {
+    fn identity(&self) -> (&str, AuthenticationScheme) {
+        match self {
+            Self::Basic(challenge) => (&challenge.realm, AuthenticationScheme::Basic),
+            Self::Digest(challenge) => (challenge.realm(), AuthenticationScheme::Digest),
+        }
+    }
+
+    fn authorize(self, credentials: BasicCredentials, method: &str, url: &str) -> Option<AuthRetry> {
+        match self {
+            Self::Basic(challenge) => Some(AuthRetry::Basic(BasicRetry { realm: challenge.realm, credentials })),
+            Self::Digest(challenge) => {
+                let request = http1::request_url::RequestUrl::parse(url).ok()?;
+                let mut nonce = [0; 8];
+                rustls_graviola::default_provider().secure_random.fill(&mut nonce).ok()?;
+                let nonce = format!("{:016x}", u64::from_be_bytes(nonce));
+                challenge.authorization(&credentials, method, request.path_for_request(), 1, &nonce).map(AuthRetry::Digest)
+            }
+        }
+    }
 }
 
 struct UsedBasicIdentity {
@@ -288,7 +321,7 @@ impl Cdp {
 
     pub(crate) fn has_auth_retry(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Retry(_)) }
 
-    pub(crate) fn take_auth_retry(&self) -> Option<BasicRetry> {
+    pub(crate) fn take_auth_retry(&self) -> Option<AuthRetry> {
         if !self.has_auth_retry() { return None; }
         let Authentication::Retry(retry) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
         Some(retry)
@@ -301,18 +334,27 @@ impl Cdp {
     }
 
     pub(crate) async fn authenticate_response(&self, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
-        if !self.intercepts_authentication() && self.used_identity.borrow().is_none() { return HeadAction::Read; }
-        let Some(challenge) = basic_challenge(status, fields.iter().copied()) else { return HeadAction::Read; };
-        if let Some(used) = self.used_identity.take() && used.identity.matches_realm(&challenge.realm) {
+        if status != 401 || (!self.intercepts_authentication() && self.used_identity.borrow().is_none()) { return HeadAction::Read; }
+        let headers: Vec<_> = fields.iter().filter_map(|(name, value)| {
+            Some((std::str::from_utf8(name).ok()?, std::str::from_utf8(value).ok()?))
+        }).collect();
+        let basic = basic_server_challenge(401, &headers);
+        if let Some(used) = self.used_identity.take() && basic.as_ref().is_some_and(|challenge| used.identity.matches_realm(&challenge.realm)) {
             used.cache.borrow_mut().forget(&used.identity);
         }
         if !self.intercepts_authentication() { return HeadAction::Read; }
-        let Some(origin) = self.state.borrow().request.as_ref().and_then(|request| url::Url::parse(&request.url).ok())
-            .map(|url| url.origin().ascii_serialization()) else { return HeadAction::Read; };
+        let Some(challenge) = digest_server_challenge(401, &headers).map(Challenge::Digest).or_else(|| basic.map(Challenge::Basic))
+            else { return HeadAction::Read; };
+        let Some((url, method)) = self.state.borrow().request.as_ref().map(|request| (request.url.clone(), request.method.clone()))
+            else { return HeadAction::Read; };
+        let Ok(address) = url::Url::parse(&url) else { return HeadAction::Read; };
+        let origin = address.origin().ascii_serialization();
+        let (realm, scheme) = challenge.identity();
         let Authentication::Intercepted(interception) = self.authentication.take() else { unreachable!() };
-        if let AuthenticationResponse::Credentials { username, password } = interception.authenticate_basic(&origin, &challenge.realm).await
-            && let Some(credentials) = net_policy::http_auth::BasicCredentials::new(&username, &password) {
-            self.authentication.replace(Authentication::Retry(BasicRetry { realm: challenge.realm, credentials }));
+        if let AuthenticationResponse::Credentials { username, password } = interception.authenticate(&origin, realm, scheme).await
+            && let Some(credentials) = BasicCredentials::new(&username, &password)
+            && let Some(retry) = challenge.authorize(credentials, &method, &url) {
+            self.authentication.replace(Authentication::Retry(retry));
             return HeadAction::Finish;
         }
         HeadAction::Read

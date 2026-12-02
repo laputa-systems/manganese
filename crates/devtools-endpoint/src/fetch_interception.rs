@@ -68,6 +68,19 @@ pub enum AuthenticationResponse {
     Credentials { username: String, password: String },
 }
 
+/// Server authentication schemes supported by the document interception handler.
+#[derive(Clone, Copy)]
+pub enum AuthenticationScheme {
+    Basic,
+    Digest,
+}
+
+impl AuthenticationScheme {
+    fn name(self) -> &'static str {
+        match self { Self::Basic => "basic", Self::Digest => "digest" }
+    }
+}
+
 /// The debugger session authorized to answer this document request's challenge.
 pub struct DocumentInterception {
     sink: Weak<SessionSink>,
@@ -121,13 +134,13 @@ impl PausedRequest {
 }
 
 impl DocumentInterception {
-    /// Pauses at a Basic server challenge until the same debugger answers or releases it.
-    pub async fn authenticate_basic(&self, origin: &str, realm: &str) -> AuthenticationResponse {
-        let Some((continuation, _pending)) = self.authentication_pause(origin, realm) else { return AuthenticationResponse::Default; };
+    /// Pauses at a server challenge until the same debugger answers or releases it.
+    pub async fn authenticate(&self, origin: &str, realm: &str, scheme: AuthenticationScheme) -> AuthenticationResponse {
+        let Some((continuation, _pending)) = self.authentication_pause(origin, realm, scheme) else { return AuthenticationResponse::Default; };
         continuation.recv().await.unwrap_or(AuthenticationResponse::Default)
     }
 
-    fn authentication_pause(&self, origin: &str, realm: &str) -> Option<(Receiver<AuthenticationResponse>, PendingPause)> {
+    fn authentication_pause(&self, origin: &str, realm: &str, scheme: AuthenticationScheme) -> Option<(Receiver<AuthenticationResponse>, PendingPause)> {
         let sink = self.sink.upgrade()?;
         let (resume, continuation) = smol::channel::bounded(1);
         {
@@ -139,7 +152,7 @@ impl DocumentInterception {
         let pending = PendingPause { sink: self.sink.clone(), id: self.id.clone() };
         let mut params = self.event_params();
         params.insert("authChallenge".into(), Json::dict([("source", Json::str("Server")), ("origin", Json::str(origin)),
-            ("scheme", Json::str("basic")), ("realm", Json::str(realm))]));
+            ("scheme", Json::str(scheme.name())), ("realm", Json::str(realm))]));
         if !pending.publish(&sink, &event("Fetch.authRequired", params)) { return None; }
         Some((continuation, pending))
     }

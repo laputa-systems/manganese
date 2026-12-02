@@ -733,9 +733,20 @@ Hydrogen and the candidate. Basic credentials stay in browser memory and are
 reused within the challenged origin and directory. The fixture checks nested
 paths, similar prefixes, siblings, a different port, removal after rejection and
 the absence of the credentials from the request-pause event. The browser keeps
-at most 20 realms and 10 paths per realm. Digest, additional retries and the
-full Network extra-info event sequence remain open.
+at most 20 realms and 10 paths per realm. Additional Basic retries and the full
+Network extra-info event sequence remain open.
 [Chromium authentication cache](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_cache.h)
+
+The Digest fixture runs through the same request-pause and challenge path. It
+checks MD5, SHA-256, both session variants, username hashing, the default
+algorithm, legacy no-qop fallback, Digest selection over a separately offered
+Basic challenge, and empty-nonce rejection. It verifies the Authorization
+response at each origin, including the canonical path and query, and checks
+that client nonces differ across requests. SHA-256 uses the pinned Graviola
+provider. RustCrypto `md-5` is used for the legacy MD5 protocol variant.
+Digest credential reuse, stale-nonce recovery, combined challenges in one
+field, and authentication beyond top-level server requests remain open.
+[Chromium Digest handler](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_handler_digest.cc)
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
@@ -744,6 +755,8 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery basic_authentication_retries_without_consuming_the_challenge_body
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session basic_credentials_stay_in_their_protection_space
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session digest_credentials_match_the_frozen_browser_at_the_origin
 ```
 
 ### Symmetric Web Crypto

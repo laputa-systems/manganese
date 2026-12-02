@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use net_policy::http_auth::{BasicChallenge, BasicCredentials, basic_server_challenge};
+use net_policy::http_auth::BasicCredentials;
 use url::{Origin, Url};
 
 const MAX_REALMS: usize = 20;
@@ -10,14 +10,6 @@ const MAX_PATHS: usize = 10;
 pub(crate) struct BasicRetry {
     pub(crate) realm: String,
     pub(crate) credentials: BasicCredentials,
-}
-
-pub(crate) fn basic_challenge<'a>(status: i32, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<BasicChallenge> {
-    if status != 401 { return None; }
-    let headers: Vec<_> = fields.filter_map(|(name, value)| {
-        Some((std::str::from_utf8(name).ok()?, std::str::from_utf8(value).ok()?))
-    }).collect();
-    basic_server_challenge(401, &headers)
 }
 
 #[derive(Default)]

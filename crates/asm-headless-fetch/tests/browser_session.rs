@@ -157,18 +157,25 @@ fn network_witness_role(relay: SocketAddr) -> NetworkRole {
 
 #[test]
 fn basic_credentials_stay_in_their_protection_space() {
+    run_auth_fixture("http-auth/witness.py", &["--protection-space"], &[0, 0, 0, 0, 0, 0, 1, 0, 0], 8);
+}
+
+#[test]
+fn digest_credentials_match_the_frozen_browser_at_the_origin() {
+    run_auth_fixture("http-auth-digest/witness.py", &[], &[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8], 9);
+}
+
+fn run_auth_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
-        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/http-auth/witness.py");
-        let mut child = FixtureProbe(Command::new("python3").arg("-B").arg(probe).args(["--protection-space", "--candidate"])
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);
+        let mut child = FixtureProbe(Command::new("python3").arg("-B").arg(probe).arg("--candidate").args(arguments)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
         let mut output = BufReader::new(child.0.stdout.take().unwrap());
         let mut ports = String::new();
         output.read_line(&mut ports).unwrap();
         let ports: Vec<u16> = ports.split_whitespace().map(|port| port.parse().unwrap()).collect();
-        let [first, other] = ports.as_slice() else { panic!("the fixture must open two HTTP origins"); };
-        let origins = [first, first, first, first, first, first, other, first, first]
-            .map(|port| RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], *port))));
-        let mut relay = spawn_relay(RelayMode::Concurrent(origins.into()));
+        let origins = routes.iter().map(|&index| RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], ports[index])))).collect();
+        let mut relay = spawn_relay(RelayMode::Concurrent(origins));
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let service = match transport {
             CacheProbeTransport::Local => NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls),
@@ -178,7 +185,7 @@ fn basic_credentials_stay_in_their_protection_space() {
         let mut observations = String::new();
         output.read_to_string(&mut observations).unwrap();
         assert!(child.0.wait().unwrap().success(), "{observations}");
-        assert_eq!(observations.lines().count(), 8);
+        assert_eq!(observations.lines().count(), expected_observations);
         service.wait_for_shutdown().unwrap();
         relay.stop_and_join();
     }

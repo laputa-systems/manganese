@@ -15,7 +15,7 @@ use smol::net::TcpStream;
 use smol::prelude::*;
 
 pub use crate::downloads::DownloadCancellation;
-pub use crate::fetch_interception::{AuthenticationResponse, DocumentInterception, DocumentRequest};
+pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentInterception, DocumentRequest};
 use crate::connection::Connection;
 use crate::connection::BrowserClose;
 use crate::handler::Config;
