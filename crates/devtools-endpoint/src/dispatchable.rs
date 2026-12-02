@@ -107,6 +107,7 @@ impl<'a> Dispatchable<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     String,
+    Utf16,
     Bool,
     Int,
     Array,
@@ -123,6 +124,7 @@ pub struct Field {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FieldValue {
     String(String),
+    Utf16(Vec<u16>),
     Bool(bool),
     Int(i32),
     Array(Vec<u8>),
@@ -172,6 +174,9 @@ pub fn deserialize_params(params: Option<&[u8]>, fields: &[Field]) -> Result<Vec
                 let value = match (field.kind, tokenizer.token()) {
                     (FieldKind::String, Token::String8) => FieldValue::String(String::from_utf8_lossy(tokenizer.string8()).into_owned()),
                     (FieldKind::String, Token::String16) => FieldValue::String(tokenizer.string16()),
+                    (FieldKind::Utf16, Token::String8) => FieldValue::Utf16(String::from_utf8_lossy(tokenizer.string8()).encode_utf16().collect()),
+                    (FieldKind::Utf16, Token::String16) => FieldValue::Utf16(tokenizer.string16_units()),
+                    (FieldKind::Utf16, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsStringValueExpected))),
                     (FieldKind::String, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsStringValueExpected))),
                     (FieldKind::Bool, Token::True) => FieldValue::Bool(true),
                     (FieldKind::Bool, Token::False) => FieldValue::Bool(false),

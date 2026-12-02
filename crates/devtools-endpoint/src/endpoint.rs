@@ -597,6 +597,13 @@ impl Endpoint {
         Some(CommittedDocument { url: page.url.clone(), replaced, target })
     }
 
+    /// Connects the browser's local storage owner to bounded debugger requests.
+    pub fn register_local_storage(&self) -> io::Result<crate::local_storage::LocalStorageRequests> {
+        let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
+        self.handler.local_storage.set(sender).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "local storage owner already registered"))?;
+        Ok(crate::local_storage::LocalStorageRequests::new(receiver))
+    }
+
     /// Connects the browser's cache owner to page-session eviction requests.
     pub fn register_cache_owner(&self) -> io::Result<CacheEvictions> {
         let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
@@ -619,6 +626,7 @@ impl Endpoint {
 impl Drop for Endpoint {
     fn drop(&mut self) {
         self.stop.close();
+        if let Some(storage) = self.handler.local_storage.get() { storage.close(); }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

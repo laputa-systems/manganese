@@ -369,7 +369,7 @@ impl Connection {
                         let attachment = root.attachments.lock().expect("attachment registry is not poisoned").get(&session_id).filter(|attachment| attachment.flattened && attachment.sink.is_active()).cloned();
                         if let Some(attachment) = attachment {
                             let page = Session::Page(attachment.target.clone());
-                            let answer = handler.handle_navigation(&page, &attachment.sink, &message)
+                            let answer = handler.handle_local_storage(&page, &attachment.sink, &message).or_else(|| handler.handle_navigation(&page, &attachment.sink, &message))
                                 .or_else(|| handler.handle_session_control(&page, &attachment.sink, &message))
                                 .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true));
                             if answer.enabled_network { attachment.sink.enable_network(); }
@@ -378,7 +378,7 @@ impl Connection {
                             reply = handler.handle_message(session, &message).reply;
                         }
                     } else {
-                        let answer = handler.handle_navigation(session, root, &message)
+                        let answer = handler.handle_local_storage(session, root, &message).or_else(|| handler.handle_navigation(session, root, &message))
                             .or_else(|| handler.handle_session_control(session, root, &message))
                             .unwrap_or_else(|| handler.handle_message(session, &message));
                         if answer.enabled_network { root.enable_network(); }
