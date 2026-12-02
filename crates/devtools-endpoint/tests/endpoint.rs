@@ -752,6 +752,70 @@ fn dropping_endpoint_closes_an_idle_keep_alive_connection() {
 }
 
 #[test]
+fn extra_headers_follow_page_sessions_and_are_snapshotted() {
+    let (endpoint, receiver) = Endpoint::start_with_navigation(
+        "127.0.0.1:0".parse().unwrap(), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    let mut sessions = Vec::new();
+    for id in [1, 2] {
+        send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+        let session = field(&next_message(&mut browser), "sessionId");
+        assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+        sessions.push(session);
+    }
+    let send = |browser: &mut TcpStream, id, session: &str, method: &str, params: &str| {
+        send_command(browser, &format!(r#"{{"id":{id},"method":"{method}","params":{params},"sessionId":"{session}"}}"#));
+    };
+    send(&mut browser, 3, &sessions[0], "Network.setExtraHTTPHeaders", r#"{"headers":{"X-Test":"first","Accept":"old"}}"#);
+    assert!(next_message(&mut browser).contains(r#""id":3,"result":{}"#));
+    send(&mut browser, 4, &sessions[1], "Network.setExtraHTTPHeaders", r#"{"headers":{"accept":"new"}}"#);
+    assert!(next_message(&mut browser).contains(r#""id":4,"result":{}"#));
+    send_command(&mut browser, r#"{"id":14,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
+    let other_target = field(&next_message(&mut browser), "targetId");
+    send_command(&mut browser, &format!(r#"{{"id":15,"method":"Target.attachToTarget","params":{{"targetId":"{other_target}","flatten":true}}}}"#));
+    let other_session = field(&next_message(&mut browser), "sessionId");
+    next_message(&mut browser);
+    send(&mut browser, 16, &other_session, "Page.navigate", r#"{"url":"http://example.test/"}"#);
+    let other = smol::block_on(receiver.recv()).unwrap();
+    assert!(other.extra_headers().is_empty());
+    assert!(other.respond(NavigationResult { frame_id: other_target, loader_id: None, error_text: None, is_download: false }));
+    next_message(&mut browser);
+    for (id, params, error) in [
+        (5, r#"{"headers":{"X-Test":1}}"#, "Invalid header value, string expected"),
+        (6, r#"{"headers":{"bad name":"value"}}"#, "Invalid header name"),
+        (7, r#"{"headers":{"X-Test":"a\nb"}}"#, "Invalid header value"),
+    ] {
+        send(&mut browser, id, &sessions[0], "Network.setExtraHTTPHeaders", params);
+        let reply = next_message(&mut browser);
+        assert!(reply.contains("\"code\":-32602") && reply.contains(error), "{reply}");
+    }
+    send(&mut browser, 8, &sessions[0], "Page.navigate", r#"{"url":"http://example.test/"}"#);
+    let navigation = smol::block_on(receiver.recv()).unwrap();
+    assert_eq!(navigation.extra_headers(), &[(b"X-Test".to_vec(), b"first".to_vec()), (b"accept".to_vec(), b"new".to_vec())]);
+    send(&mut browser, 9, &sessions[0], "Network.enable", "{}");
+    assert!(next_message(&mut browser).contains(r#""id":9,"result":{}"#));
+    send(&mut browser, 10, &sessions[0], "Network.disable", "{}");
+    assert!(next_message(&mut browser).contains(r#""id":10,"result":{}"#));
+    assert_eq!(navigation.extra_headers().len(), 2);
+    assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
+    assert!(next_message(&mut browser).contains(r#""id":8,"result"#));
+    send(&mut browser, 11, &sessions[1], "Page.navigate", r#"{"url":"http://example.test/"}"#);
+    let navigation = smol::block_on(receiver.recv()).unwrap();
+    assert_eq!(navigation.extra_headers(), &[(b"accept".to_vec(), b"new".to_vec())]);
+    assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
+    next_message(&mut browser);
+    send_command(&mut browser, &format!(r#"{{"id":12,"method":"Target.detachFromTarget","params":{{"sessionId":"{}"}}}}"#, sessions[1]));
+    next_message(&mut browser);
+    next_message(&mut browser);
+    send(&mut browser, 13, &sessions[0], "Page.navigate", r#"{"url":"http://example.test/"}"#);
+    let navigation = smol::block_on(receiver.recv()).unwrap();
+    assert!(navigation.extra_headers().is_empty());
+    assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
+    next_message(&mut browser);
+}
+
+#[test]
 fn flattened_cache_overrides_combine_and_detach_with_their_session() {
     use devtools_endpoint::endpoint::CachePolicy;
     let (endpoint, receiver) = Endpoint::start_with_navigation(
