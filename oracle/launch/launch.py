@@ -222,8 +222,8 @@ class Session:
         trace = os.environ.get("MANGANESE_ABI_TRACE")
         if trace:
             string_bytes = os.environ.get("MANGANESE_ABI_TRACE_STRING_BYTES", "256")
-            if string_bytes not in ("256", "512", "1024"):
-                raise LaunchError("ABI trace string capture must be 256, 512 or 1024 bytes")
+            if string_bytes not in ("256", "512", "1024", "32768"):
+                raise LaunchError("ABI trace string capture must be 256, 512, 1024 or 32768 bytes")
             ensure_abi_image()
             (self.downloads / ".abi-pid").unlink(missing_ok=True)
         actual = (["sh", "-c", 'echo $$ > /home/browser/Downloads/.abi-pid; kill -STOP $$; unset SHLVL PWD; exec "$@"', "sh", *command]

@@ -1193,6 +1193,35 @@ The next captured broker parcel (node sequence 3) binds
 [Chromium histogram interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/components/metrics/public/mojom/histogram_fetcher.mojom)
 and [router deserialization](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/router.cc#710).
 
+#### Frozen NetworkService startup
+
+Run `python3 -B oracle/probes/abi/network_service_bind.py` on native Linux
+x86-64 with the headed launch inputs. It opens the verified Hydrogen archive
+with startup tracing enabled and records the same run’s network socket. The
+32 KiB syscall string limit covers the 23,216-byte CT log list message.
+Qualification requires readiness, shutdown, a successful syscall trace and
+all 15 in-order parcel payload sizes matching the Mojo dispatch events on one
+receiving thread. The script identifies each method by Chromium’s stable
+trace hash and decodes the QueryVersion control union. The run directory
+contains the bind and each queued parcel for candidate replay.
+
+| Parcel sequence | Frozen operation in delivery order |
+|---|---|
+| 0–3 | SetParams, GetNetworkChangeManager, QueryVersion, AttachNetLogProxy |
+| 4–7 | SetUpHttpAuth, ConfigureHttpAuthPrefs, SetGssapiLibraryLoadObserver, UpdateCtLogList |
+| 8–11 | SetMaxConnectionsPerProxyChain, ConfigureStubHostResolver, ConfigureSCTAuditing, SetExplicitlyAllowedPorts |
+| 12–14 | SetIPv6ReachabilityOverride, SetTLS13EarlyDataEnabled, GetNetworkQualityEstimatorManager |
+
+SetParams transfers the default URL loader observer and system DNS resolver.
+The dynamic HTTP auth preferences list Basic, Digest, NTLM and Negotiate.
+The candidate’s browser-owned challenge selector already handles Basic and
+Digest. Applying preferences across that process boundary remains open.
+UpdateCtLogList configures SCT auditing. The frozen verifier’s static trust
+data is a distinct consumer. Candidate dispatch, effects and replies for
+the NetworkService startup sequence remain open.
+[NetworkService interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/public/mojom/network_service.mojom)
+and [Mojo trace method names](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/public/tools/bindings/generators/cpp_templates/interface_definition.tmpl).
+
 #### Network-role ABI diagnostic
 
 Build `--test network_role` with `cargo test --no-run` for
