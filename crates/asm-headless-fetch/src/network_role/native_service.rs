@@ -90,6 +90,14 @@ struct Objects<'a> {
 }
 
 impl Objects<'_> {
+    fn skip_to(&mut self, pointer: usize) -> io::Result<()> {
+        let address = pointer.checked_add(wide(self.bytes, pointer) as usize)
+            .filter(|&at| at >= self.next && at % 8 == 0 && at <= self.bytes.len() - 8)
+            .ok_or_else(|| protocol("invalid network parameter pointer"))?;
+        self.next = address;
+        Ok(())
+    }
+
     fn claim(&mut self, pointer: usize) -> io::Result<(usize, usize, u32)> {
         let at = self.next;
         if wide(self.bytes, pointer) != (at - pointer) as u64 || self.bytes.len() - at < 8 {

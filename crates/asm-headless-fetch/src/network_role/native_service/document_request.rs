@@ -16,10 +16,10 @@ struct RequestObjects<'a> {
 }
 
 impl<'a> RequestObjects<'a> {
-    fn at(&mut self, pointer: usize) -> io::Result<Objects<'a>> {
-        let address = pointer.checked_add(wide(self.payload, pointer) as usize).ok_or_else(invalid)?;
-        if address < self.end || address % 8 != 0 || address > self.payload.len() - 8 { return Err(invalid()); }
-        Ok(Objects { bytes: self.payload, next: address })
+    fn at(&self, pointer: usize) -> io::Result<Objects<'a>> {
+        let mut objects = Objects { bytes: self.payload, next: self.end };
+        objects.skip_to(pointer)?;
+        Ok(objects)
     }
 
     fn url(&mut self, field: usize) -> io::Result<String> {

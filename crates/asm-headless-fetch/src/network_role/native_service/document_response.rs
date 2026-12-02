@@ -5,7 +5,7 @@ use crate::network_role::mojo::{array, field, notification, object, string};
 
 use http1::response_headers::HttpResponseHeaders;
 
-use super::{Objects, message, protocol, wide};
+use super::{Objects, message, protocol, wide, word};
 
 const ON_RECEIVE_RESPONSE: u32 = 0x0e5fc21e;
 
@@ -17,7 +17,28 @@ pub struct DocumentResponseMetadata {
     pub charset: String,
     pub content_length: Option<u64>,
     pub encoded_data_length: Option<u64>,
+    pub alpn_negotiated_protocol: Option<String>,
+    pub tls: Option<DocumentTlsInfo>,
 }
+
+/// Security information reported by the network service for the document connection.
+#[derive(Debug)]
+pub struct DocumentTlsInfo {
+    pub verified_chain: Option<Vec<Vec<u8>>>,
+    pub peer_chain: Option<Vec<Vec<u8>>>,
+    pub public_key_hashes: Vec<[u8; 32]>,
+    pub cert_status: u32,
+    pub key_exchange_group: u16,
+    pub peer_signature_algorithm: u16,
+    /// Chromium's SSL connection status containing the negotiated protocol version and cipher suite.
+    pub connection_status: u32,
+    pub handshake: DocumentHandshake,
+    pub certificate_transparency: tls_client::CtCompliance,
+}
+
+/// Handshake type carried by the network service's SSLInfo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentHandshake { Unknown, Resumed, Full }
 
 #[derive(Clone, Copy)]
 pub(in crate::network_role) struct ResponseTime {
@@ -86,7 +107,7 @@ pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, rela
     for offset in (56..168).step_by(8) {
         scalar(&mut bytes, timing + offset, if offset == 80 { received.ticks } else { 0 });
     }
-    string(&mut bytes, head + 104, b"");
+    string(&mut bytes, head + 104, b"unknown");
     field(&mut bytes, head + 112, 7 | (3 << 32));
     let endpoint = object(&mut bytes, head + 120, 24);
     let address = object(&mut bytes, endpoint + 8, 16);
@@ -112,9 +133,52 @@ pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, rela
     Ok(bytes)
 }
 
+fn certificate_chain(objects: &mut Objects<'_>, pointer: usize) -> io::Result<Option<Vec<Vec<u8>>>> {
+    if wide(objects.bytes, pointer) == 0 { return Ok(None); }
+    let cert = objects.structure(pointer, 24)?;
+    let read_der = |objects: &mut Objects<'_>, field| {
+        let (begin, len) = objects.array(field, 1)?;
+        if len == 0 { return Err(protocol("empty document certificate")); }
+        Ok(objects.bytes[begin..begin + len].to_vec())
+    };
+    let mut chain = vec![read_der(objects, cert + 8)?];
+    let (entries, count) = objects.array(cert + 16, 8)?;
+    for i in 0..count { chain.push(read_der(objects, entries + i * 8)?); }
+    Ok(Some(chain))
+}
+
+impl DocumentTlsInfo {
+    fn decode(objects: &mut Objects<'_>, pointer: usize) -> io::Result<Self> {
+        let ssl = objects.structure(pointer, 64)?;
+        let verified_chain = certificate_chain(objects, ssl + 8)?;
+        let peer_chain = certificate_chain(objects, ssl + 16)?;
+        let (entries, count) = objects.array(ssl + 48, 8)?;
+        let mut public_key_hashes = Vec::with_capacity(count);
+        for i in 0..count {
+            let hash = objects.structure(entries + i * 8, 16)?;
+            let (at, size) = objects.array(hash + 8, 1)?;
+            public_key_hashes.push(objects.bytes[at..at + size].try_into().map_err(|_| protocol("invalid document public key hash size"))?);
+        }
+        let handshake = match word(objects.bytes, ssl + 40) {
+            0 => DocumentHandshake::Unknown, 1 => DocumentHandshake::Resumed, 2 => DocumentHandshake::Full,
+            _ => return Err(protocol("invalid document handshake type")),
+        };
+        use tls_client::CtCompliance;
+        let certificate_transparency = match word(objects.bytes, ssl + 44) {
+            0 => CtCompliance::Complies, 1 => CtCompliance::NotEnoughScts, 2 => CtCompliance::NotDiverseScts,
+            3 => CtCompliance::BuildNotTimely, 4 => CtCompliance::DetailsNotAvailable,
+            _ => return Err(protocol("invalid document certificate transparency status")),
+        };
+        let algorithms = word(objects.bytes, ssl + 28);
+        Ok(Self { verified_chain, peer_chain, public_key_hashes, cert_status: word(objects.bytes, ssl + 24),
+            key_exchange_group: algorithms as u16, peer_signature_algorithm: (algorithms >> 16) as u16,
+            connection_status: word(objects.bytes, ssl + 32), handshake, certificate_transparency })
+    }
+}
+
 impl DocumentResponseMetadata {
     /// Reads HTTP metadata from the Mojo payload in a received body-pipe parcel.
-    /// The caller retains the parcel's body and control portal and handles transport security separately.
+    /// Includes the connection's ALPN and any SSLInfo reported by the sender.
     ///
     /// # Errors
     /// Rejects unsupported callback layouts, missing body or HTTP headers, and malformed metadata.
@@ -137,7 +201,14 @@ impl DocumentResponseMetadata {
             -1 => Ok(None),
             value => u64::try_from(value).map(Some).map_err(|_| invalid()),
         };
-        Ok(Self { headers, mime_type, charset, content_length: length(56)?, encoded_data_length: length(64)? })
+        objects.skip_to(head + 104)?;
+        let protocol = objects.string(head + 104)?;
+        let alpn_negotiated_protocol = (word(payload, head + 80) & 8 != 0).then_some(protocol);
+        let tls = if wide(payload, head + 200) != 0 {
+            objects.skip_to(head + 200)?;
+            Some(DocumentTlsInfo::decode(&mut objects, head + 200)?)
+        } else { None };
+        Ok(Self { headers, mime_type, charset, alpn_negotiated_protocol, tls, content_length: length(56)?, encoded_data_length: length(64)? })
     }
 }
 
@@ -146,11 +217,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frozen_h2_document_exposes_the_negotiated_session_and_distinct_certificate_paths() {
+        use graviola::hashing::{Hash, Sha256};
+
+        let payload = include_bytes!("../../../data/hydrogen-h2-document-response.bin");
+        let metadata = DocumentResponseMetadata::decode(payload).unwrap();
+        assert_eq!(metadata.alpn_negotiated_protocol.as_deref(), Some("h2"));
+        assert_eq!(metadata.content_length, Some(8238));
+        let tls = metadata.tls.unwrap();
+        assert_eq!((tls.cert_status, tls.connection_status, tls.key_exchange_group, tls.peer_signature_algorithm),
+            (0, 0x601302, 4588, 2052));
+        assert_eq!(tls.handshake, DocumentHandshake::Full);
+        assert_eq!(tls.certificate_transparency, tls_client::CtCompliance::NotEnoughScts);
+        let verified = tls.verified_chain.unwrap();
+        let peer = tls.peer_chain.unwrap();
+        assert_eq!(peer, verified[..2]);
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(verified.iter().map(|der| hex(Sha256::hash(der).as_ref())).collect::<Vec<_>>(), [
+            "9c61a0e891faf13e2cf450c3ae9242556b849fc4ad8d6b5bbd3d84d9bde97b47",
+            "c0925bf8004f20ee5aa9d063ab14a8c479bc6d18e875b28ab12f39bd525fae33",
+            "378e9a8488fc23e6d258bad0a6dcfe7b55adb65c77610204235b4ae683eb930c",
+        ]);
+        assert_eq!(tls.public_key_hashes.iter().map(|hash| hex(hash)).collect::<Vec<_>>(), [
+            "0606da3adf4cf615141cbb9ed098a45cdb7e010c5c6211c8cdd8f7eb27e03f09",
+            "a3f02967f99bab084feeb98f1c840d66eefb5b3537ea1f816ceabf83eadb9467",
+            "49b90f1655d2e0329cef58bf38f0d9219cce44095bbb94b92a69c265f7ffc605",
+        ]);
+        let head = 64 + wide(payload, 64) as usize;
+        let ssl = head + 200 + wide(payload, head + 200) as usize;
+        for pos in [head + 104, head + 200, ssl + 8, ssl + 16, ssl + 40, ssl + 44, ssl + 48] {
+            let mut corrupt = payload.to_vec();
+            corrupt[pos..pos + 8].fill(0xff);
+            assert!(DocumentResponseMetadata::decode(&corrupt).is_err(), "field {pos}");
+        }
+    }
+
+    #[test]
     fn frozen_document_headers_round_trip_with_cookie_fields_removed() {
         let frame = include_bytes!("../../../../services/tests/data/hydrogen-document-client-inline-head.bin");
         let length = u32::from_le_bytes(frame[116..120].try_into().unwrap()) as usize;
         let payload = &frame[120..120 + length];
         let metadata = DocumentResponseMetadata::decode(payload).unwrap();
+        assert!(metadata.tls.is_none());
+        assert!(metadata.alpn_negotiated_protocol.is_none());
         assert_eq!(metadata.headers.status_line(), b"HTTP/1.0 200 OK");
         assert_eq!(metadata.content_length, Some(8199));
         assert_eq!(metadata.mime_type, "text/html");
@@ -164,6 +273,8 @@ mod tests {
         for bytes in [payload, &encoded] {
             let head = pointed(bytes, 64);
             assert_eq!(super::super::word(bytes, head + 84), 9);
+            let alpn = pointed(bytes, head + 104);
+            assert_eq!(&bytes[alpn + 8..alpn + super::super::word(bytes, alpn) as usize], b"unknown");
         }
         let relay_data = |bytes: &[u8]| {
             let head = pointed(bytes, 64);

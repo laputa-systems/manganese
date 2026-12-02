@@ -11,7 +11,7 @@ pub use native_service::document_loader::{DocumentGet, DocumentLoaderStart};
 #[doc(inline)]
 pub use native_service::document_request::document_get_http_fields;
 #[doc(inline)]
-pub use native_service::document_response::DocumentResponseMetadata;
+pub use native_service::document_response::{DocumentHandshake, DocumentResponseMetadata, DocumentTlsInfo};
 
 use std::collections::HashMap;
 use std::cell::RefCell;

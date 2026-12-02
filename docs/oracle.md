@@ -1426,7 +1426,12 @@ carries SHA-256 public key hashes in verified-chain order, the TLS connection
 parameters, handshake type, CT policy result and negotiated ALPN. The H2
 header block produces the status line `HTTP/1.1 200` in the native response
 alongside the H2 connection identifier. These are reference inputs for the
-candidate's native TLS response.
+candidate's native TLS response. The browser-side
+`DocumentResponseMetadata::decode` reads ALPN and the optional SSLInfo,
+including both certificate paths, the verified public key hashes, the
+connection and signature parameters, handshake type and CT policy result.
+Its musl regression reads the H2 payload captured by this probe. The native
+child still needs to produce SSLInfo from its own connections.
 
 The captured start transfers nine endpoints. The loader and client start at
 outgoing sequence zero. The other seven resume at one. The services router
