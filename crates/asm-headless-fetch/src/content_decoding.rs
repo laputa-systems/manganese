@@ -5,6 +5,9 @@ use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
 use zlib_rs::{Inflate, InflateFlush, Status};
 
+mod stream;
+pub(crate) use stream::decode_stream;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyMode { Raw, Document }
 

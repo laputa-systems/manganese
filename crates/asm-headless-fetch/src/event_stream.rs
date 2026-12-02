@@ -4,6 +4,7 @@ use event_source::EventSource;
 use smol::channel::{Receiver, Sender};
 use url::Url;
 
+use crate::content_decoding::{self, Coding};
 use crate::resource_fetch::{CorsResourceError, HeadAction};
 
 /// Credentials included by the browser when opening an event stream.
@@ -42,6 +43,7 @@ pub enum EventSourceEvent {
 pub enum EventSourceClose {
     HttpStatus(i32),
     ContentType,
+    ContentEncoding,
     RecordTooLarge,
     Fetch(CorsResourceError),
 }
@@ -51,6 +53,7 @@ impl fmt::Display for EventSourceClose {
         match self {
             Self::HttpStatus(status) => write!(f, "event stream returned HTTP {status}"),
             Self::ContentType => f.write_str("event stream requires text/event-stream with UTF-8 encoding"),
+            Self::ContentEncoding => f.write_str("event stream uses too many content encodings"),
             Self::RecordTooLarge => event_source::RecordTooLarge.fmt(f),
             Self::Fetch(error) => error.fmt(f),
         }
@@ -62,7 +65,7 @@ impl std::error::Error for EventSourceClose {
         match self {
             Self::Fetch(error) => Some(error),
             Self::RecordTooLarge => Some(&event_source::RecordTooLarge),
-            Self::HttpStatus(_) | Self::ContentType => None,
+            Self::HttpStatus(_) | Self::ContentType | Self::ContentEncoding => None,
         }
     }
 }
@@ -80,7 +83,7 @@ impl EventSourceStream {
 }
 
 pub(crate) enum ResponseHead {
-    Open(Url),
+    Open { url: Url, codings: Vec<Coding> },
     Refused(EventSourceClose),
 }
 
@@ -92,6 +95,7 @@ pub(crate) struct ResponseStream {
 
 impl ResponseStream {
     pub(crate) fn check_head(&self, status: i32, headers: &[(&[u8], &[u8])], url: &Url) -> HeadAction {
+        const MAX_CODINGS: usize = 4;
         if http1::redirect::is_redirect_status(status) && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"location")) {
             return HeadAction::Finish;
         }
@@ -101,7 +105,12 @@ impl ResponseStream {
             .is_some_and(|(_, field)| is_event_stream(field)) {
             (ResponseHead::Refused(EventSourceClose::ContentType), HeadAction::Finish)
         } else {
-            (ResponseHead::Open(url.clone()), HeadAction::Read)
+            let codings = content_decoding::codings(headers);
+            if codings.len() > MAX_CODINGS {
+                (ResponseHead::Refused(EventSourceClose::ContentEncoding), HeadAction::Finish)
+            } else {
+                (ResponseHead::Open { url: url.clone(), codings }, HeadAction::Read)
+            }
         };
         if self.head.try_send(head).is_ok() { action } else { HeadAction::Reject }
     }
@@ -115,23 +124,47 @@ pub(crate) async fn consume(
     heads: Receiver<ResponseHead>, chunks: Receiver<Vec<u8>>, parser: &mut EventSource, events: &Sender<EventSourceEvent>, abort: Sender<()>,
 ) -> Option<ResponseHead> {
     let head = heads.recv().await.ok()?;
-    if let ResponseHead::Open(url) = &head {
+    if let ResponseHead::Open { url, codings } = &head {
         let origin = url.origin().ascii_serialization();
         if events.send(EventSourceEvent::Open).await.is_err() { return None; }
-        while let Ok(bytes) = chunks.recv().await {
-            for event in parser.push(&bytes) {
-                let Ok(event) = event else {
-                    let _ = abort.try_send(());
-                    return Some(ResponseHead::Refused(EventSourceClose::RecordTooLarge));
-                };
-                let event = EventSourceEvent::Message { origin: origin.clone(), event_type: event.event_type,
-                    data: event.data, last_event_id: event.last_event_id };
-                if events.send(event).await.is_err() { return None; }
-            }
+        let decoded = if codings.is_empty() {
+            deliver(&chunks, parser, events, &origin).await
+        } else {
+            let (send, receive) = smol::channel::bounded(1);
+            let decode = content_decoding::decode_stream(codings, chunks.clone(), send);
+            let deliver = async {
+                let result = deliver(&receive, parser, events, &origin).await;
+                if result.is_err() {
+                    receive.close();
+                    chunks.close();
+                }
+                result
+            };
+            let (finished, delivered) = smol::future::zip(decode, deliver).await;
+            if finished.is_err() { let _ = abort.try_send(()); }
+            delivered
+        };
+        if let Err(reason) = decoded {
+            let _ = abort.try_send(());
+            return Some(ResponseHead::Refused(reason));
         }
         parser.end_response();
     }
     Some(head)
+}
+
+async fn deliver(
+    chunks: &Receiver<Vec<u8>>, parser: &mut EventSource, events: &Sender<EventSourceEvent>, origin: &str,
+) -> Result<(), EventSourceClose> {
+    while let Ok(bytes) = chunks.recv().await {
+        for event in parser.push(&bytes) {
+            let event = event.map_err(|_| EventSourceClose::RecordTooLarge)?;
+            let event = EventSourceEvent::Message { origin: origin.to_owned(), event_type: event.event_type,
+                data: event.data, last_event_id: event.last_event_id };
+            if events.send(event).await.is_err() { return Ok(()); }
+        }
+    }
+    Ok(())
 }
 
 fn is_event_stream(value: &[u8]) -> bool {
