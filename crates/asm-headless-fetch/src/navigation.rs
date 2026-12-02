@@ -18,6 +18,7 @@ use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
+use crate::transport_security::TransportSecurity;
 
 enum FirstNavigationResult {
     TargetClosed,
@@ -37,7 +38,7 @@ struct PageNetwork {
     filters: Option<crate::adblock_seed::ProfileFilters>,
     cookie_settings: net_policy::CookieSettings,
     preflights: BrowserPreflights,
-    transport_security: RefCell<net_policy::hsts::HstsState>,
+    transport_security: TransportSecurity,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -61,7 +62,7 @@ impl PageNetwork {
             http_navigate(self.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
         } else {
             let head = |_, fields: &[(&[u8], &[u8])]| {
-                crate::observe_transport_security(&self.transport_security, url, fields);
+                self.transport_security.authenticated_head(url, fields);
                 crate::resource_fetch::HeadAction::Read
             };
             crate::https::https_navigation(self.relay, counter, url, &self.tls, &self.sessions, headers, log, cdp, &head).await.outcome
@@ -185,7 +186,7 @@ pub struct NavigationService {
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     resources: Sender<ResourceJob>,
     stop: Option<Sender<()>>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl std::fmt::Debug for NavigationService {
@@ -204,7 +205,7 @@ impl NavigationService {
         Self::start_for_profile(address, relay, counter, tls, None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
-    /// Starts with the Cookies, History and HTTP cache stores in the profile's Default directory.
+    /// Starts with the Cookies, History, TransportSecurity and HTTP cache stores in the profile's Default directory.
     ///
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
@@ -245,42 +246,58 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
-            let (cookies, history, disk, filters) = match profile {
+            let (cookies, history, disk, filters, transport_security, hsts_writer) = match profile {
                 Some(NavigationProfile { directory, disk_cache_root, adblock_seed }) => {
+                    let default = directory.join("Default");
+                    let (transport_security, writer) = match std::fs::create_dir_all(&default)
+                        .and_then(|()| TransportSecurity::open(&default)) {
+                        Ok(state) => state,
+                        Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+                    };
                     let filters = match adblock_seed.as_ref().map(|seed| crate::adblock_seed::ProfileFilters::open(seed, &directory)).transpose() {
                         Ok(filters) => filters.flatten(),
-                        Err(error) => { let _ = ready.send(Err(error)); return; }
+                        Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                     };
                     let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Discard, Some(profile_cookies::CookieCrypto::posix()));
-                    let Some(jar) = cookies::CookieJar::open(&directory.join("Default"), config) else {
+                    let Some(jar) = cookies::CookieJar::open(&default, config) else {
                         let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
-                        return;
+                        return Ok(());
                     };
-                    let opened = profile_history::HistoryStore::open_or_create(&directory.join("Default/History"))
+                    let opened = profile_history::HistoryStore::open_or_create(&default.join("History"))
                         .and_then(|mut history| Ok((history.download_guids()?, history)));
                     match opened {
                         Ok((guids, history)) => {
                             publisher.restore_downloads(guids);
                             let cache_data = disk_cache_root.as_ref().unwrap_or(&directory).join("Default/Cache/Cache_Data");
-                            (jar, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)), filters)
+                            (jar, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)), filters,
+                                transport_security, Some(writer))
                         }
                         Err(error) => {
                             let _ = ready.send(Err(io::Error::other(error)));
-                            return;
+                            return Ok(());
                         }
                     }
                 }
-                None => (cookies::CookieJar::in_memory(), None, None, None),
+                None => (cookies::CookieJar::in_memory(), None, None, None, TransportSecurity::default(), None),
             };
             let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
                 downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
-                preflights: BrowserPreflights::new(), transport_security: RefCell::default() });
-            let _resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
+                preflights: BrowserPreflights::new(), transport_security });
+            let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
+            let writer = hsts_writer.map(|writer| {
+                let network = Rc::clone(&network);
+                executor.spawn(async move { writer.run(&network.transport_security).await })
+            });
             let _ = ready.send(Ok(()));
-            smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
+            smol::block_on(executor.run(async {
+                consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
+                resource_worker.cancel().await;
+                network.transport_security.close();
+                match writer { Some(writer) => writer.await, None => Ok(()) }
+            }))
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
             let _ = worker.join();
@@ -306,10 +323,10 @@ impl NavigationService {
         outcome.recv().await.map_err(|_| DocumentResourceError::ServiceClosed)?
     }
 
-    /// Waits for browser shutdown, joins the document worker and releases the listener and sockets.
+    /// Waits for browser shutdown and queued TransportSecurity writes, joins the document worker and releases the listener and sockets.
     pub fn wait_for_shutdown(mut self) -> io::Result<()> {
         self.worker.take().expect("the navigation service owns its worker").join()
-            .map_err(|_| io::Error::other("navigation worker failed during shutdown"))
+            .map_err(|_| io::Error::other("navigation worker failed during shutdown"))?
     }
 
     /// Takes the most recent completion for `frame_id`.
@@ -325,8 +342,10 @@ impl Drop for NavigationService {
     fn drop(&mut self) {
         drop(self.stop.take());
         if let Some(worker) = self.worker.take() {
-            if let Err(error) = worker.join() {
-                eprintln!("navigation worker failed: {error:?}");
+            match worker.join() {
+                Ok(Ok(())) => (),
+                Ok(Err(error)) => eprintln!("navigation worker failed: {error}"),
+                Err(error) => eprintln!("navigation worker failed: {error:?}"),
             }
         }
     }
@@ -382,7 +401,7 @@ impl PageNetwork {
         let top_level_site = cookies_site.representative_url().map(|url| url.origin().ascii_serialization());
         let redirect_error = |reason| DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::Redirect(reason)));
         for redirects in 0..=MAX_RESOURCE_REDIRECTS {
-            let upgraded = self.transport_security.borrow_mut().upgrade(&destination, std::time::Instant::now());
+            let upgraded = self.transport_security.upgrade(&destination);
             if let Some(upgraded) = upgraded { destination = upgraded; }
             if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
                 && !decision.exception {
@@ -547,7 +566,7 @@ async fn navigate(
     let mut redirect_response = None;
     let mut hops = 0;
     let result = loop {
-        let upgraded = url::Url::parse(&url).ok().and_then(|url| network.transport_security.borrow_mut().upgrade(&url, std::time::Instant::now()));
+        let upgraded = url::Url::parse(&url).ok().and_then(|url| network.transport_security.upgrade(&url));
         if let Some(upgraded) = upgraded {
             let (cdp, head) = watch_navigation(&network.publisher, &frame_id, &loader_id);
             cdp.set_redirect_response(redirect_response.take());

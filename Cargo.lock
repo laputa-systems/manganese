@@ -2040,6 +2040,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "manganese-url",
+ "serde",
  "serde_json_lenient",
  "sha2 0.10.9",
  "url",

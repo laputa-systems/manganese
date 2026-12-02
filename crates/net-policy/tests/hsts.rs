@@ -72,7 +72,10 @@ fn chromium_profile_roundtrip_and_hashed_ancestor_lookup() {
 #[test]
 fn profile_rejects_data_that_cannot_be_preserved() {
     let now = Instant::now();
-    for source in ["{}", "{\"version\":3,\"sts\":[]}", "{\"version\":2,\"sts\":[{}]}", "{\"version\":2,\"sts\":[],\"extra\":true}"] {
+    for source in ["{}", r#"{"version":3,"sts":[]}"#, r#"{"version":2,"sts":[{}]}"#,
+        r#"{"version":2,"sts":[],"extra":true}"#, r#"{"version":2,"sts":[{}],"sts":[]}"#,
+        r#"{"version":2,"sts":[{"host":"kC6cRk+kP8qxCdGmuV3fgzOKjLw6UrT7/hqdhfIkbQ8=","sts_include_subdomains":true,"sts_observed":999.5,"expiry":1010.0,"mode":"default","mode":"force-https"}]}"#,
+    ] {
         assert!(HstsState::from_transport_security(source.as_bytes(), now, 1000.0).is_err(), "{source}");
     }
 }

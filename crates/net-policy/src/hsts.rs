@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 use url_parser::{Host, Url};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
-use serde_json_lenient::{json, Value};
+use serde::Deserialize;
+use serde_json_lenient::json;
 
 const MAX_AGE: u64 = 365 * 24 * 60 * 60;
 
@@ -11,6 +12,30 @@ const MAX_AGE: u64 = 365 * 24 * 60 * 60;
 #[derive(Debug, Default)]
 pub struct HstsState {
     hosts: HashMap<[u8; 32], Entry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    version: i64,
+    sts: Vec<ProfileEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileEntry {
+    host: String,
+    sts_include_subdomains: bool,
+    sts_observed: f64,
+    expiry: f64,
+    mode: ProfileMode,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+enum ProfileMode {
+    ForceHttps,
+    Default,
 }
 
 #[derive(Debug)]
@@ -57,28 +82,18 @@ impl HstsState {
     /// or if the clock conversion is not representable.
     pub fn from_transport_security(data: &[u8], now: Instant, unix_seconds: f64) -> Result<Self, ProfileError> {
         if !unix_seconds.is_finite() { return Err(ProfileError::InvalidTime); }
-        let value: Value = serde_json_lenient::from_slice(data).map_err(|_| ProfileError::Malformed)?;
-        let object = value.as_object().ok_or(ProfileError::Malformed)?;
-        let version = object.get("version").and_then(Value::as_i64).ok_or(ProfileError::Malformed)?;
-        if version != 2 { return Err(ProfileError::UnsupportedVersion); }
-        if object.len() != 2 { return Err(ProfileError::Malformed); }
-        let entries = object.get("sts").and_then(Value::as_array).ok_or(ProfileError::Malformed)?;
+        let profile: Profile = serde_json_lenient::from_slice(data).map_err(|_| ProfileError::Malformed)?;
+        if profile.version != 2 { return Err(ProfileError::UnsupportedVersion); }
         let mut hosts = HashMap::new();
-        for value in entries {
-            let entry = value.as_object().ok_or(ProfileError::Malformed)?;
-            if entry.len() != 5 { return Err(ProfileError::Malformed); }
-            let host = entry.get("host").and_then(Value::as_str).ok_or(ProfileError::Malformed)?;
-            let decoded = STANDARD.decode(host).map_err(|_| ProfileError::Malformed)?;
+        for entry in profile.sts {
+            let decoded = STANDARD.decode(entry.host).map_err(|_| ProfileError::Malformed)?;
             let key: [u8; 32] = decoded.try_into().map_err(|_| ProfileError::Malformed)?;
-            let include_subdomains = entry.get("sts_include_subdomains").and_then(Value::as_bool).ok_or(ProfileError::Malformed)?;
-            let observed = entry.get("sts_observed").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or(ProfileError::Malformed)?;
-            let expiry = entry.get("expiry").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or(ProfileError::Malformed)?;
-            let mode = entry.get("mode").and_then(Value::as_str).ok_or(ProfileError::Malformed)?;
-            if mode != "force-https" && mode != "default" { return Err(ProfileError::Malformed); }
-            if expiry < unix_seconds || mode == "default" { continue; }
-            let duration = Duration::try_from_secs_f64(expiry - unix_seconds).map_err(|_| ProfileError::InvalidTime)?;
+            if !entry.sts_observed.is_finite() || !entry.expiry.is_finite() { return Err(ProfileError::Malformed); }
+            if entry.expiry < unix_seconds || entry.mode == ProfileMode::Default { continue; }
+            let duration = Duration::try_from_secs_f64(entry.expiry - unix_seconds).map_err(|_| ProfileError::InvalidTime)?;
             let expiry = now.checked_add(duration).ok_or(ProfileError::InvalidTime)?;
-            if hosts.insert(key, Entry { expiry, include_subdomains, observed: Observed::UnixSeconds(observed) }).is_some() {
+            let state = Entry { expiry, include_subdomains: entry.sts_include_subdomains, observed: Observed::UnixSeconds(entry.sts_observed) };
+            if hosts.insert(key, state).is_some() {
                 return Err(ProfileError::Malformed);
             }
         }

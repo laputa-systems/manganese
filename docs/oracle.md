@@ -555,15 +555,23 @@ removal with max-age zero.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test initial_document hsts
-cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session hsts_navigation
-python3 -B oracle/harness/devtools-endpoint/document_hsts.py \
-  /absolute/path/to/browser/chrome .work/tmp
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session hsts -- --test-threads=1
+python3 -B oracle/harness/devtools-endpoint/document_hsts.py .work/tmp \
+  --frozen-browser /absolute/path/to/browser/chrome
 ```
 
 The frozen probe uses a preloaded hostname whose connection is refused by the loopback
 SOCKS recorder. Its CDP 307, headers and retained loader match the candidate's dynamically
-learned upgrade. The candidate currently keeps its dynamic state in memory. Profile
-handoff and the frozen static preload list remain open.
+learned upgrade. The static preload list remains open.
+
+With a profile, dynamic rules use Hydrogen's version-2 `Default/TransportSecurity` file.
+Learning a rule queues an atomic replacement, and browser shutdown waits for the pending
+write. Startup stops before sending requests if the file cannot be read or decoded safely.
+The restart fixture learns a rule through verified TLS and observes it after reopening in
+Manganese and Hydrogen. For the reverse direction, frozen Hydrogen writes a separate
+profile through its network diagnostics page. Manganese reopens that profile and both
+directions send only the upgraded destination to their respective loopback SOCKS peers.
 
 ## Bidirectional storage witness: `profile-handoff`
 

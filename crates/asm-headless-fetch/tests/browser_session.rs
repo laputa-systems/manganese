@@ -200,6 +200,71 @@ fn hsts_navigation_reports_the_frozen_internal_redirect() {
 }
 
 #[test]
+fn hsts_profile_restarts_and_hands_off_to_the_frozen_browser() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("hsts-profile-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let origin = |header: &str| HttpsOrigin::new(OriginScript::Respond {
+        response: format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n{header}Cache-Control: no-store\r\nConnection: close\r\n\r\nok").into_bytes(),
+        closing: Closing::CloseNotify,
+    });
+    let mut replies = vec![origin("Strict-Transport-Security: max-age=3600\r\n"), origin("")];
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_hsts.py");
+    let mut command = Command::new("python3");
+    command.arg("-B").arg(script).arg(&root).arg("--handoff");
+    let profile = root.join("profile");
+    let mut profiles = vec![&profile, &profile];
+    let frozen_profile = root.join("frozen-profile");
+    if let Some(browser) = std::env::var_os("MANGANESE_FROZEN_CHROME") {
+        command.arg("--frozen-browser").arg(browser);
+        profiles.push(&frozen_profile);
+        replies.push(origin(""));
+    }
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(replies));
+    let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut fixture = FixtureProbe(child);
+    let mut input = fixture.0.stdin.take().unwrap();
+    let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
+    for directory in profiles {
+        assert_eq!(output.next().expect("probe requests another browser").unwrap(), "start");
+        let service = NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)),
+            relay.address(), Arc::clone(relay.counter()), fixture_tls, directory.clone()).unwrap();
+        writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+        assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
+        service.wait_for_shutdown().unwrap();
+        assert_eq!(std::mem::take(&mut *relay.observations().connect_target.lock().unwrap()), "verified.https.test:443");
+    }
+    assert!(fixture.0.wait().unwrap().success());
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn hsts_profile_rejects_unreadable_state_without_overwriting_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("hsts-invalid-profile-{}", std::process::id()));
+    let default = root.join("Default");
+    std::fs::create_dir_all(&default).unwrap();
+    let path = default.join("TransportSecurity");
+    let future_profile = br#"{"version":3,"sts":[]}"#;
+    std::fs::write(&path, future_profile).unwrap();
+    let relay = spawn_relay(RelayMode::Capture { response: Vec::new() });
+    let start = || NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)),
+        relay.address(), Arc::clone(relay.counter()), fixture_tls, root.clone());
+    let error = start().err().expect("unsupported HSTS must prevent a downgrade during startup");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(std::fs::read(&path).unwrap(), future_profile);
+    std::fs::remove_file(&path).unwrap();
+    let outside = root.join("outside");
+    let empty_profile = br#"{"version":2,"sts":[]}"#;
+    std::fs::write(&outside, empty_profile).unwrap();
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+    assert!(start().is_err(), "HSTS input must be local to the open profile directory");
+    assert_eq!(std::fs::read(&outside).unwrap(), empty_profile);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("document-downloads-{}", std::process::id()));

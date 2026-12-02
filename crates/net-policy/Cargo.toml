@@ -16,4 +16,5 @@ manganese-url = { path = "../url" }
 url-parser = { package = "url", version = "=2.5.8" }
 base64 = "=0.22.1"
 sha2 = "=0.10.9"
+serde = { version = "=1.0.229", features = ["derive"] }
 serde_json_lenient = { version = "=0.2.4", features = ["float_roundtrip"] }

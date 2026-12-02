@@ -13,6 +13,7 @@ use tls_client::BrowserTls;
 use url::Url;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+use crate::transport_security::TransportSecurity;
 
 pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])]) -> HeadAction + 'a;
 
@@ -184,7 +185,7 @@ pub(crate) struct ResourceHopPolicy<'a> {
     pub(crate) referrer: &'a str,
     pub(crate) referrer_policy: u8,
     pub(crate) preflights: Option<PreflightPartition<'a>>,
-    pub(crate) transport_security: Option<&'a RefCell<net_policy::hsts::HstsState>>,
+    pub(crate) transport_security: Option<&'a TransportSecurity>,
 }
 
 pub(crate) struct ResourceHop {
@@ -312,13 +313,13 @@ impl ResourceTransport<'_> {
     }
 
     async fn hop(&self, url: &str, info: RequestInfo, accepted: HeadAction,
-        transport_security: Option<&RefCell<net_policy::hsts::HstsState>>,
+        transport_security: Option<&TransportSecurity>,
         check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<(), CorsResourceError>,
     ) -> Result<NetworkResponse, CorsResourceError> {
         let counter = Arc::clone(&self.counter);
         let rejection = RefCell::new(None);
         let gate = |status, headers: &[(&[u8], &[u8])]| {
-            if let Some(state) = transport_security { crate::observe_transport_security(state, url, headers); }
+            if let Some(state) = transport_security { state.authenticated_head(url, headers); }
             match check_head(status, headers) {
                 Ok(()) => accepted,
                 Err(error) => { *rejection.borrow_mut() = Some(error); HeadAction::Reject }
