@@ -1885,7 +1885,10 @@ impl HttpsExchange<'_, '_> {
                     crate::netlog::h2_session_begin(log, h2_session_id, destination.host());
                     if let HttpsRequest::Streamed(streamed) = kind {
                         return match send_h2_streamed(client, streamed, log, h2_session_id).await {
-                            Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await,
+                            Ok((response, stream_id)) => {
+                                let accepted = streamed.head.headers().get(http::header::ACCEPT_ENCODING).map_or(&[][..], http::HeaderValue::as_bytes);
+                                complete_h2_response(response, accepted, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await
+                            }
                             Err(error) => {
                                 cdp.loading_failed(&fetch_error_text(&error), false);
                                 crate::netlog::h2_session_close(log, h2_session_id);
@@ -1957,7 +1960,8 @@ impl HttpsExchange<'_, '_> {
                             return Err(error);
                         }
                     };
-                    return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await;
+                    let accepted = request.headers().get(http::header::ACCEPT_ENCODING).map_or(&[][..], http::HeaderValue::as_bytes);
+                    return complete_h2_response(response, accepted, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await;
                 }
             }
         }
@@ -1966,6 +1970,7 @@ impl HttpsExchange<'_, '_> {
 
 async fn complete_h2_response(
     mut response: h2_client::Response,
+    accept_encoding: &[u8],
     stream_id: u32,
     h2_session_id: usize,
     log: &NetLog,
@@ -1977,6 +1982,15 @@ async fn complete_h2_response(
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
     let status = i32::from(response.status());
+    let encoding = response.headers().get_all(http::header::CONTENT_ENCODING).iter().map(http::HeaderValue::as_bytes).collect::<Vec<_>>().join(&b',');
+    let redirect = http1::redirect::is_redirect_status(status) && response.headers().get_all(http::header::LOCATION).iter()
+        .any(|value| !http1::http_util::trim_lws(value.as_bytes()).is_empty());
+    if !http1::http_util::content_encodings_valid(accept_encoding, &encoding, redirect) {
+        let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
+        cdp.loading_failed(&fetch_error_text(&error), false);
+        crate::netlog::h2_session_close(log, h2_session_id);
+        return Err(error);
+    }
     let action = match head_gate {
         Some(gate) => gate(status, &headers).resolve().await,
         None => crate::resource_fetch::HeadAction::Read,

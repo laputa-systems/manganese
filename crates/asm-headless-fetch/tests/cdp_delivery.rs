@@ -1998,6 +1998,47 @@ fn a_truncated_https_document_resumes_with_a_verified_connection_after_restart()
 }
 
 #[test]
+fn an_h2_range_document_rejects_unadvertised_gzip_before_reporting_headers() {
+    let mut headers = vec![0x8a, 0x0f, 26 - 15, 4];
+    headers.extend_from_slice(b"gzip");
+    let mut frames = vec![0, 0, headers.len() as u8, 1, 4, 0, 0, 0, 1];
+    frames.extend(headers);
+    frames.extend_from_slice(&[0, 0, GZIP_DOCUMENT.len() as u8, 0, 1, 0, 0, 0, 1]);
+    frames.extend_from_slice(GZIP_DOCUMENT);
+    for process in [false, true] {
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames.clone()));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = if process {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.arg("--network-role").arg(relay.address().to_string());
+            NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap())
+        } else {
+            NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls)
+        }.unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        page.send_text(br#"{"id":2,"method":"Network.setExtraHTTPHeaders","params":{"headers":{"Range":"bytes=0-63"}}}"#);
+        assert_eq!(page.read_text(), r#"{"id":2,"result":{}}"#);
+        page.send_text(br#"{"id":3,"method":"Page.navigate","params":{"url":"https://verified.https.test/encoded-range"}}"#);
+        let messages: Vec<_> = (0..3).map(|_| page.read_text()).collect();
+        assert!(messages.iter().any(|message| message.contains("Network.loadingFailed") && message.contains("net::ERR_CONTENT_DECODING_FAILED")), "{messages:?}");
+        assert!(!messages.iter().any(|message| message.contains("Network.responseReceived")), "{messages:?}");
+        assert_eq!(completion(&service).outcome.unwrap_err().net_error(), Some(-330));
+        let observed = relay.observations().h2.headers.lock().unwrap();
+        let head = observed.as_ref().unwrap();
+        let fields = h2::decode_headers(&head.payload, head.flags).unwrap();
+        assert!(fields.iter().any(|(name, value)| name == "accept-encoding" && value == "identity"));
+        drop(observed);
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn an_h2_not_modified_response_revalidates_the_stored_entity() {
     let first = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 Fine\r\nCache-Control: max-age=0\r\nETag: \"original\"\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody".to_vec(),

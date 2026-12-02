@@ -102,15 +102,8 @@ impl ResponseReader {
     }
 
     fn content_encodings_valid(&self, headers: &HttpResponseHeaders) -> bool {
-        let Some(allowed) = http_util::parse_accept_encoding(self.accept_encoding.as_deref().unwrap_or_default()) else { return false };
         let content_encoding = headers.normalized_header(b"Content-Encoding").unwrap_or_default();
-        let Some(used) = http_util::parse_content_encoding(&content_encoding) else { return false };
-        if allowed.contains(&b"*"[..]) {
-            return true;
-        }
-        let known = |encoding: &[u8]| matches!(encoding, b"" | b"br" | b"deflate" | b"gzip" | b"x-gzip" | b"zstd");
-        let valid = used.iter().all(|encoding| !known(encoding) || allowed.contains(encoding));
-        valid || headers.is_redirect()
+        http_util::content_encodings_valid(self.accept_encoding.as_deref().unwrap_or_default(), &content_encoding, headers.is_redirect())
     }
 
     fn headers_complete(&mut self, result: i64) -> HeadersOutcome {

@@ -459,6 +459,16 @@ an origin request. The Hydrogen run confirms the mid-body bytes through CDP stre
 The Manganese runs use the response head and the origin's flushed prefix as the
 kill condition.
 
+The [encoded partial-response witness](../oracle/harness/http-cache-encoded-partial/witness.py)
+checks plain HTTP range and restart behavior. A Range request advertises `identity`.
+Hydrogen and Manganese reject both a full gzip member and an encoded prefix in an
+unsolicited gzip 206 before publishing the response head. Neither creates a cache
+entry. The HTTP/2 regression checks the same failure in both Manganese transports.
+A truncated gzip 200 reports `ERR_CONTENT_LENGTH_MISMATCH` and leaves no entry.
+The next launch sends an unconditional GET, saves the full encoded stream, and
+serves the exact decoded entity. Both browsers can read the resulting disk entry.
+[Chromium response coding check](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_network_transaction.cc)
+
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
@@ -864,7 +874,14 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session digest_reuse_renews_a_stale_nonce_before_reading_its_body
 LD_LIBRARY_PATH="$BROWSER/lib" python3 -B oracle/harness/http-auth-digest/witness.py \
   "$BROWSER/chrome" --reuse
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session combined_authentication_fields_offer_only_their_first_challenge
 ```
+
+The [combined-field witness](../oracle/harness/http-auth-combined/README.md) matches
+Hydrogen in both transports. Within one field, the first scheme determines the
+challenge offered to DevTools. A later field can supply a valid fallback. The
+witness also checks quoted commas and the Basic or Digest authorization on the wire.
 
 ### Symmetric Web Crypto
 
@@ -879,8 +896,12 @@ compares 15 observations with the Rust backend, including a rejected authenticat
 tag. Another 19 observations exercise symmetric AES-GCM and HMAC JWK import and
 export, including algorithm mismatches, key operations, and extractability checks.
 The Rust API takes dictionary fields after Web IDL conversion. The Rust tests also
-use standard known-answer vectors. Blink and V8 bindings, additional algorithms
-and formats, origin isolation and the full qualification corpus remain open.
+use standard known-answer vectors. Key generation uses system entropy for the
+supported AES-GCM and HMAC algorithms. The frozen browser matches 22 observations
+of usages, lengths, extractability and the `getRandomValues` byte quota. The Rust
+byte-storage API relies on the binding to validate the JavaScript array type.
+Blink and V8 bindings, additional algorithms and formats, origin isolation and the
+full qualification corpus remain open.
 
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \

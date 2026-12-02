@@ -311,3 +311,13 @@ pub fn parse_content_encoding(content_encoding: &[u8]) -> Option<BTreeSet<Vec<u8
     }
     Some(used)
 }
+
+/// Validates the response codings using Chromium's negotiation and redirect rules.
+/// An absent header is represented by an empty byte slice.
+pub fn content_encodings_valid(accept_encoding: &[u8], content_encoding: &[u8], redirect: bool) -> bool {
+    let Some(allowed) = parse_accept_encoding(accept_encoding) else { return false; };
+    let Some(used) = parse_content_encoding(content_encoding) else { return false; };
+    if allowed.contains(&b"*"[..]) || redirect { return true; }
+    let known = |encoding: &[u8]| matches!(encoding, b"" | b"br" | b"deflate" | b"gzip" | b"x-gzip" | b"zstd");
+    used.iter().all(|encoding| !known(encoding) || allowed.contains(encoding))
+}
