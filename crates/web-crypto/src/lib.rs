@@ -8,6 +8,9 @@ use graviola::hashing::{Hash, Sha256, Sha384, Sha512};
 use graviola::hashing::hmac::Hmac;
 use zeroize::Zeroizing;
 
+mod jwk;
+pub use jwk::JsonWebKey;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Web Crypto failure categories. `Unsupported` denotes a valid operation outside this backend.
 pub enum Error {
@@ -104,6 +107,21 @@ impl AesGcmKey {
         }
     }
 
+    /// Imports a symmetric JWK after Web IDL conversion.
+    pub fn import_jwk(input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        if usages.iter().any(|u| !matches!(u, KeyUsage::Encrypt | KeyUsage::Decrypt | KeyUsage::WrapKey | KeyUsage::UnwrapKey)) { return Err(Error::Syntax); }
+        let bytes = jwk::import(input, extractable, usages, "enc")?;
+        let alg = match bytes.len() { 16 => "A128GCM", 24 => "A192GCM", 32 => "A256GCM", _ => return Err(Error::Data) };
+        if input.alg.as_deref().is_some_and(|value| value != alg) { return Err(Error::Data); }
+        Self::import_raw(&bytes, extractable, usages)
+    }
+
+    /// Exports the key as a symmetric JWK if it is extractable.
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        let bytes = Zeroizing::new(self.0.export()?);
+        Ok(jwk::export(&bytes, &self.0.usages, if bytes.len() == 16 { "A128GCM" } else { "A256GCM" }))
+    }
+
     pub fn export_raw(&self) -> Result<Vec<u8>, Error> { self.0.export() }
 
     pub fn encrypt(&self, iv: &[u8], aad: &[u8], tag_bits: u16, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
@@ -152,6 +170,21 @@ impl HmacKey {
         Ok(Self { material: KeyMaterial::new(bytes, extractable, usages)?, hash })
     }
 
+    /// Imports a symmetric JWK after Web IDL conversion.
+    pub fn import_jwk(input: &JsonWebKey, hash: HashAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        if usages.iter().any(|u| !matches!(u, KeyUsage::Sign | KeyUsage::Verify)) { return Err(Error::Syntax); }
+        let bytes = jwk::import(input, extractable, usages, "sig")?;
+        if bytes.is_empty() { return Err(Error::Data); }
+        if input.alg.as_deref().is_some_and(|value| value != hmac_alg(hash)) { return Err(Error::Data); }
+        Self::import_raw(&bytes, hash, extractable, usages)
+    }
+
+    /// Exports the key as a symmetric JWK if it is extractable.
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        let bytes = Zeroizing::new(self.material.export()?);
+        Ok(jwk::export(&bytes, &self.material.usages, hmac_alg(self.hash)))
+    }
+
     pub fn export_raw(&self) -> Result<Vec<u8>, Error> { self.material.export() }
 
     pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
@@ -171,6 +204,10 @@ impl HmacKey {
             HashAlgorithm::Sha512 => verify::<Sha512>(&self.material.bytes, signature, data),
         })
     }
+}
+
+fn hmac_alg(hash: HashAlgorithm) -> &'static str {
+    match hash { HashAlgorithm::Sha256 => "HS256", HashAlgorithm::Sha384 => "HS384", HashAlgorithm::Sha512 => "HS512" }
 }
 
 fn sign<H: Hash>(key: &[u8], data: &[u8]) -> Vec<u8> {
