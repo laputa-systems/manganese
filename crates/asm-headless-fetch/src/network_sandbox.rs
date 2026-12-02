@@ -1,6 +1,8 @@
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::net::{SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
+use std::sync::OnceLock;
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64")))]
 compile_error!("the network socket filter requires Linux x86-64");
@@ -13,7 +15,9 @@ use libc::{
     seccomp_data, sock_filter, sock_fprog,
 };
 use rustix::event::epoll;
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::net::{AddressFamily, SocketType, ipproto, socket};
 
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
@@ -96,22 +100,40 @@ static NETWORK_FILTER: [sock_filter; 46] = [
 
 pub(crate) struct NetworkSandbox(());
 
+// The synchronized kernel filter is permanent for this process and inherited by new threads.
+static INSTALLED: OnceLock<NetworkSandbox> = OnceLock::new();
+
 impl NetworkSandbox {
+    pub(crate) fn current() -> Option<&'static Self> {
+        INSTALLED.get()
+    }
+
     pub(crate) fn new_epoll(&self) -> io::Result<OwnedFd> {
         let descriptor = epoll::create(epoll::CreateFlags::empty())?;
         fcntl_setfd(&descriptor, FdFlags::CLOEXEC)?;
         Ok(descriptor)
     }
+
+    pub(crate) fn new_relay_socket(&self, relay: SocketAddr) -> io::Result<TcpStream> {
+        let family = match relay {
+            SocketAddr::V4(_) => AddressFamily::INET,
+            SocketAddr::V6(_) => AddressFamily::INET6,
+        };
+        let descriptor = socket(family, SocketType::STREAM, Some(ipproto::TCP))?;
+        fcntl_setfd(&descriptor, FdFlags::CLOEXEC)?;
+        fcntl_setfl(&descriptor, fcntl_getfl(&descriptor)? | OFlags::NONBLOCK)?;
+        Ok(TcpStream::from(descriptor))
+    }
 }
 
-pub(crate) fn install() -> io::Result<NetworkSandbox> {
+pub(crate) fn install() -> io::Result<&'static NetworkSandbox> {
     rustix::thread::set_no_new_privs(true)?;
     let program = sock_fprog { len: NETWORK_FILTER.len() as u16, filter: NETWORK_FILTER.as_ptr().cast_mut() };
     // SAFETY: seccomp copies this valid UAPI descriptor and the static instruction array
     // synchronously. The kernel never writes through the program's instruction pointer.
     let result = unsafe { libc::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &raw const program) };
     match result {
-        0 => Ok(NetworkSandbox(())),
+        0 => Ok(INSTALLED.get_or_init(|| NetworkSandbox(()))),
         -1 => Err(io::Error::last_os_error()),
         thread => Err(io::Error::other(format!("seccomp could not synchronize thread {thread}"))),
     }

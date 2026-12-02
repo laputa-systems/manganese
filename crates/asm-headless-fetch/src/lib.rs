@@ -167,7 +167,11 @@ impl RelayDialer for TrackedRelay {
         let counter = self.counter.clone();
         let retained = self.retained.clone();
         Box::pin(async move {
-            let stream = Async::<StdTcpStream>::connect(relay).await?;
+            let stream = if let Some(sandbox) = network_sandbox::NetworkSandbox::current() {
+                Async::connect_nonblocking_socket(sandbox.new_relay_socket(relay)?, relay).await?
+            } else {
+                Async::<StdTcpStream>::connect(relay).await?
+            };
             retained.retain(stream.get_ref());
             Ok(TrackedStream { inner: stream, _guard: ConnectionGuard::new(counter) })
         })

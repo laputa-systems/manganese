@@ -1467,8 +1467,40 @@ impl Async<TcpStream> {
 
         // Begin async connect.
         let socket = connect(sock_addr, domain, Some(rn::ipproto::TCP))?;
-        // Use new_nonblocking because connect already sets socket to non-blocking mode.
-        let stream = Async::new_nonblocking(TcpStream::from(socket))?;
+        Self::finish_connect(TcpStream::from(socket)).await
+    }
+
+    /// Connects an owned Linux TCP socket that is already nonblocking and close-on-exec.
+    ///
+    /// Supply an unconnected TCP socket from the destination's address family.
+    /// The connection attempt owns the socket until it succeeds, fails, or is cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if a required descriptor flag is
+    /// missing, or an I/O error if the connection cannot be established.
+    #[cfg(target_os = "linux")]
+    pub async fn connect_nonblocking_socket(socket: TcpStream, addr: SocketAddr) -> io::Result<Self> {
+        let flags = rustix::fs::fcntl_getfl(&socket)?;
+        if !flags.contains(rustix::fs::OFlags::NONBLOCK)
+            || !rio::fcntl_getfd(&socket)?.contains(rio::FdFlags::CLOEXEC)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TCP socket must be nonblocking and close-on-exec",
+            ));
+        }
+
+        let address = match addr {
+            SocketAddr::V4(addr) => addr.as_any(),
+            SocketAddr::V6(addr) => addr.as_any(),
+        };
+        start_connect(&socket, &address)?;
+        Self::finish_connect(socket).await
+    }
+
+    async fn finish_connect(socket: TcpStream) -> io::Result<Self> {
+        let stream = Async::new_nonblocking(socket)?;
 
         // The stream becomes writable when connected.
         stream.writable().await?;
@@ -2080,15 +2112,20 @@ fn connect(
     ))]
     rn::sockopt::set_socket_nosigpipe(&socket, true)?;
 
-    #[allow(unreachable_patterns)]
-    match rn::connect(&socket, &addr) {
+    start_connect(&socket, &addr)?;
+    Ok(socket)
+}
+
+#[allow(unreachable_patterns)]
+fn start_connect(socket: impl rustix::fd::AsFd, addr: &rn::SocketAddrAny) -> io::Result<()> {
+    match rn::connect(socket, addr) {
         Ok(_) => {}
         #[cfg(unix)]
         Err(rio::Errno::INPROGRESS) => {}
         Err(rio::Errno::AGAIN) | Err(rio::Errno::WOULDBLOCK) => {}
         Err(err) => return Err(err.into()),
     }
-    Ok(socket)
+    Ok(())
 }
 
 #[inline]

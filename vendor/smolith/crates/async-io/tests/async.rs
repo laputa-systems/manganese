@@ -59,6 +59,34 @@ fn tcp_connect() -> io::Result<()> {
     })
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_connect_with_prepared_socket() -> io::Result<()> {
+    use rustix::net::{self, AddressFamily, SocketFlags, SocketType, ipproto};
+
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let socket = |flags| {
+        net::socket_with(AddressFamily::INET, SocketType::STREAM, flags, Some(ipproto::TCP))
+            .map(TcpStream::from)
+    };
+    future::block_on(async {
+        for missing in [SocketFlags::CLOEXEC, SocketFlags::NONBLOCK] {
+            let error = Async::connect_nonblocking_socket(socket(missing)?, address)
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let stream = Async::connect_nonblocking_socket(
+            socket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?,
+            address,
+        ).await?;
+        let (_, peer) = listener.accept()?;
+        assert_eq!(peer, stream.get_ref().local_addr()?);
+        Ok(())
+    })
+}
+
 #[test]
 fn tcp_peek_read() -> io::Result<()> {
     future::block_on(async {

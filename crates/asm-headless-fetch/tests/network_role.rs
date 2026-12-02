@@ -87,6 +87,25 @@ fn an_execed_network_role_sends_http_and_verified_tls_through_socks() {
 }
 
 #[test]
+fn the_network_role_reports_relay_refusal_without_contacting_the_origin() {
+    use rustix::net::{self, AddressFamily, SocketType, ipproto};
+
+    let origin = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let target = format!("http://{}/never", origin.local_addr().unwrap());
+    let socket = net::socket(AddressFamily::INET, SocketType::STREAM, Some(ipproto::TCP)).unwrap();
+    net::bind(&socket, &SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let refusing_relay = std::net::TcpListener::from(socket);
+    let mut worker = spawn(refusing_relay.local_addr().unwrap());
+
+    let result = smol::block_on(worker.fetch(&target, Deadline::after(Duration::from_secs(5)).unwrap()));
+    assert!(matches!(result, Err(RequestError::Network(code))
+        if code == socks_egress::NetError::ProxyConnectionFailed.code()), "{result:?}");
+    assert_eq!(origin.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(worker.close().unwrap().success());
+}
+
+#[test]
 fn the_network_role_propagates_certificate_rejection() {
     let origin = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),

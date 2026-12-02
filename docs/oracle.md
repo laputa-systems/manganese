@@ -900,6 +900,12 @@ The frozen ABI census includes both operations. The integration test requires
 one additional filter in the child and checks that the parent keeps its
 original filter count.
 
+The sandboxed worker creates the IPv4 relay socket with `SOCK_STREAM` and
+`IPPROTO_TCP`, sets close-on-exec and nonblocking with `fcntl`, and hands
+the socket to Smol for connect readiness and socket-error handling. The
+network-role test keeps a relay address bound without listening and verifies
+the proxy failure, an untouched origin listener, and clean worker shutdown.
+
 The socket rules port `RestrictSocketForNetworkService` from the pinned
 Linux source. The parent continues to own profile policy. The child accepts
 ordinary Unix stream sockets and IPv4 or IPv6 TCP and UDP sockets, returns
@@ -1033,13 +1039,16 @@ from timerfd creation or arming. The IPC and SOCKS byte streams use
 `read(2)` through the Smol readiness registration. This removed the
 `recvfrom` entry with flags zero and null address arguments. The
 stream reactor registers read and write interest as each waiter arrives.
-The same trace reported no epoll creation or registration mismatches.
-Of 93 observed network-role ABI entries, 14 remain outside the census,
-including runtime signal setup and SOCKS socket creation.
-To trace all nine network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run also matched all observed epoll
-calls and reported 15 of 96 entries outside the census, adding
-`prctl(PR_GET_AUXV)` to the out-of-census entries.
+The same trace matched epoll creation and registration and the IPv4
+relay socket setup. Of 93 observed network-role ABI entries, 12 remain
+outside the census, including runtime signal setup and the IPC peer probe.
+To trace all ten network-role tests, replace the `--exact` argument and its
+test name with `--test-threads=1`. That run reported 13 of 96 entries outside
+the census. The new refusal test exposes an `epoll_pwait` result with
+`EPOLLERR|EPOLLHUP|EPOLLOUT`. The diagnostic clock uses Rustix's
+`use-libc-auxv` option to read the image's existing auxiliary vector.
+The ten-test trace shows the request timestamps were collected with
+no `PR_GET_AUXV` or `CLOCK_MONOTONIC` syscall.
 
 ### Network diagnostics
 
