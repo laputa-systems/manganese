@@ -42,7 +42,7 @@ fn auth_message(schemes: &str) -> io::Result<Vec<u8>> {
 }
 
 impl Socket {
-    async fn transfer_receivers(&mut self, route: u64, sequence: u64, node: &mut u64, payload: &[u8], links: &[u64]) -> io::Result<()> {
+    async fn transfer_receivers(&self, route: u64, sequence: u64, node: &mut u64, payload: &[u8], links: &[u64]) -> io::Result<()> {
         let link = self.node_link.as_ref().ok_or_else(|| protocol("native receiver requires a node link"))?;
         let states = links.iter().map(|_| link.allocate_router_state()).collect::<io::Result<Vec<_>>>()?;
         for state in &states { state.mark_stable(); }
@@ -57,7 +57,7 @@ impl Socket {
         (&self.stream).write_all(&frame).await?;
         if let Some(data) = fragment { data.sent(); }
         for transfer in reservations { transfer.sent(); }
-        self.browser_routes.extend(links.iter().copied().zip(states));
+        self.browser_routes.borrow_mut().extend(links.iter().copied().zip(states));
         advance(node)
     }
 
@@ -133,15 +133,41 @@ impl Socket {
             }
             advance(&mut received)?;
         }
-        if self.browser_routes.values().any(|state| !state.both_sides_stable()) {
+        if self.browser_routes.borrow().values().any(|state| !state.both_sides_stable()) {
             return Err(protocol("native receiver did not stabilize"));
         }
         self.document_factory = Some(clone);
-        self.browser_routes.remove(&factory);
+        self.browser_routes.borrow_mut().remove(&factory);
         self.sending.get_mut().node = node;
         self.sending.get_mut().initial = 1;
         self.receiving.get_mut().sequences.node = received;
         Ok(())
+    }
+
+    pub(super) async fn start_document(&self, request_id: i32, target: &str) -> io::Result<(u64, u64)> {
+        let context = self.context_headers.get().ok_or_else(|| protocol("missing document request context"))?;
+        let payload = context.document_get_message(request_id, target)?;
+        self.start_document_payload(&payload).await
+    }
+
+    pub(crate) async fn start_document_payload(&self, payload: &[u8]) -> io::Result<(u64, u64)> {
+        let factory = self.document_factory.ok_or_else(|| protocol("missing cloned document factory"))?;
+        let link = self.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
+        let loader = link.allocate_sublinks(4)?;
+        let client = loader + 2;
+        let mut sending = self.sending.lock().await;
+        let sequence = self.factory_sequence.get();
+        let next = sequence.checked_add(1).ok_or_else(|| protocol("document factory sequence exhausted"))?;
+        self.transfer_receivers(factory, sequence, &mut sending.node, payload, &[loader, client]).await?;
+        self.factory_sequence.set(next);
+        Ok((loader, client))
+    }
+
+    pub(crate) async fn close_document_route(&self, loader: u64, sequence: u64) -> io::Result<()> {
+        let mut sending = self.sending.lock().await;
+        let close = services::parcel::RouteClosed { node_sequence: sending.node, sublink: loader, sequence_length: sequence };
+        (&self.stream).write_all(&close.frame()).await?;
+        advance(&mut sending.node)
     }
 }
 
@@ -160,17 +186,8 @@ impl super::NetworkRole {
     ///
     /// # Errors
     /// Returns an error if no factory is bound or the request or handle transfer fails.
-    pub async fn start_native_document(mut self, request_id: i32, target: &str) -> io::Result<NativeDocumentLoad> {
-        let socket = &mut self.socket;
-        let factory = socket.document_factory.ok_or_else(|| protocol("missing cloned document factory"))?;
-        let context = socket.context_headers.get().ok_or_else(|| protocol("missing document request context"))?;
-        let payload = context.document_get_message(request_id, target)?;
-        let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
-        let loader = link.allocate_sublinks(4)?;
-        let client = loader + 2;
-        let mut node = socket.sending.get_mut().node;
-        socket.transfer_receivers(factory, 1, &mut node, &payload, &[loader, client]).await?;
-        socket.sending.get_mut().node = node;
+    pub async fn start_native_document(self, request_id: i32, target: &str) -> io::Result<NativeDocumentLoad> {
+        let (loader, client) = self.socket.start_document(request_id, target).await?;
         Ok(NativeDocumentLoad { role: self, loader, client, target: target.to_owned() })
     }
 }
@@ -235,13 +252,13 @@ impl NativeDocumentLoad {
         let RouterTransfer::Bypassed { sublink, state_offset, decaying, decaying_length: 0, outgoing: 0 } = pipe.portal else {
             return Err(protocol("expected a fresh response pipe portal").into());
         };
-        if [sublink, decaying].iter().any(|route| socket.browser_routes.contains_key(route))
-            || socket.browser_routes.values().any(|state| state.offset() == state_offset) {
+        if [sublink, decaying].iter().any(|route| socket.browser_routes.borrow().contains_key(route))
+            || socket.browser_routes.borrow().values().any(|state| state.offset() == state_offset) {
             return Err(protocol("duplicate response pipe portal").into());
         }
         let state = link.adopt_router_state(state_offset)?;
         state.mark_stable();
-        socket.browser_routes.insert(sublink, state);
+        socket.browser_routes.borrow_mut().insert(sublink, state);
         let compressed = metadata.headers.enumerate_header(b"content-encoding").next().is_some();
         observe(&metadata);
         let mut sequence = 0;
@@ -335,5 +352,145 @@ mod tests {
             assert_eq!(payload[..20], frozen[120..140]);
             assert_eq!(payload[24..], frozen[144..]);
         }
+    }
+}
+
+pub(crate) enum NativeNotice {
+    Redirect(super::DocumentRedirect),
+    Head(super::DocumentResponseMetadata),
+}
+
+pub(crate) struct BrowserNative {
+    pub(crate) loader: u64,
+    client: u64,
+    target: String,
+    policy: u8,
+    redirects: u64,
+    pending_redirect: Option<super::DocumentRedirect>,
+    pipe: Option<services::parcel::BodyPipeParcel>,
+    body_route: Option<u64>,
+    body_sequence: u64,
+    body: Vec<u8>,
+    metadata: Option<super::DocumentResponseMetadata>,
+    error: Option<i32>,
+    closed: Vec<u64>,
+    loader_closed: bool,
+    pub(crate) notices: smol::channel::Sender<NativeNotice>,
+    pub(crate) result: smol::channel::Sender<Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError>>,
+}
+
+impl BrowserNative {
+    pub(crate) fn new(loader: u64, client: u64, target: String, notices: smol::channel::Sender<NativeNotice>,
+        result: smol::channel::Sender<Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError>>) -> Self {
+        Self { loader, client, target, policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, redirects: 0, pending_redirect: None,
+            pipe: None, body_route: None, body_sequence: 0, body: Vec::new(), metadata: None, error: None,
+            closed: Vec::new(), loader_closed: false, notices, result }
+    }
+
+    pub(crate) fn contains(&self, route: u64) -> bool {
+        route == self.loader || route == self.client || self.body_route == Some(route)
+    }
+
+    pub(crate) async fn cancel(&mut self, socket: &Socket) -> io::Result<()> {
+        if !self.loader_closed {
+            socket.close_document_route(self.loader, self.redirects).await?;
+            self.loader_closed = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn follow(&mut self, socket: &Socket) -> io::Result<()> {
+        let redirect = self.pending_redirect.take().ok_or_else(|| protocol("no pending native redirect"))?;
+        let context = socket.context_headers.get().ok_or_else(|| protocol("missing document context"))?;
+        let decision = super::native_service::document_redirect::follow_message(&redirect.destination, context.user_agent.as_bytes())?;
+        let mut sending = socket.sending.lock().await;
+        socket.write_native_parcel(self.loader, self.redirects, &mut sending.node, &decision).await?;
+        self.redirects += 1;
+        self.target = redirect.destination;
+        self.policy = redirect.policy;
+        Ok(())
+    }
+
+    pub(crate) async fn accept(&mut self, socket: &Socket, parcel: super::InboundParcel) -> io::Result<bool> {
+        match parcel {
+            super::InboundParcel::DocumentResponse(pipe) => {
+                if pipe.routing.sublink != self.client || pipe.routing.parcel_sequence != self.redirects || self.pipe.is_some() {
+                    return Err(protocol("unexpected native document response"));
+                }
+                let RouterTransfer::Bypassed { sublink, state_offset, decaying, decaying_length: 0, outgoing: 0 } = pipe.portal else {
+                    return Err(protocol("expected a fresh response pipe portal"));
+                };
+                let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
+                let mut routes = socket.browser_routes.borrow_mut();
+                if [sublink, decaying].iter().any(|route| routes.contains_key(route)) || routes.values().any(|state| state.offset() == state_offset) {
+                    return Err(protocol("duplicate response pipe portal"));
+                }
+                let state = link.adopt_router_state(state_offset)?;
+                state.mark_stable();
+                routes.insert(sublink, state);
+                drop(routes);
+                let metadata = super::DocumentResponseMetadata::decode(&pipe.payload)?;
+                if !self.result.is_closed() {
+                    let observed = super::DocumentResponseMetadata::decode(&pipe.payload)?;
+                    self.notices.try_send(NativeNotice::Head(observed)).map_err(|_| protocol("native head notice queue full"))?;
+                }
+                self.metadata = Some(metadata);
+                self.body_route = Some(sublink);
+                self.pipe = Some(pipe);
+            }
+            super::InboundParcel::ClientNotification(parcel, bytes) if parcel.sublink == self.client => {
+                if self.metadata.is_none() && bytes.get(12..16) == Some(&super::native_service::document_redirect::ON_RECEIVE_REDIRECT.to_le_bytes()) {
+                    if parcel.parcel_sequence != self.redirects || self.pending_redirect.is_some() { return Err(protocol("invalid native redirect sequence")); }
+                    let redirect = super::DocumentRedirect::decode(&bytes, &self.target, self.policy)?;
+                    let observed = super::DocumentRedirect::decode(&bytes, &self.target, self.policy)?;
+                    self.pending_redirect = Some(redirect);
+                    if !self.result.is_closed() { self.notices.try_send(NativeNotice::Redirect(observed)).map_err(|_| protocol("native redirect notice queue full"))?; }
+                } else {
+                    let expected = self.redirects + u64::from(self.metadata.is_some());
+                    if parcel.parcel_sequence != expected || self.error.is_some() { return Err(protocol("invalid native completion sequence")); }
+                    let compressed = self.metadata.as_ref().is_some_and(|meta| meta.headers.enumerate_header(b"content-encoding").next().is_some());
+                    self.error = Some(super::native_service::document_completion::status(&bytes, self.body.len() as u64, compressed)?);
+                }
+            }
+            super::InboundParcel::ClientNotification(parcel, bytes) if self.body_route == Some(parcel.sublink) => {
+                if parcel.parcel_sequence != self.body_sequence { return Err(protocol("invalid native pipe sequence")); }
+                let update: [u8; 4] = bytes.as_slice().try_into().map_err(|_| protocol("invalid native pipe update"))?;
+                let count = u32::from_le_bytes(update) as usize;
+                if count == 0 || count > super::MAX_DOCUMENT_BYTES.saturating_sub(self.body.len()) { return Err(protocol("native document exceeds its limit")); }
+                let pipe = self.pipe.as_mut().expect("the body route has a pipe");
+                pipe.body.producer_update(update)?;
+                let start = self.body.len();
+                self.body.resize(start + count, 0);
+                if pipe.body.read(&mut self.body[start..]) != count { return Err(protocol("incomplete native pipe read")); }
+                let mut sending = socket.sending.lock().await;
+                socket.write_native_parcel(parcel.sublink, self.body_sequence, &mut sending.node, &update).await?;
+                advance(&mut self.body_sequence)?;
+            }
+            super::InboundParcel::Closed(close) => {
+                let expected = if close.sublink == self.loader { 0 }
+                    else if close.sublink == self.client { self.redirects + u64::from(self.metadata.is_some()) + 1 }
+                    else if self.body_route == Some(close.sublink) { self.body_sequence }
+                    else { return Err(protocol("unexpected native route closure")); };
+                if close.sequence_length != expected || self.closed.contains(&close.sublink) { return Err(protocol("invalid native route closure")); }
+                self.closed.push(close.sublink);
+            }
+            _ => return Err(protocol("unexpected native document parcel")),
+        }
+        Ok(self.error.is_some() && self.closed.contains(&self.loader) && self.closed.contains(&self.client)
+            && self.body_route.is_none_or(|route| self.closed.contains(&route)))
+    }
+
+    pub(crate) async fn finish(mut self, socket: &Socket) -> io::Result<()> {
+        self.cancel(socket).await?;
+        let mut routes = socket.browser_routes.borrow_mut();
+        routes.remove(&self.loader);
+        routes.remove(&self.client);
+        if let Some(route) = self.body_route { routes.remove(&route); }
+        let result = match self.error.expect("completed native requests have a status") {
+            0 => Ok((self.metadata.take().ok_or_else(|| protocol("successful native response lacks a head"))?, self.body)),
+            error => Err(super::RequestError::Network(error)),
+        };
+        let _ = self.result.try_send(result);
+        Ok(())
     }
 }

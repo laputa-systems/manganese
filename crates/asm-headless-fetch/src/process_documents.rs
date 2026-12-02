@@ -14,13 +14,23 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
     Socket, TransportHead, wait_for_worker_exit};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
+use crate::network_role::browser_binding::{BrowserNative, NativeNotice};
+use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
 
 pub(crate) struct ProcessDocuments {
     pub(crate) headers: Option<NetworkContextHeaders>,
     requests: Sender<Request>,
+    native: Sender<NativeRequest>,
     controls: Sender<Control>,
+}
+
+struct NativeRequest {
+    target: String,
+    payload: Vec<u8>,
+    notices: Sender<NativeNotice>,
+    result: Sender<Result<(DocumentResponseMetadata, Vec<u8>), RequestError>>,
 }
 
 struct Request {
@@ -58,14 +68,16 @@ enum Notice {
 enum Control {
     Decide { id: u64, action: HeadAction },
     DownloadCredit { id: u64 },
+    NativeFollow { loader: u64 },
 }
 
 impl ProcessDocuments {
     pub(crate) fn start(executor: &smol::LocalExecutor<'_>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>)
         -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
+        let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, controls }, executor.spawn(serve(requests, receive, role, diagnostics)))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics)))
     }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
@@ -107,17 +119,39 @@ impl ProcessDocuments {
         }
     }
 
-    pub(crate) fn close(&self) { self.requests.close(); }
+    pub(crate) async fn native_document(&self, target: &str, payload: Vec<u8>, mut redirect: impl FnMut(&DocumentRedirect) -> std::ops::ControlFlow<()>,
+        observe: impl FnOnce(&DocumentResponseMetadata)) -> Result<(DocumentResponseMetadata, Vec<u8>), RequestError> {
+        let (send, notices) = smol::channel::bounded(2);
+        let (result, completed) = smol::channel::bounded(1);
+        self.native.send(NativeRequest { target: target.into(), payload, notices: send, result }).await.map_err(|_| service_closed())?;
+        let mut observe = Some(observe);
+        loop {
+            let notice = smol::future::or(async { Ok(notices.recv().await) }, async { Err(completed.recv().await) }).await;
+            match notice {
+                Ok(Ok(NativeNotice::Redirect(hop))) => {
+                    if redirect(&hop).is_break() { return Err(RequestError::Cancelled); }
+                    self.controls.send(Control::NativeFollow { loader: hop.loader }).await.map_err(|_| service_closed())?;
+                }
+                Ok(Ok(NativeNotice::Head(head))) => {
+                    if let Some(observe) = observe.take() { observe(&head); }
+                }
+                Ok(Err(_)) => return completed.recv().await.map_err(|_| service_closed())?,
+                Err(result) => return result.map_err(|_| service_closed())?,
+            }
+        }
+    }
+
+    pub(crate) fn close(&self) { self.requests.close(); self.native.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
+async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
     let result = {
         let executor = smol::LocalExecutor::new();
         let (send, replies) = smol::channel::bounded(1);
         let read = executor.spawn(socket.forward(send));
-        let result = executor.run(dispatch(&socket, requests, controls, replies, sequence, pid, &diagnostics)).await;
+        let result = executor.run(dispatch(&socket, requests, native, controls, replies, sequence, pid, &diagnostics)).await;
         drop(read);
         result
     };
