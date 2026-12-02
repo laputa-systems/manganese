@@ -1103,6 +1103,20 @@ The `worker_runtime_reports_stack_overflow_before_aborting` test uses the proces
 launcher to check that startup enabled the main thread's alternate signal stack.
 It exhausts a guarded Rust thread and requires the thread's overflow diagnostic
 on stderr and `SIGABRT` in the exit status returned to the parent.
+
+An offline standard-library probe isolated the `MAP_STACK` difference. At pinned
+rustc `5b7b37aef`, copy the installed `rust-src` library and exempt x86-64
+Linux musl from the two Linux `cfg` arms in `get_stack` in
+`std/src/sys/pal/unix/stack_overflow/handler_signal.rs`. Build a probe with
+`cargo -Zbuild-std=std,panic_abort build --offline --target x86_64-unknown-linux-musl`,
+using the copy as `__CARGO_TESTS_ONLY_SRC_ROOT` and its `vendor` directory as
+the crates.io source replacement. Run the same 64 KiB thread exhaustion as the
+witness above under `strace -f -e mmap,mprotect,sigaltstack`. The stock probe
+issued two `MAP_STACK` mappings. The rebuilt probe issued zero, installed both
+alternate stacks and produced the same overflow diagnostic and `SIGABRT`.
+The product build still uses the stock standard library. Qualification requires
+pinning the adapted input and tracing the real worker again.
+
 To reproduce the twelve network-role cases in the original trace, replace the
 `--exact` argument and its test name with `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
 That run found the same five of 93 entries
