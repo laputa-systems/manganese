@@ -529,6 +529,27 @@ fn hpack_status_ok(out: &mut Vec<u8>) {
     hpack_integer(out, 8, 7, 0x80);
 }
 
+fn half_close_response(stream: &StdTcpStream) -> io::Result<()> {
+    match stream.shutdown(std::net::Shutdown::Write) {
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_disconnected_peer_can_already_have_ended_the_response() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut origin, _) = listener.accept().unwrap();
+    origin.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    rustix::net::sockopt::set_socket_linger(&client, Some(Duration::ZERO)).unwrap();
+    drop(client);
+    assert_eq!(origin.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert_eq!(origin.shutdown(std::net::Shutdown::Write).unwrap_err().kind(), io::ErrorKind::NotConnected);
+    half_close_response(&origin).unwrap();
+}
+
 pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observations: &RelayObservations, stop: &AtomicBool) {
     stream.set_read_timeout(Some(ORIGIN_READ_TIMEOUT)).expect("a bounded origin read");
     let tls = &observations.tls;
@@ -580,7 +601,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
                 server.close_notify().expect("the origin sends close_notify");
             }
             observations.server_closed.store(true, Ordering::SeqCst);
-            server.stream.shutdown(std::net::Shutdown::Write).expect("the origin half-closes");
+            half_close_response(server.stream).expect("the origin half-closes");
             server.observe_client_after_response();
         }
         OriginScript::StallResponse { request_seen, observed } => {
