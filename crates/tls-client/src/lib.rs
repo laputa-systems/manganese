@@ -12,10 +12,11 @@ mod policy;
 mod stream;
 mod verifier;
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures_io::{AsyncRead, AsyncWrite};
-use rustls::client::SniHostName;
+use rustls::client::{Resumption, SniHostName};
 use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::{DnsName, ServerName};
 use rustls::ClientConfig;
@@ -30,7 +31,7 @@ const UNREPRESENTABLE_HOST: &str = "invalid";
 /// Chromium's TLS client configuration and certificate policy.
 pub struct BrowserTls {
     config: Arc<ClientConfig>,
-    certificates: CertificatePolicy,
+    certificates: Rc<CertificatePolicy>,
 }
 
 fn server_name(host: &str) -> (ServerName<'static>, Option<SniHostName>) {
@@ -51,7 +52,14 @@ impl std::fmt::Debug for BrowserTls {
 impl BrowserTls {
     /// A client that trusts the embedded Chrome Root Store and `trust`.
     pub fn new(certificates: CertificatePolicy) -> Self {
-        Self { config: Arc::new(policy::client_config()), certificates }
+        Self { config: Arc::new(policy::client_config()), certificates: Rc::new(certificates) }
+    }
+
+    /// Uses this client's handshake and trust policy with a fresh TLS session cache.
+    pub fn with_isolated_sessions(&self) -> Self {
+        let mut config = (*self.config).clone();
+        config.resumption = Resumption::default();
+        Self { config: Arc::new(config), certificates: Rc::clone(&self.certificates) }
     }
 
     /// Run a TLS handshake for `host` over `transport`, offering `protocols` with ALPN.

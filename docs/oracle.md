@@ -671,8 +671,11 @@ destination, the browser's schemeful top-level site and whether the request
 allows credentials. Navigation and standalone resource requests retain their
 own connection handling. Both the in-process and process-backed fixtures fetch
 one resource from two same-site documents, a different-site document, and with
-different credential modes. The relay sees streams `1, 3, 1, 1, 5`. This covers
-connection reuse. TLS session-ticket partitioning remains open.
+different credential modes. The relay sees streams `1, 3, 1, 1, 5`.
+TLS resumption uses the same partition and a separate Rustls session cache per
+entry. With a fresh HTTP/1.1 connection for every request, the observed TLS 1.3
+ClientHellos offer a ticket on the second and fifth requests, which return to the
+first request's partition. The other site and credential mode have empty caches.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
@@ -683,6 +686,8 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document the_network_child_waits_for_cors
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document h2_resource_connections_respect_the_top_level_site_and_credentials
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document tls_tickets_are_only_offered_within_the_resource_connection_partition
 MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session process_backed -- --test-threads=1

@@ -1083,9 +1083,27 @@ struct SessionKey {
     partition: SessionPartition,
 }
 
+struct PooledOrigin {
+    tls: BrowserTls,
+    http2: std::cell::RefCell<Option<Rc<DocumentSession>>>,
+}
+
+impl PooledOrigin {
+    fn http2(&self) -> Option<Rc<DocumentSession>> {
+        let mut http2 = self.http2.borrow_mut();
+        if http2.as_ref().is_some_and(|current| current.driver.is_finished()) { http2.take(); }
+        http2.clone()
+    }
+
+    fn discard_http2(&self, session: &Rc<DocumentSession>) {
+        let mut http2 = self.http2.borrow_mut();
+        if http2.as_ref().is_some_and(|current| Rc::ptr_eq(current, session)) { http2.take(); }
+    }
+}
+
 pub(crate) struct DocumentSessions {
     executor: std::rc::Weak<smol::LocalExecutor<'static>>,
-    sessions: std::cell::RefCell<std::collections::VecDeque<(SessionKey, Rc<DocumentSession>)>>,
+    sessions: std::cell::RefCell<std::collections::VecDeque<(SessionKey, Rc<PooledOrigin>)>>,
 }
 
 impl DocumentSessions {
@@ -1093,25 +1111,17 @@ impl DocumentSessions {
         Self { executor: Rc::downgrade(executor), sessions: Default::default() }
     }
 
-    fn get(&self, key: &SessionKey) -> Option<Rc<DocumentSession>> {
+    fn origin(&self, key: SessionKey, tls: &BrowserTls) -> Rc<PooledOrigin> {
         let mut sessions = self.sessions.borrow_mut();
-        sessions.retain(|(_, session)| !session.driver.is_finished());
-        let index = sessions.iter().position(|(cached, _)| cached == key)?;
-        let entry = sessions.remove(index).expect("the session was found");
-        let session = Rc::clone(&entry.1);
-        sessions.push_back(entry);
-        Some(session)
-    }
-
-    fn store(&self, key: SessionKey, session: Rc<DocumentSession>) {
-        let mut sessions = self.sessions.borrow_mut();
-        sessions.retain(|(cached_key, cached)| cached_key != &key && !cached.driver.is_finished());
-        if sessions.len() == crate::MAX_RETAINED_CONNECTIONS { sessions.pop_front(); }
-        sessions.push_back((key, session));
-    }
-
-    fn discard(&self, session: &Rc<DocumentSession>) {
-        self.sessions.borrow_mut().retain(|(_, cached)| !Rc::ptr_eq(cached, session));
+        let origin = match sessions.iter().position(|(cached, _)| cached == &key) {
+            Some(index) => sessions.remove(index).expect("the origin was found").1,
+            None => {
+                if sessions.len() == crate::MAX_RETAINED_CONNECTIONS { sessions.pop_front(); }
+                Rc::new(PooledOrigin { tls: tls.with_isolated_sessions(), http2: std::cell::RefCell::new(None) })
+            }
+        };
+        sessions.push_back((key, Rc::clone(&origin)));
+        origin
     }
 }
 
@@ -1145,7 +1155,7 @@ async fn dial_https(
     retained: &RetainedConnections,
     relay: SocketAddr,
     tls: &BrowserTls,
-    destination: Destination,
+    destination: &Destination,
     protocols: &[NextProto],
     negotiated: &Cell<Option<Option<NextProto>>>,
     log: &NetLog,
@@ -1154,7 +1164,7 @@ async fn dial_https(
     let mut connect_log = ConnectLogGuard { log, retained, phase: ConnectLogPhase::Transport };
     let mut attempt = 1;
     let stream = loop {
-        let tunnel = match egress.connect(&destination).await {
+        let tunnel = match egress.connect(destination).await {
             Ok(tunnel) => {
                 crate::netlog::connect_transport_complete(log, SourceType::SslConnectJob);
                 connect_log.phase = ConnectLogPhase::Tls;
@@ -1676,16 +1686,18 @@ async fn https_request_through(
             };
             loop {
                 let destination = request.destination();
-                let pool = sessions.as_ref().filter(|_| protocols.contains(&NextProto::Http2)).map(|(pool, partition)| {
-                    (*pool, SessionKey { destination: destination.clone(), partition: partition.clone() })
+                let pool = sessions.as_ref().map(|(owner, partition)| {
+                    let key = SessionKey { destination: destination.clone(), partition: partition.clone() };
+                    (*owner, owner.origin(key, tls))
                 });
-                let cached = pool.as_ref().and_then(|(pool, key)| pool.get(key));
+                let cached = pool.as_ref().filter(|_| protocols.contains(&NextProto::Http2)).and_then(|(_, origin)| origin.http2());
                 let reused = cached.is_some();
                 let dialed = if let Some(session) = cached {
                     negotiated.set(Some(Some(NextProto::Http2)));
                     Dialed::Http2(session)
                 } else {
-                    match dial_https(&egress, &retained, relay, tls, destination.clone(), protocols, &negotiated, log).await {
+                    let connection_tls = pool.as_ref().map_or(tls, |(_, origin)| &origin.tls);
+                    match dial_https(&egress, &retained, relay, connection_tls, &destination, protocols, &negotiated, log).await {
                         Ok(Dialed::Http1(connected)) => {
                             SessionSecurity::from_stream(&connected.stream).report(cdp);
                             Dialed::Http1(connected)
@@ -1706,7 +1718,7 @@ async fn https_request_through(
                                 None => executor.spawn(drive),
                             };
                             let session = Rc::new(DocumentSession { client, driver, security });
-                            if let Some((pool, key)) = pool { pool.store(key, Rc::clone(&session)); }
+                            if let Some((_, origin)) = &pool { origin.http2.replace(Some(Rc::clone(&session))); }
                             Dialed::Http2(session)
                         }
                         Err(error) => {
@@ -1846,20 +1858,20 @@ async fn https_request_through(
                                 && retry_unprocessed() =>
                             {
                                 crate::netlog::h2_session_close(log, h2_session_id);
-                                if let Some((pool, _)) = &sessions { pool.discard(&session); }
+                                if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
                                 close_attempt();
                                 continue;
                             }
                             Err(error) if h2_http1_required(&error) => {
                                 protocols = &HTTP1_ONLY;
                                 crate::netlog::h2_session_close(log, h2_session_id);
-                                if let Some((pool, _)) = &sessions { pool.discard(&session); }
+                                if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
                                 close_attempt();
                                 continue;
                             }
                             Err(error) => {
                                 if error.is_peer_goaway() {
-                                    if let Some((pool, _)) = &sessions { pool.discard(&session); }
+                                    if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
                                     crate::netlog::h2_session_close(log, h2_session_id);
                                 }
                                 let error = FetchError::Http2(error);
@@ -2048,7 +2060,7 @@ pub fn cancel_https_traced(phase: Phase, cdp: &Cdp) -> HttpsCancellation {
             let mut response = match client::send(
                 &request,
                 |destination| async move {
-                    match dial_https(egress, retained, address, tls, destination, &CHROMIUM_PROTOCOLS, negotiated, &NetLog::disabled()).await {
+                    match dial_https(egress, retained, address, tls, &destination, &CHROMIUM_PROTOCOLS, negotiated, &NetLog::disabled()).await {
                         Ok(Dialed::Http1(connected)) => Ok(connected),
                         Ok(Dialed::Http2(_)) => Err(HttpsDialError::ProtocolChanged),
                         Err(error) => Err(error),
@@ -2152,7 +2164,7 @@ pub fn cancel_h2() -> H2Cancellation {
             handles.borrow_mut().push(exec.spawn(future));
         };
         let fetch = async {
-            let Ok(Dialed::Http2(stream)) = dial_https(&egress, &retained, address, &tls, request.destination(), &CHROMIUM_PROTOCOLS, &negotiated, &NetLog::disabled()).await else {
+            let Ok(Dialed::Http2(stream)) = dial_https(&egress, &retained, address, &tls, &request.destination(), &CHROMIUM_PROTOCOLS, &negotiated, &NetLog::disabled()).await else {
                 return "failed";
             };
             let Ok((mut client, connection)) = h2_client::connect(stream).await else {

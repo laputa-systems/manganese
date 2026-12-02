@@ -185,45 +185,82 @@ fn the_network_child_waits_for_cors_before_reading_resource_bodies() {
 #[test]
 fn h2_resource_connections_respect_the_top_level_site_and_credentials() {
     for process in [false, true] {
-        let document = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-        let secure_document = || RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
-            response: document.to_vec(), closing: Closing::CloseNotify,
-        }));
-        let resource = || {
+        let resources = (0..3).map(|_| {
             let mut origin = HttpsOrigin::new(OriginScript::H2Idle(b"resource".to_vec()));
             origin.alpn = vec![b"h2".to_vec()];
             RelayMode::Https(origin)
-        };
-        let mut relay = spawn_relay(RelayMode::Concurrent(vec![secure_document(), secure_document(),
-            RelayMode::Capture { response: document.to_vec() }, resource(), resource(), resource()]));
-        let address = SocketAddr::from(([127, 0, 0, 1], 0));
-        let service = if process {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
-            command.arg("--network-role").arg(relay.address().to_string());
-            NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
-        } else {
-            NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
-        };
-        let documents = ["https://verified.https.test/document", "https://h2.https.test/document", "http://foreign.test/document"];
-        let mut pages: Vec<_> = documents.into_iter().map(|url| {
-            let (probe, frame) = page(&service, url);
-            let document = completion(&service, &frame);
-            assert!(document.outcome.is_ok(), "{url}: {:?}", document.outcome);
-            (probe, frame, document.loader_id)
-        }).collect();
-        for (page, credentials) in [(0, CredentialsMode::Omit), (1, CredentialsMode::Omit), (2, CredentialsMode::Omit),
-            (0, CredentialsMode::Include), (0, CredentialsMode::Omit)] {
-            let (_, frame, loader) = &pages[page];
-            let mut request = resource_request(frame, loader, "https://verified.https.test:444/resource", ResourceMode::NoCors);
-            request.credentials = credentials;
-            let response = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
-            assert!(matches!(response, ResourceResponse::Opaque), "{response:?}");
-        }
-        assert_eq!(*relay.observations().h2.request_streams.lock().unwrap(), [1, 3, 1, 1, 5]);
-        for (probe, ..) in &mut pages { finish(probe, "close"); }
-        drop(service);
-        relay.stop_and_join();
+        });
+        let streams = observe_resource_partitions(process, resources, |observations| *observations.h2.request_streams.lock().unwrap().last().unwrap());
+        assert_eq!(streams, [1, 3, 1, 1, 5]);
     }
+}
+
+#[test]
+fn tls_tickets_are_only_offered_within_the_resource_connection_partition() {
+    for process in [false, true] {
+        let origins = (0..5).map(|_| RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nresource".to_vec(), closing: Closing::CloseNotify,
+        })));
+        let offered = observe_resource_partitions(process, origins, |observations| {
+            offers_tls13_ticket(&observations.tls.client_hello.lock().unwrap())
+        });
+        assert_eq!(offered, [false, true, false, false, true]);
+    }
+}
+
+fn observe_resource_partitions<T>(process: bool, resources: impl IntoIterator<Item = RelayMode>,
+    mut observe: impl FnMut(&asm_headless_fetch::RelayObservations) -> T) -> Vec<T> {
+    let document = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let secure_document = || RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+        response: document.to_vec(), closing: Closing::CloseNotify,
+    }));
+    let origins = [secure_document(), secure_document(), RelayMode::Capture { response: document.to_vec() }].into_iter().chain(resources);
+    let mut relay = spawn_relay(RelayMode::Concurrent(origins.collect()));
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let service = if process {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.arg("--network-role").arg(relay.address().to_string());
+        NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
+    } else {
+        NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
+    };
+    let documents = ["https://verified.https.test/document", "https://h2.https.test/document", "http://foreign.test/document"];
+    let mut pages: Vec<_> = documents.into_iter().map(|url| {
+        let (probe, frame) = page(&service, url);
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok(), "{url}: {:?}", document.outcome);
+        (probe, frame, document.loader_id)
+    }).collect();
+    let mut observed = Vec::new();
+    for (page, credentials) in [(0, CredentialsMode::Omit), (1, CredentialsMode::Omit), (2, CredentialsMode::Omit),
+        (0, CredentialsMode::Include), (0, CredentialsMode::Omit)] {
+        let (_, frame, loader) = &pages[page];
+        let mut request = resource_request(frame, loader, "https://verified.https.test:444/resource", ResourceMode::NoCors);
+        request.credentials = credentials;
+        let response = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+        assert!(matches!(response, ResourceResponse::Opaque), "{response:?}");
+        observed.push(observe(relay.observations()));
+    }
+    for (probe, ..) in &mut pages { finish(probe, "close"); }
+    drop(service);
+    relay.stop_and_join();
+    observed
+}
+
+fn offers_tls13_ticket(record: &[u8]) -> bool {
+    assert_eq!(record[5], 1, "expect a TLS ClientHello");
+    let session = &record[5 + 4 + 2 + 32..];
+    let suites = &session[1 + usize::from(session[0])..];
+    let compression = &suites[2 + usize::from(u16::from_be_bytes([suites[0], suites[1]]))..];
+    let length = &compression[1 + usize::from(compression[0])..];
+    let mut extensions = &length[2..2 + usize::from(u16::from_be_bytes([length[0], length[1]]))];
+    while !extensions.is_empty() {
+        let kind = u16::from_be_bytes([extensions[0], extensions[1]]);
+        let length = usize::from(u16::from_be_bytes([extensions[2], extensions[3]]));
+        if kind == 41 { return true; }
+        extensions = &extensions[4 + length..];
+    }
+    false
 }
 
 #[test]
