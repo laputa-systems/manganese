@@ -111,6 +111,45 @@ class Peer(socketserver.BaseRequestHandler):
                 log.write(json.dumps(request.decode('latin-1')) + '\n')
             if not request.startswith(b'GET /document HTTP/1.1\r\n'):
                 raise ValueError(f'unexpected request: {request!r}')
+            if server.truncated:
+                headers = {key.lower(): value.strip() for key, value in
+                           (line.split(b':', 1) for line in request.split(b'\r\n')[1:] if b':' in line)}
+                requests = (EVIDENCE / 'requests.jsonl').read_text().splitlines()
+                data = ENTITY.encode('ascii')
+                etag = ETAG if not (EVIDENCE / 'changed').exists() or len(requests) == 1 else '"changed-entity"'
+                if etag != ETAG:
+                    data = data[::-1]
+                value = headers.get(b'range')
+                if len(requests) == 1:
+                    payload = data[:65536]
+                    status = b'200 OK'
+                    extra = b''
+                    length = len(data)
+                elif value and headers.get(b'if-range') == etag.encode('ascii'):
+                    match = re.fullmatch(rb'bytes=(\d+)-(\d*)', value)
+                    if match is None:
+                        raise ValueError(f'unexpected range: {value!r}')
+                    start = int(match[1])
+                    end = int(match[2]) if match[2] else len(data) - 1
+                    payload = data[start:end + 1]
+                    status = b'206 Partial Content'
+                    extra = f'Content-Range: bytes {start}-{end}/{len(data)}\r\n'.encode('ascii')
+                    length = len(payload)
+                else:
+                    payload = data
+                    status = b'200 OK'
+                    extra = b''
+                    length = len(data)
+                with (EVIDENCE / 'served.jsonl').open('a') as log:
+                    log.write(json.dumps({'status': status.decode('ascii'), 'length': len(payload),
+                                          'first_byte': payload[0], 'last_byte': payload[-1]}) + '\n')
+                stream.sendall(b'HTTP/1.1 ' + status + b'\r\nContent-Type: text/plain\r\n'
+                               b'Cache-Control: max-age=3600\r\nAccept-Ranges: bytes\r\n'
+                               + f'ETag: {etag}\r\nContent-Length: {length}\r\n'.encode('ascii')
+                               + extra + b'Connection: close\r\n\r\n' + payload)
+                if len(requests) == 1:
+                    stream.unwrap().close()
+                return
             if server.sparse:
                 headers = dict(line.split(b':', 1) for line in request.split(b'\r\n')[1:] if b':' in line)
                 value = next((value.strip() for key, value in headers.items() if key.lower() == b'range'), None)
@@ -136,15 +175,17 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     context: ssl.SSLContext
     sparse: bool
+    truncated: bool
 
 
-def serve(*, http2: bool = False, sparse: bool = False) -> None:
+def serve(*, http2: bool = False, sparse: bool = False, truncated: bool = False) -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain('/fixture/chain.pem', '/fixture/key.pem')
     context.set_alpn_protocols(['h2'] if http2 else ['http/1.1'])
     with Server(('127.0.0.1', 1080), Peer) as server:
         server.context = context
         server.sparse = sparse
+        server.truncated = truncated
         (EVIDENCE / 'ready').write_text('ready')
         server.serve_forever()
 
@@ -172,6 +213,23 @@ def observe(*, block_favicon: bool = True, requested_range: str | None = None) -
         client.close()
 
 
+def observe_truncated() -> None:
+    client = Cdp.connect_when_ready()
+    try:
+        page = client.page()
+        client.send('Network.enable', session=page)
+        client.send('Network.setBlockedURLs', {'urls': ['*favicon.ico']}, session=page)
+        navigation = client.send('Page.navigate', {'url': f'https://{HOST}/document'}, session=page)
+        response = client.wait_event('Network.responseReceived', session=page)
+        failed = client.wait_event('Network.loadingFailed', session=page)
+        if response['requestId'] != navigation['loaderId'] or failed['requestId'] != navigation['loaderId']:
+            raise ValueError('navigation identifiers differ')
+        print(json.dumps({'response': response['response'], 'failed': failed}), flush=True)
+        client.send('Browser.close', timeout=5)
+    finally:
+        client.close()
+
+
 def candidate(*, requested_range: str | None = None) -> None:
     with subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=subprocess.DEVNULL,
                           user=1000, group=27, extra_groups=[]) as service:
@@ -187,6 +245,6 @@ def candidate(*, requested_range: str | None = None) -> None:
 
 if __name__ == '__main__':
     requested_range = sys.argv[2] if len(sys.argv) > 2 else None
-    {'serve': serve, 'serve-h2': lambda: serve(http2=True), 'serve-sparse': lambda: serve(sparse=True),
+    {'serve-truncated': lambda: serve(truncated=True), 'observe-truncated': observe_truncated, 'serve': serve, 'serve-h2': lambda: serve(http2=True), 'serve-sparse': lambda: serve(sparse=True),
      'observe': lambda: observe(requested_range=requested_range),
      'candidate': lambda: candidate(requested_range=requested_range)}[sys.argv[1]]()
