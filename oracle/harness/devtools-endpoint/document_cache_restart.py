@@ -15,6 +15,7 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic, sleep
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 import appliance
@@ -70,7 +71,8 @@ def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str,
         print('closed', flush=True)
 
 
-def check(client: Cdp, path: str, from_cache: bool, body: str, *, encoded_length: int | None = None) -> None:
+def check(client: Cdp, path: str, from_cache: bool, body: str, *, encoded_length: int | None = None,
+          content_encoding: str = 'gzip') -> None:
     page = client.page()
     client.send('Network.enable', session=page, timeout=5)
     navigate = client.send('Page.navigate', {'url': f'http://forms.test/{path}'}, session=page, timeout=5)
@@ -92,7 +94,7 @@ def check(client: Cdp, path: str, from_cache: bool, body: str, *, encoded_length
             raise ValueError(f'{path}: missing response headers')
         normalized = {name.lower(): value for name, value in response_headers.items()}
         actual_encoding = (normalized.get('content-encoding'), normalized.get('content-length'))
-        expected_encoding = ('gzip', str(encoded_length))
+        expected_encoding = (content_encoding, str(encoded_length))
         if actual_encoding != expected_encoding:
             raise ValueError(f'{path}: expected encoding {expected_encoding}, got {actual_encoding}')
 
@@ -102,7 +104,9 @@ def main() -> None:
     parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
     parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
     parser.add_argument('--all-frozen', action='store_true', help='use frozen Chromium for every session')
-    parser.add_argument('--gzip', action='store_true', help='serve gzip-encoded documents')
+    coding = parser.add_mutually_exclusive_group()
+    coding.add_argument('--gzip', action='store_true', help='serve gzip-encoded documents')
+    coding.add_argument('--stacked', action='store_true', help='serve gzip then deflate encoded documents')
     args = parser.parse_args()
     if args.all_frozen and args.frozen_browser is None:
         parser.error('--all-frozen requires --frozen-browser')
@@ -111,10 +115,16 @@ def main() -> None:
     fixture.LOG = root / 'relays.jsonl'
     requests: list[str] = []
     validation_tag = '"gzip-representation"'
+    encoded_mode = args.gzip or args.stacked
+    content_encoding = 'gzip, deflate' if args.stacked else 'gzip'
+
+    def encode(body: bytes) -> bytes:
+        compressed = gzip.compress(body, mtime=0)
+        return zlib.compress(compressed) if args.stacked else compressed
 
     def body_for(path: str, request_number: int) -> str:
         body = f'{path}-{request_number}'
-        if args.gzip and path == 'second':
+        if encoded_mode and path == 'second':
             body += ''.join(Random(0).choices(ascii_letters + digits, k=100_000))
         return body
 
@@ -122,7 +132,7 @@ def main() -> None:
         protocol_version = 'HTTP/1.1'
 
         def do_GET(self) -> None:
-            validation = args.gzip and self.path == '/validate'
+            validation = encoded_mode and self.path == '/validate'
             if self.path not in ('/first', '/second') and not validation:
                 self.send_error(404)
                 return
@@ -136,15 +146,15 @@ def main() -> None:
                 self.end_headers()
                 return
             body = body_for(self.path[1:], len(requests)).encode('ascii')
-            if args.gzip:
-                body = gzip.compress(body, mtime=0)
+            if encoded_mode:
+                body = encode(body)
             self.send_response(200, 'Fine')
             self.send_header('Cache-Control', 'max-age=0' if validation else 'max-age=3600')
             if validation:
                 self.send_header('ETag', validation_tag)
             self.send_header('Content-Type', 'text/plain')
-            if args.gzip:
-                self.send_header('Content-Encoding', 'gzip')
+            if encoded_mode:
+                self.send_header('Content-Encoding', content_encoding)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Connection', 'close')
             self.end_headers()
@@ -165,23 +175,24 @@ def main() -> None:
         relay = f'127.0.0.1:{socks.server_address[1]}'
         print(relay, flush=True)
         def check_request(client: Cdp, path: str, from_cache: bool, body: str, expected_requests: list[str]) -> None:
-            encoded = gzip.compress(body.encode('ascii'), mtime=0) if args.gzip else None
-            check(client, path, from_cache, body, encoded_length=len(encoded) if encoded is not None else None)
+            encoded = encode(body.encode('ascii')) if encoded_mode else None
+            check(client, path, from_cache, body, encoded_length=len(encoded) if encoded is not None else None,
+                  content_encoding=content_encoding)
             if requests != expected_requests:
                 raise ValueError(f'expected origin requests {expected_requests}, got {requests}')
 
         def check_stored_encoding(body: bytes) -> None:
-            encoded = gzip.compress(body, mtime=0)
+            encoded = encode(body)
             if not any(encoded in path.read_bytes() for path in disk.rglob('*') if path.is_file()):
-                raise ValueError(f'{body[:32]!r}: gzip response is missing from the disk cache')
+                raise ValueError(f'{body[:32]!r}: {content_encoding} response is missing from the disk cache')
 
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             check_request(client, 'first', False, 'first-1', ['/first'])
-            if args.gzip:
+            if encoded_mode:
                 check_request(client, 'validate', False, 'validate-2', ['/first', '/validate'])
         middle = args.frozen_browser if args.all_frozen else None
         expected = ['/first']
-        if args.gzip:
+        if encoded_mode:
             check_stored_encoding(b'first-1')
             expected.append('/validate')
             with browser_session(middle, profile, disk, relay) as client:
@@ -190,7 +201,7 @@ def main() -> None:
                 check_request(client, 'validate', False, 'validate-2', expected)
             check_stored_encoding(b'validate-2')
         with browser_session(middle, profile, disk, relay) as client:
-            if args.gzip:
+            if encoded_mode:
                 check_request(client, 'validate', True, 'validate-2', expected)
             else:
                 check_request(client, 'first', True, 'first-1', expected)
@@ -199,7 +210,7 @@ def main() -> None:
             expected.append('/second')
             second = body_for('second', len(expected))
             check_request(client, 'second', False, second, expected)
-        if args.gzip:
+        if encoded_mode:
             check_stored_encoding(second.encode('ascii'))
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             check_request(client, 'second', True, second, expected)
