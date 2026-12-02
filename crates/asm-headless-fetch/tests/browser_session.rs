@@ -119,7 +119,7 @@ fn run_document_cache_probe(args: &[&str], transport: CacheProbeTransport) {
     let address = SocketAddr::from(([127, 0, 0, 1], 0));
     let service = match transport {
         CacheProbeTransport::Local => NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls),
-        CacheProbeTransport::Process => NavigationService::start_with_network_role(address, cache_witness_role(relay.address())),
+        CacheProbeTransport::Process => NavigationService::start_with_network_role(address, network_witness_role(relay.address())),
     }.unwrap();
     writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
     assert!(peer.wait().unwrap().success(), "the cache decisions and byte counts match at the origin and the client");
@@ -149,7 +149,7 @@ fn process_backed_disk_cache_reopens_and_clears_across_restarts() {
 #[derive(Clone, Copy)]
 enum CacheProbeTransport { Local, Process }
 
-fn cache_witness_role(relay: SocketAddr) -> NetworkRole {
+fn network_witness_role(relay: SocketAddr) -> NetworkRole {
     let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
     command.arg("--network-role").arg(relay.to_string());
     NetworkRole::spawn(command).unwrap()
@@ -176,7 +176,7 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport) 
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let service = match transport {
             CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay, Arc::clone(&counter), fixture_tls, storage),
-            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, cache_witness_role(relay)),
+            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, network_witness_role(relay)),
         }.unwrap();
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
         assert_eq!(responses.next().expect("the probe confirms browser shutdown").unwrap(), "closed");
@@ -377,8 +377,21 @@ fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
 
 #[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
+    run_document_download_probe("local", |address, relay, downloads| {
+        NavigationService::start_with_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, downloads).unwrap()
+    });
+}
+
+#[test]
+fn the_network_process_streams_downloads_and_recovers_interrupted_responses() {
+    run_document_download_probe("process", |address, relay, downloads| {
+        NavigationService::start_with_network_role_and_download_directory(address, network_witness_role(relay.address()), downloads).unwrap()
+    });
+}
+
+fn run_document_download_probe(name: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::Relay, std::path::PathBuf) -> NavigationService) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("document-downloads-{}", std::process::id()));
+        .join(format!("document-downloads-{name}-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_download.py");
     let mut peer = Command::new("python3").arg("-B").arg(probe).arg(&root)
@@ -386,8 +399,7 @@ fn the_appliance_client_saves_received_attachments_in_its_download_share() {
     let mut origin = String::new();
     BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
     let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
-    let service = NavigationService::start_with_download_directory(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
-        Arc::clone(relay.counter()), fixture_tls, root.clone()).unwrap();
+    let service = start(SocketAddr::from(([127, 0, 0, 1], 0)), &relay, root.clone());
     writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
     assert!(peer.wait().unwrap().success(), "the appliance client should observe the downloaded files and their terminal events");
     drop(service);

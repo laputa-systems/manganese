@@ -5,7 +5,7 @@ use std::task::Poll;
 
 use smol::channel::{Receiver, Sender};
 
-use crate::network_role::{ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkHead, NetworkRole,
+use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkHead, NetworkRole,
     ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket};
 use crate::resource_fetch::HeadAction;
 
@@ -13,77 +13,98 @@ const MAX_QUEUED_DOCUMENTS: usize = 32;
 
 pub(crate) struct ProcessDocuments {
     requests: Sender<Request>,
-    decisions: Sender<Decision>,
+    controls: Sender<Control>,
 }
 
 struct Request {
     url: String,
     parameters: RequestParameters,
-    heads: Sender<PendingHead>,
+    notices: Sender<Notice>,
     result: Sender<Result<ProcessResponse, RequestError>>,
 }
 
 struct ActiveRequest {
-    heads: Sender<PendingHead>,
+    notices: Sender<Notice>,
     result: Sender<Result<ProcessResponse, RequestError>>,
     response: InboundResponse,
     cancelled: bool,
     waits_for_decision: bool,
+    download: DownloadState,
 }
 
-struct PendingHead {
-    head: NetworkHead,
-    decision_id: Option<u64>,
+#[derive(PartialEq, Eq)]
+enum DownloadState {
+    Unsupported,
+    Available,
+    Streaming,
+    WaitingForCredit,
 }
 
-struct Decision {
-    id: u64,
-    action: HeadAction,
+enum Notice {
+    Head { head: NetworkHead, decision_id: Option<u64> },
+    DownloadData { id: u64, bytes: Vec<u8> },
+}
+
+enum Control {
+    Decide { id: u64, action: HeadAction },
+    DownloadCredit { id: u64 },
 }
 
 impl ProcessDocuments {
     pub(crate) fn start(executor: &smol::LocalExecutor<'_>, role: NetworkRole) -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
-        let (decisions, controls) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { requests: send, decisions }, executor.spawn(serve(requests, controls, role)))
+        let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+        (Self { requests: send, controls }, executor.spawn(serve(requests, receive, role)))
     }
 
-    pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
+    pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
-        let (heads, head) = smol::channel::bounded(1);
-        let (result, completed) = smol::channel::bounded(1);
-        self.requests.send(Request { url: url.into(), parameters, heads, result }).await.map_err(|_| service_closed())?;
-        let incoming = smol::future::or(async { Ok(head.recv().await) }, async { Err(completed.recv().await) }).await;
-        match incoming {
-            Ok(first) => {
-                if let Ok(first) = first { self.observe(first, &mut observe).await?; }
-                completed.recv().await
-            }
-            Err(result) => {
-                if let Ok(first) = head.try_recv() { self.observe(first, &mut observe).await?; }
-                result
-            }
-        }.map_err(|_| service_closed())?
+        self.request_with_download(url, parameters, observe, |_| async { Err(protocol("unexpected download data")) }).await
     }
 
-    async fn observe(&self, pending: PendingHead, observe: &mut impl FnMut(NetworkHead) -> io::Result<HeadAction>) -> io::Result<()> {
-        let action = observe(pending.head)?;
-        if let Some(id) = pending.decision_id {
-            self.decisions.send(Decision { id, action }).await.map_err(|_| service_closed())?;
+    pub(crate) async fn request_with_download<F>(&self, url: &str, parameters: RequestParameters,
+        mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>, mut consume: impl FnMut(Vec<u8>) -> F)
+        -> Result<ProcessResponse, RequestError>
+    where F: Future<Output = io::Result<()>> {
+        let (send, notices) = smol::channel::bounded(2);
+        let (result, completed) = smol::channel::bounded(1);
+        self.requests.send(Request { url: url.into(), parameters, notices: send, result }).await.map_err(|_| service_closed())?;
+        loop {
+            let incoming = smol::future::or(async { Ok(notices.recv().await) }, async { Err(completed.recv().await) }).await;
+            let notice = match incoming {
+                Ok(Ok(notice)) => notice,
+                Ok(Err(_)) => return completed.recv().await.map_err(|_| service_closed())?,
+                Err(result) => {
+                    if let Ok(Notice::Head { head, .. }) = notices.try_recv() { observe(head)?; }
+                    return result.map_err(|_| service_closed())?;
+                }
+            };
+            let control = match notice {
+                Notice::Head { head, decision_id } => {
+                    let action = observe(head)?;
+                    decision_id.map(|id| Control::Decide { id, action })
+                }
+                Notice::DownloadData { id, bytes } => {
+                    consume(bytes).await?;
+                    Some(Control::DownloadCredit { id })
+                }
+            };
+            if let Some(control) = control {
+                self.controls.send(control).await.map_err(|_| service_closed())?;
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn close(&self) { self.requests.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, decisions: Receiver<Decision>, role: NetworkRole) -> io::Result<()> {
+async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: NetworkRole) -> io::Result<()> {
     let (socket, process, sequence) = role.into_session();
     let result = {
         let executor = smol::LocalExecutor::new();
         let (send, replies) = smol::channel::bounded(1);
         let read = executor.spawn(socket.forward(send));
-        let result = executor.run(dispatch(&socket, requests, decisions, replies, sequence)).await;
+        let result = executor.run(dispatch(&socket, requests, controls, replies, sequence)).await;
         drop(read);
         result
     };
@@ -98,10 +119,10 @@ enum Event {
     Requested(Result<Request, smol::channel::RecvError>),
     Peer(io::Result<Option<ServerMessage>>),
     Cancel(u64),
-    Decide(Decision),
+    Control(Control),
 }
 
-async fn dispatch(socket: &Socket, requests: Receiver<Request>, decisions: Receiver<Decision>, replies: Receiver<io::Result<Option<ServerMessage>>>,
+async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
     mut sequence: u64) -> io::Result<()> {
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     loop {
@@ -110,8 +131,8 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, decisions: Recei
             else { std::future::pending().await }
         };
         let reply = async { Event::Peer(replies.recv().await.unwrap_or_else(|_| Err(service_closed()))) };
-        let decision = async {
-            if let Ok(decision) = decisions.recv().await { Event::Decide(decision) }
+        let control = async {
+            if let Ok(control) = controls.recv().await { Event::Control(control) }
             else { std::future::pending().await }
         };
         let cancel = async {
@@ -124,14 +145,15 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, decisions: Recei
                 Poll::Pending
             }).await
         };
-        match smol::future::or(cancel, smol::future::or(decision, smol::future::or(reply, queued))).await {
+        match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
             Event::Requested(Err(_)) => return Ok(()),
-            Event::Requested(Ok(Request { url, parameters, heads, result })) => {
+            Event::Requested(Ok(Request { url, parameters, notices, result })) => {
                 if result.is_closed() { continue; }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
+                let download = if parameters.can_stream_download() { DownloadState::Available } else { DownloadState::Unsupported };
                 socket.send(&ClientMessage::Fetch { id: sequence, url, parameters }).await?;
-                active.insert(sequence, ActiveRequest { heads, result, response: InboundResponse::default(), cancelled: false, waits_for_decision });
+                active.insert(sequence, ActiveRequest { notices, result, response: InboundResponse::default(), cancelled: false, waits_for_decision, download });
             }
             Event::Cancel(id) => {
                 let request = active.get_mut(&id).expect("only active requests can be cancelled");
@@ -139,10 +161,17 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, decisions: Recei
                 request.response = InboundResponse::default();
                 socket.send(&ClientMessage::Cancel { id }).await?;
             }
-            Event::Decide(Decision { id, action }) => {
+            Event::Control(Control::Decide { id, action }) => {
                 if let Some(request) = active.get_mut(&id) && request.waits_for_decision && !request.cancelled {
                     request.waits_for_decision = false;
                     socket.send(&ClientMessage::Decide { id, action }).await?;
+                }
+            }
+            Event::Control(Control::DownloadCredit { id }) => {
+                if let Some(request) = active.get_mut(&id) && !request.cancelled {
+                    if request.download != DownloadState::WaitingForCredit { return Err(protocol("unexpected download credit")); }
+                    request.download = DownloadState::Streaming;
+                    socket.send(&ClientMessage::DownloadCredit { id }).await?;
                 }
             }
             Event::Peer(reply) => {
@@ -155,8 +184,26 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, decisions: Recei
                     }
                     continue;
                 }
+                if let ServerMessage::DownloadData { bytes, .. } = message {
+                    if request.download != DownloadState::Streaming || bytes.is_empty() || bytes.len() > BODY_FRAME {
+                        return Err(protocol("unexpected download data"));
+                    }
+                    request.download = DownloadState::WaitingForCredit;
+                    request.notify(Notice::DownloadData { id, bytes })?;
+                    continue;
+                }
+                if request.download == DownloadState::WaitingForCredit
+                    || (request.download == DownloadState::Streaming && matches!(message, ServerMessage::Data { .. })) {
+                    return Err(protocol("unexpected response during download"));
+                }
                 match request.response.accept(message)? {
-                    Progress::Head(head) => { let _ = request.heads.try_send(PendingHead { head, decision_id: request.waits_for_decision.then_some(id) }); }
+                    Progress::Head(response) => {
+                        if response.streams_download {
+                            if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
+                            request.download = DownloadState::Streaming;
+                        }
+                        request.notify(Notice::Head { head: response.head, decision_id: request.waits_for_decision.then_some(id) })?;
+                    }
                     Progress::Body => (),
                     Progress::Complete(Err(RequestError::Cancelled)) => {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "the network role cancelled without a request"));
@@ -170,5 +217,16 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, decisions: Recei
         }
     }
 }
+
+impl ActiveRequest {
+    fn notify(&self, notice: Notice) -> io::Result<()> {
+        if matches!(self.notices.try_send(notice), Err(smol::channel::TrySendError::Full(_))) {
+            return Err(protocol("the request notice queue is full"));
+        }
+        Ok(())
+    }
+}
+
+fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
 fn service_closed() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "the network document service closed") }

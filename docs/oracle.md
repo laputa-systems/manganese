@@ -648,12 +648,21 @@ reopen each other's complete plain-HTTP cache entries, including through the
 process-backed candidate. The local fixture also covers revalidation, concurrent
 readers and clearing the cache during a transfer. Two HTTPS documents reuse one
 authenticated HTTP/2 connection inside the child, on streams 1 and 3. The browser
-gets the retained TLS parameters and the connection closes on shutdown. Downloads,
-renderer binding, the GPU worker and the production sandbox remain open.
+gets the retained TLS parameters and the connection closes on shutdown.
+
+The child streams raw attachment data in frames of at most 64 KiB and waits for
+the browser to consume each frame. The browser handles decoding, destination
+policy, progress events and atomic publication. The HTTP/1.1 download fixture
+exercises progress before EOF, cancellation, target closure during transfer,
+gzip, replacement, validated range recovery and retry exhaustion. Separate TLS
+fixtures save the same binary attachment over HTTP/1.1 and HTTP/2. Renderer
+binding, the GPU worker and production sandbox qualification remain open.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session the_network_process_streams_downloads_and_recovers_interrupted_responses
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test cdp_delivery process_backed_downloads_publish_verified_http1_and_http2_responses
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document the_network_child_waits_for_cors
 MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \

@@ -1755,7 +1755,7 @@ async fn https_request_through(
                             }
                         }
                         let encoded_length = crate::cdp::encoded_data_length(&response.headers, transferred);
-                        let body = match crate::content_decoding::decode(body_mode, response.headers.response_code(), &response.headers.header_lines(), body).await {
+                        let body = match crate::content_decoding::decode(cdp.decoding_mode(body_mode), response.headers.response_code(), &response.headers.header_lines(), body).await {
                             Ok(body) => body,
                             Err(()) => {
                                 let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
@@ -1919,7 +1919,7 @@ async fn complete_h2_response(
     let encoded_bytes = usize::try_from(response.encoded_data_length())
         .expect("the transfer size fits the x86-64 target");
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
-    let body = match crate::content_decoding::decode(mode, i32::from(response.status()), &headers, body).await {
+    let body = match crate::content_decoding::decode(cdp.decoding_mode(mode), i32::from(response.status()), &headers, body).await {
         Ok(body) => body,
         Err(()) => {
             let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));

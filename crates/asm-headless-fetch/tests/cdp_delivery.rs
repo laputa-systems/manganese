@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use asm_headless_fetch::{
     Cdp, Closing, Credential, FetchError, HttpsOrigin, NavigationService, NetLog, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, https_navigate_through_traced, rsa_fixture_tls, spawn_relay,
 };
+use asm_headless_fetch::network_role::NetworkRole;
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 
@@ -1369,9 +1370,28 @@ fn cache_override_combines_live_sessions_and_clears_on_disable_or_detach() {
 
 #[test]
 fn an_http2_attachment_publishes_the_data_frames_in_the_appliance_share() {
-    let share = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("h2-download-{}", std::process::id()));
-    std::fs::create_dir(&share).unwrap();
+    run_https_download_probe("local-h2", h2_download_origin(), |address, relay, downloads| {
+        NavigationService::start_with_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, downloads).unwrap()
+    });
+}
+
+#[test]
+fn process_backed_downloads_publish_verified_http1_and_http2_responses() {
+    let h1 = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=observation.bin\r\nContent-Length: 9\r\nConnection: close\r\n\r\npart two\x00".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    for (name, origin) in [("process-h1", h1), ("process-h2", h2_download_origin())] {
+        run_https_download_probe(name, origin, |address, relay, downloads| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.arg("--network-role").arg(relay.address().to_string());
+            let role = NetworkRole::spawn(command).unwrap();
+            NavigationService::start_with_network_role_and_download_directory(address, role, downloads).unwrap()
+        });
+    }
+}
+
+fn h2_download_origin() -> HttpsOrigin {
     let disposition = b"attachment; filename=observation.bin";
     let mut fields = vec![0x88, 0x0f, 10, disposition.len() as u8];
     fields.extend(disposition);
@@ -1383,9 +1403,16 @@ fn an_http2_attachment_publishes_the_data_frames_in_the_appliance_share() {
     }
     let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
     origin.alpn = vec![b"h2".to_vec()];
+    origin
+}
+
+fn run_https_download_probe(name: &str, origin: HttpsOrigin,
+    start: impl FnOnce(SocketAddr, &asm_headless_fetch::Relay, std::path::PathBuf) -> NavigationService) {
+    let share = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("https-download-{name}-{}", std::process::id()));
+    std::fs::create_dir(&share).unwrap();
     let mut relay = spawn_relay(RelayMode::Https(origin));
-    let service = NavigationService::start_with_download_directory(SocketAddr::from(([127, 0, 0, 1], 0)),
-        relay.address(), Arc::clone(relay.counter()), fixture_tls, share.clone()).unwrap();
+    let service = start(SocketAddr::from(([127, 0, 0, 1], 0)), &relay, share.clone());
     let address = service.endpoint().local_addr();
     let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
     browser.send_text(br#"{"id":1,"method":"Browser.setDownloadBehavior","params":{"behavior":"allow","downloadPath":"/home/browser/Downloads","eventsEnabled":true}}"#);

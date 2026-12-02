@@ -5,6 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
 
+use crate::content_decoding::BodyMode;
+use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, TransportHead};
+
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
 pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
@@ -97,7 +100,8 @@ pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
     response_head: Option<smol::channel::Sender<ResponseHead>>,
-    transport_head: Option<smol::channel::Sender<crate::network_role::NetworkHead>>,
+    transport_head: Option<smol::channel::Sender<TransportHead>>,
+    transport_download: Option<TransportDownload>,
     transport_length: Cell<Option<usize>>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
@@ -107,6 +111,13 @@ pub struct Cdp {
     verified_chain: RefCell<Option<Vec<Vec<u8>>>>,
     certificate_transparency: Cell<Option<tls_client::CtCompliance>>,
     tls_parameters: Cell<Option<(u16, u16)>>,
+}
+
+#[derive(Debug)]
+struct TransportDownload {
+    transfer: DocumentTransfer,
+    outgoing: smol::channel::Sender<OutgoingChunk>,
+    active: Cell<bool>,
 }
 
 impl Default for Cdp {
@@ -121,7 +132,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: None, transport_head: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: None, transport_head: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -133,8 +144,18 @@ impl Cdp {
         Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
     }
 
-    pub(crate) fn with_transport_head(transport_head: smol::channel::Sender<crate::network_role::NetworkHead>) -> Self {
+    pub(crate) fn with_transport_head(transport_head: smol::channel::Sender<TransportHead>) -> Self {
         Self { transport_head: Some(transport_head), ..Self::disabled() }
+    }
+
+    pub(crate) fn with_transport_download(transport_head: smol::channel::Sender<TransportHead>, transfer: DocumentTransfer,
+        outgoing: smol::channel::Sender<OutgoingChunk>) -> Self {
+        Self { transport_download: Some(TransportDownload { transfer, outgoing, active: Cell::default() }),
+            ..Self::with_transport_head(transport_head) }
+    }
+
+    pub(crate) fn decoding_mode(&self, mode: BodyMode) -> BodyMode {
+        if self.transport_download.as_ref().is_some_and(|download| download.active.get()) { BodyMode::Raw } else { mode }
     }
 
     pub(crate) fn transport_length(&self) -> Option<usize> { self.transport_length.get() }
@@ -286,11 +307,22 @@ impl Cdp {
     }
 
     pub(crate) fn publish_response_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        let is_download = crate::download::is_download(status, headers, mime_type);
+        let starts_download = is_download && (200..300).contains(&status) && !matches!(status, 204 | 205);
         if let Some(sender) = &self.transport_head {
-            let _ = sender.try_send(crate::network_role::NetworkHead { status, status_text: status_text.into(), protocol: protocol.into(),
+            let streams_download = self.transport_download.as_ref().is_some_and(|download| {
+                let active = match download.transfer {
+                    DocumentTransfer::Navigation => starts_download,
+                    DocumentTransfer::DownloadRecovery => matches!(status, 200 | 206),
+                };
+                download.active.set(active);
+                active
+            });
+            let head = NetworkHead { status, status_text: status_text.into(), protocol: protocol.into(),
                 mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 verified_chain: self.verified_chain.borrow().clone(),
-                tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) });
+                tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) };
+            let _ = sender.try_send(TransportHead { head, streams_download });
         }
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
             "text/plain"
@@ -335,9 +367,7 @@ impl Cdp {
         if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
         let following = redirect.is_some();
         if let Some(head) = &self.response_head {
-            let is_download = crate::download::is_download(status, headers, mime_type);
-            if is_download && (200..300).contains(&status) && !matches!(status, 204 | 205)
-                && let Some(download) = &self.download {
+            if starts_download && let Some(download) = &self.download {
                 let state = self.state.borrow();
                 download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
             }
@@ -360,11 +390,24 @@ impl Cdp {
     }
 
     pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) {
-        if let Some(download) = &self.download && download.consumes_response() {
+        if let Some(download) = &self.transport_download && download.active.get() {
+            if chunk.is_empty() { return; }
+            let (sent, ack) = smol::channel::bounded(1);
+            if download.outgoing.send(OutgoingChunk { bytes: chunk.to_vec(), sent }).await.is_ok() {
+                let _ = ack.recv().await;
+            }
+        } else if let Some(download) = &self.download && download.consumes_response() {
             download.append(chunk).await;
         } else {
             body.extend_from_slice(chunk);
         }
+    }
+
+    pub(crate) async fn receive_download_chunk(&self, chunk: &[u8]) -> std::io::Result<()> {
+        let download = self.download.as_ref().filter(|download| download.consumes_response())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "download body followed a document response"))?;
+        download.append(chunk).await;
+        Ok(())
     }
 
     pub(crate) async fn finish_download(&self) {

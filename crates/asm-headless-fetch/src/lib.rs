@@ -1115,7 +1115,7 @@ async fn fetch_prepared_events(
         }
     }
     let encoded_length = cdp::encoded_data_length(&response.headers, transferred);
-    let body = match content_decoding::decode(mode, status, &response.headers.header_lines(), body).await {
+    let body = match content_decoding::decode(cdp.decoding_mode(mode), status, &response.headers.header_lines(), body).await {
         Ok(body) => body,
         Err(()) => {
             let error = SendError::Net(http1::net_error::NetError::ContentDecodingFailed);

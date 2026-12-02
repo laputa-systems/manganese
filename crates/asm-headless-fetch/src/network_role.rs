@@ -18,7 +18,7 @@ use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use crate::resource_fetch::{HeadAction, HeadDecision};
 
-const BODY_FRAME: usize = 64 * 1024;
+pub(crate) const BODY_FRAME: usize = 64 * 1024;
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
 
@@ -27,12 +27,14 @@ pub(crate) enum ClientMessage {
     Fetch { id: u64, url: String, parameters: RequestParameters },
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
+    DownloadCredit { id: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ServerMessage {
-    Head { id: u64, head: NetworkHead },
+    Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
+    DownloadData { id: u64, bytes: Vec<u8> },
     Finished { id: u64, encoded_length: usize },
     Failed { id: u64, code: i32 },
     Cancelled { id: u64 },
@@ -41,12 +43,28 @@ pub(crate) enum ServerMessage {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum RequestParameters {
     Raw,
-    Document(RequestFields),
+    Document { fields: RequestFields, transfer: DocumentTransfer },
     Resource(RequestFields),
 }
 
 impl RequestParameters {
     pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource(_)) }
+    pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. }) }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) enum DocumentTransfer { Navigation, DownloadRecovery }
+
+#[derive(Debug)]
+pub(crate) struct OutgoingChunk {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) sent: smol::channel::Sender<()>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TransportHead {
+    pub(crate) head: NetworkHead,
+    pub(crate) streams_download: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,7 +155,7 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Head { id, .. } | Self::Data { id, .. } | Self::Finished { id, .. }
+            Self::Head { id, .. } | Self::Data { id, .. } | Self::DownloadData { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
         }
     }
@@ -147,7 +165,7 @@ impl ServerMessage {
 pub(crate) struct InboundResponse(Option<NetworkResponse>);
 
 pub(crate) enum Progress {
-    Head(NetworkHead),
+    Head(TransportHead),
     Body,
     Complete(Result<ProcessResponse, RequestError>),
 }
@@ -155,9 +173,9 @@ pub(crate) enum Progress {
 impl InboundResponse {
     pub(crate) fn accept(&mut self, message: ServerMessage) -> io::Result<Progress> {
         match message {
-            ServerMessage::Head { head, .. } if self.0.is_none() => {
-                self.0 = Some(NetworkResponse { status: head.status, headers: head.headers.clone(), body: Vec::new() });
-                Ok(Progress::Head(head))
+            ServerMessage::Head { response, .. } if self.0.is_none() => {
+                self.0 = Some(NetworkResponse { status: response.head.status, headers: response.head.headers.clone(), body: Vec::new() });
+                Ok(Progress::Head(response))
             }
             ServerMessage::Data { bytes, .. } => {
                 let current = self.0.as_mut().ok_or_else(|| protocol("network data precedes its head"))?;
@@ -273,8 +291,9 @@ impl NetworkRole {
             }?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
             if next.id() != id { return Err(protocol("wrong network request ID").into()); }
             match response.accept(next)? {
-                Progress::Head(head) => {
-                    if !cancelled { observe(&head); }
+                Progress::Head(response) => {
+                    if response.streams_download { return Err(protocol("raw requests cannot stream downloads").into()); }
+                    if !cancelled { observe(&response.head); }
                 }
                 Progress::Body => (),
                 Progress::Complete(Err(RequestError::Cancelled)) if !cancelled => {
@@ -374,6 +393,7 @@ struct ChildTransport {
 struct ActiveRequest {
     cancel: smol::channel::Sender<()>,
     decision: Option<smol::channel::Sender<HeadAction>>,
+    credits: Option<smol::channel::Sender<()>>,
     task: smol::Task<io::Result<()>>,
 }
 
@@ -403,6 +423,14 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let _ = decision.try_send(action);
                 }
             }
+            Some(ClientMessage::DownloadCredit { id }) if id <= last => {
+                if let Some(request) = active.get(&id) {
+                    let credits = request.credits.as_ref().ok_or_else(|| protocol("unexpected download credit"))?;
+                    if matches!(credits.try_send(()), Err(smol::channel::TrySendError::Full(_))) {
+                        return Err(protocol("the browser issued multiple download credits"));
+                    }
+                }
+            }
             Some(ClientMessage::Fetch { id, url, parameters }) if id > last => {
                 last = id;
                 if active.len() == MAX_ACTIVE_REQUESTS {
@@ -413,15 +441,19 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         let (decision, answer) = smol::channel::bounded(1);
                         (Some(decision), Some(answer))
                     } else { (None, None) };
+                    let (credits, downloads) = if parameters.can_stream_download() {
+                        let (credits, downloads) = smol::channel::bounded(1);
+                        (Some(credits), Some(downloads))
+                    } else { (None, None) };
                     let completed = completed.clone();
                     let socket = Rc::clone(socket);
                     let transport = Rc::clone(&transport);
                     let task = executor.spawn(async move {
-                        let result = run_request(&socket, id, &url, parameters, &transport, &cancelled, answer).await;
+                        let result = run_request(&socket, id, &url, parameters, &transport, &cancelled, answer, downloads).await;
                         let _ = completed.try_send(id);
                         result
                     });
-                    active.insert(id, ActiveRequest { cancel, decision, task });
+                    active.insert(id, ActiveRequest { cancel, decision, credits, task });
                 }
             }
             Some(_) => return Err(protocol("unexpected network command")),
@@ -430,8 +462,9 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
 }
 
 async fn run_request(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, transport: &ChildTransport,
-    cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>) -> io::Result<()> {
-    let result = match execute(socket, id, url, parameters, transport, cancelled, answer).await? {
+    cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
+    downloads: Option<smol::channel::Receiver<()>>) -> io::Result<()> {
+    let result = match execute(socket, id, url, parameters, transport, cancelled, answer, downloads).await? {
         Some(response) => response,
         None => return socket.send(&ServerMessage::Cancelled { id }).await,
     };
@@ -451,16 +484,19 @@ async fn run_request(socket: &Socket, id: u64, url: &str, parameters: RequestPar
 
 enum Exchange {
     Cancelled,
-    Head(NetworkHead),
+    Head(TransportHead),
+    DownloadData(OutgoingChunk),
     Finished(Result<ProcessResponse, FetchError>),
 }
 
 async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, transport: &ChildTransport,
-    cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>)
+    cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
+    downloads: Option<smol::channel::Receiver<()>>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
-    let mut request = pin!(document(transport, url, parameters, deadline, observe, answer));
+    let (body, chunks) = smol::channel::bounded(1);
+    let mut request = pin!(document(transport, url, parameters, deadline, observe, answer, body));
     let mut reported = false;
     loop {
         let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
@@ -469,15 +505,29 @@ async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParamet
             std::future::pending().await
         };
         let finished = async { Exchange::Finished(request.as_mut().await) };
-        match smol::future::or(control, smol::future::or(head, finished)).await {
+        let chunk = async {
+            if let Ok(chunk) = chunks.recv().await { return Exchange::DownloadData(chunk); }
+            std::future::pending().await
+        };
+        match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
             Exchange::Cancelled => return Ok(None),
-            Exchange::Head(head) => {
-                socket.send(&ServerMessage::Head { id, head }).await?;
+            Exchange::Head(response) => {
+                socket.send(&ServerMessage::Head { id, response }).await?;
                 reported = true;
             }
+            Exchange::DownloadData(chunk) => {
+                let credits = downloads.as_ref().expect("a streaming document receives download credits");
+                for bytes in chunk.bytes.chunks(BODY_FRAME) {
+                    socket.send(&ServerMessage::DownloadData { id, bytes: bytes.to_vec() }).await?;
+                    let granted = smol::future::or(async { let _ = cancelled.recv().await; false },
+                        async { credits.recv().await.is_ok() }).await;
+                    if !granted { return Ok(None); }
+                }
+                let _ = chunk.sent.try_send(());
+            }
             Exchange::Finished(result) => {
-                if !reported && let Ok(head) = heads.try_recv() {
-                    socket.send(&ServerMessage::Head { id, head }).await?;
+                if !reported && let Ok(response) = heads.try_recv() {
+                    socket.send(&ServerMessage::Head { id, response }).await?;
                 } else if !reported && result.is_ok() {
                     return Err(protocol("the network transport finished without a response head"));
                 }
@@ -488,8 +538,8 @@ async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParamet
 }
 
 async fn document(transport: &ChildTransport, url: &str, parameters: RequestParameters,
-    deadline: runtime::Deadline, observe: smol::channel::Sender<NetworkHead>,
-    answer: Option<smol::channel::Receiver<HeadAction>>) -> Result<ProcessResponse, FetchError> {
+    deadline: runtime::Deadline, observe: smol::channel::Sender<TransportHead>,
+    answer: Option<smol::channel::Receiver<HeadAction>>, body: smol::channel::Sender<OutgoingChunk>) -> Result<ProcessResponse, FetchError> {
     let log = NetLog::disabled();
     let relay = transport.relay;
     let counter = Arc::clone(&transport.counter);
@@ -499,7 +549,8 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         let gate = |status, fields: &[(&[u8], &[u8])]| {
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
-            if observe.try_send(head).is_err() { HeadAction::Reject.into() } else { HeadDecision::Await(answer.clone()) }
+            if observe.try_send(TransportHead { head, streams_download: false }).is_err() { HeadAction::Reject.into() }
+            else { HeadDecision::Await(answer.clone()) }
         };
         let info = parameters.into_info(url)?;
         let response = if url.starts_with("https://") {
@@ -510,15 +561,18 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         }?;
         return Ok(ProcessResponse { encoded_length: response.body.len(), response });
     }
-    let cdp = Cdp::with_transport_head(observe);
+    let cdp = match &parameters {
+        RequestParameters::Document { transfer, .. } => Cdp::with_transport_download(observe, *transfer, body),
+        _ => Cdp::with_transport_head(observe),
+    };
     let response = match (parameters, url.starts_with("https://")) {
-        (RequestParameters::Document(parameters), true) => {
-            let info = parameters.into_info(url)?;
+        (RequestParameters::Document { fields, .. }, true) => {
+            let info = fields.into_info(url)?;
             crate::https::https_isolated_document(relay, counter, url, tls, &transport.sessions, &info, &log, &cdp).await.outcome
         }
-        (RequestParameters::Document(parameters), false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, parameters.into_info(url)?, None, None,
+        (RequestParameters::Document { fields, .. }, false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, fields.into_info(url)?, None, None,
             &log, &cdp, crate::content_decoding::BodyMode::Document, None).await,
-        (RequestParameters::Document(_), false) => Err(FetchError::InvalidTarget),
+        (RequestParameters::Document { .. }, false) => Err(FetchError::InvalidTarget),
         (RequestParameters::Raw, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
         (RequestParameters::Raw, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
         (RequestParameters::Resource(_), _) => unreachable!("resource requests use their policy gate"),

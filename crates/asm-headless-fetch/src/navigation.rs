@@ -20,7 +20,7 @@ use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
 use crate::http_allowance::HttpAllowance;
-use crate::network_role::{NetworkRole, RequestError, RequestFields, RequestParameters};
+use crate::network_role::{DocumentTransfer, NetworkRole, RequestError, RequestFields, RequestParameters};
 use crate::process_documents::ProcessDocuments;
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HeadAction, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse, ResourceTransport};
 use crate::transport_security::TransportSecurity;
@@ -101,8 +101,8 @@ impl PageNetwork {
 
     async fn process_request(&self, url: &str, mut headers: crate::DocumentHeaders, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         let Transport::Process(process) = &self.transport else { unreachable!("process requests use the process transport"); };
-        if headers.download.is_some() { return Err(FetchError::BlockedByClient); }
         if !crate::canonical_http_target(url) && !crate::https::canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
+        let transfer = if headers.download.is_some() { DocumentTransfer::DownloadRecovery } else { DocumentTransfer::Navigation };
         let mut expected = crate::navigation_request_info(url);
         headers.apply(&mut expected);
         let mut request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
@@ -113,29 +113,24 @@ impl PageNetwork {
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
-        let parameters = RequestParameters::Document(RequestFields::from_info(expected));
-        let reply = process.request(url, parameters, |head| {
+        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer };
+        let reply = process.request_with_download(url, parameters, |head| {
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
             if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
-            if crate::download::is_download(head.status, &fields, &head.mime_type) {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "the document process witness does not stream downloads"));
-            }
             cdp.set_verified_chain(head.verified_chain.as_deref());
             if let Some(tls) = head.tls { cdp.set_tls_parameters(Some(tls.version), Some(tls.suite)); }
             cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
             Ok(HeadAction::Read)
-        }).await;
+        }, |chunk| async move { cdp.receive_download_chunk(&chunk).await }).await;
         match reply {
             Ok(reply) => {
+                cdp.finish_download().await;
                 let fields: Vec<_> = reply.response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                 cdp.body_finished(reply.encoded_length, &fields, &reply.response.body);
                 Ok(match pending { Some(write) => write.finish(reply.response, cdp), None => reply.response })
             }
             Err(error) => {
-                let error = match error {
-                    RequestError::Control(error) if error.kind() == io::ErrorKind::Unsupported => FetchError::BlockedByClient,
-                    error => FetchError::NetworkRole(error),
-                };
+                let error = FetchError::NetworkRole(error);
                 cdp.loading_failed(&crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)), false);
                 Err(error)
             }
@@ -291,7 +286,15 @@ impl NavigationService {
     /// # Errors
     /// Returns an error if the CDP listener or its document service cannot start.
     pub fn start_with_network_role(address: SocketAddr, role: NetworkRole) -> io::Result<Self> {
-        Self::start_for_profile(address, TransportConfig::Process(role), None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+        Self::start_with_network_role_and_download_directory(address, role, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+    }
+
+    /// Starts the process-backed service with an in-memory profile and the specified download share.
+    ///
+    /// # Errors
+    /// Returns an error if the CDP listener or its document service cannot start.
+    pub fn start_with_network_role_and_download_directory(address: SocketAddr, role: NetworkRole, downloads: PathBuf) -> io::Result<Self> {
+        Self::start_for_profile(address, TransportConfig::Process(role), None, downloads)
     }
 
     /// Starts the process-backed document service with exclusive Chromium profile stores.
