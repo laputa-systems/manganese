@@ -22,7 +22,7 @@ def learn(client: Cdp, host: str) -> None:
         raise ValueError(f'could not learn the authenticated rule: {result}')
 
 
-def check(client: Cdp, host: str, expected_error: str | None) -> None:
+def check(client: Cdp, host: str, expected_error: str | None, *, upgrade: bool = True) -> None:
     page = client.page()
     client.send('Network.enable', session=page, timeout=5)
     initial = f'http://{host}/hsts-probe'
@@ -32,8 +32,11 @@ def check(client: Cdp, host: str, expected_error: str | None) -> None:
         raise ValueError(f'expected {expected_error}, got {result}')
     requests = [event['params'] for event in client.events
                 if event.get('method') == 'Network.requestWillBeSent' and event.get('sessionId') == page]
-    if [event['request']['url'] for event in requests] != [initial, upgraded]:
-        raise ValueError(f'expected both HSTS navigation requests, got {requests}')
+    expected_urls = [initial, upgraded] if upgrade else [initial]
+    if [event['request']['url'] for event in requests] != expected_urls:
+        raise ValueError(f'expected {expected_urls}, got {requests}')
+    if not upgrade:
+        return
     if requests[0].get('loaderId') != result['loaderId'] or requests[1].get('loaderId') != result['loaderId']:
         raise ValueError('the HSTS redirect must retain the navigation loader')
     redirect = requests[1].get('redirectResponse')
@@ -110,6 +113,34 @@ def handoff(root: Path, chrome: Path | None) -> None:
             check(client, FIXTURE_HOST, None)
 
 
+def preloads(root: Path, chrome: Path) -> None:
+    cases = (
+        ('github.com', True), ('probe.foo', True), ('at.search.yahoo.com', True),
+        ('probe.at.search.yahoo.com', False), ('example.com', False),
+    )
+    fixture.LOG = root / 'relay.jsonl'
+    fixture.READY = root / 'unused-readiness'
+    with fixture.Server(('127.0.0.1', 0), fixture.Socks) as relay:
+        address = f'127.0.0.1:{relay.server_address[1]}'
+        print(address, flush=True)
+        worker = Thread(target=relay.serve_forever)
+        worker.start()
+        try:
+            for browser in (chrome, None):
+                profile = root / ('native' if browser is not None else 'profile')
+                with browser_session(browser, profile, root / 'disk', address, disable_features=('HttpsUpgrades',)) as client:
+                    for host, upgrade in cases:
+                        check(client, host, 'net::ERR_SOCKS_CONNECTION_FAILED', upgrade=upgrade)
+        finally:
+            relay.shutdown()
+            worker.join()
+    expected = [(host, 443 if upgrade else 80) for host, upgrade in cases] * 2
+    requests = [json.loads(line) for line in fixture.LOG.read_text().splitlines()]
+    endpoints = [(row['host'], row['port']) for row in requests]
+    if endpoints != expected:
+        raise ValueError(f'expected {expected}, got {endpoints}')
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--candidate':
         client = Cdp.connect(sys.argv[2])
@@ -122,12 +153,16 @@ if __name__ == '__main__':
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument('scratch', type=Path)
         parser.add_argument('--frozen-browser', type=Path)
-        parser.add_argument('--handoff', action='store_true')
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument('--handoff', action='store_true')
+        mode.add_argument('--preloads', action='store_true')
         arguments = parser.parse_args()
         scratch = arguments.scratch.resolve(strict=True)
         chrome = arguments.frozen_browser.resolve(strict=True) if arguments.frozen_browser is not None else None
         if arguments.handoff:
             handoff(scratch, chrome)
+        elif arguments.preloads and chrome is not None:
+            preloads(scratch, chrome)
         elif chrome is not None:
             with TemporaryDirectory(prefix='hsts-frozen-', dir=scratch) as directory:
                 probe_frozen(chrome, Path(directory), 'github.com')

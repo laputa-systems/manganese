@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use net_policy::hsts::HstsState;
+use net_policy::hsts::{HstsPreloads, HstsState};
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use smol::channel::{Receiver, Sender};
 
@@ -17,17 +17,18 @@ static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 #[derive(Default)]
 pub(crate) struct TransportSecurity {
     state: RefCell<HstsState>,
+    preloads: Option<HstsPreloads>,
     changes: Option<Sender<()>>,
 }
 
 impl TransportSecurity {
-    pub(crate) fn open(directory: &Path) -> io::Result<(Self, Writer)> {
+    pub(crate) fn open(directory: &Path, preloads: Option<HstsPreloads>) -> io::Result<(Self, Writer)> {
         let result = (|| -> io::Result<_> {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             let directory_fd = File::from(fs::open(directory, flags, Mode::empty())?);
             let state = read_state(&directory_fd)?;
             let (changes, pending) = smol::channel::bounded(1);
-            Ok((Self { state: RefCell::new(state), changes: Some(changes) },
+            Ok((Self { state: RefCell::new(state), preloads, changes: Some(changes) },
                 Writer { directory: Arc::new(directory_fd), path: directory.join(NAME), pending }))
         })();
         result.map_err(|error| ProfileFileError::from_io(directory.join(NAME), error))
@@ -35,6 +36,7 @@ impl TransportSecurity {
 
     pub(crate) fn upgrade(&self, url: &url::Url) -> Option<url::Url> {
         self.state.borrow_mut().upgrade(url, Instant::now())
+            .or_else(|| self.preloads.as_ref()?.upgrade(url, SystemTime::now()))
     }
 
     pub(crate) fn authenticated_head(&self, url: &str, headers: &[(&[u8], &[u8])]) {

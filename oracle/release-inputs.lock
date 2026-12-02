@@ -1,0 +1,3 @@
+# sha256 size name oci-tag
+22a2a6e72ea571ba80ec478fda90c65fcfad54b1d2b3f8015008bc3c8b88c9d6 10534637 transport_security_state_static.json manganese/release-inputs:hsts-156.0.8078.79
+368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b 1536 CHROMIUM-LICENSE manganese/release-inputs:hsts-156.0.8078.79

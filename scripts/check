@@ -44,9 +44,9 @@ frozen_docs() {
 
 artifacts_lock() {
     awk '$0 ~ /^#/ { next }
-        NF != 4 || $1 !~ /^[0-9a-f]+$/ || length($1) != 64 || $2 !~ /^([0-9]+|-)$/ || $4 !~ /^manganese\/[a-z0-9-]+:[A-Za-z0-9._-]+$/ {
-            print "bad line " NR ": " $0; bad = 1 }
-        END { exit bad }' oracle/frozen/artifacts.lock
+        NF != 4 || $1 !~ /^[0-9a-f]+$/ || length($1) != 64 || $2 !~ /^([0-9]+|-)$/ || $4 !~ /^manganese\/[a-z0-9-]+:[A-Za-z0-9._-]+$/ || seen[$3]++ {
+            print FILENAME ":" FNR ": invalid or duplicate artifact entry: " $0; bad = 1 }
+        END { exit bad }' oracle/frozen/artifacts.lock oracle/release-inputs.lock
 }
 
 doc_links() {

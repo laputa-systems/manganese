@@ -292,7 +292,7 @@ fn hydrogen_seed_controls_document_resource_egress_in_no_cors_mode() {
         preferences.save().unwrap();
         let counter = Arc::new(asm_headless_fetch::ConnectionCounter::default());
         let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay, Arc::clone(&counter),
-            fixture_tls, NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: Some(seed.clone().into()) }).unwrap();
+            fixture_tls, NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: Some(seed.clone().into()), hsts_preloads: None }).unwrap();
         let (mut probe, frame) = page(&service, "http://forms.test/");
         let document = completion(&service, &frame);
         assert!(document.outcome.is_ok());
@@ -319,7 +319,7 @@ fn check_profile_adblock(profile: &Path, seed: &Path, path: &str) {
         preferences.save().unwrap();
         let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
         let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
-            Arc::clone(relay.counter()), fixture_tls, NavigationProfile { directory: profile.into(), disk_cache_root: None, adblock_seed: Some(seed.into()) }).unwrap();
+            Arc::clone(relay.counter()), fixture_tls, NavigationProfile { directory: profile.into(), disk_cache_root: None, adblock_seed: Some(seed.into()), hsts_preloads: None }).unwrap();
         let (mut probe, target) = page(&service, &format!("http://forms.test{path}"));
         finish(&mut probe, "detach");
         let outcome = completion(&service, &target).outcome;

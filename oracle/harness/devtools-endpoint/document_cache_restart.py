@@ -19,8 +19,11 @@ from contract import fixture
 
 
 @contextmanager
-def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str) -> Iterator[Cdp]:
+def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = ()) -> Iterator[Cdp]:
     switches = [switch for switch in appliance.HEADLESS_SWITCHES if not switch.startswith('--disk-cache-dir=')]
+    if disable_features:
+        switches = [f'{switch},{",".join(disable_features)}' if switch.startswith('--disable-features=') else switch
+                    for switch in switches]
     args = [
         browser, *switches, '--no-sandbox', '--no-first-run', '--no-default-browser-check',
         '--remote-debugging-port=0', f'--user-data-dir={profile}', f'--disk-cache-dir={disk}',
@@ -45,12 +48,12 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str) -> Iter
 
 
 @contextmanager
-def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str) -> Iterator[Cdp]:
+def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = ()) -> Iterator[Cdp]:
     if browser is None:
         print('start', flush=True)
         launch = nullcontext(Cdp.connect(input()))
     else:
-        launch = frozen_browser(browser, profile, disk, relay)
+        launch = frozen_browser(browser, profile, disk, relay, disable_features=disable_features)
     with launch as client:
         try:
             yield client

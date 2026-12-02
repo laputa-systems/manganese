@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fetch and publish frozen artifacts by digest.
-#   artifact fetch NAME     download NAME from oracle/frozen/artifacts.lock into the store and print its path
+#   artifact fetch NAME     download a locked oracle or release input into the store and print its path
 #   artifact path NAME      print the store path of NAME if it is already present and verified
 #   artifact publish REPOSITORY:TAG FILE...   publish files as one OCI layout through stuff (needs oras and stuff credentials;
 #                                              ARTIFACT_DRY_RUN=1 shows the plan without uploading)
@@ -8,13 +8,15 @@ set -eu
 
 fail() { printf 'artifact: %s\n' "$*" >&2; exit 1; }
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-lock=$root/oracle/frozen/artifacts.lock
+frozen_lock=$root/oracle/frozen/artifacts.lock
+release_lock=$root/oracle/release-inputs.lock
 store=${MANGANESE_STORE:-$HOME/.local/share/manganese/store}
 blobs=${MANGANESE_BLOB_BASE:-https://oci-blobs.17166969.xyz/sha256}
 
 entry() {
-    awk -v name="$1" '$0 !~ /^#/ && NF == 4 && $3 == name { print $1, $2; found = 1 } END { exit !found }' "$lock" \
-        || fail "$1 is not in oracle/frozen/artifacts.lock"
+    awk -v name="$1" '$0 !~ /^#/ && NF == 4 && $3 == name { digest = $1; size = $2; count++ }
+        END { if (count != 1) exit 1; print digest, size }' "$frozen_lock" "$release_lock" \
+        || fail "$1 does not identify one artifact in the input locks"
 }
 
 # POSIX sh has no local variables, so verify must not assign names its callers use.

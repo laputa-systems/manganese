@@ -1,5 +1,5 @@
-use std::time::{Duration, Instant};
-use net_policy::hsts::HstsState;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use net_policy::hsts::{HstsPreloads, HstsState, PreloadError};
 use url_parser::Url;
 
 fn url(value: &str) -> Url { Url::parse(value).unwrap() }
@@ -90,4 +90,36 @@ fn profile_writes_observed_rules_and_elides_expired() {
     assert!(reopened.upgrade(&url("http://example.com/"), now).is_some());
     let expired = state.to_transport_security(now + Duration::from_secs(11), 1011.0).unwrap();
     assert!(HstsState::from_transport_security(&expired, now, 1011.0).unwrap().upgrade(&url("http://example.com/"), now).is_none());
+}
+
+#[test]
+fn static_preloads_use_the_most_specific_dns_suffix_and_expire_with_the_build() {
+    let build = UNIX_EPOCH + Duration::from_secs(1793218802);
+    let input = br#"{
+        // The pinned source has line comments and may have a trailing comma.
+        "entries": [
+            {"name":"test","policy":"test","mode":"force-https","include_subdomains":true},
+            {"name":"exact.test","policy":"test","mode":"force-https","include_subdomains":false},
+            {"name":"excluded.test","policy":"test","mode":"default"},
+            {"name":"again.excluded.test","policy":"test","mode":"force-https","include_subdomains":true},
+        ],
+    }"#;
+    let preloads = HstsPreloads::from_chromium_json(input, build).unwrap();
+    for name in ["service.test", "exact.test.", "child.again.excluded.test"] {
+        let upgraded = preloads.upgrade(&url(&format!("http://{name}:8080/path?q=1")), build).unwrap();
+        assert_eq!(upgraded.as_str(), format!("https://{name}:8080/path?q=1"));
+    }
+    for name in ["child.exact.test", "excluded.test", "child.excluded.test", "not-a-test"] {
+        assert!(preloads.upgrade(&url(&format!("http://{name}/")), build).is_none(), "{name}");
+    }
+    let site = url("http://test/");
+    let expiration = build + Duration::from_secs(70 * 86400);
+    assert!(preloads.upgrade(&site, expiration - Duration::from_secs(1)).is_some());
+    assert!(preloads.upgrade(&site, expiration).is_none());
+}
+
+#[test]
+fn the_hydrogen_loader_rejects_unpinned_preloads() {
+    let data = br#"{"entries":[{"name":"example.com","mode":"force-https"}]}"#;
+    assert!(matches!(HstsPreloads::from_hydrogen_snapshot(data), Err(PreloadError::SnapshotDigest)));
 }

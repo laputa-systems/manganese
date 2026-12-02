@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationProfile, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use net_policy::hsts::HstsPreloads;
 
 struct FixtureProbe(Child);
 
@@ -145,7 +146,7 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
     while let Some(start) = responses.next() {
         assert_eq!(start.unwrap(), "start");
         let counter = Arc::new(ConnectionCounter::default());
-        let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")), adblock_seed: None };
+        let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")), adblock_seed: None, hsts_preloads: None };
         let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
             Arc::clone(&counter), fixture_tls, storage).unwrap();
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
@@ -261,6 +262,36 @@ fn hsts_profile_rejects_unreadable_state_without_overwriting_it() {
     std::os::unix::fs::symlink(&outside, &path).unwrap();
     assert!(start().is_err(), "HSTS input must be local to the open profile directory");
     assert_eq!(std::fs::read(&outside).unwrap(), empty_profile);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned Chromium source table and a timely frozen Hydrogen browser"]
+fn hsts_static_preloads_match_frozen_navigation_and_relay_targets() {
+    let source = std::env::var_os("MANGANESE_HSTS_PRELOAD").expect("fetch transport_security_state_static.json");
+    let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
+    let bytes = std::fs::read(source).unwrap();
+    let hsts_preloads = Some(HstsPreloads::from_hydrogen_snapshot(&bytes).unwrap());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("hsts-static-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_hsts.py");
+    let child = Command::new("python3").arg("-B").arg(script).arg(&root).arg("--preloads")
+        .arg("--frozen-browser").arg(native).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut fixture = FixtureProbe(child);
+    let mut input = fixture.0.stdin.take().unwrap();
+    let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
+    let relay = output.next().expect("probe publishes the refusing SOCKS relay").unwrap().parse().unwrap();
+    assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
+    let profile = NavigationProfile { directory: root.join("profile"), disk_cache_root: None, adblock_seed: None, hsts_preloads };
+    let counter = Arc::new(ConnectionCounter::default());
+    let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)),
+        relay, Arc::clone(&counter), fixture_tls, profile).unwrap();
+    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+    assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
+    service.wait_for_shutdown().unwrap();
+    assert!(fixture.0.wait().unwrap().success());
+    assert_eq!(counter.active(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }
 

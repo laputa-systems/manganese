@@ -563,7 +563,7 @@ python3 -B oracle/harness/devtools-endpoint/document_hsts.py .work/tmp \
 
 The frozen probe uses a preloaded hostname whose connection is refused by the loopback
 SOCKS recorder. Its CDP 307, headers and retained loader match the candidate's dynamically
-learned upgrade. The static preload list remains open.
+learned upgrade.
 
 With a profile, dynamic rules use Hydrogen's version-2 `Default/TransportSecurity` file.
 Learning a rule queues an atomic replacement, and browser shutdown waits for the pending
@@ -572,6 +572,22 @@ The restart fixture learns a rule through verified TLS and observes it after reo
 Manganese and Hydrogen. For the reverse direction, frozen Hydrogen writes a separate
 profile through its network diagnostics page. Manganese reopens that profile and both
 directions send only the upgraded destination to their respective loopback SOCKS peers.
+
+The assembly also accepts the pinned Chromium 156.0.8078.79 preload snapshot. The
+release-input lock identifies the Chromium source bytes and license. The assembly
+verifies the digest before loading the table. The frozen browser reports its preload
+build time as 2026-10-28 20:20:02 UTC. Both implementations use the 70-day lifetime
+from that timestamp. The native comparison covers exact and inherited matches and
+negative controls. It disables Chromium's separate `HttpsUpgrades` feature to isolate
+HSTS. The release build still needs to embed the snapshot.
+
+```sh
+MANGANESE_HSTS_PRELOAD=$(scripts/artifact fetch transport_security_state_static.json)
+export MANGANESE_HSTS_PRELOAD
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session hsts_static_preloads -- --ignored --test-threads=1
+```
 
 ## Bidirectional storage witness: `profile-handoff`
 

@@ -12,6 +12,7 @@ use devtools_endpoint::endpoint::{CachePolicy, CommittedDocument, Endpoint, Even
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
+use net_policy::hsts::HstsPreloads;
 use runtime::{Deadline, DeadlineTrigger};
 use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
@@ -101,7 +102,7 @@ struct CompletedNavigation {
     target_closed: TargetLifetime,
 }
 
-/// Filesystem locations for a profile that is open exclusively in this browser.
+/// Storage and immutable request-policy inputs for a profile opened exclusively in this browser.
 #[derive(Debug)]
 pub struct NavigationProfile {
     /// Chromium's user data directory, which contains `Default`.
@@ -110,6 +111,8 @@ pub struct NavigationProfile {
     pub disk_cache_root: Option<PathBuf>,
     /// Verified, extracted offline filter bundle for the request policy.
     pub adblock_seed: Option<PathBuf>,
+    /// The verified static HSTS snapshot, if the caller supplied one for this assembly.
+    pub hsts_preloads: Option<HstsPreloads>,
 }
 
 /// The received result of a page's most recent completed navigation.
@@ -210,7 +213,7 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
-        Self::start_with_profile_storage(address, relay, counter, tls, NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None })
+        Self::start_with_profile_storage(address, relay, counter, tls, NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None })
     }
 
     /// Starts with Chromium profile storage and the appliance download share.
@@ -231,7 +234,7 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile_and_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf, downloads: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, Some(NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None }), downloads)
+        Self::start_for_profile(address, relay, counter, tls, Some(NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None }), downloads)
     }
 
     fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
@@ -247,10 +250,10 @@ impl NavigationService {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
             let (cookies, history, disk, filters, transport_security, hsts_writer) = match profile {
-                Some(NavigationProfile { directory, disk_cache_root, adblock_seed }) => {
+                Some(NavigationProfile { directory, disk_cache_root, adblock_seed, hsts_preloads }) => {
                     let default = directory.join("Default");
                     let (transport_security, writer) = match std::fs::create_dir_all(&default)
-                        .and_then(|()| TransportSecurity::open(&default)) {
+                        .and_then(|()| TransportSecurity::open(&default, hsts_preloads)) {
                         Ok(state) => state,
                         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                     };

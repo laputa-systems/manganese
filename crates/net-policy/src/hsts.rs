@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url_parser::{Host, Url};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
@@ -7,6 +7,9 @@ use serde::Deserialize;
 use serde_json_lenient::json;
 
 const MAX_AGE: u64 = 365 * 24 * 60 * 60;
+const PRELOAD_LIFETIME: Duration = Duration::from_secs(70 * 24 * 60 * 60);
+const HYDROGEN_BUILD_TIME: Duration = Duration::from_secs(1793218802);
+const RELEASE_INPUTS: &str = include_str!("../../../oracle/release-inputs.lock");
 
 /// Dynamic HSTS rules observed during this process.
 #[derive(Debug, Default)]
@@ -31,7 +34,7 @@ struct ProfileEntry {
     mode: ProfileMode,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 enum ProfileMode {
     ForceHttps,
@@ -151,9 +154,7 @@ impl HstsState {
                 if now > entry.expiry {
                     self.hosts.remove(&key);
                 } else if suffix == host || entry.include_subdomains {
-                    let mut upgraded = url.clone();
-                    upgraded.set_scheme("https").ok()?;
-                    return Some(upgraded);
+                    return https_url(url);
                 }
             }
             suffix = match suffix.split_once('.') {
@@ -162,6 +163,119 @@ impl HstsState {
             };
         }
     }
+}
+
+/// Immutable Chromium HSTS entries associated with the source browser's build time.
+#[derive(Debug)]
+pub struct HstsPreloads {
+    entries: HashMap<String, PreloadEntry>,
+    built_at: SystemTime,
+}
+
+/// Failure to load an immutable HSTS preload table.
+#[derive(Debug)]
+pub enum PreloadError {
+    /// The pinned Hydrogen data is missing or has a different digest.
+    SnapshotDigest,
+    /// A preload entry has an invalid or noncanonical hostname.
+    Hostname(String),
+    /// A hostname has more than one declaration.
+    Duplicate(String),
+    /// The JSON shape cannot be decoded.
+    Json(serde_json_lenient::Error),
+}
+
+impl std::fmt::Display for PreloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SnapshotDigest => f.write_str("wrong SHA-256 for the Hydrogen HSTS preload snapshot"),
+            Self::Hostname(host) => write!(f, "invalid HSTS preload hostname {host:?}"),
+            Self::Duplicate(host) => write!(f, "duplicate HSTS preload hostname {host:?}"),
+            Self::Json(error) => write!(f, "invalid HSTS preload JSON: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PreloadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self { Self::Json(source) => Some(source), _ => None }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PreloadTable {
+    entries: Vec<PreloadRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PreloadRecord {
+    name: String,
+    mode: ProfileMode,
+    #[serde(default)]
+    include_subdomains: bool,
+}
+
+#[derive(Debug)]
+struct PreloadEntry {
+    mode: ProfileMode,
+    include_subdomains: bool,
+}
+
+impl HstsPreloads {
+    /// Verifies and loads the Chromium 156.0.8078.79 preload snapshot for frozen Hydrogen r2.
+    ///
+    /// # Errors
+    /// Returns an error if the input has a different digest or cannot be decoded.
+    pub fn from_hydrogen_snapshot(data: &[u8]) -> Result<Self, PreloadError> {
+        let digest = RELEASE_INPUTS.lines().filter(|line| !line.starts_with('#')).find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let digest = fields.next()?;
+            (fields.nth(1)? == "transport_security_state_static.json").then_some(digest)
+        }).ok_or(PreloadError::SnapshotDigest)?;
+        if format!("{:x}", Sha256::digest(data)) != digest { return Err(PreloadError::SnapshotDigest); }
+        Self::from_chromium_json(data, UNIX_EPOCH + HYDROGEN_BUILD_TIME)
+    }
+
+    /// Reads the Chromium preload source table, including its JSON comments and exact-host entries.
+    ///
+    /// # Errors
+    /// Returns an error for malformed data, invalid hostnames, or repeated entries.
+    pub fn from_chromium_json(data: &[u8], built_at: SystemTime) -> Result<Self, PreloadError> {
+        let table: PreloadTable = serde_json_lenient::from_slice(data).map_err(PreloadError::Json)?;
+        let mut entries = HashMap::with_capacity(table.entries.len());
+        for PreloadRecord { name, mode, include_subdomains } in table.entries {
+            if !valid_hostname(&name) || name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                return Err(PreloadError::Hostname(name));
+            }
+            match entries.entry(name) {
+                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(PreloadEntry { mode, include_subdomains }); }
+                std::collections::hash_map::Entry::Occupied(entry) => return Err(PreloadError::Duplicate(entry.key().clone())),
+            }
+        }
+        Ok(Self { entries, built_at })
+    }
+
+    /// Returns the HTTPS destination while the pinned preload snapshot remains timely.
+    pub fn upgrade(&self, url: &Url, now: SystemTime) -> Option<Url> {
+        if url.scheme() != "http" || now.duration_since(self.built_at).is_ok_and(|age| age >= PRELOAD_LIFETIME) { return None; }
+        let host = eligible_host(url)?;
+        let mut suffix = host;
+        loop {
+            if let Some(entry) = self.entries.get(suffix) {
+                if entry.mode == ProfileMode::ForceHttps && (suffix == host || entry.include_subdomains) {
+                    return https_url(url);
+                }
+                return None;
+            }
+            suffix = suffix.split_once('.')?.1;
+        }
+    }
+}
+
+fn https_url(url: &Url) -> Option<Url> {
+    let mut upgraded = url.clone();
+    upgraded.set_scheme("https").ok()?;
+    Some(upgraded)
 }
 
 fn host_hash(host: &str) -> [u8; 32] {
@@ -177,17 +291,19 @@ fn host_hash(host: &str) -> [u8; 32] {
 fn eligible_host(url: &Url) -> Option<&str> {
     let Host::Domain(host) = url.host()? else { return None };
     let host = host.strip_suffix('.').unwrap_or(host);
-    if host.is_empty() || host.len() > 253 || host == "localhost" || host.ends_with(".localhost") {
-        return None;
-    }
+    (host != "localhost" && !host.ends_with(".localhost") && valid_hostname(host)).then_some(host)
+}
+
+fn valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false; }
     let mut last_starts_alphanumeric = false;
     for label in host.split('.') {
         if label.is_empty() || label.len() > 63 || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') {
-            return None;
+            return false;
         }
         last_starts_alphanumeric = label.as_bytes()[0].is_ascii_alphanumeric();
     }
-    last_starts_alphanumeric.then_some(host)
+    last_starts_alphanumeric
 }
 
 fn token(value: &str) -> bool {

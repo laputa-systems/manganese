@@ -68,7 +68,7 @@ if err=$(fetch no-such-artifact "$work/store-missing" "$work/good" 2>&1); then
     fail "fetch accepted a name missing from the lock"
 else
     case $err in
-        *"not in oracle/frozen/artifacts.lock"*) pass "fetch rejects a name missing from the lock" ;;
+        *"does not identify one artifact in the input locks"*) pass "fetch rejects a name missing from the locks" ;;
         *) fail "fetch of a missing name failed for the wrong reason: $err" ;;
     esac
 fi
