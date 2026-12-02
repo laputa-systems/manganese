@@ -9,7 +9,10 @@ use sha1::{Digest, Sha1};
 
 const INITIAL: u64 = 0xfcfb6d1ba7725c30;
 const FINAL: u64 = 0xf4fa6f45970d41d8;
+const SPARSE_MAGIC: u64 = 0xeb97bf016553676b;
 const RECORD: usize = 24;
+const SPARSE_RECORD: usize = 32;
+const SPARSE_VERSION: u32 = 9;
 const MAX_ENTRY_DATA: usize = 4 * 1024 * 1024;
 const MAX_ENTRY_FILE: usize = MAX_ENTRY_DATA + RECORD * 3 + 32;
 const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
@@ -20,6 +23,24 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 pub struct Streams {
     pub metadata: Vec<u8>,
     pub body: Vec<u8>,
+}
+
+/// Bytes at one logical offset in a sparse response.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SparseRange {
+    /// Offset in the full response body.
+    pub offset: u64,
+    /// Consecutive bytes beginning at the offset.
+    pub bytes: Vec<u8>,
+}
+
+/// Stream zero together with the ranges in a Simple Cache sparse file.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SparseStreams {
+    /// The response metadata.
+    pub metadata: Vec<u8>,
+    /// Non-overlapping ranges in logical offset order.
+    pub ranges: Vec<SparseRange>,
 }
 
 /// Access to a Chromium Simple Cache directory while no other process has it open.
@@ -41,17 +62,19 @@ impl SimpleCache {
     /// # Errors
     /// Returns an I/O error if an existing entry cannot be opened, read or decoded.
     pub fn read(&self, key: &str) -> io::Result<Option<Streams>> {
-        let file = match fs_sys::open(self.entry_path(key, "0"), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let info = file.metadata()?;
-        if !info.is_file() || info.len() > MAX_ENTRY_FILE as u64 { return Err(invalid()); }
-        let mut bytes = Vec::new();
-        file.take(MAX_ENTRY_FILE as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
-        decode(key.as_bytes(), &bytes).map(Some)
+        read_file(&self.entry_path(key, "0"))?.map(|bytes| decode(key.as_bytes(), &bytes)).transpose()
+    }
+
+    /// Reads a sparse file and its stream-zero metadata.
+    ///
+    /// # Errors
+    /// Returns an I/O error if an existing stream is corrupt or exceeds the entry budget.
+    pub fn read_sparse(&self, key: &str) -> io::Result<Option<SparseStreams>> {
+        let Some(streams) = self.read(key)? else { return Ok(None); };
+        let Some(bytes) = read_file(&self.entry_path(key, "s"))? else { return Ok(None); };
+        if !streams.body.is_empty() || streams.metadata.len() + bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
+        let ranges = decode_sparse(key.as_bytes(), &bytes)?;
+        Ok(Some(SparseStreams { metadata: streams.metadata, ranges }))
     }
 
     /// Replaces a complete entry and invalidates Chromium's persisted index.
@@ -70,12 +93,30 @@ impl SimpleCache {
         for suffix in ["1", "s"] {
             remove_if_present(&self.entry_path(key, suffix))?;
         }
-        let path = self.entry_path(key, "0");
-        let temp = self.directory.join(format!("todelete_{}_{}_{}", filename(key), std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        let result = file.write_all(&bytes).and_then(|()| fs::rename(&temp, path));
-        if result.is_err() { let _ = fs::remove_file(&temp); }
-        result
+        self.stage(key, &bytes)?.publish(&self.entry_path(key, "0"))
+    }
+
+    /// Replaces stream zero and the ordered, non-overlapping ranges of a sparse entry.
+    /// Publishing stream zero last keeps a partial replacement from pairing new bytes
+    /// with older response metadata. An interrupted replacement can lose the cache hit.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the ranges are invalid, the budget is exceeded, or either
+    /// file cannot be replaced.
+    pub fn write_sparse(&self, key: &str, metadata: &[u8], ranges: &[SparseRange]) -> io::Result<()> {
+        let sparse = encode_sparse(key.as_bytes(), metadata.len(), ranges)?;
+        let dense = encode(key.as_bytes(), metadata, &[])?;
+        fs::create_dir_all(&self.directory)?;
+        self.read(key)?;
+        self.check_capacity(key, sparse.len() + dense.len())?;
+        let pending_sparse = self.stage(key, &sparse)?;
+        let pending_metadata = self.stage(key, &dense)?;
+        self.invalidate_index()?;
+        let metadata_path = self.entry_path(key, "0");
+        remove_if_present(&self.entry_path(key, "1"))?;
+        remove_if_present(&metadata_path)?;
+        pending_sparse.publish(&self.entry_path(key, "s"))?;
+        pending_metadata.publish(&metadata_path)
     }
 
     /// Removes an entry and its associated streams.
@@ -146,6 +187,14 @@ impl SimpleCache {
         self.directory.join(format!("{}_{}", filename(key), suffix))
     }
 
+    fn stage(&self, key: &str, bytes: &[u8]) -> io::Result<PendingFile> {
+        let path = self.directory.join(format!("todelete_{}_{}_{}", filename(key), std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let pending = PendingFile(path);
+        file.write_all(bytes)?;
+        Ok(pending)
+    }
+
     fn invalidate_index(&self) -> io::Result<()> {
         let directory = match fs_sys::open(self.directory.join("index-dir"),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
@@ -158,6 +207,30 @@ impl SimpleCache {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+struct PendingFile(PathBuf);
+
+impl PendingFile {
+    fn publish(self, target: &Path) -> io::Result<()> { fs::rename(&self.0, target) }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
+fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = match fs_sys::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let info = file.metadata()?;
+    if !info.is_file() || info.len() > MAX_ENTRY_FILE as u64 { return Err(invalid()); }
+    let mut bytes = Vec::new();
+    file.take(MAX_ENTRY_FILE as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
+    Ok(Some(bytes))
 }
 
 fn is_entry_filename(name: &[u8]) -> bool {
@@ -242,6 +315,61 @@ fn decode(key: &[u8], bytes: &[u8]) -> io::Result<Streams> {
     Ok(Streams { metadata: metadata.to_vec(), body: body.to_vec() })
 }
 
+fn encode_sparse(key: &[u8], metadata_length: usize, ranges: &[SparseRange]) -> io::Result<Vec<u8>> {
+    if ranges.is_empty() { return Err(invalid()); }
+    let mut size = key.len().checked_add(metadata_length).and_then(|size| size.checked_add(RECORD)).ok_or_else(too_large)?;
+    let mut end = 0;
+    for range in ranges {
+        if range.offset < end || range.bytes.is_empty() { return Err(invalid()); }
+        end = sparse_end(range.offset, range.bytes.len())?;
+        size = size.checked_add(SPARSE_RECORD).and_then(|size| size.checked_add(range.bytes.len())).ok_or_else(too_large)?;
+        if size > MAX_ENTRY_DATA { return Err(too_large()); }
+    }
+    let mut out = Vec::with_capacity(size - metadata_length);
+    out.extend_from_slice(&INITIAL.to_le_bytes());
+    out.extend_from_slice(&SPARSE_VERSION.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(key.len()).map_err(|_| too_large())?.to_le_bytes());
+    out.extend_from_slice(&persistent_hash(key).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(key);
+    for range in ranges {
+        out.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        out.extend_from_slice(&range.offset.to_le_bytes());
+        out.extend_from_slice(&(range.bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&crc32fast::hash(&range.bytes).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&range.bytes);
+    }
+    Ok(out)
+}
+
+fn decode_sparse(key: &[u8], bytes: &[u8]) -> io::Result<Vec<SparseRange>> {
+    if magic(bytes, 0)? != INITIAL || word(bytes, 8)? != SPARSE_VERSION || word(bytes, 12)? as usize != key.len()
+        || word(bytes, 16)? != persistent_hash(key) || bytes.get(RECORD..RECORD + key.len()) != Some(key) { return Err(invalid()); }
+    let mut at = RECORD + key.len();
+    let mut ranges = Vec::new();
+    while at < bytes.len() {
+        if magic(bytes, at)? != SPARSE_MAGIC { return Err(invalid()); }
+        let offset = magic(bytes, at + 8)?;
+        let length = usize::try_from(magic(bytes, at + 16)?).map_err(|_| invalid())?;
+        sparse_end(offset, length)?;
+        let crc = word(bytes, at + 24)?;
+        let start = at + SPARSE_RECORD;
+        at = start.checked_add(length).ok_or_else(invalid)?;
+        let data = bytes.get(start..at).ok_or_else(invalid)?;
+        if data.is_empty() || (crc != 0 && crc32fast::hash(data) != crc) { return Err(invalid()); }
+        ranges.push(SparseRange { offset, bytes: data.to_vec() });
+    }
+    if ranges.is_empty() { return Err(invalid()); }
+    ranges.sort_unstable_by_key(|range| range.offset);
+    if ranges.windows(2).any(|pair| pair[0].offset + pair[0].bytes.len() as u64 > pair[1].offset) { return Err(invalid()); }
+    Ok(ranges)
+}
+
+fn sparse_end(offset: u64, length: usize) -> io::Result<u64> {
+    offset.checked_add(length as u64).filter(|end| i64::try_from(*end).is_ok()).ok_or_else(invalid)
+}
+
 fn persistent_hash(data: &[u8]) -> u32 {
     if data.is_empty() { return 0; }
     let mut hash = data.len() as u32;
@@ -288,6 +416,21 @@ mod tests {
     }
 
     #[test]
+    fn reads_frozen_headers_for_a_sparse_document() {
+        let key = b"1/0/_dk_http://forms.test http://forms.test http://forms.test/entity";
+        let bytes = include_bytes!("../tests/fixtures/chromium-sparse-metadata");
+        let streams = decode(key, bytes).unwrap();
+        assert!(streams.body.is_empty());
+        assert!(crate::chromium_metadata::decode(&streams.metadata).is_none());
+        let cached = crate::chromium_metadata::decode_sparse(&streams.metadata).unwrap();
+        assert_eq!(cached.headers().response_code(), 206);
+        assert_eq!(cached.headers().content_length(), Some(262144));
+        assert_eq!(cached.headers().normalized_header(b"content-range"), Some(b"bytes 0-65535/262144".to_vec()));
+        let replacement = crate::chromium_metadata::encode_sparse(&cached).unwrap();
+        assert_eq!(crate::chromium_metadata::decode_sparse(&replacement).unwrap().headers().content_length(), Some(262144));
+    }
+
+    #[test]
     fn writes_reopens_and_removes_complete_streams() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
@@ -301,6 +444,41 @@ mod tests {
         cache.doom(key).unwrap();
         assert_eq!(cache.read(key).unwrap(), None);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn sparse_ranges_are_read_in_logical_order_and_replaced_as_a_pair() {
+        let directory = directory();
+        let cache = SimpleCache::new(&directory);
+        let key = "1/0/http://example.test/sparse";
+        let ranges = vec![SparseRange { offset: 0, bytes: b"first".to_vec() }, SparseRange { offset: 100, bytes: b"second".to_vec() }];
+        cache.write_sparse(key, b"headers", &ranges).unwrap();
+        let file = cache.entry_path(key, "s");
+        let bytes = fs::read(&file).unwrap();
+        let records = RECORD + key.len();
+        let next = records + SPARSE_RECORD + ranges[0].bytes.len();
+        let reordered = [&bytes[..records], &bytes[next..], &bytes[records..next]].concat();
+        fs::write(&file, reordered).unwrap();
+        assert_eq!(cache.read_sparse(key).unwrap(), Some(SparseStreams { metadata: b"headers".to_vec(), ranges }));
+
+        fs::remove_file(cache.entry_path(key, "0")).unwrap();
+        assert!(cache.read_sparse(key).unwrap().is_none());
+        cache.write(key, b"new headers", b"complete").unwrap();
+        assert!(!file.exists());
+        assert_eq!(cache.read(key).unwrap().unwrap().body, b"complete");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn sparse_range_corruption_cannot_supply_response_bytes() {
+        let key = b"1/0/http://example.test/sparse";
+        let ranges = [SparseRange { offset: 10, bytes: b"body".to_vec() }];
+        let mut bytes = encode_sparse(key, 30, &ranges).unwrap();
+        assert_eq!(&bytes[8..12], &9u32.to_le_bytes());
+        assert!(decode_sparse(key, &bytes[..bytes.len() - 1]).is_err());
+        assert!(decode_sparse(b"different", &bytes).is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(decode_sparse(key, &bytes).is_err());
     }
 
     #[test]

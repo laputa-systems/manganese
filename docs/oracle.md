@@ -393,6 +393,21 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery an_encoded_h2_document_keeps_its_verified_chain_after_restart
 ```
 
+The frozen sparse-range witness starts with a 206, reopens the range on disk, and
+fetches a disjoint range. An overlapping request fetches only its missing interval
+with `If-Range`. A full GET validates the contiguous cached prefix with `If-None-Match`
+and fetches the tail with `If-Range`. The witness checks five origin requests, the
+exact response bodies and sparse record offsets, checksums, and bytes. The Rust
+Simple Cache codec reads the version-9 sparse file in logical offset order and
+accepts the pinned 206 metadata. It publishes stream zero last on replacement.
+The live range request path remains open.
+[Chromium sparse file format](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_entry_format.h)
+
+```sh
+scratch=$(mktemp -d "$PWD/.work/tmp/http-cache-range-XXXXXX")
+python3 -B oracle/harness/http-cache-range/witness.py "$scratch" --frozen-browser "$BROWSER/chrome"
+```
+
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`

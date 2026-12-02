@@ -666,7 +666,7 @@ impl<B: Backend> Cache<B> {
 
 #[derive(Clone, Debug)]
 struct Partial {
-    span: Span,
+    span: ByteRange,
     /// The caller's headers as sent, including `Range`.
     saved: Headers,
 }
@@ -687,14 +687,38 @@ impl Partial {
     }
 }
 
+/// A single HTTP byte range in bounded, open-ended, or suffix form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Span {
+pub struct ByteRange {
     first: Option<i64>,
     last: Option<i64>,
     suffix: Option<i64>,
 }
 
-impl Span {
+impl ByteRange {
+    /// Parses a single byte-range request.
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        let rest = value.strip_prefix(b"bytes=")?;
+        if rest.contains(&b',') { return None; }
+        let text = std::str::from_utf8(rest).ok()?.trim();
+        let (first, last) = text.split_once('-')?;
+        if first.is_empty() {
+            let suffix: i64 = last.trim().parse().ok()?;
+            return (suffix > 0).then_some(Self { first: None, last: None, suffix: Some(suffix) });
+        }
+        let first: i64 = first.trim().parse().ok()?;
+        if first < 0 { return None; }
+        if last.trim().is_empty() { return Some(Self { first: Some(first), last: None, suffix: None }); }
+        let last: i64 = last.trim().parse().ok()?;
+        (last >= first).then_some(Self { first: Some(first), last: Some(last), suffix: None })
+    }
+
+    /// Resolves the request to a nonempty half-open range within the full entity.
+    pub fn inside(self, content_length: u64) -> Option<std::ops::Range<u64>> {
+        let (first, last) = self.resolve(i64::try_from(content_length).ok()?);
+        (first <= last).then(|| first as u64..(last as u64) + 1)
+    }
+
     fn resolve(self, content_length: i64) -> (i64, i64) {
         let last_index = content_length - 1;
         match (self.first, self.last, self.suffix) {
@@ -725,6 +749,12 @@ impl Cached {
         Some(Self::from_response(headers, field, request_time, response_time))
     }
 
+    /// Captures the cache policy for a validated 206 response. Times are Unix microseconds.
+    pub fn partial_get<'a>(headers: &HttpResponseHeaders, field: impl Fn(&[u8]) -> Option<&'a [u8]>, request_time: i64, response_time: i64) -> Option<Self> {
+        if headers.response_code() != 206 || has_no_store(headers) { return None; }
+        Some(Self::from_response(headers, field, request_time, response_time))
+    }
+
     /// Whether a matching GET can use the stored response without contacting its origin.
     pub fn fresh_for<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>, now: i64) -> bool {
         self.matches_vary(field)
@@ -741,7 +771,7 @@ impl Cached {
     pub fn headers(&self) -> &HttpResponseHeaders { &self.headers }
 
     pub(crate) fn chromium_parts(&self) -> Option<(&HttpResponseHeaders, i64, i64, Option<[u8; 32]>)> {
-        if self.headers.response_code() != 200 || self.has_vary() != self.vary.is_some() { return None; }
+        if !matches!(self.headers.response_code(), 200 | 206) || self.has_vary() != self.vary.is_some() { return None; }
         let digest = self.vary.as_ref().map(|vary| match vary {
             Vary::Star => [0; 32],
             Vary::Fields(fields) => vary_sha256(fields.iter().map(|(_, value)| value.as_slice())),
@@ -752,7 +782,7 @@ impl Cached {
 
     pub(crate) fn from_chromium(headers: &HttpResponseHeaders, request_time: i64, response_time: i64, digest: Option<[u8; 32]>) -> Option<Self> {
         let has_vary = headers.enumerate_header(b"vary").next().is_some();
-        if headers.response_code() != 200 || has_no_store(headers) || has_vary != digest.is_some() { return None; }
+        if !matches!(headers.response_code(), 200 | 206) || has_no_store(headers) || has_vary != digest.is_some() { return None; }
         let vary = digest.map(|digest| {
             if headers.has_header_value(b"vary", b"*") { Vary::Star } else { Vary::ChromiumSha256(digest) }
         });
@@ -902,41 +932,13 @@ fn prepare_range(headers: &Headers, method: &str, flags: &mut Flags) -> Option<P
         flags.disable = true;
         return None;
     }
-    match parse_range(value) {
+    match ByteRange::parse(value) {
         Some(span) => Some(Partial { span, saved: headers.clone() }),
         None => {
             flags.disable = true;
             None
         }
     }
-}
-
-fn parse_range(value: &[u8]) -> Option<Span> {
-    let rest = value.strip_prefix(b"bytes=")?;
-    if rest.contains(&b',') {
-        return None;
-    }
-    let text = std::str::from_utf8(rest).ok()?.trim();
-    let (first, last) = text.split_once('-')?;
-    if first.is_empty() {
-        let suffix: i64 = last.trim().parse().ok()?;
-        if suffix <= 0 {
-            return None;
-        }
-        return Some(Span { first: None, last: None, suffix: Some(suffix) });
-    }
-    let first: i64 = first.trim().parse().ok()?;
-    if first < 0 {
-        return None;
-    }
-    if last.trim().is_empty() {
-        return Some(Span { first: Some(first), last: None, suffix: None });
-    }
-    let last: i64 = last.trim().parse().ok()?;
-    if last < first {
-        return None;
-    }
-    Some(Span { first: Some(first), last: Some(last), suffix: None })
 }
 
 fn requires_validation(cached: &Cached, flags: &Flags, now: i64) -> Validation {

@@ -23,6 +23,9 @@ const TLS_REQUIRED: u32 = CERTIFICATE | CERTIFICATE_STATUS | TLS_CONNECTION_STAT
 const TLS_SUPPORTED: u32 = TLS_REQUIRED | WAS_SPDY | WAS_ALPN | ALPN_PROTOCOL | KEY_EXCHANGE_GROUP
     | PKP_BYPASSED | PEER_SIGNATURE_ALGORITHM;
 
+#[derive(Clone, Copy)]
+enum StoredBody { Complete, Sparse }
+
 /// Application protocol on the connection serving a cached HTTPS response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpsProtocol {
@@ -57,18 +60,23 @@ pub struct HttpsMetadata {
 /// Encodes metadata for a complete plain HTTP GET.
 /// The caller must establish the request scheme and body completeness.
 pub fn encode(cached: &Cached) -> Option<Vec<u8>> {
-    encode_entry(cached, None)
+    encode_entry(cached, None, StoredBody::Complete)
+}
+
+/// Encodes the stream-zero metadata for a sparse plain HTTP response.
+pub fn encode_sparse(cached: &Cached) -> Option<Vec<u8>> {
+    encode_entry(cached, None, StoredBody::Sparse)
 }
 
 /// Encodes a complete HTTPS GET and the metadata from its verified connection.
 pub fn encode_https(cached: &Cached, connection: HttpsConnection, verified_chain: &[Vec<u8>]) -> Option<Vec<u8>> {
-    encode_entry(cached, Some((connection, verified_chain)))
+    encode_entry(cached, Some((connection, verified_chain)), StoredBody::Complete)
 }
 
-fn encode_entry(cached: &Cached, https: Option<(HttpsConnection, &[Vec<u8>])>) -> Option<Vec<u8>> {
+fn encode_entry(cached: &Cached, https: Option<(HttpsConnection, &[Vec<u8>])>, body: StoredBody) -> Option<Vec<u8>> {
     let (headers, request_time, response_time, vary) = cached.chromium_parts()?;
     let scheme = if https.is_some() { Scheme::Https } else { Scheme::Http };
-    if !supported_status(headers.status_line(), scheme) { return None; }
+    if !supported_status(headers.status_line(), scheme, body) { return None; }
     let request_time = request_time.checked_add(WINDOWS_EPOCH_MICROS)?;
     let response_time = response_time.checked_add(WINDOWS_EPOCH_MICROS)?;
     let mut raw = headers.status_line().to_vec();
@@ -136,18 +144,24 @@ fn write_string(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
 /// Decodes a complete plain HTTP GET's metadata, including SHA-256 Vary data.
 /// The caller must establish the request scheme and body completeness.
 pub fn decode(data: &[u8]) -> Option<Cached> {
-    let (policy, _) = decode_entry(data, Scheme::Http)?;
+    let (policy, _) = decode_entry(data, Scheme::Http, StoredBody::Complete)?;
+    Some(policy)
+}
+
+/// Decodes the stream-zero metadata for a sparse plain HTTP response.
+pub fn decode_sparse(data: &[u8]) -> Option<Cached> {
+    let (policy, _) = decode_entry(data, Scheme::Http, StoredBody::Sparse)?;
     Some(policy)
 }
 
 /// Decodes a complete HTTPS GET with recorded certificate and negotiation data.
 /// The caller accepts the recorded TLS metadata from the browser's own profile.
 pub fn decode_https(data: &[u8]) -> Option<(Cached, HttpsMetadata)> {
-    let (policy, https) = decode_entry(data, Scheme::Https)?;
+    let (policy, https) = decode_entry(data, Scheme::Https, StoredBody::Complete)?;
     Some((policy, https?))
 }
 
-fn decode_entry(data: &[u8], scheme: Scheme) -> Option<(Cached, Option<HttpsMetadata>)> {
+fn decode_entry(data: &[u8], scheme: Scheme, body: StoredBody) -> Option<(Cached, Option<HttpsMetadata>)> {
     let mut all = Reader { data, at: 0 };
     let size = usize::try_from(all.u32()?).ok()?;
     if size != data.len().checked_sub(4)? || size % 4 != 0 { return None; }
@@ -165,7 +179,7 @@ fn decode_entry(data: &[u8], scheme: Scheme) -> Option<(Cached, Option<HttpsMeta
     if !raw.ends_with(b"\0\0") { return None; }
     let mut lines = raw[..raw.len() - 2].split(|byte| *byte == 0);
     let status = lines.next()?;
-    if !supported_status(status, scheme) { return None; }
+    if !supported_status(status, scheme, body) { return None; }
     let mut wire = status.to_vec();
     for line in lines {
         if line.is_empty() || line.iter().any(|c| matches!(c, b'\r' | b'\n')) || !line.contains(&b':') { return None; }
@@ -214,8 +228,11 @@ fn decode_entry(data: &[u8], scheme: Scheme) -> Option<(Cached, Option<HttpsMeta
     Some((Cached::from_chromium(&headers, request_time, response_time, vary)?, tls))
 }
 
-fn supported_status(status: &[u8], scheme: Scheme) -> bool {
-    (status.starts_with(b"HTTP/1.0 200") || status.starts_with(b"HTTP/1.1 200") || (scheme == Scheme::Https && status.starts_with(b"HTTP/2.0 200")))
+fn supported_status(status: &[u8], scheme: Scheme, body: StoredBody) -> bool {
+    let version = status.get(..9);
+    let code = match body { StoredBody::Complete => b"200", StoredBody::Sparse => b"206" };
+    (matches!(version, Some(b"HTTP/1.0 " | b"HTTP/1.1 ")) || (scheme == Scheme::Https && version == Some(b"HTTP/2.0 ")))
+        && status.get(9..12) == Some(code)
         && (status.len() == 12 || status.get(12) == Some(&b' '))
         && !status.iter().any(|c| matches!(c, 0 | b'\r' | b'\n'))
 }
