@@ -1,0 +1,296 @@
+use std::cell::RefCell;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use cookies::{CookieJar, ResourceCookieContext};
+use http::{HeaderMap, Method};
+use http1::request::{CacheLoad, RequestInfo, UploadBody};
+use http1::request_url::{RequestUrl, Scheme};
+use net_policy::cors::{self, CorsError, CredentialsMode, InitiatorOrigin, NonWildcardHeaders, PreflightRequest};
+use runtime::Deadline;
+use tls_client::BrowserTls;
+use url::Url;
+
+use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+
+/// A browser-owned resource request before redirect handling.
+pub struct CorsRequest<'a> {
+    pub document_url: &'a str,
+    pub url: &'a str,
+    pub method: Method,
+    pub headers: &'a HeaderMap,
+    pub body: Vec<u8>,
+    /// Controls CORS checks for the actual request. The preflight always omits credentials.
+    pub credentials: CredentialsMode,
+    /// The browser-selected cookie state after applying its content settings.
+    pub cookies: Option<ResourceCookieAccess<'a>>,
+}
+
+/// The jar and request context selected by the trusted browser process.
+pub struct ResourceCookieAccess<'a> {
+    /// The browser worker's jar, borrowed only while checking or applying a cookie.
+    pub jar: &'a RefCell<CookieJar>,
+    pub context: ResourceCookieContext,
+}
+
+impl std::fmt::Debug for CorsRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorsRequest").field("method", &self.method).field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len()).field("credentials", &self.credentials).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for ResourceCookieAccess<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResourceCookieAccess").finish_non_exhaustive()
+    }
+}
+
+/// The resource bytes that passed the access check.
+#[derive(PartialEq, Eq)]
+pub struct CorsResponse {
+    pub status: i32,
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for CorsResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorsResponse").field("status", &self.status).field("body_len", &self.body.len()).finish()
+    }
+}
+
+/// Why the resource hop could not deliver a response.
+#[derive(Debug)]
+pub enum CorsResourceError {
+    InvalidRequest,
+    InvalidResponseFields,
+    Preflight(CorsError),
+    Access(CorsError),
+    Network(FetchError),
+}
+
+impl std::fmt::Display for CorsResourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest => f.write_str("invalid resource request"),
+            Self::InvalidResponseFields => f.write_str("invalid CORS response fields"),
+            Self::Preflight(error) => write!(f, "CORS preflight rejected: {error}"),
+            Self::Access(error) => write!(f, "CORS access rejected: {error}"),
+            Self::Network(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CorsResourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Preflight(error) | Self::Access(error) => Some(error),
+            Self::Network(error) => Some(error),
+            Self::InvalidRequest | Self::InvalidResponseFields => None,
+        }
+    }
+}
+
+/// Loads a single resource response over SOCKS, with a CORS preflight when required.
+/// The browser caller selects the initiator and applies its content and mixed-content policies.
+///
+/// # Errors
+/// Rejects invalid URLs, caller-owned forbidden headers, transport errors and CORS failures.
+/// The deadline cancels the preflight or the actual request and closes its transport.
+pub async fn fetch_cors_resource(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, deadline: Deadline,
+) -> Result<CorsResponse, CorsResourceError> {
+    let transport = ResourceTransport { relay, counter, tls };
+    let cancel = async {
+        let error = if deadline.wait().await.is_ok() { FetchError::Cancelled } else { FetchError::CancellationSourceClosed };
+        Err(CorsResourceError::Network(error))
+    };
+    smol::future::or(cancel, transport.fetch(request)).await
+}
+
+struct ResourceTransport<'a> {
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    tls: &'a BrowserTls,
+}
+
+impl ResourceTransport<'_> {
+    async fn fetch(&self, mut request: CorsRequest<'_>) -> Result<CorsResponse, CorsResourceError> {
+        let document = Url::parse(request.document_url).map_err(|_| CorsResourceError::InvalidRequest)?;
+        let mut destination = Url::parse(request.url).map_err(|_| CorsResourceError::InvalidRequest)?;
+        destination.set_fragment(None);
+        let url = destination.as_str();
+        let target = RequestUrl::parse(url).map_err(|_| CorsResourceError::InvalidRequest)?;
+        if let Some(method) = [Method::DELETE, Method::GET, Method::HEAD, Method::OPTIONS, Method::POST, Method::PUT]
+            .into_iter().find(|method| method.as_str().eq_ignore_ascii_case(request.method.as_str())) {
+            request.method = method;
+        }
+        if !matches!(document.scheme(), "http" | "https") || !destination.username().is_empty() || destination.password().is_some()
+            || forbidden_method(request.method.as_str().as_bytes())
+            || (matches!(request.method, Method::GET | Method::HEAD) && !request.body.is_empty())
+            || request.headers.iter().any(|(name, value)| forbidden_header(name.as_str(), value.as_bytes())) {
+            return Err(CorsResourceError::InvalidRequest);
+        }
+        let cross_origin = document.origin() != destination.origin();
+        let origin = InitiatorOrigin::from_url(&document);
+        let origin_header = (b"Origin".to_vec(), document.origin().ascii_serialization().into_bytes());
+        let combined = combined_headers(request.headers);
+        let names = unsafe_header_names(&combined);
+        let safe_method = matches!(request.method, Method::GET | Method::HEAD | Method::POST);
+        let referrer = fetch::referrer::compute(fetch::referrer::REDUCE_ON_CROSS_ORIGIN, document.as_str(), url);
+        let request_info = |method: &Method, caller_headers, upload| RequestInfo {
+            url: target.clone(), method: method.as_str().as_bytes().to_vec(), cache_load: CacheLoad::Normal,
+            upload, caller_headers, referrer: (!referrer.is_empty()).then(|| referrer.clone()),
+            user_agent: devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes().to_vec(), accept_language: b"en-US,en;q=0.9".to_vec(), cookie_line: Vec::new(),
+        };
+        if cross_origin && (!safe_method || !names.is_empty()) {
+            let mut preflight = vec![origin_header.clone(), (b"Accept".to_vec(), b"*/*".to_vec()),
+                (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
+            if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
+            let response = self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None)).await?;
+            cors::check_preflight(&origin, request.credentials, PreflightRequest {
+                method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
+            }, response.status as u16, &access_headers(&response, AccessCheck::Preflight)?).map_err(CorsResourceError::Preflight)?;
+        }
+
+        let mut headers: Vec<_> = combined.into_iter().map(|(name, value)| (name.as_bytes().to_vec(), value)).collect();
+        if !request.headers.contains_key(http::header::ACCEPT) {
+            headers.push((b"Accept".to_vec(), b"*/*".to_vec()));
+        }
+        if cross_origin || !matches!(request.method, Method::GET | Method::HEAD) { headers.push(origin_header); }
+        let upload = if request.body.is_empty() { UploadBody::None } else { UploadBody::Bytes(request.body) };
+        let mut actual = request_info(&request.method, headers, upload);
+        let include_cookies = request.credentials == CredentialsMode::Include
+            || (request.credentials == CredentialsMode::SameOrigin && !cross_origin);
+        let cookies = request.cookies.as_ref().filter(|_| include_cookies);
+        if let Some(access) = cookies {
+            actual.cookie_line = access.jar.borrow_mut().resource_header(url, &access.context).into_bytes();
+        }
+        let response = self.hop(url, actual).await?;
+        if let Some(access) = cookies {
+            for (name, field) in &response.headers {
+                if name.eq_ignore_ascii_case(b"set-cookie") && let Ok(line) = std::str::from_utf8(field) {
+                    access.jar.borrow_mut().set_from_resource(url, line, &access.context);
+                }
+            }
+        }
+        if cross_origin {
+            cors::check_response(&origin, request.credentials, &access_headers(&response, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
+        }
+        Ok(CorsResponse { status: response.status, body: response.body })
+    }
+
+    async fn hop(&self, url: &str, info: RequestInfo) -> Result<NetworkResponse, CorsResourceError> {
+        let counter = Arc::clone(&self.counter);
+        let result = match info.url.scheme() {
+            Scheme::Http => crate::http_request_through(self.relay, counter, url, info, None, None, &NetLog::disabled(),
+                &Cdp::disabled(), crate::content_decoding::BodyMode::Document).await,
+            Scheme::Https => crate::https::https_resource(self.relay, counter, url, &info, self.tls).await,
+        };
+        result.map_err(CorsResourceError::Network)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AccessCheck {
+    Preflight,
+    Actual,
+}
+
+fn access_headers(response: &NetworkResponse, check: AccessCheck) -> Result<Vec<(&str, &str)>, CorsResourceError> {
+    response.headers.iter().filter(|(name, _)| {
+        name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") || name.eq_ignore_ascii_case(b"Access-Control-Allow-Credentials")
+            || (matches!(check, AccessCheck::Preflight) && (name.eq_ignore_ascii_case(b"Access-Control-Allow-Methods")
+                || name.eq_ignore_ascii_case(b"Access-Control-Allow-Headers")))
+    })
+        .map(|(name, value)| {
+            let name = std::str::from_utf8(name).map_err(|_| CorsResourceError::InvalidResponseFields)?;
+            let value = std::str::from_utf8(value).map_err(|_| CorsResourceError::InvalidResponseFields)?;
+            Ok((name, value))
+        }).collect()
+}
+
+fn forbidden_method(value: &[u8]) -> bool {
+    [b"CONNECT".as_slice(), b"TRACE", b"TRACK"].iter().any(|candidate| value.eq_ignore_ascii_case(candidate))
+}
+
+fn forbidden_header(name: &str, value: &[u8]) -> bool {
+    if matches!(name, "x-http-method" | "x-http-method-override" | "x-method-override") {
+        return value.split(|&byte| byte == b',').any(|method| forbidden_method(method.trim_ascii()));
+    }
+    name.starts_with("proxy-") || name.starts_with("sec-") || matches!(name,
+        "accept-charset" | "accept-encoding" | "access-control-request-headers" | "access-control-request-method" |
+        "connection" | "content-length" | "cookie" | "cookie2" | "date" | "dnt" | "expect" | "host" | "keep-alive" |
+        "origin" | "referer" | "set-cookie" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "via")
+}
+
+fn combined_headers(headers: &HeaderMap) -> Vec<(&str, Vec<u8>)> {
+    headers.keys().map(|name| {
+        let mut combined = Vec::new();
+        for (index, value) in headers.get_all(name).iter().enumerate() {
+            if index > 0 { combined.extend_from_slice(b", "); }
+            combined.extend_from_slice(value.as_bytes().trim_ascii());
+        }
+        (name.as_str(), combined)
+    }).collect()
+}
+
+fn unsafe_header_names<'a>(headers: &[(&'a str, Vec<u8>)]) -> Vec<&'a str> {
+    let mut unsafe_names = Vec::new();
+    let mut maybe_unsafe = Vec::new();
+    let mut checked_bytes = 0usize;
+    for &(name, ref value) in headers {
+        if safelisted_value(name, value) {
+            checked_bytes += value.len();
+            maybe_unsafe.push(name);
+        } else {
+            unsafe_names.push(name);
+        }
+    }
+    if checked_bytes > 1024 { unsafe_names.extend(maybe_unsafe); }
+    unsafe_names.sort_unstable();
+    unsafe_names
+}
+
+fn safelisted_value(name: &str, value: &[u8]) -> bool {
+    if value.len() > 128 { return false; }
+    let unsafe_byte = |byte: u8| (byte < b' ' && byte != b'\t') || byte == 0x7f || b"\"():<>?@[\\]{}".contains(&byte);
+    match name {
+        "accept" => !value.iter().copied().any(unsafe_byte),
+        "accept-language" | "content-language" => value.iter().all(|byte| byte.is_ascii_alphanumeric() || b" *,-.;=".contains(byte)),
+        "content-type" => !value.iter().copied().any(unsafe_byte) && std::str::from_utf8(value).is_ok_and(|value| {
+            let essence = value.split(';').next().unwrap_or_default().trim_ascii();
+            ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"].iter().any(|mime| essence.eq_ignore_ascii_case(mime))
+        }),
+        "range" => single_range(value),
+        _ => false,
+    }
+}
+
+fn single_range(value: &[u8]) -> bool {
+    let Some((start, end)) = std::str::from_utf8(value).ok().and_then(|text| text.strip_prefix("bytes=")).and_then(|rest| rest.split_once('-')) else {
+        return false;
+    };
+    if !start.bytes().all(|byte| byte.is_ascii_digit()) || !end.bytes().all(|byte| byte.is_ascii_digit()) { return false; }
+    start.parse::<u64>().is_ok_and(|start| end.is_empty() || end.parse::<u64>().is_ok_and(|end| start <= end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{combined_headers, unsafe_header_names};
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn combines_repeated_headers_before_applying_the_safelist() {
+        let mut headers = HeaderMap::new();
+        let value = HeaderValue::from_str(&"a".repeat(64)).unwrap();
+        headers.append("accept-language", value.clone());
+        headers.append("accept-language", value);
+        headers.insert("range", HeaderValue::from_static("bytes=10-"));
+        let combined = combined_headers(&headers);
+        assert_eq!(combined.iter().find(|(name, _)| *name == "accept-language").unwrap().1.len(), 130);
+        assert_eq!(unsafe_header_names(&combined), ["accept-language"]);
+        headers.insert("range", HeaderValue::from_static("bytes=-100"));
+        assert_eq!(unsafe_header_names(&combined_headers(&headers)), ["accept-language", "range"]);
+    }
+}

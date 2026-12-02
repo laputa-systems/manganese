@@ -498,8 +498,17 @@ python3 -B oracle/harness/devtools-endpoint/document_cors_frozen.py \
   /absolute/path/to/browser/chrome .work/tmp
 ```
 
-The frozen witness runs the renderer Fetch API against loopback origins. The candidate
-policy still needs its live resource request path.
+The frozen witness runs the renderer Fetch API against loopback origins. The Rust `resource_fetch`
+tests drive the same fixture through `fetch_cors_resource`. A denied preflight sends no actual
+request, and the resource caller receives bytes only after the access check. Separate tests cover
+negotiated H2, cancellation during preflight, and credentials that control the real cookie jar's
+reads and writes. The browser caller supplies the document URL and the cookie context, including
+the top-level partition and SameSite decision. Renderer integration, redirect handling, response
+header exposure, preflight caching and opaque responses remain open.
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test resource_fetch
+```
 
 ## Bidirectional storage witness: `profile-handoff`
 

@@ -1507,10 +1507,19 @@ pub(crate) async fn https_navigation(
     https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(headers, sessions), None).await
 }
 
+pub(crate) async fn https_resource(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, info: &http1::request::RequestInfo,
+    tls: &BrowserTls,
+) -> Result<NetworkResponse, FetchError> {
+    if !canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
+    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), HttpsRequest::Resource(info), None)).await.outcome
+}
+
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
     Document(crate::DocumentHeaders, &'a DocumentSessions),
+    Resource(&'a http1::request::RequestInfo),
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1534,8 +1543,11 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
-    let body_mode = if matches!(kind, HttpsRequest::Document(..)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
-    let mut info = crate::navigation_request_info(url);
+    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::Resource(_)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
+    let mut info = match &kind {
+        HttpsRequest::Resource(info) => (*info).clone(),
+        _ => crate::navigation_request_info(url),
+    };
     let cache = match &kind {
         HttpsRequest::Document(headers, _) => headers.cache.clone(),
         _ => None,
@@ -1577,7 +1589,9 @@ async fn https_request_through(
         let fetch_site = headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-Site")).expect("HTTPS navigation has fetch metadata");
         fetch_site.1 = site.to_vec();
     }
-    let mut request = http1::client::PreparedRequest::new(&info).expect("the request builds");
+    let Ok(mut request) = http1::client::PreparedRequest::new(&info) else {
+        return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
+    };
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
     let negotiated = Cell::new(None);
@@ -1745,6 +1759,15 @@ async fn https_request_through(
                                     .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
                                 h2_client::RequestPriority::Highest,
                             ),
+                            HttpsRequest::Resource(_) => {
+                                let body = match &info.upload {
+                                    http1::request::UploadBody::Bytes(body) => body.clone().into(),
+                                    _ => Default::default(),
+                                };
+                                let request = h2_navigation_builder(&info, &request, url).body(body)
+                                    .map_err(|_| FetchError::InvalidTarget)?;
+                                (request, h2_client::RequestPriority::DEFAULT)
+                            }
                             HttpsRequest::Streamed(_) => unreachable!("streaming requests use the send half"),
                         };
                         let open = async {

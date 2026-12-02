@@ -15,7 +15,7 @@ from document_referrer import stop
 ORIGIN = 'http://forms.test'
 
 
-def probe(browser: Path, scratch: Path) -> None:
+def probe(browser: Path | None, scratch: Path) -> None:
     with TemporaryDirectory(prefix='cors-frozen-', dir=scratch) as directory, ExitStack() as cleanup:
         root = Path(directory)
         fixture.LOG = root / 'relays.jsonl'
@@ -63,24 +63,29 @@ def probe(browser: Path, scratch: Path) -> None:
             worker.start()
             cleanup.callback(stop, server, worker)
         address = f'127.0.0.1:{relay.server_address[1]}'
-        with browser_session(browser, root / 'profile', root / 'disk', address) as client:
-            page = client.page()
-            client.send('Page.enable', session=page, timeout=5)
-            client.send('Page.navigate', {'url': ORIGIN + '/'}, session=page, timeout=5)
-            client.wait_event('Page.loadEventFired', session=page, timeout=5)
-            cases = [
-                ('simple-omit', {'credentials': 'omit'}, True),
-                ('simple-include', {'credentials': 'include'}, False),
-                ('allow', {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}}, True),
-                ('deny', {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}}, False),
-                ('authorization', {'method': 'PATCH', 'headers': {'Authorization': 'Bearer fixture'}}, True),
-            ]
-            for path, init, fetch_succeeds in cases:
-                url = f'http://frame.test/cors/{path}'
-                expression = f'fetch({json.dumps(url)}, {json.dumps(init)}).then(r => r.text()).catch(e => e.name)'
-                result = client.evaluate(page, expression, timeout=5)
-                if result != ('fixture' if fetch_succeeds else 'TypeError'):
-                    raise ValueError(f'{path}: unexpected Fetch result {result}, requests {routed}')
+        if browser is None:
+            print(address, flush=True)
+            if input() != 'done':
+                raise ValueError('the candidate did not complete the CORS cases')
+        else:
+            with browser_session(browser, root / 'profile', root / 'disk', address) as client:
+                page = client.page()
+                client.send('Page.enable', session=page, timeout=5)
+                client.send('Page.navigate', {'url': ORIGIN + '/'}, session=page, timeout=5)
+                client.wait_event('Page.loadEventFired', session=page, timeout=5)
+                cases = [
+                    ('simple-omit', {'credentials': 'omit'}, True),
+                    ('simple-include', {'credentials': 'include'}, False),
+                    ('allow', {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}}, True),
+                    ('deny', {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}}, False),
+                    ('authorization', {'method': 'PATCH', 'headers': {'Authorization': 'Bearer fixture'}}, True),
+                ]
+                for path, init, fetch_succeeds in cases:
+                    url = f'http://frame.test/cors/{path}'
+                    expression = f'fetch({json.dumps(url)}, {json.dumps(init)}).then(r => r.text()).catch(e => e.name)'
+                    result = client.evaluate(page, expression, timeout=5)
+                    if result != ('fixture' if fetch_succeeds else 'TypeError'):
+                        raise ValueError(f'{path}: unexpected Fetch result {result}, requests {routed}')
         expected = [
             ('GET', '/cors/simple-omit', ORIGIN, None, None),
             ('GET', '/cors/simple-include', ORIGIN, None, None),
@@ -96,5 +101,6 @@ def probe(browser: Path, scratch: Path) -> None:
 
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        raise SystemExit('usage: document_cors_frozen.py HYDROGEN_CHROME SCRATCH_DIRECTORY')
-    probe(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True))
+        raise SystemExit('usage: document_cors_frozen.py HYDROGEN_CHROME|--candidate SCRATCH_DIRECTORY')
+    browser = None if sys.argv[1] == '--candidate' else Path(sys.argv[1]).resolve(strict=True)
+    probe(browser, Path(sys.argv[2]).resolve(strict=True))

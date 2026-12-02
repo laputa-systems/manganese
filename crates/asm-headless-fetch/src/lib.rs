@@ -48,6 +48,8 @@ mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
 
 mod navigation;
+mod resource_fetch;
+pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, fetch_cors_resource};
 pub use navigation::{NavigationCompletion, NavigationProfile, NavigationService};
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
@@ -809,7 +811,15 @@ async fn http_navigate(
     }
     let mut info = navigation_request_info(url);
     headers.apply(&mut info);
-    let mut request = PreparedRequest::new(&info).expect("the validated request builds");
+    http_request_through(relay, counter, url, info, headers.cache.as_ref(), deadline, log, cdp, mode).await
+}
+
+async fn http_request_through(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, mut info: RequestInfo,
+    cache: Option<&Rc<document_cache::DocumentCache>>, deadline: Option<Deadline>, log: &NetLog,
+    cdp: &Cdp, mode: content_decoding::BodyMode,
+) -> Result<NetworkResponse, FetchError> {
+    let mut request = PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
     let executor = smol::LocalExecutor::new();
     let retained = RetainedConnections::default();
     let egress = egress(relay, counter, &retained);
@@ -819,7 +829,7 @@ async fn http_navigate(
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
         cdp.document_request(url, &info, &request);
         let _guard = https::CdpRequestGuard(cdp);
-        let pending = match crate::document_cache::lookup(headers.cache.as_ref(), url, &mut info, &mut request, cdp).await {
+        let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,

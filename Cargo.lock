@@ -197,6 +197,7 @@ dependencies = [
  "laputa-smol",
  "manganese-adblock",
  "manganese-url",
+ "net-policy",
  "percent-encoding",
  "profile-cookies",
  "profile-history",
@@ -209,6 +210,7 @@ dependencies = [
  "serde_json_lenient",
  "socks-egress",
  "tls-client",
+ "url",
  "zlib-rs 0.6.8",
 ]
 
