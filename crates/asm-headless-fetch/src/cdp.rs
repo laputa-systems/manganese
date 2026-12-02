@@ -477,7 +477,7 @@ impl Cdp {
             let redirect = self.redirect_response.borrow().as_ref().map(|response| format!(",\"redirectHasExtraInfo\":false,\"redirectResponse\":{response}")).unwrap_or_default();
             (navigation.publish)(&format!(
                 "{{\"method\":\"Network.requestWillBeSent\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"documentURL\":{},\"request\":{{\"url\":{}{fragment},\"method\":{},\"headers\":{}{post_data}}},\"timestamp\":{timestamp},\"wallTime\":{wall_time},\"initiator\":{{\"type\":\"other\"}},\"type\":\"Document\"{redirect}}}}}",
-                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers, b"cookie")
+                string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id), string(url), string(url), string(method), header_object(headers, |name| name.eq_ignore_ascii_case(b"cookie"))
             ));
         }
     }
@@ -594,7 +594,7 @@ impl Cdp {
             } else {
                 navigation.flight.unavailable();
             }
-            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{transfer}{security_state}{security}}}", string(&request.url), string(status_text), header_object(headers, b"set-cookie"), string(mime_type), string(protocol));
+            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{transfer}{security_state}{security}}}", string(&request.url), string(status_text), header_object(headers, http1::response_headers::is_cookie_response_header), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
             else if status != 304 { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
         }
@@ -750,10 +750,10 @@ impl Cdp {
     }
 }
 
-fn header_object(headers: &[(&[u8], &[u8])], excluded: &[u8]) -> String {
+fn header_object(headers: &[(&[u8], &[u8])], excluded: impl Fn(&[u8]) -> bool) -> String {
     let mut fields: Vec<(String, String)> = Vec::new();
     for (name, value) in headers {
-        if name.eq_ignore_ascii_case(excluded) { continue; }
+        if excluded(name) { continue; }
         let name = String::from_utf8_lossy(name).into_owned();
         let value = String::from_utf8_lossy(value);
         if let Some((_, existing)) = fields.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(&name)) {

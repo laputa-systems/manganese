@@ -1056,10 +1056,7 @@ fn has_no_store(headers: &HttpResponseHeaders) -> bool {
 fn filter_transient(headers: &HttpResponseHeaders) -> HttpResponseHeaders {
     // `content-range` survives because Chromium's filter set stores the name
     // with capitals while the lookup lowercases it.
-    const DROPPED: [&[u8]; 12] = [
-        b"set-cookie",
-        b"set-cookie2",
-        b"clear-site-data",
+    const DROPPED: [&[u8]; 9] = [
         b"www-authenticate",
         b"proxy-authenticate",
         b"connection",
@@ -1086,7 +1083,7 @@ fn filter_transient(headers: &HttpResponseHeaders) -> HttpResponseHeaders {
     let kept: Vec<(Vec<u8>, Vec<u8>)> = headers
         .header_lines()
         .into_iter()
-        .filter(|(name, _)| !dropped.iter().any(|drop| drop.eq_ignore_ascii_case(name)))
+        .filter(|(name, _)| !http1::response_headers::is_cookie_response_header(name) && !dropped.iter().any(|drop| drop.eq_ignore_ascii_case(name)))
         .map(|(name, value)| (name.to_vec(), value.to_vec()))
         .collect();
     headers::build(headers.status_line(), &kept)

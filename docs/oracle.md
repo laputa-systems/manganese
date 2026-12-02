@@ -1250,7 +1250,12 @@ To capture the complete native response head, run the Digest comparison with
 the body-pipe handle. The probe matches the ordinal and trace nonce to the
 browser's typed OnReceiveResponse dispatch, then checks the status, headers,
 MIME type, charset and content length. CDP must report the complete origin header
-and return the exact document body for each browser. The services test
+and return the exact document body for each browser. The origin also sends
+`Set-Cookie`, `Set-Cookie2` and `Clear-Site-Data`. Hydrogen strips those
+fields from the serialized HTTP header block, and both browsers omit them
+from `Network.responseReceived`. The candidate's `DocumentResponseMetadata`
+decoder reads the HTTP headers, MIME type, charset and byte counts from the
+native callback. The services test
 `inline_document_response_transfers_its_head_and_live_body_handle` compares the
 candidate's frame to this capture and reads from the transferred pipe.
 

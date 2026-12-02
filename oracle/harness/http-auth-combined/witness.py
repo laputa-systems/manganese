@@ -71,8 +71,10 @@ def exercise(client: Cdp, origins: list[Origin], address_override: str | None = 
                 pass
             response = event['response']
             headers = {name.lower(): value for name, value in response['headers'].items()}
-            if response['status'] != 200 or any(headers.get(name.lower()) != value for name, value in origin.response_headers):
+            if response['status'] != 200 or headers.get('x-document-head') != dict(origin.response_headers)['X-Document-Head']:
                 raise ValueError('document CDP response lost the authenticated origin header')
+            if visible := {'set-cookie', 'set-cookie2', 'clear-site-data'} & headers.keys():
+                raise ValueError(f'document CDP response included filtered headers {sorted(visible)}')
         finish(client, session, network)
         if origin.body:
             receipt = client.send('Network.getResponseBody', {'requestId': network}, session)
@@ -116,7 +118,8 @@ def main() -> None:
         if args.managed:
             cases = [Case('managed-schemes', ('Basic realm="basic"', 'Digest realm="witness", nonce="testnonce", qop="auth", algorithm=MD5'),
                           args.managed, 'witness' if args.managed == 'digest' else 'basic')]
-        response_headers = (('X-Document-Head', 'r' * 8192),) if args.inline_response_head else ()
+        response_headers = (('X-Document-Head', 'r' * 8192), ('sEt-CoOkIe', 'witness=1; Path=/'),
+                            ('Set-Cookie2', 'legacy=2'), ('Clear-Site-Data', '"unknown-witness-type"')) if args.inline_response_head else ()
         for case in cases:
             origin = Origin(case, b'<!--' + os.urandom(4096).hex().encode() + b'-->' if args.managed else b'', response_headers)
             cleanup.callback(origin.server_close)

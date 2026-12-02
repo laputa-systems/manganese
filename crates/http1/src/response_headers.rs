@@ -34,12 +34,26 @@ pub struct HttpResponseHeaders {
     version: HttpVersion,
 }
 
+/// Whether Chromium omits this response field from the headers delivered through Mojo.
+pub fn is_cookie_response_header(name: &[u8]) -> bool {
+    [b"set-cookie".as_slice(), b"set-cookie2", b"clear-site-data"].iter().any(|key| name.eq_ignore_ascii_case(key))
+}
+
 impl HttpResponseHeaders {
     pub fn try_to_create(headers: &[u8]) -> Option<Self> {
         if headers.contains(&0) || headers.len() > i32::MAX as usize {
             return None;
         }
         Some(Self::parse(&http_util::assemble_raw_headers(headers)))
+    }
+
+    /// Reads the NUL-delimited header block from a native HttpResponseHeaders message.
+    pub fn from_mojo(bytes: &[u8]) -> Option<Self> {
+        let lines = bytes.strip_suffix(b"\0\0")?;
+        if lines.is_empty() || lines.contains(&b'\r') || lines.contains(&b'\n') || lines.split(|&byte| byte == 0).any(|line| line.is_empty()) {
+            return None;
+        }
+        Some(Self::parse(bytes))
     }
 
     pub fn from_status_line(line: &[u8]) -> Self {
@@ -177,20 +191,32 @@ impl HttpResponseHeaders {
         (from..self.parsed.len()).find(|&i| !self.parsed[i].is_continuation() && self.name(&self.parsed[i]).eq_ignore_ascii_case(name))
     }
 
+    fn line_ranges(&self) -> impl Iterator<Item = (ParsedHeader, usize)> + '_ {
+        let mut fields = self.parsed.iter().copied().peekable();
+        std::iter::from_fn(move || {
+            let first = fields.next()?;
+            let mut end = first.value_end;
+            while let Some(part) = fields.next_if(|field| field.is_continuation()) { end = part.value_end; }
+            Some((first, end))
+        })
+    }
+
     pub fn header_lines(&self) -> Vec<(&[u8], &[u8])> {
-        let mut lines = Vec::new();
-        let mut i = 0;
-        while i < self.parsed.len() {
-            let first = self.parsed[i];
-            let mut value_end = first.value_end;
-            i += 1;
-            while i < self.parsed.len() && self.parsed[i].is_continuation() {
-                value_end = self.parsed[i].value_end;
-                i += 1;
+        self.line_ranges().map(|(first, end)| (self.name(&first), &self.raw[first.value_begin..end])).collect()
+    }
+
+    /// Encodes the NUL-separated status line and header fields for a native URLResponseHead.
+    pub fn serialize_for_mojo(&self) -> Vec<u8> {
+        let mut bytes = self.status_line().to_vec();
+        bytes.push(0);
+        for (first, end) in self.line_ranges() {
+            if !is_cookie_response_header(self.name(&first)) {
+                bytes.extend_from_slice(&self.raw[first.name_begin..end]);
+                bytes.push(0);
             }
-            lines.push((self.name(&first), &self.raw[first.value_begin..value_end]));
         }
-        lines
+        bytes.push(0);
+        bytes
     }
 
     pub fn enumerate_header<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {

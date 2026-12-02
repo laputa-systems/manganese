@@ -103,6 +103,8 @@ def check_inline_response(frame: bytes, method_trace: Path) -> None:
             or octets(head + 40) != b'text/html' or octets(head + 48) != b'utf-8'):
         raise ValueError('document response metadata differs from the origin')
     raw = octets(headers + 8).split(b'\0')
+    if any(line.partition(b':')[0].lower() in {b'set-cookie', b'set-cookie2', b'clear-site-data'} for line in raw[1:]):
+        raise ValueError('native response head retained cookie-setting headers')
     if raw[0] != b'HTTP/1.0 200 OK' or raw.count(b'X-Document-Head: ' + b'r' * 8192) != 1 or b'Content-Length: 8199' not in raw:
         raise ValueError('inline URLResponseHead lost the origin status or headers')
 

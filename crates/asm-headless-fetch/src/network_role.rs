@@ -5,6 +5,8 @@ mod native_service;
 pub use native_service::context::NetworkContextHeaders;
 #[doc(inline)]
 pub use native_service::document_request::document_get_http_fields;
+#[doc(inline)]
+pub use native_service::document_response::DocumentResponseMetadata;
 
 use std::collections::HashMap;
 use std::cell::RefCell;
