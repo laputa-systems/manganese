@@ -1,3 +1,5 @@
+cargo-features = ["profile-rustflags"]
+
 [workspace]
 resolver = "3"
 members = ["crates/*"]
@@ -11,3 +13,9 @@ rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std
 
 [patch.crates-io]
 rustls = { git = "https://github.com/laputa-systems/rustls", rev = "9ab295979ebb3f653368e8a1d4ae38e54ef161fe" }
+
+[profile.dev.package.asm-headless-fetch]
+rustflags = ["-Zon-broken-pipe=inherit"]
+
+[profile.release.package.asm-headless-fetch]
+rustflags = ["-Zon-broken-pipe=inherit"]

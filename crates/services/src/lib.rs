@@ -3,6 +3,7 @@ use std::mem::size_of;
 use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -10,8 +11,6 @@ use rustix::net::{RecvFlags, recv};
 
 mod bootstrap;
 mod exec_fds;
-
-pub use exec_fds::close_inherited_fds_except_stdio;
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -164,6 +163,7 @@ pub struct NetworkProcess {
 
 impl NetworkProcess {
     /// Start a role with its private socket installed as standard input.
+    /// Only standard input, output and error survive exec.
     pub fn spawn(command: Command) -> io::Result<Self> {
         let (parent, child_socket) = UnixStream::pair()?;
         Self::spawn_on_channel(command, parent, child_socket)
@@ -186,6 +186,9 @@ impl NetworkProcess {
     fn spawn_on_channel(mut command: Command, parent: UnixStream, child_socket: UnixStream) -> io::Result<Self> {
         let control = parent.try_clone()?;
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
+        // SAFETY: the callback uses a stack buffer and only prepares
+        // descriptor flags with async-signal-safe operations in the fork child.
+        unsafe { command.pre_exec(exec_fds::mark_inherited_descriptors_close_on_exec) };
         let child = command.spawn()?;
         Ok(Self { channel: Channel(parent), guard: ProcessGuard { control, child: Some(child) } })
     }

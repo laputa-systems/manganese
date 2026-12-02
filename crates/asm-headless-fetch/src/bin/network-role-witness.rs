@@ -11,15 +11,12 @@ use asm_headless_fetch::network_role::{self, NetworkRole};
 use tls_client::{BrowserTls, CertificatePolicy, TrustEntry, TrustKind};
 
 fn main() -> io::Result<()> {
+    network_role::install_broken_pipe_policy()?;
     let mut args = std::env::args().skip(1);
     let mode = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing witness mode"))?;
     let address = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing relay address or request frame"))?;
     if mode == "--inspect-h2-request" && args.next().is_none() { return inspect_h2_request(&address); }
     let relay = address.parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    if matches!(mode.as_str(), "--network-role" | "--network-role-rsa") {
-        // SAFETY: this fresh role has one thread and only stdio has been claimed.
-        unsafe { services::close_inherited_fds_except_stdio()? };
-    }
     match mode.as_str() {
         "--network-role" => match args.next().as_deref() {
             None => network_role::serve(relay, fixture_tls()),

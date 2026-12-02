@@ -22,6 +22,22 @@ use http1::request_url::RequestUrl;
 use crate::resource_fetch::{HeadAction, HeadDecision, ResourcePoolKey};
 use crate::network_trace::{Stamp, WorkerPhase};
 
+/// Make closed pipes report I/O errors in this assembly executable.
+///
+/// Call at process entry before launching a worker or starting runtime threads.
+///
+/// # Errors
+/// Returns an I/O error if Linux rejects the process's SIGPIPE disposition.
+pub fn install_broken_pipe_policy() -> io::Result<()> {
+    // SAFETY: an all-zero sigaction has valid null pointers, masks and flags.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_IGN;
+    // SAFETY: the action is initialized and the kernel is given no output pointer.
+    let result = unsafe { libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) };
+    if result == -1 { return Err(io::Error::last_os_error()); }
+    Ok(())
+}
+
 pub(crate) const BODY_FRAME: usize = 64 * 1024;
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;

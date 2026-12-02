@@ -60,6 +60,12 @@ fn detects_early_exit_and_unsuccessful_process() {
 }
 
 #[test]
+fn child_descriptor_setup_preserves_exec_errors() {
+    let error = NetworkProcess::spawn(Command::new("/dev/null")).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+}
+
+#[test]
 fn rejects_malformed_and_truncated_frames() {
     for mode in ["oversize", "truncated"] {
         let mut process = NetworkProcess::spawn(worker(mode)).unwrap();

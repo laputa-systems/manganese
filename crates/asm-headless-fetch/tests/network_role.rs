@@ -153,6 +153,8 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
     assert_eq!(field(&child_status, "NoNewPrivs:").as_deref(), Some("1"));
     assert_eq!(field(&child_status, "Seccomp:").as_deref(), Some("2"));
     assert_eq!(field(&child_status, "Threads:").as_deref(), Some("1"));
+    let ignored = u64::from_str_radix(&field(&child_status, "SigIgn:").unwrap(), 16).unwrap();
+    assert_ne!(ignored & (1_u64 << (libc::SIGPIPE - 1)), 0);
     let count = |status: &str| field(status, "Seccomp_filters:").unwrap().parse::<u32>().unwrap();
     assert_eq!(count(&child_status), count(&parent_before) + 1);
     let mut epoll_count = 0;
