@@ -150,7 +150,9 @@ fn process_backed_disk_cache_reopens_and_clears_across_restarts() {
 fn disk_cache_reopens_encoded_documents_in_both_transports() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
-        run_disk_cache_probe(browser.as_deref().map(Path::new), transport, DiskCacheProbe::Gzip);
+        for fixture in [DiskCacheProbe::Gzip, DiskCacheProbe::Stacked] {
+            run_disk_cache_probe(browser.as_deref().map(Path::new), transport, fixture);
+        }
     }
 }
 
@@ -158,7 +160,9 @@ fn disk_cache_reopens_encoded_documents_in_both_transports() {
 fn disk_cache_reopens_cookie_vary_documents_in_both_transports() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
-        run_disk_cache_probe(browser.as_deref().map(Path::new), transport, DiskCacheProbe::CookieVary);
+        for fixture in [DiskCacheProbe::CookieVary, DiskCacheProbe::LegacyVary] {
+            run_disk_cache_probe(browser.as_deref().map(Path::new), transport, fixture);
+        }
     }
 }
 
@@ -185,7 +189,7 @@ fn disk_cache_recovers_truncated_documents_in_both_transports() {
 }
 
 #[derive(Clone, Copy)]
-enum DiskCacheProbe { Plain, Gzip, CookieVary, Sparse, Truncated { changed_etag: bool, candidate_first: bool } }
+enum DiskCacheProbe { Plain, Gzip, Stacked, CookieVary, LegacyVary, Sparse, Truncated { changed_etag: bool, candidate_first: bool } }
 
 #[derive(Clone, Copy)]
 enum CacheProbeTransport { Local, Process }
@@ -241,15 +245,16 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
     let mode = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
     let reference = if browser.is_some() { "frozen" } else { "internal" };
     let variant = match fixture {
-        DiskCacheProbe::Plain => "plain", DiskCacheProbe::Gzip => "gzip", DiskCacheProbe::CookieVary => "cookie-vary", DiskCacheProbe::Sparse => "sparse",
+        DiskCacheProbe::Plain => "plain", DiskCacheProbe::Gzip => "gzip", DiskCacheProbe::Stacked => "stacked",
+        DiskCacheProbe::CookieVary => "cookie-vary", DiskCacheProbe::LegacyVary => "legacy-vary", DiskCacheProbe::Sparse => "sparse",
         DiskCacheProbe::Truncated { .. } => "truncated",
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("disk-cache-restart-{}-{mode}-{reference}-{variant}", std::process::id()));
     std::fs::create_dir_all(root.join("profile/Default")).unwrap();
     let script = match fixture {
-        DiskCacheProbe::Plain | DiskCacheProbe::Gzip => "devtools-endpoint/document_cache_restart.py",
-        DiskCacheProbe::CookieVary => "http-cache-vary/witness.py",
+        DiskCacheProbe::Plain | DiskCacheProbe::Gzip | DiskCacheProbe::Stacked => "devtools-endpoint/document_cache_restart.py",
+        DiskCacheProbe::CookieVary | DiskCacheProbe::LegacyVary => "http-cache-vary/witness.py",
         DiskCacheProbe::Sparse => "http-cache-range/witness.py",
         DiskCacheProbe::Truncated { .. } => "http-cache-truncated/witness.py",
     };
@@ -258,6 +263,8 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
     process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
     if matches!(fixture, DiskCacheProbe::Gzip) { process.arg("--gzip"); }
+    if matches!(fixture, DiskCacheProbe::Stacked) { process.arg("--stacked"); }
+    if matches!(fixture, DiskCacheProbe::LegacyVary) { process.arg("--legacy-md5"); }
     if matches!(fixture, DiskCacheProbe::Sparse) && browser.is_some() { process.arg("--mixed"); }
     if let DiskCacheProbe::Truncated { changed_etag, candidate_first } = fixture {
         if browser.is_some() { process.arg("--mixed"); }

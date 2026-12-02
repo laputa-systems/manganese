@@ -357,12 +357,16 @@ Both Manganese transports run the same witness. The network process sends the en
 stream in frames of at most 64 KiB for eligible disk-backed documents. Cache readback
 and retention count the encoded and decoded bytes against the same entry budget. The
 bounded decoder also covers single deflate, Brotli and Zstandard codings in unit tests.
+The stacked witness applies gzip followed by deflate. Both transports preserve the
+complete encoded stream through restart and 304 revalidation and deliver the same
+decoded bytes as Hydrogen.
 For `Vary`, the cache uses the frozen browser's SHA-256 digest of the selected
 request field values, in response order. The persisted entry contains the digest
 and the response's field names. An absent field hashes as an empty value, and `*`
 never matches. The native cookie witness checks a disk hit after restart, an origin
 request after the cookie changes, and a second disk hit on the replacement in the
-other browser. Both Manganese transports pass.
+other browser. Both Manganese transports pass with current SHA-256 metadata and an
+entry seeded with the tagged legacy MD5 layout. Replacement entries use SHA-256.
 [Chromium Vary metadata](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_vary_data.cc)
 Run it with the extracted `hydrogen-r2-amd64` `chrome` executable:
 
@@ -373,8 +377,7 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
 ```
 
 The restart witness launches Hydrogen with `--no-sandbox` on the native host. The production
-guest and profile recovery under abrupt shutdown still need coverage. Complete entries
-still need legacy MD5 Vary metadata and stacked content-coding support.
+guest and profile recovery under abrupt shutdown still need coverage.
 
 The HTTPS restart witness runs the pinned browser with a private trust root in a disposable
 container. Both writer orders reuse the same profile and cache. The first load verifies the

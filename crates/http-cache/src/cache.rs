@@ -792,21 +792,21 @@ impl Cached {
 
     pub fn headers(&self) -> &HttpResponseHeaders { &self.headers }
 
-    pub(crate) fn chromium_parts(&self) -> Option<(&HttpResponseHeaders, i64, i64, Option<[u8; 32]>)> {
+    pub(crate) fn chromium_parts(&self) -> Option<(&HttpResponseHeaders, i64, i64, Option<VaryDigest>)> {
         if !matches!(self.headers.response_code(), 200 | 206) || self.has_vary() != self.vary.is_some() { return None; }
         let digest = self.vary.as_ref().map(|vary| match vary {
-            Vary::Star => [0; 32],
-            Vary::Fields(fields) => vary_sha256(fields.iter().map(|(_, value)| value.as_slice())),
-            Vary::ChromiumSha256(digest) => *digest,
+            Vary::Star => VaryDigest::Sha256([0; 32]),
+            Vary::Fields(fields) => VaryDigest::Sha256(vary_sha256(fields.iter().map(|(_, value)| value.as_slice()))),
+            Vary::Persisted(digest) => *digest,
         });
         Some((&self.headers, self.request_time, self.response_time, digest))
     }
 
-    pub(crate) fn from_chromium(headers: &HttpResponseHeaders, request_time: i64, response_time: i64, digest: Option<[u8; 32]>) -> Option<Self> {
+    pub(crate) fn from_chromium(headers: &HttpResponseHeaders, request_time: i64, response_time: i64, digest: Option<VaryDigest>) -> Option<Self> {
         let has_vary = headers.enumerate_header(b"vary").next().is_some();
         if !matches!(headers.response_code(), 200 | 206) || has_no_store(headers) || has_vary != digest.is_some() { return None; }
         let vary = digest.map(|digest| {
-            if headers.has_header_value(b"vary", b"*") { Vary::Star } else { Vary::ChromiumSha256(digest) }
+            if headers.has_header_value(b"vary", b"*") { Vary::Star } else { Vary::Persisted(digest) }
         });
         let cached = Self { headers: filter_transient(headers), request_time, response_time, vary };
         (cached.has_vary() == digest.is_some()).then_some(cached)
@@ -820,9 +820,12 @@ impl Cached {
             None => true,
             Some(Vary::Star) => false,
             Some(Vary::Fields(fields)) => fields.iter().all(|(name, value)| field(name).unwrap_or_default() == value.as_slice()),
-            Some(Vary::ChromiumSha256(digest)) => {
+            Some(Vary::Persisted(digest)) => {
                 let values = self.headers.enumerate_header(b"vary").map(|name| field(name).unwrap_or_default());
-                vary_sha256(values) == *digest
+                match digest {
+                    VaryDigest::Sha256(expected) => vary_sha256(values) == *expected,
+                    VaryDigest::Md5(expected) => vary_md5(values) == *expected,
+                }
             }
         }
     }
@@ -834,7 +837,13 @@ impl Cached {
 enum Vary {
     Star,
     Fields(Vec<(Vec<u8>, Vec<u8>)>),
-    ChromiumSha256([u8; 32]),
+    Persisted(VaryDigest),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VaryDigest {
+    Sha256([u8; 32]),
+    Md5([u8; 16]),
 }
 
 enum Body {
@@ -1015,12 +1024,23 @@ fn vary_of<'a>(headers: &HttpResponseHeaders, field: impl Fn(&[u8]) -> Option<&'
 
 fn vary_sha256<'a>(values: impl Iterator<Item = &'a [u8]>) -> [u8; 32] {
     let mut hash = Sha256::new();
-    for value in values {
-        hash.update(value);
-        hash.update(b"\n");
-    }
+    update_vary_hash(values, |bytes| hash.update(bytes));
     let HashOutput::Sha256(digest) = hash.finish() else { unreachable!("SHA-256 yields a SHA-256 digest"); };
     digest
+}
+
+fn vary_md5<'a>(values: impl Iterator<Item = &'a [u8]>) -> [u8; 16] {
+    use md5::Digest;
+    let mut hash = md5::Md5::new();
+    update_vary_hash(values, |bytes| hash.update(bytes));
+    hash.finalize().into()
+}
+
+fn update_vary_hash<'a>(values: impl Iterator<Item = &'a [u8]>, mut update: impl FnMut(&[u8])) {
+    for value in values {
+        update(value);
+        update(b"\n");
+    }
 }
 
 fn body_is_too_large(backend: &dyn Backend, body_length: usize) -> bool {
@@ -1122,8 +1142,12 @@ fn serialize(cached: &Cached) -> Vec<u8> {
                 out.extend_from_slice(value);
             }
         }
-        Some(Vary::ChromiumSha256(digest)) => {
+        Some(Vary::Persisted(VaryDigest::Sha256(digest))) => {
             out.push(3);
+            out.extend_from_slice(digest);
+        }
+        Some(Vary::Persisted(VaryDigest::Md5(digest))) => {
+            out.push(4);
             out.extend_from_slice(digest);
         }
     }
@@ -1163,7 +1187,8 @@ fn deserialize(data: &[u8]) -> Option<Cached> {
             }
             Some(Vary::Fields(fields))
         }
-        3 => Some(Vary::ChromiumSha256(reader.bytes(32)?.try_into().ok()?)),
+        3 => Some(Vary::Persisted(VaryDigest::Sha256(reader.bytes(32)?.try_into().ok()?))),
+        4 => Some(Vary::Persisted(VaryDigest::Md5(reader.bytes(16)?.try_into().ok()?))),
         _ => return None,
     };
     Some(Cached { headers: headers::build(&status, &lines), request_time, response_time, vary })

@@ -15,7 +15,7 @@ use smol::io::{AsyncReadExt, AsyncWriteExt};
 use tls_client::BrowserTls;
 
 use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
-use crate::document_cache::{MAX_ENTRY_BYTES, disk_coding};
+use crate::document_cache::MAX_ENTRY_BYTES;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use crate::resource_fetch::{HeadAction, HeadDecision, ResourcePoolKey};
@@ -245,7 +245,7 @@ impl InboundResponse {
                 let encoded_body = self.cache_body.take().filter(|body| !body.is_empty());
                 if encoded_body.is_some() {
                     let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
-                    if disk_coding(&fields).is_none() { return Err(protocol("encoded cache data has no supported content coding")); }
+                    if crate::content_decoding::codings(&fields).is_empty() { return Err(protocol("encoded cache data has no supported content coding")); }
                 }
                 Ok(Progress::Complete(Ok(ProcessResponse { response, encoded_length, encoded_body })))
             }

@@ -9,7 +9,7 @@ use http1::response_headers::HttpResponseHeaders;
 use net_policy::http_auth::BasicCredentials;
 
 use crate::content_decoding::{self, BodyMode};
-use crate::document_cache::{MAX_ENTRY_BYTES, Validated, disk_coding};
+use crate::document_cache::{MAX_ENTRY_BYTES, Validated};
 use crate::http_auth::{Challenge, CredentialCache, Identity};
 use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
@@ -256,7 +256,7 @@ impl Cdp {
     pub(crate) async fn decode_body(&self, mode: BodyMode, status: i32, fields: &[(&[u8], &[u8])], body: Vec<u8>) -> Result<Vec<u8>, ()> {
         let mode = self.decoding_mode(mode);
         let encoded = (matches!(*self.cache_body_capture.borrow(), CacheBodyCapture::Capture) && mode == BodyMode::Document && status == 200
-            && !body.is_empty() && body.len() <= MAX_ENTRY_BYTES && disk_coding(fields).is_some()).then(|| body.clone());
+            && !body.is_empty() && body.len() <= MAX_ENTRY_BYTES && !content_decoding::codings(fields).is_empty()).then(|| body.clone());
         let body = content_decoding::decode(mode, status, fields, body).await?;
         if let Some(encoded) = encoded && encoded.len().saturating_add(body.len()) <= MAX_ENTRY_BYTES {
             self.cache_body_capture.replace(CacheBodyCapture::Received(encoded));

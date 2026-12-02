@@ -12,7 +12,7 @@ use http_cache::cache::Cached;
 use http_cache::chromium_metadata::{self, HttpsConnection, HttpsProtocol};
 use http_cache::simple::SimpleCache;
 
-use crate::content_decoding::{self, Coding};
+use crate::content_decoding;
 use crate::{Cdp, FetchError, NetworkResponse};
 
 mod sparse;
@@ -48,13 +48,6 @@ const ENTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 pub(crate) const MAX_ENTRY_BYTES: usize = MAX_CACHE_BYTES / 8;
-
-pub(crate) fn disk_coding(fields: &[(&[u8], &[u8])]) -> Option<Coding> {
-    match content_decoding::codings(fields).as_slice() {
-        [coding] => Some(*coding),
-        _ => None,
-    }
-}
 
 pub(crate) fn now() -> i64 {
     i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).expect("the clock follows the Unix epoch").as_micros())
@@ -138,10 +131,10 @@ impl Document {
         let fields = headers.header_lines();
         if crate::download::is_download(200, &fields, &info.mime_type) { return None; }
         let (body, encoded) = if headers.has_header(b"content-encoding") {
-            let coding = disk_coding(&fields)?;
-            if streams.body.is_empty() { return None; }
+            let codings = content_decoding::codings(&fields);
+            if codings.is_empty() || streams.body.is_empty() { return None; }
             let limit = MAX_ENTRY_BYTES.checked_sub(key.len() + streams.metadata.len() + streams.body.len())?;
-            let body = content_decoding::decode_codings(&[coding], streams.body.clone(), limit).await.ok()?;
+            let body = content_decoding::decode_codings(&codings, streams.body.clone(), limit).await.ok()?;
             (body, Some(Rc::new(streams.body)))
         } else {
             (streams.body, None)
@@ -166,7 +159,7 @@ impl Document {
         let mime = crate::cdp::media_type(&merged.normalized_header(b"content-type").unwrap_or_default());
         cdp.publish_response_head(merged.response_code(), &mime, &self.head.info.protocol, false, &self.head.info.status_text, &lines);
         let encoded = self.encoded.as_ref().filter(|_| {
-            disk_coding(&lines) == disk_coding(&self.head.policy.headers().header_lines())
+            content_decoding::codings(&lines) == content_decoding::codings(&self.head.policy.headers().header_lines())
         }).cloned();
         Validated { response: NetworkResponse { status: merged.response_code(), headers, body: self.body.clone() }, encoded }
     }

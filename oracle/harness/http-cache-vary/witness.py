@@ -4,13 +4,49 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+import hashlib
 from pathlib import Path
+import struct
 import sys
 from threading import Thread
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'devtools-endpoint'))
 from document_cache_restart import Cdp, browser_session, check, fixture
 from witness_signals import run_interruptible
+
+
+def use_tagged_md5(disk: Path) -> None:
+    for path in disk.rglob('*_0'):
+        data = path.read_bytes()
+        key_length = struct.unpack_from('<I', data, 12)[0]
+        if data[24:24 + key_length].endswith(b'http://forms.test/vary'):
+            break
+    else:
+        raise ValueError('the first browser did not write the Vary entry')
+    footer = len(data) - 24
+    entry_flags, _, metadata_size = struct.unpack_from('<III', data, footer + 8)
+    if entry_flags != 3:
+        raise ValueError('expected a cache entry with a metadata checksum and key hash')
+    end = footer - 32
+    start = end - metadata_size
+    metadata = data[start:end]
+    flags, extra = struct.unpack_from('<II', metadata, 4)
+    if flags & 0x80000800 != 0x80000800 or extra & 4 == 0:
+        raise ValueError('expected Vary metadata and the original response time')
+    header_length = struct.unpack_from('<I', metadata, 36)[0]
+    digest_at = 40 + (header_length + 3) // 4 * 4
+    value = b'representation=a\n'
+    sha256_field = struct.pack('<I', 1) + hashlib.sha256(value).digest()
+    if metadata[digest_at:digest_at + len(sha256_field)] != sha256_field:
+        raise ValueError('the persisted SHA-256 does not select the expected cookie')
+    md5_field = struct.pack('<I', 0) + hashlib.md5(value, usedforsecurity=False).digest()
+    updated = bytearray(metadata[:digest_at] + md5_field + metadata[digest_at + len(sha256_field):])
+    struct.pack_into('<I', updated, 0, len(updated) - 4)
+    new_footer = bytearray(data[footer:])
+    struct.pack_into('<II', new_footer, 12, zlib.crc32(updated), len(updated))
+    path.write_bytes(data[:start] + updated + data[end:footer] + new_footer)
+    (path.parent / 'index-dir/the-real-index').unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -18,6 +54,7 @@ def main() -> None:
     parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
     parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
     parser.add_argument('--all-frozen', action='store_true', help='use frozen Chromium for every session')
+    parser.add_argument('--legacy-md5', action='store_true', help='load the first entry with a tagged legacy MD5 digest')
     args = parser.parse_args()
     if args.all_frozen and args.frozen_browser is None:
         parser.error('--all-frozen requires --frozen-browser')
@@ -78,6 +115,8 @@ def main() -> None:
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             visit(client, 'vary/choose/a', False, 'chosen', first[:1])
             visit(client, 'vary', False, 'body:representation=a', first)
+        if args.legacy_md5:
+            use_tagged_md5(disk)
         with browser_session(args.frozen_browser if args.all_frozen else None, profile, disk, relay) as client:
             visit(client, 'vary', True, 'body:representation=a', first)
             visit(client, 'vary/choose/b', False, 'chosen', second[:-1])

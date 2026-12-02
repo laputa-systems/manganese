@@ -1,4 +1,4 @@
-use crate::cache::Cached;
+use crate::cache::{Cached, VaryDigest};
 use crate::headers;
 use http1::request_url::Scheme;
 use http1::response_headers::{HttpResponseHeaders, HttpVersion};
@@ -20,6 +20,7 @@ const KEY_EXCHANGE_GROUP: u32 = 1 << 22;
 const PKP_BYPASSED: u32 = 1 << 23;
 const PEER_SIGNATURE_ALGORITHM: u32 = 1 << 25;
 const SHA256_VARY_TYPE: u32 = 1;
+const MD5_VARY_TYPE: u32 = 0;
 const TLS_REQUIRED: u32 = CERTIFICATE | CERTIFICATE_STATUS | TLS_CONNECTION_STATUS;
 const TLS_SUPPORTED: u32 = TLS_REQUIRED | WAS_SPDY | WAS_ALPN | ALPN_PROTOCOL | KEY_EXCHANGE_GROUP
     | PKP_BYPASSED | PEER_SIGNATURE_ALGORITHM;
@@ -122,8 +123,12 @@ fn encode_entry(cached: &Cached, https: Option<(HttpsConnection, &[Vec<u8>])>, b
         payload.extend_from_slice(&((ssl_version << 20) | u32::from(connection.cipher_suite)).to_le_bytes());
     }
     if let Some(digest) = vary {
-        payload.extend_from_slice(&SHA256_VARY_TYPE.to_le_bytes());
-        payload.extend_from_slice(&digest);
+        let (kind, bytes) = match &digest {
+            VaryDigest::Sha256(bytes) => (SHA256_VARY_TYPE, bytes.as_slice()),
+            VaryDigest::Md5(bytes) => (MD5_VARY_TYPE, bytes.as_slice()),
+        };
+        payload.extend_from_slice(&kind.to_le_bytes());
+        payload.extend_from_slice(bytes);
     }
     write_string(&mut payload, b"")?;
     payload.extend_from_slice(&0u32.to_le_bytes());
@@ -148,7 +153,7 @@ fn write_string(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Decodes a complete plain HTTP GET's metadata, including SHA-256 Vary data.
+/// Decodes a complete plain HTTP GET's metadata, including its Vary digest.
 /// The caller must establish the request scheme and body completeness.
 pub fn decode(data: &[u8]) -> Option<Cached> {
     let (policy, _) = decode_entry(data, Scheme::Http, StoredBody::Complete)?;
@@ -204,8 +209,11 @@ fn decode_entry(data: &[u8], scheme: Scheme, body: StoredBody) -> Option<(Cached
     let headers = HttpResponseHeaders::try_to_create(&wire)?;
     let tls = if https { Some(all.stored_tls()?) } else { None };
     let vary = if flags & VARY_DATA != 0 {
-        if all.u32()? != SHA256_VARY_TYPE { return None; }
-        Some(all.bytes(32)?.try_into().ok()?)
+        Some(match all.u32()? {
+            SHA256_VARY_TYPE => VaryDigest::Sha256(all.bytes(32)?.try_into().ok()?),
+            MD5_VARY_TYPE => VaryDigest::Md5(all.bytes(16)?.try_into().ok()?),
+            _ => return None,
+        })
     } else { None };
     all.string()?;
     if all.u32()? > u16::MAX.into() { return None; }

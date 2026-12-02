@@ -104,6 +104,7 @@ pub(crate) async fn decode_codings(codings: &[Coding], mut body: Vec<u8>, limit:
             Coding::Brotli => Box::pin(decode_brotli(&body, limit)).await?,
             Coding::Zstd => Box::pin(decode_zstd(&body, limit)).await?,
         };
+        if limit != usize::MAX { smol::future::yield_now().await; }
     }
     Ok(body)
 }

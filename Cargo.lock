@@ -1254,6 +1254,7 @@ dependencies = [
  "crc32fast",
  "graviola",
  "http1",
+ "md-5",
  "rustix",
  "sha1",
 ]
