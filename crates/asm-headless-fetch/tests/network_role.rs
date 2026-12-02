@@ -186,12 +186,24 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
     assert_ne!(ignored & (1_u64 << (libc::SIGPIPE - 1)), 0);
     let count = |status: &str| field(status, "Seccomp_filters:").unwrap().parse::<u32>().unwrap();
     assert_eq!(count(&child_status), count(&parent_before) + 1);
+    let child_maps = std::fs::read_to_string(child.join("maps")).unwrap();
+    let mut links = child_maps.lines().filter(|line| line.ends_with("/memfd:shared-memory-region (deleted)"));
+    let fields: Vec<_> = links.next().expect("live network node-link mapping").split_whitespace().collect();
+    assert!(links.next().is_none());
+    let (start, end) = fields[0].split_once('-').unwrap();
+    assert_eq!(usize::from_str_radix(end, 16).unwrap() - usize::from_str_radix(start, 16).unwrap(), 128 * 1024);
+    assert_eq!(fields[1], "rw-s");
+    let parent_has_link = || std::fs::read_to_string("/proc/self/maps").unwrap().lines().any(|line| {
+        line.ends_with("/memfd:shared-memory-region (deleted)") && line.split_whitespace().skip(1).take(4).eq(fields[1..5].iter().copied())
+    });
+    assert!(parent_has_link());
     let mut epoll_count = 0;
     for fd in std::fs::read_dir(child.join("fd")).unwrap() {
         let fd = fd.unwrap();
         let target = std::fs::read_link(fd.path()).unwrap();
         assert_ne!(target, Path::new("anon_inode:[timerfd]"));
         assert_ne!(target, Path::new("/memfd:manganese-bootstrap (deleted)"));
+        assert_ne!(target, Path::new("/memfd:shared-memory-region (deleted)"));
         if target == Path::new("anon_inode:[eventpoll]") {
             let info = std::fs::read_to_string(child.join("fdinfo").join(fd.file_name())).unwrap();
             let flags = u32::from_str_radix(&field(&info, "flags:").unwrap(), 8).unwrap();
@@ -204,6 +216,7 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
     assert_eq!(field(&parent_before, "NoNewPrivs:"), field(&parent_after, "NoNewPrivs:"));
     assert_eq!(count(&parent_before), count(&parent_after));
     assert!(worker.close().unwrap().success());
+    assert!(!parent_has_link());
     relay.stop_and_join();
 }
 

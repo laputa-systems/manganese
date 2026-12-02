@@ -14,9 +14,7 @@ const INITIAL_PORTALS: u32 = 8;
 
 fn encode(ticks_us: i64) -> [u8; GREETING_BYTES] {
     let mut data = [0; GREETING_BYTES];
-    data[..2].copy_from_slice(&CHANNEL_HEADER.to_le_bytes());
-    data[4..8].copy_from_slice(&(GREETING_BYTES as u32).to_le_bytes());
-    data[8..16].copy_from_slice(&ticks_us.to_le_bytes());
+    write_channel_header(&mut data, ticks_us, 0);
     let node = &mut data[usize::from(CHANNEL_HEADER)..];
     node[0] = NODE_HEADER;
     node[2] = CONNECT_FROM_NON_BROKER;
@@ -30,9 +28,21 @@ fn encode(ticks_us: i64) -> [u8; GREETING_BYTES] {
     data
 }
 
-pub(super) fn send(mut stream: &UnixStream) -> io::Result<()> {
+pub(super) fn write_channel_header(frame: &mut [u8], ticks_us: i64, handles: u16) {
+    let length = u32::try_from(frame.len()).expect("bounded ipcz greeting");
+    frame[..2].copy_from_slice(&CHANNEL_HEADER.to_le_bytes());
+    frame[2..4].copy_from_slice(&handles.to_le_bytes());
+    frame[4..8].copy_from_slice(&length.to_le_bytes());
+    frame[8..16].copy_from_slice(&ticks_us.to_le_bytes());
+}
+
+pub(super) fn ticks_us() -> i64 {
     let time = clock_gettime(ClockId::Monotonic);
-    stream.write_all(&encode(time.tv_sec * 1_000_000 + time.tv_nsec / 1_000))
+    time.tv_sec * 1_000_000 + time.tv_nsec / 1_000
+}
+
+pub(super) fn send(mut stream: &UnixStream) -> io::Result<()> {
+    stream.write_all(&encode(ticks_us()))
 }
 
 pub(super) fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<()> {

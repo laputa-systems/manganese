@@ -1124,10 +1124,24 @@ seconds. A startup failure drops the process guard and reaps the child.
 The services test compares the output with the captured reply after replacing
 only the monotonic timestamp and verifies that the next frame remains queued.
 
-In the other direction, the candidate sends a one-byte marker and a read-only
-trust-anchor descriptor. The frozen invitation's writable buffer carries
-node-link state. Broker invitation handling, shared node-link memory, and
-routing over the initial portals remain open. Subsequent candidate requests
+The browser queues its 184-byte broker invitation and writable node-link
+descriptor before the separate trust-anchor record. One broker name persists
+across launches in the browser process. Each link gets a new receiver name
+and shared-buffer GUID. The wire comparison allows these identifiers and the
+monotonic timestamp to vary. The network child accepts the captured profile
+and checks the descriptor count, access mode, regular-file type and size.
+
+The browser initializes the primary buffer with the first allocatable
+buffer ID (1), the first dynamic sublink ID (12), the reserved initial
+router states and six block allocator free lists. Both processes retain
+writable shared mappings after closing the file descriptors. The services
+tests walk each free list and observe a counter update through both mappings.
+The network-role witness checks the same mapping remains in both processes
+after a real request and disappears from the browser on worker close.
+[Chromium primary-buffer initialization](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/node_link_memory.cc#208)
+and [block allocator layout](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/block_allocator.h#82).
+
+Initial portal ownership and parcel routing remain open. Candidate requests
 still use the existing service framing.
 
 #### Network-role ABI diagnostic
@@ -1211,7 +1225,7 @@ tests passed. The real request trace matched all 100 observed entries in the
 frozen census. To trace the twelve ordinary network-role cases, replace the
 `--exact` argument and test name with
 `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
-With the network SIGSYS handler installed, all 104 entries matched, including worker startup and shutdown.
+With the network SIGSYS handler and shared node-link mapping, all 105 observed entries matched, including worker startup and shutdown.
 Use the same exported variables with `make https-document-service` for the frozen
 navigation comparison.
 

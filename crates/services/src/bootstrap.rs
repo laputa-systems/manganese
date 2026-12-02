@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::ptr;
@@ -9,7 +9,7 @@ use std::ptr;
 use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::{
-    AncillaryDrain, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg,
+    AncillaryDrain, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, send, sendmsg,
 };
 
 use crate::MAX_FRAME_SIZE;
@@ -41,27 +41,70 @@ pub(crate) fn queue(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
 
     let readonly = File::open(format!("/proc/self/fd/{}", memory.as_raw_fd()))?;
     drop(memory);
-    let handles = [readonly.as_fd()];
+    send_descriptor(stream, &[VERSION], readonly.as_fd())
+}
+
+pub(super) fn send_descriptor(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
+    let handles = [fd];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     if !control.push(SendAncillaryMessage::ScmRights(&handles)) {
         return Err(io::Error::other("could not encode bootstrap descriptor"));
     }
     let sent = loop {
-        match sendmsg(stream, &[IoSlice::new(&[VERSION])], &mut control, SendFlags::DONTWAIT | SendFlags::NOSIGNAL) {
+        match sendmsg(stream, &[IoSlice::new(bytes)], &mut control, SendFlags::DONTWAIT | SendFlags::NOSIGNAL) {
             Err(rustix::io::Errno::INTR) => continue,
             result => break result?,
         }
     };
-    if sent != 1 { return Err(io::ErrorKind::WriteZero.into()); }
+    if sent == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+    let mut tail = &bytes[sent..];
+    while !tail.is_empty() {
+        let count = rustix::io::retry_on_intr(|| send(stream, tail, SendFlags::DONTWAIT | SendFlags::NOSIGNAL))?;
+        if count == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+        tail = &tail[count..];
+    }
     Ok(())
 }
 
 pub(crate) fn receive(stream: &UnixStream) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid bootstrap descriptor");
     let mut version = [0];
+    let descriptor = receive_descriptor(stream, &mut version)?;
+    if version != [VERSION] { return Err(invalid()); }
+    let mode = fcntl_getfl(&descriptor)?;
+    if mode.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::PATH) { return Err(invalid()); }
+    let file = File::from(descriptor);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FRAME_SIZE as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = vec![0; metadata.len() as usize];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
+}
+
+pub(super) fn receive_descriptor(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<OwnedFd> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid launch descriptor record");
+    let mut pending = bytes;
+    let mut descriptor = None;
+    while !pending.is_empty() {
+        let (count, handle) = receive_chunk(stream, pending)?;
+        if count == 0 { return Err(invalid()); }
+        match (&descriptor, handle) {
+            (None, Some(fd)) => descriptor = Some(fd),
+            (Some(_), None) => (),
+            _ => return Err(invalid()),
+        }
+        pending = &mut pending[count..];
+    }
+    descriptor.ok_or_else(invalid)
+}
+
+fn receive_chunk(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid launch descriptor record");
     let mut control = ControlSpace { alignment: [], bytes: [0; rustix::cmsg_space!(ScmRights(1))] };
-    let mut iov = libc::iovec { iov_base: version.as_mut_ptr().cast(), iov_len: version.len() };
+    let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
     // SAFETY: all-zero integers and null raw pointers are valid in libc's msghdr.
     let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
     message.msg_iov = &raw mut iov;
@@ -69,7 +112,7 @@ pub(crate) fn receive(stream: &UnixStream) -> io::Result<Vec<u8>> {
     message.msg_control = control.bytes.as_mut_ptr().cast();
     let received = loop {
         message.msg_controllen = control.bytes.len().try_into().expect("control buffer fits msghdr");
-        // SAFETY: iov points to the live version byte and msg_control points
+        // SAFETY: iov points to the live payload buffer and msg_control points
         // to the aligned, writable buffer of the advertised length.
         let received = unsafe {
             libc::recvmsg(stream.as_raw_fd(), &raw mut message, libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT)
@@ -97,21 +140,10 @@ pub(crate) fn receive(stream: &UnixStream) -> io::Result<Vec<u8>> {
             _ => unexpected = true,
         }
     }
-    if received != 1 || version != [VERSION] || message.msg_flags & libc::MSG_CTRUNC != 0 || unexpected {
+    if message.msg_flags & libc::MSG_CTRUNC != 0 || unexpected {
         return Err(invalid());
     }
-    let descriptor = descriptor.ok_or_else(invalid)?;
-
-    let mode = fcntl_getfl(&descriptor)?;
-    if mode.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::PATH) { return Err(invalid()); }
-    let file = File::from(descriptor);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FRAME_SIZE as u64 {
-        return Err(invalid());
-    }
-    let mut bytes = vec![0; metadata.len() as usize];
-    file.read_exact_at(&mut bytes, 0)?;
-    Ok(bytes)
+    Ok((received as usize, descriptor))
 }
 
 #[cfg(test)]

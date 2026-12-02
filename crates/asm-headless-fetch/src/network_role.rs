@@ -380,7 +380,7 @@ impl NetworkRole {
 
     fn from_process(worker: services::NetworkProcess) -> io::Result<Self> {
         let (channel, process) = worker.into_parts();
-        let socket = Socket::new(channel.into_stream())?;
+        let socket = Socket::new(channel)?;
         Ok(Self { socket, process, sequence: 0 })
     }
 
@@ -489,14 +489,16 @@ impl Drop for PendingRequest<'_> {
 #[derive(Debug)]
 pub(crate) struct Socket {
     stream: Async<UnixStream>,
+    _node_link: Option<services::NodeLinkMemory>,
     sending: smol::lock::Mutex<()>,
 }
 
 impl Socket {
-    fn new(stream: UnixStream) -> io::Result<Self> {
+    fn new(channel: services::Channel) -> io::Result<Self> {
+        let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, sending: smol::lock::Mutex::new(()) })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, _node_link: node_link, sending: smol::lock::Mutex::new(()) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -562,7 +564,7 @@ fn serve_with_bootstrap(relay: SocketAddr,
     let sandbox = crate::network_sandbox::install()?;
     smol::initialize_caller_driven_stream_reactor(sandbox.new_epoll()?)?;
     let (channel, tls) = initialize()?;
-    let socket = Rc::new(Socket::new(channel.into_stream())?);
+    let socket = Rc::new(Socket::new(channel)?);
     let executor = Rc::new(smol::LocalExecutor::new());
     let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,
         sessions: crate::https::DocumentSessions::new(&executor) });

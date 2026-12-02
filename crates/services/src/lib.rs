@@ -12,6 +12,9 @@ use rustix::net::{RecvFlags, recv};
 mod bootstrap;
 mod exec_fds;
 mod network_greeting;
+mod node_link;
+
+pub use node_link::NodeLinkMemory;
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -35,17 +38,25 @@ pub fn decode_length(header: [u8; 4]) -> io::Result<usize> {
 
 /// One endpoint of the bounded byte-frame channel.
 #[derive(Debug)]
-pub struct Channel(UnixStream);
+pub struct Channel {
+    stream: UnixStream,
+    node_link: Option<NodeLinkMemory>,
+}
 
 impl Channel {
     /// Take ownership of an already connected Unix socket.
     pub fn from_stream(stream: UnixStream) -> Self {
-        Self(stream)
+        Self { stream, node_link: None }
     }
 
-    /// Transfer the socket to an asynchronous transport.
+    /// Take the raw socket and release any attached node-link mapping.
     pub fn into_stream(self) -> UnixStream {
-        self.0
+        self.stream
+    }
+
+    /// Transfer the socket and keep its node-link mapping alive for asynchronous service use.
+    pub fn into_linked_stream(self) -> (UnixStream, Option<NodeLinkMemory>) {
+        (self.stream, self.node_link)
     }
 
     /// Attach to the socket supplied as standard input by the parent.
@@ -59,7 +70,7 @@ impl Channel {
     pub fn attach_stdin() -> io::Result<Self> {
         let fd = io::stdin().as_fd().try_clone_to_owned()?;
         validate_peer(fd.as_fd())?;
-        Ok(Self(UnixStream::from(fd)))
+        Ok(Self::from_stream(UnixStream::from(fd)))
     }
 
     /// Attach to the inherited socket, send the network greeting, and consume its queued launch payload.
@@ -67,18 +78,20 @@ impl Channel {
     /// # Errors
     ///
     /// Returns an error if the socket is invalid, the bootstrap is absent or
-    /// malformed, or the read-only descriptor cannot provide a bounded snapshot.
+    /// malformed, the writable node-link descriptor cannot be mapped, or the
+    /// read-only payload descriptor cannot provide a bounded snapshot.
     pub fn attach_stdin_with_bootstrap() -> io::Result<(Self, Vec<u8>)> {
-        let channel = Self::attach_stdin()?;
-        network_greeting::send(&channel.0)?;
-        let bytes = bootstrap::receive(&channel.0)?;
+        let mut channel = Self::attach_stdin()?;
+        network_greeting::send(&channel.stream)?;
+        channel.node_link = Some(node_link::accept(&channel.stream)?);
+        let bytes = bootstrap::receive(&channel.stream)?;
         Ok((channel, bytes))
     }
 
     /// Write a frame. A partial I/O failure leaves the channel unusable.
     pub fn send(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.0.write_all(&encode_length(payload.len())?)?;
-        self.0.write_all(payload)
+        self.stream.write_all(&encode_length(payload.len())?)?;
+        self.stream.write_all(payload)
     }
 
     /// Read a frame, or return `None` for EOF between frames.
@@ -86,23 +99,23 @@ impl Channel {
     pub fn receive(&mut self) -> io::Result<Option<Vec<u8>>> {
         let mut header = [0; 4];
         loop {
-            match self.0.read(&mut header[..1]) {
+            match self.stream.read(&mut header[..1]) {
                 Ok(0) => return Ok(None),
                 Ok(_) => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         }
-        self.0.read_exact(&mut header[1..])?;
+        self.stream.read_exact(&mut header[1..])?;
         let size = decode_length(header)?;
         let mut payload = vec![0; size];
-        self.0.read_exact(&mut payload)?;
+        self.stream.read_exact(&mut payload)?;
         Ok(Some(payload))
     }
 
     /// Create a handle that can interrupt I/O on this channel.
     pub fn cancellation(&self) -> io::Result<Cancellation> {
-        Ok(Cancellation(self.0.try_clone()?))
+        Ok(Cancellation(self.stream.try_clone()?))
     }
 }
 
@@ -173,7 +186,7 @@ impl NetworkProcess {
         Self::spawn_on_channel(command, parent, child_socket)
     }
 
-    /// Queue a payload in shared memory and start the role with its socket on stdin.
+    /// Queue the node-link invitation and read-only payload, then start the role with its socket on stdin.
     ///
     /// Wait up to five seconds for the child’s ipcz network greeting. The child
     /// consumes the bootstrap before reading ordinary frames.
@@ -184,9 +197,11 @@ impl NetworkProcess {
     /// transfer or process-launch error.
     pub fn spawn_with_bootstrap(command: Command, payload: &[u8]) -> io::Result<Self> {
         let (parent, child_socket) = UnixStream::pair()?;
+        let link = node_link::offer(&parent)?;
         bootstrap::queue(&parent, payload)?;
-        let worker = Self::spawn_on_channel(command, parent, child_socket)?;
-        network_greeting::receive(&worker.channel.0, std::time::Duration::from_secs(5))?;
+        let mut worker = Self::spawn_on_channel(command, parent, child_socket)?;
+        worker.channel.node_link = Some(link);
+        network_greeting::receive(&worker.channel.stream, std::time::Duration::from_secs(5))?;
         Ok(worker)
     }
 
@@ -212,7 +227,7 @@ impl NetworkProcess {
             });
         }
         let child = command.spawn()?;
-        Ok(Self { channel: Channel(parent), guard: ProcessGuard { control, child: Some(child) } })
+        Ok(Self { channel: Channel::from_stream(parent), guard: ProcessGuard { control, child: Some(child) } })
     }
 
     /// Access the parent endpoint.
