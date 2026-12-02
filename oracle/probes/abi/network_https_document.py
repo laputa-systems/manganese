@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import zlib
 
 from network_mojo_flow import method_names
 from network_document_loader import MojoPayload, document_client, document_client_exchange, document_url
@@ -110,7 +111,7 @@ def capture(root: Path, run_dir: Path, host: str, path: str, location: str | Non
 
 
 def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[bytes], http2: bool,
-              body: bytes, wire_body: bytes, compressed: bool) -> dict:
+              body: bytes, wire_body: bytes, encoding: bytes) -> dict:
     view = MojoPayload(payload)
     def target(at: int) -> int:
         return view.object_at(at)[0]
@@ -135,12 +136,12 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
     headers = [field.split(b':', 1) for field in fields if field]
     lengths = [value.strip() for name, value in headers if name.lower() == b'content-length']
     encodings = [value.strip() for name, value in headers if name.lower() == b'content-encoding']
-    if lengths != [str(len(wire_body)).encode()] or encodings != ([b'gzip'] if compressed else []):
+    if lengths != [str(len(wire_body)).encode()] or encodings != ([encoding] if encoding else []):
         raise ValueError('serialized headers differ from the origin representation')
     length, = struct.unpack_from('<q', payload, head + 56)
     if (octets(head + 104) != alpn or connection != (4 if http2 else 1) or flags & 12 != (12 if http2 else 8)
             or status != (b'HTTP/1.1 200' if http2 else b'HTTP/1.1 200 OK')
-            or length != (-1 if compressed else len(body)) or array(head + 272, 4)[1] != 0):
+            or length != (-1 if encoding else len(body)) or array(head + 272, 4)[1] != 0):
         raise ValueError('connection metadata differs from the negotiated protocol or origin response')
     ssl = target(head + 200)
     if struct.unpack_from('<II', payload, ssl) != (64, 0):
@@ -169,7 +170,9 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/probes/abi/network_https_document.py --http2')
     parser.add_argument('--http2', action='store_true', help='negotiate HTTP/2 instead of HTTP/1.1')
-    parser.add_argument('--gzip', action='store_true', help='send a gzip-encoded document from the origin')
+    compression = parser.add_mutually_exclusive_group()
+    compression.add_argument('--deflate', choices=('zlib', 'raw'), help='send HTTP deflate with or without the zlib wrapper')
+    compression.add_argument('--gzip', action='store_true', help='send a gzip-encoded document from the origin')
     parser.add_argument('--network-witness', type=Path, help='compare the candidate network-role-witness against the same origin')
     parser.add_argument('--redirect', action='store_true', help='capture a frozen HTTP/1.1 redirect callback and browser follow decision')
     args = parser.parse_args()
@@ -185,17 +188,30 @@ def main() -> None:
     path = '/secure?x=' + '1' * 8192
     body = b'<!doctype html><link rel="icon" href="data:,">' + b'z' * 8192
     headers = b'Content-Type: text/html; charset=utf-8\r\nX-Document-Head: ' + b'r' * 8192 + b'\r\n'
-    wire_body = gzip.compress(body, mtime=0) if args.gzip else body
-    if args.gzip:
-        headers += b'Content-Encoding: gzip\r\n'
+    wire_body, encoding = body, b''
+    if args.deflate:
+        encoder = zlib.compressobj(wbits=15 if args.deflate == 'zlib' else -15)
+        if args.deflate == 'raw':
+            # A nonfinal one-byte stored block starts with a valid zlib header (78 01).
+            wire_body = b'\x78\x01\x00\xfe\xff' + body[:1] + encoder.compress(body[1:])
+        else:
+            wire_body = encoder.compress(body)
+        wire_body += encoder.flush()
+        encoding = b'deflate'
+    elif args.gzip:
+        wire_body, encoding = gzip.compress(body, mtime=0), b'gzip'
+    if encoding:
+        headers += b'Content-Encoding: ' + encoding + b'\r\n'
     case.update(path=path, http1_alpn=True, http1_response=http1('200 OK', headers, wire_body))
     if args.http2:
         size = str(len(wire_body)).encode()
         block = (b'\x88\x00\x0econtent-length' + bytes([len(size)]) + size
                  + b'\x00\x0ccontent-type\x09text/html')
-        if args.gzip:
-            block += b'\x00\x10content-encoding\x04gzip'
-        case['h2_response'] = [(1, 4, block.hex()), (0, 1, wire_body.hex())]
+        if encoding:
+            block += b'\x00\x10content-encoding' + bytes([len(encoding)]) + encoding
+        split = 6 if args.deflate == 'raw' else 0
+        frames = [(0, 0, wire_body[i:i + 1].hex()) for i in range(split)]
+        case['h2_response'] = [(1, 4, block.hex()), *frames, (0, 1, wire_body[split:].hex())]
     location = '/after?x=' + 'y' * 8192 if args.redirect else None
     agent = ()
     if location:
@@ -219,7 +235,7 @@ def main() -> None:
         raise ValueError('frozen document did not verify to the configured trust anchor')
     if observation['body'] != {'body': body.decode('ascii'), 'base64Encoded': False}:
         raise ValueError('frozen document body differs from origin bytes')
-    expected = check_tls(payload, response['securityDetails'], peer, verified, args.http2, body, wire_body, args.gzip)
+    expected = check_tls(payload, response['securityDetails'], peer, verified, args.http2, body, wire_body, encoding)
     expected['redirects'] = []
     if location:
         callback = MojoPayload((root / 'receive-redirect.bin').read_bytes())

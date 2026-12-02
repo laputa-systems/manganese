@@ -1408,9 +1408,11 @@ header and compare a 2.2 MB body that wraps the 2 MiB ring. The network-role
 ABI diagnostic below also accepts the native transfer and held-load shutdown.
 Trace `cloned_document_factory_delivers_filtered_http_head_and_a_body_larger_than_the_pipe`
 and `cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_load`.
-For gzip, the child inflates incrementally into the same ring and reports separate
+For gzip and deflate, the child inflates incrementally into the same ring and reports separate
 encoded and decoded body sizes in OnComplete. The execed tests cover decoded
-output larger than the pipe and a malformed gzip prefix on a held connection.
+output larger than the pipe and malformed input on a held connection. The
+deflate decoder can restart from a bounded prefix when a fragmented raw stream
+initially resembles a zlib-wrapped stream.
 Other content codings and serialization of individual signed
 certificate timestamps remain open. Those response
 heads return ERR_NOT_IMPLEMENTED. Detailed transport timing, sniffing and
@@ -1419,7 +1421,8 @@ navigation still uses the assembly protocol.
 
 Run `python3 -B oracle/probes/abi/network_https_document.py` on native
 x86-64 with the frozen launch inputs, and repeat with `--http2`. Add
-`--gzip` to either invocation to send the same document compressed.
+`--gzip`, `--deflate zlib` or `--deflate raw` to either invocation to
+compare the same document under each compression format.
 On both protocols Hydrogen preserves the encoded Content-Length and
 Content-Encoding in the serialized HTTP headers. Its URLResponseHead
 reports an unknown content length and an empty client-side decoder list,

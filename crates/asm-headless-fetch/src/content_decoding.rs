@@ -96,8 +96,8 @@ pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8]
 pub(crate) async fn decode_codings(codings: &[Coding], mut body: Vec<u8>, limit: usize) -> Result<Vec<u8>, ()> {
     for coding in codings.iter().rev() {
         body = match coding {
-            Coding::Gzip => {
-                let mut decoder = GzipDecoder::new();
+            Coding::Gzip | Coding::Deflate => {
+                let mut decoder = if *coding == Coding::Gzip { InflateDecoder::gzip() } else { InflateDecoder::deflate() };
                 let mut bytes = body.as_slice();
                 let mut output = Vec::new();
                 let mut chunk = vec![0; 32768];
@@ -109,7 +109,6 @@ pub(crate) async fn decode_codings(codings: &[Coding], mut body: Vec<u8>, limit:
                 }
                 output
             }
-            Coding::Deflate => Box::pin(decode_deflate(&body, limit)).await?,
             Coding::Brotli => Box::pin(decode_brotli(&body, limit)).await?,
             Coding::Zstd => Box::pin(decode_zstd(&body, limit)).await?,
         };
@@ -175,63 +174,81 @@ impl GzipHeader {
     }
 }
 
-pub(crate) struct GzipDecoder {
-    header: GzipHeader,
-    stream: Inflate,
-    ended: bool,
+enum InflateState {
+    GzipHeader(GzipHeader),
+    Sniff(Vec<u8>),
+    Replay { prefix: Vec<u8>, offset: usize },
+    Body,
+    End,
 }
 
-impl GzipDecoder {
-    pub(crate) fn new() -> Self {
-        Self { header: GzipHeader::default(), stream: Inflate::new(false, 15), ended: false }
+pub(crate) struct InflateDecoder {
+    state: InflateState,
+    stream: Inflate,
+}
+
+impl InflateDecoder {
+    pub(crate) fn gzip() -> Self {
+        Self { state: InflateState::GzipHeader(GzipHeader::default()), stream: Inflate::new(false, 15) }
+    }
+
+    pub(crate) fn deflate() -> Self {
+        Self { state: InflateState::Sniff(Vec::new()), stream: Inflate::new(true, 15) }
     }
 
     pub(crate) fn read(&mut self, bytes: &mut &[u8], output: &mut [u8]) -> Result<usize, ()> {
-        let Some(input) = self.header.consume(bytes)? else { *bytes = &[]; return Ok(0); };
-        if self.ended { *bytes = &[]; return Ok(0); }
-        let before = (self.stream.total_in(), self.stream.total_out());
-        let status = self.stream.decompress(input, output, InflateFlush::NoFlush).map_err(|_| ())?;
-        self.ended = status == Status::StreamEnd;
-        let consumed = (self.stream.total_in() - before.0) as usize;
-        let produced = (self.stream.total_out() - before.1) as usize;
-        if !self.ended && !input.is_empty() && consumed == 0 && produced == 0 { return Err(()); }
-        *bytes = if self.ended { &[] } else { &input[consumed..] };
-        Ok(produced)
-    }
-}
-
-async fn decode_deflate(input: &[u8], limit: usize) -> Result<Vec<u8>, ()> {
-    let mut stream = Inflate::new(true, 15);
-    let mut output = Vec::new();
-    let mut offset = 0;
-    let mut first = true;
-    let mut pending = false;
-    let mut chunk = vec![0u8; 32768];
-    while offset < input.len() || pending {
-        let before_in = stream.total_in();
-        let before_out = stream.total_out();
-        let status = match stream.decompress(&input[offset..], &mut chunk, InflateFlush::NoFlush) {
-            Ok(status) => status,
-            Err(_) if first => {
-                stream = Inflate::new(false, 15);
-                first = false;
-                continue;
+        loop {
+            let input = match &mut self.state {
+                InflateState::End => { *bytes = &[]; return Ok(0); }
+                InflateState::GzipHeader(header) => {
+                    let Some(body) = header.consume(bytes)? else { *bytes = &[]; return Ok(0); };
+                    *bytes = body;
+                    self.state = InflateState::Body;
+                    continue;
+                }
+                InflateState::Replay { prefix, offset } => &prefix[*offset..],
+                InflateState::Sniff(_) | InflateState::Body => *bytes,
+            };
+            let before = (self.stream.total_in(), self.stream.total_out());
+            let status = match self.stream.decompress(input, output, InflateFlush::NoFlush) {
+                Ok(status) => status,
+                Err(_) => {
+                    let InflateState::Sniff(prefix) = &mut self.state else { return Err(()); };
+                    // Chromium retries headerless HTTP deflate with a synthetic zlib header.
+                    self.stream = Inflate::new(true, 15);
+                    self.stream.decompress(&[0x78, 0x01], output, InflateFlush::NoFlush).map_err(|_| ())?;
+                    self.state = if prefix.is_empty() { InflateState::Body } else {
+                        InflateState::Replay { prefix: std::mem::take(prefix), offset: 0 }
+                    };
+                    continue;
+                }
+            };
+            let consumed = (self.stream.total_in() - before.0) as usize;
+            let produced = (self.stream.total_out() - before.1) as usize;
+            if status == Status::StreamEnd {
+                self.state = InflateState::End;
+                *bytes = &[];
+                return Ok(produced);
             }
-            Err(_) => return Err(()),
-        };
-        let consumed = usize::try_from(stream.total_in() - before_in).map_err(|_| ())?;
-        let produced = usize::try_from(stream.total_out() - before_out).map_err(|_| ())?;
-        offset += consumed;
-        append(&mut output, &chunk[..produced], limit)?;
-        if status == Status::StreamEnd { break; }
-        if consumed == 0 && produced == 0 {
-            return if offset == input.len() { Ok(output) } else { Err(()) };
+            if !input.is_empty() && consumed == 0 && produced == 0 { return Err(()); }
+            match &mut self.state {
+                InflateState::Replay { prefix, offset } => {
+                    *offset += consumed;
+                    if *offset == prefix.len() { self.state = InflateState::Body; }
+                    if produced == 0 { continue; }
+                }
+                state => {
+                    if let InflateState::Sniff(prefix) = state {
+                        // The browser commits after first output or 1000 accepted input bytes.
+                        if produced != 0 || prefix.len() + consumed >= 1000 { *state = InflateState::Body; }
+                        else { prefix.extend_from_slice(&bytes[..consumed]); }
+                    }
+                    *bytes = &bytes[consumed..];
+                }
+            }
+            return Ok(produced);
         }
-        pending = produced == chunk.len();
-        first = false;
-        smol::future::yield_now().await;
     }
-    Ok(output)
 }
 
 async fn decode_brotli(input: &[u8], limit: usize) -> Result<Vec<u8>, ()> {
@@ -435,9 +452,31 @@ mod tests {
     }
 
     #[test]
+    fn deflate_replays_a_fragmented_headerless_prefix() {
+        let raw = &GZIP[10..GZIP.len() - 8];
+        // This stored block starts with a valid zlib header. The wrapper fails only
+        // after consuming some of the fragmented block length and its complement.
+        let ambiguous = b"\x78\x01\x00\xfe\xffA\x01\x01\x00\xfe\xffB";
+        for (wire, expected) in [(raw.to_vec(), HTML), (zlib_stored(HTML), HTML), (ambiguous.to_vec(), b"AB")] {
+            let mut decoder = InflateDecoder::deflate();
+            let mut body = Vec::new();
+            let mut output = [0; 4];
+            for byte in wire {
+                let mut input = std::slice::from_ref(&byte);
+                loop {
+                    let count = decoder.read(&mut input, &mut output).unwrap();
+                    body.extend_from_slice(&output[..count]);
+                    if input.is_empty() && count < output.len() { break; }
+                }
+            }
+            assert_eq!(body, expected);
+        }
+    }
+
+    #[test]
     fn gzip_decodes_across_every_header_boundary() {
         let gzip = b"\x1f\x8b\x08\x1e\0\0\0\0\0\x03\x03\0abcname\0note\0\0\0\x01\x03\x00\xfc\xffend";
-        let mut decoder = GzipDecoder::new();
+        let mut decoder = InflateDecoder::gzip();
         let mut output = Vec::new();
         for byte in gzip {
             let mut input = std::slice::from_ref(byte);

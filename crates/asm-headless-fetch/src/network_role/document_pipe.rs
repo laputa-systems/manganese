@@ -10,7 +10,7 @@ use super::native_service::{BoundDocument, document_completion, document_redirec
 use super::{ChildTransport, ERR_NOT_IMPLEMENTED, OutgoingChunk, Socket, advance, protocol};
 use crate::{Cdp, NetLog};
 use crate::cdp::NativeDocumentHead;
-use crate::content_decoding::{Coding, GzipDecoder, codings};
+use crate::content_decoding::{Coding, InflateDecoder, codings};
 
 #[derive(Debug)]
 pub(super) struct PipeReaderUpdates {
@@ -144,9 +144,10 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
         return Err(DeliveryError::UnsupportedResponse);
     }
     if head.headers.is_redirect() { return Err(DeliveryError::Redirect(head)); }
-    let mut gzip = match codings(&head.headers.header_lines()).as_slice() {
+    let mut decoding = match codings(&head.headers.header_lines()).as_slice() {
         [] if head.headers.enumerate_header(b"content-encoding").next().is_none() => None,
-        [Coding::Gzip] => Some((GzipDecoder::new(), vec![0; 32768])),
+        [Coding::Gzip] => Some((InflateDecoder::gzip(), vec![0; 32768])),
+        [Coding::Deflate] => Some((InflateDecoder::deflate(), vec![0; 32768])),
         _ => return Err(DeliveryError::UnsupportedResponse),
     };
     published.header_bytes = head.header_bytes;
@@ -158,7 +159,7 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
     let mut failure = None;
     'body: while let Ok(chunk) = chunks.recv().await {
         published.encoded += chunk.bytes.len() as u64;
-        if let Some((decoder, output)) = &mut gzip {
+        if let Some((decoder, output)) = &mut decoding {
             let mut bytes = chunk.bytes.as_slice();
             loop {
                 let Ok(count) = decoder.read(&mut bytes, output) else {

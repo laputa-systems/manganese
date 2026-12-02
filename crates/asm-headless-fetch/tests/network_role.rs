@@ -302,57 +302,60 @@ fn cloned_document_factory_follows_a_truncated_verified_h2_redirect() {
 }
 
 #[test]
-fn cloned_document_factory_delivers_gzip_larger_than_the_pipe() {
+fn cloned_document_factory_delivers_inflated_documents_larger_than_the_pipe() {
     use zlib_rs::{Deflate, DeflateFlush, Status};
 
     let body = vec![b'z'; 2_200_000];
-    let mut encoded = vec![0; 8192];
-    let mut compressor = Deflate::new(6, true, 31);
-    assert_eq!(compressor.compress(&body, &mut encoded, DeflateFlush::Finish).unwrap(), Status::StreamEnd);
-    encoded.truncate(compressor.total_out() as usize);
-    let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n", encoded.len()).into_bytes();
-    wire.extend_from_slice(&encoded);
-    let mut relay = spawn_relay(RelayMode::Capture { response: wire });
-    let worker = spawn(relay.address());
-    let (_, delivered) = smol::block_on(async {
-        let load = worker.start_native_document(-9, "http://forms.test/compressed").await.unwrap();
-        load.receive(|head| {
-            assert_eq!(head.content_length, None);
-            assert_eq!(head.headers.content_length(), Some(encoded.len() as i64));
-        }).await
-    }).unwrap();
-    assert_eq!(delivered.len(), body.len());
-    assert!(delivered == body);
-    relay.stop_and_join();
+    for (encoding, header, window) in [("gzip", true, 31), ("deflate", true, 15), ("deflate", false, 15)] {
+        let mut encoded = vec![0; 8192];
+        let mut compressor = Deflate::new(6, header, window);
+        assert_eq!(compressor.compress(&body, &mut encoded, DeflateFlush::Finish).unwrap(), Status::StreamEnd);
+        encoded.truncate(compressor.total_out() as usize);
+        let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\n\r\n", encoded.len()).into_bytes();
+        wire.extend_from_slice(&encoded);
+        let mut relay = spawn_relay(RelayMode::Capture { response: wire });
+        let worker = spawn(relay.address());
+        let (_, delivered) = smol::block_on(async {
+            let load = worker.start_native_document(-9, "http://forms.test/compressed").await.unwrap();
+            load.receive(|head| {
+                assert_eq!(head.content_length, None);
+                assert_eq!(head.headers.content_length(), Some(encoded.len() as i64));
+            }).await
+        }).unwrap();
+        assert_eq!(delivered.len(), body.len());
+        assert!(delivered == body);
+        relay.stop_and_join();
+    }
 }
 
 #[test]
-fn cloned_document_factory_fails_invalid_gzip_while_the_origin_holds_the_body() {
-    let mut relay = spawn_relay(RelayMode::Replay {
-        response: b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 100\r\n\r\ninvalid".to_vec(),
-        hold_open: true,
-    });
-    let worker = spawn(relay.address());
-    let mut observed = false;
-    let result = smol::block_on(async {
-        let load = worker.start_native_document(-7, "http://forms.test/encoded").await.unwrap();
-        smol::future::or(load.receive(|head| {
-            assert_eq!(head.content_length, None);
-            observed = true;
-        }), async {
-            smol::Timer::after(Duration::from_secs(5)).await;
-            Err(RequestError::Control(std::io::ErrorKind::TimedOut.into()))
-        }).await
-    });
-    assert!(observed);
-    assert!(matches!(result, Err(RequestError::Network(-330))), "{result:?}");
-    relay.stop_and_join();
+fn cloned_document_factory_fails_invalid_compression_while_the_origin_holds_the_body() {
+    for encoding in ["gzip", "deflate"] {
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: 100\r\n\r\n").into_bytes();
+        response.extend_from_slice(&[0xff, 0xff]);
+        let mut relay = spawn_relay(RelayMode::Replay { response, hold_open: true });
+        let worker = spawn(relay.address());
+        let mut observed = false;
+        let result = smol::block_on(async {
+            let load = worker.start_native_document(-7, "http://forms.test/encoded").await.unwrap();
+            smol::future::or(load.receive(|head| {
+                assert_eq!(head.content_length, None);
+                observed = true;
+            }), async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                Err(RequestError::Control(std::io::ErrorKind::TimedOut.into()))
+            }).await
+        });
+        assert!(observed);
+        assert!(matches!(result, Err(RequestError::Network(-330))), "{result:?}");
+        relay.stop_and_join();
+    }
 }
 
 #[test]
 fn cloned_document_factory_rejects_an_unhandled_encoding_before_body_release() {
     let mut relay = spawn_relay(RelayMode::Replay {
-        response: b"HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 100\r\n\r\n".to_vec(),
+        response: b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip, deflate\r\nContent-Length: 100\r\n\r\n".to_vec(),
         hold_open: true,
     });
     let worker = spawn(relay.address());
