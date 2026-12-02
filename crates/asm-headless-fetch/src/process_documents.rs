@@ -106,6 +106,12 @@ impl ProcessDocuments {
         }
     }
 
+    pub(crate) async fn request_with_stream<H, B>(&self, url: &str, parameters: RequestParameters,
+        observe: impl FnMut(TransportHead) -> H, consume: impl FnMut(Vec<u8>) -> B) -> Result<ProcessResponse, ProcessFailure>
+    where H: Future<Output = io::Result<HeadAction>>, B: Future<Output = io::Result<()>> {
+        self.request_with_download(url, parameters, None, observe, consume).await
+    }
+
     pub(crate) fn close(&self) { self.requests.close(); }
 }
 
@@ -221,7 +227,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                     continue;
                 }
                 if let ServerMessage::DownloadData { bytes, .. } = message {
-                    if request.download != DownloadState::Streaming || bytes.is_empty() || bytes.len() > BODY_FRAME {
+                    if request.waits_for_decision || request.download != DownloadState::Streaming || bytes.is_empty() || bytes.len() > BODY_FRAME {
                         return Err(protocol("unexpected download data"));
                     }
                     request.download = DownloadState::WaitingForCredit;
@@ -234,7 +240,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 }
                 match request.response.accept(message)? {
                     Progress::Head(response) => {
-                        if response.delivery == BodyDelivery::Download {
+                        if matches!(response.delivery, BodyDelivery::Download | BodyDelivery::Resource) {
                             if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
                             request.download = DownloadState::Streaming;
                         }
@@ -278,3 +284,162 @@ impl ActiveRequest<'_> {
 fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
 fn service_closed() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "the network document service closed") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cdp, RelayMode, fixture_tls, navigation_request_info, spawn_relay};
+    use crate::network_role::{NetworkRole, RequestFields, RequestParameters};
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    #[ignore = "runs only as the child network role"]
+    fn resource_stream_child() {
+        let relay = std::env::var("MANGANESE_RESOURCE_TEST_RELAY").unwrap().parse().unwrap();
+        crate::network_role::serve(relay, fixture_tls()).unwrap();
+    }
+
+    fn role(address: std::net::SocketAddr) -> NetworkRole {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--ignored", "--exact", "process_documents::tests::resource_stream_child", "--nocapture"])
+            .env("MANGANESE_RESOURCE_TEST_RELAY", address.to_string());
+        NetworkRole::spawn(command).unwrap()
+    }
+
+    fn parameters(url: &str) -> RequestParameters {
+        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url)), pool_key: None }
+    }
+
+    #[test]
+    fn local_resource_stream_backpressures_and_reports_dropped_receiver() {
+        smol::block_on(async {
+            let (send, receive) = smol::channel::bounded(1);
+            let cdp = Cdp::stream_resource(send);
+            let mut buffered = Vec::new();
+            cdp.receive_chunk(b"first", &mut buffered).await.unwrap();
+            let mut next = Box::pin(cdp.receive_chunk(b"second", &mut buffered));
+            assert!(smol::future::poll_once(next.as_mut()).await.is_none());
+            assert_eq!(receive.recv().await.unwrap(), b"first");
+            next.await.unwrap();
+            assert_eq!(receive.recv().await.unwrap(), b"second");
+            drop(receive);
+            assert!(cdp.receive_chunk(b"next", &mut buffered).await.is_err());
+            assert!(buffered.is_empty());
+        });
+    }
+
+    #[test]
+    fn child_streams_before_eof_and_cancel_stops_a_blocked_consumer() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nfirst".to_vec();
+        let mut relay = spawn_relay(RelayMode::Replay { response, hold_open: true });
+        let network = role(relay.address());
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(async {
+            let (documents, worker) = ProcessDocuments::start(&executor, network, Arc::new(OnceLock::new()));
+            let (chunks, observed) = smol::channel::bounded(1);
+            let (release, blocked) = smol::channel::bounded::<()>(1);
+            let url = "http://forms.test/stream";
+            let request = documents.request_with_stream(url, parameters(url), |head| async move {
+                assert_eq!(head.head.status, 200);
+                assert_eq!(head.delivery, BodyDelivery::Resource);
+                Ok(HeadAction::Read)
+            }, |bytes| {
+                let chunks = chunks.clone();
+                let blocked = blocked.clone();
+                async move { chunks.send(bytes).await.unwrap(); let _ = blocked.recv().await; Ok(()) }
+            });
+            let mut request = Box::pin(request);
+            let seen = smol::future::or(async { observed.recv().await.unwrap() }, async {
+                let outcome = request.as_mut().await;
+                panic!("stream finished before the held body: {:?}", outcome.err().map(|failure| failure.error));
+            });
+            let bytes = smol::future::or(seen, async { smol::Timer::after(Duration::from_secs(10)).await; panic!("held stream did not deliver data") }).await;
+            assert_eq!(bytes, b"first");
+            drop(request);
+            drop(release);
+            drop(observed);
+            documents.close();
+            worker.await.unwrap();
+        }));
+        relay.stop_and_join();
+    }
+
+    #[test]
+    fn child_head_decision_can_finish_or_reject_without_delivering_body() {
+        for accepted in [HeadAction::Finish, HeadAction::Reject] {
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nfirst".to_vec();
+            let mut relay = spawn_relay(RelayMode::Replay { response, hold_open: true });
+            let network = role(relay.address());
+            let executor = smol::LocalExecutor::new();
+            smol::block_on(executor.run(async {
+                let (documents, worker) = ProcessDocuments::start(&executor, network, Arc::new(OnceLock::new()));
+                let url = "http://forms.test/stream";
+                let outcome = documents.request_with_stream(url, parameters(url), |_| async move { Ok(accepted) }, |_| async {
+                    panic!("a denied body was delivered")
+                }).await;
+                match accepted {
+                    HeadAction::Finish => assert!(outcome.ok().expect("the head-only request succeeds").response.body.is_empty()),
+                    HeadAction::Reject => assert!(outcome.is_err()),
+                    HeadAction::Read => unreachable!(),
+                }
+                documents.close();
+                worker.await.unwrap();
+            }));
+            relay.stop_and_join();
+        }
+    }
+    #[test]
+    fn child_keeps_encoded_resource_bytes_and_completes_on_eof() {
+        let payload = b"not-decoded-gzip";
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n", payload.len()).into_bytes();
+        response.extend_from_slice(payload);
+        let mut relay = spawn_relay(RelayMode::Capture { response });
+        let network = role(relay.address());
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(async {
+            let (documents, worker) = ProcessDocuments::start(&executor, network, Arc::new(OnceLock::new()));
+            let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let url = "http://forms.test/encoded";
+            let result = documents.request_with_stream(url, parameters(url), |_| async { Ok(HeadAction::Read) }, |bytes| {
+                received.borrow_mut().extend(bytes);
+                async { Ok(()) }
+            }).await.ok().expect("the stream completes");
+            assert!(result.response.body.is_empty());
+            assert_eq!(&*received.borrow(), payload);
+            documents.close();
+            worker.await.unwrap();
+        }));
+        relay.stop_and_join();
+    }
+
+    #[test]
+    fn child_streams_verified_https_before_origin_finishes() {
+        let (head_sent, _head) = smol::channel::bounded(1);
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let origin = crate::HttpsOrigin::new(crate::OriginScript::DeferredBody {
+            partial: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhi".to_vec(),
+            rest: b"bye".to_vec(), head_sent, release: blocked,
+        });
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let network = role(relay.address());
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(async {
+            let (documents, worker) = ProcessDocuments::start(&executor, network, Arc::new(OnceLock::new()));
+            let received = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let release = std::cell::RefCell::new(Some(release));
+            let url = "https://verified.https.test/stream";
+            let result = documents.request_with_stream(url, parameters(url), |_| async { Ok(HeadAction::Read) }, |bytes| {
+                received.borrow_mut().extend(bytes);
+                if let Some(release) = release.borrow_mut().take() { release.send(()).unwrap(); }
+                async { Ok(()) }
+            }).await.ok().expect("the HTTPS stream completes");
+            assert!(result.response.body.is_empty());
+            assert_eq!(&*received.borrow(), b"hibye");
+            documents.close();
+            worker.await.unwrap();
+        }));
+        relay.stop_and_join();
+    }
+
+}

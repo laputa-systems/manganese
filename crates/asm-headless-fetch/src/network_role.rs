@@ -50,11 +50,12 @@ pub(crate) enum RequestParameters {
     Raw,
     Document { fields: RequestFields, transfer: DocumentTransfer, capture_cache_body: bool },
     Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
+    StreamedResource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
 }
 
 impl RequestParameters {
-    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::Document { .. }) }
-    pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. }) }
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::StreamedResource { .. } | Self::Document { .. }) }
+    pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. } | Self::StreamedResource { .. }) }
     pub(crate) fn captures_cache_body(&self) -> bool { matches!(self, Self::Document { capture_cache_body: true, .. }) }
 }
 
@@ -74,6 +75,7 @@ pub(crate) enum BodyDelivery {
     Buffered,
     Document,
     Download,
+    Resource,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -211,6 +213,7 @@ pub(crate) struct InboundResponse {
     cache_body: Option<Vec<u8>>,
     delivery: BodyDelivery,
     can_stream_document: bool,
+    can_stream_resource: bool,
 }
 
 pub(crate) enum Progress {
@@ -223,7 +226,8 @@ pub(crate) enum Progress {
 impl InboundResponse {
     pub(crate) fn for_request(parameters: &RequestParameters) -> Self {
         Self { cache_body: parameters.captures_cache_body().then(Vec::new),
-            can_stream_document: matches!(parameters, RequestParameters::Document { transfer: DocumentTransfer::Navigation, .. }), ..Self::default() }
+            can_stream_document: matches!(parameters, RequestParameters::Document { transfer: DocumentTransfer::Navigation, .. }),
+            can_stream_resource: matches!(parameters, RequestParameters::StreamedResource { .. }), ..Self::default() }
     }
 
     pub(crate) fn document_tail(&self, length: usize) -> &[u8] {
@@ -234,12 +238,15 @@ impl InboundResponse {
     pub(crate) fn accept(&mut self, message: ServerMessage) -> io::Result<Progress> {
         match message {
             ServerMessage::Head { response, .. } if self.response.is_none() => {
+                if (response.delivery == BodyDelivery::Resource) != self.can_stream_resource {
+                    return Err(protocol("unexpected streaming resource response head"));
+                }
                 if response.delivery == BodyDelivery::Document && (!self.can_stream_document
                     || !matches!(response.head.status, 200 | 206)
                     || response.head.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding"))) {
                     return Err(protocol("unexpected streaming document response head"));
                 }
-                if response.delivery == BodyDelivery::Download || response.head.status != 200 { self.cache_body = None; }
+                if matches!(response.delivery, BodyDelivery::Download | BodyDelivery::Resource) || response.head.status != 200 { self.cache_body = None; }
                 self.delivery = response.delivery;
                 self.response = Some(NetworkResponse { status: response.head.status, headers: response.head.headers.clone(), body: Vec::new() });
                 Ok(Progress::Head(response))
@@ -673,7 +680,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
                     for bytes in chunk.bytes.chunks(BODY_FRAME) {
                         match chunk.delivery {
                             BodyDelivery::Document => peer.socket.send(&ServerMessage::Data { id: peer.id, bytes: bytes.to_vec() }).await?,
-                            BodyDelivery::Download => {
+                            BodyDelivery::Download | BodyDelivery::Resource => {
                                 peer.socket.send(&ServerMessage::DownloadData { id: peer.id, bytes: bytes.to_vec() }).await?;
                                 let credits = downloads.as_ref().expect("a download consumes credits");
                                 let granted = smol::future::or(async { let _ = cancelled.recv().await; false },
@@ -705,23 +712,30 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
     let relay = transport.relay;
     let counter = Arc::clone(&transport.counter);
     let tls = &transport.tls;
-    if let RequestParameters::Resource { fields, pool_key } = parameters {
+    if let RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } = parameters {
+        let (fields, pool_key, streaming) = match parameters {
+            RequestParameters::Resource { fields, pool_key } => (fields, pool_key, false),
+            RequestParameters::StreamedResource { fields, pool_key } => (fields, pool_key, true),
+            _ => unreachable!(),
+        };
+        let cdp = if streaming { Cdp::with_resource_transport(body) } else { Cdp::disabled() };
         let answer = answer.expect("resource requests have a response policy channel");
         let gate = |status, fields: &[(&[u8], &[u8])]| {
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
-            if observe.try_send(TransportHead { head, delivery: BodyDelivery::Buffered, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
+            let delivery = if streaming { BodyDelivery::Resource } else { BodyDelivery::Buffered };
+            if observe.try_send(TransportHead { head, delivery, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
         let info = fields.into_info(url)?;
         let response = if url.starts_with("https://") {
             let pool = pool_key.as_ref().map(|key| (&transport.sessions, key));
-            crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate).await
+            crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate, &cdp).await
         } else {
-            crate::http_request_through(relay, counter, url, info, None, None, &log, &Cdp::disabled(),
+            crate::http_request_through(relay, counter, url, info, None, None, &log, &cdp,
                 crate::content_decoding::BodyMode::Document, Some(&gate)).await
         }?;
-        return Ok(ProcessResponse { encoded_length: response.body.len(), response, encoded_body: None });
+        return Ok(ProcessResponse { encoded_length: cdp.transport_length().unwrap_or(response.body.len()), response, encoded_body: None });
     }
     let cdp = match &parameters {
         RequestParameters::Document { transfer, .. } => Cdp::with_transport_body(observe, *transfer, body, answer),
@@ -738,7 +752,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         (RequestParameters::Document { .. }, false) => Err(FetchError::InvalidTarget),
         (RequestParameters::Raw, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
         (RequestParameters::Raw, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
-        (RequestParameters::Resource { .. }, _) => unreachable!("resource requests use their policy gate"),
+        (RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. }, _) => unreachable!("resource requests use their policy gate"),
     };
     if response.is_err() { truncated.replace(cdp.take_truncated_body()); }
     let response = response?;

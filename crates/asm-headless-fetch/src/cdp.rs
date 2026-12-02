@@ -118,6 +118,7 @@ pub struct Cdp {
     transport_head: Option<smol::channel::Sender<TransportHead>>,
     transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
     transport_body: Option<TransportBody>,
+    resource_stream: Option<smol::channel::Sender<Vec<u8>>>,
     transport_length: Cell<Option<usize>>,
     record_response_identity: bool,
     response_identity: RefCell<Option<ResponseIdentity>>,
@@ -190,7 +191,7 @@ impl std::fmt::Debug for Authentication {
 
 #[derive(Debug)]
 struct TransportBody {
-    transfer: DocumentTransfer,
+    transfer: Option<DocumentTransfer>,
     outgoing: smol::channel::Sender<OutgoingChunk>,
     delivery: Cell<BodyDelivery>,
     transferred: Cell<usize>,
@@ -208,7 +209,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_body: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -226,13 +227,21 @@ impl Cdp {
 
     pub(crate) fn with_transport_body(transport_head: smol::channel::Sender<TransportHead>, transfer: DocumentTransfer,
         outgoing: smol::channel::Sender<OutgoingChunk>, transport_head_decision: Option<smol::channel::Receiver<HeadAction>>) -> Self {
-        Self { transport_body: Some(TransportBody { transfer, outgoing, delivery: Cell::default(), transferred: Cell::default() }),
+        Self { transport_body: Some(TransportBody { transfer: Some(transfer), outgoing, delivery: Cell::default(), transferred: Cell::default() }),
             transport_head_decision,
             ..Self::with_transport_head(transport_head) }
     }
 
+    pub(crate) fn stream_resource(sender: smol::channel::Sender<Vec<u8>>) -> Self {
+        Self { resource_stream: Some(sender), ..Self::disabled() }
+    }
+
+    pub(crate) fn with_resource_transport(outgoing: smol::channel::Sender<OutgoingChunk>) -> Self {
+        Self { transport_body: Some(TransportBody { transfer: None, outgoing, delivery: Cell::new(BodyDelivery::Resource), transferred: Cell::default() }), ..Self::disabled() }
+    }
+
     fn decoding_mode(&self, mode: BodyMode) -> BodyMode {
-        if self.transport_body.as_ref().is_some_and(|body| body.delivery.get() == BodyDelivery::Download) { BodyMode::Raw } else { mode }
+        if self.resource_stream.is_some() || self.transport_body.as_ref().is_some_and(|body| matches!(body.delivery.get(), BodyDelivery::Download | BodyDelivery::Resource)) { BodyMode::Raw } else { mode }
     }
 
     pub(crate) fn capture_cache_body(&self) { self.cache_body_capture.replace(CacheBodyCapture::Capture); }
@@ -529,9 +538,10 @@ impl Cdp {
         if let Some(sender) = &self.transport_head {
             let delivery = self.transport_body.as_ref().map_or(BodyDelivery::Buffered, |body| {
                 let delivery = match body.transfer {
-                    DocumentTransfer::Navigation if starts_download => BodyDelivery::Download,
-                    DocumentTransfer::Navigation if live_document => BodyDelivery::Document,
-                    DocumentTransfer::DownloadRecovery if matches!(status, 200 | 206) => BodyDelivery::Download,
+                    Some(DocumentTransfer::Navigation) if starts_download => BodyDelivery::Download,
+                    Some(DocumentTransfer::Navigation) if live_document => BodyDelivery::Document,
+                    Some(DocumentTransfer::DownloadRecovery) if matches!(status, 200 | 206) => BodyDelivery::Download,
+                    None => BodyDelivery::Resource,
                     _ => BodyDelivery::Buffered,
                 };
                 body.delivery.set(delivery);
@@ -618,7 +628,11 @@ impl Cdp {
     }
 
     pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) -> Result<(), http1::client::SendError> {
-        if let Some(transport) = &self.transport_body && transport.delivery.get() != BodyDelivery::Buffered {
+        if let Some(stream) = &self.resource_stream {
+            for bytes in chunk.chunks(crate::network_role::BODY_FRAME) {
+                stream.send(bytes.to_vec()).await.map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
+            }
+        } else if let Some(transport) = &self.transport_body && transport.delivery.get() != BodyDelivery::Buffered {
             if chunk.is_empty() { return Ok(()); }
             let delivery = transport.delivery.get();
             if delivery == BodyDelivery::Document {
@@ -630,9 +644,9 @@ impl Cdp {
                 transport.transferred.set(transferred + chunk.len());
             }
             let (sent, ack) = smol::channel::bounded(1);
-            if transport.outgoing.send(OutgoingChunk { bytes: chunk.to_vec(), delivery, sent }).await.is_ok() {
-                let _ = ack.recv().await;
-            }
+            transport.outgoing.send(OutgoingChunk { bytes: chunk.to_vec(), delivery, sent }).await
+                .map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
+            ack.recv().await.map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
         } else if let Some(download) = &self.download && download.consumes_response() {
             download.append(chunk).await;
         } else {
