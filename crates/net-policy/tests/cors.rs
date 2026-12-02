@@ -56,3 +56,50 @@ fn wildcard_depends_on_credentials_and_authorization_feature() {
     assert_eq!(preflight("DELETE", &[], CredentialsMode::Include, NonWildcardHeaders::Enforced, 200, &credentialed), Err(CorsError::MethodDisallowed));
     assert_eq!(preflight("GET", &["x-a"], CredentialsMode::Include, NonWildcardHeaders::Enforced, 200, &credentialed), Err(CorsError::HeaderDisallowed("x-a".into())));
 }
+
+#[test]
+fn basic_response_hides_cookie_fields_and_preserves_lines() {
+    use net_policy::cors::{filter_response_headers, ResponseTainting};
+    let headers: &[(&[u8], &[u8])] = &[(b"X-Data", b"one\xff"), (b"Set-Cookie", b"a=1"), (b"x-data", b"two"), (b"SET-COOKIE2", b"b=2")];
+    assert_eq!(filter_response_headers(ResponseTainting::Basic, headers), vec![headers[0], headers[2]]);
+}
+
+#[test]
+fn cors_response_uses_safelist_and_combined_exposure_list() {
+    use net_policy::cors::{filter_response_headers, ResponseTainting};
+    let headers: &[(&[u8], &[u8])] = &[(b"Cache-Control", b"private"), (b"CONTENT-LENGTH", b"10"), (b"Access-Control-Expose-Headers", b" , X-Foo, "), (b"access-control-expose-headers", b"\t X-Bar,,SET-COOKIE"), (b"x-foo", b"first"), (b"X-FOO", b"\xffsecond"), (b"x-bar", b"third"), (b"set-cookie", b"secret"), (b"x-hidden", b"no")];
+    assert_eq!(filter_response_headers(ResponseTainting::Cors(CredentialsMode::Include), headers), vec![headers[0], headers[1], headers[4], headers[5], headers[6]]);
+}
+
+#[test]
+fn cors_wildcard_depends_on_credentials_and_never_exposes_cookies() {
+    use net_policy::cors::{filter_response_headers, ResponseTainting};
+    let headers: &[(&[u8], &[u8])] = &[(b"access-control-expose-headers", b"*, x-explicit"), (b"x-other", b"a"), (b"x-explicit", b"b"), (b"*", b"literal"), (b"set-cookie", b"secret"), (b"Set-Cookie2", b"secret")];
+    for credentials in [CredentialsMode::Omit, CredentialsMode::SameOrigin] {
+        assert_eq!(filter_response_headers(ResponseTainting::Cors(credentials), headers), headers[..4]);
+    }
+    assert_eq!(filter_response_headers(ResponseTainting::Cors(CredentialsMode::Include), headers), vec![headers[2], headers[3]]);
+}
+
+#[test]
+fn invalid_exposure_member_discards_the_entire_list() {
+    use net_policy::cors::{filter_response_headers, ResponseTainting};
+    for invalid in [b"x-valid, bad value".as_slice(), b"x-valid, \xff", b"*, /invalid"] {
+        let headers: &[(&[u8], &[u8])] = &[(b"Access-Control-Expose-Headers", invalid), (b"x-valid", b"yes"), (b"Content-Type", b"text/plain")];
+        assert_eq!(filter_response_headers(ResponseTainting::Cors(CredentialsMode::Omit), headers), vec![headers[2]]);
+    }
+}
+
+#[test]
+fn cors_safelist_contains_all_seven_fields() {
+    use net_policy::cors::{filter_response_headers, ResponseTainting};
+    let headers: &[(&[u8], &[u8])] = &[(b"cache-control", b"a"), (b"content-language", b"b"), (b"content-length", b"c"), (b"content-type", b"d"), (b"expires", b"e"), (b"last-modified", b"f"), (b"pragma", b"g"), (b"x-other", b"h")];
+    assert_eq!(filter_response_headers(ResponseTainting::Cors(CredentialsMode::Omit), headers), headers[..7]);
+}
+
+#[test]
+fn invalid_duplicate_exposure_line_invalidates_all_names() {
+    use net_policy::cors::{filter_response_headers, ResponseTainting};
+    let headers: &[(&[u8], &[u8])] = &[(b"access-control-expose-headers", b"x-valid"), (b"ACCESS-CONTROL-EXPOSE-HEADERS", b"\x0bx-other"), (b"x-valid", b"yes"), (b"content-type", b"text/plain")];
+    assert_eq!(filter_response_headers(ResponseTainting::Cors(CredentialsMode::Omit), headers), vec![headers[3]]);
+}
