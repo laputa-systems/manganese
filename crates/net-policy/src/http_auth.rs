@@ -101,4 +101,3 @@ impl BasicCredentials {
         format!("Basic {}", STANDARD.encode(pair))
     }
 }
-

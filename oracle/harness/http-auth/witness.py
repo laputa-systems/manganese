@@ -52,7 +52,7 @@ def chrome_path(value):
     path = pathlib.Path(value)
     if not path.is_file() or not os.access(path, os.X_OK):
         raise argparse.ArgumentTypeError(f'{value}: expected an executable browser file')
-    return path
+    return path.resolve()
 
 
 def main():
@@ -158,4 +158,3 @@ if __name__ == '__main__':
     except Interrupted as error:
         signal.signal(error.signum, signal.SIG_DFL)
         os.kill(os.getpid(), error.signum)
-
