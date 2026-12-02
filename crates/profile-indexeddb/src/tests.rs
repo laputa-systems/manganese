@@ -506,7 +506,7 @@ fn open_declines_stores_it_cannot_safely_change() {
     uncommitted.push((hex("00000000320100"), hex("0a0b12090a0768616e646f6666")));
     let path = scratch("uncommitted");
     write_entries(&path, &uncommitted);
-    assert!(matches!(BackingStore::open(&path, ORIGIN), Err(StoreError::UncommittedScope(0))));
+    BackingStore::open(&path, ORIGIN).expect("an empty interrupted scope is rolled back").close().expect("it closes");
 
     let mut committed = hydrogen_entries();
     committed.push((hex("00000000320101"), Vec::new()));
@@ -566,4 +566,71 @@ fn a_store_without_a_recorded_key_generator_continues_after_its_largest_number_k
     transaction.add("counter", Some(Key::Number(2.0)), &text("lower")).expect("an explicit key below the largest");
     assert_eq!(transaction.add("counter", None, &text("next")).expect("a generated key"), Key::Number(6.0));
     assert_eq!(transaction.add("counter", None, &text("after")).expect("a generated key"), Key::Number(7.0));
+}
+
+#[test]
+fn interrupted_scope_replays_undo_in_sequence_and_rejects_corruption() {
+    let path = scratch("undo");
+    let mut entries = hydrogen_entries();
+    let key = hex("0001000004");
+    entries.retain(|(k, _)| *k != key);
+    entries.push((key.clone(), vec![9]));
+    entries.push((hex("00000000320100"), hex("0a0b12090a0768616e646f6666")));
+    entries.push((hex("00000000320200007ffffffffffffffe"), hex("0a0a0a050001000004120102")));
+    entries.push((hex("00000000320200007fffffffffffffff"), hex("0a0a0a050001000004120101")));
+    write_entries(&path, &entries);
+    BackingStore::open(&path, ORIGIN).expect("the undo log replays").close().expect("it closes");
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("the raw database");
+    assert_eq!(db.get(&key).expect("read").map(|v| v.to_vec()), Some(vec![1]));
+    assert!(db.get(&hex("00000000320100")).expect("read").is_none());
+    db.close().expect("close");
+    BackingStore::open(&path, ORIGIN).expect("recovery is durable").close().expect("close");
+
+    let path = scratch("undo-corrupt");
+    entries.push((hex("00000000320200007ffffffffffffffd"), hex("2200")));
+    write_entries(&path, &entries);
+    assert!(matches!(BackingStore::open(&path, ORIGIN), Err(StoreError::Corrupt(crate::Corruption::ScopeUndo))));
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("the raw database");
+    assert_eq!(db.get(&key).expect("read").map(|v| v.to_vec()), Some(vec![9]));
+    db.close().expect("close");
+}
+
+#[test]
+#[ignore]
+fn scope_recovery_oracle_fixture() {
+    let profile = std::env::var_os("SCOPE_RECOVERY_PROFILE").expect("fixture profile");
+    let mode = std::env::var("SCOPE_RECOVERY_MODE").expect("fixture mode");
+    let path = Path::new(&profile).join("Default/IndexedDB/https_profile.test_0.indexeddb.leveldb");
+    if mode == "recover" {
+        BackingStore::open(&path, "https_profile.test_0@1").expect("recover scope").close().expect("close store");
+        return;
+    }
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("open fixture");
+    let mut batch = WriteBatch::default();
+    batch.put(&[0, 1, 0, 0, 4], &[9]);
+    if mode == "inject" {
+        batch.put(&[0, 0, 0, 0, 0x32, 1, 0], &[0x0a, 0x13, 0x12, 17, 0x0a, 15, b'h', b'a', b'n', b'd', b'o', b'f', b'f', b'-', b'r', b'e', b'c', b'o', b'r', b'd', b's']);
+        batch.put(&[0, 0, 0, 0, 0x32, 2, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], &[0x0a, 0x0a, 0x0a, 5, 0, 1, 0, 0, 4, 0x12, 1, 1]);
+    } else {
+        assert_eq!(mode, "control");
+    }
+    db.write(batch, true).expect("write interrupted scope");
+    db.close().expect("close fixture");
+}
+
+#[test]
+fn undo_deletes_a_key_and_an_exclusive_range() {
+    let path = scratch("undo-deletes");
+    let mut entries = hydrogen_entries();
+    entries.push((hex("00000000320100"), hex("0a0b12090a0768616e646f6666")));
+    entries.push((hex("00000000320200007ffffffffffffffd"), hex("12070a050001000005")));
+    entries.push((hex("00000000320200007ffffffffffffffe"), hex("1a0e0a05000100000312050001000005")));
+    entries.push((hex("00000000320200007fffffffffffffff"), hex("0a0a0a050001000004120101")));
+    write_entries(&path, &entries);
+    BackingStore::open(&path, ORIGIN).expect("the undo log replays").close().expect("it closes");
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("the raw database");
+    assert!(db.get(&hex("0001000003")).expect("read").is_none());
+    assert_eq!(db.get(&hex("0001000004")).expect("read").map(|v| v.to_vec()), Some(vec![1]));
+    assert!(db.get(&hex("0001000005")).expect("read").is_none());
+    db.close().expect("close");
 }
