@@ -6,7 +6,7 @@ use std::task::Poll;
 use smol::channel::{Receiver, Sender};
 
 use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkHead, NetworkRole,
-    ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket};
+    ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
 use crate::resource_fetch::HeadAction;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
@@ -41,7 +41,7 @@ enum DownloadState {
 }
 
 enum Notice {
-    Head { head: NetworkHead, decision_id: Option<u64> },
+    Head { response: TransportHead, decision_id: Option<u64> },
     DownloadData { id: u64, bytes: Vec<u8> },
 }
 
@@ -57,13 +57,13 @@ impl ProcessDocuments {
         (Self { requests: send, controls }, executor.spawn(serve(requests, receive, role)))
     }
 
-    pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
+    pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
-        self.request_with_download(url, parameters, observe, |_| async { Err(protocol("unexpected download data")) }).await
+        self.request_with_download(url, parameters, |response| observe(response.head), |_| async { Err(protocol("unexpected download data")) }).await
     }
 
     pub(crate) async fn request_with_download<F>(&self, url: &str, parameters: RequestParameters,
-        mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>, mut consume: impl FnMut(Vec<u8>) -> F)
+        mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>, mut consume: impl FnMut(Vec<u8>) -> F)
         -> Result<ProcessResponse, RequestError>
     where F: Future<Output = io::Result<()>> {
         let (send, notices) = smol::channel::bounded(2);
@@ -75,13 +75,13 @@ impl ProcessDocuments {
                 Ok(Ok(notice)) => notice,
                 Ok(Err(_)) => return completed.recv().await.map_err(|_| service_closed())?,
                 Err(result) => {
-                    if let Ok(Notice::Head { head, .. }) = notices.try_recv() { observe(head)?; }
+                    if let Ok(Notice::Head { response, .. }) = notices.try_recv() { observe(response)?; }
                     return result.map_err(|_| service_closed())?;
                 }
             };
             let control = match notice {
-                Notice::Head { head, decision_id } => {
-                    let action = observe(head)?;
+                Notice::Head { response, decision_id } => {
+                    let action = observe(response)?;
                     decision_id.map(|id| Control::Decide { id, action })
                 }
                 Notice::DownloadData { id, bytes } => {
@@ -202,7 +202,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                             if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
                             request.download = DownloadState::Streaming;
                         }
-                        request.notify(Notice::Head { head: response.head, decision_id: request.waits_for_decision.then_some(id) })?;
+                        request.notify(Notice::Head { response, decision_id: request.waits_for_decision.then_some(id) })?;
                     }
                     Progress::Body => (),
                     Progress::Complete(Err(RequestError::Cancelled)) => {

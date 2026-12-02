@@ -13,6 +13,16 @@ def observe_service(config: str) -> None:
 
     with subprocess.Popen(['/document-service', '/fixture/root.der']) as service:
         try:
+            ready = readiness()
+            if not ready['ok']:
+                raise RuntimeError(f'document service did not become ready: {ready}')
+            owner = Path(f'/proc/{service.pid}')
+            children = (owner / f'task/{service.pid}/children').read_text().split()
+            if len(children) != 1:
+                raise RuntimeError(f'expected one network child, found {children}')
+            child = Path('/proc') / children[0]
+            if not os.path.samefile(owner / 'exe', child / 'exe'):
+                raise RuntimeError('the network child did not exec the document service ELF')
             code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', config], timeout=150)
             if code:
                 raise RuntimeError(f'HTTPS fixture client exited with {code}')
@@ -23,6 +33,8 @@ def observe_service(config: str) -> None:
                     raise RuntimeError(f'appliance shutdown failed: {result}')
             if service.wait(timeout=8):
                 raise RuntimeError('document service failed during shutdown')
+            if child.exists():
+                raise RuntimeError('the network process survived document service shutdown')
         finally:
             if service.poll() is None:
                 service.kill()

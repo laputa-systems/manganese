@@ -114,10 +114,12 @@ impl PageNetwork {
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
         let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer };
-        let reply = process.request_with_download(url, parameters, |head| {
+        let reply = process.request_with_download(url, parameters, |response| {
+            let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
             if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
             cdp.set_verified_chain(head.verified_chain.as_deref());
+            cdp.set_certificate_transparency(response.certificate_transparency.map(|ct| ct.0));
             if let Some(tls) = head.tls { cdp.set_tls_parameters(Some(tls.version), Some(tls.suite)); }
             cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
             Ok(HeadAction::Read)

@@ -65,6 +65,20 @@ pub(crate) struct OutgoingChunk {
 pub(crate) struct TransportHead {
     pub(crate) head: NetworkHead,
     pub(crate) streams_download: bool,
+    pub(crate) certificate_transparency: Option<ReportedCt>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ReportedCt(#[serde(with = "CtComplianceWire")] pub(crate) tls_client::CtCompliance);
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "tls_client::CtCompliance")]
+enum CtComplianceWire {
+    Complies,
+    NotEnoughScts,
+    NotDiverseScts,
+    BuildNotTimely,
+    DetailsNotAvailable,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -549,7 +563,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         let gate = |status, fields: &[(&[u8], &[u8])]| {
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
-            if observe.try_send(TransportHead { head, streams_download: false }).is_err() { HeadAction::Reject.into() }
+            if observe.try_send(TransportHead { head, streams_download: false, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
         let info = parameters.into_info(url)?;

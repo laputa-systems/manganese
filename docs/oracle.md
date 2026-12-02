@@ -658,6 +658,14 @@ gzip, replacement, validated range recovery and retry exhaustion. Separate TLS
 fixtures save the same binary attachment over HTTP/1.1 and HTTP/2. Renderer
 binding, the GPU worker and production sandbox qualification remain open.
 
+The regular `document_service` launcher re-executes its own ELF in network mode.
+The Linux comparison checks the child executable before making a request and
+checks that the child exits on shutdown. `make https-document-service` matches
+all 12 frozen navigation cases, including Certificate Transparency, verified
+chains, TLS parameters and the first HTTP/2 HEADERS. The `-idle`, `-cookies` and
+`-bodies` variants exercise idle PING and closure, five cookie requests, and six
+completed response bodies on that same process-backed launcher.
+
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role

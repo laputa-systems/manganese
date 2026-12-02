@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use http1::response_headers::HttpResponseHeaders;
 
 use crate::content_decoding::BodyMode;
-use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, TransportHead};
+use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
@@ -322,7 +322,8 @@ impl Cdp {
                 mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 verified_chain: self.verified_chain.borrow().clone(),
                 tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) };
-            let _ = sender.try_send(TransportHead { head, streams_download });
+            let _ = sender.try_send(TransportHead { head, streams_download,
+                certificate_transparency: self.certificate_transparency.get().map(ReportedCt) });
         }
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
             "text/plain"
