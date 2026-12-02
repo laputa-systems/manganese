@@ -388,6 +388,7 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
             Arrival::Wake => connection.deliver(),
         };
         let mut written = 0;
+        let mut write_failed = false;
         while written < outcome.send.len() {
             let arrival = match connection.wake() {
                 None => Arrival::Read(stream.write(&outcome.send[written..]).await),
@@ -397,9 +398,9 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
                 ).await,
             };
             match arrival {
-                Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => return,
+                Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => { write_failed = true; break; },
                 Arrival::Read(Ok(count)) => written += count,
-                Arrival::Wake if connection.has_overflowed() => return,
+                Arrival::Wake if connection.has_overflowed() => { write_failed = true; break; },
                 Arrival::Wake => {}
             }
         }
@@ -407,7 +408,7 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
             stop.close();
             return;
         }
-        if outcome.close {
+        if write_failed || outcome.close {
             return;
         }
     }

@@ -849,12 +849,13 @@ fn overflowing_a_stalled_client_does_not_block_another() {
     let mut slow = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
     let mut healthy = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
     healthy.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let _occupants: Vec<_> = (0..126).map(|_| websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "")).collect();
     send_command(&mut slow, r#"{"id":1,"method":"Network.enable"}"#);
     assert!(next_message(&mut slow).contains(r#""id":1,"result""#));
     let target = Session::Page(launch::PAGE_ID.into());
-    let event = format!(r#"{{"method":"Network.dataReceived","params":{{"data":"{}"}}}}"#, "x".repeat(65536));
+    let event = format!(r#"{{"method":"Network.dataReceived","params":{{"data":"{}"}}}}"#, "x".repeat(8 * 1024 * 1024));
     let mut overflowed = false;
-    for _ in 0..4096 {
+    for _ in 0..32 {
         if endpoint.publish(&target, &event) == 0 { overflowed = true; break; }
     }
     assert!(overflowed);
@@ -870,4 +871,23 @@ fn overflowing_a_stalled_client_does_not_block_another() {
         }
     }
     assert_eq!(endpoint.publish(&target, EVENT), 0);
+    let mut replacement = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    send_command(&mut replacement, r#"{"id":3,"method":"Target.getTargetInfo"}"#);
+    assert!(next_message(&mut replacement).contains(r#""id":3,"result""#));
+}
+
+#[test]
+fn browser_close_stops_the_endpoint_after_the_requester_disconnects() {
+    let (endpoint, navigation) = Endpoint::start_browser(
+        "127.0.0.1:0".parse().unwrap(), launch::config(), launch::random_registry(),
+    ).unwrap();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    send_command(&mut browser, r#"{"id":1,"method":"Browser.close"}"#);
+    browser.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(browser);
+    let stopped = smol::block_on(smol::future::or(
+        async { navigation.recv().await.is_none() },
+        async { smol::Timer::after(Duration::from_secs(5)).await; false },
+    ));
+    assert!(stopped, "browser did not stop after the requester disconnected");
 }
