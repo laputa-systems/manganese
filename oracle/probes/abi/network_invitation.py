@@ -1,4 +1,4 @@
-"""Extract the ipcz greetings from one completed frozen headed launch trace."""
+"""Extract ipcz greetings and optional initial parcels from a frozen headed launch trace."""
 
 import argparse
 import ast
@@ -74,13 +74,46 @@ def capture(directory: Path) -> tuple[bytes, bytes]:
     raise ValueError('browser did not send the observed invitation with its shared-memory descriptor')
 
 
+def initial_parcels(directory: Path, invitation: bytes) -> dict[str, bytes]:
+    files = sorted(directory.glob('trace.[0-9]*'))
+    roles = census.trace_roles(files)
+    network = [p for p in files if roles.get(int(p.suffix[1:])) == NETWORK]
+    broker = [p for p in files if roles.get(int(p.suffix[1:])) == 'browser']
+    channel = next((SOCKET.match(line)[1] for path in network for line in path.read_text().splitlines()
+                    if line.startswith('recvmsg(') and frame(line, 0, 1) == invitation), None)
+    first = inline = None
+    for path in network:
+        for line in path.read_text().splitlines():
+            sock = SOCKET.match(line)
+            if not sock or sock[1] != channel:
+                continue
+            if line.startswith('recvmsg(') and (match := re.search(r'iov_base=' + QUOTED, line)):
+                data = ast.literal_eval('b' + match[1])
+                if len(data) >= 120 and data[16:19] == bytes([24, 0, 20]) and data[24:32] == bytes(8):
+                    size, = struct.unpack_from('<I', data, 4)
+                    if size <= len(data) and size >= 120 and struct.unpack_from('<Q', data, 48) == (1,):
+                        first = data[:size]
+            if inline is None and line.startswith('sendto(') and (data := frame(line, 20, 0)):
+                if len(data) >= 120 and struct.unpack_from('<Q', data, 48) == (2,) and data[92:112] == bytes(20):
+                    inline = data
+    if not first or not inline:
+        raise ValueError('missing complete initial parcels; capture 512 bytes per trace string')
+    for path in broker:
+        with path.open() as trace:
+            if any(line.startswith('sendto(') and frame(line.rstrip(), 20, 0) == first for line in trace):
+                return {'first-browser-parcel': first, 'network-inline-parcel': inline}
+    raise ValueError('first parcel received on sublink 1 did not match a browser send')
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace', type=Path)
-    parser.add_argument('output', type=Path, help='new directory for both captured wire messages')
+    parser.add_argument('output', type=Path, help='new directory for the captured wire messages')
+    parser.add_argument('--parcels', action='store_true', help='also capture the first browser parcel and an inline child parcel')
     args = parser.parse_args()
     try:
         invitation, reply = capture(args.trace)
+        parcels = initial_parcels(args.trace, invitation) if args.parcels else {}
         if args.output.exists():
             raise FileExistsError(f'output directory already exists: {args.output}')
         with tempfile.TemporaryDirectory(dir=args.output.parent) as staging:
@@ -88,6 +121,8 @@ def main() -> None:
             output.mkdir()
             (output / 'broker-to-network.bin').write_bytes(invitation)
             (output / 'network-to-broker.bin').write_bytes(reply)
+            for name, data in parcels.items():
+                (output / f'{name}.bin').write_bytes(data)
             output.rename(args.output)
         print(f'broker-to-network: {len(invitation)} bytes; network-to-broker: {len(reply)} bytes')
     except (OSError, ValueError) as error:

@@ -4,6 +4,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -12,30 +13,71 @@ use rustix::rand::{GetRandomFlags, getrandom};
 const PRIMARY_BYTES: usize = 128 * 1024;
 const INVITATION_BYTES: usize = 184;
 const MAX_INITIAL_PORTALS: u64 = 12;
+const BROKER_PORTALS: u32 = 3;
+const INITIAL_STATES_OFFSET: usize = 256;
+const ROUTER_STATE_BYTES: usize = 64;
+const STATUS_OFFSET: usize = 4;
 const BLOCK_REGIONS: [(usize, i16); 6] = [(64, 1484), (256, 9), (512, 8), (1024, 4), (2048, 4), (4096, 4)];
 
-/// The live shared mapping for a negotiated network link.
 #[derive(Debug)]
-pub struct NodeLinkMemory(NonNull<libc::c_void>);
+pub(super) struct Mapping(NonNull<libc::c_void>);
 
 // SAFETY: ownership of the mapping can move between threads. No shared bytes are exposed as Rust references.
-unsafe impl Send for NodeLinkMemory {}
+unsafe impl Send for Mapping {}
 // SAFETY: shared references cannot modify or unmap the region.
-unsafe impl Sync for NodeLinkMemory {}
+unsafe impl Sync for Mapping {}
 
-impl Drop for NodeLinkMemory {
+impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this owner releases its exact live mapping once, with no outstanding references.
         unsafe { munmap(self.0.as_ptr(), PRIMARY_BYTES) }.expect("unmap node-link memory");
     }
 }
 
-impl NodeLinkMemory {
+impl Mapping {
     fn map(fd: BorrowedFd<'_>) -> io::Result<Self> {
         // SAFETY: mmap creates a new shared mapping and does not overwrite another mapping.
         let address = unsafe { mmap(std::ptr::null_mut(), PRIMARY_BYTES, ProtFlags::READ | ProtFlags::WRITE,
             MapFlags::SHARED, fd, 0)? };
         Ok(Self(NonNull::new(address).expect("Linux selected a nonzero mapping address")))
+    }
+}
+
+/// Negotiated initial portal ownership and its shared router states.
+#[derive(Debug)]
+pub struct NodeLinkMemory {
+    _mapping: Mapping,
+    local_portals: u32,
+    paired_portals: u32,
+}
+
+impl NodeLinkMemory {
+    /// Returns the central sublink for a local initial portal.
+    ///
+    /// # Errors
+    /// A surplus portal returns `BrokenPipe`. An index outside the local offer returns `InvalidInput`.
+    pub fn initial_sublink(&self, portal: u32) -> io::Result<u64> {
+        if portal >= self.local_portals { return Err(io::ErrorKind::InvalidInput.into()); }
+        if portal >= self.paired_portals { return Err(io::ErrorKind::BrokenPipe.into()); }
+        Ok(u64::from(portal))
+    }
+}
+
+impl Mapping {
+    fn establish(self, local_portals: u32, remote_portals: u32, stable_bit: u32) -> NodeLinkMemory {
+        let paired_portals = local_portals.min(remote_portals);
+        for index in 0..paired_portals {
+            let offset = INITIAL_STATES_OFFSET + index as usize * ROUTER_STATE_BYTES + STATUS_OFFSET;
+            // SAFETY: the bounded local offer fits the twelve reserved 64-byte states. Each
+            // status is an aligned atomic word, shared with the other end of this link.
+            let status = unsafe { AtomicU32::from_ptr(self.0.as_ptr().cast::<u8>().add(offset).cast()) };
+            status.fetch_or(stable_bit, Ordering::Relaxed);
+        }
+        NodeLinkMemory { _mapping: self, local_portals, paired_portals }
+    }
+
+    pub(super) fn connect_broker(self, remote_portals: u32) -> NodeLinkMemory {
+        self.establish(BROKER_PORTALS, remote_portals, 1)
     }
 }
 
@@ -50,7 +92,7 @@ fn random_name() -> io::Result<[u8; 16]> {
     Ok(bytes)
 }
 
-fn invitation(ticks: i64, broker: &[u8], receiver: &[u8], guid: &[u8]) -> [u8; INVITATION_BYTES] {
+fn invitation(ticks: i64, portals: u32, broker: &[u8], receiver: &[u8], guid: &[u8]) -> [u8; INVITATION_BYTES] {
     let mut data = [0; INVITATION_BYTES];
     crate::network_greeting::write_channel_header(&mut data, ticks, 1);
 
@@ -61,7 +103,7 @@ fn invitation(ticks: i64, broker: &[u8], receiver: &[u8], guid: &[u8]) -> [u8; I
     params[..4].copy_from_slice(&64u32.to_le_bytes());
     params[8..24].copy_from_slice(broker);
     params[24..40].copy_from_slice(receiver);
-    params[44..48].copy_from_slice(&3u32.to_le_bytes());
+    params[44..48].copy_from_slice(&portals.to_le_bytes());
     params[56..60].copy_from_slice(&88u32.to_le_bytes());
 
     let features = &mut node[88..104];
@@ -86,7 +128,7 @@ fn invitation(ticks: i64, broker: &[u8], receiver: &[u8], guid: &[u8]) -> [u8; I
     data
 }
 
-pub(super) fn offer(stream: &UnixStream) -> io::Result<NodeLinkMemory> {
+pub(super) fn offer(stream: &UnixStream) -> io::Result<Mapping> {
     static BROKER: OnceLock<[u8; 16]> = OnceLock::new();
     let broker = match BROKER.get() {
         Some(broker) => broker,
@@ -95,16 +137,16 @@ pub(super) fn offer(stream: &UnixStream) -> io::Result<NodeLinkMemory> {
             BROKER.get_or_init(|| name)
         }
     };
-    let frame = invitation(crate::network_greeting::ticks_us(), broker, &random_name()?, &random_name()?);
+    let frame = invitation(crate::network_greeting::ticks_us(), BROKER_PORTALS, broker, &random_name()?, &random_name()?);
     let fd = memfd_create("shared-memory-region", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL)?;
     ftruncate(&fd, PRIMARY_BYTES as u64)?;
     fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
-    let mapping = NodeLinkMemory::map(fd.as_fd())?;
+    let mapping = Mapping::map(fd.as_fd())?;
     // SAFETY: only this process owns the new, fixed-size, zero-filled region until descriptor transfer.
     let bytes = unsafe { std::slice::from_raw_parts_mut(mapping.0.as_ptr().cast::<u8>(), PRIMARY_BYTES) };
     bytes[..8].copy_from_slice(&1u64.to_le_bytes());
     bytes[8..16].copy_from_slice(&MAX_INITIAL_PORTALS.to_le_bytes());
-    let mut offset = 256 + MAX_INITIAL_PORTALS as usize * 64;
+    let mut offset = INITIAL_STATES_OFFSET + MAX_INITIAL_PORTALS as usize * ROUTER_STATE_BYTES;
     for (stride, count) in BLOCK_REGIONS {
         offset += stride * count as usize;
         let last_next = offset - stride + 2;
@@ -119,7 +161,8 @@ pub(super) fn accept(stream: &UnixStream) -> io::Result<NodeLinkMemory> {
     let mut frame = [0; INVITATION_BYTES];
     let fd = crate::bootstrap::receive_descriptor(stream, &mut frame)?;
     let ticks = i64::from_le_bytes(frame[8..16].try_into().expect("channel timestamp"));
-    if frame != invitation(ticks, &frame[48..64], &frame[64..80], &frame[168..184]) {
+    let portals = u32::from_le_bytes(frame[84..88].try_into().expect("initial portal count"));
+    if frame != invitation(ticks, portals, &frame[48..64], &frame[64..80], &frame[168..184]) {
         return Err(invalid());
     }
     let mode = fcntl_getfl(&fd)?;
@@ -127,7 +170,7 @@ pub(super) fn accept(stream: &UnixStream) -> io::Result<NodeLinkMemory> {
     let file = File::from(fd);
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() != PRIMARY_BYTES as u64 { return Err(invalid()); }
-    NodeLinkMemory::map(file.as_fd())
+    Ok(Mapping::map(file.as_fd())?.establish(crate::network_greeting::NETWORK_PORTALS, portals, 2))
 }
 
 #[cfg(test)]
@@ -170,13 +213,29 @@ mod tests {
         crate::bootstrap::send_descriptor(&browser, &FROZEN[..16], file.as_fd())?;
         (&browser).write_all(&FROZEN[16..])?;
         let peer = accept(&child)?;
+        let owner = owner.connect_broker(crate::network_greeting::NETWORK_PORTALS);
+        for index in 0..3 {
+            assert_eq!(owner.initial_sublink(index)?, u64::from(index));
+            assert_eq!(peer.initial_sublink(index)?, u64::from(index));
+        }
+        for index in 3..8 {
+            assert_eq!(peer.initial_sublink(index).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(owner.initial_sublink(index).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(peer.initial_sublink(8).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        file.read_exact_at(&mut snapshot, 0)?;
+        for index in 0..12 {
+            let start = 256 + 64 * index + 4;
+            let status = u32::from_le_bytes(snapshot[start..start + 4].try_into().unwrap());
+            assert_eq!(status, if index < 3 { 3 } else { 0 });
+        }
         drop(file);
         // SAFETY: both mappings contain the same aligned, initialized 64-bit sublink counter.
-        let next = unsafe { AtomicU64::from_ptr(peer.0.as_ptr().cast::<u64>().add(1)) };
+        let next = unsafe { AtomicU64::from_ptr(peer._mapping.0.as_ptr().cast::<u64>().add(1)) };
         assert_eq!(next.fetch_add(1, Ordering::Relaxed), 12);
         drop(peer);
         // SAFETY: the browser owns its independent mapping of the same counter.
-        assert_eq!(unsafe { AtomicU64::from_ptr(owner.0.as_ptr().cast::<u64>().add(1)) }.load(Ordering::Relaxed), 13);
+        assert_eq!(unsafe { AtomicU64::from_ptr(owner._mapping.0.as_ptr().cast::<u64>().add(1)) }.load(Ordering::Relaxed), 13);
         Ok(())
     }
 

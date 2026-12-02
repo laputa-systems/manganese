@@ -1088,15 +1088,15 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
 #### Frozen network invitation
 
 The headed appliance launch puts the network service in a utility process. To
-record both ipcz greetings, run the existing ABI tracer against the frozen
+record both ipcz greetings and initial parcels, run the existing ABI tracer against the frozen
 archive and extract the messages from that launch's trace directory.
 
 ```sh
 trace_root="$PWD/.work/tmp/network-invitation"
 mkdir -p "$trace_root"
-MANGANESE_ABI_TRACE="$trace_root" make oracle-launch ARCH=x86_64 MODE=headed
+MANGANESE_ABI_TRACE_STRING_BYTES=512 MANGANESE_ABI_TRACE="$trace_root" make oracle-launch ARCH=x86_64 MODE=headed
 # Pass the directory containing status and trace.<pid> for this launch.
-python3 -B oracle/probes/abi/network_invitation.py "$trace_root"/manganese-launch-* "$trace_root/messages"
+python3 -B oracle/probes/abi/network_invitation.py --parcels "$trace_root"/manganese-launch-* "$trace_root/messages"
 ```
 
 Use a fresh trace root for each run and require a passing launch report.
@@ -1141,8 +1141,21 @@ after a real request and disappears from the browser on worker close.
 [Chromium primary-buffer initialization](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/node_link_memory.cc#208)
 and [block allocator layout](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/block_allocator.h#82).
 
-Initial portal ownership and parcel routing remain open. Candidate requests
-still use the existing service framing.
+Each peer marks its side of the three common initial router states stable.
+The five surplus child endpoints report peer closure at sequence length zero.
+Bootstrapped network requests and responses carry the existing service payload
+in ipcz inline AcceptParcel messages on initial sublink 1. The service checks
+the route, node and parcel sequence numbers, frame bounds and absence of
+attached handles before delivering the payload.
+
+Hydrogen’s first broker parcel on sublink 1 is 392 bytes. It carries a
+152-byte Mojo payload naming `metrics.mojom.ChildHistogramFetcherFactory`
+and transfers a portal without a Unix descriptor. The router descriptor names
+sublink 12 and marks its peer closed after one incoming parcel. A separate 184-byte child
+parcel on sublink 2 carries 64 inline bytes without a transferred object.
+The codec test decodes that second frame and reproduces its header exactly.
+Transferred routers, shared fragments, subsequent route closure and the
+native Mojo interface bind remain open.
 
 #### Network-role ABI diagnostic
 
@@ -1225,7 +1238,7 @@ tests passed. The real request trace matched all 100 observed entries in the
 frozen census. To trace the twelve ordinary network-role cases, replace the
 `--exact` argument and test name with
 `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
-With the network SIGSYS handler and shared node-link mapping, all 105 observed entries matched, including worker startup and shutdown.
+With the network SIGSYS handler, shared node-link mapping and inline portal traffic, all 107 observed entries matched, including worker startup and shutdown.
 Use the same exported variables with `make https-document-service` for the frozen
 navigation comparison.
 

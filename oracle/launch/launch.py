@@ -221,6 +221,9 @@ class Session:
         command = appliance.argv(self.resolve_launcher(), mode, start_url, extra)
         trace = os.environ.get("MANGANESE_ABI_TRACE")
         if trace:
+            string_bytes = os.environ.get("MANGANESE_ABI_TRACE_STRING_BYTES", "256")
+            if string_bytes not in ("256", "512"):
+                raise LaunchError("ABI trace string capture must be 256 or 512 bytes")
             ensure_abi_image()
             (self.downloads / ".abi-pid").unlink(missing_ok=True)
         actual = (["sh", "-c", 'echo $$ > /home/browser/Downloads/.abi-pid; kill -STOP $$; unset SHLVL PWD; exec "$@"', "sh", *command]
@@ -243,7 +246,7 @@ class Session:
             directory = Path(trace).resolve() / f"{self.name}-{time.time_ns()}"
             directory.mkdir(parents=True)
             self.sidecar(["sh", "-c", 'while [ ! -s /downloads/.abi-pid ]; do sleep .1; done; '
-                          'p=$(cat /downloads/.abi-pid); strace -f -qq -y --decode-pids=pidns -s 256 -ff -o /trace/trace -p "$p" & '
+                          f'p=$(cat /downloads/.abi-pid); strace -f -qq -y --decode-pids=pidns -s {string_bytes} -ff -o /trace/trace -p "$p" & '
                           't=$!; echo "$t" > /trace/tracer-pid; while [ "$(awk \'/TracerPid/ {print $2}\' /proc/$p/status)" = 0 ]; do '
                           'kill -0 "$t" || exit 1; sleep .1; done; '
                           'kill -CONT "$p"; echo ready > /trace/ready; wait "$t"; '

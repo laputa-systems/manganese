@@ -10,9 +10,9 @@ const GREETING_BYTES: usize = 80;
 const CHANNEL_HEADER: u16 = 16;
 const NODE_HEADER: u8 = 24;
 const CONNECT_FROM_NON_BROKER: u8 = 1;
-const INITIAL_PORTALS: u32 = 8;
+pub(super) const NETWORK_PORTALS: u32 = 8;
 
-fn encode(ticks_us: i64) -> [u8; GREETING_BYTES] {
+fn encode(ticks_us: i64, portals: u32) -> [u8; GREETING_BYTES] {
     let mut data = [0; GREETING_BYTES];
     write_channel_header(&mut data, ticks_us, 0);
     let node = &mut data[usize::from(CHANNEL_HEADER)..];
@@ -20,7 +20,7 @@ fn encode(ticks_us: i64) -> [u8; GREETING_BYTES] {
     node[2] = CONNECT_FROM_NON_BROKER;
     let params = &mut node[usize::from(NODE_HEADER)..];
     params[..4].copy_from_slice(&24u32.to_le_bytes());
-    params[12..16].copy_from_slice(&INITIAL_PORTALS.to_le_bytes());
+    params[12..16].copy_from_slice(&portals.to_le_bytes());
     params[16..20].copy_from_slice(&48u32.to_le_bytes());
     let features = &mut params[24..];
     features[..4].copy_from_slice(&16u32.to_le_bytes());
@@ -42,10 +42,10 @@ pub(super) fn ticks_us() -> i64 {
 }
 
 pub(super) fn send(mut stream: &UnixStream) -> io::Result<()> {
-    stream.write_all(&encode(ticks_us()))
+    stream.write_all(&encode(ticks_us(), NETWORK_PORTALS))
 }
 
-pub(super) fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<()> {
+pub(super) fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<u32> {
     let deadline = Instant::now() + timeout;
     let mut data = [0; GREETING_BYTES];
     let mut pending = &mut data[..];
@@ -69,10 +69,11 @@ pub(super) fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<()> 
         pending = &mut pending[message.bytes..];
     }
     let ticks = i64::from_le_bytes(data[8..16].try_into().expect("channel header timestamp"));
-    if data != encode(ticks) {
+    let portals = u32::from_le_bytes(data[52..56].try_into().expect("initial portal count"));
+    if data != encode(ticks, portals) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported network greeting"));
     }
-    Ok(())
+    Ok(portals)
 }
 
 #[cfg(test)]

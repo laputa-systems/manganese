@@ -486,11 +486,14 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
+const NETWORK_SERVICE_PORTAL: u32 = 1;
+
 #[derive(Debug)]
 pub(crate) struct Socket {
     stream: Async<UnixStream>,
-    _node_link: Option<services::NodeLinkMemory>,
-    sending: smol::lock::Mutex<()>,
+    node_link: Option<services::NodeLinkMemory>,
+    receiving_sequence: std::sync::atomic::AtomicU64,
+    sending: smol::lock::Mutex<u64>,
 }
 
 impl Socket {
@@ -498,26 +501,65 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, _node_link: node_link, sending: smol::lock::Mutex::new(()) })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving_sequence: 0.into(), sending: smol::lock::Mutex::new(0) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
 
     pub(crate) async fn send(&self, message: &impl Serialize) -> io::Result<()> {
         let payload = serde_json_lenient::to_vec(message).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
-        let _sending = self.sending.lock().await;
+        let mut sequence = self.sending.lock().await;
         let mut stream = &self.stream;
-        stream.write_all(&services::encode_length(payload.len())?).await?;
-        stream.write_all(&payload).await
+        if let Some(link) = &self.node_link {
+            let parcel = services::parcel::InlineParcel {
+                sublink: link.initial_sublink(NETWORK_SERVICE_PORTAL)?,
+                node_sequence: *sequence,
+                parcel_sequence: *sequence,
+                payload_len: payload.len(),
+            };
+            let next = sequence.checked_add(1).ok_or_else(|| protocol("parcel sequence exhausted"))?;
+            let header = parcel.header()?;
+            let mut pending = PendingRequest { socket: self, completed: false };
+            stream.write_all(&header).await?;
+            stream.write_all(&payload).await?;
+            stream.write_all(&[0; 7][..parcel.padding()]).await?;
+            *sequence = next;
+            pending.completed = true;
+            Ok(())
+        } else {
+            stream.write_all(&services::encode_length(payload.len())?).await?;
+            stream.write_all(&payload).await
+        }
     }
 
     pub(crate) async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
-        let mut stream = crate::socket_io::SocketReader(&self.stream);
-        let mut header = [0u8; 4];
-        if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
-        stream.read_exact(&mut header[1..]).await?;
-        let mut bytes = vec![0; services::decode_length(header)?];
-        stream.read_exact(&mut bytes).await?;
+        use std::sync::atomic::Ordering;
+        let bytes = if let Some(link) = &self.node_link {
+            let mut stream = crate::socket_io::ParcelReader(&self.stream);
+            let mut header = [0; services::parcel::HEADER_BYTES];
+            if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
+            stream.read_exact(&mut header[1..8]).await?;
+            services::parcel::validate_channel_prefix(header[..8].try_into().unwrap())?;
+            stream.read_exact(&mut header[8..]).await?;
+            let parcel = services::parcel::InlineParcel::decode(&header)?;
+            let expected = self.receiving_sequence.load(Ordering::Relaxed);
+            if parcel.sublink != link.initial_sublink(NETWORK_SERVICE_PORTAL)? || parcel.node_sequence != expected || parcel.parcel_sequence != expected {
+                return Err(protocol("unexpected network service parcel route or sequence"));
+            }
+            let mut bytes = vec![0; parcel.payload_len];
+            stream.read_exact(&mut bytes).await?;
+            stream.read_exact(&mut [0; 7][..parcel.padding()]).await?;
+            self.receiving_sequence.store(expected.checked_add(1).ok_or_else(|| protocol("parcel sequence exhausted"))?, Ordering::Relaxed);
+            bytes
+        } else {
+            let mut stream = crate::socket_io::SocketReader(&self.stream);
+            let mut header = [0; 4];
+            if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
+            stream.read_exact(&mut header[1..]).await?;
+            let mut bytes = vec![0; services::decode_length(header)?];
+            stream.read_exact(&mut bytes).await?;
+            bytes
+        };
         serde_json_lenient::from_slice(&bytes).map(Some).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
     }
 

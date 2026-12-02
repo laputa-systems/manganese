@@ -13,6 +13,7 @@ mod bootstrap;
 mod exec_fds;
 mod network_greeting;
 mod node_link;
+pub mod parcel;
 
 pub use node_link::NodeLinkMemory;
 
@@ -200,8 +201,8 @@ impl NetworkProcess {
         let link = node_link::offer(&parent)?;
         bootstrap::queue(&parent, payload)?;
         let mut worker = Self::spawn_on_channel(command, parent, child_socket)?;
-        worker.channel.node_link = Some(link);
-        network_greeting::receive(&worker.channel.stream, std::time::Duration::from_secs(5))?;
+        let portals = network_greeting::receive(&worker.channel.stream, std::time::Duration::from_secs(5))?;
+        worker.channel.node_link = Some(link.connect_broker(portals));
         Ok(worker)
     }
 
