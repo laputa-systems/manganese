@@ -877,7 +877,8 @@ The musl assembly execs a separate network role with a private inherited Unix so
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
 and receives the response head, then the body over the bounded control channel.
 The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its socket filter,
-and initializes Smol without a timerfd before accepting control traffic.
+and selects Smol's level-triggered stream reactor before accepting control
+traffic.
 The process-host test transfers a real HTTP response, reads `NoNewPrivs: 1`
 from the child, checks the child's filters and open descriptors, compares the
 parent's before and after state, and reaps the child. Run it with:
@@ -1024,9 +1025,15 @@ deadlines through `epoll_pwait`. The same HTTP/1, verified HTTP/1 and
 verified HTTP/2 trace reported four fewer out-of-census entries, all
 from timerfd creation or arming. The IPC and SOCKS byte streams use
 `read(2)` through the Smol readiness registration. This removed the
-`recvfrom` entry with flags zero and null address arguments. Of 94
-observed network-role ABI entries, 20 remain outside the census,
-including epoll options and runtime signal setup.
+`recvfrom` entry with flags zero and null address arguments. The
+stream reactor registers read and write interest as each waiter arrives.
+The same trace reported no `epoll_ctl` mismatches. Of 94 observed
+network-role ABI entries, 15 remain outside the census, including
+`EPOLL_CLOEXEC` at descriptor creation and runtime signal setup.
+To trace all nine network-role tests, replace the `--exact` argument and its
+test name with `--test-threads=1`. That run also matched all observed
+`epoll_ctl` calls and reported 16 of 95 entries outside the census, adding
+`prctl(PR_GET_AUXV)`.
 
 ### Network diagnostics
 

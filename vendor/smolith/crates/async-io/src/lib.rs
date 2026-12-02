@@ -105,6 +105,22 @@ pub fn initialize_reactor_without_timerfd() -> io::Result<()> {
     Reactor::initialize_without_timerfd()
 }
 
+/// Initializes the Linux reactor for byte streams.
+///
+/// Call at startup before using async I/O or timers. The reactor uses
+/// level-triggered read and write readiness and passes deadlines directly to
+/// epoll. File descriptors are registered on the first readiness request.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::AlreadyExists`] if the reactor is initialized,
+/// [`io::ErrorKind::Unsupported`] on a Linux build using the test poll backend,
+/// or an I/O error if epoll initialization fails.
+#[cfg(target_os = "linux")]
+pub fn initialize_stream_reactor() -> io::Result<()> {
+    Reactor::initialize_stream_reactor()
+}
+
 /// A future or stream that emits timed events.
 ///
 /// Timers are futures that output a single [`Instant`] when they fire.

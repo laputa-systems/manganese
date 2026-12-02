@@ -50,6 +50,10 @@ pub use {
     futures_lite::{future, io, pin, ready, stream},
 };
 
+#[cfg(target_os = "linux")]
+#[doc(inline)]
+pub use async_io::initialize_stream_reactor;
+
 #[doc(inline)]
 pub use {async_channel as channel, async_fs as fs, async_lock as lock, async_net as net};
 

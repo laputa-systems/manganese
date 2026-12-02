@@ -20,6 +20,12 @@ use rustix::pipe::{pipe, pipe_with, PipeFlags};
 
 use crate::{Event, PollMode};
 
+#[derive(Clone, Copy, Debug)]
+enum WakeMode {
+    Oneshot,
+    Level,
+}
+
 /// Interface to epoll.
 #[derive(Debug)]
 pub struct Poller {
@@ -28,6 +34,7 @@ pub struct Poller {
 
     /// Notifier used to wake up epoll.
     notifier: Notifier,
+    notifier_mode: WakeMode,
 
     /// File descriptor for the timerfd that produces timeouts.
     ///
@@ -40,6 +47,7 @@ impl Poller {
     /// Creates a new poller.
     pub fn new() -> io::Result<Poller> {
         Self::new_with_timer(
+            WakeMode::Oneshot,
             #[cfg(not(target_os = "redox"))]
             || {
                 timerfd_create(
@@ -53,10 +61,11 @@ impl Poller {
 
     #[cfg(not(target_os = "redox"))]
     pub fn new_without_timerfd() -> io::Result<Poller> {
-        Self::new_with_timer(|| None)
+        Self::new_with_timer(WakeMode::Level, || None)
     }
 
     fn new_with_timer(
+        notifier_mode: WakeMode,
         #[cfg(not(target_os = "redox"))] create_timer: impl FnOnce() -> Option<OwnedFd>,
     ) -> io::Result<Poller> {
         // Create an epoll instance.
@@ -72,6 +81,7 @@ impl Poller {
         let poller = Poller {
             epoll_fd,
             notifier,
+            notifier_mode,
             #[cfg(not(target_os = "redox"))]
             timer_fd,
         };
@@ -86,11 +96,20 @@ impl Poller {
                 )?;
             }
 
-            poller.add(
-                poller.notifier.as_fd().as_raw_fd(),
-                Event::readable(crate::NOTIFY_KEY),
-                PollMode::Oneshot,
-            )?;
+            let notifier = poller.notifier.as_fd();
+            match notifier_mode {
+                WakeMode::Level => epoll::add(
+                    &poller.epoll_fd,
+                    notifier,
+                    epoll::EventData::new_u64(crate::NOTIFY_KEY as u64),
+                    epoll::EventFlags::IN,
+                )?,
+                WakeMode::Oneshot => poller.add(
+                    notifier.as_raw_fd(),
+                    Event::readable(crate::NOTIFY_KEY),
+                    PollMode::Oneshot,
+                )?,
+            }
         }
 
         #[cfg(feature = "tracing")]
@@ -248,13 +267,15 @@ impl Poller {
             "new events",
         );
 
-        // Clear the notification (if received) and re-register interest in it.
+        // Clear the notification and rearm a one-shot notifier.
         self.notifier.clear();
-        self.modify(
-            self.notifier.as_fd(),
-            Event::readable(crate::NOTIFY_KEY),
-            PollMode::Oneshot,
-        )?;
+        if matches!(self.notifier_mode, WakeMode::Oneshot) {
+            self.modify(
+                self.notifier.as_fd(),
+                Event::readable(crate::NOTIFY_KEY),
+                PollMode::Oneshot,
+            )?;
+        }
         Ok(())
     }
 
