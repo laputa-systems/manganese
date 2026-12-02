@@ -16,7 +16,33 @@ use crate::content_decoding::{self, Coding};
 use crate::{Cdp, FetchError, NetworkResponse};
 
 mod sparse;
-pub(crate) use sparse::RangeReply;
+mod truncated;
+
+pub(crate) struct RangeReply {
+    pub(crate) response: NetworkResponse,
+    pub(crate) identity: crate::cdp::ResponseIdentity,
+    pub(crate) transferred: usize,
+}
+
+pub(crate) enum Repair {
+    Sparse(sparse::Repair),
+    Truncated(truncated::Resume),
+}
+
+impl Repair {
+    pub(crate) async fn deliver<F, Fut>(self, base: &RequestInfo, cdp: &Cdp, fetch: F) -> Result<Option<NetworkResponse>, FetchError>
+    where F: FnMut(RequestInfo) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
+        let result = match self {
+            Self::Sparse(repair) => repair.deliver(base, cdp, fetch).await,
+            Self::Truncated(resume) => resume.deliver(base, cdp, fetch).await,
+        };
+        if let Err(error) = &result {
+            let code = error.net_error().unwrap_or(crate::cdp::ERR_FAILED);
+            cdp.loading_failed(&crate::cdp::error_text(code), matches!(error, FetchError::Cancelled));
+        }
+        result
+    }
+}
 
 const ENTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -226,7 +252,7 @@ pub(crate) enum Lookup {
     Hit(NetworkResponse),
     Reading(SharedRead),
     Fetch(Option<Pending>),
-    Repair(sparse::Repair),
+    Repair(Repair),
 }
 
 pub(crate) struct Pending(PendingWrite);
@@ -269,7 +295,9 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
             disk_document = Document::from_disk(disk, &key, scheme).await.map(Rc::new);
             if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
             if normal && scheme == Scheme::Http && disk_document.is_none() && generation == cache.disk_generation.get()
-                && let Some(lookup) = sparse::lookup_complete(cache, &key, request, cdp) { return lookup; }
+                && let Some(lookup) = truncated::lookup(cache, &key, request).or_else(|| sparse::lookup_complete(cache, &key, request, cdp)) {
+                return lookup;
+            }
         }
     }
     let request_time = now();
@@ -331,7 +359,21 @@ impl Pending {
     pub(crate) fn finish(self, response: NetworkResponse, encoded: Option<Vec<u8>>, cdp: &Cdp) -> NetworkResponse {
         match self.0 {
             PendingWrite::Complete(write) => write.finish(response, encoded, cdp),
-            PendingWrite::Sparse(write) => write.finish(response, cdp.take_partial_head()),
+            PendingWrite::Sparse(write) => write.finish(response, cdp.take_response_identity()),
+        }
+    }
+
+    pub(crate) fn store_truncated(self, body: Vec<u8>) {
+        let PendingWrite::Complete(write) = self.0 else { return; };
+        let PendingDocument { cache, slot, flight, scheme } = write;
+        if scheme != Scheme::Http { return; }
+        let (Some(disk), Some(head)) = (cache.disk.as_ref(), flight.head.borrow().clone()) else { return; };
+        let Some(length) = truncated::entity_length(&head.policy) else { return; };
+        if body.len() as u64 >= length || !cache.entries.borrow().iter().any(|entry| Rc::ptr_eq(entry, &slot)) { return; }
+        if let Some(metadata) = chromium_metadata::encode_truncated(&head.policy) {
+            let mut entry = slot.borrow_mut();
+            cache.disk_changed();
+            if disk.write(&entry.key, &metadata, &body).is_ok() { entry.document = None; }
         }
     }
 }

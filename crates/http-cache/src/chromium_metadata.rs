@@ -10,6 +10,7 @@ const PROXY_CHAIN: u32 = 1 << 1;
 const CERTIFICATE: u32 = 1 << 8;
 const CERTIFICATE_STATUS: u32 = 1 << 10;
 const VARY_DATA: u32 = 1 << 11;
+const TRUNCATED: u32 = 1 << 12;
 const WAS_SPDY: u32 = 1 << 13;
 const WAS_ALPN: u32 = 1 << 14;
 const TLS_CONNECTION_STATUS: u32 = 1 << 16;
@@ -23,8 +24,8 @@ const TLS_REQUIRED: u32 = CERTIFICATE | CERTIFICATE_STATUS | TLS_CONNECTION_STAT
 const TLS_SUPPORTED: u32 = TLS_REQUIRED | WAS_SPDY | WAS_ALPN | ALPN_PROTOCOL | KEY_EXCHANGE_GROUP
     | PKP_BYPASSED | PEER_SIGNATURE_ALGORITHM;
 
-#[derive(Clone, Copy)]
-enum StoredBody { Complete, Sparse }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoredBody { Complete, Sparse, Truncated }
 
 /// Application protocol on the connection serving a cached HTTPS response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +69,11 @@ pub fn encode_sparse(cached: &Cached) -> Option<Vec<u8>> {
     encode_entry(cached, None, StoredBody::Sparse)
 }
 
+/// Encodes a plain HTTP response whose body stream contains a prefix.
+pub fn encode_truncated(cached: &Cached) -> Option<Vec<u8>> {
+    encode_entry(cached, None, StoredBody::Truncated)
+}
+
 /// Encodes a complete HTTPS GET and the metadata from its verified connection.
 pub fn encode_https(cached: &Cached, connection: HttpsConnection, verified_chain: &[Vec<u8>]) -> Option<Vec<u8>> {
     encode_entry(cached, Some((connection, verified_chain)), StoredBody::Complete)
@@ -92,6 +98,7 @@ fn encode_entry(cached: &Cached, https: Option<(HttpsConnection, &[Vec<u8>])>, b
     raw.push(0);
     let mut payload = Vec::new();
     let mut flags = EXTRA_FLAGS | 3 | if vary.is_some() { VARY_DATA } else { 0 };
+    if body == StoredBody::Truncated { flags |= TRUNCATED; }
     if let Some((connection, _)) = https {
         flags |= TLS_REQUIRED | CONNECTION_INFO;
         if connection.protocol == HttpsProtocol::H2 { flags |= WAS_SPDY | WAS_ALPN | ALPN_PROTOCOL; }
@@ -154,6 +161,12 @@ pub fn decode_sparse(data: &[u8]) -> Option<Cached> {
     Some(policy)
 }
 
+/// Reads the metadata for a plain HTTP response marked as truncated.
+pub fn decode_truncated(data: &[u8]) -> Option<Cached> {
+    let (policy, _) = decode_entry(data, Scheme::Http, StoredBody::Truncated)?;
+    Some(policy)
+}
+
 /// Decodes a complete HTTPS GET with recorded certificate and negotiation data.
 /// The caller accepts the recorded TLS metadata from the browser's own profile.
 pub fn decode_https(data: &[u8]) -> Option<(Cached, HttpsMetadata)> {
@@ -168,7 +181,8 @@ fn decode_entry(data: &[u8], scheme: Scheme, body: StoredBody) -> Option<(Cached
     let flags = all.u32()?;
     let https = scheme == Scheme::Https;
     let tls_flags = if https { TLS_SUPPORTED } else { 0 };
-    if flags & !(EXTRA_FLAGS | CONNECTION_INFO | VARY_DATA | tls_flags) != 3
+    let partial_flag = if body == StoredBody::Truncated { TRUNCATED } else { 0 };
+    if flags & !(EXTRA_FLAGS | CONNECTION_INFO | VARY_DATA | tls_flags) != (3 | partial_flag)
         || (https && flags & TLS_REQUIRED != TLS_REQUIRED) { return None; }
     let extra = if flags & EXTRA_FLAGS != 0 { all.u32()? } else { 0 };
     if extra & !(ORIGINAL_RESPONSE_TIME | PROXY_CHAIN) != 0 { return None; }
@@ -230,7 +244,7 @@ fn decode_entry(data: &[u8], scheme: Scheme, body: StoredBody) -> Option<(Cached
 
 fn supported_status(status: &[u8], scheme: Scheme, body: StoredBody) -> bool {
     let version = status.get(..9);
-    let code = match body { StoredBody::Complete => b"200", StoredBody::Sparse => b"206" };
+    let code = match body { StoredBody::Complete | StoredBody::Truncated => b"200", StoredBody::Sparse => b"206" };
     (matches!(version, Some(b"HTTP/1.0 " | b"HTTP/1.1 ")) || (scheme == Scheme::Https && version == Some(b"HTTP/2.0 ")))
         && status.get(9..12) == Some(code)
         && (status.len() == 12 || status.get(12) == Some(&b' '))
@@ -293,6 +307,19 @@ mod tests {
         assert!(decoded.fresh_for(|_| None, 3_000_000));
         assert!(!decoded.fresh_for(|_| None, 63_000_000));
         assert_eq!(decoded.validation_headers(|_| None).get(b"if-none-match"), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn truncated_metadata_preserves_the_complete_length_and_excludes_dense_reads() {
+        let headers = HttpResponseHeaders::try_to_create(b"HTTP/1.1 200 OK\r\nContent-Length: 262144\r\nAccept-Ranges: bytes\r\nETag: \"original\"\r\n\r\n").unwrap();
+        let response = Cached::complete_get(&headers, |_| None, 0, 0).unwrap();
+        let partial = encode_truncated(&response).unwrap();
+        assert_eq!(&partial[4..8], &(EXTRA_FLAGS | TRUNCATED | 3).to_le_bytes());
+        assert!(decode(&partial).is_none());
+        assert!(decode_truncated(&encode(&response).unwrap()).is_none());
+        let decoded = decode_truncated(&partial).unwrap();
+        assert_eq!(decoded.headers().content_length(), Some(262144));
+        assert_eq!(decoded.headers().normalized_header(b"etag"), Some(b"\"original\"".to_vec()));
     }
 
     #[test]

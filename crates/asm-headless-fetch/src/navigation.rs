@@ -134,16 +134,21 @@ impl PageNetwork {
             crate::document_cache::Lookup::Repair(repair) => {
                 let result = repair.deliver(&expected, cdp, |request| async {
                     let parameters = RequestParameters::Document { fields: RequestFields::from_info(request),
-                        transfer: DocumentTransfer::Navigation, intercept_head: false, capture_encoded: false };
-                    let reply = process.request(url, parameters, |_| Ok(HeadAction::Read)).await.map_err(FetchError::NetworkRole)?;
-                    Ok(crate::document_cache::RangeReply { response: reply.response, transferred: reply.encoded_length })
+                        transfer: DocumentTransfer::Navigation, intercept_head: false, capture_cache_body: false };
+                    let identity = RefCell::new(None);
+                    let reply = process.request(url, parameters, |head| {
+                        identity.replace(Some(crate::cdp::ResponseIdentity { protocol: head.protocol, status_text: head.status_text }));
+                        Ok(HeadAction::Read)
+                    }).await.map_err(FetchError::NetworkRole)?;
+                    let identity = identity.into_inner().ok_or(FetchError::InvalidTarget)?;
+                    Ok(crate::document_cache::RangeReply { response: reply.response, identity, transferred: reply.encoded_length })
                 }).await?;
                 if let Some(response) = result { return Ok(response); }
                 None
             }
         };
-        let capture_encoded = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
-        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, intercept_head, capture_encoded };
+        let capture_cache_body = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
+        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, intercept_head, capture_cache_body };
         let reply = process.request_with_download(url, parameters, |response| async move {
             let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
@@ -167,8 +172,9 @@ impl PageNetwork {
                 cdp.body_finished(reply.encoded_length, &fields, &reply.response.body);
                 Ok(match pending { Some(write) => write.finish(reply.response, reply.encoded_body, cdp), None => reply.response })
             }
-            Err(error) => {
-                let error = FetchError::NetworkRole(error);
+            Err(failure) => {
+                if let (Some(write), Some(body)) = (pending, failure.truncated_body) { write.store_truncated(body); }
+                let error = FetchError::NetworkRole(failure.error);
                 cdp.loading_failed(&crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)), false);
                 Err(error)
             }

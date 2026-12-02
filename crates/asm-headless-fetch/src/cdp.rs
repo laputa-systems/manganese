@@ -52,12 +52,12 @@ struct NavigationEvents {
     detached: Cell<bool>,
     flight: std::rc::Rc<crate::document_cache::Flight>,
     validation: RefCell<Validation>,
-    partial_head: RefCell<Option<PartialHead>>,
     failure_deferred: Cell<bool>,
     deferred_failure: RefCell<Option<(String, bool)>>,
 }
 
-pub(crate) struct PartialHead {
+#[derive(Debug)]
+pub(crate) struct ResponseIdentity {
     pub(crate) protocol: String,
     pub(crate) status_text: String,
 }
@@ -116,7 +116,9 @@ pub struct Cdp {
     transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
     transport_download: Option<TransportDownload>,
     transport_length: Cell<Option<usize>>,
-    encoded_cache: RefCell<EncodedCache>,
+    record_response_identity: bool,
+    response_identity: RefCell<Option<ResponseIdentity>>,
+    cache_body_capture: RefCell<CacheBodyCapture>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
     fetch_publisher: Option<EventPublisher>,
@@ -140,19 +142,21 @@ enum Authentication {
 }
 
 #[derive(Default)]
-enum EncodedCache {
+enum CacheBodyCapture {
     #[default]
     Disabled,
     Capture,
     Received(Vec<u8>),
+    Truncated(Vec<u8>),
 }
 
-impl std::fmt::Debug for EncodedCache {
+impl std::fmt::Debug for CacheBodyCapture {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Disabled => "Disabled",
             Self::Capture => "Capture",
             Self::Received(_) => "Received",
+            Self::Truncated(_) => "Truncated",
         })
     }
 }
@@ -199,7 +203,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), encoded_cache: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -208,7 +212,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), partial_head: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
+        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
     }
 
     pub(crate) fn with_transport_head(transport_head: smol::channel::Sender<TransportHead>) -> Self {
@@ -226,22 +230,36 @@ impl Cdp {
         if self.transport_download.as_ref().is_some_and(|download| download.active.get()) { BodyMode::Raw } else { mode }
     }
 
-    pub(crate) fn preserve_encoded_body(&self) { self.encoded_cache.replace(EncodedCache::Capture); }
+    pub(crate) fn capture_cache_body(&self) { self.cache_body_capture.replace(CacheBodyCapture::Capture); }
 
     pub(crate) fn take_encoded_body(&self) -> Option<Vec<u8>> {
-        match self.encoded_cache.take() {
-            EncodedCache::Received(body) => Some(body),
+        match self.cache_body_capture.take() {
+            CacheBodyCapture::Received(body) => Some(body),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn preserve_truncated_body(&self, status: i32, body: Vec<u8>) {
+        if status == 200 && !body.is_empty() && body.len() <= MAX_ENTRY_BYTES
+            && matches!(*self.cache_body_capture.borrow(), CacheBodyCapture::Capture) {
+            self.cache_body_capture.replace(CacheBodyCapture::Truncated(body));
+        }
+    }
+
+    pub(crate) fn take_truncated_body(&self) -> Option<Vec<u8>> {
+        match self.cache_body_capture.take() {
+            CacheBodyCapture::Truncated(body) => Some(body),
             _ => None,
         }
     }
 
     pub(crate) async fn decode_body(&self, mode: BodyMode, status: i32, fields: &[(&[u8], &[u8])], body: Vec<u8>) -> Result<Vec<u8>, ()> {
         let mode = self.decoding_mode(mode);
-        let encoded = (matches!(*self.encoded_cache.borrow(), EncodedCache::Capture) && mode == BodyMode::Document && status == 200
+        let encoded = (matches!(*self.cache_body_capture.borrow(), CacheBodyCapture::Capture) && mode == BodyMode::Document && status == 200
             && !body.is_empty() && body.len() <= MAX_ENTRY_BYTES && disk_coding(fields).is_some()).then(|| body.clone());
         let body = content_decoding::decode(mode, status, fields, body).await?;
         if let Some(encoded) = encoded && encoded.len().saturating_add(body.len()) <= MAX_ENTRY_BYTES {
-            self.encoded_cache.replace(EncodedCache::Received(encoded));
+            self.cache_body_capture.replace(CacheBodyCapture::Received(encoded));
         }
         Ok(body)
     }
@@ -264,7 +282,9 @@ impl Cdp {
         }
     }
 
-    pub(crate) fn take_partial_head(&self) -> Option<PartialHead> { self.navigation.as_ref()?.partial_head.take() }
+    pub(crate) fn recording_identity() -> Self { Self { record_response_identity: true, ..Self::disabled() } }
+
+    pub(crate) fn take_response_identity(&self) -> Option<ResponseIdentity> { self.response_identity.take() }
 
     pub(crate) fn cache_flight(&self) -> &std::rc::Rc<crate::document_cache::Flight> {
         &self.navigation.as_ref().expect("the shared cache belongs to a navigation").flight
@@ -491,6 +511,9 @@ impl Cdp {
     }
 
     pub(crate) fn publish_response_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        if self.record_response_identity || (status == 206 && !from_disk_cache && self.navigation.is_some()) {
+            self.response_identity.replace(Some(ResponseIdentity { protocol: protocol.to_owned(), status_text: status_text.to_owned() }));
+        }
         let is_download = crate::download::is_download(status, headers, mime_type);
         let starts_download = is_download && (200..300).contains(&status) && !matches!(status, 204 | 205);
         if let Some(sender) = &self.transport_head {
@@ -517,9 +540,6 @@ impl Cdp {
         } else { None };
         let mut redirect = None;
         if let Some(navigation) = &self.navigation {
-            if status == 206 && !from_disk_cache {
-                navigation.partial_head.replace(Some(PartialHead { protocol: protocol.to_owned(), status_text: status_text.to_owned() }));
-            }
             let state = self.state.borrow();
             let request = state.request.as_ref().expect("a response follows its request");
             let timestamp = timestamp();

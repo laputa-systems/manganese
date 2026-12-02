@@ -85,7 +85,7 @@ fn document_fields(headers: &http1::response_headers::HttpResponseHeaders) -> Ve
     }).collect()
 }
 
-fn strong_tag(headers: &http1::response_headers::HttpResponseHeaders) -> Option<Vec<u8>> {
+pub(super) fn strong_tag(headers: &http1::response_headers::HttpResponseHeaders) -> Option<Vec<u8>> {
     let tag = headers.normalized_header(b"etag")?;
     if tag.len() < 2 || tag[0] != b'"' || *tag.last()? != b'"' || tag[1..tag.len() - 1].contains(&b'"') { return None; }
     Some(tag)
@@ -107,7 +107,7 @@ pub(super) fn lookup(cache: &Rc<DocumentCache>, key: String, range: ByteRange, i
             && missing.len() <= crate::navigation::MAX_DOCUMENT_REQUESTS && missing.as_slice() != [interval.clone()];
         if can_refill {
             let view = View::Partial(interval);
-            return Lookup::Repair(Repair::new(cache, key, entity, view, missing));
+            return Lookup::Repair(super::Repair::Sparse(Repair::new(cache, key, entity, view, missing)));
         }
         info.caller_headers.push((b"If-Range".to_vec(), entity.tag));
         let Ok(prepared) = PreparedRequest::new(info) else {
@@ -132,11 +132,6 @@ enum View {
     Complete { validate_prefix: u64 },
 }
 
-pub(crate) struct RangeReply {
-    pub(crate) response: NetworkResponse,
-    pub(crate) transferred: usize,
-}
-
 pub(crate) struct Repair {
     cache: Rc<DocumentCache>,
     generation: u64,
@@ -158,7 +153,7 @@ pub(super) fn lookup_complete(cache: &Rc<DocumentCache>, key: &str, request: &Pr
     }
     let validate_prefix = missing.first()?.start;
     if validate_prefix == 0 || missing.len() >= crate::navigation::MAX_DOCUMENT_REQUESTS { return None; }
-    Some(Lookup::Repair(Repair::new(cache, key.to_owned(), entity, View::Complete { validate_prefix }, missing)))
+    Some(Lookup::Repair(super::Repair::Sparse(Repair::new(cache, key.to_owned(), entity, View::Complete { validate_prefix }, missing))))
 }
 
 impl Repair {
@@ -167,11 +162,11 @@ impl Repair {
     }
 
     pub(crate) async fn deliver<F, Fut>(mut self, base: &RequestInfo, cdp: &Cdp, mut fetch: F) -> Result<Option<NetworkResponse>, FetchError>
-    where F: FnMut(RequestInfo) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
+    where F: FnMut(RequestInfo) -> Fut, Fut: Future<Output = Result<super::RangeReply, FetchError>> {
         let mut transferred = 0usize;
         let mut cacheable = true;
         if let View::Complete { validate_prefix } = self.view {
-            let request = self.prepare(base, 0..validate_prefix, b"If-None-Match");
+            let request = range_request(base, &(0..validate_prefix), b"If-None-Match", &self.entity.tag);
             let reply = fetch(request).await?;
             if reply.response.status != 304 || field(&reply.response, b"etag").is_some_and(|tag| tag != self.entity.tag) {
                 self.discard();
@@ -181,9 +176,9 @@ impl Repair {
             transferred = reply.transferred;
         }
         for interval in &self.missing {
-            let request = self.prepare(base, interval.clone(), b"If-Range");
+            let request = range_request(base, interval, b"If-Range", &self.entity.tag);
             let reply = fetch(request).await?;
-            if !self.validates(interval, &reply.response) {
+            if !valid_range(&reply.response, interval, self.entity.size, &self.entity.tag) {
                 self.discard();
                 return Ok(None);
             }
@@ -208,29 +203,30 @@ impl Repair {
 
     fn discard(&self) { discard_if_current(&self.cache, &self.key, self.generation); }
 
-    fn prepare(&self, base: &RequestInfo, interval: Range<u64>, validator: &[u8]) -> RequestInfo {
-        let mut info = base.clone();
-        info.caller_headers.extend([
-            (b"Range".to_vec(), format!("bytes={}-{}", interval.start, interval.end - 1).into_bytes()),
-            (validator.to_vec(), self.entity.tag.clone()),
-        ]);
-        info
-    }
+}
 
-    fn validates(&self, interval: &Range<u64>, response: &NetworkResponse) -> bool {
-        if response.status != 206 || response.body.len() as u64 != interval.end - interval.start { return false; }
-        let headers = http_cache::headers::build(b"HTTP/1.1 206 Partial Content", &response.headers);
-        let Some(content) = headers.normalized_header(b"content-range").and_then(|value| ContentRange::parse(&value)) else { return false; };
-        !headers.has_header(b"content-encoding") && strong_tag(&headers).is_some_and(|tag| tag == self.entity.tag)
-            && content.total == self.entity.size && content.bytes == *interval
-    }
+pub(super) fn range_request(base: &RequestInfo, interval: &Range<u64>, validator: &[u8], tag: &[u8]) -> RequestInfo {
+    let mut info = base.clone();
+    info.caller_headers.extend([
+        (b"Range".to_vec(), format!("bytes={}-{}", interval.start, interval.end - 1).into_bytes()),
+        (validator.to_vec(), tag.to_vec()),
+    ]);
+    info
+}
+
+pub(super) fn valid_range(response: &NetworkResponse, interval: &Range<u64>, total: u64, expected_tag: &[u8]) -> bool {
+    if response.status != 206 || response.body.len() as u64 != interval.end - interval.start { return false; }
+    let headers = http_cache::headers::build(b"HTTP/1.1 206 Partial Content", &response.headers);
+    let Some(content) = headers.normalized_header(b"content-range").and_then(|value| ContentRange::parse(&value)) else { return false; };
+    !headers.has_header(b"content-encoding") && strong_tag(&headers).is_some_and(|tag| tag == expected_tag)
+        && content.total == total && content.bytes == *interval
 }
 
 fn field<'a>(response: &'a NetworkResponse, name: &[u8]) -> Option<&'a [u8]> {
     response.headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim_ascii())
 }
 
-fn no_store(response: &NetworkResponse) -> bool {
+pub(super) fn no_store(response: &NetworkResponse) -> bool {
     response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"cache-control"))
         .any(|(_, value)| value.split(|byte| *byte == b',').any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-store")))
 }
@@ -258,14 +254,14 @@ pub(super) struct Write {
 }
 
 impl Write {
-    pub(super) fn finish(self, response: NetworkResponse, head: Option<crate::cdp::PartialHead>) -> NetworkResponse {
+    pub(super) fn finish(self, response: NetworkResponse, head: Option<crate::cdp::ResponseIdentity>) -> NetworkResponse {
         if self.generation != self.cache.disk_generation.get() { return response; }
         if response.status == 200 || no_store(&response) { discard_if_current(&self.cache, &self.key, self.generation); }
         else if let Some(head) = head && let Some(metadata) = self.metadata(&response, &head) { self.store(metadata, &response.body); }
         response
     }
 
-    fn metadata(&self, response: &NetworkResponse, head: &crate::cdp::PartialHead) -> Option<(Cached, ContentRange, Vec<u8>)> {
+    fn metadata(&self, response: &NetworkResponse, head: &crate::cdp::ResponseIdentity) -> Option<(Cached, ContentRange, Vec<u8>)> {
         if response.status != 206 || response.body.len() > MAX_ENTRY_BYTES { return None; }
         let version = match head.protocol.as_str() { "http/1.0" => "HTTP/1.0", "http/1.1" => "HTTP/1.1", _ => return None };
         let status = format!("{version} 206 {}", head.status_text);

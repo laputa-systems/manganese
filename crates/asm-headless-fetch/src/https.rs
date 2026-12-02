@@ -1679,7 +1679,7 @@ async fn https_request_through(
             crate::document_cache::Lookup::Fetch(pending) => pending,
             crate::document_cache::Lookup::Repair(_) => unreachable!("sparse disk entries are plain HTTP"),
         };
-        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.preserve_encoded_body(); }
+        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.capture_cache_body(); }
         let fetch = async {
             let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
             crate::netlog::proxy_resolution(log, relay);

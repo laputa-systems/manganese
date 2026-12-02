@@ -861,10 +861,11 @@ async fn http_request_through(
                     let (egress, retained, spawn) = (&egress, &retained, &spawn);
                     async move {
                         let request = PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
-                        let private = Cdp::disabled();
+                        let private = Cdp::recording_identity();
                         let response = fetch_prepared_events(egress, retained, relay, &request, log, &private, spawn, None, mode, None).await
                             .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))?;
-                        Ok(crate::document_cache::RangeReply { response, transferred: private.transport_length().unwrap_or(0) })
+                        let identity = private.take_response_identity().ok_or(FetchError::InvalidTarget)?;
+                        Ok(crate::document_cache::RangeReply { response, identity, transferred: private.transport_length().unwrap_or(0) })
                     }
                 }).await?;
                 if let Some(response) = result {
@@ -875,7 +876,7 @@ async fn http_request_through(
                 None
             }
         };
-        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.preserve_encoded_body(); }
+        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.capture_cache_body(); }
         let fetch = async {
             fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None, mode, head_gate).await
                 .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
@@ -899,7 +900,14 @@ async fn http_request_through(
         tasks.borrow_mut().clear();
         retained.release();
         if result.is_ok() && cdp.has_auth_retry() { guard.disarm(); }
-        result.map(|response| match pending { Some(write) => write.finish(response, cdp.take_encoded_body(), cdp), None => response })
+        match (result, pending) {
+            (Ok(response), Some(write)) => Ok(write.finish(response, cdp.take_encoded_body(), cdp)),
+            (Err(error), Some(write)) => {
+                if let Some(body) = cdp.take_truncated_body() { write.store_truncated(body); }
+                Err(error)
+            }
+            (result, None) => result,
+        }
     }).await
 }
 
@@ -1148,6 +1156,10 @@ async fn fetch_prepared_events(
                 }
             }
             Some(Err(error)) => {
+                if matches!(error, SendError::Net(http1::net_error::NetError::ContentLengthMismatch))
+                    && !response.headers.has_header(b"content-encoding") {
+                    cdp.preserve_truncated_body(status, body);
+                }
                 cdp.loading_failed(&send_error_text(&error), false);
                 return Err(error);
             }

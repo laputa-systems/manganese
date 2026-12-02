@@ -8,7 +8,7 @@ use diagnostics::Collector;
 use smol::channel::{Receiver, Sender};
 
 use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkHead, NetworkRole,
-    ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
+    ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
 
@@ -23,12 +23,12 @@ struct Request {
     url: String,
     parameters: RequestParameters,
     notices: Sender<Notice>,
-    result: Sender<Result<ProcessResponse, RequestError>>,
+    result: Sender<Result<ProcessResponse, ProcessFailure>>,
 }
 
 struct ActiveRequest<'a> {
     notices: Sender<Notice>,
-    result: Sender<Result<ProcessResponse, RequestError>>,
+    result: Sender<Result<ProcessResponse, ProcessFailure>>,
     response: InboundResponse,
     cancelled: bool,
     waits_for_decision: bool,
@@ -64,12 +64,13 @@ impl ProcessDocuments {
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
-        self.request_with_download(url, parameters, |response| std::future::ready(observe(response.head)), |_| async { Err(protocol("unexpected download data")) }).await
+        self.request_with_download(url, parameters, |response| std::future::ready(observe(response.head)), |_| async { Err(protocol("unexpected download data")) })
+            .await.map_err(|failure| failure.error)
     }
 
     pub(crate) async fn request_with_download<H, B>(&self, url: &str, parameters: RequestParameters,
         mut observe: impl FnMut(TransportHead) -> H, mut consume: impl FnMut(Vec<u8>) -> B)
-        -> Result<ProcessResponse, RequestError>
+        -> Result<ProcessResponse, ProcessFailure>
     where H: Future<Output = io::Result<HeadAction>>, B: Future<Output = io::Result<()>> {
         let (send, notices) = smol::channel::bounded(2);
         let (result, completed) = smol::channel::bounded(1);
@@ -223,7 +224,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                         request.notify(Notice::Head { response, decision_id: request.waits_for_decision.then_some(id) })?;
                     }
                     Progress::Body => (),
-                    Progress::Complete(Err(RequestError::Cancelled)) => {
+                    Progress::Complete(Err(ProcessFailure { error: RequestError::Cancelled, .. })) => {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "the network role cancelled without a request"));
                     }
                     Progress::Complete(result) => {

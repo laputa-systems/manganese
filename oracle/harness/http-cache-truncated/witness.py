@@ -24,9 +24,15 @@ NEW_ETAG = '"new-entity"'
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog='Ctrl-C closes the browser and exits by SIGINT.')
     parser.add_argument('root', type=Path, help='fresh scratch directory for the profile and cache')
-    parser.add_argument('--frozen-browser', type=Path, required=True, help='extracted Hydrogen chrome executable')
+    parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
+    parser.add_argument('--mixed', action='store_true', help='use both the candidate and Hydrogen')
+    parser.add_argument('--candidate-first', action='store_true', help='in a mixed run, let the candidate write the prefix')
     parser.add_argument('--changed-etag', action='store_true', help='replace the entity before the restart')
     args = parser.parse_args()
+    if (args.mixed and args.frozen_browser is None) or (args.candidate_first and not args.mixed):
+        parser.error('--mixed requires --frozen-browser, and --candidate-first requires --mixed')
+    writer = None if args.candidate_first else args.frozen_browser
+    resumer = None if args.mixed and not args.candidate_first else args.frozen_browser
     root = args.root.resolve(strict=True)
     profile, disk = root / 'profile', root / 'disk'
     fixture.LOG = root / 'relays.jsonl'
@@ -137,7 +143,8 @@ def main():
         ) or data[meta_end:len(data) - 24] != hashlib.sha256(key).digest():
             raise ValueError('invalid truncated cache stream footer')
         size, flags, extra = struct.unpack_from('<III', metadata)
-        if (size, flags, extra) != (len(metadata) - 4, 0x80041003, 6):
+        expected_flags = (0x80041003, 6) if writer is not None else (0x80001003, 4)
+        if (size, flags, extra) != (len(metadata) - 4, *expected_flags):
             raise ValueError(f'unexpected truncated metadata: size={size}, flags={flags:#x}, extra={extra:#x}')
         if b'HTTP/1.1 200 OK\0' not in metadata or f'Content-Length: {len(ENTITY)}'.encode() not in metadata:
             raise ValueError('truncated metadata lost the original response')
@@ -154,11 +161,11 @@ def main():
             cleanup.callback(stop_server, server, worker)
         relay = f'127.0.0.1:{socks.server_address[1]}'
         print(relay, flush=True)
-        with browser_session(args.frozen_browser, profile, disk, relay) as client:
+        with browser_session(writer, profile, disk, relay) as client:
             navigate(client, 'failed')
         shutil.copytree(disk, root / 'truncated-disk')
         inspect_truncated()
-        with browser_session(args.frozen_browser, profile, disk, relay) as client:
+        with browser_session(resumer, profile, disk, relay) as client:
             navigate(client, 'resumed')
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             navigate(client, 'reopened')

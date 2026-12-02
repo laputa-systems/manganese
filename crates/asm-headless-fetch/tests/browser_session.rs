@@ -170,8 +170,22 @@ fn disk_cache_reopens_sparse_ranges_in_both_transports() {
     }
 }
 
+#[test]
+fn disk_cache_recovers_truncated_documents_in_both_transports() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
+    let browser = browser.as_deref().map(Path::new);
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        for changed_etag in [false, true] {
+            run_disk_cache_probe(browser, transport, DiskCacheProbe::Truncated { changed_etag, candidate_first: false });
+            if browser.is_some() {
+                run_disk_cache_probe(browser, transport, DiskCacheProbe::Truncated { changed_etag, candidate_first: true });
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-enum DiskCacheProbe { Plain, Gzip, CookieVary, Sparse }
+enum DiskCacheProbe { Plain, Gzip, CookieVary, Sparse, Truncated { changed_etag: bool, candidate_first: bool } }
 
 #[derive(Clone, Copy)]
 enum CacheProbeTransport { Local, Process }
@@ -226,7 +240,10 @@ fn run_auth_fixture(script: &str, arguments: &[&str], routes: &[usize], expected
 fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, fixture: DiskCacheProbe) {
     let mode = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
     let reference = if browser.is_some() { "frozen" } else { "internal" };
-    let variant = match fixture { DiskCacheProbe::Plain => "plain", DiskCacheProbe::Gzip => "gzip", DiskCacheProbe::CookieVary => "cookie-vary", DiskCacheProbe::Sparse => "sparse" };
+    let variant = match fixture {
+        DiskCacheProbe::Plain => "plain", DiskCacheProbe::Gzip => "gzip", DiskCacheProbe::CookieVary => "cookie-vary", DiskCacheProbe::Sparse => "sparse",
+        DiskCacheProbe::Truncated { .. } => "truncated",
+    };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("disk-cache-restart-{}-{mode}-{reference}-{variant}", std::process::id()));
     std::fs::create_dir_all(root.join("profile/Default")).unwrap();
@@ -234,6 +251,7 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
         DiskCacheProbe::Plain | DiskCacheProbe::Gzip => "devtools-endpoint/document_cache_restart.py",
         DiskCacheProbe::CookieVary => "http-cache-vary/witness.py",
         DiskCacheProbe::Sparse => "http-cache-range/witness.py",
+        DiskCacheProbe::Truncated { .. } => "http-cache-truncated/witness.py",
     };
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);
     let mut process = Command::new("python3");
@@ -241,6 +259,11 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
     if matches!(fixture, DiskCacheProbe::Gzip) { process.arg("--gzip"); }
     if matches!(fixture, DiskCacheProbe::Sparse) && browser.is_some() { process.arg("--mixed"); }
+    if let DiskCacheProbe::Truncated { changed_etag, candidate_first } = fixture {
+        if browser.is_some() { process.arg("--mixed"); }
+        if changed_etag { process.arg("--changed-etag"); }
+        if candidate_first { process.arg("--candidate-first"); }
+    }
     let mut peer = FixtureProbe(process.spawn().expect("the cache restart probe starts"));
     let mut input = peer.0.stdin.take().expect("the cache restart probe accepts commands");
     let mut responses = BufReader::new(peer.0.stdout.take().expect("the cache restart probe reports its state")).lines();

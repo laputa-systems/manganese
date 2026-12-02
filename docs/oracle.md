@@ -373,8 +373,8 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
 ```
 
 The restart witness launches Hydrogen with `--no-sandbox` on the native host. The production
-guest and profile recovery under abrupt shutdown still need coverage. Legacy MD5 Vary
-metadata, stacked content codings and sparse entries still need persistence support.
+guest and profile recovery under abrupt shutdown still need coverage. Complete entries
+still need legacy MD5 Vary metadata and stacked content-coding support.
 
 The HTTPS restart witness runs the pinned browser with a private trust root in a disposable
 container. Both writer orders reuse the same profile and cache. The first load verifies the
@@ -404,8 +404,8 @@ Both live transports match this origin sequence and serve the exact reconstructe
 body. The mixed run starts with a Hydrogen entry, reads and extends it in Manganese,
 and completes it in Hydrogen after another restart. DevTools sends the Range header
 before or after `Network.enable` and clears it through `Network.disable`. The live
-sparse path covers complete unencoded HTTP intervals with a strong ETag. HTTPS,
-encoded intervals and recovery of truncated responses remain open.
+sparse path covers complete unencoded HTTP intervals with a strong ETag. HTTPS
+and encoded intervals remain open.
 [Chromium sparse file format](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_entry_format.h)
 
 ```sh
@@ -414,6 +414,24 @@ python3 -B oracle/harness/http-cache-range/witness.py "$scratch" --frozen-browse
 MANGANESE_FROZEN_BROWSER="$BROWSER/chrome" \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session disk_cache_reopens_sparse_ranges_in_both_transports
+```
+
+The truncated-response witness closes a cacheable HTTP 200 after 64 KiB of a
+256 KiB body. The initial navigation reports `ERR_CONTENT_LENGTH_MISMATCH`, and
+the stored stream retains the prefix, full entity length and truncated flag.
+After restart, both browsers probe the next byte with `If-Range` and fetch the
+tail when the strong ETag still matches. A changed ETag returns the new full body
+on the probe. The next restart serves the complete response from disk without an
+origin request. Both Manganese transports pass with either writer order and in
+candidate-only runs. The execed child sends the prefix over the bounded cache
+channel only for an eligible request ending in a content-length mismatch. The
+live recovery path covers unencoded plain HTTP responses with `Accept-Ranges: bytes`
+and a strong ETag. Abrupt process death and HTTPS recovery remain open.
+
+```sh
+MANGANESE_FROZEN_BROWSER="$BROWSER/chrome" \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session disk_cache_recovers_truncated_documents_in_both_transports
 ```
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
