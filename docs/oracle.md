@@ -1113,7 +1113,7 @@ on stderr and `SIGABRT` in the exit status returned to the parent.
 Build the network-role suite with the adapted x86-64 musl standard library
 from the repository root. The preparation step checks the pinned signal-handler
 source, copies the standard-library source to scratch, and applies
-the Manganese alternate-stack patch there. Cargo rebuilds the target standard
+the Manganese fault-handler patch there. Cargo rebuilds the target standard
 library and worker offline. The source override is specific to the pinned Cargo
 nightly. Keep the prepared source and build directory for subsequent runs.
 
@@ -1124,22 +1124,39 @@ export __CARGO_TESTS_ONLY_SRC_ROOT
 export CARGO_TARGET_DIR="$PWD/.work/tmp/network-role-target"
 export CARGO_UNSTABLE_BUILD_STD=std,panic_abort
 cargo test --locked --offline \
-  --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test network_role --test network_signal_mask -- --include-ignored
 ```
+
+The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
+alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
+dispositions it replaced. For a user-generated fault signal, it restores the
+displaced disposition and queues the original signal information to the same
+thread. The signal-mask witness sends one signal after a successful HTTP
+request and checks the reaped status for both SIGBUS and SIGSEGV. The guarded
+stack witness separately requires the overflow diagnostic and SIGABRT.
+[Pinned Crashpad signal handling](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/crashpad/crashpad/util/posix/signals.cc#302)
 
 The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
 adapted probe issued zero, installed both alternate stacks, identified the
-overflowing thread on stderr and terminated with `SIGABRT`. All 13
-network-role tests passed with the adapted library. Its request trace had
-four of 102 entries outside the census. The twelve ordinary network-role
-cases had the same four of 105. All four are SIGBUS and SIGSEGV disposition
-queries and installations. Use the same exported variables with
-`make https-document-service` for the frozen comparison.
+overflowing thread on stderr and terminated with `SIGABRT`. The 13 network-role and two signal-mask
+tests passed. The real request trace matched all 100 observed entries in the
+frozen census. To trace the twelve ordinary network-role cases, replace the
+`--exact` argument and test name with
+`--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
+All 103 entries matched, including worker startup and shutdown.
+Use the same exported variables with `make https-document-service` for the frozen
+navigation comparison.
 
-To reproduce the twelve network-role cases in the original trace, replace the
-`--exact` argument and its test name with `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
-That run found the same five of 93 entries
-outside the census. For a focused trace of refused connects, select
+For the external fault test, trace the `network_signal_mask` test executable
+with `--exact --ignored a_single_user_fault_signal_terminates_the_serving_worker`.
+Both signals retained the original sender PID, UID and `SI_USER` code on
+redelivery. Three of 96 entries fell outside the frozen census: the fixture's
+core-file resource limit and the two `rt_tgsigqueueinfo` argument combinations
+for user-generated SIGBUS and SIGSEGV. The frozen trace includes other fault
+signals. Full process-host and appliance-kernel qualification remain open.
+
+For a focused trace of refused connects, select
 `the_network_role_reports_relay_refusal_without_contacting_the_origin`.
 Smol arms both directions for the connect waiter, then reads `SO_ERROR`.
 Five runs matched the censused `epoll_pwait` results and reported the

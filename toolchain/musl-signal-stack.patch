@@ -1,6 +1,113 @@
 --- a/std/src/sys/pal/unix/stack_overflow/handler_signal.rs
 +++ b/std/src/sys/pal/unix/stack_overflow/handler_signal.rs
-@@ -154,14 +154,14 @@
+@@ -14,6 +14,13 @@
+ use crate::sys::pal::unix::conf;
+ use crate::{io, mem, ptr};
+
++#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
++fn displaced_action(signal: libc::c_int) -> &'static crate::sync::OnceLock<sigaction> {
++    static BUS: crate::sync::OnceLock<sigaction> = crate::sync::OnceLock::new();
++    static SEGV: crate::sync::OnceLock<sigaction> = crate::sync::OnceLock::new();
++    if signal == SIGBUS { &BUS } else { &SEGV }
++}
++
+ /// Signal handler for the SIGSEGV and SIGBUS handlers.
+ ///
+ /// We've got guard pages (unmapped pages) at the end of every thread's
+@@ -46,13 +53,15 @@
+     info: *mut libc::siginfo_t,
+     _data: *mut libc::c_void,
+ ) {
+-    // SAFETY: this pointer is provided by the system and will always point to a valid `siginfo_t`.
+-    let fault_addr = unsafe { (*info).si_addr().addr() };
++    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
++    // SAFETY: the kernel supplied siginfo. User-generated signals carry
++    // sender information in the union instead of a fault address.
++    let user_generated = unsafe { (*info).si_code <= 0 };
++    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "musl")))]
++    let user_generated = false;
+
+-    // `with_current_info` expects that the process aborts after it is
+-    // called. If the signal was not caused by a memory access, this might
+-    // not be true. We detect this by noticing that the `si_addr` field is
+-    // zero if the signal is synthetic.
++    // SAFETY: the kernel supplied siginfo; only a memory fault has a guard address.
++    let fault_addr = if user_generated { 0 } else { unsafe { (*info).si_addr().addr() } };
+     if fault_addr != 0 {
+         with_current_info(|thread_info| {
+             // If the faulting address is within the guard page, then we print a
+@@ -79,8 +88,26 @@
+     // SAFETY: assuming all platforms define struct sigaction as "zero-initializable"
+     let mut action: sigaction = unsafe { mem::zeroed() };
+     action.sa_sigaction = SIG_DFL;
+-    // SAFETY: pray this is a well-behaved POSIX implementation of fn sigaction
+-    unsafe { sigaction(signum, &action, ptr::null_mut()) };
++    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
++    let action = displaced_action(signum).get().unwrap_or(&action);
++    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "musl")))]
++    let action = &action;
++    // SAFETY: the saved disposition and the default fallback are initialized.
++    let reset = unsafe { sigaction(signum, action, ptr::null_mut()) };
++    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
++    if user_generated {
++        // SAFETY: the current signal is blocked until return. Queue its original
++        // siginfo to this thread after restoring the default disposition.
++        unsafe {
++            if reset != 0 || libc::syscall(
++                libc::SYS_rt_tgsigqueueinfo, libc::getpid(), libc::syscall(libc::SYS_gettid), signum, info,
++            ) != 0 {
++                libc::_exit(191);
++            }
++        }
++    }
++    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "musl")))]
++    let _ = reset;
+
+     // See comment above for why this function returns.
+ }
+@@ -113,10 +140,17 @@
+         return;
+     }
+
+-    // SAFETY: C structures are always zero-initializable.
+-    let mut action: sigaction = unsafe { mem::zeroed() };
+     for &signal in &[SIGSEGV, SIGBUS] {
+-        // SAFETY: just fetches the current signal handler into action
++        // SAFETY: a zeroed sigaction selects the default handler with an empty mask.
++        let mut action: sigaction = unsafe { mem::zeroed() };
++        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
++        // Chromium content startup resets inherited fault dispositions before
++        // the crash handler takes ownership, including when launched directly.
++        if unsafe { sigaction(signal, &action, ptr::null_mut()) } != 0 {
++            rtabort!("failed to reset fault signal disposition");
++        }
++        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "musl")))]
++        // SAFETY: the kernel writes the current disposition into action.
+         unsafe { sigaction(signal, ptr::null_mut(), &mut action) };
+         // We assume that overriding the signal handler is always safe,
+         // which might conflict with certain libraries that rely on a
+@@ -142,7 +176,20 @@
+             // SAFETY:
+             // `&action` describes a valid `sigaction` and `signal_handler`
+             // is safe to use as a signal handler for `SIGSEGV` and `SIGBUS`.
++            #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_env = "musl")))]
+             unsafe { sigaction(signal, &action, ptr::null_mut()) };
++            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
++            {
++                // Linux UAPI SA_EXPOSE_TAGBITS preserves fault address tag bits in siginfo.
++                action.sa_flags |= 0x800;
++                let mut previous = mem::MaybeUninit::uninit();
++                // SAFETY: the input handler is initialized and the output is writable.
++                if unsafe { sigaction(signal, &action, previous.as_mut_ptr()) } != 0 {
++                    rtabort!("failed to install fault signal disposition");
++                }
++                // SAFETY: the successful installation initialized the displaced action.
++                let _ = displaced_action(signal).set(unsafe { previous.assume_init() });
++            }
+         }
+     }
+ }
+@@ -154,14 +201,14 @@
      #[cfg(any(
          target_os = "openbsd",
          target_os = "netbsd",
