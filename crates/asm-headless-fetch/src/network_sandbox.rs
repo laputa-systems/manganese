@@ -173,7 +173,23 @@ const STATX_POLICY: [sock_filter; 5] = [
     result(SECCOMP_RET_ERRNO | EPERM as u32),
 ];
 
-const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + broker_program_len() + STATX_POLICY.len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
+const STATAT_POLICY: [sock_filter; 13] = [
+    equal(libc::SYS_newfstatat as u32, 0, 1, 13),
+    load(arg(3)),
+    equal(libc::AT_EMPTY_PATH as u32, 2, 3, 4),
+    result(SECCOMP_RET_ALLOW),
+    sock_filter { code: (BPF_JMP | BPF_JSET | BPF_K) as u16, jt: 5, jf: 0, k: libc::AT_EMPTY_PATH as u32 },
+    load(arg(0)),
+    equal(libc::AT_FDCWD as u32, 6, 7, 10),
+    load(arg(3)),
+    operation(BPF_ALU | BPF_AND | BPF_K, !(libc::AT_SYMLINK_NOFOLLOW as u32)),
+    equal(0, 9, 11, 12),
+    result(SECCOMP_RET_ERRNO | EPERM as u32),
+    result(SECCOMP_RET_ERRNO | libc::EACCES as u32),
+    result(SECCOMP_RET_ERRNO | libc::EINVAL as u32),
+];
+
+const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + broker_program_len() + STATX_POLICY.len() + STATAT_POLICY.len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
 
 const fn append_rules<'a>(instructions: &'a mut [sock_filter], syscalls: &[libc::c_long], action: u32) -> &'a mut [sock_filter] {
     let (rules, rest) = instructions.split_at_mut(2 * syscalls.len());
@@ -213,6 +229,8 @@ const fn network_filter() -> [sock_filter; FILTER_LENGTH] {
     }
     let (statx, tail) = tail.split_at_mut(STATX_POLICY.len());
     statx.copy_from_slice(&STATX_POLICY);
+    let (statat, tail) = tail.split_at_mut(STATAT_POLICY.len());
+    statat.copy_from_slice(&STATAT_POLICY);
     let tail = append_rules(tail, PATH_DENIED, SECCOMP_RET_ERRNO | EPERM as u32);
     append_rules(tail, PATH_TRAPPED, SECCOMP_RET_TRAP);
     instructions
@@ -388,6 +406,15 @@ mod tests {
         access(&path, Access::EXISTS).unwrap();
         let monitor = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
         let link_name = std::ffi::CString::new(link.as_os_str().as_encoded_bytes()).unwrap();
+        use std::os::fd::AsRawFd;
+        let statat = |fd: i32, name: &std::ffi::CStr, flags: i32| {
+            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: the C string and the writable x86-64 stat buffer live through the syscall.
+            let rc = unsafe { libc::syscall(libc::SYS_newfstatat, fd, name.as_ptr(), metadata.as_mut_ptr(), flags) };
+            if rc < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: successful newfstatat initialized the stat buffer.
+            Ok(unsafe { metadata.assume_init() })
+        };
         let legacy_stat = |syscall| {
             let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
             // SAFETY: stat and lstat on x86-64 take this live pathname and writable stat buffer.
@@ -408,10 +435,23 @@ mod tests {
         assert_eq!(legacy_stat(libc::SYS_stat).unwrap(), libc::S_IFREG);
         assert_eq!(legacy_stat(libc::SYS_lstat).unwrap(), libc::S_IFLNK);
         assert_eq!(statx(libc::STATX_BASIC_STATS).unwrap(), libc::S_IFLNK);
+        assert_eq!(statat(libc::AT_FDCWD, &link_name, libc::AT_SYMLINK_NOFOLLOW).unwrap().st_mode & libc::S_IFMT, libc::S_IFLNK);
+        let inherited = statat(input.as_raw_fd(), c"", libc::AT_EMPTY_PATH).unwrap();
         let watch = inotify::add_watch(&monitor, &path, inotify::WatchFlags::ATTRIB).unwrap();
         inotify::remove_watch(&monitor, watch).unwrap();
         install().unwrap();
 
+        for (fd, flags, errno) in [
+            (libc::AT_FDCWD, 0, libc::EACCES),
+            (libc::AT_FDCWD, libc::AT_SYMLINK_NOFOLLOW, libc::EACCES),
+            (libc::AT_FDCWD, libc::AT_NO_AUTOMOUNT, libc::EINVAL),
+            (input.as_raw_fd(), libc::AT_NO_AUTOMOUNT, EPERM),
+            (input.as_raw_fd(), libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW, EPERM),
+        ] {
+            assert_eq!(statat(fd, &link_name, flags).err().unwrap().raw_os_error(), Some(errno));
+        }
+        let after = statat(input.as_raw_fd(), c"", libc::AT_EMPTY_PATH).unwrap();
+        assert_eq!((after.st_dev, after.st_ino, after.st_size), (inherited.st_dev, inherited.st_ino, 12));
         for syscall in [libc::SYS_stat, libc::SYS_lstat] {
             assert_eq!(legacy_stat(syscall).unwrap_err().raw_os_error(), Some(libc::EACCES));
         }

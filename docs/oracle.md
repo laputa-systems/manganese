@@ -954,9 +954,14 @@ additional fields returns `EPERM`. The fixture checks a regular file through
 a symlink before sandbox entry and verifies its preopened descriptor afterward.
 [Pinned Chromium statx policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc#307)
 
-Broker IPC, positive grants and `newfstatat` remain open. Its pathname policy
-must preserve Chromium's descriptor-based `fstat` for an empty pathname and
-flags exactly equal to `AT_EMPTY_PATH`. [Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
+For ordinary `newfstatat` pathname queries the network filter checks the
+directory descriptor first (`EPERM` unless it is `AT_FDCWD`), then the flags
+(`EINVAL` for bits other than `AT_SYMLINK_NOFOLLOW`). Valid ungranted queries
+return `EACCES`. Combining `AT_EMPTY_PATH` with another flag returns `EPERM`.
+The exact `AT_EMPTY_PATH` case still goes to the kernel, which accepts a
+nonempty pathname with that flag. Closing this gap requires inspecting the
+pathname and issuing only `fstat` on the held descriptor for an empty string.
+Broker IPC and positive grants remain open. [Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
 and [broker denial errno](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/sandbox_linux.cc#550)
 
 The document launcher reads the DER trust anchor in the browser and copies
