@@ -1252,10 +1252,10 @@ name = "http-cache"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "graviola",
  "http1",
  "rustix",
  "sha1",
- "sha2 0.11.1",
 ]
 
 [[package]]

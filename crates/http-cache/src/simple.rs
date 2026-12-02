@@ -3,9 +3,9 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
+use graviola::hashing::{Hash, Sha256};
 use rustix::fs::{self as fs_sys, AtFlags, Mode, OFlags};
 use sha1::{Digest, Sha1};
-use sha2::Sha256;
 
 const INITIAL: u64 = 0xfcfb6d1ba7725c30;
 const FINAL: u64 = 0xf4fa6f45970d41d8;
@@ -197,7 +197,7 @@ fn encode(key: &[u8], metadata: &[u8], body: &[u8]) -> io::Result<Vec<u8>> {
     out.extend_from_slice(body);
     footer(&mut out, 1, crc32fast::hash(body), 0);
     out.extend_from_slice(metadata);
-    out.extend_from_slice(&Sha256::digest(key));
+    out.extend_from_slice(Sha256::hash(key).as_ref());
     footer(&mut out, 3, crc32fast::hash(metadata), meta_len);
     Ok(out)
 }
@@ -234,7 +234,7 @@ fn decode(key: &[u8], bytes: &[u8]) -> io::Result<Streams> {
     let body_end = meta_start.checked_sub(RECORD).ok_or_else(invalid)?;
     let body_start = RECORD + key.len();
     if body_end < body_start || magic(bytes, body_end)? != FINAL { return Err(invalid()); }
-    if hash_len != 0 && bytes[meta_end..end] != Sha256::digest(key)[..] { return Err(invalid()); }
+    if hash_len != 0 && &bytes[meta_end..end] != Sha256::hash(key).as_ref() { return Err(invalid()); }
     let body = &bytes[body_start..body_end];
     let metadata = &bytes[meta_start..meta_end];
     if flags & 1 != 0 && word(bytes, end + 12)? != crc32fast::hash(metadata) { return Err(invalid()); }

@@ -15,6 +15,7 @@ use std::rc::Rc;
 use crate::backend::{error, Backend, Event, Fault, BODY, META};
 use crate::headers::{self, Validation};
 use crate::key;
+use graviola::hashing::{Hash, HashContext, HashOutput, Sha256};
 use http1::response_headers::HttpResponseHeaders;
 
 pub mod load_flags {
@@ -353,7 +354,7 @@ impl<B: Backend> Cache<B> {
             return Ok(self.serve(request, &key, &cached, partial, false, false));
         }
 
-        let vary_mismatch = cached.vary.as_ref().is_some_and(|vary| !vary_matches(vary, |name| sent.get(name)));
+        let vary_mismatch = !cached.matches_vary(|name| sent.get(name));
         let validation = if vary_mismatch || matches!(method, "PUT" | "DELETE" | "PATCH") {
             Validation::Synchronous
         } else {
@@ -726,23 +727,51 @@ impl Cached {
 
     /// Whether a matching GET can use the stored response without contacting its origin.
     pub fn fresh_for<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>, now: i64) -> bool {
-        self.vary.as_ref().is_none_or(|vary| vary_matches(vary, field))
+        self.matches_vary(field)
             && headers::requires_validation(&self.headers, self.request_time, self.response_time, now) == Validation::None
     }
 
     /// The validators to send for a stale or nonmatching GET.
     pub fn validation_headers<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> Headers {
-        let mismatch = self.vary.as_ref().is_some_and(|vary| !vary_matches(vary, field));
         let mut headers = Headers::default();
-        conditionalize(&self.headers, &mut headers, mismatch);
+        conditionalize(&self.headers, &mut headers, !self.matches_vary(field));
         headers
     }
 
     pub fn headers(&self) -> &HttpResponseHeaders { &self.headers }
 
-    pub(crate) fn chromium_parts(&self) -> Option<(&HttpResponseHeaders, i64, i64)> {
-        if self.vary.is_some() || self.headers.response_code() != 200 { return None; }
-        Some((&self.headers, self.request_time, self.response_time))
+    pub(crate) fn chromium_parts(&self) -> Option<(&HttpResponseHeaders, i64, i64, Option<[u8; 32]>)> {
+        if self.headers.response_code() != 200 || self.has_vary() != self.vary.is_some() { return None; }
+        let digest = self.vary.as_ref().map(|vary| match vary {
+            Vary::Star => [0; 32],
+            Vary::Fields(fields) => vary_sha256(fields.iter().map(|(_, value)| value.as_slice())),
+            Vary::ChromiumSha256(digest) => *digest,
+        });
+        Some((&self.headers, self.request_time, self.response_time, digest))
+    }
+
+    pub(crate) fn from_chromium(headers: &HttpResponseHeaders, request_time: i64, response_time: i64, digest: Option<[u8; 32]>) -> Option<Self> {
+        let has_vary = headers.enumerate_header(b"vary").next().is_some();
+        if headers.response_code() != 200 || has_no_store(headers) || has_vary != digest.is_some() { return None; }
+        let vary = digest.map(|digest| {
+            if headers.has_header_value(b"vary", b"*") { Vary::Star } else { Vary::ChromiumSha256(digest) }
+        });
+        let cached = Self { headers: filter_transient(headers), request_time, response_time, vary };
+        (cached.has_vary() == digest.is_some()).then_some(cached)
+    }
+
+    fn has_vary(&self) -> bool { self.headers.enumerate_header(b"vary").next().is_some() }
+
+    fn matches_vary<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> bool {
+        match &self.vary {
+            None => true,
+            Some(Vary::Star) => false,
+            Some(Vary::Fields(fields)) => fields.iter().all(|(name, value)| field(name).unwrap_or_default() == value.as_slice()),
+            Some(Vary::ChromiumSha256(digest)) => {
+                let values = self.headers.enumerate_header(b"vary").map(|name| field(name).unwrap_or_default());
+                vary_sha256(values) == *digest
+            }
+        }
     }
 
     pub fn metadata_length(&self) -> usize { serialize(self).len() }
@@ -752,6 +781,7 @@ impl Cached {
 enum Vary {
     Star,
     Fields(Vec<(Vec<u8>, Vec<u8>)>),
+    ChromiumSha256([u8; 32]),
 }
 
 enum Body {
@@ -958,13 +988,14 @@ fn vary_of<'a>(headers: &HttpResponseHeaders, field: impl Fn(&[u8]) -> Option<&'
     ))
 }
 
-fn vary_matches<'a>(vary: &Vary, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> bool {
-    match vary {
-        Vary::Star => false,
-        Vary::Fields(fields) => fields
-            .iter()
-            .all(|(name, value)| field(name).unwrap_or_default() == value.as_slice()),
+fn vary_sha256<'a>(values: impl Iterator<Item = &'a [u8]>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for value in values {
+        hash.update(value);
+        hash.update(b"\n");
     }
+    let HashOutput::Sha256(digest) = hash.finish() else { unreachable!("SHA-256 yields a SHA-256 digest"); };
+    digest
 }
 
 fn body_is_too_large(backend: &dyn Backend, body_length: usize) -> bool {
@@ -1066,6 +1097,10 @@ fn serialize(cached: &Cached) -> Vec<u8> {
                 out.extend_from_slice(value);
             }
         }
+        Some(Vary::ChromiumSha256(digest)) => {
+            out.push(3);
+            out.extend_from_slice(digest);
+        }
     }
     out
 }
@@ -1103,6 +1138,7 @@ fn deserialize(data: &[u8]) -> Option<Cached> {
             }
             Some(Vary::Fields(fields))
         }
+        3 => Some(Vary::ChromiumSha256(reader.bytes(32)?.try_into().ok()?)),
         _ => return None,
     };
     Some(Cached { headers: headers::build(&status, &lines), request_time, response_time, vary })

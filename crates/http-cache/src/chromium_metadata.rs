@@ -6,12 +6,14 @@ const WINDOWS_EPOCH_MICROS: i64 = 11_644_473_600_000_000;
 const EXTRA_FLAGS: u32 = 1 << 31;
 const ORIGINAL_RESPONSE_TIME: u32 = 1 << 2;
 const PROXY_CHAIN: u32 = 1 << 1;
+const VARY_DATA: u32 = 1 << 11;
 const CONNECTION_INFO: u32 = 1 << 18;
+const SHA256_VARY_TYPE: u32 = 1;
 
-/// Encodes metadata for a complete, non-Vary plain HTTP GET.
+/// Encodes metadata for a complete plain HTTP GET.
 /// The caller must establish the request scheme and body completeness.
 pub fn encode(cached: &Cached) -> Option<Vec<u8>> {
-    let (headers, request_time, response_time) = cached.chromium_parts()?;
+    let (headers, request_time, response_time, vary) = cached.chromium_parts()?;
     if !supported_status(headers.status_line()) { return None; }
     let request_time = request_time.checked_add(WINDOWS_EPOCH_MICROS)?;
     let response_time = response_time.checked_add(WINDOWS_EPOCH_MICROS)?;
@@ -27,12 +29,17 @@ pub fn encode(cached: &Cached) -> Option<Vec<u8>> {
     }
     raw.push(0);
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(EXTRA_FLAGS | 3).to_le_bytes());
+    let flags = EXTRA_FLAGS | 3 | if vary.is_some() { VARY_DATA } else { 0 };
+    payload.extend_from_slice(&flags.to_le_bytes());
     payload.extend_from_slice(&ORIGINAL_RESPONSE_TIME.to_le_bytes());
     payload.extend_from_slice(&request_time.to_le_bytes());
     payload.extend_from_slice(&response_time.to_le_bytes());
     payload.extend_from_slice(&response_time.to_le_bytes());
     write_string(&mut payload, &raw)?;
+    if let Some(digest) = vary {
+        payload.extend_from_slice(&SHA256_VARY_TYPE.to_le_bytes());
+        payload.extend_from_slice(&digest);
+    }
     write_string(&mut payload, b"")?;
     payload.extend_from_slice(&0u32.to_le_bytes());
     let mut out = Vec::new();
@@ -48,14 +55,14 @@ fn write_string(out: &mut Vec<u8>, value: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Decodes a complete, non-Vary plain HTTP GET's metadata.
+/// Decodes a complete plain HTTP GET's metadata, including SHA-256 Vary data.
 /// The caller must establish the request scheme and body completeness.
 pub fn decode(data: &[u8]) -> Option<Cached> {
     let mut all = Reader { data, at: 0 };
     let size = usize::try_from(all.u32()?).ok()?;
     if size != data.len().checked_sub(4)? || size % 4 != 0 { return None; }
     let flags = all.u32()?;
-    if flags & !(EXTRA_FLAGS | CONNECTION_INFO) != 3 { return None; }
+    if flags & !(EXTRA_FLAGS | CONNECTION_INFO | VARY_DATA) != 3 { return None; }
     let extra = if flags & EXTRA_FLAGS != 0 { all.u32()? } else { 0 };
     if extra & !(ORIGINAL_RESPONSE_TIME | PROXY_CHAIN) != 0 { return None; }
     let request_time = all.i64()?.checked_sub(WINDOWS_EPOCH_MICROS)?;
@@ -74,7 +81,10 @@ pub fn decode(data: &[u8]) -> Option<Cached> {
     }
     wire.extend_from_slice(b"\r\n\r\n");
     let headers = HttpResponseHeaders::try_to_create(&wire)?;
-    if headers.enumerate_header(b"vary").next().is_some() { return None; }
+    let vary = if flags & VARY_DATA != 0 {
+        if all.u32()? != SHA256_VARY_TYPE { return None; }
+        Some(all.bytes(32)?.try_into().ok()?)
+    } else { None };
     all.string()?;
     if all.u32()? > u16::MAX.into() { return None; }
     if flags & CONNECTION_INFO != 0 && !matches!(all.u32()?, 1 | 8 | 9) { return None; }
@@ -92,7 +102,7 @@ pub fn decode(data: &[u8]) -> Option<Cached> {
         }
     }
     if all.at != data.len() { return None; }
-    Cached::complete_get(&headers, |_| None, request_time, response_time)
+    Cached::from_chromium(&headers, request_time, response_time, vary)
 }
 
 fn supported_status(status: &[u8]) -> bool {
@@ -156,9 +166,40 @@ mod tests {
         let mut invalid = data.clone();
         invalid[8..12].copy_from_slice(&(ORIGINAL_RESPONSE_TIME | 16).to_le_bytes());
         assert!(decode(&invalid).is_none());
-        let vary = HttpResponseHeaders::try_to_create(b"HTTP/1.1 200 OK\r\nVary: Accept\r\n\r\n").unwrap();
-        assert!(encode(&Cached::complete_get(&vary, |_| None, 0, 0).unwrap()).is_none());
     }
+
+    #[test]
+    fn persisted_vary_hash_uses_field_order_and_an_empty_value_for_absence() {
+        let headers = HttpResponseHeaders::try_to_create(b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nVary: First, Second\r\nVary: Missing\r\n\r\n").unwrap();
+        let fields = |name: &[u8]| match name {
+            b"First" => Some(&b"12"[..]),
+            b"Second" => Some(&b"3"[..]),
+            _ => None,
+        };
+        let encoded = encode(&Cached::complete_get(&headers, fields, 1_000_000, 2_000_000).unwrap()).unwrap();
+        let expected = [
+            0x60, 0x4e, 0x0e, 0x2e, 0xa1, 0x48, 0xdf, 0x70, 0xfb, 0x2b, 0xe3, 0xa2, 0xaf, 0x2c, 0xc6, 0xb3,
+            0x30, 0xd7, 0x2c, 0x0c, 0x02, 0x4d, 0x76, 0x4a, 0x52, 0x0b, 0xe8, 0x02, 0x35, 0x79, 0xf4, 0xea,
+        ];
+        let digest_at = encoded.len() - 8 - expected.len();
+        assert_eq!(&encoded[digest_at..digest_at + expected.len()], &expected);
+        let decoded = decode(&encoded).unwrap();
+        assert!(decoded.fresh_for(fields, 3_000_000));
+        assert!(!decoded.fresh_for(|name| (name == b"Missing").then_some(&b"new"[..]).or_else(|| fields(name)), 3_000_000));
+        let mut invalid = encoded;
+        invalid[4..8].copy_from_slice(&(EXTRA_FLAGS | 3).to_le_bytes());
+        assert!(decode(&invalid).is_none());
+    }
+
+    #[test]
+    fn persisted_wildcard_vary_never_matches() {
+        let headers = HttpResponseHeaders::try_to_create(b"HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nVary: *\r\n\r\n").unwrap();
+        let encoded = encode(&Cached::complete_get(&headers, |_| None, 1_000_000, 2_000_000).unwrap()).unwrap();
+        let decoded = decode(&encoded).unwrap();
+        assert!(!decoded.fresh_for(|_| None, 3_000_000));
+        assert_eq!(encode(&decoded).unwrap(), encoded);
+    }
+
     #[test]
     fn reads_frozen_browser_http10_socks_metadata() {
         let bytes = [

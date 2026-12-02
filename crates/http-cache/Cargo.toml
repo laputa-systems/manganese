@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 http1 = { path = "../http1" }
+graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
 sha1 = "0.11"
-sha2 = "0.11"
 crc32fast = "1"
 rustix = { version = "1.1.6", features = ["fs"] }

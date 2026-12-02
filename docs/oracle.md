@@ -345,7 +345,7 @@ page bypasses the lock. Both browsers wait about 20 seconds before starting the
 second origin request. A third page reads the first response from cache.
 
 The document service opens Chromium Simple Cache stream files for complete plain HTTP
-200 GETs without `Vary`. It uses the top-level site's cache partition
+200 GETs. It uses the top-level site's cache partition
 and places the files under `Default/Cache/Cache_Data` in the profile or disk-cache override.
 The restart witness reads a Hydrogen entry in Manganese, clears it through CDP, and
 writes a new entry that Hydrogen reads. Hydrogen then fetches the cleared URL from the
@@ -357,6 +357,13 @@ Both Manganese transports run the same witness. The network process sends the en
 stream in frames of at most 64 KiB for eligible disk-backed documents. Cache readback
 and retention count the encoded and decoded bytes against the same entry budget. The
 bounded decoder also covers single deflate, Brotli and Zstandard codings in unit tests.
+For `Vary`, the cache uses the frozen browser's SHA-256 digest of the selected
+request field values, in response order. The persisted entry contains the digest
+and the response's field names. An absent field hashes as an empty value, and `*`
+never matches. The native cookie witness checks a disk hit after restart, an origin
+request after the cookie changes, and a second disk hit on the replacement in the
+other browser. Both Manganese transports pass.
+[Chromium Vary metadata](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_vary_data.cc)
 Run it with the extracted `hydrogen-r2-amd64` `chrome` executable:
 
 ```sh
@@ -367,7 +374,7 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
 
 The restart witness launches Hydrogen with `--no-sandbox` on the native host. The production
 guest and profile recovery under abrupt shutdown still need coverage. HTTPS entries,
-`Vary`, stacked content codings and sparse entries still need persistence support.
+legacy MD5 Vary metadata, stacked content codings and sparse entries still need persistence support.
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
