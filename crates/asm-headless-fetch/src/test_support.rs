@@ -118,6 +118,11 @@ impl Drop for Relay {
 
 pub fn spawn_relay(mode: RelayMode) -> Relay {
     let listener = StdTcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).expect("the relay binds loopback");
+    spawn_relay_on(listener, mode)
+}
+
+/// Runs the scripted relay on a listener supplied by the fixture.
+pub fn spawn_relay_on(listener: StdTcpListener, mode: RelayMode) -> Relay {
     let address = listener.local_addr().expect("the relay has an address");
     let stop = Arc::new(AtomicBool::new(false));
     let (stop_signal, stop_rx) = sync_channel::sync_channel(1);

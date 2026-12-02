@@ -1691,6 +1691,25 @@ and that shutdown reaps the child. Network-role tests start a separate witness
 executable. Identify that witness and the test executable for their respective
 traces; those results alone cannot qualify the ordinary launcher's ABI or signals.
 
+The `network_launcher` integration test takes the ordinary ELF in
+`MANGANESE_LAUNCHER` and checks the running worker's executable. Build it with
+the same Cargo settings using `--test network_launcher --no-run`. In an isolated
+network namespace, run the resulting test executable with `--ignored`. Its
+request fixture binds the appliance relay port 1080 and checks a native
+document through the factory and body pipe. Its signal fixture checks SIGTERM,
+SIGBUS, SIGSEGV and SIGSYS after the worker has acknowledged its factory.
+Disable core dumps for this fixture. Trace the request case separately with
+the strace and census commands above, selecting the ordinary ELF as
+`--executable` and the test executable as `--harness`.
+
+The adapted launcher at the redirect credential fix (4fd15f8), SHA-256
+`668c9a2a64367e5a973ea5fba962da0979ff7a1def6dbc6913d7a0c644e4d573`,
+matched Hydrogen on the ordinary redirected-cookie comparison. The same ELF
+passed the native request, shutdown and four signal checks. Its native request
+trace had 106 network ABI entries, all in the frozen census. The ordinary cookie
+comparison still used the assembly navigation path. The separate external-fault
+trace and appliance-kernel qualification retain their own limits.
+
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
 dispositions it replaced. For a user-generated fault signal, it restores the
