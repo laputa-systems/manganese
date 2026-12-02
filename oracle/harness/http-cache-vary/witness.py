@@ -9,11 +9,11 @@ import sys
 from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'devtools-endpoint'))
-from document_cache_restart import Cdp, browser_session, check, fixture
+from document_cache_restart import Cdp, browser_session, check, fixture, run_interruptible
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Ctrl-C closes the browser and exits by SIGINT.')
     parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
     parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
     parser.add_argument('--all-frozen', action='store_true', help='use frozen Chromium for every session')
@@ -88,4 +88,4 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    run_interruptible(main)

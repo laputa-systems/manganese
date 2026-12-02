@@ -3,22 +3,47 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 import gzip
 from pathlib import Path
 import os
 from random import Random
+import signal
 from string import ascii_letters, digits
 import subprocess
 import sys
 from threading import Thread
 from time import monotonic, sleep
+from types import FrameType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 import appliance
 from cdp import Cdp
 from contract import fixture
+
+_INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+class Interrupted(BaseException):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+
+
+def run_interruptible(run: Callable[[], None]) -> None:
+    def interrupt(signum: int, _frame: FrameType | None) -> None:
+        for sig in _INTERRUPT_SIGNALS:
+            signal.signal(sig, signal.SIG_IGN)
+        raise Interrupted(signum)
+
+    for sig in _INTERRUPT_SIGNALS:
+        signal.signal(sig, interrupt)
+    try:
+        run()
+    except Interrupted as error:
+        print('Interrupted. Run again with a fresh scratch directory.', file=sys.stderr)
+        signal.signal(error.signum, signal.SIG_DFL)
+        os.kill(os.getpid(), error.signum)
 
 
 @contextmanager
@@ -34,7 +59,8 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disa
     ]
     active_port = profile / 'DevToolsActivePort'
     active_port.unlink(missing_ok=True)
-    with subprocess.Popen(args, stdout=subprocess.DEVNULL, env={**os.environ, 'LD_LIBRARY_PATH': str(browser.parent / 'lib')}) as process:
+    with subprocess.Popen(args, stdout=subprocess.DEVNULL, start_new_session=True,
+                          env={**os.environ, 'LD_LIBRARY_PATH': str(browser.parent / 'lib')}) as process:
         try:
             until = monotonic() + 10
             while monotonic() < until and process.poll() is None:
@@ -47,7 +73,7 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disa
             raise RuntimeError('frozen Chromium did not publish its DevTools port')
         finally:
             if process.poll() is None:
-                process.kill()
+                os.killpg(process.pid, signal.SIGKILL)
 
 
 @contextmanager
@@ -60,11 +86,9 @@ def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str,
     with launch as client:
         try:
             yield client
+            client.send('Browser.close', timeout=3)
         finally:
-            try:
-                client.send('Browser.close', timeout=3)
-            finally:
-                client.close()
+            client.close()
     if browser is None:
         print('closed', flush=True)
 
@@ -97,7 +121,7 @@ def check(client: Cdp, path: str, from_cache: bool, body: str, *, encoded_length
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Ctrl-C closes the browser and exits by SIGINT.')
     parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
     parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
     parser.add_argument('--all-frozen', action='store_true', help='use frozen Chromium for every session')
@@ -207,4 +231,4 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    run_interruptible(main)
