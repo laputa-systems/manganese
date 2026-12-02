@@ -56,3 +56,35 @@ fn rejects_ineligible_hosts_and_non_https_observations() {
     }
     assert!(state.upgrade(&url("https://example.com/"), now).is_none());
 }
+
+#[test]
+fn chromium_profile_roundtrip_and_hashed_ancestor_lookup() {
+    let now = Instant::now();
+    let input = r#"{"version":2,"sts":[{"host":"kC6cRk+kP8qxCdGmuV3fgzOKjLw6UrT7/hqdhfIkbQ8=","sts_include_subdomains":true,"sts_observed":999.5,"expiry":1010.0,"mode":"force-https"}]}"#;
+    let mut state = HstsState::from_transport_security(input.as_bytes(), now, 1000.0).unwrap();
+    assert!(state.upgrade(&url("http://a.example.com/"), now).is_some());
+    let encoded = state.to_transport_security(now, 1001.0).unwrap();
+    let mut reopened = HstsState::from_transport_security(&encoded, now, 1001.0).unwrap();
+    assert!(reopened.upgrade(&url("http://example.com/"), now + Duration::from_secs(10)).is_some());
+    assert!(reopened.upgrade(&url("http://example.com/"), now + Duration::from_secs(11)).is_none());
+}
+
+#[test]
+fn profile_rejects_data_that_cannot_be_preserved() {
+    let now = Instant::now();
+    for source in ["{}", "{\"version\":3,\"sts\":[]}", "{\"version\":2,\"sts\":[{}]}", "{\"version\":2,\"sts\":[],\"extra\":true}"] {
+        assert!(HstsState::from_transport_security(source.as_bytes(), now, 1000.0).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn profile_writes_observed_rules_and_elides_expired() {
+    let now = Instant::now();
+    let mut state = HstsState::default();
+    assert!(state.observe_authenticated_https(&url("https://example.com/"), "max-age=10", now));
+    let encoded = state.to_transport_security(now + Duration::from_secs(1), 1001.0).unwrap();
+    let mut reopened = HstsState::from_transport_security(&encoded, now, 1001.0).unwrap();
+    assert!(reopened.upgrade(&url("http://example.com/"), now).is_some());
+    let expired = state.to_transport_security(now + Duration::from_secs(11), 1011.0).unwrap();
+    assert!(HstsState::from_transport_security(&expired, now, 1011.0).unwrap().upgrade(&url("http://example.com/"), now).is_none());
+}
