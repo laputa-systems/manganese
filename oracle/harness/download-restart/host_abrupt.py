@@ -30,7 +30,10 @@ def main() -> None:
     parser.add_argument('--clean', action='store_true', help='close the browser normally instead of killing it')
     parser.add_argument('--hold', type=float, default=0, help='seconds to hold after the partial file is written')
     parser.add_argument('--validator', choices=('strong', 'weak', 'none'), default='strong', help='origin entity validator')
+    parser.add_argument('--mutation', choices=('none', 'short', 'extra', 'alter'), default='none', help='change the staged file before restart')
     args = parser.parse_args()
+    if args.clean and args.mutation != 'none':
+        parser.error('--mutation requires abrupt termination')
     if args.hold < 0 or args.hold > 30:
         parser.error('--hold must be between 0 and 30 seconds')
     browser_root = args.browser_root.resolve(strict=True)
@@ -97,22 +100,38 @@ def main() -> None:
                         if path.parent.name == 'shared_proto_db' and path.suffix == '.log':
                             hits[-1]['records'] = download_records(path, started['begin']['guid'])
             after_kill = {'files': download_files(downloads), 'history': history(profile), 'guid_hits': hits}
+            staged = downloads / 'restart.bin.crdownload'
+            if args.mutation == 'short':
+                with staged.open('r+b') as file:
+                    file.truncate(65536)
+            elif args.mutation == 'extra':
+                with staged.open('ab') as file:
+                    file.write(b'unverified-tail')
+            elif args.mutation == 'alter':
+                with staged.open('r+b') as file:
+                    file.seek(12345)
+                    original = file.read(1)
+                    file.seek(12345)
+                    file.write(bytes([original[0] ^ 1]))
+            mutated_files = download_files(downloads)
+            expected_body = peer.BODY if args.mutation != 'alter' else peer.BODY[:12345] + bytes([peer.BODY[12345] ^ 1]) + peer.BODY[12346:]
             process = start_browser()
             output = StringIO()
             with redirect_stdout(output):
-                peer.restart(resume=not args.clean)
+                peer.restart(resume=not args.clean, expected_body=expected_body)
             restarted = json.loads(output.getvalue())
             if process.wait(timeout=15) != 0:
                 raise RuntimeError('restarted browser did not exit cleanly')
             process = None
             result = {'run_dir': str(run_dir), 'started': started, 'after_kill': after_kill,
-                      'restarted': restarted, 'after_restart': {'files': download_files(downloads), 'history': history(profile)},
-                      'requests': [json.loads(line) for line in (files / 'requests.jsonl').read_text().splitlines()]}
+                      'mutation': args.mutation, 'mutated_files': mutated_files, 'restarted': restarted, 'after_restart': {'files': download_files(downloads), 'history': history(profile)},
+                      'requests': [json.loads(line) for line in (files / 'requests.jsonl').read_text().splitlines()],
+                      'served': [json.loads(line) for line in (files / 'served.jsonl').read_text().splitlines()]}
             expected = bytes(range(251)) * 4096
             initial = result['started']
             partial = {'name': 'restart.bin.crdownload', 'size': 131072,
                        'sha256': hashlib.sha256(expected[:131072]).hexdigest()}
-            complete = {'name': 'restart.bin', 'size': len(expected), 'sha256': hashlib.sha256(expected).hexdigest()}
+            complete = {'name': 'restart.bin', 'size': len(expected_body), 'sha256': hashlib.sha256(expected_body).hexdigest()}
             if (initial['navigation'].get('errorText'), initial['navigation'].get('isDownload'),
                 initial['partial_name'], initial['partial_size']) != ('net::ERR_ABORTED', True, partial['name'], partial['size']):
                 raise ValueError('initial download differs')
@@ -143,6 +162,10 @@ def main() -> None:
                 str(downloads / 'restart.bin'), len(expected), 0, 0
             ):
                 raise ValueError(f'unexpected persisted download record: {record}')
+            if args.mutation != 'none' and record['received_bytes'] != 131072:
+                raise ValueError(f'mutation requires a persisted nonzero prefix: {record}')
+            if record['hash_hex']:
+                raise ValueError(f'crash record unexpectedly contains a prefix hash: {record}')
             expected_etag = '"download-restart"' if args.validator == 'strong' else ''
             expected_date = 'Sat, 01 Nov 2025 00:00:00 GMT' if args.validator == 'strong' else ''
             if (record['etag'], record['last_modified']) != (expected_etag, expected_date):
@@ -154,19 +177,32 @@ def main() -> None:
             ):
                 raise ValueError(f'unexpected resumed item: {restarted}')
             requests = result['requests']
-            if len(requests) != 2 or '\r\naccept-encoding: identity\r\n' not in requests[1].lower():
+            if len(requests) < 2 or '\r\naccept-encoding: identity\r\n' not in requests[1].lower():
                 raise ValueError(f'unexpected resume requests: {requests}')
             headers = {key.lower(): value.strip() for key, value in
                        (line.split(':', 1) for line in requests[1].split('\r\n')[1:] if ':' in line)}
             expected_range = (f'bytes={record["received_bytes"]}-', expected_etag) if record['received_bytes'] and expected_etag else (None, None)
             if (headers.get('range'), headers.get('if-range')) != expected_range:
                 raise ValueError(f'resume range does not match persisted state: {record}, {headers}')
+            expected_served = [{'status': '200 OK', 'declared': len(expected), 'sent': 131072}]
+            if expected_range[0]:
+                expected_served.append({'status': '206 Partial Content', 'declared': len(expected) - record['received_bytes'],
+                                        'sent': len(expected) - record['received_bytes']})
+            else:
+                expected_served.append({'status': '200 OK', 'declared': len(expected), 'sent': len(expected)})
+            if args.mutation == 'short':
+                expected_served.append({'status': '200 OK', 'declared': len(expected), 'sent': len(expected)})
+                last = requests[-1].lower()
+                if '\r\nrange:' in last or '\r\nif-range:' in last or '\r\naccept-encoding: identity\r\n' not in last:
+                    raise ValueError(f'short-file retry was not an unconditional identity GET: {last}')
+            if result['served'] != expected_served or len(requests) != len(expected_served):
+                raise ValueError(f'unexpected response sequence: {result["served"]}, {requests}')
             rows = result['after_restart']['history']['downloads']
             if result['after_restart']['files'] != [complete] or len(rows) != 1:
                 raise ValueError('resumed file or history differs')
             row = rows[0]
             if (row['guid'], row['received_bytes'], row['total_bytes'], row['state'], row['interrupt_reason'], row['etag'], row['last_modified']) != (
-                initial['begin']['guid'], len(expected), len(expected), 1, 50, expected_etag, expected_date
+                initial['begin']['guid'], len(expected), len(expected), 1, 13 if args.mutation == 'short' else 50, expected_etag, expected_date
             ):
                 raise ValueError(f'unexpected completed history row: {row}')
             (files / 'result.json').write_text(json.dumps(result, indent=2))
