@@ -525,7 +525,8 @@ impl PageNetwork {
         use cookies::{ResourceCookieContext, ResourceSameSite};
 
         let transport = match &self.transport {
-            Transport::Local(local) => ResourceTransport::Local { relay: local.relay, counter: Arc::clone(&local.counter), tls: &local.tls },
+            Transport::Local(local) => ResourceTransport::Local { relay: local.relay, counter: Arc::clone(&local.counter), tls: &local.tls,
+                sessions: Some(&local.sessions) },
             Transport::Process(process) => ResourceTransport::Process(process),
         };
         let invalid = |_| DocumentResourceError::Fetch(CorsResourceError::InvalidRequest);
@@ -566,7 +567,7 @@ impl PageNetwork {
                 body: request.body.clone(), credentials: request.credentials, cookies };
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
-                transport_security: Some(&self.transport_security) };
+                transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref() };
             let hop = transport.fetch(fetch, policy).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else { return Ok(hop.response); };

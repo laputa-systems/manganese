@@ -1071,35 +1071,47 @@ struct DocumentSession {
     security: SessionSecurity,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum SessionPartition {
+    Navigation,
+    Resource(crate::resource_fetch::ResourcePoolKey),
+}
+
+#[derive(PartialEq, Eq)]
+struct SessionKey {
+    destination: Destination,
+    partition: SessionPartition,
+}
+
 pub(crate) struct DocumentSessions {
     executor: std::rc::Weak<smol::LocalExecutor<'static>>,
-    origins: std::cell::RefCell<std::collections::VecDeque<(Destination, Rc<DocumentSession>)>>,
+    sessions: std::cell::RefCell<std::collections::VecDeque<(SessionKey, Rc<DocumentSession>)>>,
 }
 
 impl DocumentSessions {
     pub(crate) fn new(executor: &Rc<smol::LocalExecutor<'static>>) -> Self {
-        Self { executor: Rc::downgrade(executor), origins: Default::default() }
+        Self { executor: Rc::downgrade(executor), sessions: Default::default() }
     }
 
-    fn get(&self, destination: &Destination) -> Option<Rc<DocumentSession>> {
-        let mut origins = self.origins.borrow_mut();
-        origins.retain(|(_, session)| !session.driver.is_finished());
-        let index = origins.iter().position(|(origin, _)| origin == destination)?;
-        let entry = origins.remove(index).expect("the origin was found");
+    fn get(&self, key: &SessionKey) -> Option<Rc<DocumentSession>> {
+        let mut sessions = self.sessions.borrow_mut();
+        sessions.retain(|(_, session)| !session.driver.is_finished());
+        let index = sessions.iter().position(|(cached, _)| cached == key)?;
+        let entry = sessions.remove(index).expect("the session was found");
         let session = Rc::clone(&entry.1);
-        origins.push_back(entry);
+        sessions.push_back(entry);
         Some(session)
     }
 
-    fn store(&self, destination: Destination, session: Rc<DocumentSession>) {
-        let mut origins = self.origins.borrow_mut();
-        origins.retain(|(origin, cached)| origin != &destination && !cached.driver.is_finished());
-        if origins.len() == crate::MAX_RETAINED_CONNECTIONS { origins.pop_front(); }
-        origins.push_back((destination, session));
+    fn store(&self, key: SessionKey, session: Rc<DocumentSession>) {
+        let mut sessions = self.sessions.borrow_mut();
+        sessions.retain(|(cached_key, cached)| cached_key != &key && !cached.driver.is_finished());
+        if sessions.len() == crate::MAX_RETAINED_CONNECTIONS { sessions.pop_front(); }
+        sessions.push_back((key, session));
     }
 
     fn discard(&self, session: &Rc<DocumentSession>) {
-        self.origins.borrow_mut().retain(|(_, cached)| !Rc::ptr_eq(cached, session));
+        self.sessions.borrow_mut().retain(|(_, cached)| !Rc::ptr_eq(cached, session));
     }
 }
 
@@ -1524,10 +1536,12 @@ pub(crate) async fn https_navigation(
 
 pub(crate) async fn https_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, info: &http1::request::RequestInfo,
-    tls: &BrowserTls, head_gate: &crate::resource_fetch::ResponseHeadGate<'_>,
+    tls: &BrowserTls, pool: Option<(&DocumentSessions, &crate::resource_fetch::ResourcePoolKey)>,
+    head_gate: &crate::resource_fetch::ResponseHeadGate<'_>,
 ) -> Result<NetworkResponse, FetchError> {
     if !canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
-    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), HttpsRequest::Resource { info, head_gate }, None)).await.outcome
+    let request = HttpsRequest::Resource { info, head_gate, pool };
+    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), request, None)).await.outcome
 }
 
 pub(crate) async fn https_isolated_document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
@@ -1543,7 +1557,8 @@ enum HttpsRequest<'a> {
     Navigation,
     Document(crate::DocumentHeaders, &'a DocumentSessions, &'a crate::resource_fetch::ResponseHeadGate<'a>),
     IsolatedDocument(&'a http1::request::RequestInfo, &'a DocumentSessions),
-    Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a> },
+    Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a>,
+        pool: Option<(&'a DocumentSessions, &'a crate::resource_fetch::ResourcePoolKey)> },
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1569,7 +1584,7 @@ async fn https_request_through(
     let executor = smol::LocalExecutor::new();
     let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let (mut info, head_gate) = match &kind {
-        HttpsRequest::Resource { info, head_gate } => ((*info).clone(), Some(*head_gate)),
+        HttpsRequest::Resource { info, head_gate, .. } => ((*info).clone(), Some(*head_gate)),
         HttpsRequest::IsolatedDocument(info, _) => ((*info).clone(), None),
         HttpsRequest::Document(_, _, head_gate) => (crate::navigation_request_info(url), Some(*head_gate)),
         _ => (crate::navigation_request_info(url), None),
@@ -1579,8 +1594,9 @@ async fn https_request_through(
         _ => None,
     };
     let sessions = match &mut kind {
-        HttpsRequest::Document(headers, sessions, _) => { headers.apply(&mut info); Some(*sessions) }
-        HttpsRequest::IsolatedDocument(_, sessions) => Some(*sessions),
+        HttpsRequest::Document(headers, sessions, _) => { headers.apply(&mut info); Some((*sessions, SessionPartition::Navigation)) }
+        HttpsRequest::IsolatedDocument(_, sessions) => Some((*sessions, SessionPartition::Navigation)),
+        HttpsRequest::Resource { pool, .. } => pool.map(|(sessions, key)| (sessions, SessionPartition::Resource(key.clone()))),
         _ => None,
     };
     if let HttpsRequest::Post(post) = &kind {
@@ -1660,7 +1676,10 @@ async fn https_request_through(
             };
             loop {
                 let destination = request.destination();
-                let cached = if protocols.contains(&NextProto::Http2) { sessions.and_then(|pool| pool.get(&destination)) } else { None };
+                let pool = sessions.as_ref().filter(|_| protocols.contains(&NextProto::Http2)).map(|(pool, partition)| {
+                    (*pool, SessionKey { destination: destination.clone(), partition: partition.clone() })
+                });
+                let cached = pool.as_ref().and_then(|(pool, key)| pool.get(key));
                 let reused = cached.is_some();
                 let dialed = if let Some(session) = cached {
                     negotiated.set(Some(Some(NextProto::Http2)));
@@ -1682,12 +1701,12 @@ async fn https_request_through(
                                 }
                             };
                             let drive = async move { let _ = connection.await; };
-                            let driver = match sessions {
-                                Some(pool) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
+                            let driver = match &pool {
+                                Some((pool, _)) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
                                 None => executor.spawn(drive),
                             };
                             let session = Rc::new(DocumentSession { client, driver, security });
-                            if let Some(pool) = sessions { pool.store(destination.clone(), Rc::clone(&session)); }
+                            if let Some((pool, key)) = pool { pool.store(key, Rc::clone(&session)); }
                             Dialed::Http2(session)
                         }
                         Err(error) => {
@@ -1827,20 +1846,20 @@ async fn https_request_through(
                                 && retry_unprocessed() =>
                             {
                                 crate::netlog::h2_session_close(log, h2_session_id);
-                                if let Some(pool) = sessions { pool.discard(&session); }
+                                if let Some((pool, _)) = &sessions { pool.discard(&session); }
                                 close_attempt();
                                 continue;
                             }
                             Err(error) if h2_http1_required(&error) => {
                                 protocols = &HTTP1_ONLY;
                                 crate::netlog::h2_session_close(log, h2_session_id);
-                                if let Some(pool) = sessions { pool.discard(&session); }
+                                if let Some((pool, _)) = &sessions { pool.discard(&session); }
                                 close_attempt();
                                 continue;
                             }
                             Err(error) => {
                                 if error.is_peer_goaway() {
-                                    if let Some(pool) = sessions { pool.discard(&session); }
+                                    if let Some((pool, _)) = &sessions { pool.discard(&session); }
                                     crate::netlog::h2_session_close(log, h2_session_id);
                                 }
                                 let error = FetchError::Http2(error);

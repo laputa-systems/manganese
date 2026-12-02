@@ -183,6 +183,50 @@ fn the_network_child_waits_for_cors_before_reading_resource_bodies() {
 }
 
 #[test]
+fn h2_resource_connections_respect_the_top_level_site_and_credentials() {
+    for process in [false, true] {
+        let document = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let secure_document = || RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: document.to_vec(), closing: Closing::CloseNotify,
+        }));
+        let resource = || {
+            let mut origin = HttpsOrigin::new(OriginScript::H2Idle(b"resource".to_vec()));
+            origin.alpn = vec![b"h2".to_vec()];
+            RelayMode::Https(origin)
+        };
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![secure_document(), secure_document(),
+            RelayMode::Capture { response: document.to_vec() }, resource(), resource(), resource()]));
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = if process {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.arg("--network-role").arg(relay.address().to_string());
+            NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
+        } else {
+            NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
+        };
+        let documents = ["https://verified.https.test/document", "https://h2.https.test/document", "http://foreign.test/document"];
+        let mut pages: Vec<_> = documents.into_iter().map(|url| {
+            let (probe, frame) = page(&service, url);
+            let document = completion(&service, &frame);
+            assert!(document.outcome.is_ok(), "{url}: {:?}", document.outcome);
+            (probe, frame, document.loader_id)
+        }).collect();
+        for (page, credentials) in [(0, CredentialsMode::Omit), (1, CredentialsMode::Omit), (2, CredentialsMode::Omit),
+            (0, CredentialsMode::Include), (0, CredentialsMode::Omit)] {
+            let (_, frame, loader) = &pages[page];
+            let mut request = resource_request(frame, loader, "https://verified.https.test:444/resource", ResourceMode::NoCors);
+            request.credentials = credentials;
+            let response = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+            assert!(matches!(response, ResourceResponse::Opaque), "{response:?}");
+        }
+        assert_eq!(*relay.observations().h2.request_streams.lock().unwrap(), [1, 3, 1, 1, 5]);
+        for (probe, ..) in &mut pages { finish(probe, "close"); }
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn document_resource_redirects_match_the_frozen_fetch_trace() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_resource_redirect.py");

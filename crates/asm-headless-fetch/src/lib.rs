@@ -190,6 +190,8 @@ pub enum RelayMode {
     HttpsSequence(Vec<HttpsOrigin>),
     /// Serves the supplied HTTPS origins on independently owned connections.
     HttpsConcurrent(Vec<HttpsOrigin>),
+    /// Serves one script per accepted tunnel, with independent tunnel workers.
+    Concurrent(Vec<RelayMode>),
     Forward(SocketAddr),
 }
 
@@ -266,6 +268,10 @@ fn relay_loop(
         RelayMode::HttpsConcurrent(origins) => {
             assert!(origins.len() <= MAX_CONCURRENT_RELAY_TUNNELS, "too many concurrent fixture origins");
             return concurrent_relay(listener, stop, stop_rx, origins.into_iter().map(RelayMode::Https), observations);
+        }
+        RelayMode::Concurrent(modes) => {
+            assert!(modes.len() <= MAX_CONCURRENT_RELAY_TUNNELS, "too many concurrent fixture origins");
+            return concurrent_relay(listener, stop, stop_rx, modes.into_iter(), observations);
         }
         RelayMode::Forward(target) => {
             return concurrent_relay(listener, stop, stop_rx, std::iter::repeat_with(|| RelayMode::Forward(target)), observations);
@@ -443,6 +449,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_ind
         RelayMode::RejectConnect => unreachable!("the CONNECT was rejected above"),
         RelayMode::StallHandshake { .. } => unreachable!("the handshake stall answered no greeting"),
         RelayMode::Https(_) | RelayMode::HttpsSequence(_) | RelayMode::HttpsConcurrent(_) => unreachable!("the HTTPS origin served the tunnel"),
+        RelayMode::Concurrent(_) => unreachable!("the relay selected the tunnel script before accepting"),
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
         RelayMode::Replay { .. } => unreachable!("the replay mode answered above"),

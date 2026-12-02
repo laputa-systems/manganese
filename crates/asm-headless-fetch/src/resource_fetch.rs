@@ -176,11 +176,11 @@ pub async fn fetch_cors_resource(
 ) -> Result<CorsResponse, CorsResourceError> {
     let policy = ResourceHopPolicy { mode: ResourceMode::Cors, origin: HopOrigin::Unchanged,
         referrer: request.document_url, referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, preflights: None,
-        transport_security: None };
+        transport_security: None, top_level_site: None };
     let cancel = async {
         Err(cancelled(deadline).await)
     };
-    let transport = ResourceTransport::Local { relay, counter, tls };
+    let transport = ResourceTransport::Local { relay, counter, tls, sessions: None };
     let hop = smol::future::or(cancel, transport.fetch(request, policy)).await?;
     match hop.response {
         ResourceResponse::Readable(response) => Ok(response),
@@ -207,7 +207,17 @@ pub(crate) struct ResourceHopPolicy<'a> {
     pub(crate) referrer_policy: u8,
     pub(crate) preflights: Option<PreflightPartition<'a>>,
     pub(crate) transport_security: Option<&'a TransportSecurity>,
+    pub(crate) top_level_site: Option<&'a str>,
 }
+
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ResourcePoolKey {
+    top_level_site: String,
+    credentials: ConnectionCredentials,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum ConnectionCredentials { Allowed, Omitted }
 
 pub(crate) struct ResourceHop {
     pub(crate) response: ResourceResponse,
@@ -222,7 +232,8 @@ pub(crate) struct RedirectHead {
 }
 
 pub(crate) enum ResourceTransport<'a> {
-    Local { relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &'a BrowserTls },
+    Local { relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &'a BrowserTls,
+        sessions: Option<&'a crate::https::DocumentSessions> },
     Process(&'a ProcessDocuments),
 }
 
@@ -267,6 +278,7 @@ impl ResourceTransport<'_> {
         let preflight_request = PreflightRequest {
             method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
         };
+        let pool_key = |credentials| policy.top_level_site.map(|site| ResourcePoolKey { top_level_site: site.into(), credentials });
         if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty())
             && !policy.preflights.as_ref().is_some_and(|partition| partition.browser.cache.borrow_mut().allows(
                 &origin, url, partition.site, request.credentials, preflight_request, partition.browser.epoch.elapsed(),
@@ -274,7 +286,8 @@ impl ResourceTransport<'_> {
             let mut preflight = vec![origin_header.clone(), (b"Accept".to_vec(), b"*/*".to_vec()),
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
-            self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), HeadAction::Finish, policy.transport_security, |status, headers| {
+            self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), HeadAction::Finish, policy.transport_security,
+                pool_key(ConnectionCredentials::Omitted), |status, headers| {
                 let headers = access_headers(headers, AccessCheck::Preflight)?;
                 let checked = if let Some(partition) = &policy.preflights {
                     partition.browser.cache.borrow_mut().insert(&origin, url, partition.site.clone(), request.credentials,
@@ -295,11 +308,12 @@ impl ResourceTransport<'_> {
         let mut actual = request_info(&request.method, headers, upload);
         let include_cookies = request.credentials == CredentialsMode::Include
             || (request.credentials == CredentialsMode::SameOrigin && !cross_origin);
+        let connection_credentials = if include_cookies { ConnectionCredentials::Allowed } else { ConnectionCredentials::Omitted };
         let cookies = request.cookies.as_ref().filter(|_| include_cookies);
         if let Some(access) = cookies {
             actual.cookie_line = access.jar.borrow_mut().resource_header(url, &access.context).into_bytes();
         }
-        let response = self.hop(url, actual, HeadAction::Read, policy.transport_security, |_, headers| {
+        let response = self.hop(url, actual, HeadAction::Read, policy.transport_security, pool_key(connection_credentials), |_, headers| {
             if let Some(access) = cookies {
                 let mut jar = access.jar.borrow_mut();
                 for (name, field) in headers {
@@ -328,6 +342,7 @@ impl ResourceTransport<'_> {
 
     async fn hop(&self, url: &str, info: RequestInfo, accepted: HeadAction,
         transport_security: Option<&TransportSecurity>,
+        pool_key: Option<ResourcePoolKey>,
         check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<(), CorsResourceError>,
     ) -> Result<NetworkResponse, CorsResourceError> {
         let rejection = RefCell::new(None);
@@ -339,17 +354,17 @@ impl ResourceTransport<'_> {
             }
         };
         let result = match self {
-            Self::Local { relay, counter, tls } => {
+            Self::Local { relay, counter, tls, sessions } => {
                 let counter = Arc::clone(counter);
                 let decide = |status, fields: &[(&[u8], &[u8])]| gate(status, fields).into();
                 match info.url.scheme() {
                     Scheme::Http => crate::http_request_through(*relay, counter, url, info, None, None, &NetLog::disabled(),
                         &Cdp::disabled(), crate::content_decoding::BodyMode::Document, Some(&decide)).await,
-                    Scheme::Https => crate::https::https_resource(*relay, counter, url, &info, tls, &decide).await,
+                    Scheme::Https => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide).await,
                 }
             }
             Self::Process(process) => {
-                let parameters = RequestParameters::Resource(RequestFields::from_info(info));
+                let parameters = RequestParameters::Resource { fields: RequestFields::from_info(info), pool_key };
                 Box::pin(process.request(url, parameters, |head| {
                     let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                     Ok(gate(head.status, &fields))

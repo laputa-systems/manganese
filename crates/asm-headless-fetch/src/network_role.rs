@@ -16,7 +16,7 @@ use tls_client::BrowserTls;
 use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
-use crate::resource_fetch::{HeadAction, HeadDecision};
+use crate::resource_fetch::{HeadAction, HeadDecision, ResourcePoolKey};
 use crate::network_trace::{Stamp, WorkerPhase};
 
 pub(crate) const BODY_FRAME: usize = 64 * 1024;
@@ -46,11 +46,11 @@ pub(crate) enum ServerMessage {
 pub(crate) enum RequestParameters {
     Raw,
     Document { fields: RequestFields, transfer: DocumentTransfer },
-    Resource(RequestFields),
+    Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
 }
 
 impl RequestParameters {
-    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource(_)) }
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. }) }
     pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. }) }
 }
 
@@ -595,7 +595,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
     let relay = transport.relay;
     let counter = Arc::clone(&transport.counter);
     let tls = &transport.tls;
-    if let RequestParameters::Resource(parameters) = parameters {
+    if let RequestParameters::Resource { fields, pool_key } = parameters {
         let answer = answer.expect("resource requests have a response policy channel");
         let gate = |status, fields: &[(&[u8], &[u8])]| {
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
@@ -603,9 +603,10 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
             if observe.try_send(TransportHead { head, streams_download: false, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
-        let info = parameters.into_info(url)?;
+        let info = fields.into_info(url)?;
         let response = if url.starts_with("https://") {
-            crate::https::https_resource(relay, counter, url, &info, tls, &gate).await
+            let pool = pool_key.as_ref().map(|key| (&transport.sessions, key));
+            crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate).await
         } else {
             crate::http_request_through(relay, counter, url, info, None, None, &log, &Cdp::disabled(),
                 crate::content_decoding::BodyMode::Document, Some(&gate)).await
@@ -626,7 +627,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         (RequestParameters::Document { .. }, false) => Err(FetchError::InvalidTarget),
         (RequestParameters::Raw, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
         (RequestParameters::Raw, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
-        (RequestParameters::Resource(_), _) => unreachable!("resource requests use their policy gate"),
+        (RequestParameters::Resource { .. }, _) => unreachable!("resource requests use their policy gate"),
     }?;
     let encoded_length = cdp.transport_length().unwrap_or(response.body.len());
     Ok(ProcessResponse { response, encoded_length })

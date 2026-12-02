@@ -666,6 +666,14 @@ chains, TLS parameters and the first HTTP/2 HEADERS. The `-idle`, `-cookies` and
 `-bodies` variants exercise idle PING and closure, five cookie requests, and six
 completed response bodies on that same process-backed launcher.
 
+For committed-document resources, the HTTP/2 pool keys connections by the SOCKS
+destination, the browser's schemeful top-level site and whether the request
+allows credentials. Navigation and standalone resource requests retain their
+own connection handling. Both the in-process and process-backed fixtures fetch
+one resource from two same-site documents, a different-site document, and with
+different credential modes. The relay sees streams `1, 3, 1, 1, 5`. This covers
+connection reuse. TLS session-ticket partitioning remains open.
+
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
@@ -673,6 +681,8 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --t
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test cdp_delivery process_backed_downloads_publish_verified_http1_and_http2_responses
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document the_network_child_waits_for_cors
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document h2_resource_connections_respect_the_top_level_site_and_credentials
 MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session process_backed -- --test-threads=1
