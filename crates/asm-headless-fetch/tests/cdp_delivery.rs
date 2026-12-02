@@ -279,11 +279,24 @@ impl Drop for ResumptionPeer {
 
 #[test]
 fn resumed_document_uses_the_authenticated_session_identity() {
+    for (version, version_label) in [("-tls1_2", "TLS 1.2"), ("-tls1_3", "TLS 1.3")] {
+        check_document_resumption(version, version_label, |endpoint, relay| {
+            NavigationService::start(endpoint, relay.address(), Arc::clone(relay.counter()), rsa_fixture_tls).unwrap()
+        });
+        check_document_resumption(version, version_label, |endpoint, relay| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.args(["--network-role-rsa", &relay.address().to_string()]);
+            NavigationService::start_with_network_role(endpoint, NetworkRole::spawn(command).unwrap()).unwrap()
+        });
+    }
+}
+
+fn check_document_resumption(version: &str, version_label: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::Relay) -> NavigationService) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-    let child = Command::new("openssl").args(["s_server", "-accept", &address.to_string(), "-certform", "DER", "-cert", data.join("rsa-leaf.der").to_str().unwrap(), "-keyform", "DER", "-key", data.join("rsa-leaf.key.der").to_str().unwrap(), "-tls1_2", "-www", "-quiet"])
+    let child = Command::new("openssl").args(["s_server", "-accept", &address.to_string(), "-certform", "DER", "-cert", data.join("rsa-leaf.der").to_str().unwrap(), "-keyform", "DER", "-key", data.join("rsa-leaf.key.der").to_str().unwrap(), version, "-www", "-quiet"])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("the TLS peer starts");
     let _peer = ResumptionPeer(child);
     let started = std::time::Instant::now();
@@ -292,7 +305,7 @@ fn resumed_document_uses_the_authenticated_session_identity() {
         std::thread::yield_now();
     }
     let mut relay = spawn_relay(RelayMode::Forward(address));
-    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), rsa_fixture_tls).unwrap();
+    let service = start(SocketAddr::from(([127, 0, 0, 1], 0)), &relay);
     let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
     page.send_text(br#"{"id":9,"method":"Network.enable"}"#);
     assert_eq!(page.read_text(), r#"{"id":9,"result":{}}"#);
@@ -303,7 +316,8 @@ fn resumed_document_uses_the_authenticated_session_identity() {
         let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
         let reply = messages.iter().find(|message| message.contains(&format!("\"id\":{id},"))).expect("the navigation reply");
         let response = messages.iter().find(|message| message.contains("Network.responseReceived")).expect("the network response");
-        assert_eq!(response.contains("certificateTransparencyCompliance"), id == 1);
+        assert!(response.contains(r#""certificateTransparencyCompliance":"not-compliant""#), "{response}");
+        assert!(response.contains(&format!(r#""protocol":"{version_label}""#)), "{response}");
         assert!(reply.contains("\"isDownload\":false"), "{reply}");
         let document = completion_for_loader(&service, &reply).outcome.expect("the TLS document loads");
         let body = String::from_utf8_lossy(&document.body);

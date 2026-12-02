@@ -2779,7 +2779,7 @@ dependencies = [
 [[package]]
 name = "rustls"
 version = "0.24.0-dev.3"
-source = "git+https://github.com/laputa-systems/rustls?rev=1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d#1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d"
+source = "git+https://github.com/laputa-systems/rustls?rev=9ab295979ebb3f653368e8a1d4ae38e54ef161fe#9ab295979ebb3f653368e8a1d4ae38e54ef161fe"
 dependencies = [
  "rustls-pki-types",
  "subtle",

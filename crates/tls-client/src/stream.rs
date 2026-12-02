@@ -219,14 +219,23 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
             }
             ClientHandshake::Complete(conn) => {
                 let resumed = matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed | rustls::HandshakeKind::ResumedWithHelloRetryRequest));
+                let mut has_certificate_evidence = verification.is_some();
                 if resumed && verification.is_none() {
+                    let authenticated = conn.peer_identity().ok_or(TlsFailure::Certificate(CertificateFailure {
+                        net_error: cert_verify::ERR_SSL_SERVER_CERT_BAD_FORMAT, status: 0,
+                    }))?;
                     let (name, _) = crate::server_name(host);
-                    verification = conn.peer_identity().and_then(|identity| {
-                        let identity = rustls::client::danger::ServerIdentity::new(identity.identity(), &name, rustls::pki_types::UnixTime::now());
-                        certificates.verify(host, &identity).ok().map(|(_, outcome)| outcome)
-                    });
+                    let mut identity = rustls::client::danger::ServerIdentity::new(authenticated.identity(), &name, rustls::pki_types::UnixTime::now());
+                    if let Some(evidence) = authenticated.certificate_evidence() {
+                        identity.ocsp_response = evidence.ocsp_response();
+                        identity.signed_certificate_timestamps = evidence.signed_certificate_timestamps();
+                        has_certificate_evidence = true;
+                    }
+                    let (_, outcome) = certificates.verify(host, &identity).map_err(TlsFailure::Certificate)?;
+                    verification = Some(outcome);
                 }
-                return Ok(TlsStream::new(io, conn, input, verification, resumed));
+                let certificate_transparency = verification.as_ref().filter(|_| has_certificate_evidence).map(|outcome| outcome.ct);
+                return Ok(TlsStream::new(io, conn, input, verification, certificate_transparency));
             }
             _ => unreachable!("rustls added a client handshake state this driver does not handle"),
         };
@@ -245,11 +254,12 @@ pub struct TlsStream<T> {
     scratch: Box<[u8]>,
     peer_closed: bool,
     verification: Option<cert_verify::Outcome>,
-    resumed: bool,
+    certificate_transparency: Option<cert_verify::CtCompliance>,
 }
 
 impl<T> TlsStream<T> {
-    fn new(io: T, conn: Connection<ClientSide, Tcp>, input: VecInput, verification: Option<cert_verify::Outcome>, resumed: bool) -> Self {
+    fn new(io: T, conn: Connection<ClientSide, Tcp>, input: VecInput, verification: Option<cert_verify::Outcome>,
+        certificate_transparency: Option<cert_verify::CtCompliance>) -> Self {
         Self {
             io,
             conn,
@@ -261,7 +271,7 @@ impl<T> TlsStream<T> {
             scratch: vec![0u8; READ_SIZE].into_boxed_slice(),
             peer_closed: false,
             verification,
-            resumed,
+            certificate_transparency,
         }
     }
 
@@ -279,8 +289,8 @@ impl<T> TlsStream<T> {
     /// The certificate path built by the verifier for this connection's authenticated identity.
     pub fn verified_chain(&self) -> Option<&[Vec<u8>]> { self.verification.as_ref().map(|outcome| outcome.chain.as_slice()) }
 
-    /// The verifier's certificate transparency result for a full handshake, if available.
-    pub fn certificate_transparency(&self) -> Option<cert_verify::CtCompliance> { (!self.resumed).then(|| self.verification.as_ref().map(|outcome| outcome.ct)).flatten() }
+    /// The verifier's certificate transparency result from the authenticated session's evidence.
+    pub fn certificate_transparency(&self) -> Option<cert_verify::CtCompliance> { self.certificate_transparency }
 
 }
 

@@ -8,5 +8,5 @@ publish = false
 brotli = { package = "laputa-brotli", path = "../../vendor/rust-brotli" }
 cert-verify = { path = "../cert-verify" }
 futures-io = "0.3.34"
-rustls = { git = "https://github.com/laputa-systems/rustls", rev = "1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d", default-features = false, features = ["std"] }
+rustls.workspace = true
 rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c", features = ["tls12-cbc"] }

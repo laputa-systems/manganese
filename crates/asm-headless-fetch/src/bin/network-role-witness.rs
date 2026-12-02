@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
-use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService, fixture_tls};
+use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService, fixture_tls, rsa_fixture_tls};
 use asm_headless_fetch::network_role::{self, NetworkRole};
 
 fn main() -> io::Result<()> {
@@ -14,6 +14,7 @@ fn main() -> io::Result<()> {
         .parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     match mode.as_str() {
         "--network-role" if args.next().is_none() => network_role::serve(relay, fixture_tls()),
+        "--network-role-rsa" if args.next().is_none() => network_role::serve(relay, rsa_fixture_tls()),
         "--browser-local" | "--browser-process" | "--download-profile-local" | "--download-profile-process" => {
             let directory = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile path"))?);
             let location = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache or download path"))?);

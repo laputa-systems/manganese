@@ -832,11 +832,22 @@ entry. With a fresh HTTP/1.1 connection for every request, the observed TLS 1.3
 ClientHellos offer a ticket on the second and fifth requests, which return to the
 first request's partition. The other site and credential mode have empty caches.
 
+Rustls `9ab295979ebb3f653368e8a1d4ae38e54ef161fe` retains the stapled OCSP
+response and TLS SCT list from the full handshake on the selected session.
+The candidate reverifies that session's chain and evidence. Both transports
+report the same verified chain and Certificate Transparency status after a
+full handshake and a confirmed resumption with TLS 1.2 and TLS 1.3. The frozen
+trusted fixture observed the same retention with TLS 1.2. The producer tests
+verify distinct OCSP bytes for simultaneous sessions and SCT serialization.
+They leave a live resumed handshake with a nonempty SCT list open.
+[Rustls upstream draft](https://github.com/laputa-systems/rustls/issues/7)
+
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session the_network_process_streams_downloads_and_recovers_interrupted_responses
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test cdp_delivery process_backed_downloads_publish_verified_http1_and_http2_responses
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test cdp_delivery resumed_document_uses_the_authenticated_session_identity
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document the_network_child_waits_for_cors
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \

@@ -6,5 +6,8 @@ exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzs
 [workspace.package]
 edition = "2024"
 
+[workspace.dependencies]
+rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"] }
+
 [patch.crates-io]
-rustls = { git = "https://github.com/laputa-systems/rustls", rev = "1ddccc5ef94d356b19a6efe1ca3c0ed2af25920d" }
+rustls = { git = "https://github.com/laputa-systems/rustls", rev = "9ab295979ebb3f653368e8a1d4ae38e54ef161fe" }
