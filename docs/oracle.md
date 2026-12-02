@@ -344,6 +344,24 @@ Add `--lock-timeout` to hold the first response before its headers until the sec
 page bypasses the lock. Both browsers wait about 20 seconds before starting the
 second origin request. A third page reads the first response from cache.
 
+The document service opens Chromium Simple Cache stream files for complete plain HTTP
+200 GETs without `Vary` or content encoding. It uses the top-level site's cache partition
+and places the files under `Default/Cache/Cache_Data` in the profile or disk-cache override.
+The restart witness reads a Hydrogen entry in Manganese, clears it through CDP, and
+writes a new entry that Hydrogen reads. Hydrogen then fetches the cleared URL from the
+origin. The witness checks the exact bodies, CDP disk-cache flags and origin request sequence.
+Run it with the extracted `hydrogen-r2-amd64` `chrome` executable:
+
+```sh
+MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session disk_cache_reopens -- --include-ignored
+```
+
+The restart witness launches Hydrogen with `--no-sandbox` on the native host. The production
+guest and profile recovery under abrupt shutdown still need coverage. HTTPS entries, encoded
+bodies, `Vary` and sparse entries still need persistence support.
+
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`

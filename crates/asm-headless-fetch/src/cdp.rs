@@ -285,7 +285,7 @@ impl Cdp {
             if status == 200 && !from_disk_cache {
                 let info = crate::document_cache::ResponseInfo {
                     protocol: protocol.to_owned(), status_text: status_text.to_owned(), mime_type: mime_type.to_owned(),
-                    response_time: crate::document_cache::now(), chain: self.verified_chain.borrow().clone(),
+                    chain: self.verified_chain.borrow().clone(),
                     ct: self.certificate_transparency.get(), tls: self.tls_parameters.get(),
                 };
                 navigation.flight.response(info, headers);

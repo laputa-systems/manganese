@@ -2,9 +2,9 @@
 //!
 //! Chromium's key is `credential/upload/[isolation]url`, where the URL is
 //! `HttpUtil::SpecForRequest`, so the reference, username and password are
-//! dropped. Split caches are disabled in the frozen browser, so the isolation
-//! prefix is empty; upload identifiers are only nonzero for a caller-supplied
-//! upload stream, which this seam never provides.
+//! dropped. The box uses an empty isolation prefix. The browser assembly
+//! supplies its top-level navigation partition when it opens persisted entries.
+//! Upload identifiers are nonzero only for caller-supplied upload streams.
 
 use http1::request_url::RequestUrl;
 

@@ -105,10 +105,9 @@ pub struct CacheEvictions(Receiver<CacheClear>);
 
 impl CacheEvictions {
     /// Acknowledges each debugger request after its eviction has completed.
-    pub async fn serve(self, mut clear: impl FnMut()) {
+    pub async fn serve(self, mut clear: impl FnMut() -> io::Result<()>) {
         while let Ok(request) = self.0.recv().await {
-            clear();
-            request.complete();
+            if clear().is_ok() { request.complete(); }
         }
     }
 }

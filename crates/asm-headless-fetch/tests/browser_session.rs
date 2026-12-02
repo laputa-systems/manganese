@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationProfile, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
 
 #[test]
 fn the_appliance_client_discovers_real_target_lifetimes() {
@@ -108,6 +108,45 @@ fn run_document_cache_probe(args: &[&str]) {
     drop(service);
     relay.stop_and_join();
     assert_eq!(relay.counter().active(), 0);
+}
+
+#[test]
+fn disk_cache_reopens_and_clears_across_browser_restarts() {
+    run_disk_cache_probe(None);
+}
+
+#[test]
+#[ignore = "requires the extracted frozen x86-64 Hydrogen archive in MANGANESE_FROZEN_BROWSER"]
+fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("set the extracted Hydrogen chrome path");
+    run_disk_cache_probe(Some(Path::new(&browser)));
+}
+
+fn run_disk_cache_probe(browser: Option<&Path>) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("disk-cache-restart-{}-{}", std::process::id(), if browser.is_some() { "frozen" } else { "local" }));
+    std::fs::create_dir_all(root.join("profile/Default")).unwrap();
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cache_restart.py");
+    let mut process = Command::new("python3");
+    process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
+    if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
+    let mut peer = process.spawn().expect("the cache restart probe starts");
+    let mut input = peer.stdin.take().unwrap();
+    let mut responses = BufReader::new(peer.stdout.take().unwrap()).lines();
+    let relay = responses.next().expect("the probe publishes its SOCKS address").unwrap().parse().unwrap();
+    while let Some(start) = responses.next() {
+        assert_eq!(start.unwrap(), "start");
+        let counter = Arc::new(ConnectionCounter::default());
+        let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")) };
+        let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
+            Arc::clone(&counter), fixture_tls, storage).unwrap();
+        writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+        assert_eq!(responses.next().expect("the probe confirms browser shutdown").unwrap(), "closed");
+        service.wait_for_shutdown().unwrap();
+        assert_eq!(counter.active(), 0);
+    }
+    assert!(peer.wait().unwrap().success(), "the origin and CDP cache results must match across restarts");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

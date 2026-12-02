@@ -162,6 +162,7 @@ dependencies = [
  "laputa-brotli",
  "laputa-h2-futures-lite",
  "laputa-smol",
+ "manganese-url",
  "percent-encoding",
  "profile-cookies",
  "profile-history",
@@ -1127,7 +1128,11 @@ dependencies = [
 name = "http-cache"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "http1",
+ "rustix",
+ "sha1",
+ "sha2 0.11.1",
 ]
 
 [[package]]

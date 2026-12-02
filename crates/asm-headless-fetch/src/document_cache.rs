@@ -1,11 +1,16 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io;
 use std::rc::{Rc, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo};
+use http1::request_url::{RequestUrl, Scheme};
+use http1::response_headers::HttpVersion;
 use http_cache::cache::Cached;
+use http_cache::chromium_metadata;
+use http_cache::simple::SimpleCache;
 
 use crate::{Cdp, FetchError, NetworkResponse};
 
@@ -23,7 +28,6 @@ pub(crate) struct ResponseInfo {
     pub(crate) protocol: String,
     pub(crate) status_text: String,
     pub(crate) mime_type: String,
-    pub(crate) response_time: i64,
     pub(crate) chain: Option<Vec<Vec<u8>>>,
     pub(crate) ct: Option<tls_client::CtCompliance>,
     pub(crate) tls: Option<(u16, u16)>,
@@ -62,6 +66,32 @@ impl CachedHead {
 }
 
 impl Document {
+    fn from_disk(disk: &SimpleCache, key: &str) -> Option<Self> {
+        let streams = disk.read(key).ok()??;
+        let policy = chromium_metadata::decode(&streams.metadata)?;
+        let headers = policy.headers();
+        if headers.has_header(b"content-encoding") || headers.content_length().is_some_and(|len| len != streams.body.len() as i64) {
+            return None;
+        }
+        let protocol = match headers.version() {
+            HttpVersion { major: 1, minor: 0 } => "http/1.0",
+            HttpVersion { major: 1, minor: 1 } => "http/1.1",
+            _ => return None,
+        };
+        let status = headers.status_line().splitn(3, |&byte| byte == b' ').nth(2).unwrap_or_default();
+        let info = ResponseInfo {
+            protocol: protocol.into(),
+            status_text: String::from_utf8_lossy(status).into_owned(),
+            mime_type: crate::cdp::media_type(&headers.normalized_header(b"content-type").unwrap_or_default()),
+            chain: None,
+            ct: None,
+            tls: None,
+        };
+        if crate::download::is_download(200, &headers.header_lines(), &info.mime_type) { return None; }
+        let size = streams.body.len() + streams.metadata.len();
+        Some(Self { head: Rc::new(CachedHead { policy, info }), body: streams.body, size })
+    }
+
     fn serve(&self, cdp: &Cdp) -> NetworkResponse {
         self.head.publish(cdp);
         self.head.deliver(self.body.clone(), cdp)
@@ -103,14 +133,19 @@ fn evict(entries: &mut Slots) {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct DocumentCache {
     entries: RefCell<Slots>,
+    disk: Option<SimpleCache>,
 }
 
 impl DocumentCache {
-    pub(crate) fn clear(&self) {
+    pub(crate) fn new(disk: Option<SimpleCache>) -> Self {
+        Self { entries: RefCell::new(VecDeque::new()), disk }
+    }
+
+    pub(crate) fn clear(&self) -> io::Result<()> {
         for entry in self.entries.borrow_mut().drain(..) { entry.borrow().headers_ready.close(); }
+        self.disk.as_ref().map_or(Ok(()), SimpleCache::clear)
     }
 
     fn pending_headers(&self, key: &str) -> Option<smol::channel::Receiver<()>> {
@@ -119,6 +154,19 @@ impl DocumentCache {
             (entry.key == key && !entry.headers_ready.is_closed()).then(|| entry.headers_ready.clone())
         })
     }
+}
+
+fn document_key(url: &str) -> Option<(String, Scheme)> {
+    let request = RequestUrl::parse(url).ok()?;
+    let scheme = request.scheme();
+    let scheme_name = match scheme { Scheme::Http => "http", Scheme::Https => "https" };
+    let destination = request.destination();
+    let host = destination.host();
+    let site_host = manganese_url::registrable_domain(host, manganese_url::RegistryPolicy::IncludePrivate).unwrap_or(host);
+    let site_host = if site_host.contains(':') { format!("[{site_host}]") } else { site_host.into() };
+    let site = format!("{scheme_name}://{site_host}");
+    let resource = http_cache::key::spec_for_request(url)?;
+    Some((format!("1/0/_dk_{site} {site} {resource}"), scheme))
 }
 
 pub(crate) enum Lookup {
@@ -131,11 +179,12 @@ pub(crate) struct Pending {
     cache: Rc<DocumentCache>,
     slot: Rc<RefCell<Entry>>,
     flight: Rc<Flight>,
+    scheme: Scheme,
 }
 
 pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut RequestInfo, request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
     let Some(cache) = cache else { return Lookup::Fetch(None); };
-    let Some(key) = http_cache::key::cache_key(url, http_cache::cache::load_flags::NORMAL) else { return Lookup::Fetch(None); };
+    let Some((key, scheme)) = document_key(url) else { return Lookup::Fetch(None); };
     if key.len() > MAX_CACHE_BYTES / 8 { return Lookup::Fetch(None); }
     if info.cache_load == CacheLoad::Normal {
         while let Some(headers) = cache.pending_headers(&key) {
@@ -147,20 +196,31 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
     let request_time = now();
     let mut entries = cache.entries.borrow_mut();
     entries.retain(|entry| Rc::strong_count(entry) > 1 || entry.borrow().document.is_some());
-    let existing = entries.iter().position(|entry| entry.borrow().key == key)
-        .and_then(|index| entries.remove(index));
+    let existing = entries.iter().position(|entry| entry.borrow().key == key).and_then(|index| entries.remove(index));
     if info.cache_load == CacheLoad::Normal && let Some(entry) = &existing
         && let Some(flight) = entry.borrow().flight.upgrade()
         && let Some(reader) = flight.join(request, request_time) {
         entries.push_back(Rc::clone(entry));
         return Lookup::Reading(reader);
     }
-    let previous = existing.as_ref().and_then(|entry| entry.borrow().document.clone())
-        .filter(|_| info.cache_load != CacheLoad::BypassCache);
+    let previous = if info.cache_load == CacheLoad::BypassCache {
+        None
+    } else if let Some(entry) = &existing {
+        entry.borrow().document.clone()
+    } else if scheme == Scheme::Http {
+        cache.disk.as_ref().and_then(|disk| Document::from_disk(disk, &key)).map(Rc::new)
+    } else {
+        None
+    };
     if let Some(stored) = &previous {
         if info.cache_load == CacheLoad::Normal && stored.head.policy.fresh_for(|name| request.header(name), request_time) {
             let hit = stored.serve(cdp);
-            entries.push_back(existing.expect("a stored representation has an entry"));
+            let slot = existing.unwrap_or_else(|| {
+                let (_, headers_ready) = smol::channel::bounded(1);
+                Rc::new(RefCell::new(Entry { key, document: Some(Rc::clone(stored)), flight: Weak::new(), headers_ready }))
+            });
+            entries.push_back(slot);
+            evict(&mut entries);
             return Lookup::Hit(hit);
         }
         let validators = stored.head.policy.validation_headers(|name| request.header(name));
@@ -181,24 +241,34 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
     let slot = Rc::new(RefCell::new(Entry { key, document: previous, headers_ready, flight: Rc::downgrade(flight) }));
     entries.push_back(Rc::clone(&slot));
     evict(&mut entries);
-    Lookup::Fetch(Some(Pending { cache: Rc::clone(cache), slot, flight: Rc::clone(flight) }))
+    Lookup::Fetch(Some(Pending { cache: Rc::clone(cache), slot, flight: Rc::clone(flight), scheme }))
 }
 
 impl Pending {
     pub(crate) fn finish(self, response: NetworkResponse, cdp: &Cdp) -> NetworkResponse {
         let response = cdp.take_validated().unwrap_or(response);
-        let Self { cache, slot, flight } = self;
-        slot.borrow_mut().document.take();
-        if response.status != 200 || response.body.len() > MAX_CACHE_BYTES / 8 { return response; }
-        let Some(head) = flight.head.borrow().clone() else { return response; };
-        let info = &head.info;
-        let certs = info.chain.iter().flatten().map(Vec::len).sum::<usize>();
-        let size = response.body.len() + head.policy.metadata_length() + certs
-            + info.status_text.len() + info.mime_type.len() + info.protocol.len();
-        if size + slot.borrow().key.len() > MAX_CACHE_BYTES / 8 { return response; }
+        let Self { cache, slot, flight, scheme } = self;
         let mut entries = cache.entries.borrow_mut();
         if !entries.iter().any(|entry| Rc::ptr_eq(entry, &slot)) { return response; }
-        slot.borrow_mut().document = Some(Rc::new(Document { head, body: response.body.clone(), size }));
+        let mut entry = slot.borrow_mut();
+        let head = flight.head.borrow().clone().filter(|_| response.status == 200 && response.body.len() <= MAX_CACHE_BYTES / 8);
+        entry.document = head.and_then(|head| {
+            let info = &head.info;
+            let certs = info.chain.iter().flatten().map(Vec::len).sum::<usize>();
+            let size = response.body.len() + head.policy.metadata_length() + certs
+                + info.status_text.len() + info.mime_type.len() + info.protocol.len();
+            (size + entry.key.len() <= MAX_CACHE_BYTES / 8).then(|| Rc::new(Document { head, body: response.body.clone(), size }))
+        });
+        if scheme == Scheme::Http && let Some(disk) = &cache.disk {
+            let metadata = entry.document.as_ref().and_then(|document| {
+                let policy = &document.head.policy;
+                if policy.headers().has_header(b"content-encoding") { return None; }
+                chromium_metadata::encode(policy)
+            });
+            let written = metadata.is_some_and(|metadata| disk.write(&entry.key, &metadata, &response.body).is_ok());
+            if !written { let _ = disk.doom(&entry.key); }
+        }
+        drop(entry);
         evict(&mut entries);
         response
     }
@@ -214,7 +284,7 @@ impl CachedHead {
         let status = format!("{version} 200 {}", info.status_text);
         let lines = fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect::<Vec<_>>();
         let headers = http_cache::headers::build(status.as_bytes(), &lines);
-        let policy = Cached::complete_get(&headers, |name| request.header(name), request_time, info.response_time)?;
+        let policy = Cached::complete_get(&headers, |name| request.header(name), request_time, now())?;
         Some(Self { policy, info })
     }
 }

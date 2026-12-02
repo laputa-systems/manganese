@@ -78,6 +78,14 @@ struct CompletedNavigation {
     target_closed: TargetLifetime,
 }
 
+/// Filesystem locations for a profile that is open exclusively in this browser.
+pub struct NavigationProfile {
+    /// Chromium's user data directory, which contains `Default`.
+    pub directory: PathBuf,
+    /// Chromium's `--disk-cache-dir` override. Without it, cache data lives in the profile.
+    pub disk_cache_root: Option<PathBuf>,
+}
+
 /// The received result of a page's most recent completed navigation.
 #[derive(Debug)]
 pub struct NavigationCompletion {
@@ -113,8 +121,16 @@ impl NavigationService {
         Self::start_for_profile(address, relay, counter, tls, None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
-    /// Starts with the Cookies and History databases in a Chromium profile's Default directory.
+    /// Starts with the Cookies, History and HTTP cache stores in the profile's Default directory.
     pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
+        Self::start_with_profile_storage(address, relay, counter, tls, NavigationProfile { directory: profile, disk_cache_root: None })
+    }
+
+    /// Starts with Chromium profile storage and the appliance download share.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
+    pub fn start_with_profile_storage(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: NavigationProfile) -> io::Result<Self> {
         Self::start_for_profile(address, relay, counter, tls, Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
@@ -128,10 +144,10 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile_and_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf, downloads: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, Some(profile), downloads)
+        Self::start_for_profile(address, relay, counter, tls, Some(NavigationProfile { directory: profile, disk_cache_root: None }), downloads)
     }
 
-    fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<PathBuf>, downloads: PathBuf) -> io::Result<Self> {
+    fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let clears = endpoint.register_cache_owner()?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
@@ -142,8 +158,8 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
-            let (cookies, history) = match profile {
-                Some(directory) => {
+            let (cookies, history, disk) = match profile {
+                Some(NavigationProfile { directory, disk_cache_root }) => {
                     let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Discard, Some(profile_cookies::CookieCrypto::posix()));
                     let Some(jar) = cookies::CookieJar::open(&directory.join("Default"), config) else {
                         let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
@@ -154,7 +170,8 @@ impl NavigationService {
                     match opened {
                         Ok((guids, history)) => {
                             publisher.restore_downloads(guids);
-                            (jar, Some(Arc::new(Mutex::new(history))))
+                            let cache_data = disk_cache_root.as_ref().unwrap_or(&directory).join("Default/Cache/Cache_Data");
+                            (jar, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)))
                         }
                         Err(error) => {
                             let _ = ready.send(Err(io::Error::other(error)));
@@ -162,9 +179,9 @@ impl NavigationService {
                         }
                     }
                 }
-                None => (cookies::CookieJar::in_memory(), None),
+                None => (cookies::CookieJar::in_memory(), None, None),
             };
-            let cache = Rc::new(crate::document_cache::DocumentCache::default());
+            let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, cookies: RefCell::new(cookies) });

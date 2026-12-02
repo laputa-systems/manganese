@@ -5,8 +5,8 @@
 
 pub mod backend;
 pub mod cache;
+pub mod chromium_metadata;
 pub mod headers;
 pub mod key;
 pub mod session;
-
 pub mod simple;

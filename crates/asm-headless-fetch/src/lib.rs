@@ -47,7 +47,7 @@ mod netlog;
 pub use netlog::{NetLog, Param, SourceType};
 
 mod navigation;
-pub use navigation::{NavigationCompletion, NavigationService};
+pub use navigation::{NavigationCompletion, NavigationProfile, NavigationService};
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
 const FULL_BODY_LEN: usize = 64;
@@ -245,6 +245,8 @@ pub fn spawn_relay(mode: RelayMode) -> Relay {
     Relay { address, stop, stop_signal, thread: Some(thread), observations, counter }
 }
 
+const MAX_CONCURRENT_RELAY_TUNNELS: usize = 34;
+
 fn relay_loop(
     listener: StdTcpListener,
     stop: Arc<AtomicBool>,
@@ -254,7 +256,7 @@ fn relay_loop(
 ) {
     match mode {
         RelayMode::HttpsConcurrent(origins) => {
-            assert!(origins.len() <= 34, "the concurrent fixture accepts at most 34 origins");
+            assert!(origins.len() <= MAX_CONCURRENT_RELAY_TUNNELS, "too many concurrent fixture origins");
             return concurrent_relay(listener, stop, stop_rx, origins.into_iter().map(RelayMode::Https), observations);
         }
         RelayMode::Forward(target) => {
@@ -292,23 +294,29 @@ fn concurrent_relay(
     listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
     std::thread::scope(|scope| {
         let _shutdown = StopOnExit(Arc::clone(&stop));
+        let mut workers: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
         while !stop.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    let Some(mode) = modes.next() else { break };
-                    let stop = Arc::clone(&stop);
-                    let observations = Arc::clone(&observations);
-                    scope.spawn(move || {
-                        handle_connection(&mut stream, &mode, 0, &observations, &stop);
-                    });
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    match stop_rx.recv_timeout(RELAY_POLL_INTERVAL) {
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) => {}
+            while let Some(index) = workers.iter().position(|worker| worker.is_finished()) {
+                workers.swap_remove(index).join().expect("a concurrent relay worker completes");
+            }
+            if workers.len() < MAX_CONCURRENT_RELAY_TUNNELS {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let Some(mode) = modes.next() else { break };
+                        let stop = Arc::clone(&stop);
+                        let observations = Arc::clone(&observations);
+                        workers.push(scope.spawn(move || {
+                            handle_connection(&mut stream, &mode, 0, &observations, &stop);
+                        }));
+                        continue;
                     }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("relay accept failed: {error}"),
                 }
-                Err(error) => panic!("relay accept failed: {error}"),
+            }
+            match stop_rx.recv_timeout(RELAY_POLL_INTERVAL) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
     });
