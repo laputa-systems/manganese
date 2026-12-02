@@ -95,9 +95,17 @@ fn cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_lo
     let (observed, closed) = smol::channel::bounded(1);
     let mut relay = spawn_relay(RelayMode::Stall { request_seen: seen, release: held, observed });
     let worker = spawn(relay.address());
-    let document = smol::block_on(worker.start_native_document(-4, "http://forms.test/native-held")).unwrap();
+    let mut headers = http1::request_headers::HttpRequestHeaders::default();
+    headers.set(b"X-Document-Token", b"from-browser").unwrap();
+    headers.set(b"Sec-Fetch-User", b"?1").unwrap();
+    let document = smol::block_on(worker.start_native_document_with_fields(-4, "http://localhost/native-held",
+        headers, asm_headless_fetch::UserActivation::Inactive)).unwrap();
     assert!(wait_signal(request));
-    assert!(relay.observations().request.lock().unwrap().starts_with("GET /native-held HTTP/1.1\r\n"));
+    let wire = relay.observations().request.lock().unwrap().clone();
+    assert!(wire.starts_with("GET /native-held HTTP/1.1\r\n"));
+    assert!(wire.lines().any(|line| line == "X-Document-Token: from-browser"));
+    assert!(wire.lines().any(|line| line == "Sec-Fetch-Mode: navigate"));
+    assert!(!wire.to_ascii_lowercase().contains("\r\nsec-fetch-user:"));
     assert!(document.close().unwrap().success());
     release.send(()).unwrap();
     assert!(wait_signal(closed));

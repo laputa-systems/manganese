@@ -160,11 +160,26 @@ impl super::NetworkRole {
     ///
     /// # Errors
     /// Returns an error if no factory is bound or the request or handle transfer fails.
-    pub async fn start_native_document(mut self, request_id: i32, target: &str) -> io::Result<NativeDocumentLoad> {
+    pub async fn start_native_document(self, request_id: i32, target: &str) -> io::Result<NativeDocumentLoad> {
+        let context = self.socket.context_headers.get().ok_or_else(|| protocol("missing document request context"))?;
+        let payload = context.document_get_message(request_id, target)?;
+        self.dispatch_native_document(target, payload).await
+    }
+
+    /// Sends the browser's caller headers and trusted activation with an initial document GET.
+    ///
+    /// # Errors
+    /// Rejects an unsupported target, oversized request or failed factory transfer.
+    pub async fn start_native_document_with_fields(self, request_id: i32, target: &str,
+        headers: http1::request_headers::HttpRequestHeaders, activation: crate::UserActivation) -> io::Result<NativeDocumentLoad> {
+        let context = self.socket.context_headers.get().ok_or_else(|| protocol("missing document request context"))?;
+        let payload = context.document_get_with_fields(request_id, target, &headers.into_fields(), activation)?;
+        self.dispatch_native_document(target, payload).await
+    }
+
+    async fn dispatch_native_document(mut self, target: &str, payload: Vec<u8>) -> io::Result<NativeDocumentLoad> {
         let socket = &mut self.socket;
         let factory = socket.document_factory.ok_or_else(|| protocol("missing cloned document factory"))?;
-        let context = socket.context_headers.get().ok_or_else(|| protocol("missing document request context"))?;
-        let payload = context.document_get_message(request_id, target)?;
         let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
         let loader = link.allocate_sublinks(4)?;
         let client = loader + 2;

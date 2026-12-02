@@ -45,9 +45,20 @@ impl NetworkContextHeaders {
     /// # Errors
     /// Rejects invalid context headers, noncanonical HTTP(S) targets and oversized messages.
     pub fn document_get_message(&self, request_id: i32, target: &str) -> io::Result<Vec<u8>> {
-        // Both copies of the URL and the caller's User-Agent are carried inline.
+        let url = RequestUrl::parse(target).map_err(|_| protocol("invalid HTTP request URL"))?;
+        self.document_get_with_fields(request_id, target, &crate::navigation_caller_headers(&url, self.user_agent.as_bytes()), crate::UserActivation::Active)
+    }
+
+    pub(in crate::network_role) fn document_get_with_fields(&self, request_id: i32, target: &str, fields: &[(Vec<u8>, Vec<u8>)],
+        activation: crate::UserActivation) -> io::Result<Vec<u8>> {
         if target.len().saturating_mul(2).saturating_add(self.user_agent.len()) > services::MAX_FRAME_SIZE {
             return Err(protocol("document request exceeds channel capacity"));
+        }
+        let header_bytes = fields.iter().try_fold(0usize, |size, (name, value)| {
+            size.checked_add(name.len())?.checked_add(value.len())?.checked_add(64)
+        });
+        if header_bytes.is_none_or(|size| size > services::MAX_FRAME_SIZE) {
+            return Err(protocol("document headers exceed channel capacity"));
         }
         self.validate()?;
         if !crate::canonical_http_target(target) && !crate::https::canonical_https_target(target) {
@@ -62,7 +73,6 @@ impl NetworkContextHeaders {
         let Origin::Tuple { scheme, host, port } = principal else { return Err(protocol("invalid document origin")); };
         let variable_bytes = target.len() * 2 + self.user_agent.len() + 2 * host.len() + 2 * site.host().len();
         if variable_bytes > services::MAX_FRAME_SIZE { return Err(protocol("document request exceeds channel capacity")); }
-        let request_url = RequestUrl::parse(target).map_err(|_| protocol("invalid HTTP request URL"))?;
         let mut bytes = notification(CREATE_LOADER_AND_START, 104);
         field(&mut bytes, 56, 48);
         bytes[68..72].copy_from_slice(&request_id.to_le_bytes());
@@ -76,7 +86,7 @@ impl NetworkContextHeaders {
         let chain = array(&mut bytes, r + 48, 1, 8);
         url(&mut bytes, chain, target);
         url(&mut bytes, r + 64, "");
-        headers(&mut bytes, r + 72, &crate::navigation_caller_headers(&request_url, self.user_agent.as_bytes()));
+        headers(&mut bytes, r + 72, fields);
         headers(&mut bytes, r + 80, &[]);
         field(&mut bytes, r + 88, 0x8100);
         field(&mut bytes, r + 96, 5);
@@ -87,7 +97,7 @@ impl NetworkContextHeaders {
         field(&mut bytes, r + 144, 0x0800_0001);
         field(&mut bytes, r + 200, 3 << 32);
         let trusted = object(&mut bytes, r + 208, 104);
-        bytes[trusted + 16] = 2;
+        bytes[trusted + 16] = u8::from(activation == crate::UserActivation::Active) << 1;
         bytes[trusted + 20..trusted + 24].fill(0xff);
         for remote in [32, 40, 48, 56, 64, 80, 88] {
             field(&mut bytes, trusted + remote, u64::from(u32::MAX));

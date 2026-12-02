@@ -237,8 +237,9 @@ fn navigation_caller_headers(url: &RequestUrl, user_agent: &[u8]) -> Vec<(Vec<u8
     headers.into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UserActivation { Active, Inactive }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Trusted browser activation for a document navigation.
+pub enum UserActivation { Active, Inactive }
 
 fn navigation_info_from_headers(url: RequestUrl, user_agent: &[u8], language: &[u8], activation: UserActivation,
     mut headers: Vec<(Vec<u8>, Vec<u8>)>) -> RequestInfo {

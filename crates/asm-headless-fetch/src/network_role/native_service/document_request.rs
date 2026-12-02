@@ -61,33 +61,49 @@ pub(super) fn header_table(objects: &mut Objects<'_>, field: usize) -> io::Resul
 /// # Errors
 /// Rejects malformed HTTP fields and unsupported navigation, cache, body or referrer settings.
 pub fn document_get_http_fields(payload: &[u8], context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
-    if !(408..=services::MAX_FRAME_SIZE).contains(&payload.len()) || !message(payload, CREATE_LOADER_AND_START, 0, payload.len())
-        || wide(payload, 56) != 48 || wide(payload, 80) != 24 || wide(payload, 104) != 304 {
-        return Err(invalid());
+    DocumentRequestFields::decode(payload)?.into_request_info(context)
+}
+
+pub(super) struct DocumentRequestFields {
+    pub target: String,
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub activation: crate::UserActivation,
+}
+
+impl DocumentRequestFields {
+    pub fn into_request_info(self, context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
+        Ok(crate::navigation_info_from_headers(RequestUrl::parse(&self.target).map_err(|_| invalid())?,
+            context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.activation, self.headers))
     }
-    let request = 104;
-    if wide(payload, request + 40) != 0 || wide(payload, request + 56) != 0 || wide(payload, request + 136) != 0
-        || word(payload, request + 88) & !0x8100 != 0 || word(payload, request + 92) != 0
-        || word(payload, request + 104) != 4 || word(payload, request + 116) != 3 || payload[request + 33] & 2 == 0 {
-        return Err(protocol("unsupported document GET fields"));
+
+    pub fn decode(payload: &[u8]) -> io::Result<Self> {
+        if !(408..=services::MAX_FRAME_SIZE).contains(&payload.len()) || !message(payload, CREATE_LOADER_AND_START, 0, payload.len())
+            || wide(payload, 56) != 48 || wide(payload, 80) != 24 || wide(payload, 104) != 304 {
+            return Err(invalid());
+        }
+        let request = 104;
+        if wide(payload, request + 40) != 0 || wide(payload, request + 56) != 0 || wide(payload, request + 136) != 0
+            || word(payload, request + 88) & !0x8100 != 0 || word(payload, request + 92) != 0
+            || word(payload, request + 104) != 4 || word(payload, request + 116) != 3 || payload[request + 33] & 2 == 0 {
+            return Err(protocol("unsupported document GET fields"));
+        }
+        let mut method = Objects { bytes: payload, next: request + 304 };
+        if method.string(request + 8)? != "GET" { return Err(protocol("expected a document GET")); }
+        let mut objects = RequestObjects { payload, end: method.next };
+        let url = objects.url(request + 16)?;
+        if !crate::canonical_http_target(&url) && !crate::https::canonical_https_target(&url) { return Err(invalid()); }
+        if !objects.url(request + 64)?.is_empty() { return Err(protocol("unsupported document referrer")); }
+        let headers = objects.headers(request + 72)?;
+        if !objects.headers(request + 80)?.is_empty() { return Err(protocol("unsupported CORS-exempt request headers")); }
+        let trusted = request + 208;
+        let mut activation = crate::UserActivation::Inactive;
+        if wide(payload, trusted) != 0 {
+            let mut objects = objects.at(trusted)?;
+            let params = objects.structure(trusted, 104)?;
+            if payload[params + 16] & 2 != 0 { activation = crate::UserActivation::Active; }
+        }
+        Ok(Self { target: url, headers, activation })
     }
-    let mut method = Objects { bytes: payload, next: request + 304 };
-    if method.string(request + 8)? != "GET" { return Err(protocol("expected a document GET")); }
-    let mut objects = RequestObjects { payload, end: method.next };
-    let url = objects.url(request + 16)?;
-    if !crate::canonical_http_target(&url) && !crate::https::canonical_https_target(&url) { return Err(invalid()); }
-    if !objects.url(request + 64)?.is_empty() { return Err(protocol("unsupported document referrer")); }
-    let headers = objects.headers(request + 72)?;
-    if !objects.headers(request + 80)?.is_empty() { return Err(protocol("unsupported CORS-exempt request headers")); }
-    let trusted = request + 208;
-    let mut activation = crate::UserActivation::Inactive;
-    if wide(payload, trusted) != 0 {
-        let mut objects = objects.at(trusted)?;
-        let params = objects.structure(trusted, 104)?;
-        if payload[params + 16] & 2 != 0 { activation = crate::UserActivation::Active; }
-    }
-    Ok(crate::navigation_info_from_headers(RequestUrl::parse(&url).map_err(|_| invalid())?,
-        context.user_agent.as_bytes(), context.accept_language.as_bytes(), activation, headers))
 }
 
 #[cfg(test)]

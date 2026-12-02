@@ -8,7 +8,7 @@ use services::parcel::RouterTransfer;
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
 use super::context::NetworkContextHeaders;
 use super::document_request::CREATE_LOADER_AND_START;
-use super::{Objects, message, protocol, wide, word};
+use super::{message, protocol, wide, word};
 
 /// A browser-initiated GET accepted on a trusted document factory, with its two fresh endpoints.
 /// The factory owner checks the incoming parcel sequence and adopts the returned router transfers
@@ -26,6 +26,7 @@ pub struct DocumentLoaderStart {
 pub struct DocumentGet {
     target: String,
     fields: RequestInfo,
+    activation: crate::UserActivation,
 }
 
 impl DocumentGet {
@@ -38,7 +39,7 @@ impl DocumentGet {
             return Err(FetchError::InvalidTarget);
         }
         let (agent, language) = NetworkContextHeaders::values(context);
-        Ok(Self { target: target.to_owned(), fields: crate::navigation_info_with_defaults(target, agent.as_bytes(), language.as_bytes()) })
+        Ok(Self { target: target.to_owned(), activation: crate::UserActivation::Active, fields: crate::navigation_info_with_defaults(target, agent.as_bytes(), language.as_bytes()) })
     }
 
     pub(in crate::network_role) fn follow(&self, target: String, updates: super::document_redirect::HeaderUpdates) -> io::Result<Self> {
@@ -50,8 +51,8 @@ impl DocumentGet {
         }
         updates.apply(&mut fields);
         let info = crate::navigation_info_from_headers(url, &self.fields.user_agent, &self.fields.accept_language,
-            crate::UserActivation::Active, fields.into_fields());
-        Ok(Self { target, fields: info })
+            self.activation, fields.into_fields());
+        Ok(Self { target, fields: info, activation: self.activation })
     }
 
     /// Issues this GET through the configured SOCKS relay and verifies HTTPS using the supplied trust policy.
@@ -87,17 +88,14 @@ impl DocumentLoaderStart {
                 return Err(protocol("expected fresh document loader endpoints"));
             }
         }
-        let mut objects = Objects { bytes: payload, next: 408 };
-        if objects.string(112)? != "GET" { return Err(protocol("expected a document GET")); }
-        let url = objects.structure(120, 16)?;
-        let target = objects.string(url + 8)?;
+        let fields = super::document_request::DocumentRequestFields::decode(payload)?;
         let request_id = word(payload, 68) as i32;
-        let expected = context.document_get_message(request_id, &target)?;
+        let expected = context.document_get_with_fields(request_id, &fields.target, &fields.headers, fields.activation)?;
         // Mojo assigns a trace nonce and creation timestamp independently for every message.
         if payload[..20] != expected[..20] || payload[24..48] != expected[24..48] || payload[56..] != expected[56..] {
             return Err(protocol("unsupported document factory request or isolation context"));
         }
-        let request = DocumentGet::new(&target, Some(context)).map_err(|_| protocol("invalid document target"))?;
+        let request = DocumentGet { target: fields.target.clone(), activation: fields.activation, fields: fields.into_request_info(context)? };
         Ok(Self { request_id, request, loader, client })
     }
 }

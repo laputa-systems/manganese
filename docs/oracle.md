@@ -1377,6 +1377,12 @@ include the effective port. Cookie sites use the registrable domain and scheme's
 default port. The encoder omits optional observers and the header-client option.
 Its musl test compares the navigation and isolation bytes against the recorded
 Hydrogen request and reconstructs the exact GET received by the origin.
+The trusted browser can supply the actual caller headers and activation through
+`NetworkRole::start_native_document_with_fields`. The live factory projects
+those fields into the service request and checks the rest of the payload against
+the first-party request for that target. The execed held-load test observes a
+custom header at the origin and checks that an inactive navigation suppresses a
+caller-provided Sec-Fetch-User value on a trustworthy origin.
 On receipt, `DocumentLoaderStart::decode` accepts the candidate's initial GET
 and the loader and client descriptors from a decoded parcel table. It checks
 the navigation and first-party isolation against the bound context before
