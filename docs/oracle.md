@@ -1337,10 +1337,23 @@ The wire comparison uses an inline browser-owned factory in the frozen Digest
 capture. The managed document's own factory transfer uses shared memory.
 The Digest probe reads the URLLoaderClient index from the inline document
 request and follows its router descriptor to the network child's sends.
-The first client parcel carries a data pipe and portal. The second carries only
-a primary-block descriptor. The probe saves both frames as
+The managed origin returns a fresh 8,199-byte HTML body on the authenticated
+request. The witness reads it back through Network.getResponseBody on each browser
+and checks every byte. The first client parcel carries a byte pipe and portal.
+The probe checks contiguous subsequent client parcels through completion and
+sequenced writes on the transferred body portal. Write notifications occupy
+64-byte primary blocks. Their byte counts are absent from the syscall trace.
+The probe saves the first and final client frames as
 `document-client-head.bin` and `document-client-end.bin`. Their Mojo payloads
 are in shared memory and do not appear in the socket capture.
+
+The services crate decodes the captured client-head framing, adopts its sealed
+2 MiB body mapping, and exposes the published portion of its byte ring. Run
+`cargo test --locked --offline --target x86_64-unknown-linux-musl -p services`
+for the descriptor-transfer and ring-wrap regression. It passes a real memfd
+over the private socket, consumes the initial range, applies a producer update,
+and checks the subsequent bytes. The document launcher still needs to connect
+these operations to native URLLoaderClient delivery and return read credit.
 
 Document requests and responses still use the assembly transport. Native
 CreateLoaderAndStart, client callbacks, multiple contexts and context updates

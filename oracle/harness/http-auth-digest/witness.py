@@ -53,8 +53,9 @@ CASES = [
 
 
 class Origin(http.server.ThreadingHTTPServer):
-    def __init__(self, case: Case) -> None:
+    def __init__(self, case: Case, body: bytes = b'') -> None:
         super().__init__(('127.0.0.1', 0), Request)
+        self.body = body
         self.authorizations: list[str | None] = []
         self.case = case
 
@@ -93,9 +94,14 @@ class Request(http.server.BaseHTTPRequestHandler):
         self.send_response(status)
         for value in challenges:
             self.send_header('WWW-Authenticate', value)
-        self.send_header('Content-Length', '4096' if holding_stale else '0')
+        body = origin.body if status == 200 else b''
+        if body:
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', '4096' if holding_stale else str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
+        if body:
+            self.wfile.write(body)
         if holding_stale and isinstance(origin, ReuseOrigin):
             origin.renewed.wait(10)
 

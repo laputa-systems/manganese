@@ -67,6 +67,11 @@ def exercise(client: Cdp, origins: list[Origin], address_override: str | None = 
         client.send('Fetch.continueWithAuth', {'requestId': request,
             'authChallengeResponse': {'response': 'ProvideCredentials', 'username': 'user', 'password': 'pass'}}, session)
         finish(client, session, network)
+        if origin.body:
+            receipt = client.send('Network.getResponseBody', {'requestId': network}, session)
+            if receipt != {'base64Encoded': False, 'body': origin.body.decode('ascii')}:
+                raise ValueError('document bytes differ from the authenticated origin response')
+            print(json.dumps({'case': case.name, 'documentBytes': len(origin.body)}), flush=True)
         if len(origin.authorizations) != 2 or origin.authorizations[0] is not None:
             raise ValueError(f'{case.name}: expected one authorized retry: {origin.authorizations}')
         value = origin.authorizations[1]
@@ -99,7 +104,7 @@ def main() -> None:
             cases = [Case('managed-schemes', ('Basic realm="basic"', 'Digest realm="witness", nonce="testnonce", qop="auth", algorithm=MD5'),
                           args.managed, 'witness' if args.managed == 'digest' else 'basic')]
         for case in cases:
-            origin = Origin(case)
+            origin = Origin(case, b'<!--' + os.urandom(4096).hex().encode() + b'-->' if args.managed else b'')
             cleanup.callback(origin.server_close)
             thread = threading.Thread(target=origin.serve_forever)
             thread.start()

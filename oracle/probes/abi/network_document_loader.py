@@ -153,26 +153,36 @@ def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
                     channels.append(wire.SOCKET.match(line)[1])
     channel = unique(channels, 'network invitation channel')
     packets = {}
+    body_updates = []
     for path in network:
         with path.open() as lines:
             for line in lines:
                 if not line.startswith(('sendmsg(', 'sendto(')) or not (socket := wire.SOCKET.match(line)) or socket[1] != channel:
                     continue
                 packet = wire.frame(line.rstrip(), 20, int(line.startswith('sendmsg(')))
+                if packet and len(packet) == 112 and struct.unpack_from('<I', packet, 84) == (64,):
+                    body_updates.append(packet)
                 if packet and len(packet) >= 112 and struct.unpack_from('<Q', packet, 48) == (client,):
                     sequence, = struct.unpack_from('<Q', packet, 56)
                     if sequence in packets:
                         raise ValueError('duplicate document client parcel')
                     packets[sequence] = packet
-    if packets.keys() != {0, 1}:
-        raise ValueError('expected two document client parcels')
-    head, end = packets[0], packets[1]
+    if len(packets) < 2 or packets.keys() != set(range(len(packets))):
+        raise ValueError('missing document client parcel or sequence')
+    head, end = packets[0], packets[len(packets) - 1]
+    if any(len(packets[i]) != 112 or packets[i][88:] != bytes(24) for i in range(1, len(packets))):
+        raise ValueError('unexpected handles or inline data after document response')
     if (len(head) != 320 or struct.unpack_from('<H', head, 2) != (1,)
             or struct.unpack_from('<IIII', head, 112) != (16, 2, 1, 0)
             or struct.unpack_from('<II', head, 256) != (8, 5)):
         raise ValueError('document response did not transfer a data pipe and portal')
     if len(end) != 112 or struct.unpack_from('<Q', end, 72) != (0,) or end[88:] != bytes(24):
         raise ValueError('expected final document client parcel in primary shared memory')
+    body_route, = struct.unpack_from('<Q', head, 144)
+    updates = sorted(struct.unpack_from('<Q', packet, 56)[0] for packet in body_updates
+                     if struct.unpack_from('<Q', packet, 48) == (body_route,))
+    if not updates or updates != list(range(len(updates))):
+        raise ValueError('missing sequenced writes on the transferred document body portal')
     return head, end
 
 

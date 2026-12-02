@@ -1,5 +1,9 @@
 //! The ipcz AcceptParcel encoding for inline payloads, shared blocks and transferred handles.
 
+mod body_pipe;
+#[doc(inline)]
+pub use body_pipe::{BodyPipe, BodyPipeParcel};
+
 use std::io;
 
 /// Bytes preceding the inline payload, including the array header.
