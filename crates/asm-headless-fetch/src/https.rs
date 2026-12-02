@@ -131,6 +131,8 @@ pub enum OriginScript {
     H2Eof,
     /// Writes encoded HTTP/2 response frames for the first stream.
     H2WireResponse(Vec<u8>),
+    /// Holds one response while a second stream redirects on the same connection.
+    H2ParallelRedirect { head_sent: AsyncSender<()> },
     /// Reads the complete request body before writing an H2 response.
     H2ReadUpload(Vec<u8>),
     /// Refuses the first request streams, then completes on the same connection.
@@ -574,7 +576,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     }
     match &origin.script {
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => {
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ParallelRedirect { .. } | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -635,7 +637,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2ParallelRedirect { .. } | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -697,6 +699,44 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
         observations.h2.request_bodies.lock().expect("request bodies lock").push(body);
     }
     observations.h2.request_streams.lock().expect("stream ids lock").push(stream);
+    if let OriginScript::H2ParallelRedirect { head_sent } = &origin.script {
+        let first = stream;
+        let mut ok = Vec::new();
+        hpack_status_ok(&mut ok);
+        hpack_header(&mut ok, 20, b"*");
+        wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, first, &ok));
+        wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, 0, first, b"before"));
+        server.write(&wire).expect("the origin starts the held stream");
+        let _ = head_sent.try_send(());
+        let mut redirected = None;
+        let mut final_stream = None;
+        let mut reset = false;
+        while final_stream.is_none() || !reset {
+            let Ok(Some(frame)) = server.read_frame(&mut buffer) else { return; };
+            if frame.kind == H2_FRAME_HEADERS {
+                observations.h2.request_streams.lock().expect("stream ids lock").push(frame.stream);
+                if redirected.is_none() {
+                    redirected = Some(frame.stream);
+                    let mut headers = Vec::new();
+                    hpack_header(&mut headers, 8, b"302");
+                    hpack_header(&mut headers, 20, b"*");
+                    hpack_header(&mut headers, 46, b"/final");
+                    server.write(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, frame.stream, &headers)).expect("the origin redirects the second stream");
+                } else { final_stream = Some(frame.stream); }
+            } else if frame.kind == H2_FRAME_RESET && Some(frame.stream) == redirected && frame.payload.len() == 4 {
+                let code = u32::from_be_bytes(frame.payload[..4].try_into().expect("a reset has a code"));
+                *observations.h2.reset.lock().expect("reset lock") = Some((frame.stream, code));
+                reset = true;
+            }
+        }
+        let final_stream = final_stream.expect("the final request arrived");
+        let mut wire = h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, final_stream, &ok);
+        wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, final_stream, b"final"));
+        wire.extend_from_slice(&h2_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, first, b"after"));
+        server.write(&wire).expect("the held and final streams complete");
+        server.observe_client_frames(observations, None);
+        return;
+    }
     let refusals = match origin.script {
         OriginScript::H2Refuse { count, .. } => count,
         OriginScript::H2GoAway { prior_refusals, .. } => prior_refusals,

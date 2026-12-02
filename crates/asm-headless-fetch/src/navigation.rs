@@ -818,20 +818,23 @@ impl PageNetwork {
                 body: request.body.clone(), credentials: request.credentials, cookies };
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
-                transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref() };
+                transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref(), redirect: Some(request.redirect) };
             let hop = transport.fetch(fetch, policy, stream).await
                 .map_err(DocumentResourceError::Fetch)?;
-            let Some(redirect) = hop.redirect else { return Ok(hop.response); };
+            let Some(redirect) = hop.redirect else {
+                if request.redirect == ResourceRedirectMode::Manual && hop.redirect_status { return Ok(ResourceResponse::OpaqueRedirect); }
+                return Ok(hop.response);
+            };
+            let next = http1::redirect::resolve(destination.as_str(), &redirect.location).map_err(|_| redirect_error(RedirectFailure::Invalid))?;
+            let next = url::Url::parse(&next).map_err(|_| redirect_error(RedirectFailure::Invalid))?;
             match request.redirect {
                 ResourceRedirectMode::Manual => return Ok(ResourceResponse::OpaqueRedirect),
                 ResourceRedirectMode::Error => return Err(DocumentResourceError::Fetch(CorsResourceError::RedirectDisallowed)),
                 ResourceRedirectMode::Follow => {}
             }
             if redirects == MAX_RESOURCE_REDIRECTS { return Err(redirect_error(RedirectFailure::TooMany)); }
-
-            let next = http1::redirect::resolve(destination.as_str(), &redirect.location).map_err(|_| redirect_error(RedirectFailure::Invalid))?;
-            let next = url::Url::parse(&next).map_err(|_| redirect_error(RedirectFailure::Invalid))?;
             if !matches!(next.scheme(), "http" | "https") { return Err(redirect_error(RedirectFailure::Unsafe)); }
+
             let current_origin = destination.origin();
             if current_origin != initiator && origin == HopOrigin::Unchanged { origin = HopOrigin::CrossOrigin; }
             if current_origin != next.origin() {
