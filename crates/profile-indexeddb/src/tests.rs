@@ -634,3 +634,33 @@ fn undo_deletes_a_key_and_an_exclusive_range() {
     assert!(db.get(&hex("0001000005")).expect("read").is_none());
     db.close().expect("close");
 }
+
+#[test]
+fn undo_range_resumes_after_partial_deletion_and_crosses_batch_limit() {
+    let path = scratch("undo-range-resume");
+    let mut entries = hydrogen_entries();
+    let key = |n| coding::object_store_data_key(1, 90, &Key::Number(n as f64).encode());
+    let begin = key(0);
+    let end = key(2500);
+    for n in 500..2500 {
+        entries.push((key(n), vec![1]));
+    }
+    entries.push((end.clone(), vec![2]));
+    entries.push((hex("00000000320100"), hex("0a0b12090a0768616e646f6666")));
+    let mut range = vec![0x0a, begin.len() as u8];
+    range.extend(&begin);
+    range.extend([0x12, end.len() as u8]);
+    range.extend(&end);
+    let mut task = vec![0x1a, range.len() as u8];
+    task.extend(range);
+    entries.push((hex("00000000320200007fffffffffffffff"), task));
+    write_entries(&path, &entries);
+    BackingStore::open(&path, ORIGIN).expect("the partial range resumes").close().expect("close");
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("open raw database");
+    for n in 500..2500 {
+        assert!(db.get(&key(n)).expect("read").is_none());
+    }
+    assert_eq!(db.get(&end).expect("read").map(|value| value.to_vec()), Some(vec![2]));
+    assert!(db.get(&hex("00000000320200007fffffffffffffff")).expect("read").is_none());
+    db.close().expect("close");
+}

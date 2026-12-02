@@ -19,6 +19,8 @@ pub const NO_VERSION: i64 = -1;
 const DEFAULT_VERSION: i64 = 0;
 const BLOB_NUMBER_GENERATOR_INITIAL_NUMBER: i64 = 2;
 const KEY_GENERATOR_INITIAL_NUMBER: i64 = 1;
+const MAX_UNDO_BATCH_KEYS: usize = 1024;
+const MAX_UNDO_BATCH_KEY_BYTES: usize = 1 << 20;
 const MAX_GENERATOR_VALUE: i64 = 9_007_199_254_740_992;
 
 /// The serialization versions a backing store's values may use, as `DataVersionKey` records.
@@ -102,6 +104,7 @@ pub enum StoreError {
     FutureDataFormat(DataFormatVersion),
     UnsupportedScopesVersion(i64),
     UncommittedScope(i64),
+    ScopeUndoKeyTooLarge(usize),
     Corrupt(Corruption),
     Key(KeyError),
     Value(ValueError),
@@ -122,6 +125,7 @@ impl fmt::Display for StoreError {
             StoreError::FutureDataFormat(version) => write!(formatter, "the data format {version:?} is newer than this store writes"),
             StoreError::UnsupportedScopesVersion(version) => write!(formatter, "scopes metadata version {version} is not supported"),
             StoreError::UncommittedScope(scope) => write!(formatter, "scope {scope} did not commit and must be reverted first"),
+            StoreError::ScopeUndoKeyTooLarge(size) => write!(formatter, "undo range key is too large: {size} bytes"),
             StoreError::Corrupt(what) => write!(formatter, "corrupt {what:?}"),
             StoreError::Key(error) => write!(formatter, "stored key: {error}"),
             StoreError::Value(error) => write!(formatter, "value: {error}"),
@@ -368,11 +372,7 @@ impl BackingStore {
             match task {
                 scopes::UndoTask::Put(key, value) => batch.put(&key, &value),
                 scopes::UndoTask::Delete(key) => batch.delete(&key),
-                scopes::UndoTask::DeleteRange(begin, end) => {
-                    for (key, _) in self.scan(&begin, &end)? {
-                        batch.delete(&key);
-                    }
-                }
+                scopes::UndoTask::DeleteRange(begin, end) => self.delete_undo_range(&begin, &end)?,
             }
             batch.delete(&key);
             self.db.write(batch, true).map_err(StoreError::Engine)?;
@@ -383,6 +383,32 @@ impl BackingStore {
         }
         batch.delete(metadata_key);
         self.db.write(batch, true).map_err(StoreError::Engine)
+    }
+
+    fn delete_undo_range(&mut self, begin: &[u8], end: &[u8]) -> Result<(), StoreError> {
+        loop {
+            let mut iter = self.db.new_iter_with_options(read_options()).map_err(StoreError::Engine)?;
+            iter.seek(begin);
+            let mut batch = WriteBatch::default();
+            let mut count = 0;
+            let mut bytes = 0;
+            while iter.valid() {
+                let (key, _) = iter.current().expect("a valid iterator has an entry");
+                if comparator::compare_keys(&key, end) != Ordering::Less { break; }
+                if key.len() > MAX_UNDO_BATCH_KEY_BYTES {
+                    return Err(StoreError::ScopeUndoKeyTooLarge(key.len()));
+                }
+                if count == MAX_UNDO_BATCH_KEYS || bytes + key.len() > MAX_UNDO_BATCH_KEY_BYTES { break; }
+                batch.delete(&key);
+                count += 1;
+                bytes += key.len();
+                iter.advance();
+            }
+            iter.status().map_err(StoreError::Engine)?;
+            drop(iter);
+            if count == 0 { return Ok(()); }
+            self.db.write(batch, true).map_err(StoreError::Engine)?;
+        }
     }
 
     fn initialize_schema(&mut self) -> Result<(), StoreError> {
