@@ -947,9 +947,16 @@ The kernel fixture checks access, reads a symlink and adds a watch before
 sandbox entry. After entry all three return `EACCES` and an already-open
 file still supplies metadata and bytes. The fixture also checks that a directory
 descriptor other than `AT_FDCWD` returns `EPERM` for an access check and that
-a nonzero `renameat2` flag returns `EINVAL`. Broker IPC, positive grants and
-pathname stat decisions remain open. Stat qualification must preserve Chromium's
-`fstatat(fd, "", ..., AT_EMPTY_PATH)` rewrite to descriptor-based `fstat`. [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
+a nonzero `renameat2` flag returns `EINVAL`. Legacy x86-64 `stat` and `lstat`
+return `EACCES` for ungranted paths. For `statx`, an exact `STATX_BASIC_STATS`
+mask returns `ENOSYS` so callers can fall back. A subset or a mask requesting
+additional fields returns `EPERM`. The fixture checks a regular file through
+a symlink before sandbox entry and verifies its preopened descriptor afterward.
+[Pinned Chromium statx policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc#307)
+
+Broker IPC, positive grants and `newfstatat` remain open. Its pathname policy
+must preserve Chromium's descriptor-based `fstat` for an empty pathname and
+flags exactly equal to `AT_EMPTY_PATH`. [Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
 and [broker denial errno](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/sandbox_linux.cc#550)
 
 The document launcher reads the DER trust anchor in the browser and copies

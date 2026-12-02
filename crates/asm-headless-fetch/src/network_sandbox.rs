@@ -113,6 +113,7 @@ const fn cwd(index: u32) -> BrokerArg {
 // Pinned Chromium SyscallDispatcher validates directory descriptors and flags
 // before the broker checks a path against its grants.
 const BROKER_PATHS: &[(libc::c_long, &[BrokerArg])] = &[
+    (libc::SYS_stat, &[]), (libc::SYS_lstat, &[]),
     (libc::SYS_access, &[]), (libc::SYS_faccessat, &[cwd(0)]), (libc::SYS_faccessat2, &[cwd(0)]),
     (libc::SYS_readlink, &[]), (libc::SYS_readlinkat, &[cwd(0)]), (libc::SYS_inotify_add_watch, &[]),
     (libc::SYS_open, &[]), (libc::SYS_openat, &[cwd(0)]),
@@ -163,7 +164,16 @@ const PATH_TRAPPED: &[libc::c_long] = &[
     libc::SYS_io_uring_register,
 ];
 
-const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + broker_program_len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
+// Chromium's baseline requests a legacy stat fallback only for the exact basic mask.
+const STATX_POLICY: [sock_filter; 5] = [
+    equal(libc::SYS_statx as u32, 0, 1, 5),
+    load(arg(3)),
+    equal(libc::STATX_BASIC_STATS, 2, 3, 4),
+    result(SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+    result(SECCOMP_RET_ERRNO | EPERM as u32),
+];
+
+const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + broker_program_len() + STATX_POLICY.len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
 
 const fn append_rules<'a>(instructions: &'a mut [sock_filter], syscalls: &[libc::c_long], action: u32) -> &'a mut [sock_filter] {
     let (rules, rest) = instructions.split_at_mut(2 * syscalls.len());
@@ -201,6 +211,8 @@ const fn network_filter() -> [sock_filter; FILTER_LENGTH] {
         pc += 1;
         i += 1;
     }
+    let (statx, tail) = tail.split_at_mut(STATX_POLICY.len());
+    statx.copy_from_slice(&STATX_POLICY);
     let tail = append_rules(tail, PATH_DENIED, SECCOMP_RET_ERRNO | EPERM as u32);
     append_rules(tail, PATH_TRAPPED, SECCOMP_RET_TRAP);
     instructions
@@ -375,10 +387,38 @@ mod tests {
         assert_eq!(fs::read_link(&link).unwrap(), Path::new("input"));
         access(&path, Access::EXISTS).unwrap();
         let monitor = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        let link_name = std::ffi::CString::new(link.as_os_str().as_encoded_bytes()).unwrap();
+        let legacy_stat = |syscall| {
+            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: stat and lstat on x86-64 take this live pathname and writable stat buffer.
+            let rc = unsafe { libc::syscall(syscall, link_name.as_ptr(), metadata.as_mut_ptr()) };
+            if rc < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: the kernel initialized the stat buffer on success.
+            Ok(unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT)
+        };
+        let statx = |mask: u32| {
+            let mut metadata = std::mem::MaybeUninit::<libc::statx>::uninit();
+            // SAFETY: the pathname is live and the kernel can write one complete statx buffer.
+            let rc = unsafe { libc::syscall(libc::SYS_statx, libc::AT_FDCWD, link_name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW, mask, metadata.as_mut_ptr()) };
+            if rc < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: the kernel initialized the statx buffer on success.
+            Ok(unsafe { metadata.assume_init() }.stx_mode as libc::mode_t & libc::S_IFMT)
+        };
+        assert_eq!(legacy_stat(libc::SYS_stat).unwrap(), libc::S_IFREG);
+        assert_eq!(legacy_stat(libc::SYS_lstat).unwrap(), libc::S_IFLNK);
+        assert_eq!(statx(libc::STATX_BASIC_STATS).unwrap(), libc::S_IFLNK);
         let watch = inotify::add_watch(&monitor, &path, inotify::WatchFlags::ATTRIB).unwrap();
         inotify::remove_watch(&monitor, watch).unwrap();
         install().unwrap();
 
+        for syscall in [libc::SYS_stat, libc::SYS_lstat] {
+            assert_eq!(legacy_stat(syscall).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        }
+        for (mask, errno) in [(libc::STATX_BASIC_STATS, libc::ENOSYS), (libc::STATX_TYPE, EPERM),
+            (libc::STATX_BASIC_STATS | libc::STATX_BTIME, EPERM)] {
+            assert_eq!(statx(mask).unwrap_err().raw_os_error(), Some(errno));
+        }
         assert_eq!(fs::read_link(&link).unwrap_err().raw_os_error(), Some(libc::EACCES));
         assert_eq!(access(&path, Access::EXISTS).unwrap_err(), rustix::io::Errno::ACCESS);
         assert_eq!(inotify::add_watch(&monitor, &path, inotify::WatchFlags::ATTRIB).unwrap_err(), rustix::io::Errno::ACCESS);
