@@ -1,0 +1,53 @@
+use event_source::{Event, EventSource};
+
+#[test]
+fn boundaries_utf8_dispatch_and_persistent_id() {
+    let mut source = EventSource::default();
+    let bytes = b"\xef\xbb\xbfid: keep\r\ndata: alpha\rdata:\ndata: \xce\xb2\nevent: custom\n\nid: bad\0id\nevent: odd\ndata: tail\n\nid:uncommitted\ndata:unfinished";
+    let mut events = Vec::new();
+    for byte in bytes { events.extend(source.push(&[*byte])); }
+    assert_eq!(events, [
+        Event { event_type: "custom".into(), data: "alpha\n\nβ".into(), last_event_id: "keep".into() },
+        Event { event_type: "odd".into(), data: "tail".into(), last_event_id: "keep".into() },
+    ]);
+    source.end_response();
+    assert_eq!(source.last_event_id(), "keep");
+    let events = source.push(b"data: second\n\nid:\n\ndata: reset\n\n");
+    assert_eq!(events[0].last_event_id, "keep");
+    assert_eq!(events[1].last_event_id, "");
+}
+
+#[test]
+fn retry_only_accepts_digits_and_empty_resets() {
+    let mut source = EventSource::default();
+    assert_eq!(source.retry_millis(), 3000);
+    source.push(b"retry: 0\nretry:18446744073709551616\nretry: -1\n");
+    assert_eq!(source.retry_millis(), 0);
+    source.push(b"retry:18446744073709551615\n");
+    assert_eq!(source.retry_millis(), u64::MAX);
+    source.push(b"retry:\n");
+    assert_eq!(source.retry_millis(), 3000);
+}
+
+#[test]
+fn id_only_dispatch_and_eof_does_not_dispatch() {
+    let mut source = EventSource::default();
+    assert!(source.push(b"id: committed\n\nid: pending\ndata: incomplete").is_empty());
+    source.end_response();
+    assert_eq!(source.last_event_id(), "committed");
+    assert_eq!(source.push(b"data\n\n"), [Event { event_type: "message".into(), data: "".into(), last_event_id: "committed".into() }]);
+}
+
+#[test]
+fn every_split_preserves_framing_and_invalid_utf8_replacement() {
+    let bytes = b"\xef\xbb\xbfdata: \xf0\x9f\n\ndata: \xff\r\n\r\nevent: name\ndata: value\n\n";
+    let mut whole = EventSource::default();
+    let expected = whole.push(bytes);
+    assert_eq!(expected.iter().map(|event| event.data.as_str()).collect::<Vec<_>>(), ["�", "�", "value"]);
+    for split in 0..=bytes.len() {
+        let mut source = EventSource::default();
+        let mut events = source.push(&bytes[..split]);
+        events.extend(source.push(&bytes[split..]));
+        assert_eq!(events, expected, "split at {split}");
+    }
+}
