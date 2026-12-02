@@ -1916,7 +1916,7 @@ async fn https_request_through(
         };
         close_attempt();
         if outcome.is_ok() && cdp.has_auth_retry() { cdp_guard.disarm(); }
-        outcome.map(|response| match pending { Some(write) => write.finish(response, cdp), None => response })
+        outcome.map(|response| match pending { Some(write) => write.finish(response, None, cdp), None => response })
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
 }

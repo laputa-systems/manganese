@@ -130,21 +130,32 @@ fn run_document_cache_probe(args: &[&str], transport: CacheProbeTransport) {
 
 #[test]
 fn disk_cache_reopens_and_clears_across_browser_restarts() {
-    run_disk_cache_probe(None, CacheProbeTransport::Local);
+    run_disk_cache_probe(None, CacheProbeTransport::Local, CacheBody::Plain);
 }
 
 #[test]
 #[ignore = "requires the extracted frozen x86-64 Hydrogen archive in MANGANESE_FROZEN_BROWSER"]
 fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("set the extracted Hydrogen chrome path");
-    run_disk_cache_probe(Some(Path::new(&browser)), CacheProbeTransport::Local);
+    run_disk_cache_probe(Some(Path::new(&browser)), CacheProbeTransport::Local, CacheBody::Plain);
 }
 
 #[test]
 fn process_backed_disk_cache_reopens_and_clears_across_restarts() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
-    run_disk_cache_probe(browser.as_deref().map(Path::new), CacheProbeTransport::Process);
+    run_disk_cache_probe(browser.as_deref().map(Path::new), CacheProbeTransport::Process, CacheBody::Plain);
 }
+
+#[test]
+fn disk_cache_reopens_encoded_documents_in_both_transports() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        run_disk_cache_probe(browser.as_deref().map(Path::new), transport, CacheBody::Gzip);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CacheBody { Plain, Gzip }
 
 #[derive(Clone, Copy)]
 enum CacheProbeTransport { Local, Process }
@@ -196,16 +207,18 @@ fn run_auth_fixture(script: &str, arguments: &[&str], routes: &[usize], expected
     }
 }
 
-fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport) {
+fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, body: CacheBody) {
     let mode = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
     let reference = if browser.is_some() { "frozen" } else { "internal" };
+    let encoding = match body { CacheBody::Plain => "plain", CacheBody::Gzip => "gzip" };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("disk-cache-restart-{}-{mode}-{reference}", std::process::id()));
+        .join(format!("disk-cache-restart-{}-{mode}-{reference}-{encoding}", std::process::id()));
     std::fs::create_dir_all(root.join("profile/Default")).unwrap();
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cache_restart.py");
     let mut process = Command::new("python3");
     process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
+    if matches!(body, CacheBody::Gzip) { process.arg("--gzip"); }
     let mut peer = FixtureProbe(process.spawn().expect("the cache restart probe starts"));
     let mut input = peer.0.stdin.take().expect("the cache restart probe accepts commands");
     let mut responses = BufReader::new(peer.0.stdout.take().expect("the cache restart probe reports its state")).lines();

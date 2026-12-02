@@ -158,10 +158,11 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
                 let download = if parameters.can_stream_download() { DownloadState::Available } else { DownloadState::Unsupported };
+                let response = InboundResponse::for_request(&parameters);
                 let trace = diagnostics.get();
                 if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
                 socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
-                active.insert(sequence, ActiveRequest { notices, result, response: InboundResponse::default(), cancelled: false,
+                active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
                     waits_for_decision, download, trace });
             }
             Event::Cancel(id) => {

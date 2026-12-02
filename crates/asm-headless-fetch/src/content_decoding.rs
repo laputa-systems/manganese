@@ -8,7 +8,7 @@ use zlib_rs::{Inflate, InflateFlush, Status};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyMode { Raw, Document }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Coding { Gzip, Deflate, Brotli, Zstd }
 
 pub(crate) fn codings(headers: &[(&[u8], &[u8])]) -> Vec<Coding> {
@@ -86,22 +86,33 @@ impl Coding {
     }
 }
 
-pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Result<Vec<u8>, ()> {
+pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8])], body: Vec<u8>) -> Result<Vec<u8>, ()> {
     if mode == BodyMode::Raw || (300..400).contains(&status) || status == 204 || status == 205 { return Ok(body); }
     let mime = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type")).map_or_else(String::new, |(_, value)| crate::cdp::media_type(value));
     if crate::download::is_download(status, headers, &mime) { return Ok(body); }
-    for coding in codings(headers).into_iter().rev() {
+    decode_codings(&codings(headers), body, usize::MAX).await
+}
+
+pub(crate) async fn decode_codings(codings: &[Coding], mut body: Vec<u8>, limit: usize) -> Result<Vec<u8>, ()> {
+    for coding in codings.iter().rev() {
         body = match coding {
             Coding::Gzip => match gzip_body(&body)? {
-                Some(input) => Box::pin(inflate(input, false, false)).await?,
+                Some(input) => Box::pin(inflate(input, false, false, limit)).await?,
                 None => Vec::new(),
             },
-            Coding::Deflate => Box::pin(inflate(&body, true, true)).await?,
-            Coding::Brotli => Box::pin(decode_brotli(&body)).await?,
-            Coding::Zstd => Box::pin(decode_zstd(&body)).await?,
+            Coding::Deflate => Box::pin(inflate(&body, true, true, limit)).await?,
+            Coding::Brotli => Box::pin(decode_brotli(&body, limit)).await?,
+            Coding::Zstd => Box::pin(decode_zstd(&body, limit)).await?,
         };
     }
     Ok(body)
+}
+
+fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), ()> {
+    if bytes.len() > limit.saturating_sub(output.len()) { return Err(()); }
+    output.try_reserve(bytes.len()).map_err(|_| ())?;
+    output.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn gzip_body(input: &[u8]) -> Result<Option<&[u8]>, ()> {
@@ -130,7 +141,7 @@ fn gzip_body(input: &[u8]) -> Result<Option<&[u8]>, ()> {
     Ok(input.get(offset..))
 }
 
-async fn inflate(input: &[u8], header: bool, raw_fallback: bool) -> Result<Vec<u8>, ()> {
+async fn inflate(input: &[u8], header: bool, raw_fallback: bool, limit: usize) -> Result<Vec<u8>, ()> {
     let mut stream = Inflate::new(header, 15);
     let mut output = Vec::new();
     let mut offset = 0;
@@ -152,8 +163,7 @@ async fn inflate(input: &[u8], header: bool, raw_fallback: bool) -> Result<Vec<u
         let consumed = usize::try_from(stream.total_in() - before_in).map_err(|_| ())?;
         let produced = usize::try_from(stream.total_out() - before_out).map_err(|_| ())?;
         offset += consumed;
-        output.try_reserve(produced).map_err(|_| ())?;
-        output.extend_from_slice(&chunk[..produced]);
+        append(&mut output, &chunk[..produced], limit)?;
         if status == Status::StreamEnd { break; }
         if consumed == 0 && produced == 0 {
             return if offset == input.len() { Ok(output) } else { Err(()) };
@@ -165,7 +175,7 @@ async fn inflate(input: &[u8], header: bool, raw_fallback: bool) -> Result<Vec<u
     Ok(output)
 }
 
-async fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, ()> {
+async fn decode_brotli(input: &[u8], limit: usize) -> Result<Vec<u8>, ()> {
     let mut state = BrotliState::new_strict(HeapAlloc::default(), HeapAlloc::default(), HeapAlloc::default());
     let mut output = Vec::new();
     let mut chunk = vec![0u8; 32768];
@@ -177,8 +187,7 @@ async fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, ()> {
         let mut available_out = chunk.len();
         let mut written = 0;
         let status = BrotliDecompressStream(&mut available_in, &mut offset, input, &mut available_out, &mut written, &mut chunk, &mut total, &mut state);
-        output.try_reserve(written).map_err(|_| ())?;
-        output.extend_from_slice(&chunk[..written]);
+        append(&mut output, &chunk[..written], limit)?;
         match status {
             BrotliResult::ResultFailure => return Err(()),
             BrotliResult::ResultSuccess => return Ok(output),
@@ -191,7 +200,7 @@ async fn decode_brotli(input: &[u8]) -> Result<Vec<u8>, ()> {
     }
 }
 
-async fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, ()> {
+async fn decode_zstd(input: &[u8], limit: usize) -> Result<Vec<u8>, ()> {
     let mut source = std::io::Cursor::new(input);
     let mut output = Vec::new();
     let mut chunk = vec![0u8; 32768];
@@ -230,8 +239,7 @@ async fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, ()> {
                     while decoder.can_collect() != 0 {
                         let count = decoder.read(&mut chunk).map_err(|_| ())?;
                         if count == 0 { return Err(()); }
-                        output.try_reserve(count).map_err(|_| ())?;
-                        output.extend_from_slice(&chunk[..count]);
+                        append(&mut output, &chunk[..count], limit)?;
                         smol::future::yield_now().await;
                     }
                     return Ok(output);
@@ -241,8 +249,7 @@ async fn decode_zstd(input: &[u8]) -> Result<Vec<u8>, ()> {
             while decoder.can_collect() != 0 {
                 let count = decoder.read(&mut chunk).map_err(|_| ())?;
                 if count == 0 { return Err(()); }
-                output.try_reserve(count).map_err(|_| ())?;
-                output.extend_from_slice(&chunk[..count]);
+                append(&mut output, &chunk[..count], limit)?;
                 smol::future::yield_now().await;
             }
             if let Err(error) = result {
@@ -299,6 +306,16 @@ mod tests {
         assert_eq!(run(b"gzip, unknown", GZIP).unwrap(), GZIP);
         assert_eq!(run(b"identity", GZIP).unwrap(), GZIP);
         assert_eq!(smol::block_on(decode(BodyMode::Raw, 200, &[(b"content-encoding", b"gzip")], GZIP.to_vec())).unwrap(), GZIP);
+    }
+
+    #[test]
+    fn all_persisted_codings_respect_the_decoded_byte_limit() {
+        let zlib = zlib_stored(HTML);
+        for (coding, input) in [(Coding::Gzip, GZIP), (Coding::Deflate, &zlib), (Coding::Brotli, BR), (Coding::Zstd, ZSTD)] {
+            let decode = |limit| smol::block_on(decode_codings(&[coding], input.to_vec(), limit));
+            assert!(decode(HTML.len() - 1).is_err());
+            assert_eq!(decode(HTML.len()).unwrap(), HTML);
+        }
     }
 
     #[test]

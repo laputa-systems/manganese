@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use http1::response_headers::HttpResponseHeaders;
 use net_policy::http_auth::BasicCredentials;
 
-use crate::content_decoding::BodyMode;
+use crate::content_decoding::{self, BodyMode};
+use crate::document_cache::{MAX_ENTRY_BYTES, Validated, disk_coding};
 use crate::http_auth::{Challenge, CredentialCache, Identity};
 use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
@@ -40,7 +41,7 @@ enum Validation {
     #[default]
     None,
     Waiting(std::rc::Rc<crate::document_cache::Document>),
-    Received(crate::NetworkResponse),
+    Received(Validated),
 }
 
 struct NavigationEvents {
@@ -109,6 +110,7 @@ pub struct Cdp {
     transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
     transport_download: Option<TransportDownload>,
     transport_length: Cell<Option<usize>>,
+    encoded_cache: RefCell<EncodedCache>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
     fetch_publisher: Option<EventPublisher>,
@@ -129,6 +131,24 @@ enum Authentication {
     Intercepted(DocumentInterception),
     Retry(String),
     Retried,
+}
+
+#[derive(Default)]
+enum EncodedCache {
+    #[default]
+    Disabled,
+    Capture,
+    Received(Vec<u8>),
+}
+
+impl std::fmt::Debug for EncodedCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Disabled => "Disabled",
+            Self::Capture => "Capture",
+            Self::Received(_) => "Received",
+        })
+    }
 }
 
 struct CredentialBinding {
@@ -173,7 +193,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), encoded_cache: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -200,6 +220,26 @@ impl Cdp {
         if self.transport_download.as_ref().is_some_and(|download| download.active.get()) { BodyMode::Raw } else { mode }
     }
 
+    pub(crate) fn preserve_encoded_body(&self) { self.encoded_cache.replace(EncodedCache::Capture); }
+
+    pub(crate) fn take_encoded_body(&self) -> Option<Vec<u8>> {
+        match self.encoded_cache.take() {
+            EncodedCache::Received(body) => Some(body),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn decode_body(&self, mode: BodyMode, status: i32, fields: &[(&[u8], &[u8])], body: Vec<u8>) -> Result<Vec<u8>, ()> {
+        let mode = self.decoding_mode(mode);
+        let encoded = (matches!(*self.encoded_cache.borrow(), EncodedCache::Capture) && mode == BodyMode::Document && status == 200
+            && !body.is_empty() && body.len() <= MAX_ENTRY_BYTES && disk_coding(fields).is_some()).then(|| body.clone());
+        let body = content_decoding::decode(mode, status, fields, body).await?;
+        if let Some(encoded) = encoded && encoded.len().saturating_add(body.len()) <= MAX_ENTRY_BYTES {
+            self.encoded_cache.replace(EncodedCache::Received(encoded));
+        }
+        Ok(body)
+    }
+
     pub(crate) fn transport_length(&self) -> Option<usize> { self.transport_length.get() }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
@@ -211,7 +251,7 @@ impl Cdp {
             .validation.replace(Validation::Waiting(document));
     }
 
-    pub(crate) fn take_validated(&self) -> Option<crate::NetworkResponse> {
+    pub(crate) fn take_validated(&self) -> Option<Validated> {
         match self.navigation.as_ref()?.validation.take() {
             Validation::Received(response) => Some(response),
             _ => None,
@@ -560,7 +600,7 @@ impl Cdp {
         if let Some(capture) = &self.document_capture && self.navigation.as_ref().is_some_and(|navigation| !navigation.terminal.get()) {
             let navigation = self.navigation.as_ref().expect("an observed document has navigation state");
             match &*navigation.validation.borrow() {
-                Validation::Received(response) => {
+                Validation::Received(Validated { response, .. }) => {
                     let content_type = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
                         .map_or(&[][..], |(_, value)| value.as_slice());
                     capture.finish(content_type, &response.body);

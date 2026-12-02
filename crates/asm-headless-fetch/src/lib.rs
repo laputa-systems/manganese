@@ -855,6 +855,7 @@ async fn http_request_through(
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
+        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.preserve_encoded_body(); }
         let fetch = async {
             fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None, mode, head_gate).await
                 .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
@@ -878,7 +879,7 @@ async fn http_request_through(
         tasks.borrow_mut().clear();
         retained.release();
         if result.is_ok() && cdp.has_auth_retry() { guard.disarm(); }
-        result.map(|response| match pending { Some(write) => write.finish(response, cdp), None => response })
+        result.map(|response| match pending { Some(write) => write.finish(response, cdp.take_encoded_body(), cdp), None => response })
     }).await
 }
 
@@ -1134,7 +1135,7 @@ async fn fetch_prepared_events(
         }
     }
     let encoded_length = cdp::encoded_data_length(&response.headers, transferred);
-    let body = match content_decoding::decode(cdp.decoding_mode(mode), status, &response.headers.header_lines(), body).await {
+    let body = match cdp.decode_body(mode, status, &response.headers.header_lines(), body).await {
         Ok(body) => body,
         Err(()) => {
             let error = SendError::Net(http1::net_error::NetError::ContentDecodingFailed);

@@ -8,6 +8,8 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import gzip
 from pathlib import Path
 import os
+from random import Random
+from string import ascii_letters, digits
 import subprocess
 import sys
 from threading import Thread
@@ -107,20 +109,38 @@ def main() -> None:
     profile, disk = root / 'profile', root / 'disk'
     fixture.LOG = root / 'relays.jsonl'
     requests: list[str] = []
+    validation_tag = '"gzip-representation"'
+
+    def body_for(path: str, request_number: int) -> str:
+        body = f'{path}-{request_number}'
+        if args.gzip and path == 'second':
+            body += ''.join(Random(0).choices(ascii_letters + digits, k=100_000))
+        return body
 
     class Origin(fixture.HTTP):
         protocol_version = 'HTTP/1.1'
 
         def do_GET(self) -> None:
-            if self.path not in ('/first', '/second'):
+            validation = args.gzip and self.path == '/validate'
+            if self.path not in ('/first', '/second') and not validation:
                 self.send_error(404)
                 return
-            requests.append(self.path)
-            body = f'{self.path[1:]}-{len(requests)}'.encode('ascii')
+            validator = self.headers.get('If-None-Match') if validation else None
+            requests.append(self.path if validator is None else f'{self.path} {validator}')
+            if validator == validation_tag:
+                self.send_response(304)
+                self.send_header('Cache-Control', 'max-age=3600')
+                self.send_header('ETag', validation_tag)
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                return
+            body = body_for(self.path[1:], len(requests)).encode('ascii')
             if args.gzip:
                 body = gzip.compress(body, mtime=0)
             self.send_response(200, 'Fine')
-            self.send_header('Cache-Control', 'max-age=3600')
+            self.send_header('Cache-Control', 'max-age=0' if validation else 'max-age=3600')
+            if validation:
+                self.send_header('ETag', validation_tag)
             self.send_header('Content-Type', 'text/plain')
             if args.gzip:
                 self.send_header('Content-Encoding', 'gzip')
@@ -152,25 +172,38 @@ def main() -> None:
         def check_stored_encoding(body: bytes) -> None:
             encoded = gzip.compress(body, mtime=0)
             if not any(encoded in path.read_bytes() for path in disk.rglob('*') if path.is_file()):
-                raise ValueError(f'{body!r}: gzip response is missing from the disk cache')
+                raise ValueError(f'{body[:32]!r}: gzip response is missing from the disk cache')
 
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             check_request(client, 'first', False, 'first-1', ['/first'])
+            if args.gzip:
+                check_request(client, 'validate', False, 'validate-2', ['/first', '/validate'])
+        middle = args.frozen_browser if args.all_frozen else None
+        expected = ['/first']
         if args.gzip:
             check_stored_encoding(b'first-1')
-        with browser_session(args.frozen_browser if args.all_frozen else None, profile, disk, relay) as client:
-            check_request(client, 'first', True, 'first-1', ['/first'])
+            expected.append('/validate')
+            with browser_session(middle, profile, disk, relay) as client:
+                check_request(client, 'first', True, 'first-1', expected)
+                expected.append(f'/validate {validation_tag}')
+                check_request(client, 'validate', False, 'validate-2', expected)
+            check_stored_encoding(b'validate-2')
+        with browser_session(middle, profile, disk, relay) as client:
+            if args.gzip:
+                check_request(client, 'validate', True, 'validate-2', expected)
+            else:
+                check_request(client, 'first', True, 'first-1', expected)
             page = client.page()
             client.send('Network.clearBrowserCache', session=page, timeout=5)
-            check_request(client, 'second', False, 'second-2', ['/first', '/second'])
+            expected.append('/second')
+            second = body_for('second', len(expected))
+            check_request(client, 'second', False, second, expected)
         if args.gzip:
-            check_stored_encoding(b'second-2')
+            check_stored_encoding(second.encode('ascii'))
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
-            check_request(client, 'second', True, 'second-2', ['/first', '/second'])
-            check_request(client, 'first', False, 'first-3', ['/first', '/second', '/first'])
-        expected = ['/first', '/second', '/first']
-        if requests != expected:
-            raise ValueError(f'expected origin requests {expected}, got {requests}')
+            check_request(client, 'second', True, second, expected)
+            expected.append('/first')
+            check_request(client, 'first', False, f'first-{len(expected)}', expected)
 
 
 if __name__ == '__main__':

@@ -131,7 +131,8 @@ impl PageNetwork {
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
-        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, intercept_head };
+        let capture_encoded = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
+        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, intercept_head, capture_encoded };
         let reply = process.request_with_download(url, parameters, |response| async move {
             let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
@@ -153,7 +154,7 @@ impl PageNetwork {
                 cdp.finish_download().await;
                 let fields: Vec<_> = reply.response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                 cdp.body_finished(reply.encoded_length, &fields, &reply.response.body);
-                Ok(match pending { Some(write) => write.finish(reply.response, cdp), None => reply.response })
+                Ok(match pending { Some(write) => write.finish(reply.response, reply.encoded_body, cdp), None => reply.response })
             }
             Err(error) => {
                 let error = FetchError::NetworkRole(error);

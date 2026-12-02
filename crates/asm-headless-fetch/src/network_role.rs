@@ -14,6 +14,7 @@ use smol::io::{AsyncReadExt, AsyncWriteExt};
 use tls_client::BrowserTls;
 
 use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+use crate::document_cache::{MAX_ENTRY_BYTES, disk_coding};
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use crate::resource_fetch::{HeadAction, HeadDecision, ResourcePoolKey};
@@ -35,6 +36,7 @@ pub(crate) enum ClientMessage {
 pub(crate) enum ServerMessage {
     Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
+    EncodedCacheData { id: u64, bytes: Vec<u8> },
     DownloadData { id: u64, bytes: Vec<u8> },
     Trace { id: u64, phase: WorkerPhase, stamp: Stamp },
     Finished { id: u64, encoded_length: usize },
@@ -45,13 +47,14 @@ pub(crate) enum ServerMessage {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum RequestParameters {
     Raw,
-    Document { fields: RequestFields, transfer: DocumentTransfer, intercept_head: bool },
+    Document { fields: RequestFields, transfer: DocumentTransfer, intercept_head: bool, capture_encoded: bool },
     Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
 }
 
 impl RequestParameters {
     pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::Document { intercept_head: true, .. }) }
     pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. }) }
+    pub(crate) fn captures_encoded_body(&self) -> bool { matches!(self, Self::Document { capture_encoded: true, .. }) }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -133,6 +136,7 @@ impl RequestFields {
 pub(crate) struct ProcessResponse {
     pub(crate) response: NetworkResponse,
     pub(crate) encoded_length: usize,
+    pub(crate) encoded_body: Option<Vec<u8>>,
 }
 
 /// The verified response metadata handed to the browser before reading completes.
@@ -171,14 +175,18 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Head { id, .. } | Self::Data { id, .. } | Self::DownloadData { id, .. } | Self::Trace { id, .. } | Self::Finished { id, .. }
+            Self::Head { id, .. } | Self::Data { id, .. } | Self::EncodedCacheData { id, .. } | Self::DownloadData { id, .. }
+            | Self::Trace { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct InboundResponse(Option<NetworkResponse>);
+pub(crate) struct InboundResponse {
+    response: Option<NetworkResponse>,
+    encoded: Option<Vec<u8>>,
+}
 
 pub(crate) enum Progress {
     Head(TransportHead),
@@ -187,23 +195,46 @@ pub(crate) enum Progress {
 }
 
 impl InboundResponse {
+    pub(crate) fn for_request(parameters: &RequestParameters) -> Self {
+        Self { response: None, encoded: parameters.captures_encoded_body().then(Vec::new) }
+    }
+
     pub(crate) fn accept(&mut self, message: ServerMessage) -> io::Result<Progress> {
         match message {
-            ServerMessage::Head { response, .. } if self.0.is_none() => {
-                self.0 = Some(NetworkResponse { status: response.head.status, headers: response.head.headers.clone(), body: Vec::new() });
+            ServerMessage::Head { response, .. } if self.response.is_none() => {
+                if self.encoded.is_some() {
+                    let fields: Vec<_> = response.head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+                    if response.streams_download || response.head.status != 200 || disk_coding(&fields).is_none() {
+                        self.encoded = None;
+                    }
+                }
+                self.response = Some(NetworkResponse { status: response.head.status, headers: response.head.headers.clone(), body: Vec::new() });
                 Ok(Progress::Head(response))
             }
             ServerMessage::Data { bytes, .. } => {
-                let current = self.0.as_mut().ok_or_else(|| protocol("network data precedes its head"))?;
+                let current = self.response.as_mut().ok_or_else(|| protocol("network data precedes its head"))?;
+                if self.encoded.as_ref().is_some_and(|body| !body.is_empty()) {
+                    return Err(protocol("decoded data follows encoded cache data"));
+                }
                 if bytes.len() > BODY_FRAME || bytes.len() > MAX_DOCUMENT_BYTES - current.body.len() {
                     return Err(protocol("network document exceeds its body limit"));
                 }
                 current.body.extend(bytes);
                 Ok(Progress::Body)
             }
+            ServerMessage::EncodedCacheData { bytes, .. } => {
+                let current = self.response.as_ref().ok_or_else(|| protocol("encoded cache data precedes its head"))?;
+                let encoded = self.encoded.as_mut().ok_or_else(|| protocol("unexpected encoded cache data"))?;
+                if bytes.is_empty() || bytes.len() > BODY_FRAME || bytes.len() > MAX_ENTRY_BYTES.saturating_sub(current.body.len() + encoded.len()) {
+                    return Err(protocol("encoded cache data exceeds its body limit"));
+                }
+                encoded.extend(bytes);
+                Ok(Progress::Body)
+            }
             ServerMessage::Finished { encoded_length, .. } => {
-                let response = self.0.take().ok_or_else(|| protocol("the network response has no head"))?;
-                Ok(Progress::Complete(Ok(ProcessResponse { response, encoded_length })))
+                let response = self.response.take().ok_or_else(|| protocol("the network response has no head"))?;
+                let encoded_body = self.encoded.take().filter(|body| !body.is_empty());
+                Ok(Progress::Complete(Ok(ProcessResponse { response, encoded_length, encoded_body })))
             }
             ServerMessage::Failed { code, .. } => Ok(Progress::Complete(Err(RequestError::Network(code)))),
             ServerMessage::Cancelled { .. } => Ok(Progress::Complete(Err(RequestError::Cancelled))),
@@ -519,7 +550,7 @@ async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestPara
         Some(response) => response,
         None => return peer.finish(ServerMessage::Cancelled { id }).await,
     };
-    let ProcessResponse { response, encoded_length } = match result {
+    let ProcessResponse { response, encoded_length, encoded_body } = match result {
         Ok(response) if response.response.body.len() <= MAX_DOCUMENT_BYTES => response,
         Err(error) => {
             return peer.finish(ServerMessage::Failed { id, code: error.net_error().unwrap_or(crate::cdp::ERR_FAILED) }).await;
@@ -529,6 +560,12 @@ async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestPara
     for bytes in response.body.chunks(BODY_FRAME) {
         if cancelled.try_recv().is_ok() { return peer.finish(ServerMessage::Cancelled { id }).await; }
         peer.socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?;
+    }
+    if let Some(encoded) = encoded_body {
+        for bytes in encoded.chunks(BODY_FRAME) {
+            if cancelled.try_recv().is_ok() { return peer.finish(ServerMessage::Cancelled { id }).await; }
+            peer.socket.send(&ServerMessage::EncodedCacheData { id, bytes: bytes.to_vec() }).await?;
+        }
     }
     peer.finish(ServerMessage::Finished { id, encoded_length }).await
 }
@@ -611,12 +648,13 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
             crate::http_request_through(relay, counter, url, info, None, None, &log, &Cdp::disabled(),
                 crate::content_decoding::BodyMode::Document, Some(&gate)).await
         }?;
-        return Ok(ProcessResponse { encoded_length: response.body.len(), response });
+        return Ok(ProcessResponse { encoded_length: response.body.len(), response, encoded_body: None });
     }
     let cdp = match &parameters {
         RequestParameters::Document { transfer, .. } => Cdp::with_transport_download(observe, *transfer, body, answer),
         _ => Cdp::with_transport_head(observe),
     };
+    if parameters.captures_encoded_body() { cdp.preserve_encoded_body(); }
     let response = match (parameters, url.starts_with("https://")) {
         (RequestParameters::Document { fields, .. }, true) => {
             let info = fields.into_info(url)?;
@@ -630,7 +668,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         (RequestParameters::Resource { .. }, _) => unreachable!("resource requests use their policy gate"),
     }?;
     let encoded_length = cdp.transport_length().unwrap_or(response.body.len());
-    Ok(ProcessResponse { response, encoded_length })
+    Ok(ProcessResponse { response, encoded_length, encoded_body: cdp.take_encoded_body() })
 }
 
 fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }

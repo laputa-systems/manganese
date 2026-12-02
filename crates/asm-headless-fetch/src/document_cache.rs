@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io;
 use std::rc::{Rc, Weak};
@@ -12,11 +12,20 @@ use http_cache::cache::Cached;
 use http_cache::chromium_metadata;
 use http_cache::simple::SimpleCache;
 
+use crate::content_decoding::{self, Coding};
 use crate::{Cdp, FetchError, NetworkResponse};
 
 const ENTRY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
+pub(crate) const MAX_ENTRY_BYTES: usize = MAX_CACHE_BYTES / 8;
+
+pub(crate) fn disk_coding(fields: &[(&[u8], &[u8])]) -> Option<Coding> {
+    match content_decoding::codings(fields).as_slice() {
+        [coding] => Some(*coding),
+        _ => None,
+    }
+}
 
 pub(crate) fn now() -> i64 {
     i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).expect("the clock follows the Unix epoch").as_micros())
@@ -37,6 +46,7 @@ pub(crate) struct ResponseInfo {
 pub(crate) struct Document {
     head: Rc<CachedHead>,
     body: Vec<u8>,
+    encoded: Option<Rc<Vec<u8>>>,
     size: usize,
 }
 
@@ -66,11 +76,11 @@ impl CachedHead {
 }
 
 impl Document {
-    fn from_disk(disk: &SimpleCache, key: &str) -> Option<Self> {
+    async fn from_disk(disk: &SimpleCache, key: &str) -> Option<Self> {
         let streams = disk.read(key).ok()??;
         let policy = chromium_metadata::decode(&streams.metadata)?;
         let headers = policy.headers();
-        if headers.has_header(b"content-encoding") || headers.content_length().is_some_and(|len| len != streams.body.len() as i64) {
+        if headers.content_length().is_some_and(|len| len != streams.body.len() as i64) {
             return None;
         }
         let protocol = match headers.version() {
@@ -87,9 +97,19 @@ impl Document {
             ct: None,
             tls: None,
         };
-        if crate::download::is_download(200, &headers.header_lines(), &info.mime_type) { return None; }
-        let size = streams.body.len() + streams.metadata.len();
-        Some(Self { head: Rc::new(CachedHead { policy, info }), body: streams.body, size })
+        let fields = headers.header_lines();
+        if crate::download::is_download(200, &fields, &info.mime_type) { return None; }
+        let (body, encoded) = if headers.has_header(b"content-encoding") {
+            let coding = disk_coding(&fields)?;
+            if streams.body.is_empty() { return None; }
+            let limit = MAX_ENTRY_BYTES.checked_sub(key.len() + streams.metadata.len() + streams.body.len())?;
+            let body = content_decoding::decode_codings(&[coding], streams.body.clone(), limit).await.ok()?;
+            (body, Some(Rc::new(streams.body)))
+        } else {
+            (streams.body, None)
+        };
+        let size = body.len() + encoded.as_ref().map_or(0, |bytes| bytes.len()) + streams.metadata.len();
+        Some(Self { head: Rc::new(CachedHead { policy, info }), body, encoded, size })
     }
 
     fn serve(&self, cdp: &Cdp) -> NetworkResponse {
@@ -97,7 +117,7 @@ impl Document {
         self.head.deliver(self.body.clone(), cdp)
     }
 
-    pub(crate) fn revalidate(&self, fields: &[(&[u8], &[u8])], cdp: &Cdp) -> NetworkResponse {
+    pub(crate) fn revalidate(&self, fields: &[(&[u8], &[u8])], cdp: &Cdp) -> Validated {
         let updated: Vec<_> = fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
         let head = http_cache::headers::build(b"HTTP/1.1 304 Not Modified", &updated);
         let merged = http_cache::headers::update(self.head.policy.headers(), &head);
@@ -107,8 +127,16 @@ impl Document {
         let lines: Vec<_> = headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
         let mime = crate::cdp::media_type(&merged.normalized_header(b"content-type").unwrap_or_default());
         cdp.publish_response_head(merged.response_code(), &mime, &self.head.info.protocol, false, &self.head.info.status_text, &lines);
-        NetworkResponse { status: merged.response_code(), headers, body: self.body.clone() }
+        let encoded = self.encoded.as_ref().filter(|_| {
+            disk_coding(&lines) == disk_coding(&self.head.policy.headers().header_lines())
+        }).cloned();
+        Validated { response: NetworkResponse { status: merged.response_code(), headers, body: self.body.clone() }, encoded }
     }
+}
+
+pub(crate) struct Validated {
+    pub(crate) response: NetworkResponse,
+    encoded: Option<Rc<Vec<u8>>>,
 }
 
 struct Entry {
@@ -136,23 +164,36 @@ fn evict(entries: &mut Slots) {
 pub(crate) struct DocumentCache {
     entries: RefCell<Slots>,
     disk: Option<SimpleCache>,
+    disk_generation: Cell<u64>,
 }
 
 impl DocumentCache {
     pub(crate) fn new(disk: Option<SimpleCache>) -> Self {
-        Self { entries: RefCell::new(VecDeque::new()), disk }
+        Self { entries: RefCell::new(VecDeque::new()), disk, disk_generation: Cell::new(0) }
     }
 
     pub(crate) fn clear(&self) -> io::Result<()> {
         for entry in self.entries.borrow_mut().drain(..) { entry.borrow().headers_ready.close(); }
+        self.disk_changed();
         self.disk.as_ref().map_or(Ok(()), SimpleCache::clear)
     }
+
+    fn disk_changed(&self) { self.disk_generation.set(self.disk_generation.get().wrapping_add(1)); }
 
     fn pending_headers(&self, key: &str) -> Option<smol::channel::Receiver<()>> {
         self.entries.borrow().iter().find_map(|entry| {
             let entry = entry.borrow();
             (entry.key == key && !entry.headers_ready.is_closed()).then(|| entry.headers_ready.clone())
         })
+    }
+
+    async fn wait_for_headers(&self, key: &str) -> bool {
+        while let Some(headers) = self.pending_headers(key) {
+            let ready = smol::future::or(async { let _ = headers.recv().await; true },
+                async { smol::Timer::after(ENTRY_LOCK_TIMEOUT).await; false }).await;
+            if !ready { return false; }
+        }
+        true
     }
 }
 
@@ -185,19 +226,27 @@ pub(crate) struct Pending {
 pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut RequestInfo, request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
     let Some(cache) = cache else { return Lookup::Fetch(None); };
     let Some((key, scheme)) = document_key(url) else { return Lookup::Fetch(None); };
-    if key.len() > MAX_CACHE_BYTES / 8 { return Lookup::Fetch(None); }
-    if info.cache_load == CacheLoad::Normal {
-        while let Some(headers) = cache.pending_headers(&key) {
-            let ready = smol::future::or(async { let _ = headers.recv().await; true },
-                async { smol::Timer::after(ENTRY_LOCK_TIMEOUT).await; false }).await;
-            if !ready { return Lookup::Fetch(None); }
+    if key.len() > MAX_ENTRY_BYTES { return Lookup::Fetch(None); }
+    let normal = info.cache_load == CacheLoad::Normal;
+    if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
+    let generation = cache.disk_generation.get();
+    let mut disk_document = None;
+    if scheme == Scheme::Http && info.cache_load != CacheLoad::BypassCache && let Some(disk) = &cache.disk {
+        let in_memory = cache.entries.borrow().iter().any(|entry| {
+            let live = Rc::strong_count(entry) > 1;
+            let entry = entry.borrow();
+            entry.key == key && (live || entry.document.is_some())
+        });
+        if !in_memory {
+            disk_document = Document::from_disk(disk, &key).await.map(Rc::new);
+            if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
         }
     }
     let request_time = now();
     let mut entries = cache.entries.borrow_mut();
     entries.retain(|entry| Rc::strong_count(entry) > 1 || entry.borrow().document.is_some());
     let existing = entries.iter().position(|entry| entry.borrow().key == key).and_then(|index| entries.remove(index));
-    if info.cache_load == CacheLoad::Normal && let Some(entry) = &existing
+    if normal && let Some(entry) = &existing
         && let Some(flight) = entry.borrow().flight.upgrade()
         && let Some(reader) = flight.join(request, request_time) {
         entries.push_back(Rc::clone(entry));
@@ -207,13 +256,13 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
         None
     } else if let Some(entry) = &existing {
         entry.borrow().document.clone()
-    } else if scheme == Scheme::Http {
-        cache.disk.as_ref().and_then(|disk| Document::from_disk(disk, &key)).map(Rc::new)
+    } else if cache.disk_generation.get() == generation {
+        disk_document
     } else {
         None
     };
     if let Some(stored) = &previous {
-        if info.cache_load == CacheLoad::Normal && stored.head.policy.fresh_for(|name| request.header(name), request_time) {
+        if normal && stored.head.policy.fresh_for(|name| request.header(name), request_time) {
             let hit = stored.serve(cdp);
             let slot = existing.unwrap_or_else(|| {
                 let (_, headers_ready) = smol::channel::bounded(1);
@@ -245,27 +294,39 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
 }
 
 impl Pending {
-    pub(crate) fn finish(self, response: NetworkResponse, cdp: &Cdp) -> NetworkResponse {
-        let response = cdp.take_validated().unwrap_or(response);
+    pub(crate) fn writes_disk(&self) -> bool { self.scheme == Scheme::Http && self.cache.disk.is_some() }
+
+    pub(crate) fn finish(self, response: NetworkResponse, encoded: Option<Vec<u8>>, cdp: &Cdp) -> NetworkResponse {
+        let (response, encoded) = match cdp.take_validated() {
+            Some(validated) => (validated.response, validated.encoded),
+            None => (response, encoded.map(Rc::new)),
+        };
         let Self { cache, slot, flight, scheme } = self;
         let mut entries = cache.entries.borrow_mut();
         if !entries.iter().any(|entry| Rc::ptr_eq(entry, &slot)) { return response; }
         let mut entry = slot.borrow_mut();
-        let head = flight.head.borrow().clone().filter(|_| response.status == 200 && response.body.len() <= MAX_CACHE_BYTES / 8);
+        let head = flight.head.borrow().clone().filter(|_| response.status == 200 && response.body.len() <= MAX_ENTRY_BYTES);
         entry.document = head.and_then(|head| {
             let info = &head.info;
             let certs = info.chain.iter().flatten().map(Vec::len).sum::<usize>();
             let size = response.body.len() + head.policy.metadata_length() + certs
                 + info.status_text.len() + info.mime_type.len() + info.protocol.len();
-            (size + entry.key.len() <= MAX_CACHE_BYTES / 8).then(|| Rc::new(Document { head, body: response.body.clone(), size }))
+            if size + entry.key.len() > MAX_ENTRY_BYTES { return None; }
+            let encoded = encoded.filter(|bytes| size + bytes.len() + entry.key.len() <= MAX_ENTRY_BYTES);
+            let size = size + encoded.as_ref().map_or(0, |bytes| bytes.len());
+            Some(Rc::new(Document { head, body: response.body.clone(), encoded, size }))
         });
         if scheme == Scheme::Http && let Some(disk) = &cache.disk {
-            let metadata = entry.document.as_ref().and_then(|document| {
+            cache.disk_changed();
+            let written = entry.document.as_ref().is_some_and(|document| {
                 let policy = &document.head.policy;
-                if policy.headers().has_header(b"content-encoding") { return None; }
-                chromium_metadata::encode(policy)
+                let body = if policy.headers().has_header(b"content-encoding") {
+                    let Some(encoded) = &document.encoded else { return false; };
+                    if policy.headers().content_length().is_some_and(|length| length != encoded.len() as i64) { return false; }
+                    encoded.as_slice()
+                } else { &response.body };
+                chromium_metadata::encode(policy).is_some_and(|metadata| disk.write(&entry.key, &metadata, body).is_ok())
             });
-            let written = metadata.is_some_and(|metadata| disk.write(&entry.key, &metadata, &response.body).is_ok());
             if !written { let _ = disk.doom(&entry.key); }
         }
         drop(entry);
