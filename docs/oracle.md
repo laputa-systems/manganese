@@ -876,6 +876,13 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 The musl assembly execs a separate network role with a private inherited Unix socket.
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
 and receives the response head, then the body over the bounded control channel.
+At the role's single-threaded exec entry, it enumerates `/proc/self/fd` and
+closes unclaimed inherited descriptors before acquiring resources or installing
+the sandbox. Standard input carries the control socket. Standard output and
+error retain the launcher's stream setup. The integration test deliberately
+passes an open file without close-on-exec, transfers a real response, and
+checks that the role discarded the file while the launcher retained it.
+
 The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its seccomp filter,
 and selects Smol's level-triggered stream reactor before accepting
 control traffic. The filter denies `execve` with `EPERM` and traps
@@ -1076,14 +1083,14 @@ The same trace matched epoll creation and registration, IPv4 relay socket
 setup, and inherited peer validation. Smol lets the network worker's executor
 drive the stream reactor directly. The process-host test checks that the
 worker serves a request with one thread. The separate Smol helper's timed
-`FUTEX_WAIT_BITSET_PRIVATE` entry disappears. With the shared-memory bootstrap,
-the request trace found 10 of 90
-entries outside the census. Five `rt_sigaction` combinations occur during
+`FUTEX_WAIT_BITSET_PRIVATE` entry disappears. The shared-memory bootstrap and
+inherited descriptor cleanup use censused operations. The request trace found
+10 of 94 entries outside the census. Five `rt_sigaction` combinations occur during
 child launch before `execve`. The other four signal combinations and the
 main thread's alternate-stack `MAP_STACK` mapping occur in Rust startup
 after `execve`.
-To trace all eleven network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run found the same 10 of 93 entries
+To trace all twelve network-role tests, replace the `--exact` argument and its
+test name with `--test-threads=1`. That run found the same 10 of 97 entries
 outside the census. For a focused trace of refused connects, select
 `the_network_role_reports_relay_refusal_without_contacting_the_origin`.
 Smol arms both directions for the connect waiter, then reads `SO_ERROR`.

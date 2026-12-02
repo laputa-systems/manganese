@@ -14,6 +14,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let first = arguments.next().ok_or("expected the fixture trust anchor path")?;
     if first == "--network-role" {
         if arguments.next().is_some() { return Err("unexpected network role argument".into()); }
+        // SAFETY: this fresh role has one thread and only stdio has been claimed.
+        unsafe { services::close_inherited_fds_except_stdio()? };
         network_role::serve_with_inherited_trust_anchor(SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)))?;
         return Ok(());
     }

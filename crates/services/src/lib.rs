@@ -9,6 +9,9 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::net::{RecvFlags, recv};
 
 mod bootstrap;
+mod exec_fds;
+
+pub use exec_fds::close_inherited_fds_except_stdio;
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;

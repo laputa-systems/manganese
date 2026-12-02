@@ -177,6 +177,53 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
 }
 
 #[test]
+fn the_execed_network_worker_discards_unclaimed_inherited_descriptors() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    const INHERITED: &str = "MANGANESE_TEST_INHERITED_DESCRIPTOR";
+    let device = Path::new("/dev/zero");
+    if let Some(number) = std::env::var_os(INHERITED) {
+        let number = number.to_str().unwrap().parse::<i32>().unwrap();
+        let launcher_fd = format!("/proc/self/fd/{number}");
+        assert_eq!(std::fs::read_link(&launcher_fd).unwrap(), device);
+        let mut relay = spawn_relay(RelayMode::Complete(b"descriptor witness".to_vec()));
+        let mut worker = spawn(relay.address());
+        let response = smol::block_on(worker.fetch(
+            "http://forms.test/descriptor", Deadline::after(Duration::from_secs(5)).unwrap(),
+        )).unwrap();
+        assert_eq!(response.body, b"descriptor witness");
+        let worker_fd = format!("/proc/{}/fd/{number}", worker.pid());
+        assert_eq!(std::fs::read_link(worker_fd).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_link(launcher_fd).unwrap(), device);
+        assert!(worker.close().unwrap().success());
+        relay.stop_and_join();
+        return;
+    }
+
+    let file = std::fs::File::open(device).unwrap();
+    let descriptor = rustix::io::fcntl_dupfd_cloexec(&file, 64).unwrap();
+    let number = descriptor.as_raw_fd();
+    let mut launcher = Command::new(std::env::current_exe().unwrap());
+    launcher
+        .args(["--exact", "the_execed_network_worker_discards_unclaimed_inherited_descriptors"])
+        .env(INHERITED, number.to_string());
+    // SAFETY: the descriptor is held through launch. The child callback only
+    // performs fcntl and returns an errno without allocating or locking.
+    unsafe {
+        launcher.pre_exec(move || {
+            if libc::fcntl(number, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = launcher.output().unwrap();
+    drop(descriptor);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
 fn the_browser_receives_the_network_heads_before_the_body_can_finish() {
     let (head_sent, _origin) = smol::channel::bounded(1);
     let (release, body_wait) = std::sync::mpsc::sync_channel(1);
