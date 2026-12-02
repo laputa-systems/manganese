@@ -3663,6 +3663,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-crypto"
+version = "0.1.0"
+dependencies = [
+ "graviola",
+ "rustls-graviola",
+ "zeroize",
+]
+
+[[package]]
 name = "webp"
 version = "0.1.0"
 dependencies = [

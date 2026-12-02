@@ -1,0 +1,10 @@
+[package]
+name = "web-crypto"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
+zeroize = "=1.9.2"
+rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
