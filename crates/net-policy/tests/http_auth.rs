@@ -37,3 +37,15 @@ fn digest_known_answers_and_unsupported_qop() {
     assert!(digest_server_challenge(401, &[("www-authenticate", "Digest realm=x, nonce=\"unterminated")]).is_none());
     assert!(digest_server_challenge(401, &[("www-authenticate", "Digest realm=x, nonce=\"\"")]).is_none());
 }
+
+#[test]
+fn digest_renews_only_a_replacement_nonce_for_the_same_realm_and_algorithm() {
+    use net_policy::http_auth::digest_server_challenge;
+    let parse = |value| digest_server_challenge(401, &[("WWW-Authenticate", value)]).unwrap();
+    let used = parse("Digest realm=account, nonce=original, algorithm=SHA-256");
+    assert!(parse("Digest realm=account, nonce=renewed, algorithm=SHA-256, stale=true").refreshes(&used));
+    assert!(!parse("Digest realm=account, nonce=renewed, algorithm=SHA-256").refreshes(&used));
+    assert!(!parse("Digest realm=account, nonce=original, algorithm=SHA-256, stale=true").refreshes(&used));
+    assert!(!parse("Digest realm=other, nonce=renewed, algorithm=SHA-256, stale=true").refreshes(&used));
+    assert!(!parse("Digest realm=account, nonce=renewed, algorithm=MD5, stale=true").refreshes(&used));
+}

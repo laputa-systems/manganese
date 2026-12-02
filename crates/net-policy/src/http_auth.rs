@@ -120,6 +120,7 @@ pub struct DigestChallenge {
     algorithm: DigestAlgorithm,
     qop_auth: bool,
     userhash: bool,
+    stale: bool,
 }
 
 /// Parses an individual Digest challenge from a 401 response header.
@@ -186,6 +187,7 @@ fn parse_digest(value: &str) -> Option<DigestChallenge> {
         algorithm,
         qop_auth: get("qop").is_some_and(|value| value.split(',').any(|q| q.trim().eq_ignore_ascii_case("auth"))),
         userhash: get("userhash").is_some_and(|value| value.eq_ignore_ascii_case("true")),
+        stale: get("stale").is_some_and(|value| value.eq_ignore_ascii_case("true")),
     })
 }
 
@@ -193,6 +195,12 @@ impl DigestChallenge {
     /// Returns the realm presented by the server.
     #[must_use]
     pub fn realm(&self) -> &str { &self.realm }
+
+    /// Recognizes a replacement nonce for the same server authentication scheme and realm.
+    #[must_use]
+    pub fn refreshes(&self, previous: &Self) -> bool {
+        self.stale && self.realm == previous.realm && self.algorithm == previous.algorithm && self.nonce != previous.nonce
+    }
 
     /// Computes an authorization with a nonzero nonce count and a fresh random client nonce.
     /// Returns None for zero counts or control characters in the request inputs.

@@ -165,6 +165,11 @@ fn digest_credentials_match_the_frozen_browser_at_the_origin() {
     run_auth_fixture("http-auth-digest/witness.py", &[], &[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8], 9);
 }
 
+#[test]
+fn digest_reuse_renews_a_stale_nonce_before_reading_its_body() {
+    run_auth_fixture("http-auth-digest/witness.py", &["--reuse"], &[0; 7], 5);
+}
+
 fn run_auth_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
         let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);

@@ -2,7 +2,7 @@
 
 import argparse
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import http.server
 import json
@@ -58,6 +58,24 @@ class Origin(http.server.ThreadingHTTPServer):
         self.authorizations: list[str | None] = []
         self.case = case
 
+    def response(self, _path: str, authorization: str | None) -> tuple[int, tuple[str, ...]]:
+        return (200, ()) if authorization else (401, self.case.challenges())
+
+
+class ReuseOrigin(Origin):
+    def __init__(self, case: Case) -> None:
+        super().__init__(case)
+        self.renewed = threading.Event()
+
+    def response(self, path: str, authorization: str | None) -> tuple[int, tuple[str, ...]]:
+        if path.startswith('/outside/'):
+            return 200, ()
+        if path == '/private/stale' and (authorization is None or 'nonce="testnonce"' in authorization):
+            return 401, tuple(challenge + ', stale=true' for challenge in replace(self.case, nonce='renewed').challenges())
+        if path == '/private/stale':
+            self.renewed.set()
+        return super().response(path, authorization)
+
 
 class Request(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
@@ -70,19 +88,22 @@ class Request(http.server.BaseHTTPRequestHandler):
             raise RuntimeError('a Digest fixture requires a Digest origin')
         authorization = self.headers.get('Authorization')
         origin.authorizations.append(authorization)
-        self.send_response(200 if authorization else 401)
-        if not authorization:
-            for value in origin.case.challenges():
-                self.send_header('WWW-Authenticate', value)
-        self.send_header('Content-Length', '0')
+        status, challenges = origin.response(self.path, authorization)
+        holding_stale = isinstance(origin, ReuseOrigin) and self.path == '/private/stale' and status == 401
+        self.send_response(status)
+        for value in challenges:
+            self.send_header('WWW-Authenticate', value)
+        self.send_header('Content-Length', '4096' if holding_stale else '0')
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
+        if holding_stale and isinstance(origin, ReuseOrigin):
+            origin.renewed.wait(10)
 
     def log_message(self, *_args: object) -> None:
         pass
 
 
-def verify(value: str, case: Case) -> str | None:
+def verify(value: str, case: Case, uri: str = '/protected?x=1', nonce_count: int = 1) -> str | None:
     if not value.startswith('Digest '):
         raise ValueError('expected an HTTP Digest field')
     parts = {key.lower(): quoted or bare for key, quoted, bare in
@@ -98,15 +119,15 @@ def verify(value: str, case: Case) -> str | None:
         raise ValueError(f'{case.name}: wrong username or realm')
     if parts.get('userhash') != ('true' if case.userhash else None):
         raise ValueError(f'{case.name}: wrong userhash parameter')
-    if parts['nonce'] != case.nonce or parts['uri'] != '/protected?x=1':
+    if parts['nonce'] != case.nonce or parts['uri'] != uri:
         raise ValueError(f'{case.name}: wrong server nonce or request target')
     ha1 = digest('user:witness:pass')
-    ha2 = digest('GET:/protected?x=1')
+    ha2 = digest('GET:' + uri)
     if (case.algorithm or '').endswith('-sess'):
         ha1 = digest(f"{ha1}:{case.nonce}:{parts['cnonce']}")
     if case.qop == 'auth':
         nonce = parts['cnonce']
-        if parts['qop'] != 'auth' or parts['nc'] != '00000001' or not re.fullmatch('[0-9a-f]{16}', nonce):
+        if parts['qop'] != 'auth' or parts['nc'] != f'{nonce_count:08x}' or not re.fullmatch('[0-9a-f]{16}', nonce):
             raise ValueError(f'{case.name}: wrong qop, nonce count or client nonce')
         expected = digest(f"{ha1}:{case.nonce}:{parts['nc']}:{nonce}:auth:{ha2}")
     else:
@@ -118,34 +139,56 @@ def verify(value: str, case: Case) -> str | None:
     return parts.get('cnonce')
 
 
-def exercise(client: Cdp, origins: list[Origin]) -> None:
+def auth_page(client: Cdp) -> str:
     session = client.page()
     client.send('Network.enable', {}, session)
     client.send('Fetch.enable', {'handleAuthRequests': True}, session)
+    return session
+
+
+def pause(client: Cdp, session: str, url: str) -> tuple[str, str]:
+    client.next_id += 1
+    client.socket.send_text(json.dumps({'id': client.next_id, 'method': 'Page.navigate',
+                                        'params': {'url': url}, 'sessionId': session}))
+    while True:
+        paused = client.wait_event('Fetch.requestPaused', session)
+        if paused['request']['url'] == url:
+            return paused['requestId'], paused['networkId']
+        client.send('Fetch.continueRequest', {'requestId': paused['requestId']}, session)
+
+
+def navigate(client: Cdp, session: str, url: str) -> tuple[str, str]:
+    request, network = pause(client, session, url)
+    client.send('Fetch.continueRequest', {'requestId': request}, session)
+    return request, network
+
+
+def supply(client: Cdp, session: str, request: str, origin: str) -> None:
+    challenge = client.wait_event('Fetch.authRequired', session, timeout=5)
+    details = {'source': 'Server', 'origin': origin, 'scheme': 'digest', 'realm': 'witness'}
+    if challenge['authChallenge'] != details or challenge['requestId'] != request:
+        raise ValueError('the Digest challenge changed the request identity')
+    client.send('Fetch.continueWithAuth', {'requestId': challenge['requestId'],
+        'authChallengeResponse': {'response': 'ProvideCredentials', 'username': 'user', 'password': 'pass'}}, session)
+
+
+def finish(client: Cdp, session: str, request: str) -> None:
+    while True:
+        finished = client.wait_event('Network.loadingFinished', session, timeout=5)
+        if finished['requestId'] == request:
+            return
+
+
+def exercise(client: Cdp, origins: list[Origin]) -> None:
+    session = auth_page(client)
     nonces: set[str] = set()
     for origin in origins:
         case = origin.case
-        url = f'http://127.0.0.1:{origin.server_port}/protected?x=1'
-        client.next_id += 1
-        client.socket.send_text(json.dumps({'id': client.next_id, 'method': 'Page.navigate',
-                                            'params': {'url': url}, 'sessionId': session}))
-        while True:
-            paused = client.wait_event('Fetch.requestPaused', session)
-            client.send('Fetch.continueRequest', {'requestId': paused['requestId']}, session)
-            if paused['request']['url'] == url:
-                break
+        address = f'http://127.0.0.1:{origin.server_port}'
+        request, network = navigate(client, session, address + '/protected?x=1')
         if case.nonce:
-            challenge = client.wait_event('Fetch.authRequired', session, timeout=5)
-            details = {'source': 'Server', 'origin': f'http://127.0.0.1:{origin.server_port}',
-                       'scheme': 'digest', 'realm': 'witness'}
-            if challenge['authChallenge'] != details or challenge['requestId'] != paused['requestId']:
-                raise ValueError(f'{case.name}: the challenge changed the request identity')
-            client.send('Fetch.continueWithAuth', {'requestId': challenge['requestId'],
-                'authChallengeResponse': {'response': 'ProvideCredentials', 'username': 'user', 'password': 'pass'}}, session)
-        while True:
-            finished = client.wait_event('Network.loadingFinished', session, timeout=5)
-            if finished['requestId'] == paused['networkId']:
-                break
+            supply(client, session, request, address)
+        finish(client, session, network)
         if case.nonce:
             if len(origin.authorizations) != 2:
                 raise ValueError(f'{case.name}: expected an unauthenticated request and one authorized retry')
@@ -162,6 +205,54 @@ def exercise(client: Cdp, origins: list[Origin]) -> None:
         print(json.dumps({'case': case.name, 'authenticated': bool(case.nonce)}), flush=True)
 
 
+def exercise_reuse(client: Cdp, origin: Origin) -> None:
+    session = auth_page(client)
+    address = f'http://127.0.0.1:{origin.server_port}'
+    cases = [
+        ('/private/initial', [None, ('testnonce', 1)]),
+        ('/private/next', [('testnonce', 2)]),
+        ('/private/stale', [('testnonce', 3), ('renewed', 1)]),
+        ('/private/retained', [('renewed', 2)]),
+        ('/outside/child', [None]),
+    ]
+    for index, (path, expected) in enumerate(cases):
+        start = len(origin.authorizations)
+        url = address + path
+        if index == 0:
+            request, network = navigate(client, session, url)
+            supply(client, session, request, address)
+        else:
+            client.send('Page.navigate', {'url': url}, session, timeout=5)
+            while True:
+                event = client.wait_event('Network.requestWillBeSent', session, timeout=5)
+                if event['request']['url'] == url:
+                    network = event['requestId']
+                    break
+        finish(client, session, network)
+        if index == 0:
+            reached = len(origin.authorizations)
+            pause(client, session, address + '/private/abandoned')
+            target = client.send('Target.getTargetInfo', session=session)['targetInfo']['targetId']
+            client.send('Target.closeTarget', {'targetId': target})
+            if len(origin.authorizations) != reached:
+                raise ValueError('the abandoned request reached the origin')
+            session = client.page()
+            client.send('Network.enable', {}, session)
+        actual = origin.authorizations[start:]
+        if len(actual) != len(expected):
+            raise ValueError(f'{path}: wrong number of requests')
+        for field, expectation in zip(actual, expected, strict=True):
+            if expectation is None:
+                if field is not None:
+                    raise ValueError(f'{path}: unexpected authorization')
+            else:
+                nonce, count = expectation
+                if field is None:
+                    raise ValueError(f'{path}: expected authorization')
+                verify(field, replace(origin.case, nonce=nonce), path, count)
+        print(json.dumps({'path': path, 'requests': expected}), flush=True)
+
+
 def chrome_path(value: str) -> pathlib.Path:
     path = pathlib.Path(value)
     if not path.is_file() or not os.access(path, os.X_OK):
@@ -174,24 +265,32 @@ def main() -> None:
         epilog='Example: LD_LIBRARY_PATH="$BROWSER/lib" python3 -B oracle/harness/http-auth-digest/witness.py "$BROWSER/chrome"')
     parser.add_argument('chrome', nargs='?', type=chrome_path, help='path to the pinned browser executable')
     parser.add_argument('--candidate', action='store_true', help='read the candidate CDP endpoint from stdin')
+    parser.add_argument('--reuse', action='store_true', help='check protection-space reuse and stale nonce recovery')
     args = parser.parse_args()
     if args.candidate == (args.chrome is not None):
         parser.error('supply either an executable Hydrogen browser or --candidate')
     with contextlib.ExitStack() as cleanup:
         origins = []
-        for case in CASES:
-            origin = Origin(case)
+        for origin in [ReuseOrigin(Case('reuse', 'SHA-256'))] if args.reuse else [Origin(case) for case in CASES]:
             cleanup.callback(origin.server_close)
             thread = threading.Thread(target=origin.serve_forever)
             thread.start()
             cleanup.callback(thread.join)
             cleanup.callback(origin.shutdown)
+            if isinstance(origin, ReuseOrigin):
+                cleanup.callback(origin.renewed.set)
             origins.append(origin)
+        def run(client: Cdp) -> None:
+            if args.reuse:
+                exercise_reuse(client, origins[0])
+            else:
+                exercise(client, origins)
+
         if args.candidate:
             print(*(origin.server_port for origin in origins), flush=True)
             client = Cdp.connect(sys.stdin.readline().strip())
             cleanup.callback(client.close)
-            exercise(client, origins)
+            run(client)
             client.send('Browser.close')
             return
         profile = cleanup.enter_context(tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp'))
@@ -208,7 +307,7 @@ def main() -> None:
             port, path = active.read_text().splitlines()[:2]
             client = Cdp(f'ws://127.0.0.1:{port}{path}')
             cleanup.callback(client.close)
-            exercise(client, origins)
+            run(client)
             client.send('Browser.close')
         finally:
             if browser.poll() is None:

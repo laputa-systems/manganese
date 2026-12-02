@@ -2,14 +2,14 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
-use devtools_endpoint::endpoint::{AuthenticationResponse, AuthenticationScheme, DocumentInterception, DocumentRequest, EventPublisher};
+use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentInterception, DocumentRequest, EventPublisher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
-use net_policy::http_auth::{BasicChallenge, BasicCredentials, DigestChallenge, basic_server_challenge, digest_server_challenge};
+use net_policy::http_auth::BasicCredentials;
 
-use crate::basic_auth::{BasicAuthCache, BasicRetry, Identity as BasicIdentity};
 use crate::content_decoding::BodyMode;
+use crate::http_auth::{Challenge, CredentialCache, Identity};
 use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
 
@@ -113,7 +113,7 @@ pub struct Cdp {
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
     fetch_publisher: Option<EventPublisher>,
     authentication: RefCell<Authentication>,
-    used_identity: RefCell<Option<UsedBasicIdentity>>,
+    credentials: RefCell<Option<CredentialBinding>>,
     navigation: Option<NavigationEvents>,
     redirect_response: RefCell<Option<String>>,
     redirect_followed: std::cell::Cell<bool>,
@@ -127,50 +127,19 @@ enum Authentication {
     #[default]
     Unintercepted,
     Intercepted(DocumentInterception),
-    Retry(AuthRetry),
+    Retry(String),
     Retried,
 }
 
-pub(crate) enum AuthRetry {
-    Basic(BasicRetry),
-    Digest(String),
+struct CredentialBinding {
+    cache: Rc<RefCell<CredentialCache>>,
+    url: url::Url,
+    used: Option<Rc<Identity>>,
 }
 
-enum Challenge {
-    Basic(BasicChallenge),
-    Digest(DigestChallenge),
-}
-
-impl Challenge {
-    fn identity(&self) -> (&str, AuthenticationScheme) {
-        match self {
-            Self::Basic(challenge) => (&challenge.realm, AuthenticationScheme::Basic),
-            Self::Digest(challenge) => (challenge.realm(), AuthenticationScheme::Digest),
-        }
-    }
-
-    fn authorize(self, credentials: BasicCredentials, method: &str, url: &str) -> Option<AuthRetry> {
-        match self {
-            Self::Basic(challenge) => Some(AuthRetry::Basic(BasicRetry { realm: challenge.realm, credentials })),
-            Self::Digest(challenge) => {
-                let request = http1::request_url::RequestUrl::parse(url).ok()?;
-                let mut nonce = [0; 8];
-                rustls_graviola::default_provider().secure_random.fill(&mut nonce).ok()?;
-                let nonce = format!("{:016x}", u64::from_be_bytes(nonce));
-                challenge.authorization(&credentials, method, request.path_for_request(), 1, &nonce).map(AuthRetry::Digest)
-            }
-        }
-    }
-}
-
-struct UsedBasicIdentity {
-    cache: Rc<RefCell<BasicAuthCache>>,
-    identity: Rc<BasicIdentity>,
-}
-
-impl std::fmt::Debug for UsedBasicIdentity {
+impl std::fmt::Debug for CredentialBinding {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("UsedBasicIdentity").finish_non_exhaustive()
+        formatter.debug_struct("CredentialBinding").finish_non_exhaustive()
     }
 }
 
@@ -204,7 +173,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), used_identity: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -293,12 +262,13 @@ impl Cdp {
 
     pub(crate) fn connect_fetch(&mut self, publisher: EventPublisher) { self.fetch_publisher = Some(publisher); }
 
-    pub(crate) async fn document_request(&self, url: &str, info: &http1::request::RequestInfo, request: &http1::client::PreparedRequest) {
-        if matches!(*self.authentication.borrow(), Authentication::Retried) { return; }
+    pub(crate) async fn document_request(&self, url: &str, info: &mut http1::request::RequestInfo, request: &mut http1::client::PreparedRequest)
+        -> Result<bool, crate::FetchError> {
+        if matches!(*self.authentication.borrow(), Authentication::Retried) { return Ok(false); }
         let method = std::str::from_utf8(&info.method).expect("a navigation method is ASCII");
         let Some(navigation) = &self.navigation else {
             self.request_will_be_sent(method, url);
-            return;
+            return self.authorize_document_request(info, request);
         };
         let mut names: Vec<&[u8]> = info.caller_headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"authorization"))
             .map(|(name, _)| name.as_slice()).collect();
@@ -315,49 +285,75 @@ impl Cdp {
                 loader: &navigation.loader_id, url, headers: &headers }).await {
             self.authentication.replace(Authentication::Intercepted(interception));
         }
+        self.authorize_document_request(info, request)
     }
 
     pub(crate) fn intercepts_authentication(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Intercepted(_)) }
 
+    pub(crate) fn needs_authentication_head(&self) -> bool {
+        self.intercepts_authentication() || (!matches!(*self.authentication.borrow(), Authentication::Retried)
+            && self.credentials.borrow().as_ref().and_then(|binding| binding.used.as_deref()).is_some_and(Identity::can_renew))
+    }
+
     pub(crate) fn has_auth_retry(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Retry(_)) }
 
-    pub(crate) fn take_auth_retry(&self) -> Option<AuthRetry> {
+    pub(crate) fn take_auth_retry(&self) -> Option<String> {
         if !self.has_auth_retry() { return None; }
         let Authentication::Retry(retry) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
         Some(retry)
     }
 
-    pub(crate) fn prepare_basic_identity(&self, cache: &Rc<RefCell<BasicAuthCache>>, identity: Rc<BasicIdentity>) -> String {
-        let field = identity.authorization();
-        self.used_identity.replace(Some(UsedBasicIdentity { cache: Rc::clone(cache), identity }));
-        field
+    pub(crate) fn bind_credentials(&self, url: url::Url, cache: &Rc<RefCell<CredentialCache>>) {
+        self.credentials.replace(Some(CredentialBinding { cache: Rc::clone(cache), url, used: None }));
+    }
+
+    fn authorize_document_request(&self, info: &mut http1::request::RequestInfo, request: &mut http1::client::PreparedRequest)
+        -> Result<bool, crate::FetchError> {
+        let mut credentials = self.credentials.borrow_mut();
+        let Some(binding) = credentials.as_mut() else { return Ok(false); };
+        let Some(identity) = binding.cache.borrow_mut().lookup_by_path(&binding.url) else { return Ok(false); };
+        let Some(authorization) = identity.authorization(&binding.url) else { return Ok(false); };
+        info.caller_headers.push((b"Authorization".to_vec(), authorization.into_bytes()));
+        *request = http1::client::PreparedRequest::new(info).map_err(|_| crate::FetchError::InvalidTarget)?;
+        binding.used = Some(identity);
+        Ok(true)
     }
 
     pub(crate) async fn authenticate_response(&self, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
-        if status != 401 || (!self.intercepts_authentication() && self.used_identity.borrow().is_none()) { return HeadAction::Read; }
-        let headers: Vec<_> = fields.iter().filter_map(|(name, value)| {
-            Some((std::str::from_utf8(name).ok()?, std::str::from_utf8(value).ok()?))
-        }).collect();
-        let basic = basic_server_challenge(401, &headers);
-        if let Some(used) = self.used_identity.take() && basic.as_ref().is_some_and(|challenge| used.identity.matches_realm(&challenge.realm)) {
-            used.cache.borrow_mut().forget(&used.identity);
+        if status != 401 { return HeadAction::Read; }
+        let (cache, url, used) = {
+            let mut credentials = self.credentials.borrow_mut();
+            let Some(binding) = credentials.as_mut() else { return HeadAction::Read; };
+            if binding.used.is_none() && !self.intercepts_authentication() { return HeadAction::Read; }
+            (Rc::clone(&binding.cache), binding.url.clone(), binding.used.take())
+        };
+        let mut offered = Challenge::offered_by_preference(fields).into_iter().flatten();
+        let Some(challenge) = offered.next() else { return HeadAction::Read; };
+        if let Some(used) = used {
+            if !matches!(*self.authentication.borrow(), Authentication::Retried)
+                && let Some((identity, field)) = cache.borrow_mut().renew(&used, &url, &challenge) {
+                return self.retry_with(identity, field);
+            }
+            if used.matches_scope(&challenge) || offered.any(|alternative| used.matches_scope(&alternative)) {
+                cache.borrow_mut().forget(&used);
+            }
         }
         if !self.intercepts_authentication() { return HeadAction::Read; }
-        let Some(challenge) = digest_server_challenge(401, &headers).map(Challenge::Digest).or_else(|| basic.map(Challenge::Basic))
-            else { return HeadAction::Read; };
-        let Some((url, method)) = self.state.borrow().request.as_ref().map(|request| (request.url.clone(), request.method.clone()))
-            else { return HeadAction::Read; };
-        let Ok(address) = url::Url::parse(&url) else { return HeadAction::Read; };
-        let origin = address.origin().ascii_serialization();
-        let (realm, scheme) = challenge.identity();
+        let origin = url.origin().ascii_serialization();
+        let (realm, scheme) = challenge.scope();
         let Authentication::Intercepted(interception) = self.authentication.take() else { unreachable!() };
         if let AuthenticationResponse::Credentials { username, password } = interception.authenticate(&origin, realm, scheme).await
             && let Some(credentials) = BasicCredentials::new(&username, &password)
-            && let Some(retry) = challenge.authorize(credentials, &method, &url) {
-            self.authentication.replace(Authentication::Retry(retry));
-            return HeadAction::Finish;
+            && let Some((identity, field)) = cache.borrow_mut().remember(&url, challenge, credentials) {
+            return self.retry_with(identity, field);
         }
         HeadAction::Read
+    }
+
+    fn retry_with(&self, identity: Rc<Identity>, authorization: String) -> HeadAction {
+        self.credentials.borrow_mut().as_mut().expect("challenge has a credential cache").used = Some(identity);
+        self.authentication.replace(Authentication::Retry(authorization));
+        HeadAction::Finish
     }
 
     pub(crate) async fn await_transport_head_decision(&self) -> HeadAction {

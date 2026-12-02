@@ -744,8 +744,14 @@ Basic challenge, and empty-nonce rejection. It verifies the Authorization
 response at each origin, including the canonical path and query, and checks
 that client nonces differ across requests. SHA-256 uses the pinned Graviola
 provider. RustCrypto `md-5` is used for the legacy MD5 protocol variant.
-Digest credential reuse, stale-nonce recovery, combined challenges in one
-field, and authentication beyond top-level server requests remain open.
+The reuse fixture checks the nonce count on subsequent requests within the
+challenged directory. Closing a paused target before egress leaves that count
+untouched. The origin holds a stale 401 body open until the browser retries
+with the replacement nonce and count 1. The following request uses count 2.
+Requests outside the protection space carry no Digest header. Both transports
+match the pinned browser. The live service allows one automatic nonce renewal
+per navigation. Combined challenges in one field and authentication beyond
+top-level server requests remain open.
 [Chromium Digest handler](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_handler_digest.cc)
 
 ```sh
@@ -757,6 +763,10 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session basic_credentials_stay_in_their_protection_space
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session digest_credentials_match_the_frozen_browser_at_the_origin
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session digest_reuse_renews_a_stale_nonce_before_reading_its_body
+LD_LIBRARY_PATH="$BROWSER/lib" python3 -B oracle/harness/http-auth-digest/witness.py \
+  "$BROWSER/chrome" --reuse
 ```
 
 ### Symmetric Web Crypto

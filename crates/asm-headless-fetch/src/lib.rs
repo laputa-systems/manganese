@@ -39,7 +39,7 @@ mod cdp;
 pub use cdp::Cdp;
 
 mod adblock_seed;
-mod basic_auth;
+mod http_auth;
 mod content_decoding;
 mod document_cache;
 mod http_allowance;
@@ -848,8 +848,8 @@ async fn http_request_through(
         let handles = tasks.clone();
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
         let mut guard = https::CdpRequestGuard::new(cdp);
-        cdp.document_request(url, &info, &request).await;
-        let cache = cache.filter(|_| !cdp.intercepts_authentication());
+        let authorized = cdp.document_request(url, &mut info, &mut request).await?;
+        let cache = cache.filter(|_| !authorized && !cdp.intercepts_authentication());
         let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,

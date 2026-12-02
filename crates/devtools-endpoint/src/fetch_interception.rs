@@ -69,7 +69,7 @@ pub enum AuthenticationResponse {
 }
 
 /// Server authentication schemes supported by the document interception handler.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AuthenticationScheme {
     Basic,
     Digest,
