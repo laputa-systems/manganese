@@ -15,6 +15,7 @@ FILES = Path('/fixture')
 DOWNLOADS = Path('/downloads')
 DOWNLOAD_PATH = '/home/browser/Downloads'
 ENDPOINT = 'http://127.0.0.1:9221'
+VALIDATOR = 'strong'
 BODY = bytes(range(251)) * 4096
 PREFIX = 131072
 
@@ -69,10 +70,11 @@ class Peer(socketserver.BaseRequestHandler):
             payload = BODY
             status = b'200 OK'
             content_range = b''
+        validators = (b'ETag: "download-restart"\r\nLast-Modified: Sat, 01 Nov 2025 00:00:00 GMT\r\n'
+                      if VALIDATOR == 'strong' else b'ETag: W/"download-restart"\r\n' if VALIDATOR == 'weak' else b'')
         self.request.sendall(b'HTTP/1.1 ' + status + b'\r\nContent-Type: application/octet-stream\r\n'
                              b'Content-Disposition: attachment; filename=restart.bin\r\n'
-                             b'Accept-Ranges: bytes\r\nETag: "download-restart"\r\n'
-                             b'Last-Modified: Sat, 01 Nov 2025 00:00:00 GMT\r\n'
+                             b'Accept-Ranges: bytes\r\n' + validators
                              + f'Content-Length: {len(payload)}\r\n'.encode() + content_range + b'Connection: close\r\n\r\n' + (payload[:PREFIX] if count == 1 else payload))
         if count != 1:
             return
@@ -82,7 +84,7 @@ class Peer(socketserver.BaseRequestHandler):
             sleep(0.05)
 
 
-def start(*, abrupt: bool = False) -> None:
+def start(*, abrupt: bool = False, hold_seconds: float = 0) -> None:
     client = Cdp.connect_when_ready(ENDPOINT)
     try:
         client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': DOWNLOAD_PATH, 'eventsEnabled': True})
@@ -100,6 +102,8 @@ def start(*, abrupt: bool = False) -> None:
                 break
         if path is None or path.read_bytes() != BODY[:PREFIX]:
             raise ValueError('download did not flush the exact held prefix')
+        if hold_seconds:
+            sleep(hold_seconds)
         result = {'navigation': navigation, 'begin': begin, 'progress': events,
                   'partial_name': path.name, 'partial_size': path.stat().st_size}
         (FILES / 'started.json').write_text(json.dumps(result, indent=2))
