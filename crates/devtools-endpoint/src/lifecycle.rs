@@ -35,6 +35,10 @@ impl Lifecycle {
         Self { document: loader.map(Document::new), subscribers: Vec::new() }
     }
 
+    pub(crate) fn current_document(&self) -> Option<smol::channel::Receiver<()>> {
+        Some(self.document.as_ref()?.replaced.clone())
+    }
+
     pub(crate) fn document_lifetime(&self, loader: &str) -> Option<smol::channel::Receiver<()>> {
         let document = self.document.as_ref().filter(|document| document.loader == loader)?;
         Some(document.replaced.clone())

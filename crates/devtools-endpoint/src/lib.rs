@@ -14,6 +14,7 @@ pub mod handler;
 pub mod json;
 pub mod json_parser;
 pub mod launch;
+pub mod local_storage;
 mod lifecycle;
 pub mod read_buffer;
 pub mod registry;

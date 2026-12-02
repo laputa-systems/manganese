@@ -71,6 +71,7 @@ pub(crate) struct SessionSink {
     pub(crate) network: Mutex<Option<crate::document_body::NetworkSession>>,
     pub(crate) fetch: Mutex<crate::fetch_interception::FetchSession>,
     page_enabled: AtomicBool,
+    pub(crate) local_storage_enabled: AtomicBool,
     download_events: AtomicBool,
     cache_disabled: AtomicBool,
     extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
@@ -127,6 +128,8 @@ impl SessionSink {
         active
     }
 
+    pub(crate) fn session_id(&self) -> Option<&str> { self.session_id.as_deref() }
+
     pub(crate) fn page_enabled(&self) -> bool { self.page_enabled.load(Ordering::SeqCst) }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -179,13 +182,14 @@ impl SessionQueue {
 
 pub struct Handler {
     config: Config,
-    registry: Arc<Mutex<Registry>>,
+    pub(crate) registry: Arc<Mutex<Registry>>,
     address: SocketAddr,
-    sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
+    pub(crate) sessions: Arc<Mutex<Vec<(Session, Weak<SessionSink>)>>>,
     navigation: Option<NavigationSender>,
     pub(crate) fetch_id: std::sync::atomic::AtomicU64,
     download: Mutex<crate::endpoint::DownloadBehavior>,
     download_items: Mutex<crate::downloads::DownloadItems>,
+    pub(crate) local_storage: std::sync::OnceLock<Sender<crate::local_storage::LocalStorageCommand>>,
     pub(crate) cache_clear: std::sync::OnceLock<Sender<crate::endpoint::CacheClear>>,
     auto: Mutex<Vec<AutoSubscription>>,
 }
@@ -214,7 +218,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), cache_clear: Default::default(), navigation, fetch_id: std::sync::atomic::AtomicU64::new(1), auto: Mutex::new(Vec::new()) }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Arc::new(Mutex::new(Vec::new())), download: Mutex::default(), download_items: Mutex::default(), local_storage: Default::default(), cache_clear: Default::default(), navigation, fetch_id: std::sync::atomic::AtomicU64::new(1), auto: Mutex::new(Vec::new()) }
     }
 
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -228,7 +232,7 @@ impl Handler {
         let sink = Arc::new(SessionSink {
             network: Mutex::new(None),
             fetch: Mutex::default(),
-            page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
+            page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             extra_headers: Mutex::default(),
             active: AtomicBool::new(true),
@@ -261,7 +265,7 @@ impl Handler {
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), active: AtomicBool::new(true),
+            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),

@@ -1019,3 +1019,33 @@ fn stream_buffer_eviction_and_network_disable_are_explicit() {
     send_command(&mut page, r#"{"id":7,"method":"Network.streamResourceContent","params":{"requestId":"limited"}}"#);
     assert!(next_message(&mut page).contains("Request with the provided ID does not exists"));
 }
+
+#[test]
+fn local_storage_commands_are_correlated_and_published_after_reply() {
+    use devtools_endpoint::local_storage::{LocalStorageEvent, LocalStorageOperation, LocalStorageOutcome};
+    let (endpoint, navigation) = Endpoint::start_with_navigation(
+        SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
+    ).unwrap();
+    let storage = endpoint.register_local_storage().unwrap();
+    assert!(endpoint.register_local_storage().is_err());
+    let path = format!("/devtools/page/{}", launch::PAGE_ID);
+    let mut first = websocket(&endpoint, &path, "");
+    let mut second = websocket(&endpoint, &path, "");
+    send_command(&mut first, r#"{"id":1,"method":"Page.navigate","params":{"url":"http://a.test/"}}"#);
+    let navigation = smol::block_on(navigation.recv()).unwrap();
+    assert!(navigation.commit_loader("http://a.test/", None, "loader"));
+    navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: Some("loader".into()), error_text: None, is_download: false });
+    assert!(next_message(&mut first).contains(r#""id":1,"result""#));
+    for page in [&mut first, &mut second] {
+        send_command(page, r#"{"id":2,"method":"DOMStorage.enable"}"#);
+        assert_eq!(next_message(page), r#"{"id":2,"result":{}}"#);
+    }
+    send_command(&mut first, r#"{"id":3,"method":"DOMStorage.setDOMStorageItem","params":{"storageId":{"storageKey":"http://a.test/","isLocalStorage":true},"key":"\ud800","value":"\udfff"}}"#);
+    let command = smol::block_on(storage.recv()).unwrap();
+    assert_eq!(command.operation(), &LocalStorageOperation::Set { name: vec![0xd800], value: vec![0xdfff] });
+    command.complete(Ok(LocalStorageOutcome::Mutation(Some(LocalStorageEvent::Added { name: vec![0xd800], value: vec![0xdfff] }))));
+    assert_eq!(next_message(&mut first), r#"{"id":3,"result":{}}"#);
+    let event = next_message(&mut first);
+    assert!(event.contains(r#""key":"\ud800","newValue":"\udfff""#), "{event}");
+    assert_eq!(next_message(&mut second), event);
+}

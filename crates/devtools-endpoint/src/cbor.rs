@@ -209,7 +209,11 @@ impl<'a> Tokenizer<'a> {
 
     pub fn string16(&self) -> String {
         let (_, _, header) = read_token_start(&self.bytes[self.position..]).expect("a string token");
-        let units: Vec<u16> = self.bytes[self.position + header..self.position + self.size].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
-        String::from_utf16_lossy(&units)
+        String::from_utf16_lossy(&self.bytes[self.position + header..self.position + self.size].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>())
+    }
+
+    pub(crate) fn string16_units(&self) -> Vec<u16> {
+        let (_, _, header) = read_token_start(&self.bytes[self.position..]).expect("a string token");
+        self.bytes[self.position + header..self.position + self.size].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
     }
 }
