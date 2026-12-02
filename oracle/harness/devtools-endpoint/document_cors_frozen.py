@@ -15,7 +15,7 @@ from document_referrer import stop
 ORIGIN = 'http://forms.test'
 
 
-def probe(browser: Path | None, scratch: Path) -> None:
+def probe(browser: Path | None, scratch: Path, cache: bool) -> None:
     with TemporaryDirectory(prefix='cors-frozen-', dir=scratch) as directory, ExitStack() as cleanup:
         root = Path(directory)
         fixture.LOG = root / 'relays.jsonl'
@@ -39,7 +39,9 @@ def probe(browser: Path | None, scratch: Path) -> None:
                     if self.path == '/cors/authorization':
                         self.send_header('Access-Control-Allow-Headers', '*')
                     else:
-                        self.send_header('Access-Control-Allow-Headers', 'X-Allowed' if self.path == '/cors/allow' else 'X-Unrelated')
+                        self.send_header('Access-Control-Allow-Headers', 'X-Unrelated' if self.path == '/cors/deny' else 'X-Allowed')
+                    if self.path in ('/cors/cache', '/cors/no-cache'):
+                        self.send_header('Access-Control-Max-Age', '60' if self.path == '/cors/cache' else '0')
                 self.send_header('Content-Type', 'text/plain')
                 self.send_header('Content-Length', str(len(body)))
                 self.send_header('Cache-Control', 'no-store')
@@ -73,20 +75,26 @@ def probe(browser: Path | None, scratch: Path) -> None:
                 client.send('Page.enable', session=page, timeout=5)
                 client.send('Page.navigate', {'url': ORIGIN + '/'}, session=page, timeout=5)
                 client.wait_event('Page.loadEventFired', session=page, timeout=5)
-                cases = [
+                ordinary_cases = [
                     ('simple-omit', {'credentials': 'omit'}, True),
                     ('simple-include', {'credentials': 'include'}, False),
                     ('allow', {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}}, True),
                     ('deny', {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}}, False),
                     ('authorization', {'method': 'PATCH', 'headers': {'Authorization': 'Bearer fixture'}}, True),
                 ]
+                cache_cases = [
+                    (path, {'method': 'PATCH', 'headers': {'X-Allowed': 'fixture'}, 'credentials': credentials}, True)
+                    for path, credentials in [('cache', 'omit'), ('cache', 'omit'), ('cache', 'include'), ('cache', 'include'),
+                                              ('no-cache', 'omit'), ('no-cache', 'omit')]
+                ]
+                cases = cache_cases if cache else ordinary_cases
                 for path, init, fetch_succeeds in cases:
                     url = f'http://frame.test/cors/{path}'
                     expression = f'fetch({json.dumps(url)}, {json.dumps(init)}).then(r => r.text()).catch(e => e.name)'
                     result = client.evaluate(page, expression, timeout=5)
                     if result != ('fixture' if fetch_succeeds else 'TypeError'):
                         raise ValueError(f'{path}: unexpected Fetch result {result}, requests {routed}')
-        expected = [
+        ordinary_trace = [
             ('GET', '/cors/simple-omit', ORIGIN, None, None),
             ('GET', '/cors/simple-include', ORIGIN, None, None),
             ('OPTIONS', '/cors/allow', ORIGIN, 'PATCH', 'x-allowed'),
@@ -95,12 +103,25 @@ def probe(browser: Path | None, scratch: Path) -> None:
             ('OPTIONS', '/cors/authorization', ORIGIN, 'PATCH', 'authorization'),
             ('PATCH', '/cors/authorization', ORIGIN, None, None),
         ]
+        cache_expected = [
+            ('OPTIONS', '/cors/cache', ORIGIN, 'PATCH', 'x-allowed'),
+            ('PATCH', '/cors/cache', ORIGIN, None, None),
+            ('PATCH', '/cors/cache', ORIGIN, None, None),
+            ('OPTIONS', '/cors/cache', ORIGIN, 'PATCH', 'x-allowed'),
+            ('PATCH', '/cors/cache', ORIGIN, None, None),
+            ('PATCH', '/cors/cache', ORIGIN, None, None),
+            ('OPTIONS', '/cors/no-cache', ORIGIN, 'PATCH', 'x-allowed'),
+            ('PATCH', '/cors/no-cache', ORIGIN, None, None),
+            ('OPTIONS', '/cors/no-cache', ORIGIN, 'PATCH', 'x-allowed'),
+            ('PATCH', '/cors/no-cache', ORIGIN, None, None),
+        ]
+        expected = cache_expected if cache else ordinary_trace
         if routed != expected:
             raise ValueError(f'expected {expected}, received {routed}')
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        raise SystemExit('usage: document_cors_frozen.py HYDROGEN_CHROME|--candidate SCRATCH_DIRECTORY')
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != '--preflight-cache'):
+        raise SystemExit('usage: document_cors_frozen.py HYDROGEN_CHROME|--candidate SCRATCH_DIRECTORY [--preflight-cache]')
     browser = None if sys.argv[1] == '--candidate' else Path(sys.argv[1]).resolve(strict=True)
-    probe(browser, Path(sys.argv[2]).resolve(strict=True))
+    probe(browser, Path(sys.argv[2]).resolve(strict=True), len(sys.argv) == 4)

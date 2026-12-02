@@ -1254,6 +1254,13 @@ impl std::fmt::Debug for NetworkResponse {
     }
 }
 
+impl NetworkResponse {
+    pub(crate) fn head_only(status: i32, headers: &[(&[u8], &[u8])]) -> Self {
+        let headers = headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+        Self { status, headers, body: Vec::new() }
+    }
+}
+
 /// The result and ALPN observation of a cancellable HTTPS request.
 #[derive(Debug)]
 pub struct HttpsResponseFetch {
@@ -1509,17 +1516,17 @@ pub(crate) async fn https_navigation(
 
 pub(crate) async fn https_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, info: &http1::request::RequestInfo,
-    tls: &BrowserTls,
+    tls: &BrowserTls, head_gate: &crate::resource_fetch::ResponseHeadGate<'_>,
 ) -> Result<NetworkResponse, FetchError> {
     if !canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
-    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), HttpsRequest::Resource(info), None)).await.outcome
+    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), HttpsRequest::Resource { info, head_gate }, None)).await.outcome
 }
 
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
     Document(crate::DocumentHeaders, &'a DocumentSessions),
-    Resource(&'a http1::request::RequestInfo),
+    Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a> },
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -1543,10 +1550,10 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
-    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::Resource(_)) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
-    let mut info = match &kind {
-        HttpsRequest::Resource(info) => (*info).clone(),
-        _ => crate::navigation_request_info(url),
+    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
+    let (mut info, head_gate) = match &kind {
+        HttpsRequest::Resource { info, head_gate } => ((*info).clone(), Some(*head_gate)),
+        _ => (crate::navigation_request_info(url), None),
     };
     let cache = match &kind {
         HttpsRequest::Document(headers, _) => headers.cache.clone(),
@@ -1698,6 +1705,15 @@ async fn https_request_through(
                         };
                         crate::netlog::response_headers(log, &response.headers);
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                        if let Some(gate) = head_gate {
+                            let status = response.headers.response_code();
+                            let headers = response.headers.header_lines();
+                            match gate(status, &headers) {
+                                crate::resource_fetch::HeadAction::Read => {}
+                                crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
+                                crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
+                            }
+                        }
                         if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
                         let mut body = Vec::new();
                         let mut transferred = 0;
@@ -1740,7 +1756,7 @@ async fn https_request_through(
                         crate::netlog::h2_session_begin(log, h2_session_id, destination.host());
                         if let HttpsRequest::Streamed(streamed) = &mut kind {
                             return match send_h2_streamed(client, streamed, log, h2_session_id).await {
-                                Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode).await,
+                                Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await,
                                 Err(error) => {
                                     cdp.loading_failed(&fetch_error_text(&error), false);
                                     crate::netlog::h2_session_close(log, h2_session_id);
@@ -1759,7 +1775,7 @@ async fn https_request_through(
                                     .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
                                 h2_client::RequestPriority::Highest,
                             ),
-                            HttpsRequest::Resource(_) => {
+                            HttpsRequest::Resource { .. } => {
                                 let body = match &info.upload {
                                     http1::request::UploadBody::Bytes(body) => body.clone().into(),
                                     _ => Default::default(),
@@ -1812,7 +1828,7 @@ async fn https_request_through(
                                 return Err(error);
                             }
                         };
-                        return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode).await;
+                        return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await;
                     }
                 }
             }
@@ -1847,10 +1863,25 @@ async fn complete_h2_response(
     log: &NetLog,
     cdp: &Cdp,
     mode: crate::content_decoding::BodyMode,
+    head_gate: Option<&crate::resource_fetch::ResponseHeadGate<'_>>,
 ) -> Result<NetworkResponse, FetchError> {
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+    if let Some(gate) = head_gate {
+        let status = i32::from(response.status());
+        match gate(status, &headers) {
+            crate::resource_fetch::HeadAction::Read => {}
+            crate::resource_fetch::HeadAction::Finish => {
+                crate::netlog::h2_session_close(log, h2_session_id);
+                return Ok(NetworkResponse::head_only(status, &headers));
+            }
+            crate::resource_fetch::HeadAction::Reject => {
+                crate::netlog::h2_session_close(log, h2_session_id);
+                return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed)));
+            }
+        }
+    }
     if cdp.response_received_head(i32::from(response.status()), &mime_type, "h2", false, "", &headers) { std::future::pending::<()>().await; }
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {

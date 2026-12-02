@@ -166,6 +166,37 @@ fn document_resource_redirects_match_the_frozen_fetch_trace() {
 }
 
 #[test]
+fn document_resource_preflight_reuse_matches_frozen_hydrogen() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cors_frozen.py");
+    let mut fixture = Probe(Command::new("python3").arg("-B").arg(script).arg("--candidate").arg(&root).arg("--preflight-cache")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut address = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap()).read_line(&mut address).unwrap();
+    let relay = address.trim().parse().unwrap();
+    let counter = Arc::new(asm_headless_fetch::ConnectionCounter::default());
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay, Arc::clone(&counter), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, "http://forms.test/");
+    let document = completion(&service, &frame);
+    assert!(document.outcome.is_ok());
+    for (path, credentials) in [
+        ("cache", CredentialsMode::Omit), ("cache", CredentialsMode::Omit),
+        ("cache", CredentialsMode::Include), ("cache", CredentialsMode::Include),
+        ("no-cache", CredentialsMode::Omit), ("no-cache", CredentialsMode::Omit),
+    ] {
+        let mut request = resource_request(&frame, &document.loader_id, &format!("http://frame.test/cors/{path}"), ResourceMode::Cors);
+        request.method = http::Method::PATCH;
+        request.credentials = credentials;
+        request.headers.insert("x-allowed", http::HeaderValue::from_static("fixture"));
+        let result = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+        assert!(matches!(result, ResourceResponse::Readable(response) if response.status == 200 && response.body == b"fixture"));
+    }
+    finish(&mut probe, "detach");
+    finish(&mut fixture, "done");
+    assert_eq!(counter.active(), 0);
+}
+
+#[test]
 fn profile_adblock_toggle_controls_the_connection_for_a_document() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("document-filters-{}", std::process::id()));
     let profile = root.join("profile");

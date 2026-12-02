@@ -811,13 +811,13 @@ async fn http_navigate(
     }
     let mut info = navigation_request_info(url);
     headers.apply(&mut info);
-    http_request_through(relay, counter, url, info, headers.cache.as_ref(), deadline, log, cdp, mode).await
+    http_request_through(relay, counter, url, info, headers.cache.as_ref(), deadline, log, cdp, mode, None).await
 }
 
 async fn http_request_through(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, mut info: RequestInfo,
     cache: Option<&Rc<document_cache::DocumentCache>>, deadline: Option<Deadline>, log: &NetLog,
-    cdp: &Cdp, mode: content_decoding::BodyMode,
+    cdp: &Cdp, mode: content_decoding::BodyMode, head_gate: Option<&resource_fetch::ResponseHeadGate<'_>>,
 ) -> Result<NetworkResponse, FetchError> {
     let mut request = PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
     let executor = smol::LocalExecutor::new();
@@ -835,7 +835,7 @@ async fn http_request_through(
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
         let fetch = async {
-            fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None, mode).await
+            fetch_prepared_events(&egress, &retained, relay, &request, log, cdp, &spawn, None, mode, head_gate).await
                 .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))
         };
         let result = if let Some(deadline) = deadline {
@@ -966,7 +966,7 @@ fn fetch_prepared_traced(
             let task = exec.spawn(future);
             handles.borrow_mut().push(task);
         };
-        let outcome = fetch_prepared_events(&egress, &retained, relay, request, log, cdp, &spawn, None, content_decoding::BodyMode::Raw).await;
+        let outcome = fetch_prepared_events(&egress, &retained, relay, request, log, cdp, &spawn, None, content_decoding::BodyMode::Raw, None).await;
         retained.release();
         tasks.borrow_mut().clear();
         outcome.map(|response| Fetched { status: response.status, body: response.body })
@@ -1008,7 +1008,7 @@ pub fn fetch_prepared_cancelled(
         let cdp = Cdp::disabled();
         let progress = body_seen.as_ref();
         let fetch = async {
-            match fetch_prepared_events(&egress, &retained, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress }), content_decoding::BodyMode::Raw).await {
+            match fetch_prepared_events(&egress, &retained, relay, request, log, &cdp, &spawn, Some(ChunkSignal { first: &first_chunk_tx, progress }), content_decoding::BodyMode::Raw, None).await {
                 Ok(_) => "complete",
                 Err(_) => "failed",
             }
@@ -1039,6 +1039,7 @@ async fn fetch_prepared_events(
     spawn: &dyn Fn(Pin<Box<dyn Future<Output = ()>>>),
     signal: Option<ChunkSignal<'_>>,
     mode: content_decoding::BodyMode,
+    head_gate: Option<&resource_fetch::ResponseHeadGate<'_>>,
 ) -> Result<NetworkResponse, SendError> {
     netlog::proxy_resolution(log, relay);
     let mut first = match connect_once(egress, retained, relay, request.destination(), log).await {
@@ -1071,6 +1072,14 @@ async fn fetch_prepared_events(
     netlog::response_headers(log, &response.headers);
     log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
     let status = response.headers.response_code();
+    if let Some(gate) = head_gate {
+        let headers = response.headers.header_lines();
+        match gate(status, &headers) {
+            resource_fetch::HeadAction::Read => {}
+            resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
+            resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),
+        }
+    }
     if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
     let mut body = Vec::new();
     let mut transferred = 0;

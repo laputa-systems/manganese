@@ -17,7 +17,7 @@ use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
-use crate::resource_fetch::{CorsRequest, CorsResourceError, HopOrigin, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
+use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
 
 enum FirstNavigationResult {
     TargetClosed,
@@ -36,6 +36,7 @@ struct PageNetwork {
     cache: Rc<crate::document_cache::DocumentCache>,
     filters: Option<crate::adblock_seed::ProfileFilters>,
     cookie_settings: net_policy::CookieSettings,
+    preflights: BrowserPreflights,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -270,7 +271,7 @@ impl NavigationService {
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
-                downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new() });
+                downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(), preflights: BrowserPreflights::new() });
             let _resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
@@ -372,6 +373,7 @@ impl PageNetwork {
         let mut referrer_policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
         let mut same_site_chain = true;
         let cookies_site = SiteForCookies::from_url(&document_url);
+        let top_level_site = cookies_site.representative_url().map(|url| url.origin().ascii_serialization());
         let redirect_error = |reason| DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::Redirect(reason)));
         for redirects in 0..=MAX_RESOURCE_REDIRECTS {
             if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
@@ -384,8 +386,8 @@ impl PageNetwork {
             }
             let same_site = cookies_site.is_first_party(&destination);
             same_site_chain &= same_site;
-            let partition = cookies_site.representative_url().map(|url| profile_cookies::PartitionKey {
-                top_level_site: url.origin().ascii_serialization(), has_cross_site_ancestor: !same_site,
+            let partition = top_level_site.as_ref().map(|site| profile_cookies::PartitionKey {
+                top_level_site: site.clone(), has_cross_site_ancestor: !same_site,
             });
             let (content, _) = self.cookie_settings.get_cookie_setting(&destination, &cookies_site, Some(&document_url), Default::default());
             let cookies = content.is_allowed().then_some(ResourceCookieAccess {
@@ -395,7 +397,8 @@ impl PageNetwork {
             });
             let fetch = CorsRequest { document_url: document.url(), url: destination.as_str(), method: request.method.clone(), headers: &request.headers,
                 body: request.body.clone(), credentials: request.credentials, cookies };
-            let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy };
+            let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
+            let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights };
             let hop = crate::resource_fetch::fetch_hop(self.relay, Arc::clone(&self.counter), &self.tls, fetch, policy).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else { return Ok(hop.response); };

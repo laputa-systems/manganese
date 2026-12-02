@@ -502,9 +502,10 @@ python3 -B oracle/harness/devtools-endpoint/document_cors_frozen.py \
 
 The frozen witness runs the renderer Fetch API against loopback origins. The Rust `resource_fetch`
 tests drive the same fixture through `fetch_cors_resource`. A denied preflight sends no actual
-request, and the resource caller receives bytes only after the access check. Separate tests cover
-negotiated H2, cancellation during preflight, and credentials that control the real cookie jar's
-reads and writes.
+request. HTTP/1 and H2 reject a disallowed response at the head, including when the origin
+leaves its body unfinished. A successful preflight also completes from its head. Separate tests
+cover negotiated H2, cancellation during preflight and credentials that control cookie reads and
+writes.
 
 `NavigationService::fetch_document_resource` identifies the initiator by committed frame and
 loader. It derives the top-level cookie partition and SameSite decision from that document and
@@ -513,12 +514,19 @@ page cancels a pending resource and releases its socket. A cross-origin `NoCors`
 opaque, and `SameOrigin` rejects a cross-origin URL before connecting. Basic and CORS responses
 expose the permitted ordered fields and never expose cookie-setting fields. The service uses
 default cookie settings. Loading profile content settings, renderer integration and preflight
-caching remain open.
+cache invalidation from debugger controls remain open.
+
+The browser worker reuses successful preflights within the same top-level site, initiator and
+canonical request URL. The trace checks repeated requests, a change to included credentials, and
+immediate expiry with max-age zero. Cache tests use an explicit monotonic clock. On overflow,
+Manganese evicts the oldest ten insertions. Chromium chooses ten adjacent entries at random.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test resource_fetch
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document document_resource -- --include-ignored
+python3 -B oracle/harness/devtools-endpoint/document_cors_frozen.py \
+  /absolute/path/to/browser/chrome .work/tmp --preflight-cache
 ```
 
 ### Resource redirects

@@ -136,3 +136,37 @@ fn a_resource_caller_cannot_replace_the_browser_origin() {
     relay.stop_and_join();
     assert!(!relay.observations().handshake.load(std::sync::atomic::Ordering::Relaxed));
 }
+
+#[test]
+fn cors_rejects_a_response_before_waiting_for_its_body() {
+    let mut relay = spawn_relay(RelayMode::Replay {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n".to_vec(),
+        hold_open: true,
+    });
+    let headers = HeaderMap::new();
+    let request = CorsRequest { document_url: "http://forms.test/", url: "http://frame.test/resource", method: Method::GET,
+        headers: &headers, body: Vec::new(), credentials: CredentialsMode::Omit, cookies: None };
+    let outcome = smol::block_on(fetch_cors_resource(relay.address(), Arc::clone(relay.counter()), &fixture_tls(), request,
+        Deadline::after(Duration::from_secs(2)).unwrap()));
+    assert!(matches!(outcome, Err(CorsResourceError::Access(CorsError::MissingOrigin))), "{outcome:?}");
+    assert_eq!(relay.counter().active(), 0);
+    relay.stop_and_join();
+}
+
+#[test]
+fn cors_rejects_an_http2_response_with_an_unfinished_stream() {
+    let (request_seen, _seen) = smol::channel::bounded(1);
+    let (observed, _closed) = smol::channel::bounded(1);
+    let (_release, release) = std::sync::mpsc::sync_channel(1);
+    let mut origin = HttpsOrigin::new(OriginScript::H2Stall { body: b"partial".to_vec(), request_seen, release, observed });
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let headers = HeaderMap::new();
+    let request = CorsRequest { document_url: "https://initiator.test/", url: HTTPS_URL, method: Method::GET,
+        headers: &headers, body: Vec::new(), credentials: CredentialsMode::Omit, cookies: None };
+    let outcome = smol::block_on(fetch_cors_resource(relay.address(), Arc::clone(relay.counter()), &fixture_tls(), request,
+        Deadline::after(Duration::from_secs(2)).unwrap()));
+    assert!(matches!(outcome, Err(CorsResourceError::Access(CorsError::MissingOrigin))), "{outcome:?}");
+    assert_eq!(relay.counter().active(), 0);
+    relay.stop_and_join();
+}

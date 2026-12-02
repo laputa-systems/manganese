@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cookies::{CookieJar, ResourceCookieContext};
 use http::{HeaderMap, Method};
@@ -12,6 +13,25 @@ use tls_client::BrowserTls;
 use url::Url;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+
+pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])]) -> HeadAction + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) enum HeadAction { Read, Finish, Reject }
+
+pub(crate) struct BrowserPreflights {
+    cache: RefCell<cors::PreflightCache<String>>,
+    epoch: Instant,
+}
+
+impl BrowserPreflights {
+    pub(crate) fn new() -> Self { Self { cache: RefCell::new(cors::PreflightCache::new()), epoch: Instant::now() } }
+}
+
+pub(crate) struct PreflightPartition<'a> {
+    pub(crate) browser: &'a BrowserPreflights,
+    pub(crate) site: &'a String,
+}
 
 /// A browser-owned resource request before redirect handling.
 pub struct CorsRequest<'a> {
@@ -134,7 +154,7 @@ pub async fn fetch_cors_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, deadline: Deadline,
 ) -> Result<CorsResponse, CorsResourceError> {
     let policy = ResourceHopPolicy { mode: ResourceMode::Cors, origin: HopOrigin::Unchanged,
-        referrer: request.document_url, referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN };
+        referrer: request.document_url, referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, preflights: None };
     let cancel = async {
         Err(cancelled(deadline).await)
     };
@@ -162,6 +182,7 @@ pub(crate) struct ResourceHopPolicy<'a> {
     pub(crate) origin: HopOrigin,
     pub(crate) referrer: &'a str,
     pub(crate) referrer_policy: u8,
+    pub(crate) preflights: Option<PreflightPartition<'a>>,
 }
 
 pub(crate) struct ResourceHop {
@@ -226,14 +247,26 @@ impl ResourceTransport<'_> {
             upload, caller_headers, referrer: (!referrer.is_empty()).then(|| referrer.clone()),
             user_agent: devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes().to_vec(), accept_language: b"en-US,en;q=0.9".to_vec(), cookie_line: Vec::new(),
         };
-        if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty()) {
+        let preflight_request = PreflightRequest {
+            method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
+        };
+        if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty())
+            && !policy.preflights.as_ref().is_some_and(|partition| partition.browser.cache.borrow_mut().allows(
+                &origin, url, partition.site, request.credentials, preflight_request, partition.browser.epoch.elapsed(),
+            )) {
             let mut preflight = vec![origin_header.clone(), (b"Accept".to_vec(), b"*/*".to_vec()),
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
-            let response = self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None)).await?;
-            cors::check_preflight(&origin, request.credentials, PreflightRequest {
-                method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
-            }, response.status as u16, &access_headers(&response, AccessCheck::Preflight)?).map_err(CorsResourceError::Preflight)?;
+            self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), HeadAction::Finish, |status, headers| {
+                let headers = access_headers(headers, AccessCheck::Preflight)?;
+                let checked = if let Some(partition) = &policy.preflights {
+                    partition.browser.cache.borrow_mut().insert(&origin, url, partition.site.clone(), request.credentials,
+                        preflight_request, status as u16, &headers, partition.browser.epoch.elapsed())
+                } else {
+                    cors::check_preflight(&origin, request.credentials, preflight_request, status as u16, &headers)
+                };
+                checked.map_err(CorsResourceError::Preflight)
+            }).await?;
         }
 
         let mut headers: Vec<_> = combined.into_iter().map(|(name, value)| (name.as_bytes().to_vec(), value)).collect();
@@ -249,17 +282,20 @@ impl ResourceTransport<'_> {
         if let Some(access) = cookies {
             actual.cookie_line = access.jar.borrow_mut().resource_header(url, &access.context).into_bytes();
         }
-        let response = self.hop(url, actual).await?;
-        if let Some(access) = cookies {
-            for (name, field) in &response.headers {
-                if name.eq_ignore_ascii_case(b"set-cookie") && let Ok(line) = std::str::from_utf8(field) {
-                    access.jar.borrow_mut().set_from_resource(url, line, &access.context);
+        let response = self.hop(url, actual, HeadAction::Read, |_, headers| {
+            if let Some(access) = cookies {
+                let mut jar = access.jar.borrow_mut();
+                for (name, field) in headers {
+                    if name.eq_ignore_ascii_case(b"set-cookie") && let Ok(line) = std::str::from_utf8(field) {
+                        jar.set_from_resource(url, line, &access.context);
+                    }
                 }
             }
-        }
-        if cross_origin && mode == ResourceMode::Cors {
-            cors::check_response(&origin, request.credentials, &access_headers(&response, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
-        }
+            if cross_origin && mode == ResourceMode::Cors {
+                cors::check_response(&origin, request.credentials, &access_headers(headers, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
+            }
+            Ok(())
+        }).await?;
         let redirect = redirect_head(&response)?;
         let response = if cross_origin && mode == ResourceMode::NoCors {
             ResourceResponse::Opaque
@@ -273,14 +309,24 @@ impl ResourceTransport<'_> {
         Ok(ResourceHop { response, redirect, sent_referrer: referrer })
     }
 
-    async fn hop(&self, url: &str, info: RequestInfo) -> Result<NetworkResponse, CorsResourceError> {
+    async fn hop(&self, url: &str, info: RequestInfo, accepted: HeadAction,
+        check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<(), CorsResourceError>,
+    ) -> Result<NetworkResponse, CorsResourceError> {
         let counter = Arc::clone(&self.counter);
+        let rejection = RefCell::new(None);
+        let gate = |status, headers: &[(&[u8], &[u8])]| match check_head(status, headers) {
+            Ok(()) => accepted,
+            Err(error) => { *rejection.borrow_mut() = Some(error); HeadAction::Reject }
+        };
         let result = match info.url.scheme() {
             Scheme::Http => crate::http_request_through(self.relay, counter, url, info, None, None, &NetLog::disabled(),
-                &Cdp::disabled(), crate::content_decoding::BodyMode::Document).await,
-            Scheme::Https => crate::https::https_resource(self.relay, counter, url, &info, self.tls).await,
+                &Cdp::disabled(), crate::content_decoding::BodyMode::Document, Some(&gate)).await,
+            Scheme::Https => crate::https::https_resource(self.relay, counter, url, &info, self.tls, &gate).await,
         };
-        result.map_err(CorsResourceError::Network)
+        match rejection.into_inner() {
+            Some(error) => Err(error),
+            None => result.map_err(CorsResourceError::Network),
+        }
     }
 }
 
@@ -307,15 +353,19 @@ enum AccessCheck {
     Actual,
 }
 
-fn access_headers(response: &NetworkResponse, check: AccessCheck) -> Result<Vec<(&str, &str)>, CorsResourceError> {
-    response.headers.iter().filter(|(name, _)| {
+fn access_headers<'a>(headers: &[(&'a [u8], &'a [u8])], check: AccessCheck) -> Result<Vec<(&'a str, &'a str)>, CorsResourceError> {
+    headers.iter().filter(|(name, _)| {
         name.eq_ignore_ascii_case(b"Access-Control-Allow-Origin") || name.eq_ignore_ascii_case(b"Access-Control-Allow-Credentials")
             || (matches!(check, AccessCheck::Preflight) && (name.eq_ignore_ascii_case(b"Access-Control-Allow-Methods")
-                || name.eq_ignore_ascii_case(b"Access-Control-Allow-Headers")))
+                || name.eq_ignore_ascii_case(b"Access-Control-Allow-Headers") || name.eq_ignore_ascii_case(b"Access-Control-Max-Age")))
     })
         .map(|(name, value)| {
             let name = std::str::from_utf8(name).map_err(|_| CorsResourceError::InvalidResponseFields)?;
-            let value = std::str::from_utf8(value).map_err(|_| CorsResourceError::InvalidResponseFields)?;
+            let value = match std::str::from_utf8(value) {
+                Ok(value) => value,
+                Err(_) if name.eq_ignore_ascii_case("Access-Control-Max-Age") => "",
+                Err(_) => return Err(CorsResourceError::InvalidResponseFields),
+            };
             Ok((name, value))
         }).collect()
 }
