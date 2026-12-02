@@ -664,3 +664,42 @@ fn undo_range_resumes_after_partial_deletion_and_crosses_batch_limit() {
     assert!(db.get(&hex("00000000320200007fffffffffffffff")).expect("read").is_none());
     db.close().expect("close");
 }
+
+#[test]
+fn undo_validation_rejects_a_late_bad_task_before_replay() {
+    let path = scratch("undo-late-corrupt");
+    let mut entries = hydrogen_entries();
+    entries.push((hex("00000000320100"), hex("0a0b12090a0768616e646f6666")));
+    entries.push((hex("00000000320200007ffffffffffffffe"), hex("0a0a0a050001000004120109")));
+    entries.push((hex("00000000320200007fffffffffffffff"), hex("2200")));
+    write_entries(&path, &entries);
+    assert!(matches!(BackingStore::open(&path, ORIGIN), Err(StoreError::Corrupt(crate::Corruption::ScopeUndo))));
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("open raw database");
+    assert_eq!(db.get(&hex("0001000004")).expect("read").map(|value| value.to_vec()), Some(vec![1]));
+    assert!(db.get(&hex("00000000320200007ffffffffffffffe")).expect("read").is_some());
+    db.close().expect("close");
+}
+
+#[test]
+fn undo_range_accepts_a_key_larger_than_the_batch_budget() {
+    let path = scratch("undo-range-large-key");
+    let mut entries = hydrogen_entries();
+    let begin = coding::object_store_data_key(1, 90, &coding::min_encoded_key());
+    let end = coding::object_store_data_key(1, 90, &coding::max_encoded_key());
+    let large = coding::object_store_data_key(1, 90, &Key::String("x".repeat(524_289)).encode());
+    assert!(large.len() > 1 << 20);
+    entries.push((large.clone(), vec![1]));
+    entries.push((hex("00000000320100"), hex("0a0b12090a0768616e646f6666")));
+    let mut range = vec![0x0a, begin.len() as u8];
+    range.extend(&begin);
+    range.extend([0x12, end.len() as u8]);
+    range.extend(&end);
+    let mut task = vec![0x1a, range.len() as u8];
+    task.extend(range);
+    entries.push((hex("00000000320200007fffffffffffffff"), task));
+    write_entries(&path, &entries);
+    BackingStore::open(&path, ORIGIN).expect("the large key is removed").close().expect("close");
+    let mut db = leveldb::open_db(&path, &leveldb_options()).expect("open raw database");
+    assert!(db.get(&large).expect("read").is_none());
+    db.close().expect("close");
+}

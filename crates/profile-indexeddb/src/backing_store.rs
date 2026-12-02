@@ -104,7 +104,6 @@ pub enum StoreError {
     FutureDataFormat(DataFormatVersion),
     UnsupportedScopesVersion(i64),
     UncommittedScope(i64),
-    ScopeUndoKeyTooLarge(usize),
     Corrupt(Corruption),
     Key(KeyError),
     Value(ValueError),
@@ -125,7 +124,6 @@ impl fmt::Display for StoreError {
             StoreError::FutureDataFormat(version) => write!(formatter, "the data format {version:?} is newer than this store writes"),
             StoreError::UnsupportedScopesVersion(version) => write!(formatter, "scopes metadata version {version} is not supported"),
             StoreError::UncommittedScope(scope) => write!(formatter, "scope {scope} did not commit and must be reverted first"),
-            StoreError::ScopeUndoKeyTooLarge(size) => write!(formatter, "undo range key is too large: {size} bytes"),
             StoreError::Corrupt(what) => write!(formatter, "corrupt {what:?}"),
             StoreError::Key(error) => write!(formatter, "stored key: {error}"),
             StoreError::Value(error) => write!(formatter, "value: {error}"),
@@ -346,28 +344,35 @@ impl BackingStore {
         let task_prefix = scopes::tasks_prefix(scope);
         let mut cleanup_prefix = task_prefix.clone();
         cleanup_prefix.push(1);
-        for (key, _) in self.scan_prefix(&task_prefix)? {
-            if !scopes::valid_task_key(&key, &prefix) && !scopes::valid_task_key(&key, &cleanup_prefix) {
-                return Err(StoreError::Corrupt(Corruption::ScopeUndo));
-            }
-        }
-        let mut undo = Vec::new();
-        for (key, value) in self.scan_prefix(&prefix)? {
-            if !scopes::valid_task_key(&key, &prefix) {
-                return Err(StoreError::Corrupt(Corruption::ScopeUndo));
-            }
-            let task = scopes::decode_undo(&value).ok_or(StoreError::Corrupt(Corruption::ScopeUndo))?;
-            if let scopes::UndoTask::DeleteRange(begin, end) = &task {
-                let scope_key = coding::scopes_prefix();
-                if comparator::compare_keys(begin, end) != Ordering::Less
-                    || (comparator::compare_keys(begin, &scope_key) != Ordering::Greater
-                        && comparator::compare_keys(&scope_key, end) == Ordering::Less) {
-                    return Err(StoreError::Corrupt(Corruption::ScopeUndo));
+        let mut iter = self.db.new_iter_with_options(read_options()).map_err(StoreError::Engine)?;
+        iter.seek(&task_prefix);
+        while iter.valid() {
+            let (key, value) = iter.current().expect("a valid iterator has an entry");
+            if !key.starts_with(&task_prefix) { break; }
+            if scopes::valid_task_key(&key, &prefix) {
+                let task = scopes::decode_undo(&value).ok_or(StoreError::Corrupt(Corruption::ScopeUndo))?;
+                if let scopes::UndoTask::DeleteRange(begin, end) = &task {
+                    let scope_key = coding::scopes_prefix();
+                    if comparator::compare_keys(begin, end) != Ordering::Less
+                        || (comparator::compare_keys(begin, &scope_key) != Ordering::Greater
+                            && comparator::compare_keys(&scope_key, end) == Ordering::Less) {
+                        return Err(StoreError::Corrupt(Corruption::ScopeUndo));
+                    }
                 }
+            } else if !scopes::valid_task_key(&key, &cleanup_prefix) {
+                return Err(StoreError::Corrupt(Corruption::ScopeUndo));
             }
-            undo.push((key, task));
+            iter.advance();
         }
-        for (key, task) in undo {
+        iter.status().map_err(StoreError::Engine)?;
+        drop(iter);
+
+        let mut iter = self.db.new_iter_with_options(read_options()).map_err(StoreError::Engine)?;
+        iter.seek(&prefix);
+        while iter.valid() {
+            let (key, value) = iter.current().expect("a valid iterator has an entry");
+            if !key.starts_with(&prefix) { break; }
+            let task = scopes::decode_undo(&value).ok_or(StoreError::Corrupt(Corruption::ScopeUndo))?;
             let mut batch = WriteBatch::default();
             match task {
                 scopes::UndoTask::Put(key, value) => batch.put(&key, &value),
@@ -376,16 +381,25 @@ impl BackingStore {
             }
             batch.delete(&key);
             self.db.write(batch, true).map_err(StoreError::Engine)?;
+            iter.advance();
         }
+        iter.status().map_err(StoreError::Engine)?;
+        drop(iter);
+        self.delete_scope_tasks(&task_prefix)?;
         let mut batch = WriteBatch::default();
-        for (key, _) in self.scan_prefix(&scopes::tasks_prefix(scope))? {
-            batch.delete(&key);
-        }
         batch.delete(metadata_key);
         self.db.write(batch, true).map_err(StoreError::Engine)
     }
 
     fn delete_undo_range(&mut self, begin: &[u8], end: &[u8]) -> Result<(), StoreError> {
+        self.delete_scope_keys(begin, |key| comparator::compare_keys(key, end) == Ordering::Less)
+    }
+
+    fn delete_scope_tasks(&mut self, prefix: &[u8]) -> Result<(), StoreError> {
+        self.delete_scope_keys(prefix, |key| key.starts_with(prefix))
+    }
+
+    fn delete_scope_keys(&mut self, begin: &[u8], includes: impl Fn(&[u8]) -> bool) -> Result<(), StoreError> {
         loop {
             let mut iter = self.db.new_iter_with_options(read_options()).map_err(StoreError::Engine)?;
             iter.seek(begin);
@@ -394,11 +408,8 @@ impl BackingStore {
             let mut bytes = 0;
             while iter.valid() {
                 let (key, _) = iter.current().expect("a valid iterator has an entry");
-                if comparator::compare_keys(&key, end) != Ordering::Less { break; }
-                if key.len() > MAX_UNDO_BATCH_KEY_BYTES {
-                    return Err(StoreError::ScopeUndoKeyTooLarge(key.len()));
-                }
-                if count == MAX_UNDO_BATCH_KEYS || bytes + key.len() > MAX_UNDO_BATCH_KEY_BYTES { break; }
+                if !includes(&key) { break; }
+                if count > 0 && (count == MAX_UNDO_BATCH_KEYS || key.len() > MAX_UNDO_BATCH_KEY_BYTES.saturating_sub(bytes)) { break; }
                 batch.delete(&key);
                 count += 1;
                 bytes += key.len();
