@@ -78,11 +78,8 @@ fn range_validator(protocol: &str, fields: &[(&[u8], &[u8])]) -> Option<Vec<u8>>
 }
 
 fn resumed_size(fields: &[(&[u8], &[u8])], written: u64, previous: Option<u64>) -> Option<u64> {
-    let value = std::str::from_utf8(field(fields, b"content-range")?).ok()?;
-    let (span, size) = value.strip_prefix("bytes ")?.split_once('/')?;
-    let (start, end) = span.split_once('-')?;
-    let size = size.parse::<u64>().ok()?;
-    if start.parse::<u64>().ok()? != written || end.parse::<u64>().ok()?.checked_add(1)? != size { return None; }
+    let http_cache::cache::ContentRange { bytes, total: size } = http_cache::cache::ContentRange::parse(field(fields, b"content-range")?)?;
+    if bytes.start != written || bytes.end != size { return None; }
     if written >= size || previous.is_some_and(|old| old != size) { return None; }
     if length(fields).is_some_and(|count| count != size - written) { return None; }
     Some(size)

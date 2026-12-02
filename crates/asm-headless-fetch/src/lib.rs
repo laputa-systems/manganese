@@ -716,6 +716,7 @@ struct DocumentHeaders {
     cache: Option<Rc<document_cache::DocumentCache>>,
     cache_load: CacheLoad,
     cookie_line: Vec<u8>,
+    extra_headers: Vec<(Vec<u8>, Vec<u8>)>,
     referrer: Option<String>,
     authorization: Option<String>,
 }
@@ -726,6 +727,7 @@ impl DocumentHeaders {
         request.cache_load = self.cache_load;
         request.cookie_line = std::mem::take(&mut self.cookie_line);
         request.referrer = self.referrer.take();
+        request.caller_headers.append(&mut self.extra_headers);
         if let Some(authorization) = self.authorization.take() {
             request.caller_headers.push((b"Authorization".to_vec(), authorization.into_bytes()));
         }
@@ -813,7 +815,7 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, DocumentHeaders { download: None, cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new(), referrer: None, authorization: None }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
+    http_navigate(relay, counter, url, DocumentHeaders { download: None, cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new(), extra_headers: Vec::new(), referrer: None, authorization: None }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
 }
 
 async fn http_navigate(
@@ -854,6 +856,24 @@ async fn http_request_through(
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
+            crate::document_cache::Lookup::Repair(repair) => {
+                let result = repair.deliver(&info, cdp, |info| {
+                    let (egress, retained, spawn) = (&egress, &retained, &spawn);
+                    async move {
+                        let request = PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
+                        let private = Cdp::disabled();
+                        let response = fetch_prepared_events(egress, retained, relay, &request, log, &private, spawn, None, mode, None).await
+                            .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))?;
+                        Ok(crate::document_cache::RangeReply { response, transferred: private.transport_length().unwrap_or(0) })
+                    }
+                }).await?;
+                if let Some(response) = result {
+                    tasks.borrow_mut().clear();
+                    retained.release();
+                    return Ok(response);
+                }
+                None
+            }
         };
         if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.preserve_encoded_body(); }
         let fetch = async {

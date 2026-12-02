@@ -730,6 +730,28 @@ impl ByteRange {
     }
 }
 
+/// A satisfied `Content-Range` with a known entity length.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ContentRange {
+    /// The half-open interval carried by the response.
+    pub bytes: std::ops::Range<u64>,
+    /// Length of the complete response body.
+    pub total: u64,
+}
+
+impl ContentRange {
+    /// Parses a single satisfied byte range. Invalid offsets and unknown lengths fail.
+    pub fn parse(value: &[u8]) -> Option<Self> {
+        let value = std::str::from_utf8(value).ok()?.trim();
+        let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+        let (first, last) = span.split_once('-')?;
+        let first = first.parse::<u64>().ok()?;
+        let last = last.parse::<u64>().ok()?;
+        let total = total.parse::<u64>().ok()?;
+        (first <= last && last < total).then(|| Self { bytes: first..last + 1, total })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Cached {
     headers: HttpResponseHeaders,
@@ -792,7 +814,8 @@ impl Cached {
 
     fn has_vary(&self) -> bool { self.headers.enumerate_header(b"vary").next().is_some() }
 
-    fn matches_vary<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> bool {
+    /// Whether the request selects the representation stored with this response.
+    pub fn matches_vary<'a>(&self, field: impl Fn(&[u8]) -> Option<&'a [u8]>) -> bool {
         match &self.vary {
             None => true,
             Some(Vary::Star) => false,

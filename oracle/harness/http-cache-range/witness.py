@@ -18,11 +18,14 @@ ENTITY = ''.join(chr(33 + ((index * 37 + index // 251) % 90)) for index in range
 ETAG = '"sparse-entity"'
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Ctrl-C closes the browser and exits by SIGINT.')
     parser.add_argument('root', type=Path, help='fresh scratch directory for the profile and cache')
-    parser.add_argument('--frozen-browser', type=Path, required=True, help='extracted Hydrogen chrome executable')
+    parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
+    parser.add_argument('--mixed', action='store_true', help='substitute the candidate for the middle browser')
     args = parser.parse_args()
+    if args.mixed and args.frozen_browser is None:
+        parser.error('--mixed requires --frozen-browser')
     root = args.root.resolve(strict=True)
     profile, disk = root / 'profile', root / 'disk'
     fixture.LOG = root / 'relays.jsonl'
@@ -104,7 +107,7 @@ def main():
         ):
             raise ValueError(f'unexpected response headers: {normalized}')
 
-    def inspect_sparse(snapshot: Path, end: int):
+    def inspect_sparse(snapshot: Path, end: int, *, hydrogen: bool) -> None:
         paths = list(snapshot.rglob('*_s'))
         if len(paths) != 1:
             raise ValueError(f'expected one sparse stream, got {paths}')
@@ -131,7 +134,8 @@ def main():
         metadata = paths[0].with_name(paths[0].name[:-2] + '_0').read_bytes()
         position = metadata.index(b'HTTP/1.1 206 Partial Content') - 40
         flags, extra = struct.unpack_from('<II', metadata, position + 4)
-        if (flags, extra) != (0x80040003, 6):
+        expected_flags = (0x80040003, 6) if hydrogen else (0x80000003, 4)
+        if (flags, extra) != expected_flags:
             raise ValueError(f'unexpected response flags {flags:#x}, {extra:#x}')
         (snapshot / 'sparse-layout.json').write_text(json.dumps({'flags': flags, 'extra': extra, 'blocks': blocks}, indent=2))
 
@@ -174,17 +178,20 @@ def main():
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             navigate(client, 'bytes=0-65535', ENTITY[:65536], False, first)
         shutil.copytree(disk, root / 'first-disk')
-        inspect_sparse(root / 'first-disk', 65536)
-        with browser_session(args.frozen_browser, profile, disk, relay) as client:
+        inspect_sparse(root / 'first-disk', 65536, hydrogen=args.frozen_browser is not None)
+        middle = None if args.mixed else args.frozen_browser
+        with browser_session(middle, profile, disk, relay) as client:
             navigate(client, 'bytes=0-65535', ENTITY[:65536], True, first)
             navigate(client, 'bytes=131072-196607', ENTITY[131072:196608], False, disjoint)
             navigate(client, 'bytes=32768-163839', ENTITY[32768:163840], True, overlap)
         shutil.copytree(disk, root / 'overlap-disk')
-        inspect_sparse(root / 'overlap-disk', 196608)
+        inspect_sparse(root / 'overlap-disk', 196608, hydrogen=middle is not None)
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
             navigate(client, None, ENTITY, False, complete)
             probe(client, True)
             probe(client, False)
+        with browser_session(middle, profile, disk, relay) as client:
+            navigate(client, None, ENTITY, True, complete)
 
 
 if __name__ == '__main__':

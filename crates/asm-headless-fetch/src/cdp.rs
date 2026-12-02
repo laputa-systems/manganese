@@ -52,8 +52,14 @@ struct NavigationEvents {
     detached: Cell<bool>,
     flight: std::rc::Rc<crate::document_cache::Flight>,
     validation: RefCell<Validation>,
+    partial_head: RefCell<Option<PartialHead>>,
     failure_deferred: Cell<bool>,
     deferred_failure: RefCell<Option<(String, bool)>>,
+}
+
+pub(crate) struct PartialHead {
+    pub(crate) protocol: String,
+    pub(crate) status_text: String,
 }
 
 impl std::fmt::Debug for NavigationEvents {
@@ -202,7 +208,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
+        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), partial_head: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
     }
 
     pub(crate) fn with_transport_head(transport_head: smol::channel::Sender<TransportHead>) -> Self {
@@ -257,6 +263,8 @@ impl Cdp {
             _ => None,
         }
     }
+
+    pub(crate) fn take_partial_head(&self) -> Option<PartialHead> { self.navigation.as_ref()?.partial_head.take() }
 
     pub(crate) fn cache_flight(&self) -> &std::rc::Rc<crate::document_cache::Flight> {
         &self.navigation.as_ref().expect("the shared cache belongs to a navigation").flight
@@ -509,6 +517,9 @@ impl Cdp {
         } else { None };
         let mut redirect = None;
         if let Some(navigation) = &self.navigation {
+            if status == 206 && !from_disk_cache {
+                navigation.partial_head.replace(Some(PartialHead { protocol: protocol.to_owned(), status_text: status_text.to_owned() }));
+            }
             let state = self.state.borrow();
             let request = state.request.as_ref().expect("a response follows its request");
             let timestamp = timestamp();
@@ -600,7 +611,7 @@ impl Cdp {
     }
 
     pub(crate) fn body_finished(&self, encoded_length: usize, fields: &[(&[u8], &[u8])], body: &[u8]) {
-        if self.transport_head.is_some() { self.transport_length.set(Some(encoded_length)); }
+        self.transport_length.set(Some(encoded_length));
         if let Some(capture) = &self.document_capture && self.navigation.as_ref().is_some_and(|navigation| !navigation.terminal.get()) {
             let navigation = self.navigation.as_ref().expect("an observed document has navigation state");
             match &*navigation.validation.borrow() {

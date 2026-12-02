@@ -400,12 +400,20 @@ and fetches the tail with `If-Range`. The witness checks five origin requests, t
 exact response bodies and sparse record offsets, checksums, and bytes. The Rust
 Simple Cache codec reads the version-9 sparse file in logical offset order and
 accepts the pinned 206 metadata. It publishes stream zero last on replacement.
-The live range request path remains open.
+Both live transports match this origin sequence and serve the exact reconstructed
+body. The mixed run starts with a Hydrogen entry, reads and extends it in Manganese,
+and completes it in Hydrogen after another restart. DevTools sends the Range header
+before or after `Network.enable` and clears it through `Network.disable`. The live
+sparse path covers complete unencoded HTTP intervals with a strong ETag. HTTPS,
+encoded intervals and recovery of truncated responses remain open.
 [Chromium sparse file format](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_entry_format.h)
 
 ```sh
 scratch=$(mktemp -d "$PWD/.work/tmp/http-cache-range-XXXXXX")
 python3 -B oracle/harness/http-cache-range/witness.py "$scratch" --frozen-browser "$BROWSER/chrome"
+MANGANESE_FROZEN_BROWSER="$BROWSER/chrome" \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session disk_cache_reopens_sparse_ranges_in_both_transports
 ```
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.

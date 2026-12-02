@@ -88,6 +88,7 @@ impl PageNetwork {
         let auth_url = url::Url::parse(url).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
         if let Some(url) = auth_url { cdp.bind_credentials(url, &self.credentials); }
         let referrer = headers.referrer.clone();
+        let extra_headers = headers.extra_headers.clone();
         let cache_load = headers.cache_load;
         let result = self.transport_request(url, headers, log, cdp).await;
         let Some(authorization) = cdp.take_auth_retry() else { return result; };
@@ -95,7 +96,7 @@ impl PageNetwork {
         self.save_cookies(url, original.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
             .map(|(_, value)| value.as_slice()));
         let retry = crate::DocumentHeaders { download: None, cache: None, cache_load, referrer, authorization: Some(authorization),
-            cookie_line: self.cookies.borrow_mut().navigation_header(url).into_bytes() };
+            cookie_line: self.cookies.borrow_mut().navigation_header(url).into_bytes(), extra_headers };
         self.transport_request(url, retry, log, cdp).await
     }
 
@@ -130,6 +131,16 @@ impl PageNetwork {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
+            crate::document_cache::Lookup::Repair(repair) => {
+                let result = repair.deliver(&expected, cdp, |request| async {
+                    let parameters = RequestParameters::Document { fields: RequestFields::from_info(request),
+                        transfer: DocumentTransfer::Navigation, intercept_head: false, capture_encoded: false };
+                    let reply = process.request(url, parameters, |_| Ok(HeadAction::Read)).await.map_err(FetchError::NetworkRole)?;
+                    Ok(crate::document_cache::RangeReply { response: reply.response, transferred: reply.encoded_length })
+                }).await?;
+                if let Some(response) = result { return Ok(response); }
+                None
+            }
         };
         let capture_encoded = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
         let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, intercept_head, capture_encoded };
@@ -179,7 +190,7 @@ impl PageNetwork {
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
 const MAX_ACTIVE_RESOURCES: usize = 32;
 const MAX_RESOURCE_REDIRECTS: usize = 20;
-const MAX_DOCUMENT_REQUESTS: usize = 20;
+pub(crate) const MAX_DOCUMENT_REQUESTS: usize = 20;
 const MAX_DOWNLOAD_RETRIES: usize = 5;
 const HTTPS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -718,6 +729,7 @@ async fn navigate(
         CachePolicy::Bypass => http1::request::CacheLoad::BypassCache,
     };
     let target_closed = command.target_lifetime();
+    let extra_headers = command.extra_headers().to_vec();
     let mut url = command.url().to_owned();
     let mut referrer = command.referrer().and_then(|input| {
         let url = fetch::referrer::set_referrer(&input.url);
@@ -769,7 +781,7 @@ async fn navigate(
             *source = fetch::referrer::compute(*policy, source, &url);
         }
         let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load,
-            cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(),
+            cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(), extra_headers: extra_headers.clone(),
             referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())), authorization: None };
         let (mut cdp, head_rx) = watch_navigation(&network.publisher, &frame_id, &loader_id);
         cdp.capture_document(capture.clone());
@@ -895,7 +907,7 @@ async fn navigate(
             if attempt == MAX_DOWNLOAD_RETRIES { break; }
             let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
                 download: Some(recovery), cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(),
-                referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())), authorization: None };
+                referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())), authorization: None, extra_headers: Vec::new() };
             let mut cdp = Cdp::disabled();
             cdp.receive_downloads(Rc::clone(&download));
             result = smol::future::or(async { download_cancel.wait_canceled().await; Err(FetchError::Cancelled) },

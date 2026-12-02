@@ -1677,6 +1677,7 @@ async fn https_request_through(
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
+            crate::document_cache::Lookup::Repair(_) => unreachable!("sparse disk entries are plain HTTP"),
         };
         if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.preserve_encoded_body(); }
         let fetch = async {
