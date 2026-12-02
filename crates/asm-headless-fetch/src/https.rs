@@ -1507,11 +1507,12 @@ pub async fn https_request_cancellable(
 pub(crate) async fn https_navigation(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     tls: &BrowserTls, sessions: &DocumentSessions, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp,
+    head_gate: &crate::resource_fetch::ResponseHeadGate<'_>,
 ) -> HttpsResponseFetch {
     if !canonical_https_target(url) {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     }
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(headers, sessions), None).await
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Document(headers, sessions, head_gate), None).await
 }
 
 pub(crate) async fn https_resource(
@@ -1525,7 +1526,7 @@ pub(crate) async fn https_resource(
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
-    Document(crate::DocumentHeaders, &'a DocumentSessions),
+    Document(crate::DocumentHeaders, &'a DocumentSessions, &'a crate::resource_fetch::ResponseHeadGate<'a>),
     Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a> },
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
@@ -1553,13 +1554,14 @@ async fn https_request_through(
     let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let (mut info, head_gate) = match &kind {
         HttpsRequest::Resource { info, head_gate } => ((*info).clone(), Some(*head_gate)),
+        HttpsRequest::Document(_, _, head_gate) => (crate::navigation_request_info(url), Some(*head_gate)),
         _ => (crate::navigation_request_info(url), None),
     };
     let cache = match &kind {
-        HttpsRequest::Document(headers, _) => headers.cache.clone(),
+        HttpsRequest::Document(headers, ..) => headers.cache.clone(),
         _ => None,
     };
-    let sessions = if let HttpsRequest::Document(headers, sessions) = &mut kind {
+    let sessions = if let HttpsRequest::Document(headers, sessions, _) = &mut kind {
         headers.apply(&mut info);
         Some(*sessions)
     } else { None };

@@ -180,6 +180,26 @@ fn navigation_referrers_use_the_frozen_wire_policy() {
 }
 
 #[test]
+fn hsts_navigation_reports_the_frozen_internal_redirect() {
+    let seed = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nStrict-Transport-Security: max-age=120\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let answer = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(), closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![seed, answer]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_hsts.py");
+    let output = Command::new("python3").arg("-B").arg(script).arg("--candidate").arg(format!("http://{}", service.endpoint().local_addr()))
+        .output().expect("the HSTS CDP probe runs");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(*relay.observations().connect_target.lock().unwrap(), "verified.https.test:443");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("document-downloads-{}", std::process::id()));

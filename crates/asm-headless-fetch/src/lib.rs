@@ -706,6 +706,12 @@ struct DocumentHeaders {
     referrer: Option<String>,
 }
 
+fn observe_transport_security(state: &RefCell<net_policy::hsts::HstsState>, url: &str, headers: &[(&[u8], &[u8])]) {
+    let Some((_, value)) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"strict-transport-security")) else { return; };
+    let (Ok(url), Ok(value)) = (url::Url::parse(url), std::str::from_utf8(value)) else { return; };
+    state.borrow_mut().observe_authenticated_https(&url, value, std::time::Instant::now());
+}
+
 impl DocumentHeaders {
     fn apply(&mut self, request: &mut RequestInfo) {
         if let Some(download) = &self.download { download.apply(request); }

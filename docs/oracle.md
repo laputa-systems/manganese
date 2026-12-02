@@ -545,6 +545,26 @@ python3 -B oracle/harness/devtools-endpoint/document_resource_redirect.py \
   /absolute/path/to/browser/chrome .work/tmp
 ```
 
+### HTTP Strict Transport Security
+
+The document and resource services share dynamic HSTS rules. They learn the first
+`Strict-Transport-Security` field from an authenticated HTTPS response head and apply the
+rule before request policy, cache lookup and SOCKS. A plaintext response cannot install a
+rule. Tests cover a later HTTPS upgrade, a resource load sharing the document's rule, and
+removal with max-age zero.
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test initial_document hsts
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session hsts_navigation
+python3 -B oracle/harness/devtools-endpoint/document_hsts.py \
+  /absolute/path/to/browser/chrome .work/tmp
+```
+
+The frozen probe uses a preloaded hostname whose connection is refused by the loopback
+SOCKS recorder. Its CDP 307, headers and retained loader match the candidate's dynamically
+learned upgrade. The candidate currently keeps its dynamic state in memory. Profile
+handoff and the frozen static preload list remain open.
+
 ## Bidirectional storage witness: `profile-handoff`
 
 `make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against

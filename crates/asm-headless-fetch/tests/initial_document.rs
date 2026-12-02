@@ -197,6 +197,59 @@ fn document_resource_preflight_reuse_matches_frozen_hydrogen() {
 }
 
 #[test]
+fn authenticated_hsts_upgrades_resources_and_later_navigations() {
+    let tls_response = |headers: &[u8]| {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nCache-Control: no-store\r\nConnection: close\r\n".to_vec();
+        response.extend_from_slice(headers);
+        response.extend_from_slice(b"\r\nsecure");
+        HttpsOrigin::new(OriginScript::Respond { response, closing: Closing::CloseNotify })
+    };
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![
+        tls_response(b"Strict-Transport-Security: max-age=3600\r\n"),
+        tls_response(b""),
+        tls_response(b"Strict-Transport-Security: max-age=0\r\n"),
+        tls_response(b""),
+    ]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, HTTPS_URL);
+    let document = completion(&service, &frame);
+    assert_eq!(document.outcome.unwrap().body, b"secure");
+
+    let resource = resource_request(&frame, &document.loader_id, "http://verified.https.test/resource", ResourceMode::SameOrigin);
+    let result = smol::block_on(service.fetch_document_resource(resource, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+    assert!(matches!(result, ResourceResponse::Readable(response) if response.body == b"secure"));
+    finish(&mut probe, "detach");
+
+    let (mut probe, frame) = page(&service, "http://verified.https.test/upgrade?kept=1");
+    let document = completion(&service, &frame);
+    assert_eq!(document.outcome.unwrap().body, b"secure");
+    assert_eq!(service.endpoint().committed_document(&frame, &document.loader_id).unwrap().url(), "https://verified.https.test/upgrade?kept=1");
+    finish(&mut probe, "detach");
+
+    let (mut probe, frame) = page(&service, "http://verified.https.test/cleared");
+    assert!(completion(&service, &frame).outcome.is_err());
+    assert_eq!(*relay.observations().connect_target.lock().unwrap(), "verified.https.test:80");
+    finish(&mut probe, "detach");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn plaintext_hsts_does_not_change_the_next_connection() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nStrict-Transport-Security: max-age=3600\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nplain";
+    let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    for path in ["learn", "next"] {
+        let (mut probe, frame) = page(&service, &format!("http://forms.test/{path}"));
+        assert_eq!(completion(&service, &frame).outcome.unwrap().body, b"plain");
+        assert_eq!(*relay.observations().connect_target.lock().unwrap(), "forms.test:80");
+        finish(&mut probe, "detach");
+    }
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
 fn profile_adblock_toggle_controls_the_connection_for_a_document() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("document-filters-{}", std::process::id()));
     let profile = root.join("profile");

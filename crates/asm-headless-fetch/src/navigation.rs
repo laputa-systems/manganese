@@ -37,6 +37,7 @@ struct PageNetwork {
     filters: Option<crate::adblock_seed::ProfileFilters>,
     cookie_settings: net_policy::CookieSettings,
     preflights: BrowserPreflights,
+    transport_security: RefCell<net_policy::hsts::HstsState>,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -59,7 +60,11 @@ impl PageNetwork {
         if url.starts_with("http://") {
             http_navigate(self.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
         } else {
-            crate::https::https_navigation(self.relay, counter, url, &self.tls, &self.sessions, headers, log, cdp).await.outcome
+            let head = |_, fields: &[(&[u8], &[u8])]| {
+                crate::observe_transport_security(&self.transport_security, url, fields);
+                crate::resource_fetch::HeadAction::Read
+            };
+            crate::https::https_navigation(self.relay, counter, url, &self.tls, &self.sessions, headers, log, cdp, &head).await.outcome
         }
     }
 
@@ -271,7 +276,8 @@ impl NavigationService {
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
-                downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(), preflights: BrowserPreflights::new() });
+                downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
+                preflights: BrowserPreflights::new(), transport_security: RefCell::default() });
             let _resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
@@ -376,6 +382,8 @@ impl PageNetwork {
         let top_level_site = cookies_site.representative_url().map(|url| url.origin().ascii_serialization());
         let redirect_error = |reason| DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::Redirect(reason)));
         for redirects in 0..=MAX_RESOURCE_REDIRECTS {
+            let upgraded = self.transport_security.borrow_mut().upgrade(&destination, std::time::Instant::now());
+            if let Some(upgraded) = upgraded { destination = upgraded; }
             if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
                 && !decision.exception {
                 if decision.blocked { return Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::BlockedByClient))); }
@@ -398,7 +406,8 @@ impl PageNetwork {
             let fetch = CorsRequest { document_url: document.url(), url: destination.as_str(), method: request.method.clone(), headers: &request.headers,
                 body: request.body.clone(), credentials: request.credentials, cookies };
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
-            let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights };
+            let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
+                transport_security: Some(&self.transport_security) };
             let hop = crate::resource_fetch::fetch_hop(self.relay, Arc::clone(&self.counter), &self.tls, fetch, policy).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else { return Ok(hop.response); };
@@ -538,6 +547,22 @@ async fn navigate(
     let mut redirect_response = None;
     let mut hops = 0;
     let result = loop {
+        let upgraded = url::Url::parse(&url).ok().and_then(|url| network.transport_security.borrow_mut().upgrade(&url, std::time::Instant::now()));
+        if let Some(upgraded) = upgraded {
+            let (cdp, head) = watch_navigation(&network.publisher, &frame_id, &loader_id);
+            cdp.set_redirect_response(redirect_response.take());
+            cdp.navigation_request_will_be_sent("GET", &url, &[], None);
+            let fields = [
+                (b"Cross-Origin-Resource-Policy".as_slice(), b"Cross-Origin".as_slice()),
+                (b"Location".as_slice(), upgraded.as_str().as_bytes()),
+                (b"Non-Authoritative-Reason".as_slice(), b"HSTS".as_slice()),
+            ];
+            cdp.response_received_head(307, "", "http/1.1", false, "Internal Redirect", &fields);
+            let (_, response) = head.try_recv().expect("an HSTS upgrade publishes its head").redirect.expect("an HSTS upgrade has a Location");
+            redirect_response = Some(response);
+            url = upgraded.into();
+            hops += 1;
+        }
         hops += 1;
         download.follow(&url);
         if let Some((source, policy)) = &mut referrer {
@@ -546,10 +571,7 @@ async fn navigate(
         let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load,
             cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(),
             referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())) };
-        let (head_tx, head_rx) = smol::channel::bounded(1);
-        let publisher = network.publisher.clone();
-        let page = Session::Page(frame_id.clone());
-        let mut cdp = Cdp::with_navigation(head_tx, frame_id.clone(), loader_id.clone(), move |event| { publisher.publish(&page, event); });
+        let (mut cdp, head_rx) = watch_navigation(&network.publisher, &frame_id, &loader_id);
         cdp.capture_document(capture.clone());
         cdp.receive_downloads(Rc::clone(&download));
         cdp.set_redirect_response(redirect_response.take());
@@ -653,6 +675,14 @@ async fn navigate(
         });
     }
     let _ = wake.try_send(());
+}
+
+fn watch_navigation(publisher: &EventPublisher, frame_id: &str, loader_id: &str) -> (Cdp, Receiver<crate::cdp::ResponseHead>) {
+    let (head, incoming) = smol::channel::bounded(1);
+    let publisher = publisher.clone();
+    let page = Session::Page(frame_id.to_owned());
+    let cdp = Cdp::with_navigation(head, frame_id.to_owned(), loader_id.to_owned(), move |event| { publisher.publish(&page, event); });
+    (cdp, incoming)
 }
 
 fn referrer_policy_for_navigation(policy: NavigationReferrerPolicy) -> u8 {
