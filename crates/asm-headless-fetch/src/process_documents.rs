@@ -9,7 +9,7 @@ use devtools_endpoint::endpoint::{DocumentCapture, monotonic_timestamp};
 use diagnostics::Collector;
 use smol::channel::{Receiver, Sender};
 
-use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkRole,
+use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkContextHeaders, NetworkRole,
     ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, SHUTDOWN_TIMEOUT, ServerMessage,
     Socket, TransportHead, wait_for_worker_exit};
 use crate::resource_fetch::HeadAction;
@@ -18,6 +18,7 @@ use crate::network_trace::browser_mark;
 const MAX_QUEUED_DOCUMENTS: usize = 32;
 
 pub(crate) struct ProcessDocuments {
+    pub(crate) headers: Option<NetworkContextHeaders>,
     requests: Sender<Request>,
     controls: Sender<Control>,
 }
@@ -64,7 +65,7 @@ impl ProcessDocuments {
         -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { requests: send, controls }, executor.spawn(serve(requests, receive, role, diagnostics)))
+        (Self { headers: role.context_headers().cloned(), requests: send, controls }, executor.spawn(serve(requests, receive, role, diagnostics)))
     }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
@@ -350,7 +351,7 @@ mod tests {
     }
 
     fn parameters(url: &str) -> RequestParameters {
-        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url)), pool_key: None }
+        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url), None), pool_key: None }
     }
 
     #[test]

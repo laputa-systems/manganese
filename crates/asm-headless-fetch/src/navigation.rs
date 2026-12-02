@@ -160,7 +160,8 @@ impl PageNetwork {
         let Transport::Process(process) = &self.transport else { unreachable!("process requests use the process transport"); };
         if !crate::canonical_http_target(url) && !crate::https::canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
         let transfer = if headers.download.is_some() { DocumentTransfer::DownloadRecovery } else { DocumentTransfer::Navigation };
-        let mut expected = crate::navigation_request_info(url);
+        let (agent, language) = crate::network_role::NetworkContextHeaders::values(process.headers.as_ref());
+        let mut expected = crate::navigation_info_with_defaults(url, agent.as_bytes(), language.as_bytes());
         headers.apply(&mut expected);
         let mut request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
         let mut guard = crate::https::CdpRequestGuard::new(cdp);
@@ -173,7 +174,7 @@ impl PageNetwork {
             crate::document_cache::Lookup::Fetch(pending) => pending,
             crate::document_cache::Lookup::Repair(repair) => {
                 let result = repair.deliver(&expected, cdp, |request| async {
-                    let parameters = RequestParameters::Document { fields: RequestFields::from_info(request),
+                    let parameters = RequestParameters::Document { fields: RequestFields::from_info(request, process.headers.as_ref()),
                         transfer: DocumentTransfer::Navigation, capture_cache_body: false };
                     let identity = RefCell::new(None);
                     let reply = process.request(url, parameters, |response| {
@@ -195,7 +196,7 @@ impl PageNetwork {
             }
         };
         let capture_cache_body = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
-        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, capture_cache_body };
+        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected, process.headers.as_ref()), transfer, capture_cache_body };
         let reply = process.request_with_body(url, parameters, cdp.document_capture(), |response| async move {
             let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();

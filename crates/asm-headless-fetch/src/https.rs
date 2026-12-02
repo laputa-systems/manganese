@@ -583,7 +583,7 @@ pub fn https_navigate_through_traced(
     log: &NetLog,
     cdp: &Cdp,
 ) -> HttpsFetch {
-    smol::block_on(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation, None)).body_only()
+    smol::block_on(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation(None), None)).body_only()
 }
 
 /// The source of a fixed-length form navigation.
@@ -758,7 +758,7 @@ pub async fn https_request_cancellable(
             HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None }
         }
         CancellableHttpsRequest::Transaction(url) => Box::pin(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Transaction, Some(deadline))).await,
-        CancellableHttpsRequest::Navigation(url) => Box::pin(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation, Some(deadline))).await,
+        CancellableHttpsRequest::Navigation(url) => Box::pin(https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation(None), Some(deadline))).await,
         CancellableHttpsRequest::Form(post) => {
             if let Err(error) = validate_post(&post) {
                 return invalid_form(error);
@@ -796,6 +796,11 @@ pub(crate) async fn https_resource(
     Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), cdp, request, None)).await.outcome
 }
 
+pub(crate) async fn https_context_navigation(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
+    tls: &BrowserTls, deadline: Deadline, info: &http1::request::RequestInfo, log: &NetLog, cdp: &Cdp) -> HttpsResponseFetch {
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::Navigation(Some(info)), Some(deadline)).await
+}
+
 pub(crate) async fn https_isolated_document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     tls: &BrowserTls, sessions: &DocumentSessions, info: &http1::request::RequestInfo, log: &NetLog, cdp: &Cdp) -> HttpsResponseFetch {
     if !canonical_https_target(url) {
@@ -806,7 +811,7 @@ pub(crate) async fn https_isolated_document(relay: SocketAddr, counter: Arc<Conn
 
 enum HttpsRequest<'a> {
     Transaction,
-    Navigation,
+    Navigation(Option<&'a http1::request::RequestInfo>),
     Document(crate::DocumentHeaders, &'a DocumentSessions, &'a crate::resource_fetch::ResponseHeadGate<'a>),
     IsolatedDocument(&'a http1::request::RequestInfo, &'a DocumentSessions),
     Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a>,
@@ -842,7 +847,7 @@ async fn https_request_through(
     let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let (mut info, head_gate) = match &kind {
         HttpsRequest::Resource { info, head_gate, .. } => ((*info).clone(), Some(*head_gate)),
-        HttpsRequest::IsolatedDocument(info, _) => ((*info).clone(), None),
+        HttpsRequest::IsolatedDocument(info, _) | HttpsRequest::Navigation(Some(info)) => ((*info).clone(), None),
         HttpsRequest::Document(_, _, head_gate) => (crate::navigation_request_info(url), Some(*head_gate)),
         _ => (crate::navigation_request_info(url), None),
     };
@@ -1140,7 +1145,7 @@ impl HttpsExchange<'_, '_> {
                     }
                     let (request, priority) = match &kind {
                         HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                        HttpsRequest::Navigation | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) => (
+                        HttpsRequest::Navigation(_) | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) => (
                             h2_navigation_builder(info, request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
                             h2_client::RequestPriority::Highest,
                         ),

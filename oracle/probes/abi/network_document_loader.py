@@ -1,12 +1,15 @@
 """Identify the managed document's factory, loader and response in Hydrogen's trace."""
 
+import ast
 import hashlib
+from pathlib import Path
 import struct
 
+import network_invitation as wire
 from network_mojo_flow import method_names, unique
 
 
-def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tuple[int, int]], set[tuple[int, int]], int]:
+def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tuple[int, int]], set[tuple[int, int]], int, int]:
     browser = unique([e['pid'] for e in events if e['name'] == 'process_name' and
                       e['args']['name'] == 'Browser'], 'browser process')
     contexts_sent = method_names(events, 'NetworkService', 'CreateNetworkContext', browser, network)
@@ -61,10 +64,10 @@ def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tup
     for context in contexts:
         dispatch(context, 'NetworkService', 'CreateNetworkContext')
     requests_sent = method_names(events, 'URLLoaderFactory', 'CreateLoaderAndStart', browser, network, request)
-    return contexts_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes']
+    return contexts_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes'], request['tid']
 
 
-def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> bytes:
+def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> tuple[bytes, bytes]:
     def target(payload: bytes) -> bytes:
         def dereference(at: int) -> int:
             return at + struct.unpack_from('<Q', payload, at)[0]
@@ -80,7 +83,7 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
         return payload[text + 8:text + extent]
 
     transfers: dict[int, bytes] = {}
-    context_routes = set()
+    context_routes: dict[int, bytes] = {}
     factories = []
     for frame in frames:
         route, = struct.unpack_from('<Q', frame, 48)
@@ -95,7 +98,7 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
             factory = None if clone is None else transfers.get(struct.unpack_from('<Q', clone, 48)[0])
             if factory is None or struct.unpack_from('<Q', factory, 48)[0] not in context_routes:
                 raise ValueError('document factory receiver did not originate on a captured NetworkContext')
-            factories.append(factory)
+            factories.append((factory, context_routes[struct.unpack_from('<Q', factory, 48)[0]]))
         if not routers:
             continue
         extent, count = struct.unpack_from('<II', frame, routers + 16)
@@ -108,5 +111,49 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
         if identity in contexts:
             if struct.unpack_from('<III', payload, 56) != (24, 0, 0):
                 raise ValueError('unexpected NetworkContext receiver index')
-            context_routes.add(central)
+            context_routes[central] = payload
     return unique(factories, 'factory for the inline managed document request')
+
+
+def check_context_headers(context: bytes, trace: Path, path: str) -> None:
+    params = 72 + struct.unpack_from('<Q', context, 72)[0]
+    if struct.unpack_from('<II', context, params) != (264, 0):
+        raise ValueError('unexpected NetworkContextParams layout')
+    expected = []
+    for name, field in [(b'user-agent', 8), (b'accept-language', 16)]:
+        pointer = params + field
+        string = pointer + struct.unpack_from('<Q', context, pointer)[0]
+        extent, length = struct.unpack_from('<II', context, string)
+        if extent != 8 + length or string + extent > len(context):
+            raise ValueError('invalid NetworkContext header string')
+        expected.append((name, context[string + 8:string + extent]))
+
+    request = b'GET ' + path.encode() + b' HTTP/1.1'
+    streams: dict[str, bytearray] = {}
+    with trace.open() as lines:
+        for line in lines:
+            if not line.startswith('sendto(') or not (endpoint := wire.SOCKET.match(line)):
+                continue
+            _, result = line.rstrip().rsplit(' = ', 1)
+            if not result.isdecimal() or int(result) == 0:
+                continue
+            match = wire.PAYLOAD.search(line)
+            if match is None:
+                raise ValueError('incomplete capture of network-thread send')
+            data = ast.literal_eval('b' + match[1])
+            if len(data) < int(result):
+                raise ValueError('truncated network-thread send')
+            streams.setdefault(endpoint[1], bytearray()).extend(data[:int(result)])
+    count = 0
+    for stream in streams.values():
+        start = stream.find(request + b'\r\n')
+        if start < 0:
+            continue
+        end = stream.index(b'\r\n\r\n', start)
+        fields = [bytes(line).split(b': ', 1) for line in stream[start:end].split(b'\r\n')[1:]]
+        for name, value in expected:
+            if [v for k, v in fields if k.lower() == name] != [value]:
+                raise ValueError(f'origin request differs from the document context for {name!r}')
+        count += 1
+    if count != 2:
+        raise ValueError('expected context headers on both managed origin connections')

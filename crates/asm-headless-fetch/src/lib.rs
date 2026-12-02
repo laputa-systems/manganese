@@ -205,7 +205,13 @@ impl DocumentHeaders {
     }
 }
 
+const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+
 fn navigation_request_info(url: &str) -> RequestInfo {
+    navigation_info_with_defaults(url, devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes(), ACCEPT_LANGUAGE.as_bytes())
+}
+
+fn navigation_info_with_defaults(url: &str, user_agent: &[u8], language: &[u8]) -> RequestInfo {
     const NAVIGATION_ACCEPT: &[u8] = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
     const CLIENT_HINTS: &[(&[u8], &[u8])] = &[
         (b"sec-ch-ua", br#""Not:A-Brand";v="8", "Chromium";v="156""#),
@@ -220,7 +226,6 @@ fn navigation_request_info(url: &str) -> RequestInfo {
     ];
 
     let url = RequestUrl::parse(url).expect("a canonical request URL");
-    let user_agent = devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes();
     let trustworthy = url.is_cryptographic() || url.is_localhost();
     let mut headers = Vec::<(&[u8], &[u8])>::new();
     if trustworthy {
@@ -242,7 +247,7 @@ fn navigation_request_info(url: &str) -> RequestInfo {
         caller_headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
         referrer: None,
         user_agent: user_agent.to_vec(),
-        accept_language: b"en-US,en;q=0.9".to_vec(),
+        accept_language: language.to_vec(),
         cookie_line: Vec::new(),
     }
 }

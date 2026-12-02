@@ -1,3 +1,4 @@
+pub(super) mod context;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -47,6 +48,16 @@ impl Route {
             return Err(protocol("unexpected native service route or sequence"));
         }
         Ok(())
+    }
+
+    fn version_reply(&mut self, bytes: &[u8]) -> io::Result<Reply> {
+        if !message(bytes, u32::MAX, 1, 88) || wide(bytes, 56) != 24 || wide(bytes, 64) != 16
+            || wide(bytes, 72) != 8 || wide(bytes, 80) != 8 { return Err(protocol("unsupported interface control request")); }
+        let mut result = Reply::new(self.central, self.outgoing, bytes, 96);
+        result.payload[56..80].copy_from_slice(&bytes[56..80]);
+        result.payload[80..84].copy_from_slice(&16u32.to_le_bytes());
+        super::advance(&mut self.outgoing)?;
+        Ok(result)
     }
 
     fn delivered(&mut self) -> io::Result<()> {
@@ -261,6 +272,7 @@ fn add_entry(log: &crate::NetLog, output: Option<&mut FileLog>, bytes: &[u8]) ->
 pub(super) struct NetworkBinding {
     service: Option<Route>,
     params: Option<Parameters>,
+    context: Option<Route>,
     manager: Option<Route>,
     listener: Option<u32>,
     auth_initialized: bool,
@@ -300,11 +312,11 @@ impl NetworkBinding {
     pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
             || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
-            || self.service.iter().chain(&self.manager).any(|route| route.matches(sublink))
+            || self.service.iter().chain(&self.context).chain(&self.manager).any(|route| route.matches(sublink))
     }
 
     pub(super) fn dispatch(&mut self, link: &NodeLinkMemory, parcel: InlineParcel, bytes: &[u8], routers: &[RouterTransfer],
-        preferences: &std::sync::Mutex<super::AuthPreferences>) -> io::Result<Option<Reply>> {
+        socket: &super::Socket) -> io::Result<Option<Reply>> {
         if parcel.sublink == 1 {
             let [descriptor] = routers else { return Err(protocol("expected one network service receiver")); };
             if self.service.is_some() || !binds(bytes, BIND_SERVICE, b"network.mojom.NetworkService") {
@@ -336,6 +348,13 @@ impl NetworkBinding {
                 return Ok(None);
             }
         }
+        if let Some(context) = &mut self.context && context.matches(parcel.sublink) {
+            context.check(parcel)?;
+            if !routers.is_empty() { return Err(protocol("unexpected NetworkContext handles")); }
+            let reply = context.version_reply(bytes)?;
+            context.delivered()?;
+            return Ok(Some(reply));
+        }
         let route = self.service.as_mut().ok_or_else(|| protocol("missing network service"))?;
         route.check(parcel)?;
         let mut reply = None;
@@ -358,6 +377,12 @@ impl NetworkBinding {
                 self.proxy = Some(NetLogProxy { _source: source, sink });
                 reply = Some(update);
             }
+            [receiver] if self.params.is_some() && bytes.len() >= 56 && word(bytes, 12) == context::CREATE_NETWORK_CONTEXT => {
+                let headers = context::NetworkContextHeaders::decode(bytes)?;
+                let context = Route::adopt(link, receiver)?;
+                socket.context_headers.set(headers).map_err(|_| protocol("document context already bound"))?;
+                self.context = Some(context);
+            }
             [manager] if self.params.is_some() && self.manager.is_none() => {
                 if !message(bytes, GET_MANAGER, 0, 72) || wide(bytes, 56) != 16 || wide(bytes, 64) != 0 {
                     return Err(protocol("invalid network change manager request"));
@@ -373,16 +398,9 @@ impl NetworkBinding {
             }
             [] if self.auth_initialized && bytes.len() >= 16 && word(bytes, 12) == CONFIGURE_HTTP_AUTH_PREFS => {
                 let prefs = auth_preferences(bytes)?;
-                *preferences.lock().expect("auth preferences mutex poisoned") = prefs;
+                *socket.auth_preferences.lock().expect("auth preferences mutex poisoned") = prefs;
             }
-            [] if message(bytes, u32::MAX, 1, 88)
-                && wide(bytes, 56) == 24 && wide(bytes, 64) == 16 && wide(bytes, 72) == 8 && wide(bytes, 80) == 8 => {
-                let mut result = Reply::new(route.central, route.outgoing, bytes, 96);
-                result.payload[56..80].copy_from_slice(&bytes[56..80]);
-                result.payload[80..84].copy_from_slice(&16u32.to_le_bytes());
-                reply = Some(result);
-                super::advance(&mut route.outgoing)?;
-            }
+            [] if message(bytes, u32::MAX, 1, 88) => reply = Some(route.version_reply(bytes)?),
             _ => return Err(protocol("unsupported NetworkService request")),
         }
         route.delivered()?;

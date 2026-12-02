@@ -46,13 +46,33 @@ fn auth_message(schemes: &str) -> io::Result<Vec<u8>> {
 }
 
 impl Socket {
-    pub(super) async fn bind_network_service(&mut self, schemes: &str) -> io::Result<()> {
+    async fn transfer_receivers(&mut self, route: u64, sequence: u64, node: &mut u64, payload: &[u8], links: &[u64]) -> io::Result<()> {
+        let link = self.node_link.as_ref().ok_or_else(|| protocol("native receiver requires a node link"))?;
+        let states = links.iter().map(|_| link.allocate_router_state()).collect::<io::Result<Vec<_>>>()?;
+        for state in &states { state.mark_stable(); }
+        let routes: Vec<_> = links.iter().zip(&states).map(|(&central, state)| (central, central + 1, state)).collect();
+        let parcel = InlineParcel { sublink: route, node_sequence: *node, parcel_sequence: sequence, payload_len: payload.len() };
+        let fragment = if route != link.initial_sublink(NETWORK_SERVICE_PORTAL)? { link.allocate_data(payload)? } else { None };
+        let frame = match &fragment {
+            Some(data) => RouterTransfer::shared_frame(parcel, data, &routes)?,
+            None => RouterTransfer::frame(parcel, payload, &routes)?,
+        };
+        let reservations = states.iter().map(|state| state.reserve_transfer()).collect::<io::Result<Vec<_>>>()?;
+        (&self.stream).write_all(&frame).await?;
+        if let Some(data) = fragment { data.sent(); }
+        for transfer in reservations { transfer.sent(); }
+        self.browser_routes.extend(states);
+        advance(node)
+    }
+
+    pub(super) async fn bind_network_service(&mut self, schemes: &str, create_context: Vec<u8>) -> io::Result<()> {
         let preferences = auth_message(schemes)?;
         let link = self.node_link.as_ref().ok_or_else(|| protocol("native service requires a node link"))?;
         let initial = link.initial_sublink(NETWORK_SERVICE_PORTAL)?;
         let service = link.allocate_sublinks(2)?;
         let observer = link.allocate_sublinks(2)?;
         let resolver = link.allocate_sublinks(2)?;
+        let context = link.allocate_sublinks(2)?;
         let interface = b"network.mojom.NetworkService";
         let mut bind = notification(BIND_SERVICE, (104 + interface.len()).next_multiple_of(8));
         for (at, value) in [(56, 16), (64, 8), (72, 24), (80, 16), (96, (interface.len() as u64) << 32 | (8 + interface.len()) as u64)] {
@@ -68,46 +88,40 @@ impl Socket {
         for (at, value) in [(56, 16), (64, 8), (72, 16), (80, 8), (88, 8)] { field(&mut setup, at, value); }
 
         let mut node = 0;
-        for (route, payload, links) in [(initial, bind, &[service][..]), (service, params, &[observer, resolver][..])] {
-            let states = links.iter().map(|_| link.allocate_router_state()).collect::<io::Result<Vec<_>>>()?;
-            for state in &states { state.mark_stable(); }
-            let routes: Vec<_> = links.iter().zip(&states).map(|(&central, state)| (central, central + 1, state)).collect();
-            let parcel = InlineParcel { sublink: route, node_sequence: node, parcel_sequence: 0, payload_len: payload.len() };
-            let fragment = if route == service { link.allocate_data(&payload)? } else { None };
-            let frame = match &fragment {
-                Some(data) => RouterTransfer::shared_frame(parcel, data, &routes)?,
-                None => RouterTransfer::frame(parcel, &payload, &routes)?,
-            };
-            let reservations = states.iter().map(|state| state.reserve_transfer()).collect::<io::Result<Vec<_>>>()?;
-            (&self.stream).write_all(&frame).await?;
-            if let Some(data) = fragment { data.sent(); }
-            for transfer in reservations { transfer.sent(); }
-            self.browser_routes.extend(states);
-            advance(&mut node)?;
-        }
+        self.transfer_receivers(initial, 0, &mut node, &bind, &[service]).await?;
+        self.transfer_receivers(service, 0, &mut node, &params, &[observer, resolver]).await?;
         self.write_parcel(service, 1, &mut node, &setup).await?;
         self.write_parcel(service, 2, &mut node, &preferences).await?;
         let mut query = notification(u32::MAX, 88);
         query[16..20].copy_from_slice(&1u32.to_le_bytes());
         for (at, value) in [(24, 1), (56, 24), (64, 16), (72, 8), (80, 8)] { field(&mut query, at, value); }
         self.write_parcel(service, 3, &mut node, &query).await?;
+        self.transfer_receivers(service, 4, &mut node, &create_context, &[context]).await?;
+        self.write_parcel(context, 0, &mut node, &query).await?;
 
         let mut reader = crate::socket_io::ParcelReader(&self.stream);
-        let mut header = [0; HEADER_BYTES];
-        reader.read_exact(&mut header).await?;
-        let reply = InlineParcel::decode(&header)?;
-        if (reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len) != (service, 0, 0, 96) {
-            return Err(protocol("missing native NetworkService version response"));
+        let mut received = 0;
+        for route in [service, context] {
+            let mut header = [0; HEADER_BYTES];
+            reader.read_exact(&mut header).await?;
+            let reply = InlineParcel::decode(&header)?;
+            if (reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len) != (route, received, 0, 96) {
+                return Err(protocol("missing native interface version response"));
+            }
+            let mut bytes = [0; 96];
+            reader.read_exact(&mut bytes).await?;
+            if !message(&bytes, u32::MAX, 2, 96) || wide(&bytes, 24) != 1 || bytes[56..80] != query[56..80]
+                || wide(&bytes, 80) != 16 || wide(&bytes, 88) != 0 {
+                return Err(protocol("invalid native interface version response"));
+            }
+            advance(&mut received)?;
         }
-        let mut bytes = [0; 96];
-        reader.read_exact(&mut bytes).await?;
-        if !message(&bytes, u32::MAX, 2, 96) || wide(&bytes, 24) != 1 || bytes[56..80] != query[56..80]
-            || wide(&bytes, 80) != 16 || wide(&bytes, 88) != 0 || self.browser_routes.iter().any(|state| !state.both_sides_stable()) {
-            return Err(protocol("native NetworkService initialization failed"));
+        if self.browser_routes.iter().any(|state| !state.both_sides_stable()) {
+            return Err(protocol("native receiver did not stabilize"));
         }
         self.sending.get_mut().node = node;
         self.sending.get_mut().initial = 1;
-        self.receiving.get_mut().sequences.node = 1;
+        self.receiving.get_mut().sequences.node = received;
         Ok(())
     }
 }

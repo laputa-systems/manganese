@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 
-from network_document_loader import document_loader, document_route
+from network_document_loader import check_context_headers, document_loader, document_route
 import network_invitation as wire
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
@@ -117,9 +117,10 @@ def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tupl
     factory = None
     if managed:
         url = 'http://localhost' + managed_path(managed)
-        context_ids, request_ids, size = document_loader(recorded, next(iter(processes)), url)
+        context_ids, request_ids, size, thread = document_loader(recorded, next(iter(processes)), url)
         if managed == 'digest':
-            factory = document_route(document_frames, context_ids, request_ids, size, url)
+            factory, context = document_route(document_frames, context_ids, request_ids, size, url)
+            check_context_headers(context, trace / f'trace.{thread}', managed_path(managed))
     events = sorted((e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == INTERFACE),
                     key=lambda e: e['ts'])

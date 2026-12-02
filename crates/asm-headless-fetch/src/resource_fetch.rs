@@ -275,10 +275,13 @@ impl ResourceTransport<'_> {
             return Err(CorsResourceError::InvalidRequest);
         }
         let referrer = fetch::referrer::compute(policy.referrer_policy, policy.referrer, url);
+        let (user_agent, language) = crate::network_role::NetworkContextHeaders::values(match self {
+            Self::Local { .. } => None, Self::Process(process) => process.headers.as_ref(),
+        });
         let request_info = |method: &Method, caller_headers, upload| RequestInfo {
             url: target.clone(), method: method.as_str().as_bytes().to_vec(), cache_load: CacheLoad::Normal,
             upload, caller_headers, referrer: (!referrer.is_empty()).then(|| referrer.clone()),
-            user_agent: devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes().to_vec(), accept_language: b"en-US,en;q=0.9".to_vec(), cookie_line: Vec::new(),
+            user_agent: user_agent.as_bytes().to_vec(), accept_language: language.as_bytes().to_vec(), cookie_line: Vec::new(),
         };
         let preflight_request = PreflightRequest {
             method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
@@ -397,7 +400,7 @@ impl ResourceTransport<'_> {
                     let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                     Ok(gate(head.status, &fields))
                 };
-                let fields = RequestFields::from_info(info);
+                let fields = RequestFields::from_info(info, process.headers.as_ref());
                 let response = match stream {
                     Some(stream) => {
                         let parameters = RequestParameters::StreamedResource { fields, pool_key };

@@ -1264,7 +1264,9 @@ the browser-to-child channel, the request arrives on a receiver transferred
 by the factory route. That factory route was transferred on the first receiver
 of a typed CreateNetworkContext message. These checks derive each central
 sublink from the capture. The two intermediate transfers carry shared payloads
-whose bytes are absent from the syscall trace. The run directory contains
+whose bytes are absent from the syscall trace. For the owning context, the
+comparison decodes the configured user agent and language and checks both
+headers on the initial origin connection and its authenticated retry. The run directory contains
 `document-factory-transfer.bin`, the frame that transferred the factory receiver.
 
 The candidate browser allocates service, observer and resolver routes from the
@@ -1305,6 +1307,33 @@ responses on the same execed worker and checks the preferences delivered
 with each head. Default-policy browser-session tests cover CDP and the
 origin retry on local and process transports. Live file-policy reload, preemptive credential reuse across a policy change,
 and origin exceptions remain open. Kerberos/GSSAPI is excluded by the appliance contract.
+
+#### Native document network context
+
+The launcher sends CreateNetworkContext on its bound NetworkService and transfers
+a fresh context receiver. Both interfaces answer QueryVersion on their own routes
+before the launcher accepts requests. The context supports one in-memory document
+configuration with a user agent and an Accept-Language value. The browser uses
+these defaults when preparing document requests for interception and cache lookup.
+The child obtains matching defaults from the Mojo message and uses them for
+outbound requests. An explicit request header takes precedence. An empty
+Accept-Language default omits that header.
+
+`NetworkRole::spawn_with_context` accepts the two header values along with the
+existing trust anchor and AuthSchemes. The standard launcher supplies its headless
+persona. Trust verification and SOCKS egress still use the launch configuration.
+The browser continues to own profile storage, cookies and cache. The worker rejects
+unsupported context options, including profile paths and additional interface
+handles. Multiple contexts, context updates, the loader factory and its native
+request and response traffic remain open.
+
+Run the focused test with the adapted worker standard library on Linux x86-64.
+It navigates through CDP with a custom user agent, checks the HTTP/1 request at
+the origin, and decodes the H2 HEADERS for a second context with a nondefault language.
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role document_context_sets_the_headers_seen_by_http1_and_h2_origins
+```
 
 #### Frozen NetLog proxy
 

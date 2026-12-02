@@ -2,6 +2,7 @@ mod browser_binding;
 mod histogram;
 mod mojo;
 mod native_service;
+pub use native_service::context::NetworkContextHeaders;
 
 use std::collections::HashMap;
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ use smol::Async;
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 use tls_client::{BrowserTls, CertificatePolicy, TrustEntry, TrustKind};
 
-use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
 use crate::document_cache::MAX_ENTRY_BYTES;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
@@ -132,8 +133,10 @@ pub(crate) struct RequestFields {
     upload: RequestBody,
     caller_headers: Vec<(Vec<u8>, Vec<u8>)>,
     referrer: Option<String>,
-    user_agent: Vec<u8>,
-    accept_language: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_agent: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accept_language: Option<Vec<u8>>,
     cookie_line: Vec<u8>,
 }
 
@@ -156,18 +159,23 @@ impl From<RequestCacheLoad> for CacheLoad {
 }
 
 impl RequestFields {
-    pub(crate) fn from_info(info: RequestInfo) -> Self {
+    pub(crate) fn from_info(info: RequestInfo, defaults: Option<&NetworkContextHeaders>) -> Self {
         let RequestInfo { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, .. } = info;
         let upload = match upload { UploadBody::None => RequestBody::None, UploadBody::Bytes(bytes) => RequestBody::Bytes(bytes),
             UploadBody::Chunked(chunks) => RequestBody::Chunked(chunks) };
+        let user_agent = defaults.is_none_or(|h| user_agent != h.user_agent.as_bytes()).then_some(user_agent);
+        let accept_language = defaults.is_none_or(|h| accept_language != h.accept_language.as_bytes()).then_some(accept_language);
         Self { method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line }
     }
 
-    fn into_info(self, url: &str) -> Result<RequestInfo, FetchError> {
+    fn into_info(self, url: &str, headers: Option<&NetworkContextHeaders>) -> Result<RequestInfo, FetchError> {
         let url = RequestUrl::parse(url).map_err(|_| FetchError::InvalidTarget)?;
         let Self { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line } = self;
         let upload = match upload { RequestBody::None => UploadBody::None, RequestBody::Bytes(bytes) => UploadBody::Bytes(bytes),
             RequestBody::Chunked(chunks) => UploadBody::Chunked(chunks) };
+        let (agent, language) = NetworkContextHeaders::values(headers);
+        let user_agent = user_agent.unwrap_or_else(|| agent.as_bytes().to_vec());
+        let accept_language = accept_language.unwrap_or_else(|| language.as_bytes().to_vec());
         Ok(RequestInfo { url, method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line })
     }
 }
@@ -391,13 +399,25 @@ impl NetworkRole {
     /// # Errors
     /// Returns an error if launch or native setup fails or the service does not acknowledge setup within five seconds.
     pub fn spawn_with_http_auth(command: Command, der: &[u8], schemes: &str) -> io::Result<Self> {
+        Self::spawn_with_context(command, der, schemes, &NetworkContextHeaders::default())
+    }
+
+    /// Creates the worker's document context with the supplied HTTP defaults and authentication policy.
+    ///
+    /// # Errors
+    /// Returns an error for invalid header values or if the worker cannot start and acknowledge the context.
+    pub fn spawn_with_context(command: Command, der: &[u8], schemes: &str, headers: &NetworkContextHeaders) -> io::Result<Self> {
+        let create_context = headers.create_message()?;
         let mut role = Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, der)?)?;
-        smol::block_on(smol::future::or(role.socket.bind_network_service(schemes), async {
+        smol::block_on(smol::future::or(role.socket.bind_network_service(schemes, create_context), async {
             smol::Timer::after(Duration::from_secs(5)).await;
             Err(io::ErrorKind::TimedOut.into())
         }))?;
+        role.socket.context_headers.set(headers.clone()).expect("new browser context");
         Ok(role)
     }
+
+    pub(crate) fn context_headers(&self) -> Option<&NetworkContextHeaders> { self.socket.context_headers.get() }
 
     fn from_process(worker: services::NetworkProcess) -> io::Result<Self> {
         let (channel, process) = worker.into_parts();
@@ -531,6 +551,7 @@ pub(crate) struct Socket {
     receiving: smol::lock::Mutex<InboundPortals>,
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
+    context_headers: std::sync::OnceLock<NetworkContextHeaders>,
     browser_routes: Vec<services::RouterState>,
 }
 
@@ -544,7 +565,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), browser_routes: Vec::new() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), browser_routes: Vec::new() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -656,7 +677,7 @@ impl Socket {
                 if !inbound.native_routes.insert(sublink) { return Err(protocol("duplicate transferred sublink")); }
             }
             let reply = if inbound.network.accepts(parcel.sublink, &bytes) && inbound.histogram.is_some() {
-                inbound.network.dispatch(link, parcel, &bytes, &routers, &self.auth_preferences)?
+                inbound.network.dispatch(link, parcel, &bytes, &routers, self)?
             } else {
                 let binding = inbound.histogram.as_mut().ok_or_else(|| protocol("unexpected network parcel route"))?;
                 binding.dispatch(link, parcel, &bytes, &routers)?
@@ -907,7 +928,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
     let (body, chunks) = smol::channel::bounded(1);
-    let mut request = pin!(document(transport, url, parameters, deadline, observe, answer, body, truncated));
+    let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated));
     let mut reported = false;
     loop {
         let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
@@ -954,7 +975,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
     }
 }
 
-async fn document(transport: &ChildTransport, url: &str, parameters: RequestParameters,
+async fn document(transport: &ChildTransport, url: &str, parameters: RequestParameters, headers: Option<&NetworkContextHeaders>,
     deadline: runtime::Deadline, observe: smol::channel::Sender<TransportHead>,
     answer: Option<smol::channel::Receiver<HeadAction>>, body: smol::channel::Sender<OutgoingChunk>,
     truncated: &RefCell<Option<Vec<u8>>>) -> Result<ProcessResponse, FetchError> {
@@ -977,7 +998,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
             if observe.try_send(TransportHead { head, delivery, auth_preferences: None, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
-        let info = fields.into_info(url)?;
+        let info = fields.into_info(url, headers)?;
         let response = if url.starts_with("https://") {
             let pool = pool_key.as_ref().map(|key| (&transport.sessions, key));
             crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate, &cdp).await
@@ -994,14 +1015,24 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
     if parameters.captures_cache_body() { cdp.capture_cache_body(); }
     let response = match (parameters, url.starts_with("https://")) {
         (RequestParameters::Document { fields, .. }, true) => {
-            let info = fields.into_info(url)?;
+            let info = fields.into_info(url, headers)?;
             crate::https::https_isolated_document(relay, counter, url, tls, &transport.sessions, &info, &log, &cdp).await.outcome
         }
-        (RequestParameters::Document { fields, .. }, false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, fields.into_info(url)?, None, None,
+        (RequestParameters::Document { fields, .. }, false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, fields.into_info(url, headers)?, None, None,
             &log, &cdp, crate::content_decoding::BodyMode::Document, None).await,
         (RequestParameters::Document { .. }, false) => Err(FetchError::InvalidTarget),
-        (RequestParameters::Raw, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
-        (RequestParameters::Raw, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
+        (RequestParameters::Raw, https) => {
+            if https && !crate::https::canonical_https_target(url) || !https && !crate::canonical_http_target(url) {
+                return Err(FetchError::InvalidTarget);
+            }
+            let (agent, language) = NetworkContextHeaders::values(headers);
+            let info = crate::navigation_info_with_defaults(url, agent.as_bytes(), language.as_bytes());
+            if https {
+                crate::https::https_context_navigation(relay, counter, url, tls, deadline, &info, &log, &cdp).await.outcome
+            } else {
+                crate::http_request_through(relay, counter, url, info, None, Some(deadline), &log, &cdp, crate::content_decoding::BodyMode::Raw, None).await
+            }
+        }
         (RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. }, _) => unreachable!("resource requests use their policy gate"),
     };
     if response.is_err() { truncated.replace(cdp.take_truncated_body()); }

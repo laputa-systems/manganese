@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use asm_headless_fetch::network_role::{NetworkRole, RequestError};
+use asm_headless_fetch::network_role::{NetworkContextHeaders, NetworkRole, RequestError};
 use asm_headless_fetch::{NavigationService};
 use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, ROOT, RelayMode, spawn_relay};
 use runtime::Deadline;
@@ -116,6 +116,37 @@ fn an_execed_network_role_sends_http_and_verified_tls_through_socks() {
         assert!(worker.close().unwrap().success());
         relay.stop_and_join();
         assert_eq!(relay.counter().active(), 0);
+    }
+}
+
+#[test]
+fn document_context_sets_the_headers_seen_by_http1_and_h2_origins() {
+    let mut h2 = HttpsOrigin::new(OriginScript::H2Respond { body: b"page".to_vec(), closing: Closing::CloseNotify });
+    h2.alpn = vec![b"h2".to_vec()];
+    for (mode, url, protocol, language) in [
+        (RelayMode::Complete(b"page".to_vec()), "http://forms.test/context", "http/1.1", ""),
+        (RelayMode::Https(h2), "https://verified.https.test/context", "h2", "es-AR,es;q=0.8"),
+    ] {
+        let mut relay = spawn_relay(mode);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
+        let headers = NetworkContextHeaders { user_agent: "context-client/1".into(), accept_language: language.into() };
+        let role = NetworkRole::spawn_with_context(command, ROOT, "basic,digest", &headers).unwrap();
+        let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), role).unwrap();
+        check_navigation(&format!("http://{}", service.endpoint().local_addr()), url, protocol);
+        drop(service);
+        relay.stop_and_join();
+        if protocol == "h2" {
+            let observed = relay.observations().h2.headers.lock().unwrap();
+            let frame = observed.as_ref().unwrap();
+            let fields = h2::decode_headers(&frame.payload, frame.flags).unwrap();
+            assert!(fields.iter().any(|(key, value)| key == "user-agent" && value == &headers.user_agent));
+            assert!(fields.iter().any(|(key, value)| key == "accept-language" && value == language));
+        } else {
+            let observed = relay.observations().request.lock().unwrap();
+            assert!(observed.contains("\r\nUser-Agent: context-client/1\r\n"));
+            assert!(!observed.to_ascii_lowercase().contains("\r\naccept-language:"));
+        }
     }
 }
 
