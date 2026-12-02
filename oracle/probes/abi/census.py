@@ -75,7 +75,16 @@ def role(text):
     return None
 
 
-def trace_roles(files):
+def reference_exec_role(line):
+    found = role(line)
+    if found:
+        return found
+    if '"/opt/browser/chrome"' in line:
+        return 'browser'
+    return None
+
+
+def trace_roles(files, exec_role=reference_exec_role):
     inherited = {}
     known = {}
     for path in files:
@@ -84,11 +93,9 @@ def trace_roles(files):
         with path.open(errors='replace') as stream:
             for line in stream:
                 if line.startswith('execve('):
-                    found = role(line)
+                    found = exec_role(line)
                     if found:
                         known[pid] = found
-                    elif '"/opt/browser/chrome"' in line:
-                        known[pid] = 'browser'
                 if line.startswith('recvmsg(') and '--type=' in line:
                     pending = role(line)
                 match = CLONE.match(line)
@@ -141,7 +148,7 @@ def arguments(text):
     return parts
 
 
-def census(root):
+def census(root, *, exec_role=reference_exec_role):
     result = collections.defaultdict(set)
     for directory in sorted(p for p in root.iterdir() if p.is_dir()):
         status = directory / 'status'
@@ -150,7 +157,7 @@ def census(root):
         files = sorted(path for path in directory.glob('trace.[0-9]*') if path.stat().st_size)
         if not files:
             raise RuntimeError('no traces in ' + str(directory))
-        roles = trace_roles(files)
+        roles = trace_roles(files, exec_role)
         missing = [p.name for p in files if int(p.name.split('.')[-1]) not in roles]
         if missing:
             raise RuntimeError('unattributed trace files: ' + ', '.join(missing))

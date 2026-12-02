@@ -445,7 +445,9 @@ pub(crate) struct Socket {
 
 impl Socket {
     fn new(stream: UnixStream) -> io::Result<Self> {
-        Ok(Self { stream: Async::new(stream)?, sending: smol::lock::Mutex::new(()) })
+        let flags = rustix::fs::fcntl_getfl(&stream)?;
+        rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
+        Ok(Self { stream: Async::new_nonblocking(stream)?, sending: smol::lock::Mutex::new(()) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }

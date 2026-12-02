@@ -909,6 +909,7 @@ cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless
 
 The other syscall classes, broker decisions, a full ABI trace, and
 appliance-kernel qualification remain under M4.
+
 The child preserves the HTTP/1 reason phrase, ordered duplicate fields, negotiated
 protocol and verified certificate chain in the head. Fixtures exercise HTTP/1,
 verified TLS over HTTP/1 and HTTP/2, and hostname rejection.
@@ -993,6 +994,33 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session process_backed -- --test-threads=1
 ```
+
+#### Network-role ABI diagnostic
+
+Build `--test network_role` with `cargo test --no-run` for
+`x86_64-unknown-linux-musl`. Set `TEST_EXECUTABLE` to the integration test
+path printed by Cargo and `NETWORK_WITNESS` to the binary that test execs
+as its network role. Capture the real HTTP and verified HTTPS requests
+on native Linux:
+
+```sh
+trace_root="$PWD/.work/tmp/network-role-abi"
+mkdir -p "$trace_root/real-network"
+strace -f -ff -qq -y --decode-pids=pidns -s 256 \
+  -o "$trace_root/real-network/trace" "$TEST_EXECUTABLE" \
+  --exact an_execed_network_role_sends_http_and_verified_tls_through_socks
+printf '%s\n' "$?" > "$trace_root/real-network/status"
+python3 -B oracle/probes/abi/check.py "$trace_root" \
+  --executable "$NETWORK_WITNESS" --harness "$TEST_EXECUTABLE" --role network
+```
+
+The comparison rejects incomplete or unattributed traces and reports
+arguments, paths, ioctls, and syscall names outside the frozen census.
+The diagnostic removes the fixture supervisor from the checked role set.
+It confirmed that descriptor setup stopped using `FIONBIO` and now uses
+the censused `fcntl` operations. Of 101 observed network-role ABI entries,
+25 remain outside the census. The remaining entries include timerfd
+creation and arming, epoll options, and runtime signal setup.
 
 ### Network diagnostics
 

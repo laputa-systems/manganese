@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **Active 2026-12-02:** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and the Linux network-role socket filter before serving inherited IPC. The document launcher builds without the assembly's scripted peers. [M4 process-host evidence](oracle.md#network-process-request-witness)
 - **Service handoff:** The bounded [M3 service checkpoint](#m3-service-checkpoint) passed. Both transports completed Resume and the held-body redirect checks. Remaining M3 service work stays with its existing owners.
-- **Next:** Capture and compare the network child's real ABI. Extend its syscall and broker policy while preserving the verified request behavior. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
+- **Next:** Remove the network child's remaining ABI differences, starting with Smolith's timerfd path. Extend its syscall and broker policy while preserving the verified request behavior. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
 - **Environment:** N5's eleven Shadowdriver categories passed on frozen Hydrogen. N6 is resolved for the current lock. Candidate client compatibility, the appliance relay, N4, N8, and the long soak remain open. [Environment gates](#needs-environment)
 
 ## Resume: owner reorientation (2026-11-28)
@@ -249,8 +249,11 @@ The network service is the first process-host consumer. The real child sets
 Linux `NoNewPrivs` and installs a synchronized socket filter before serving its
 inherited IPC channel. Native Linux tests confirm allow, errno and trap
 outcomes. The document service builds without assembly test support.
-Continue with the remaining syscall policy, broker and complete process-host
-ABI trace. [Network process evidence](oracle.md#network-process-request-witness)
+The ABI diagnostic compares the network child's completed traces with the
+frozen census. Moving the IPC socket to the censused `fcntl` operation
+removed both `FIONBIO` entries. The HTTP, verified HTTPS and H2 trace still
+has 25 entries outside the census, including two timerfd syscalls. The
+complete process-host ABI and broker remain open. [Network process evidence](oracle.md#network-process-request-witness)
 
 | ID | TODOs | Note |
 |---|---|---|
