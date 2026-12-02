@@ -14,6 +14,7 @@
 //! assert_eq!(setting, ContentSetting::Allow);
 //! ```
 
+pub mod cors;
 pub mod index;
 pub mod pattern;
 pub mod session;
