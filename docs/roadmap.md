@@ -4,9 +4,9 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Active 2026-12-02:** Finish the [M3 service checkpoint](#m3-service-checkpoint) on native Linux x86-64 musl. The explicit download Resume action and the verified H1 and H2 profile handoffs are integrated. The resource redirect response-head fix is in qualification.
-- **Exit:** Prove the resumed wire request, file, and History, including the separate graceful-close path. Verify held and truncated resource redirects in both transports. Record the bounded service witness results and their oracle inputs. [Service evidence](oracle.md#service-assembly-witness-headless-fetch)
-- **Successor:** Use the real network role as M4's first process-host consumer. Keep its service interface available to platform work while the remaining M3 service tasks continue. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
+- **Active 2026-12-02:** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` before serving inherited IPC. The document launcher builds without the assembly's scripted peers. [M4 process-host evidence](oracle.md#network-process-request-witness)
+- **Service handoff:** The bounded [M3 service checkpoint](#m3-service-checkpoint) passed. Both transports completed Resume and the held-body redirect checks. Remaining M3 service work stays with its existing owners.
+- **Next:** Enforce the network child's sandbox and broker policy while exercising its real requests. Capture the process-host ABI, then run the accepted assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
 - **Environment:** N5's eleven Shadowdriver categories passed on frozen Hydrogen. N6 is resolved for the current lock. Candidate client compatibility, the appliance relay, N4, N8, and the long soak remain open. [Environment gates](#needs-environment)
 
 ## Resume: owner reorientation (2026-11-28)
@@ -179,7 +179,7 @@ and any skipped or unavailable proof.
 
 | Evidence | Command and inputs |
 |---|---|
-| Candidate service and profile integration | `make check lint`, `make assembly A=headless-fetch`, and `make assembly A=profile-handoff`. The assembly runs ordinary Rust tests, including candidate-only paths when no oracle is supplied. |
+| Candidate service and profile integration | `make check lint`, `RUST_TEST_THREADS=1 make assembly A=headless-fetch`, and `make assembly A=profile-handoff`. The assembly runs ordinary Rust tests, including candidate-only paths when no oracle is supplied. |
 | Frozen document wire, cookies, bodies, and shutdown | `make https-document-service`, `make https-document-service-idle`, `make https-document-service-cookies`, and `make https-document-service-bodies`. The harness uses the pinned `hydrogen-r2-amd64` archive and the existing HTTPS probe image with Docker. |
 | Resource redirects | Run `python3 -B oracle/harness/devtools-endpoint/document_resource_redirect.py "$FROZEN_CHROME" .work/tmp` with the verified Hydrogen executable. Run the candidate held-body and H2 concurrency cases in `make assembly A=headless-fetch`. [Resource redirect evidence](oracle.md#resource-redirects) |
 | Cache restart with the native browser | With `MANGANESE_FROZEN_BROWSER="$FROZEN_CHROME"`, run `cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session disk_cache_`. Also run the `disk_cache_reopens_in_both_frozen_and_candidate_browsers` filter with `-- --ignored`. The TLS restart commands take the verified extracted browser root and the built `document_service` example. [Cache inputs and commands](oracle.md#service-assembly-witness-headless-fetch) |
@@ -198,6 +198,15 @@ cross-browser case. The download evidence covered orderly Retry in Hydrogen
 and explicit Resume from plain, H1 TLS and H2 TLS captures in both candidate
 transports. The frozen redirect comparison ran over HTTP/1. The candidate
 redirect tests ran over HTTP/1 and H2.
+
+Candidate `eaa6bfc` passed 244 tests in the serial `headless-fetch` assembly.
+That command ignored 10 cases. The three required download capture
+selections ran separately. Two earlier parallel aggregate runs had six
+download or TLS failures between them. All six passed in the serial
+qualification. The cause of the parallel failures remains open.
+
+The native oracle archive was `hydrogen-r2-amd64`, SHA-256
+`0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7`.
 
 Set `FROZEN_CHROME` to the verified browser executable and `BROWSER_ROOT` to
 its containing directory. For the capture-based download checks, run:
@@ -230,11 +239,17 @@ their existing service owners.
 | Milestone | Dependency and proof |
 |---|---|
 | M4 | Use the network service as the first `process-host` consumer. Separate reusable entry points from scripted peers and certificate fixtures at that consumer. Exercise real launch, IPC, shared memory, ABI, broker and sandbox decisions. N8 runs the accepted assembly on the appliance kernel. |
-| M5 and M6 | Own graphics, layout, DOM, renderer lifecycle, input, and browser bindings. Bind downloads Retry and Resume, file inputs, forms, and page-driven network and storage at this stage. Candidate CDP reaches `Emulation.setDeviceMetricsOverride`. Implement renderer-facing responses alongside their underlying behavior. |
+| M5 and M6 | Own graphics, layout, DOM, renderer lifecycle, renderer input, and browser bindings. Bind downloads Retry and Resume, file inputs, forms, and page-driven network and storage at this stage. The unchanged client reaches its first unsupported renderer call, `Emulation.setDeviceMetricsOverride`. Implement renderer-facing responses alongside their underlying behavior. |
 | M7 | Replace the test-only V8 bridge with Rust V8 and delete the bridge after the M6 assemblies pass with the replacement. |
 | M8 | Run the complete frozen client workloads against the assembled candidate, including headed and headless modes. Qualify the drop-in appliance archive, relay and soak. |
 
 ### M4 — platform, sandbox and IPC (*box* unless marked)
+
+The network service is the first process-host consumer. The real child sets
+Linux `NoNewPrivs` before serving its inherited IPC channel. The document
+service builds without assembly test support. Continue with enforced network
+worker sandbox and broker policy, then capture the complete process-host ABI
+trace. [Network process evidence](oracle.md#network-process-request-witness)
 
 | ID | TODOs | Note |
 |---|---|---|
