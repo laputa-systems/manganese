@@ -467,6 +467,22 @@ loopback SOCKS recorder. The candidate matcher recognizes that URL as a Fetch re
 Renderer requests, resource redirects, regional selection, CNAME, scriptlets, cosmetic
 filtering and embedding the bundle into the final binary remain open.
 
+### Navigation referrers
+
+The document service applies the accepted Fetch referrer policy to referrers supplied by
+`Page.navigate`. The SOCKS origin observes the whole HTTP/1 header sequence, including
+`Referer` after `Accept` when policy allows it. The fixture checks same-origin sanitation,
+cross-origin reduction, explicit policies, HTTPS downgrade and a redirect that cannot restore
+a stripped path. An invalid CDP policy fails before any origin request.
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session navigation_referrers_use_the_frozen_wire_policy
+probe=$(mktemp -d .work/tmp/navigation-referrer.XXXXXX)
+python3 -B oracle/harness/devtools-endpoint/document_referrer.py \
+  "$probe" /absolute/path/to/browser/chrome
+```
+
 ## Bidirectional storage witness: `profile-handoff`
 
 `make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against

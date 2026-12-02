@@ -701,6 +701,7 @@ struct DocumentHeaders {
     cache: Option<Rc<document_cache::DocumentCache>>,
     cache_load: CacheLoad,
     cookie_line: Vec<u8>,
+    referrer: Option<String>,
 }
 
 impl DocumentHeaders {
@@ -708,6 +709,7 @@ impl DocumentHeaders {
         if let Some(download) = &self.download { download.apply(request); }
         request.cache_load = self.cache_load;
         request.cookie_line = std::mem::take(&mut self.cookie_line);
+        request.referrer = self.referrer.take();
     }
 }
 
@@ -792,7 +794,7 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, DocumentHeaders { download: None, cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new() }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
+    http_navigate(relay, counter, url, DocumentHeaders { download: None, cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new(), referrer: None }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
 }
 
 async fn http_navigate(

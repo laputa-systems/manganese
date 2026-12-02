@@ -514,7 +514,7 @@ impl Handler {
         if let Some(sender) = &self.navigation
             && (target.url.starts_with("http://") || target.url.starts_with("https://"))
         {
-            let command = NavigationCommand { target_id: target.id.clone(), url: target.url.clone(), cache_policy: crate::endpoint::CachePolicy::Default,
+            let command = NavigationCommand { target_id: target.id.clone(), url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default,
                 reply: Some(NavigationReply::Initial), target_closed: target.closed(),
                 registry: Arc::downgrade(&self.registry), admission: None };
             if !sender.try_send(command) {
@@ -707,8 +707,8 @@ impl Handler {
         };
         match crate::cdp::navigation_request(message, sink.session_id.is_some())? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
-            Ok((id, url)) => {
-                let command = NavigationCommand { target_id: target_id.clone(), url, cache_policy: self.cache_policy(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
+            Ok(crate::cdp::NavigateRequest { id, url, referrer }) => {
+                let command = NavigationCommand { target_id: target_id.clone(), url, referrer, cache_policy: self.cache_policy(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
                     registry: Arc::downgrade(&self.registry), admission: None };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })

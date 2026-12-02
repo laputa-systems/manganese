@@ -172,7 +172,15 @@ pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(
     })
 }
 
-pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Result<(i32, String), Vec<u8>>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NavigateRequest {
+    pub(crate) id: i32,
+    pub(crate) url: String,
+    pub(crate) referrer: Option<crate::endpoint::NavigationReferrer>,
+}
+
+pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Result<NavigateRequest, Vec<u8>>> {
+    use crate::endpoint::{NavigationReferrer, NavigationReferrerPolicy};
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
     if command.method() != b"Page.navigate" || (!attached && !command.session_id().is_empty()) {
@@ -186,13 +194,28 @@ pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Resul
         Field { name: "frameId", kind: FieldKind::String, optional: true },
         Field { name: "referrerPolicy", kind: FieldKind::String, optional: true },
     ];
-    Some(match deserialize_params(command.params(), &fields) {
-        Err(data) => Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()),
-        Ok(values) if values[1..].iter().any(Option::is_some) => Err(Reply::error(Some(id), INVALID_PARAMS, "Navigation option not supported").serialize()),
-        Ok(values) => Url::parse(string_field(&values, 0).expect("a required URL"))
-            .map(|url| (id, url.into()))
-            .map_err(|_| Reply::error(Some(id), -32000, "Cannot navigate to invalid URL").serialize()),
-    })
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    if values[2..=3].iter().any(Option::is_some) {
+        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Navigation option not supported").serialize()));
+    }
+    let policy = match string_field(&values, 4) {
+        None | Some("strictOriginWhenCrossOrigin") => NavigationReferrerPolicy::StrictOriginWhenCrossOrigin,
+        Some("noReferrer") => NavigationReferrerPolicy::NoReferrer,
+        Some("noReferrerWhenDowngrade") => NavigationReferrerPolicy::NoReferrerWhenDowngrade,
+        Some("origin") => NavigationReferrerPolicy::Origin,
+        Some("originWhenCrossOrigin") => NavigationReferrerPolicy::OriginWhenCrossOrigin,
+        Some("sameOrigin") => NavigationReferrerPolicy::SameOrigin,
+        Some("strictOrigin") => NavigationReferrerPolicy::StrictOrigin,
+        Some("unsafeUrl") => NavigationReferrerPolicy::UnsafeUrl,
+        Some(_) => return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid referrerPolicy").serialize())),
+    };
+    let referrer = string_field(&values, 1).map(|url| NavigationReferrer { url: url.to_owned(), policy });
+    Some(Url::parse(string_field(&values, 0).expect("a required URL"))
+        .map(|url| NavigateRequest { id, url: url.into(), referrer })
+        .map_err(|_| Reply::error(Some(id), -32000, "Cannot navigate to invalid URL").serialize()))
 }
 
 pub(crate) fn body_reply(id: i32, result: Result<std::sync::Arc<crate::document_body::Body>, &'static str>) -> Vec<u8> {
@@ -597,7 +620,7 @@ mod tests {
         handle_message(command.as_bytes(), &mut targets, &identity());
         assert_eq!(targets.targets().last().unwrap().url, canonical);
         let command = format!(r#"{{"id":2,"method":"Page.navigate","params":{{"url":"{raw}"}}}}"#);
-        assert_eq!(navigation_request(command.as_bytes(), false).unwrap().unwrap(), (2, canonical.to_owned()));
+        assert_eq!(navigation_request(command.as_bytes(), false).unwrap().unwrap(), NavigateRequest { id: 2, url: canonical.to_owned(), referrer: None });
         for invalid in ["", "notaurl", "http://["] {
             let command = format!(r#"{{"id":3,"method":"Page.navigate","params":{{"url":"{invalid}"}}}}"#);
             assert_eq!(navigation_request(command.as_bytes(), false).unwrap().unwrap_err(),

@@ -57,6 +57,7 @@ pub(crate) struct ResponseHead {
     pub is_download: bool,
     pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
+    pub referrer_policy: Option<u8>,
     pub verified_chain: Option<Vec<Vec<u8>>>,
 }
 
@@ -307,7 +308,11 @@ impl Cdp {
                 download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
             }
             let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
-            let response = ResponseHead { status, is_download, set_cookies, redirect, verified_chain: self.verified_chain.borrow().clone() };
+            let referrer_policy = if following {
+                headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
+                    .find_map(|(_, value)| fetch::referrer::from_header(value))
+            } else { None };
+            let response = ResponseHead { status, is_download, set_cookies, redirect, referrer_policy, verified_chain: self.verified_chain.borrow().clone() };
             if !following && self.navigation.is_some() && response.aborts_document() {
                 self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
             }

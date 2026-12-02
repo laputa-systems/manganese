@@ -63,11 +63,32 @@ pub enum CachePolicy {
     Bypass,
 }
 
+/// Referrer policy carried by a `Page.navigate` command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationReferrerPolicy {
+    NoReferrer,
+    NoReferrerWhenDowngrade,
+    Origin,
+    OriginWhenCrossOrigin,
+    SameOrigin,
+    StrictOrigin,
+    StrictOriginWhenCrossOrigin,
+    UnsafeUrl,
+}
+
+/// An explicit DevTools navigation referrer and the policy that applies to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NavigationReferrer {
+    pub url: String,
+    pub policy: NavigationReferrerPolicy,
+}
+
 /// A target navigation, optionally carrying a single-use debugger response.
 /// Dropping an unanswered debugger command reports an error to its session.
 pub struct NavigationCommand {
     pub(crate) target_id: String,
     pub(crate) url: String,
+    pub(crate) referrer: Option<NavigationReferrer>,
     pub(crate) cache_policy: CachePolicy,
     pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
@@ -165,6 +186,8 @@ impl NavigationCommand {
     pub fn target_id(&self) -> &str { &self.target_id }
     /// The URL requested by the DevTools client.
     pub fn url(&self) -> &str { &self.url }
+    /// The referrer supplied by the debugger, if one was supplied.
+    pub fn referrer(&self) -> Option<&NavigationReferrer> { self.referrer.as_ref() }
     /// The initiating target's current URL, if the target still exists.
     pub fn current_url(&self) -> Option<String> {
         let registry = self.registry.upgrade()?;

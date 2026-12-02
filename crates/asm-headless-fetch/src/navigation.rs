@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use devtools_endpoint::endpoint::{CachePolicy, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationResult, TargetLifetime};
+use devtools_endpoint::endpoint::{CachePolicy, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, TargetLifetime};
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
@@ -333,6 +333,11 @@ async fn navigate(
     };
     let target_closed = command.target_lifetime();
     let mut url = command.url().to_owned();
+    let mut referrer = command.referrer().and_then(|input| {
+        let url = fetch::referrer::set_referrer(&input.url);
+        http1::request_url::RequestUrl::parse(&url).ok()?;
+        Some((url, referrer_policy_for_navigation(input.policy)))
+    });
     crate::cdp::navigation_started(&network.publisher, &frame_id, &url, &loader_id);
     let capture = network.publisher.observe_document(&frame_id, &loader_id);
     let tab_url = command.current_url().unwrap_or_default();
@@ -347,7 +352,12 @@ async fn navigate(
     let result = loop {
         hops += 1;
         download.follow(&url);
-        let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load, cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
+        if let Some((source, policy)) = &mut referrer {
+            *source = fetch::referrer::compute(*policy, source, &url);
+        }
+        let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load,
+            cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(),
+            referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())) };
         let (head_tx, head_rx) = smol::channel::bounded(1);
         let publisher = network.publisher.clone();
         let page = Session::Page(frame_id.clone());
@@ -392,7 +402,10 @@ async fn navigate(
                 let next = http1::redirect::resolve(&url, &location).map_err(|_| RedirectFailure::Invalid)
                     .and_then(|next| if !next.starts_with("http://") && !next.starts_with("https://") { Err(RedirectFailure::Unsafe) } else if hops >= MAX_DOCUMENT_REQUESTS { Err(RedirectFailure::TooMany) } else { Ok(next) });
                 match next {
-                    Ok(next) => { cdp.follow_redirect(); drop(request); url = next; redirect_response = Some(response); continue; }
+                    Ok(next) => {
+                        if let (Some((_, policy)), Some(next_policy)) = (&mut referrer, head.referrer_policy) { *policy = next_policy; }
+                        cdp.follow_redirect(); drop(request); url = next; redirect_response = Some(response); continue;
+                    }
                     Err(reason) => {
                         let error_text = crate::cdp::error_text(reason.net_error());
                         cdp.loading_failed(&error_text, false);
@@ -438,7 +451,8 @@ async fn navigate(
             let Some(recovery) = download.recovery(reason) else { break; };
             if attempt == MAX_DOWNLOAD_RETRIES { break; }
             let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
-                download: Some(recovery), cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes() };
+                download: Some(recovery), cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(),
+                referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())) };
             let mut cdp = Cdp::disabled();
             cdp.receive_downloads(Rc::clone(&download));
             result = smol::future::or(async { download_cancel.wait_canceled().await; Err(FetchError::Cancelled) },
@@ -451,6 +465,20 @@ async fn navigate(
         });
     }
     let _ = wake.try_send(());
+}
+
+fn referrer_policy_for_navigation(policy: NavigationReferrerPolicy) -> u8 {
+    use fetch::referrer;
+    match policy {
+        NavigationReferrerPolicy::NoReferrer => referrer::NO_REFERRER,
+        NavigationReferrerPolicy::NoReferrerWhenDowngrade => referrer::CLEAR_ON_SECURE_TO_INSECURE,
+        NavigationReferrerPolicy::Origin => referrer::ORIGIN,
+        NavigationReferrerPolicy::OriginWhenCrossOrigin => referrer::ORIGIN_ON_CROSS_ORIGIN,
+        NavigationReferrerPolicy::SameOrigin => referrer::CLEAR_ON_CROSS_ORIGIN,
+        NavigationReferrerPolicy::StrictOrigin => referrer::ORIGIN_CLEAR_ON_SECURE_TO_INSECURE,
+        NavigationReferrerPolicy::StrictOriginWhenCrossOrigin => referrer::REDUCE_ON_CROSS_ORIGIN,
+        NavigationReferrerPolicy::UnsafeUrl => referrer::NEVER_CLEAR,
+    }
 }
 
 fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture) -> bool {

@@ -7,6 +7,14 @@ use std::time::{Duration, Instant};
 
 use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationProfile, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
 
+struct FixtureProbe(Child);
+
+impl Drop for FixtureProbe {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.wait() { eprintln!("could not reap the CDP fixture probe: {error}"); }
+    }
+}
+
 #[test]
 fn the_appliance_client_discovers_real_target_lifetimes() {
     let relay = spawn_relay(RelayMode::Capture { response: Vec::new() });
@@ -123,13 +131,6 @@ fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
 }
 
 fn run_disk_cache_probe(browser: Option<&Path>) {
-    struct RestartProbe(Child);
-    impl Drop for RestartProbe {
-        fn drop(&mut self) {
-            if let Err(error) = self.0.wait() { eprintln!("could not reap the cache restart probe: {error}"); }
-        }
-    }
-
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("disk-cache-restart-{}-{}", std::process::id(), if browser.is_some() { "frozen" } else { "local" }));
     std::fs::create_dir_all(root.join("profile/Default")).unwrap();
@@ -137,7 +138,7 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
     let mut process = Command::new("python3");
     process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
-    let mut peer = RestartProbe(process.spawn().expect("the cache restart probe starts"));
+    let mut peer = FixtureProbe(process.spawn().expect("the cache restart probe starts"));
     let mut input = peer.0.stdin.take().expect("the cache restart probe accepts commands");
     let mut responses = BufReader::new(peer.0.stdout.take().expect("the cache restart probe reports its state")).lines();
     let relay = responses.next().expect("the probe publishes its SOCKS address").unwrap().parse().unwrap();
@@ -153,6 +154,28 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
         assert_eq!(counter.active(), 0);
     }
     assert!(peer.0.wait().unwrap().success(), "the origin and CDP cache results must match across restarts");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn navigation_referrers_use_the_frozen_wire_policy() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("navigation-referrers-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_referrer.py");
+    let child = Command::new("python3").args(["-B"]).arg(script).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped())
+        .spawn().expect("the request referrer probe starts");
+    let mut probe = FixtureProbe(child);
+    let mut input = probe.0.stdin.take().expect("the request probe accepts an endpoint");
+    let mut replies = BufReader::new(probe.0.stdout.take().expect("the request probe reports its SOCKS address")).lines();
+    let relay = replies.next().expect("the probe publishes a SOCKS address").unwrap().parse().unwrap();
+    assert_eq!(replies.next().expect("the probe asks to start the browser").unwrap(), "start");
+    let counter = Arc::new(ConnectionCounter::default());
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay, Arc::clone(&counter), fixture_tls).unwrap();
+    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+    assert_eq!(replies.next().expect("the probe closes the browser").unwrap(), "closed");
+    service.wait_for_shutdown().unwrap();
+    assert!(probe.0.wait().unwrap().success(), "origin headers must match the frozen navigations");
+    assert_eq!(counter.active(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }
 
