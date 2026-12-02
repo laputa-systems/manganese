@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 
+from network_document_loader import document_loader
 import network_invitation as wire
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
@@ -90,12 +91,14 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
     raise ValueError('missing complete queued NetworkService transfer')
 
 
-def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes], bytes]:
+def compare(trace: Path, method_trace: Path, managed: bool = False) -> tuple[bytes, list[bytes], bytes]:
     bind, parcels, manager = received_parcels(trace)
     recorded = json.loads(method_trace.read_bytes())['traceEvents']
     processes = {e['pid'] for e in recorded if e['name'] == 'process_name' and e['args']['name'] == f'Service: {INTERFACE}'}
     if len(processes) != 1:
         raise ValueError('missing unique network process in Mojo dispatch trace')
+    if managed:
+        document_loader(recorded, next(iter(processes)), 'http://localhost/protected?x=1')
     events = sorted((e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == INTERFACE),
                     key=lambda e: e['ts'])
@@ -141,8 +144,11 @@ def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) ->
             for name, policy in auth_policies(auth_schemes).items():
                 encoded = base64.b64encode(policy.encode()).decode('ascii')
                 session.root(f'echo {encoded} | base64 -d > /etc/chromium/policies/managed/{name}.json')
+        categories = 'mojom,mojom.flow,toplevel,toplevel.flow,ipc,disabled-by-default-mojom'
+        if auth_schemes is not None:
+            categories += ',loading'
         _, browser = session.start_browser('headed', extra=(
-            '--trace-startup=mojom,mojom.flow,toplevel,toplevel.flow,ipc,disabled-by-default-mojom', '--trace-startup-format=json',
+            f'--trace-startup={categories}', '--trace-startup-format=json',
             '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json', *extra))
         try:
             if auth_schemes is not None:
@@ -171,7 +177,7 @@ def main() -> None:
         parser.error('--document-service requires --auth-schemes')
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
     directory = capture_startup(root, auth_schemes=args.auth_schemes)
-    bind, parcels, manager = compare(directory, root / 'profile/network-methods.json')
+    bind, parcels, manager = compare(directory, root / 'profile/network-methods.json', args.auth_schemes is not None)
     if args.auth_schemes:
         packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
         params = 64 + struct.unpack_from('<Q', packet, 64)[0]

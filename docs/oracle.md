@@ -1251,6 +1251,16 @@ separate response headers. The witness checks the CDP challenge, the origin's
 authorized retry, and the candidate's same-executable network child and shutdown.
 Omitting `--document-service` runs the Hydrogen side alone.
 
+On Hydrogen the managed comparison follows Mojo flow IDs back to the browser
+for CreateNetworkContext, CreateURLLoaderFactory and CreateLoaderAndStart.
+The protected URL identifies the document loader. Its constructor runs inside
+the network child's typed CreateLoaderAndStart dispatch. The factory's loading
+flow leads back to its constructor inside CreateURLLoaderFactory. The loader's
+own flow leads forward to SendResponseToClient for the same URL. The origin
+independently checks the authenticated request. Multiple network contexts are
+created during startup. The trace identifies their typed dispatches but does
+not identify which transferred context receiver owns this factory.
+
 The candidate browser allocates service, observer and resolver routes from the
 shared ipcz link, binds NetworkService on the initial portal, sends SetParams,
 and configures auth with native Mojo messages. It waits for the matching QueryVersion reply
