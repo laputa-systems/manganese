@@ -102,11 +102,3 @@ impl BasicCredentials {
     }
 }
 
-/// Checks canonical Base64 and the credential constraints for a Basic token.
-#[must_use]
-pub fn valid_basic_token(token: &str) -> bool {
-    let Ok(decoded) = STANDARD.decode(token) else { return false; };
-    let Ok(pair) = std::str::from_utf8(&decoded) else { return false; };
-    let Some((username, password)) = pair.split_once(':') else { return false; };
-    BasicCredentials::new(username, password).is_some() && STANDARD.encode(&decoded) == token
-}

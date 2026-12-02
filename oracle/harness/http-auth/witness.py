@@ -1,7 +1,10 @@
 import argparse
+import contextlib
 import http.server
 import json
+import os
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,17 +37,44 @@ class Origin(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Interrupted(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def interrupt(signum, _frame):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise Interrupted(signum)
+
+
+def chrome_path(value):
+    path = pathlib.Path(value)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise argparse.ArgumentTypeError(f'{value}: expected an executable browser file')
+    return path
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('chrome')
+    parser = argparse.ArgumentParser(
+        description='Compare HTTP Basic authentication with a pinned Hydrogen browser.',
+        epilog='Example: LD_LIBRARY_PATH="$BROWSER/lib" python3 -B oracle/harness/http-auth/witness.py "$BROWSER/chrome"')
+    parser.add_argument('chrome', type=chrome_path, help='path to the executable Hydrogen browser')
     args = parser.parse_args()
-    origins = [http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin) for _ in range(4)]
-    for origin in origins:
-        threading.Thread(target=origin.serve_forever, daemon=True).start()
-    with tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp') as profile:
+    with contextlib.ExitStack() as cleanup:
+        origins = []
+        for _ in range(4):
+            origin = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin)
+            cleanup.callback(origin.server_close)
+            thread = threading.Thread(target=origin.serve_forever)
+            thread.start()
+            cleanup.callback(thread.join)
+            cleanup.callback(origin.shutdown)
+            origins.append(origin)
+        profile = cleanup.enter_context(tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp'))
         browser = subprocess.Popen([args.chrome, '--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server',
                                     '--remote-debugging-port=0', f'--user-data-dir={profile}', 'about:blank'],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             active = pathlib.Path(profile) / 'DevToolsActivePort'
             deadline = time.monotonic() + 20
@@ -59,10 +89,11 @@ def main():
             receive = client._receive
             def record(deadline):
                 message = receive(deadline)
-                if message.get('method', '').startswith('Fetch.'):
+                if message.get('method', '').startswith(('Fetch.', 'Network.')):
                     observed.append(message)
                 return message
             client._receive = record
+            client.send('Network.enable', {}, session)
             client.send('Page.enable', {}, session)
             client.send('Fetch.enable', {'handleAuthRequests': True}, session)
             for index, origin in enumerate(origins):
@@ -85,6 +116,8 @@ def main():
                 assert challenge['request'] == paused['request']
                 assert challenge['frameId'] == paused['frameId']
                 assert challenge['resourceType'] == 'Document'
+                assert paused.get('networkId')
+                assert 'networkId' not in challenge
                 response = ['ProvideCredentials', 'ProvideCredentials', 'CancelAuth', 'Default'][index]
                 auth = {'response': response}
                 if response == 'ProvideCredentials':
@@ -99,16 +132,30 @@ def main():
                 if response == 'ProvideCredentials':
                     expected.append((origin.server_port, '/protected', 'Basic dXNlcjpwYXNz'))
                 assert matching == expected, matching
+                network = [event for event in observed if event.get('params', {}).get('requestId') == paused['networkId']]
+                assert sum(event['method'] == 'Network.requestWillBeSent' for event in network) == 1
+                status = 200 if response == 'ProvideCredentials' else 401
+                assert [event['params']['statusCode'] for event in network if event['method'] == 'Network.responseReceivedExtraInfo'] == [status]
                 print(json.dumps({'origin': index, 'response': response, 'challenge': details,
-                                  'requests': matching, 'fetch_order': [event['method'] for event in relevant]}))
+                                  'order': [event['method'] for event in observed if event.get('params', {}).get('requestId') in (paused['networkId'], paused['requestId'])],
+                                  'network': [(event['method'], event['params'].get('statusCode'), event['params'].get('response', {}).get('status')) for event in network],
+                                  'requests': matching, 'fetch_order': [event['method'] for event in relevant],
+                                  'paused_ids': {key: paused[key] for key in ('requestId', 'networkId') if key in paused},
+                                  'challenge_ids': {key: challenge[key] for key in ('requestId', 'networkId') if key in challenge}}))
                 observed.clear()
+            client.send('Browser.close')
             client.close()
         finally:
-            browser.terminate()
+            if browser.poll() is None:
+                os.killpg(browser.pid, signal.SIGTERM)
             browser.wait(timeout=10)
-            for origin in origins:
-                origin.shutdown()
-                origin.server_close()
 
 if __name__ == '__main__':
-    main()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, interrupt)
+    try:
+        main()
+    except Interrupted as error:
+        signal.signal(error.signum, signal.SIG_DFL)
+        os.kill(os.getpid(), error.signum)
+

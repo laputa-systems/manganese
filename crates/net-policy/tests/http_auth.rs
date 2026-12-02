@@ -1,4 +1,4 @@
-use net_policy::http_auth::{basic_server_challenge, valid_basic_token, BasicCredentials, BasicChallenge};
+use net_policy::http_auth::{basic_server_challenge, BasicCredentials, BasicChallenge};
 
 #[test]
 fn recognizes_server_challenge_and_quoted_realm() {
@@ -14,9 +14,6 @@ fn recognizes_server_challenge_and_quoted_realm() {
 fn formats_and_validates_basic_credentials() {
     let credentials = BasicCredentials::new("user", "pass").unwrap();
     assert_eq!(credentials.authorization(), "Basic dXNlcjpwYXNz");
-    assert!(valid_basic_token("dXNlcjpwYXNz"));
-    assert!(!valid_basic_token("dXNlcjpwYXN6!"));
-    assert!(!valid_basic_token("dXNlcg=="));
     assert!(BasicCredentials::new("user:name", "pass").is_none());
     assert!(BasicCredentials::new("user", "pass\r\nInjected: yes").is_none());
 }
