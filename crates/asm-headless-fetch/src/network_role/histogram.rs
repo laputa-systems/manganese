@@ -32,7 +32,7 @@ impl Binding {
             }
             Self::Factory { route } if parcel.sublink == *route && parcel.parcel_sequence == 0 => {
                 let [descriptor] = routers else { return Err(protocol("expected one transferred receiver")); };
-                let RouterTransfer::Bypassed { sublink, decaying, decaying_length: 1, state_offset } = *descriptor
+                let RouterTransfer::Bypassed { sublink, decaying, decaying_length: 1, state_offset, outgoing: 0 } = *descriptor
                     else { return Err(protocol("unexpected fetcher transfer")); };
                 let state = link.adopt_router_state(state_offset)?;
                 if !message(bytes, CREATE_FETCHER, 0, 80) || wide(bytes, 56) != 24 || wide(bytes, 64) != 0 || wide(bytes, 72) != 0 {

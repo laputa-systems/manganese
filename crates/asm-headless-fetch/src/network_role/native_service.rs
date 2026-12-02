@@ -32,12 +32,12 @@ struct Route {
 
 impl Route {
     fn adopt(link: &NodeLinkMemory, descriptor: &RouterTransfer) -> io::Result<Self> {
-        let RouterTransfer::Bypassed { sublink, decaying, decaying_length, state_offset } = *descriptor else {
+        let RouterTransfer::Bypassed { sublink, decaying, decaying_length, state_offset, outgoing } = *descriptor else {
             return Err(protocol("expected transferred central link"));
         };
         let state = link.adopt_router_state(state_offset)?;
         if decaying_length == 0 { state.mark_stable(); }
-        Ok(Self { central: sublink, decaying, remaining: decaying_length, incoming: 0, outgoing: 0, state })
+        Ok(Self { central: sublink, decaying, remaining: decaying_length, incoming: 0, outgoing, state })
     }
 
     fn matches(&self, sublink: u64) -> bool {

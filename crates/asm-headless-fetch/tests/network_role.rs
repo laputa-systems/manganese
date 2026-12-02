@@ -655,6 +655,9 @@ fn replay_network_startup(output: Option<&std::fs::File>, capture: Option<&Path>
         socket.write_all(&grant[1..]).unwrap();
     }
     let mut attach = *include_bytes!("../../services/tests/data/hydrogen-attach-netlog-proxy.bin");
+    let transferred_outgoing = u64::from(output.is_none());
+    let routers = u32::from_le_bytes(attach[96..100].try_into().unwrap()) as usize + 24;
+    attach[routers + 40..routers + 48].copy_from_slice(&transferred_outgoing.to_le_bytes());
     attach[24..32].copy_from_slice(&(8 + extra).to_le_bytes());
     attach[56..64].copy_from_slice(&(3 + extra).to_le_bytes());
     socket.write_all(&attach).unwrap();
@@ -662,7 +665,7 @@ fn replay_network_startup(output: Option<&std::fs::File>, capture: Option<&Path>
     sink_transfer.sent();
     socket.read_exact(&mut header).unwrap();
     let update = services::parcel::InlineParcel::decode(&header).unwrap();
-    assert_eq!((update.sublink, update.node_sequence, update.parcel_sequence, update.payload_len), (23, 2, 0, 72));
+    assert_eq!((update.sublink, update.node_sequence, update.parcel_sequence, update.payload_len), (23, 2, transferred_outgoing, 72));
     let mut modes = [0; 72];
     socket.read_exact(&mut modes).unwrap();
     assert_eq!(modes[12..16], 0x71a32b0fu32.to_le_bytes());

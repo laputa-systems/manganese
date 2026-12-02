@@ -1259,7 +1259,11 @@ flow leads back to its constructor inside CreateURLLoaderFactory. The loader's
 own flow leads forward to SendResponseToClient for the same URL. The origin
 independently checks the authenticated request. The Digest case uses an 8192-byte query value so Hydrogen sends the document
 request inline. Its method and trace nonce match the dispatch for this specific
-document. The captured ResourceRequest contains the expected GET and URL. On
+document. The captured ResourceRequest contains the expected GET and URL. The probe saves
+its complete frame as `document-start.bin`, decodes both request-header lists,
+and checks each supplied value on the initial origin request and its authorized
+retry. The six supplied fields in the Digest case include the client hints,
+Upgrade-Insecure-Requests, User-Agent and Accept. On
 the browser-to-child channel, the request arrives on a receiver transferred
 by the factory route. That factory route was transferred on the first receiver
 of a typed CreateNetworkContext message. These checks derive each central
@@ -1335,7 +1339,11 @@ It rejects other process types and settings, including disabled web security.
 The candidate omits the optional network observer and network restrictions ID.
 The wire comparison uses an inline browser-owned factory in the frozen Digest
 capture. The managed document's own factory transfer uses shared memory.
-The Digest probe reads the URLLoaderClient index from the inline document
+The captured start transfers nine endpoints. The loader and client start at
+outgoing sequence zero. The other seven resume at one. The services router
+decoder preserves that outgoing number, and the child uses it on its first
+reply after adoption. It supports opening these routes with incoming sequence
+zero. The Digest probe reads the URLLoaderClient index from the inline document
 request and follows its router descriptor to the network child's sends.
 The managed origin returns a fresh 8,199-byte HTML body on the authenticated
 request. The witness reads it back through Network.getResponseBody on each browser

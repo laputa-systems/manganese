@@ -76,6 +76,7 @@ class DocumentRoute(NamedTuple):
     context: bytes
     browser_factory: bytes
     client: int
+    start_frame: bytes
 
 
 def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_ids: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> DocumentRoute:
@@ -120,7 +121,7 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
             if extent != 8 + 96 * count or client_index >= count or routers + 16 + extent > len(frame):
                 raise ValueError('invalid document client descriptor index')
             client, = struct.unpack_from('<Q', frame, routers + 32 + client_index * 96)
-            factories.append((factory, context_routes[struct.unpack_from('<Q', factory, 48)[0]], client))
+            factories.append((factory, context_routes[struct.unpack_from('<Q', factory, 48)[0]], client, frame))
         if not routers:
             continue
         extent, count = struct.unpack_from('<II', frame, routers + 16)
@@ -136,8 +137,8 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
             context_routes[central] = payload
     if browser_factory is None:
         raise ValueError('missing inline browser-owned factory parameters')
-    factory, context, client = unique(factories, 'factory for the inline managed document request')
-    return DocumentRoute(factory, context, browser_factory, client)
+    factory, context, client, start_frame = unique(factories, 'factory for the inline managed document request')
+    return DocumentRoute(factory, context, browser_factory, client, start_frame)
 
 
 def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
@@ -186,11 +187,58 @@ def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
     return head, end
 
 
-def check_context_headers(context: bytes, trace: Path, path: str) -> None:
+def document_request_headers(frame: bytes) -> list[tuple[bytes, bytes]]:
+    data, = struct.unpack_from('<I', frame, 88)
+    length, = struct.unpack_from('<I', frame, data + 20)
+    payload = frame[data + 24:data + 24 + length]
+
+    def object_at(pointer: int) -> tuple[int, int, int]:
+        distance, = struct.unpack_from('<Q', payload, pointer)
+        at = pointer + distance
+        if distance < 8 or at % 8 or at + 8 > len(payload):
+            raise ValueError('invalid URLRequest object pointer')
+        extent, count = struct.unpack_from('<II', payload, at)
+        if extent < 8 or at + extent > len(payload):
+            raise ValueError('invalid URLRequest object extent')
+        return at, extent, count
+
+    def structure(pointer: int, size: int) -> int:
+        at, extent, version = object_at(pointer)
+        if (extent, version) != (size, 0):
+            raise ValueError('unexpected URLRequest structure')
+        return at
+
+    def array(pointer: int, stride: int) -> tuple[int, int]:
+        at, extent, count = object_at(pointer)
+        if extent != 8 + stride * count:
+            raise ValueError('unexpected URLRequest array')
+        return at + 8, count
+
+    def octets(pointer: int) -> bytes:
+        at, count = array(pointer, 1)
+        return payload[at:at + count]
+
+    request = structure(80, 304)
+    fields = []
+    for field in (72, 80):
+        table = structure(request + field, 16)
+        pointers, count = array(table + 8, 8)
+        for i in range(count):
+            pair = structure(pointers + 8 * i, 24)
+            key = octets(pair + 8)
+            value = structure(pair + 16, 16)
+            fields.append((key.lower(), octets(value + 8)))
+    if not fields:
+        raise ValueError('expected browser headers on the managed document request')
+    return fields
+
+
+def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> None:
+    context = route.context
     params = 72 + struct.unpack_from('<Q', context, 72)[0]
     if struct.unpack_from('<II', context, params) != (264, 0):
         raise ValueError('unexpected NetworkContextParams layout')
-    expected = []
+    expected = document_request_headers(route.start_frame)
     for name, field in [(b'user-agent', 8), (b'accept-language', 16)]:
         pointer = params + field
         string = pointer + struct.unpack_from('<Q', context, pointer)[0]
@@ -224,7 +272,7 @@ def check_context_headers(context: bytes, trace: Path, path: str) -> None:
         fields = [bytes(line).split(b': ', 1) for line in stream[start:end].split(b'\r\n')[1:]]
         for name, value in expected:
             if [v for k, v in fields if k.lower() == name] != [value]:
-                raise ValueError(f'origin request differs from the document context for {name!r}')
+                raise ValueError(f'origin request differs from the native request or context for {name!r}')
         count += 1
     if count != 2:
         raise ValueError('expected context headers on both managed origin connections')

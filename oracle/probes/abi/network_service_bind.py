@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 
-from network_document_loader import DocumentRoute, check_context_headers, document_client_frames, document_loader, document_route
+from network_document_loader import DocumentRoute, check_document_headers, document_client_frames, document_loader, document_route
 import network_invitation as wire
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
@@ -120,7 +120,7 @@ def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tupl
         context_ids, factory_ids, request_ids, size, thread = document_loader(recorded, next(iter(processes)), url)
         if managed == 'digest':
             route = document_route(document_frames, context_ids, factory_ids, request_ids, size, url)
-            check_context_headers(route.context, trace / f'trace.{thread}', managed_path(managed))
+            check_document_headers(route, trace / f'trace.{thread}', managed_path(managed))
     events = sorted((e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == INTERFACE),
                     key=lambda e: e['ts'])
@@ -212,6 +212,7 @@ def main() -> None:
             raise ValueError('managed auth preference differs from the configured scheme')
     if route is not None:
         (root / 'browser-factory.bin').write_bytes(route.browser_factory)
+        (root / 'document-start.bin').write_bytes(route.start_frame)
         (root / 'document-factory-transfer.bin').write_bytes(route.factory)
         head, end = document_client_frames(directory, route.client)
         (root / 'document-client-head.bin').write_bytes(head)

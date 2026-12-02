@@ -306,7 +306,7 @@ impl RouterTable {
 #[derive(Debug, PartialEq, Eq)]
 pub enum RouterTransfer {
     Closing { sublink: u64, incoming_length: u64 },
-    Bypassed { sublink: u64, state_offset: u32, decaying: u64, decaying_length: u64 },
+    Bypassed { sublink: u64, state_offset: u32, decaying: u64, decaying_length: u64, outgoing: u64 },
 }
 
 impl RouterTransfer {
@@ -386,15 +386,15 @@ impl RouterTransfer {
         let wide = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
         let sublink = wide(8);
         let decaying = wide(32);
-        if sublink < 12 || sublink == receiving || bytes[40..56] != [0; 16] || bytes[65..] != [0; 31] {
+        if sublink < 12 || sublink == receiving || wide(48) != 0 || bytes[65..] != [0; 31] {
             return Err(invalid());
         }
         match bytes[64] {
-            1 if wide(16) == u64::MAX && wide(24) == 0 && decaying == 0 && wide(56) == 0 =>
+            1 if wide(40) == 0 && wide(16) == u64::MAX && wide(24) == 0 && decaying == 0 && wide(56) == 0 =>
                 Ok(Self::Closing { sublink, incoming_length: wide(0) }),
             2 if wide(0) == 0 && wide(16) == 0 && word(28) == 64 && crate::node_link::router_block_offset(word(24))
                 && decaying >= 12 && decaying != receiving && decaying != sublink =>
-                Ok(Self::Bypassed { sublink, state_offset: word(24), decaying, decaying_length: wide(56) }),
+                Ok(Self::Bypassed { sublink, state_offset: word(24), decaying, decaying_length: wide(56), outgoing: wide(40) }),
             _ => Err(invalid()),
         }
     }
@@ -439,8 +439,8 @@ mod tests {
         let trailer = &frame[HEADER_BYTES + parcel.payload_len + parcel.padding()..];
         assert_eq!(table.trailer_len(), trailer.len());
         assert_eq!(table.decode(trailer, 16).unwrap(), [
-            RouterTransfer::Bypassed { sublink: 17, state_offset: 1216, decaying: 18, decaying_length: 0 },
-            RouterTransfer::Bypassed { sublink: 19, state_offset: 1280, decaying: 20, decaying_length: 0 },
+            RouterTransfer::Bypassed { sublink: 17, state_offset: 1216, decaying: 18, decaying_length: 0, outgoing: 0 },
+            RouterTransfer::Bypassed { sublink: 19, state_offset: 1280, decaying: 20, decaying_length: 0, outgoing: 0 },
         ]);
         for (index, value) in [(4, 1), (12, 1), (20, 1), (128, 18), (152, 17)] {
             let mut corrupt = trailer.to_vec();
@@ -456,13 +456,31 @@ mod tests {
     }
 
     #[test]
+    fn document_start_adopts_all_endpoints_with_their_outgoing_sequences() {
+        let frame = include_bytes!("../tests/data/hydrogen-document-start.bin");
+        let header = frame[..HEADER_BYTES].try_into().unwrap();
+        let (parcel, table) = RouterTable::from_header(header).unwrap();
+        let message = &frame[HEADER_BYTES..HEADER_BYTES + parcel.payload_len];
+        let loader = u32::from_le_bytes(message[64..68].try_into().unwrap()) as usize;
+        let client = u32::from_le_bytes(message[88..92].try_into().unwrap()) as usize;
+        assert_eq!(message[12..16], 0x042bc559u32.to_le_bytes());
+        let endpoints = table.decode(&frame[HEADER_BYTES + parcel.payload_len + parcel.padding()..], parcel.sublink).unwrap();
+        assert_eq!(endpoints.len(), 9);
+        assert_eq!((loader, client), (0, 8));
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let RouterTransfer::Bypassed { outgoing, .. } = endpoint else { panic!("unexpected closed endpoint {index}") };
+            assert_eq!(*outgoing, u64::from(index != loader && index != client), "endpoint {index}");
+        }
+    }
+
+    #[test]
     fn transferred_fetcher_rejects_aliases_and_invalid_primary_fragments() {
         let frame = include_bytes!("../tests/data/hydrogen-factory-create-fetcher.bin");
         let mut header: [u8; HEADER_BYTES] = frame[..HEADER_BYTES].try_into().unwrap();
         let parcel = InlineParcel::decode_with_router(&header).unwrap();
         let trailer: [u8; 120] = frame[HEADER_BYTES + parcel.payload_len + parcel.padding()..].try_into().unwrap();
         assert_eq!(RouterTransfer::decode(&trailer, 12).unwrap(),
-            RouterTransfer::Bypassed { sublink: 13, state_offset: 1088, decaying: 14, decaying_length: 1 });
+            RouterTransfer::Bypassed { sublink: 13, state_offset: 1088, decaying: 14, decaying_length: 1, outgoing: 0 });
         header[92] ^= 8;
         assert!(InlineParcel::decode_with_router(&header).is_err());
         for (index, value) in [(32, 12), (56, 13), (56, 12), (48, 1), (52, 32), (40, 1)] {
