@@ -233,7 +233,7 @@ def document_request_headers(frame: bytes) -> list[tuple[bytes, bytes]]:
     return fields
 
 
-def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> None:
+def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> bytes:
     context = route.context
     params = 72 + struct.unpack_from('<Q', context, 72)[0]
     if struct.unpack_from('<II', context, params) != (264, 0):
@@ -263,6 +263,7 @@ def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> None
             if len(data) < int(result):
                 raise ValueError('truncated network-thread send')
             streams.setdefault(endpoint[1], bytearray()).extend(data[:int(result)])
+    initial = []
     count = 0
     for stream in streams.values():
         start = stream.find(request + b'\r\n')
@@ -273,6 +274,9 @@ def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> None
         for name, value in expected:
             if [v for k, v in fields if k.lower() == name] != [value]:
                 raise ValueError(f'origin request differs from the native request or context for {name!r}')
+        if not any(key.lower() == b'authorization' for key, _ in fields):
+            initial.append(bytes(stream[start:end + 4]))
         count += 1
     if count != 2:
         raise ValueError('expected context headers on both managed origin connections')
+    return unique(initial, 'initial unauthenticated origin request')

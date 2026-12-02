@@ -1262,7 +1262,14 @@ request inline. Its method and trace nonce match the dispatch for this specific
 document. The captured ResourceRequest contains the expected GET and URL. The probe saves
 its complete frame as `document-start.bin`, decodes both request-header lists,
 and checks each supplied value on the initial origin request and its authorized
-retry. The six supplied fields in the Digest case include the client hints,
+retry. The Digest probe also saves the complete initial origin request as
+`document-get.http`. The musl library test
+`native_document_get_builds_the_frozen_origin_request_byte_for_byte` decodes
+the captured Mojo payload and sends its GET through the candidate HTTP/1
+transport. The receiving peer compares every byte with the origin capture.
+A second request changes one client hint byte and checks that it survives
+transport. Native factory dispatch and client callbacks remain open.
+The six supplied fields in the Digest case include the client hints,
 Upgrade-Insecure-Requests, User-Agent and Accept. On
 the browser-to-child channel, the request arrives on a receiver transferred
 by the factory route. That factory route was transferred on the first receiver

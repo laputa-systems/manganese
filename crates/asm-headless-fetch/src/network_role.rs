@@ -3,6 +3,8 @@ mod histogram;
 mod mojo;
 mod native_service;
 pub use native_service::context::NetworkContextHeaders;
+#[doc(inline)]
+pub use native_service::document_request::document_get_http_fields;
 
 use std::collections::HashMap;
 use std::cell::RefCell;

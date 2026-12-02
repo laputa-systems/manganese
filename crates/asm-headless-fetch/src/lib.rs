@@ -218,13 +218,6 @@ fn navigation_info_with_defaults(url: &str, user_agent: &[u8], language: &[u8]) 
         (b"sec-ch-ua-mobile", b"?0"),
         (b"sec-ch-ua-platform", br#""Linux""#),
     ];
-    const FETCH_METADATA: &[(&[u8], &[u8])] = &[
-        (b"Sec-Fetch-Site", b"none"),
-        (b"Sec-Fetch-Mode", b"navigate"),
-        (b"Sec-Fetch-User", b"?1"),
-        (b"Sec-Fetch-Dest", b"document"),
-    ];
-
     let url = RequestUrl::parse(url).expect("a canonical request URL");
     let trustworthy = url.is_cryptographic() || url.is_localhost();
     let mut headers = Vec::<(&[u8], &[u8])>::new();
@@ -236,15 +229,25 @@ fn navigation_info_with_defaults(url: &str, user_agent: &[u8], language: &[u8]) 
         (b"User-Agent", user_agent),
         (b"Accept", NAVIGATION_ACCEPT),
     ]);
-    if trustworthy {
-        headers.extend_from_slice(FETCH_METADATA);
+    navigation_info_from_headers(url, user_agent, language, headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect())
+}
+
+fn navigation_info_from_headers(url: RequestUrl, user_agent: &[u8], language: &[u8], mut headers: Vec<(Vec<u8>, Vec<u8>)>) -> RequestInfo {
+    const FETCH_METADATA: &[(&[u8], &[u8])] = &[
+        (b"Sec-Fetch-Site", b"none"),
+        (b"Sec-Fetch-Mode", b"navigate"),
+        (b"Sec-Fetch-User", b"?1"),
+        (b"Sec-Fetch-Dest", b"document"),
+    ];
+    if url.is_cryptographic() || url.is_localhost() {
+        headers.extend(FETCH_METADATA.iter().map(|(name, value)| (name.to_vec(), value.to_vec())));
     }
     RequestInfo {
         url,
         method: b"GET".to_vec(),
         cache_load: CacheLoad::Normal,
         upload: UploadBody::None,
-        caller_headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
+        caller_headers: headers,
         referrer: None,
         user_agent: user_agent.to_vec(),
         accept_language: language.to_vec(),

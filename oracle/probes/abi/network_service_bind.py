@@ -106,7 +106,7 @@ def managed_path(scheme: str) -> str:
     return '/protected?x=' + ('1' if scheme == 'basic' else '1' * 8192)
 
 
-def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tuple[bytes, list[bytes], bytes, DocumentRoute | None]:
+def compare(trace: Path, method_trace: Path, managed: str | None = None, origin_request: Path | None = None) -> tuple[bytes, list[bytes], bytes, DocumentRoute | None]:
     with closing(channel_parcels(trace)) as frames:
         document_frames = list(frames) if managed == 'digest' else []
         bind, parcels, manager = received_parcels(document_frames if managed == 'digest' else frames)
@@ -120,7 +120,9 @@ def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tupl
         context_ids, factory_ids, request_ids, size, thread = document_loader(recorded, next(iter(processes)), url)
         if managed == 'digest':
             route = document_route(document_frames, context_ids, factory_ids, request_ids, size, url)
-            check_document_headers(route, trace / f'trace.{thread}', managed_path(managed))
+            initial = check_document_headers(route, trace / f'trace.{thread}', managed_path(managed))
+            if origin_request is not None:
+                origin_request.write_bytes(initial)
     events = sorted((e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == INTERFACE),
                     key=lambda e: e['ts'])
@@ -199,7 +201,7 @@ def main() -> None:
         parser.error('--document-service requires --auth-schemes')
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
     directory = capture_startup(root, auth_schemes=args.auth_schemes)
-    bind, parcels, manager, route = compare(directory, root / 'profile/network-methods.json', args.auth_schemes)
+    bind, parcels, manager, route = compare(directory, root / 'profile/network-methods.json', args.auth_schemes, root / 'document-get.http')
     if args.auth_schemes:
         packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
         params = 64 + struct.unpack_from('<Q', packet, 64)[0]
