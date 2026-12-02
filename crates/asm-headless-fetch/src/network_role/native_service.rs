@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::fs::File;
+use std::io::{self, Write};
 use std::net::IpAddr;
 
 use services::{NodeLinkMemory, RouterState};
@@ -7,6 +8,7 @@ use services::parcel::{InlineParcel, RouterTransfer};
 use super::{mojo::{Reply, binds, message, wide, word}, protocol};
 
 const BIND_SERVICE: u32 = 0x486a8d0b;
+const START_NET_LOG: u32 = 0x68bf0b64;
 const SET_PARAMS: u32 = 0x55a4cbf2;
 const GET_MANAGER: u32 = 0x4ee5ac24;
 const ATTACH_NETLOG_PROXY: u32 = 0x4d76356f;
@@ -151,7 +153,51 @@ struct NetLogProxy {
     sink: Route,
 }
 
-fn add_entry(log: &crate::NetLog, bytes: &[u8]) -> io::Result<()> {
+#[derive(Debug)]
+struct FileLog {
+    file: File,
+    has_events: bool,
+}
+
+impl Objects<'_> {
+    fn string(&mut self, pointer: usize) -> io::Result<String> {
+        let (at, len) = self.array(pointer, 1)?;
+        std::str::from_utf8(&self.bytes[at..at + len]).map(str::to_owned).map_err(|_| protocol("invalid NetLog string"))
+    }
+}
+
+fn client_info(bytes: &[u8]) -> io::Result<BTreeMap<String, String>> {
+    if bytes.len() < 104 || !message(bytes, START_NET_LOG, 0, bytes.len()) || wide(bytes, 56) != 48
+        || wide(bytes, 72) != u64::MAX || wide(bytes, 80) != 1 || wide(bytes, 96) != 0 {
+        return Err(protocol("unsupported StartNetLog configuration"));
+    }
+    let mut objects = Objects { bytes, next: 104 };
+    let file = objects.structure(64, 16)?;
+    if wide(bytes, file + 8) != 0 { return Err(protocol("invalid NetLog file index")); }
+    let dictionary = objects.structure(88, 16)?;
+    let map = objects.structure(dictionary + 8, 24)?;
+    let (keys, count) = objects.array(map + 8, 8)?;
+    if count != 1 || objects.string(keys)? != "clientInfo" { return Err(protocol("unsupported NetLog constant")); }
+    let (values, count) = objects.array(map + 16, 16)?;
+    if count != 1 || wide(bytes, values) != (6u64 << 32 | 16) { return Err(protocol("expected NetLog client dictionary")); }
+    let dictionary = objects.structure(values + 8, 16)?;
+    let map = objects.structure(dictionary + 8, 24)?;
+    let (keys, count) = objects.array(map + 8, 8)?;
+    let keys = (0..count).map(|i| objects.string(keys + 8 * i)).collect::<io::Result<Vec<_>>>()?;
+    let (values, count) = objects.array(map + 16, 16)?;
+    if keys.len() != count { return Err(protocol("NetLog client dictionary length mismatch")); }
+    let mut info = BTreeMap::new();
+    for (i, key) in keys.into_iter().enumerate() {
+        let value = values + i * 16;
+        if wide(bytes, value) != (4u64 << 32 | 16) || info.insert(key, objects.string(value + 8)?).is_some() {
+            return Err(protocol("invalid NetLog client property"));
+        }
+    }
+    if objects.next != bytes.len() { return Err(protocol("unexpected trailing NetLog constants")); }
+    Ok(info)
+}
+
+fn add_entry(log: &crate::NetLog, output: Option<&mut FileLog>, bytes: &[u8]) -> io::Result<()> {
     if !message(bytes, ADD_ENTRY, 0, 208) || wide(bytes, 56) != 40 || word(bytes, 64) != 497
         || wide(bytes, 72) != 24 || wide(bytes, 80) != 56 || wide(bytes, 88) != 64
         || wide(bytes, 96) != 24 || word(bytes, 104) != 25 || word(bytes, 108) == 0 || wide(bytes, 112) != 8
@@ -167,6 +213,17 @@ fn add_entry(log: &crate::NetLog, bytes: &[u8]) -> io::Result<()> {
         1 => log.end(source, id, "CERT_VERIFY_PROC_CREATED"),
         _ => return Err(protocol("unexpected certificate verifier event phase")),
     }
+    if let Some(log) = output {
+        let entry = serde_json_lenient::json!({
+            "type": word(bytes, 64), "phase": word(bytes, 68) + 1,
+            "time": ((wide(bytes, 144) as i64) / 1000).to_string(),
+            "source": {"type": word(bytes, 104), "id": word(bytes, 108) as i32,
+                "start_time": ((wide(bytes, 128) as i64) / 1000).to_string()}
+        });
+        if log.has_events { log.file.write_all(b",")?; }
+        log.file.write_all(&serde_json_lenient::to_vec(&entry)?)?;
+        log.has_events = true;
+    }
     Ok(())
 }
 
@@ -178,9 +235,37 @@ pub(super) struct NetworkBinding {
     listener: Option<u32>,
     proxy: Option<NetLogProxy>,
     log: crate::NetLog,
+    output: Option<FileLog>,
 }
 
 impl NetworkBinding {
+    pub(super) fn start_log(&mut self, parcel: InlineParcel, bytes: &[u8], mut file: File) -> io::Result<()> {
+        let route = self.service.as_mut().ok_or_else(|| protocol("missing NetworkService for file grant"))?;
+        route.check(parcel)?;
+        if self.params.is_none() || self.output.is_some() || self.proxy.is_some() || !file.metadata()?.is_file() {
+            return Err(protocol("unexpected NetLog file grant"));
+        }
+        let info = client_info(bytes)?;
+        let constants = serde_json_lenient::json!({
+            "clientInfo": info, "logCaptureMode": "Default", "logFormatVersion": 1,
+            "logEventPhase": {"PHASE_BEGIN": 1, "PHASE_END": 2, "PHASE_NONE": 0},
+            "logEventTypes": {"CERT_VERIFY_PROC_CREATED": 497}, "logSourceType": {"CERT_VERIFY_PROC_CREATED": 25}
+        });
+        file.write_all(b"{\"constants\":")?;
+        file.write_all(&serde_json_lenient::to_vec(&constants)?)?;
+        file.write_all(b",\"events\":[")?;
+        self.output = Some(FileLog { file, has_events: false });
+        route.delivered()
+    }
+
+    pub(super) fn finish_log(&mut self) -> io::Result<()> {
+        if let Some(mut log) = self.output.take() {
+            log.file.write_all(b"]}")?;
+            log.file.flush()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
             || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
@@ -200,7 +285,7 @@ impl NetworkBinding {
             if proxy.sink.matches(parcel.sublink) {
                 proxy.sink.check(parcel)?;
                 if !routers.is_empty() { return Err(protocol("unexpected handles on NetLog entry")); }
-                add_entry(&self.log, bytes)?;
+                add_entry(&self.log, self.output.as_mut(), bytes)?;
                 proxy.sink.delivered()?;
                 return Ok(None);
             }
@@ -236,7 +321,7 @@ impl NetworkBinding {
                 let sink = Route::adopt(link, sink)?;
                 let mut update = Reply::notification(source.central, source.outgoing, UPDATE_CAPTURE_MODES, 72);
                 update.payload[56..60].copy_from_slice(&16u32.to_le_bytes());
-                update.payload[64] = self.log.capture_modes();
+                update.payload[64] = if self.output.is_some() { 1 << 1 } else { 0 };
                 super::advance(&mut source.outgoing)?;
                 self.proxy = Some(NetLogProxy { _source: source, sink });
                 reply = Some(update);
@@ -267,21 +352,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_logging_decodes_the_browser_constants_and_rejects_other_configurations() {
+        let packet = include_bytes!("../../../services/tests/data/hydrogen-start-netlog.bin");
+        let size = word(packet, 116) as usize;
+        let bytes = &packet[120..120 + size];
+        assert_eq!(client_info(bytes).unwrap()["name"], "Chromium");
+        for at in [64, 72, 80, 84, 88, 96, 112, 192, 212] {
+            let mut invalid = bytes.to_vec();
+            invalid[at] ^= 1;
+            assert!(client_info(&invalid).is_err(), "invalid StartNetLog field {at}");
+        }
+    }
+
+    #[test]
     fn proxied_verifier_events_use_the_same_netlog_observer() {
         let begin = include_bytes!("../../../services/tests/data/hydrogen-netlog-entry-begin.bin");
         let end = include_bytes!("../../../services/tests/data/hydrogen-netlog-entry-end.bin");
         let log = crate::NetLog::enabled();
         let disabled = crate::NetLog::disabled();
         for entry in [begin, end] {
-            add_entry(&log, &entry[120..]).unwrap();
-            add_entry(&disabled, &entry[120..]).unwrap();
+            add_entry(&log, None, &entry[120..]).unwrap();
+            add_entry(&disabled, None, &entry[120..]).unwrap();
         }
         assert_eq!(log.render(), ["CERT_VERIFY_PROC_CREATED|PHASE_BEGIN|CERT_VERIFY_PROC_CREATED|1|",
             "CERT_VERIFY_PROC_CREATED|PHASE_END|CERT_VERIFY_PROC_CREATED|1|"]);
         assert!(disabled.render().is_empty());
         let mut invalid = begin[120..].to_vec();
         invalid[108..112].fill(0);
-        assert!(add_entry(&log, &invalid).is_err());
+        assert!(add_entry(&log, None, &invalid).is_err());
         assert_eq!(log.render().len(), 2);
     }
 

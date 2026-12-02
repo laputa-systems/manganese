@@ -15,6 +15,8 @@ mod network_greeting;
 mod node_link;
 pub mod parcel;
 
+#[doc(inline)]
+pub use bootstrap::receive_chunk as receive_with_descriptor;
 pub use node_link::{NodeLinkMemory, RouterState, RouterTransferReservation};
 
 /// Maximum payload length in bytes, excluding the four-byte header.

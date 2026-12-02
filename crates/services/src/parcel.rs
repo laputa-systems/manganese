@@ -89,6 +89,51 @@ impl InlineParcel {
     }
 }
 
+/// A single platform handle wrapped as a Mojo platform file.
+#[derive(Debug)]
+pub struct FileTransfer {
+    data_offset: u32,
+}
+
+impl FileTransfer {
+    /// Validates the channel extent and all array locations before allocation.
+    ///
+    /// # Errors
+    /// Returns InvalidData for unexpected handle counts, object layouts or extents.
+    pub fn from_header(header: &[u8; HEADER_BYTES]) -> io::Result<(InlineParcel, Self)> {
+        let field = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+        let frame = field(4);
+        let end = frame.checked_sub(56).ok_or_else(invalid_file)?;
+        if end < HEADER_BYTES as u32 || header[2..4] != 1u16.to_le_bytes()
+            || field(32) != end || field(92) != end - 16 || field(108) != 1 {
+            return Err(invalid_file());
+        }
+        let mut inline = *header;
+        inline[2..4].fill(0);
+        inline[4..8].copy_from_slice(&end.to_le_bytes());
+        inline[32..36].fill(0);
+        inline[92..96].fill(0);
+        inline[108..112].fill(0);
+        Ok((InlineParcel::decode(&inline)?, Self { data_offset: end + 16 }))
+    }
+
+    /// Checks the handle index, driver-object metadata and platform file type.
+    ///
+    /// # Errors
+    /// Returns InvalidData for an unsupported object or descriptor index.
+    pub fn validate(&self, trailer: &[u8; 56]) -> io::Result<()> {
+        let fields = [16, 1, 1, 0, 16, 1, self.data_offset, 1 << 16, 24, 16, 8, 4, 8, 0];
+        if !trailer.chunks_exact(4).zip(fields).all(|(field, value)| field == value.to_le_bytes()) {
+            return Err(invalid_file());
+        }
+        Ok(())
+    }
+}
+
+fn invalid_file() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid transferred platform file")
+}
+
 fn invalid_table() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid transferred router table")
 }
@@ -195,6 +240,25 @@ impl RouterTransfer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_grant_checks_every_object_offset_and_handle_index() {
+        let packet = include_bytes!("../tests/data/hydrogen-start-netlog.bin");
+        let header: &[u8; HEADER_BYTES] = packet[..HEADER_BYTES].try_into().unwrap();
+        let (parcel, file) = FileTransfer::from_header(header).unwrap();
+        let trailer: &[u8; 56] = packet[HEADER_BYTES + parcel.payload_len + parcel.padding()..].try_into().unwrap();
+        file.validate(trailer).unwrap();
+        for at in [2, 4, 32, 36, 88, 92, 96, 100, 104, 108, 112, 116] {
+            let mut invalid = *header;
+            invalid[at] ^= 8;
+            assert!(FileTransfer::from_header(&invalid).is_err(), "header field {at}");
+        }
+        for at in (0..56).step_by(4) {
+            let mut invalid = *trailer;
+            invalid[at] ^= 1;
+            assert!(file.validate(&invalid).is_err(), "file object field {at}");
+        }
+    }
 
     #[test]
     fn inline_receiver_rejects_the_frozen_parcel_with_a_transferred_router() {

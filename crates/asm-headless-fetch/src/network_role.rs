@@ -564,15 +564,27 @@ impl Socket {
         let mut inbound = self.receiving.lock().await;
         loop {
             let mut header = [0; HEADER_BYTES];
-            if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
+            let (count, descriptor) = self.stream.read_with(|socket| services::receive_with_descriptor(socket, &mut header[..1])).await?;
+            if count == 0 {
+                inbound.network.finish_log()?;
+                return Ok(None);
+            }
             stream.read_exact(&mut header[1..8]).await?;
-            validate_channel_prefix(header[..8].try_into().unwrap())?;
+            let mut prefix: [u8; 8] = header[..8].try_into().unwrap();
+            if descriptor.is_some() {
+                if prefix[2..4] != 1u16.to_le_bytes() { return Err(protocol("undeclared network parcel descriptor")); }
+                prefix[2..4].fill(0);
+            }
+            validate_channel_prefix(&prefix)?;
             stream.read_exact(&mut header[8..]).await?;
             let transferred = header[92..96] != [0; 4] && inbound.histogram.is_some();
-            let (parcel, table) = if transferred {
+            let (parcel, table, file_transfer) = if let Some(descriptor) = descriptor {
+                let (parcel, file) = services::parcel::FileTransfer::from_header(&header)?;
+                (parcel, None, Some((file, descriptor)))
+            } else if transferred {
                 let (parcel, table) = services::parcel::RouterTable::from_header(&header)?;
-                (parcel, Some(table))
-            } else { (InlineParcel::decode(&header)?, None) };
+                (parcel, Some(table), None)
+            } else { (InlineParcel::decode(&header)?, None, None) };
             if parcel.node_sequence != inbound.sequences.node || (parcel.sublink == initial && parcel.parcel_sequence != inbound.sequences.initial) {
                 return Err(protocol("unexpected network parcel sequence"));
             }
@@ -580,6 +592,13 @@ impl Socket {
             stream.read_exact(&mut bytes).await?;
             stream.read_exact(&mut [0; 7][..parcel.padding()]).await?;
             advance(&mut inbound.sequences.node)?;
+            if let Some((file, descriptor)) = file_transfer {
+                let mut trailer = [0; 56];
+                stream.read_exact(&mut trailer).await?;
+                file.validate(&trailer)?;
+                inbound.network.start_log(parcel, &bytes, descriptor.into())?;
+                continue;
+            }
             if parcel.sublink == initial {
                 advance(&mut inbound.sequences.initial)?;
                 if !transferred { return Ok(Some(bytes)); }

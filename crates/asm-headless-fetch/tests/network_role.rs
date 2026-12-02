@@ -525,6 +525,34 @@ fn a_pending_fetcher_releases_its_unstable_block_on_worker_close() {
 
 #[test]
 fn native_network_service_replies_after_binding_its_initial_remotes() {
+    replay_network_startup(None, None);
+}
+
+#[test]
+fn native_network_service_writes_proxied_events_to_the_granted_file() {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::from(rustix::fs::memfd_create("netlog", rustix::fs::MemfdFlags::CLOEXEC).unwrap());
+    let capture = std::env::var_os("MANGANESE_NETLOG_CAPTURE").map(std::path::PathBuf::from);
+    replay_network_startup(Some(&file), capture.as_deref());
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let log: serde_json_lenient::Value = serde_json_lenient::from_reader(file).unwrap();
+    let events: serde_json_lenient::Value = serde_json_lenient::from_slice(include_bytes!("../../services/tests/data/hydrogen-netlog-verifier-events.json")).unwrap();
+    if let Some(capture) = capture {
+        let reference: serde_json_lenient::Value = serde_json_lenient::from_reader(std::fs::File::open(capture.join("profile/events.json")).unwrap()).unwrap();
+        let begin = std::fs::read(capture.join("add-entry-begin.bin")).unwrap();
+        let id = i32::from_le_bytes(begin[228..232].try_into().unwrap());
+        let events: Vec<_> = reference["events"].as_array().unwrap().iter().filter(|e| e["source"]["id"] == id && e["type"] == 497).collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(log["events"], serde_json_lenient::json!(events));
+        assert_eq!(log["constants"]["clientInfo"], reference["constants"]["clientInfo"]);
+    } else {
+        assert_eq!(log["events"], events);
+    }
+    assert_eq!(log["constants"]["clientInfo"]["name"], "Chromium");
+    assert_eq!(log["constants"]["logCaptureMode"], "Default");
+}
+
+fn replay_network_startup(output: Option<&std::fs::File>, capture: Option<&Path>) {
     let (mut socket, guard, link, histogram) = start_transferred_fetcher();
     socket.write_all(include_bytes!("../../services/tests/data/hydrogen-fetcher-first-request.bin")).unwrap();
     let mut pong = [0; services::parcel::HEADER_BYTES + 64];
@@ -572,7 +600,29 @@ fn native_network_service_replies_after_binding_its_initial_remotes() {
     sink.mark_stable();
     let source_transfer = source.reserve_transfer().unwrap();
     let sink_transfer = sink.reserve_transfer().unwrap();
-    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-attach-netlog-proxy.bin")).unwrap();
+    let extra = u64::from(output.is_some());
+    if let Some(file) = output {
+        use std::mem::MaybeUninit;
+        use std::os::fd::AsFd;
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        let mut grant = match capture {
+            Some(root) => std::fs::read(root.join("start-netlog.bin")).unwrap(),
+            None => include_bytes!("../../services/tests/data/hydrogen-start-netlog.bin").to_vec(),
+        };
+        grant[24..32].copy_from_slice(&8u64.to_le_bytes());
+        grant[48..56].copy_from_slice(&query[48..56]);
+        let descriptors = [file.as_fd()];
+        let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut storage);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&descriptors)));
+        let sent = sendmsg(&socket, &[std::io::IoSlice::new(&grant[..1])], &mut control, SendFlags::NOSIGNAL).unwrap();
+        assert_eq!(sent, 1);
+        socket.write_all(&grant[1..]).unwrap();
+    }
+    let mut attach = *include_bytes!("../../services/tests/data/hydrogen-attach-netlog-proxy.bin");
+    attach[24..32].copy_from_slice(&(8 + extra).to_le_bytes());
+    attach[56..64].copy_from_slice(&(3 + extra).to_le_bytes());
+    socket.write_all(&attach).unwrap();
     source_transfer.sent();
     sink_transfer.sent();
     socket.read_exact(&mut header).unwrap();
@@ -584,19 +634,23 @@ fn native_network_service_replies_after_binding_its_initial_remotes() {
     assert_eq!(modes[16..20], [0; 4]);
     assert_eq!(modes[24..32], [0; 8]);
     assert_eq!(modes[56..64], 16u64.to_le_bytes());
-    assert_eq!(modes[64..72], [0; 8]);
+    assert_eq!(modes[64..72], (extra << 1).to_le_bytes());
     assert!(source.both_sides_stable() && sink.both_sides_stable());
-    for (sequence, captured) in [
-        (9u64, include_bytes!("../../services/tests/data/hydrogen-netlog-entry-begin.bin")),
-        (10, include_bytes!("../../services/tests/data/hydrogen-netlog-entry-end.bin")),
+    for (sequence, name, captured) in [
+        (9u64, "add-entry-begin.bin", include_bytes!("../../services/tests/data/hydrogen-netlog-entry-begin.bin")),
+        (10, "add-entry-end.bin", include_bytes!("../../services/tests/data/hydrogen-netlog-entry-end.bin")),
     ] {
-        let mut entry = *captured;
-        entry[24..32].copy_from_slice(&sequence.to_le_bytes());
+        let mut entry = match capture {
+            Some(root) => std::fs::read(root.join(name)).unwrap(),
+            None => captured.to_vec(),
+        };
+        entry[56..64].copy_from_slice(&(sequence - 9).to_le_bytes());
+        entry[24..32].copy_from_slice(&(sequence + extra).to_le_bytes());
         entry[48..56].copy_from_slice(&25u64.to_le_bytes());
         socket.write_all(&entry).unwrap();
     }
-    query[24..32].copy_from_slice(&11u64.to_le_bytes());
-    query[56..64].copy_from_slice(&4u64.to_le_bytes());
+    query[24..32].copy_from_slice(&(11 + extra).to_le_bytes());
+    query[56..64].copy_from_slice(&(4 + extra).to_le_bytes());
     query[144..152].copy_from_slice(&457u64.to_le_bytes());
     socket.write_all(&query).unwrap();
     socket.read_exact(&mut header).unwrap();

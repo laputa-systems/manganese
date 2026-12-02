@@ -89,7 +89,9 @@ pub(super) fn receive_descriptor(stream: &UnixStream, bytes: &mut [u8]) -> io::R
     let mut pending = bytes;
     let mut descriptor = None;
     while !pending.is_empty() {
-        let (count, handle) = receive_chunk(stream, pending)?;
+        let (count, handle) = receive_chunk(stream, pending).map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock { invalid() } else { error }
+        })?;
         if count == 0 { return Err(invalid()); }
         match (&descriptor, handle) {
             (None, Some(fd)) => descriptor = Some(fd),
@@ -101,7 +103,11 @@ pub(super) fn receive_descriptor(stream: &UnixStream, bytes: &mut [u8]) -> io::R
     descriptor.ok_or_else(invalid)
 }
 
-fn receive_chunk(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
+/// Receives a nonblocking stream chunk and takes ownership of at most one attached descriptor.
+///
+/// # Errors
+/// Returns WouldBlock if no bytes are ready, or InvalidData for truncated or excess ancillary records.
+pub fn receive_chunk(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid launch descriptor record");
     let mut control = ControlSpace { alignment: [], bytes: [0; rustix::cmsg_space!(ScmRights(1))] };
     let mut iov = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
@@ -121,7 +127,6 @@ fn receive_chunk(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Op
         let error = io::Error::last_os_error();
         match error.kind() {
             io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => return Err(invalid()),
             _ => return Err(error),
         }
     };

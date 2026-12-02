@@ -1247,11 +1247,30 @@ time and event time. The network child sends UpdateCaptureModes to the
 browser on the source endpoint. The browser sends AddEntry to the child on
 the sink endpoint.
 
-The execed worker adopts both transferred routes and advertises disabled
-capture. Its integration test replays two in-flight verifier entries followed
-by QueryVersion to check continued dispatch. The service observer test also
-exercises enabled capture of these events. Native StartNetLog, delivery to a
-broker-granted file, and other event shapes remain open.
+The execed worker accepts a single file grant for unbounded, default-mode
+JSON logging. It checks the platform-file trailer and the Mojo parameters,
+decodes the browser's client metadata, and streams the proxied certificate
+verifier events to the supplied descriptor. Closing the control stream
+finishes the JSON document and releases the file. The worker advertises
+capture mode 2 when logging and zero otherwise. It accepts in-flight
+verifier entries in either case.
+
+To compare a fresh capture, set `MANGANESE_NETLOG_CAPTURE` to the run
+directory printed by the probe above and run the following with the
+[adapted worker standard library](#network-process-request-witness):
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test network_role native_network_service_writes_proxied_events_to_the_granted_file -- --exact
+```
+
+The test passes an open file to the execed worker and compares both events
+(including original IDs and timestamps) and the complete clientInfo
+dictionary to Hydrogen's export. With the variable unset it replays the
+checked-in capture. The candidate exports constants for the verifier
+events it supports. Other event types, capture modes, file formats,
+bounded logging, and general broker IPC remain open.
+
 
 and [Mojo trace method names](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/public/tools/bindings/generators/cpp_templates/interface_definition.tmpl).
 

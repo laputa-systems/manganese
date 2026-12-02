@@ -104,8 +104,6 @@ impl NetLog {
         self.emit(source, id, kind, Phase::None, params);
     }
 
-    pub(crate) fn capture_modes(&self) -> u8 { if self.enabled { 1 << 1 } else { 0 } }
-
     pub fn render(&self) -> Vec<String> {
         self.state.borrow().lines.clone()
     }

@@ -74,7 +74,7 @@ def browser_entries(directory: Path) -> tuple[list[bytes], bytes]:
     return packets, unique(grants, 'NetLog output file grant')
 
 
-def compare(root: Path, trace: Path) -> tuple[bytes, bytes, int]:
+def compare(root: Path, trace: Path) -> tuple[bytes, bytes, bytes, int]:
     events = json.loads((root / 'profile/network-methods.json').read_bytes())['traceEvents']
     def pid(process):
         return unique(list({e['pid'] for e in events if e['name'] == 'process_name' and e['args']['name'] == process}), process)
@@ -92,9 +92,10 @@ def compare(root: Path, trace: Path) -> tuple[bytes, bytes, int]:
             return struct.unpack_from('<I4xI', packet, 132)
         return None
     registration = unique([p for p in packets if identity(p) in attach], 'NetLog proxy attachment')
-    if identity(grant) not in start or struct.unpack_from('<QQ', grant, 48) != (16, 3):
+    route, sequence = struct.unpack_from('<QQ', grant, 48)
+    if identity(grant) not in start or sequence != 3:
         raise ValueError('file grant did not reach the network service in StartNetLog')
-    if struct.unpack_from('<QQ', registration, 48) != (16, 4):
+    if struct.unpack_from('<QQ', registration, 48) != (route, sequence + 1):
         raise ValueError('NetLog proxy attachment did not follow the output file grant')
     if struct.unpack_from('<QII', grant, 192) != (2**64 - 1, 1, 0):
         raise ValueError('expected unbounded default-mode JSON logging')
@@ -122,14 +123,15 @@ def compare(root: Path, trace: Path) -> tuple[bytes, bytes, int]:
         pairs[source_id, start][phase] = p
     for pair in pairs.values():
         if 0 in pair and 1 in pair:
-            return pair[0], pair[1], mode_method
+            return grant, pair[0], pair[1], mode_method
     raise ValueError('missing inline browser begin/end pair matched to dispatch and exported NetLog')
 
 
 def main() -> None:
     root = launch.new_run_dir('network-netlog-proxy', 'x86_64-headed')
     trace = capture_startup(root, '--log-net-log=/profile/events.json')
-    begin, end, mode = compare(root, trace)
+    grant, begin, end, mode = compare(root, trace)
+    (root / 'start-netlog.bin').write_bytes(grant)
     (root / 'add-entry-begin.bin').write_bytes(begin)
     (root / 'add-entry-end.bin').write_bytes(end)
     print(f'UpdateCaptureModes {mode:#x}; matched CERT_VERIFY_PROC_CREATED begin/end in frozen NetLog')
