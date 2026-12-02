@@ -482,7 +482,7 @@ fn transferred_fetcher_answers_queued_and_central_pings() {
     ping[48..56].copy_from_slice(&14u64.to_le_bytes());
     ping[56..64].copy_from_slice(&2u64.to_le_bytes());
     socket.write_all(&ping).unwrap();
-    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    assert_eq!(socket.read_exact(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(!guard.finish().unwrap().success());
     drop(state);
     let recycled = link.allocate_router_state().unwrap();
