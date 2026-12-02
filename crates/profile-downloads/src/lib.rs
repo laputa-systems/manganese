@@ -91,6 +91,7 @@ pub struct DownloadRecord {
     receipt: ReceiptContext,
     write_receipt_context: bool,
     partial_hash: Vec<u8>,
+    partial_hash_changed: bool,
     has_received_slices: bool,
     has_request_headers: bool,
     has_arbitrary_range: bool,
@@ -130,7 +131,7 @@ impl DownloadRecord {
             random.read_exact(&mut bytes)?;
             let id = u64::from_ne_bytes(bytes);
             if id != 0 { return Ok(Self { checkpoint, original: None, navigation_ukm_id: Some(id), navigation_started_ms: Some(started),
-                receipt, write_receipt_context, partial_hash: Vec::new(), has_received_slices: false,
+                receipt, write_receipt_context, partial_hash: Vec::new(), partial_hash_changed: false, has_received_slices: false,
                 has_request_headers: false, has_arbitrary_range: false }); }
         }
         Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "random source returned zero UKM identifiers")))
@@ -141,6 +142,12 @@ impl DownloadRecord {
 
     /// The opaque native hash bytes; Chromium clears these when recovering an in-progress crash.
     pub fn partial_hash(&self) -> &[u8] { &self.partial_hash }
+
+    /// Sets the recorded raw SHA-256 digest, or explicitly clears it to native empty bytes.
+    pub fn set_partial_hash(&mut self, hash: Option<[u8; 32]>) {
+        self.partial_hash = hash.map_or_else(Vec::new, |hash| hash.to_vec());
+        self.partial_hash_changed = true;
+    }
 
     /// Whether native received slices are present; their parallel-resume semantics are not modeled.
     pub fn has_received_slices(&self) -> bool { self.has_received_slices }
@@ -186,14 +193,14 @@ impl DownloadRecord {
         let range_to = progress.one_int(32)?.unwrap_or(u64::MAX) as i64;
         let has_arbitrary_range = range_from != -1 || range_to != -1;
         Ok(Self { checkpoint, original: Some(bytes.to_vec()), navigation_ukm_id: None, navigation_started_ms: None,
-            receipt, write_receipt_context: false, partial_hash, has_received_slices, has_request_headers, has_arbitrary_range })
+            receipt, write_receipt_context: false, partial_hash, partial_hash_changed: false, has_received_slices, has_request_headers, has_arbitrary_range })
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
         validate_checkpoint(&self.checkpoint)?;
         let (mut root, mut info, mut progress, before) = if let Some(original) = &self.original {
             let old = Self::decode(&self.checkpoint.guid, original)?;
-            if old.checkpoint == self.checkpoint { return Ok(original.clone()); }
+            if old.checkpoint == self.checkpoint && !self.partial_hash_changed { return Ok(original.clone()); }
             let root = Message::parse(original)?;
             let info = Message::parse(root.one_bytes(1)?.ok_or(Error::Malformed)?)?;
             let progress = Message::parse(info.one_bytes(4)?.ok_or(Error::Malformed)?)?;
@@ -211,6 +218,7 @@ impl DownloadRecord {
         if before.as_ref().is_none_or(|old| old.received_bytes != c.received_bytes) { progress.replace(15, vec![field_int(15, c.received_bytes as u64)]); }
         if before.as_ref().is_none_or(|old| old.state != c.state) { progress.replace(21, vec![field_int(21, c.state as i64 as u64)]); }
         if before.as_ref().is_none_or(|old| old.interrupt_reason != c.interrupt_reason) { progress.replace(23, vec![field_int(23, c.interrupt_reason as i64 as u64)]); }
+        if self.partial_hash_changed { progress.replace(19, vec![field_bytes(19, &self.partial_hash)]); }
         if before.is_none() {
             if self.write_receipt_context {
                 progress.replace(4, vec![field_bytes(4, self.receipt.tab_url.as_bytes())]);
@@ -343,6 +351,7 @@ impl DownloadStore {
         batch.put(&key, &value);
         self.db.write(batch, true)?;
         record.original = Some(value);
+        record.partial_hash_changed = false;
         Ok(())
     }
 
@@ -769,6 +778,69 @@ mod tests {
             (others(root, 1), others(info, 4), others(progress, 8))
         };
         assert_eq!(project(&before), project(&after));
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn partial_hash_set_and_clear_survive_reopen_without_changing_other_fields() {
+        let profile = fixture("partial-hash");
+        let initial = DownloadRecord::new(checkpoint()).unwrap();
+        let guid = initial.checkpoint.guid.clone();
+        let key = db_key(&guid).unwrap();
+        let mut root = Message::parse(&initial.encode().unwrap()).unwrap();
+        let mut info = Message::parse(root.one_bytes(1).unwrap().unwrap()).unwrap();
+        let mut progress = Message::parse(info.one_bytes(4).unwrap().unwrap()).unwrap();
+        progress.replace(19, vec![field_bytes(19, &[0, 255, 17])]);
+        progress.0.push(field_int(35, 1));
+        info.0.push(field_bytes(77, b"opaque info"));
+        info.replace(4, vec![field_bytes(4, &progress.encode())]);
+        root.0.push(field_int(77, 7));
+        root.replace(1, vec![field_bytes(1, &info.encode())]);
+        let before = root.encode();
+        let mut db = leveldb::open_db(&profile.join("Default/shared_proto_db"), &ChromiumOptions::default()).unwrap();
+        let mut batch = WriteBatch::default(); batch.put(&key, &before); db.write(batch, true).unwrap(); db.close().unwrap();
+        let project = |bytes: &[u8]| {
+            let root = Message::parse(bytes).unwrap();
+            let info = Message::parse(root.one_bytes(1).unwrap().unwrap()).unwrap();
+            let progress = Message::parse(info.one_bytes(4).unwrap().unwrap()).unwrap();
+            let others = |message: Message, excluded| message.0.into_iter().filter(|field| field.number != excluded).map(|field| field.raw).collect::<Vec<_>>();
+            (others(root, 1), others(info, 4), others(progress, 19))
+        };
+        let mut store = DownloadStore::open(&profile).unwrap();
+        let mut record = store.get(&guid).unwrap().unwrap();
+        let mut stale = store.get(&guid).unwrap().unwrap();
+        assert_eq!(record.partial_hash(), &[0, 255, 17]);
+        assert_eq!(record.encode().unwrap(), before);
+        let digest = [0xa5; 32];
+        record.set_partial_hash(Some(digest));
+        store.put(&mut record).unwrap();
+        stale.set_partial_hash(None);
+        assert!(matches!(store.put(&mut stale), Err(Error::Conflict)));
+        store.close().unwrap();
+        let mut store = DownloadStore::open(&profile).unwrap();
+        let mut record = store.get(&guid).unwrap().unwrap();
+        assert_eq!(record.partial_hash(), &digest);
+        let set_bytes = record.original.clone().unwrap();
+        assert_eq!(project(&before), project(&set_bytes));
+        record.set_partial_hash(None);
+        store.put(&mut record).unwrap();
+        store.close().unwrap();
+        let mut store = DownloadStore::open(&profile).unwrap();
+        let mut record = store.get(&guid).unwrap().unwrap();
+        assert!(record.partial_hash().is_empty());
+        let cleared = record.original.clone().unwrap();
+        assert_eq!(project(&before), project(&cleared));
+        let root = Message::parse(&cleared).unwrap();
+        let info = Message::parse(root.one_bytes(1).unwrap().unwrap()).unwrap();
+        let progress = Message::parse(info.one_bytes(4).unwrap().unwrap()).unwrap();
+        assert_eq!(progress.one_bytes(19).unwrap(), Some(&[][..]));
+        store.put(&mut record).unwrap();
+        assert_eq!(record.original.as_ref().unwrap(), &cleared);
+        store.close().unwrap();
+        let mut db = leveldb::open_db(&profile.join("Default/shared_proto_db"), &ChromiumOptions::default()).unwrap();
+        assert_eq!(db.get(&key).unwrap().unwrap().as_ref(), cleared);
+        assert_eq!(db.get(b"other-namespace").unwrap().unwrap().as_ref(), b"keep unchanged");
+        db.close().unwrap();
         fs::remove_dir_all(profile).unwrap();
     }
 
