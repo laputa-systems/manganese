@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / 'oracle/launch'))
 import appliance
 import launch
 import peer
+from records import download_records
 from witness import download_files, history
 from witness_signals import run_interruptible
 
@@ -27,7 +28,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/download-restart/host_abrupt.py /path/to/verified/browser. Ctrl-C stops the session and exits by SIGINT; a second Ctrl-C forces exit.')
     parser.add_argument('browser_root', type=Path, help='verified extracted Hydrogen browser root')
     parser.add_argument('--clean', action='store_true', help='close the browser normally instead of killing it')
+    parser.add_argument('--hold', type=float, default=0, help='seconds to hold after the partial file is written')
+    parser.add_argument('--validator', choices=('strong', 'weak', 'none'), default='strong', help='origin entity validator')
     args = parser.parse_args()
+    if args.hold < 0 or args.hold > 30:
+        parser.error('--hold must be between 0 and 30 seconds')
     browser_root = args.browser_root.resolve(strict=True)
     if browser_root.parent.name != '0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7' or not (browser_root.parent / 'verified').is_file():
         raise ValueError('browser root is not the pinned verified Hydrogen extraction')
@@ -35,7 +40,7 @@ def main() -> None:
     profile, disk, downloads, files = (run_dir / name for name in ('profile', 'disk', 'downloads', 'fixture'))
     for directory in (profile, downloads, files):
         directory.mkdir()
-    peer.FILES, peer.DOWNLOADS, peer.DOWNLOAD_PATH = files, downloads, str(downloads)
+    peer.FILES, peer.DOWNLOADS, peer.DOWNLOAD_PATH, peer.VALIDATOR = files, downloads, str(downloads), args.validator
     process = None
     with ExitStack() as cleanup:
         server = cleanup.enter_context(socketserver.ThreadingTCPServer(('127.0.0.1', 0), peer.Peer))
@@ -70,7 +75,7 @@ def main() -> None:
             process = start_browser()
             output = StringIO()
             with redirect_stdout(output):
-                peer.start(abrupt=not args.clean)
+                peer.start(abrupt=not args.clean, hold_seconds=args.hold)
             started = json.loads(output.getvalue())
             if not args.clean:
                 if os.getpgid(process.pid) != process.pid:
@@ -80,7 +85,18 @@ def main() -> None:
             if status != (0 if args.clean else -signal.SIGKILL):
                 raise ValueError(f'unexpected browser stop status: {status}')
             process = None
-            after_kill = {'files': download_files(downloads), 'history': history(profile)}
+            guid = started['begin']['guid'].encode('ascii')
+            hits = []
+            for path in profile.rglob('*'):
+                if path.is_file():
+                    data = path.read_bytes()
+                    if guid in data:
+                        hits.append({'path': str(path.relative_to(profile)), 'size': len(data),
+                                     'guid_offset': data.find(guid), 'etag_offset': data.find(b'"download-restart"'),
+                                     'path_offset': data.find(b'restart.bin')})
+                        if path.parent.name == 'shared_proto_db' and path.suffix == '.log':
+                            hits[-1]['records'] = download_records(path, started['begin']['guid'])
+            after_kill = {'files': download_files(downloads), 'history': history(profile), 'guid_hits': hits}
             process = start_browser()
             output = StringIO()
             with redirect_stdout(output):
@@ -118,6 +134,19 @@ def main() -> None:
                 return
             if after_kill['files'] != [partial] or after_kill['history']['downloads'] or after_kill['history']['downloads_url_chains']:
                 raise ValueError(f'unexpected state after SIGKILL: {after_kill}')
+            record_sets = [item['records'] for item in after_kill['guid_hits'] if item.get('records')]
+            if len(record_sets) != 1:
+                raise ValueError(f'expected one shared ProtoDatabase log: {after_kill}')
+            record = record_sets[0][-1]
+            if (record['guid'], record['urls'], record['current_path'], record['target_path'], record['total_bytes'], record['state'], record['interrupt_reason']) != (
+                initial['begin']['guid'], ['http://forms.test/attachment'], str(downloads / 'restart.bin.crdownload'),
+                str(downloads / 'restart.bin'), len(expected), 0, 0
+            ):
+                raise ValueError(f'unexpected persisted download record: {record}')
+            expected_etag = '"download-restart"' if args.validator == 'strong' else ''
+            expected_date = 'Sat, 01 Nov 2025 00:00:00 GMT' if args.validator == 'strong' else ''
+            if (record['etag'], record['last_modified']) != (expected_etag, expected_date):
+                raise ValueError(f'unexpected persisted validators: {record}')
             ui = restarted['ui']
             if (restarted['requests_before_retry'], restarted['events'], ui.get('label'), ui.get('resume'),
                 ui.get('resumeHidden'), ui.get('retryHidden'), restarted['retry_clicked'], restarted['retry_events']) != (
@@ -125,14 +154,19 @@ def main() -> None:
             ):
                 raise ValueError(f'unexpected resumed item: {restarted}')
             requests = result['requests']
-            if len(requests) != 2 or any('\r\nrange:' in request.lower() or '\r\nif-range:' in request.lower() for request in requests) or '\r\naccept-encoding: identity\r\n' not in requests[1].lower():
+            if len(requests) != 2 or '\r\naccept-encoding: identity\r\n' not in requests[1].lower():
                 raise ValueError(f'unexpected resume requests: {requests}')
+            headers = {key.lower(): value.strip() for key, value in
+                       (line.split(':', 1) for line in requests[1].split('\r\n')[1:] if ':' in line)}
+            expected_range = (f'bytes={record["received_bytes"]}-', expected_etag) if record['received_bytes'] and expected_etag else (None, None)
+            if (headers.get('range'), headers.get('if-range')) != expected_range:
+                raise ValueError(f'resume range does not match persisted state: {record}, {headers}')
             rows = result['after_restart']['history']['downloads']
             if result['after_restart']['files'] != [complete] or len(rows) != 1:
                 raise ValueError('resumed file or history differs')
             row = rows[0]
             if (row['guid'], row['received_bytes'], row['total_bytes'], row['state'], row['interrupt_reason'], row['etag'], row['last_modified']) != (
-                initial['begin']['guid'], len(expected), len(expected), 1, 50, '"download-restart"', 'Sat, 01 Nov 2025 00:00:00 GMT'
+                initial['begin']['guid'], len(expected), len(expected), 1, 50, expected_etag, expected_date
             ):
                 raise ValueError(f'unexpected completed history row: {row}')
             (files / 'result.json').write_text(json.dumps(result, indent=2))
