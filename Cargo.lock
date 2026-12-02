@@ -2445,6 +2445,7 @@ name = "profile-local-storage"
 version = "0.1.0"
 dependencies = [
  "leveldb",
+ "rapidhash",
  "url",
 ]
 
