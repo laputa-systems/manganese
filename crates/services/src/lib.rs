@@ -229,6 +229,16 @@ impl ProcessGuard {
         self.child.as_ref().expect("child remains owned until guard is consumed").id()
     }
 
+    /// Reap the child if it has exited, without waiting for a running child.
+    ///
+    /// The exit status is retained for later calls.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the process status cannot be retrieved.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.as_mut().expect("child remains owned until guard is consumed").try_wait()
+    }
+
     /// Close the channel and wait for the child, returning its exit status.
     pub fn finish(mut self) -> io::Result<ExitStatus> {
         self.control.shutdown(Shutdown::Both)?;

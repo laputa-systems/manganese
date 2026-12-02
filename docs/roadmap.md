@@ -249,7 +249,8 @@ The network service is the first process-host consumer. The real child sets
 Linux `NoNewPrivs` and installs a synchronized filter before serving its
 inherited IPC channel. Native Linux tests confirm socket, exec and pathname
 decisions and continued use of preopened descriptors. The network role
-discards unclaimed descriptors at exec entry. The browser owns the
+discards unclaimed descriptors at exec entry. The browser gives socket drain
+and child exit one shutdown deadline and reaps a stalled worker. It owns the
 trust anchor, profile, cache and download paths. It supplies the anchor over
 inherited IPC via a fixed-size shared-memory descriptor. The document service
 builds without assembly test support.

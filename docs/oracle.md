@@ -973,9 +973,13 @@ witness to that child. The appliance client observes the loader and response hea
 while the peer still holds the body. It reads the completed body and sends the
 learned cookie on the next request. Closing a CDP target cancels its pending relay
 connection, after which the same child accepts another request. Browser shutdown
-closes the control connection and reaps the child. A stalled target can share
-the child with another document. The child handles up to 32 active requests and
-labels each head, body and terminal response with its request identity.
+uses one five-second deadline for draining the control connection and waiting
+for child exit. The browser terminates and reaps a worker that outlives the
+deadline, then reports a timeout. The regression worker closes its control
+socket and waits on a separate gate so the test can distinguish EOF from exit.
+A stalled target can share the child with another document. The child handles
+up to 32 active requests and labels each head, body and terminal response with
+its request identity.
 
 The committed-document resource API uses the same child. The browser receives a
 head and sends its policy decision before the child consumes the body. A held

@@ -8,6 +8,7 @@ use std::pin::pin;
 use std::process::{Command, ExitStatus};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smol::Async;
@@ -24,6 +25,8 @@ use crate::network_trace::{Stamp, WorkerPhase};
 pub(crate) const BODY_FRAME: usize = 64 * 1024;
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClientMessage {
@@ -433,10 +436,26 @@ impl NetworkRole {
     /// Closes the control connection and waits for the child to exit.
     ///
     /// # Errors
-    /// Returns an I/O error if the child cannot be reaped.
+    /// Returns an I/O error if the child cannot be reaped. A child that
+    /// exceeds the shutdown deadline is terminated and reaped before returning
+    /// a timeout.
     pub fn close(self) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        self.socket.stream.get_ref().shutdown(Shutdown::Both)?;
         drop(self.socket);
-        self.process.finish()
+        smol::block_on(wait_for_worker_exit(self.process, deadline))
+    }
+}
+
+pub(crate) async fn wait_for_worker_exit(mut process: services::ProcessGuard, deadline: Instant) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = process.try_wait()? { return Ok(status); }
+        let now = Instant::now();
+        if now >= deadline {
+            smol::unblock(move || process.terminate()).await?;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "the network process did not exit by the shutdown deadline"));
+        }
+        smol::Timer::at((now + EXIT_POLL_INTERVAL).min(deadline)).await;
     }
 }
 

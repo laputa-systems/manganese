@@ -3,19 +3,19 @@ use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::Instant;
 
 use devtools_endpoint::endpoint::{DocumentCapture, monotonic_timestamp};
 use diagnostics::Collector;
 use smol::channel::{Receiver, Sender};
 
 use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkRole,
-    ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
+    ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, SHUTDOWN_TIMEOUT, ServerMessage,
+    Socket, TransportHead, wait_for_worker_exit};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct ProcessDocuments {
     requests: Sender<Request>,
@@ -121,11 +121,14 @@ async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: N
         result
     };
     drop(socket);
-    if let Err(error) = result {
-        let _ = smol::unblock(move || process.terminate()).await;
-        return Err(error);
-    }
-    let status = smol::unblock(move || process.finish()).await?;
+    let deadline = match result {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            let _ = smol::unblock(move || process.terminate()).await;
+            return Err(error);
+        }
+    };
+    let status = wait_for_worker_exit(process, deadline).await?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("network process exited with {status}"))) }
 }
 
@@ -137,7 +140,7 @@ enum Event {
 }
 
 async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
-    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>) -> io::Result<()> {
+    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     loop {
         let queued = async {
@@ -161,13 +164,14 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
         };
         match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
             Event::Requested(Err(_)) => {
+                let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                 socket.close_writes()?;
                 let drain = async {
                     while replies.recv().await.map_err(|_| service_closed())??.is_some() {}
-                    Ok(())
+                    Ok(deadline)
                 };
                 let timeout = async {
-                    smol::Timer::after(SHUTDOWN_TIMEOUT).await;
+                    smol::Timer::at(deadline).await;
                     Err(io::Error::new(io::ErrorKind::TimedOut, "the network process did not close its socket"))
                 };
                 return smol::future::or(drain, timeout).await;
@@ -300,6 +304,49 @@ mod tests {
         command.args(["--ignored", "--exact", "process_documents::tests::resource_stream_child", "--nocapture"])
             .env("MANGANESE_RESOURCE_TEST_RELAY", address.to_string());
         NetworkRole::spawn(command).unwrap()
+    }
+
+    #[test]
+    #[ignore = "runs only as the stalled child network role"]
+    fn socket_eof_without_process_exit_child() {
+        use std::io::Read;
+        let gate = std::env::var("MANGANESE_TEST_EXIT_GATE").unwrap();
+        let mut gate = std::net::TcpStream::connect(gate).unwrap();
+        let mut control = services::Channel::attach_stdin().unwrap();
+        assert!(control.receive().unwrap().is_none());
+        control.into_stream().shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(gate.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_shutdown_deadline_covers_process_exit_after_socket_eof() {
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(async {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = smol::net::TcpListener::bind(address).await.unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--ignored", "--exact", "process_documents::tests::socket_eof_without_process_exit_child"])
+                .env("MANGANESE_TEST_EXIT_GATE", listener.local_addr().unwrap().to_string());
+            let role = NetworkRole::spawn(command).unwrap();
+            let pid = role.pid();
+            let (gate, _) = smol::future::or(listener.accept(), async {
+                smol::Timer::after(Duration::from_secs(3)).await;
+                Err(io::ErrorKind::TimedOut.into())
+            }).await.unwrap();
+            let (documents, mut worker) = ProcessDocuments::start(&executor, role, Arc::default());
+            documents.close();
+            let result = smol::future::or(async { Some((&mut worker).await) }, async {
+                smol::Timer::after(SHUTDOWN_TIMEOUT + Duration::from_secs(2)).await;
+                None
+            }).await;
+            drop(gate);
+            let Some(result) = result else {
+                let _ = worker.await;
+                panic!("the browser waited for the worker after the shutdown deadline");
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "worker was not reaped");
+        }));
     }
 
     fn parameters(url: &str) -> RequestParameters {
