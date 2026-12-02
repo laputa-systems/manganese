@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import socket
 import socketserver
 import ssl
@@ -14,6 +15,8 @@ from cdp import Cdp
 
 HOST = 'verified.https.test'
 BODY = 'cached TLS document'
+ENTITY = ''.join(chr(33 + ((index * 37 + index // 251) % 90)) for index in range(262144))
+ETAG = '"https-sparse-entity"'
 EVIDENCE = Path('/fixture')
 
 
@@ -108,6 +111,21 @@ class Peer(socketserver.BaseRequestHandler):
                 log.write(json.dumps(request.decode('latin-1')) + '\n')
             if not request.startswith(b'GET /document HTTP/1.1\r\n'):
                 raise ValueError(f'unexpected request: {request!r}')
+            if server.sparse:
+                headers = dict(line.split(b':', 1) for line in request.split(b'\r\n')[1:] if b':' in line)
+                value = next((value.strip() for key, value in headers.items() if key.lower() == b'range'), None)
+                match = re.fullmatch(rb'bytes=(\d+)-(\d+)', value or b'')
+                if match is None:
+                    raise ValueError(f'unexpected sparse request: {request!r}')
+                start, end = (int(value) for value in match.groups())
+                if not 0 <= start <= end < len(ENTITY):
+                    raise ValueError(f'invalid sparse range {value!r}')
+                data = ENTITY[start:end + 1].encode('ascii')
+                stream.sendall(b'HTTP/1.1 206 Partial Content\r\nContent-Type: text/plain\r\n'
+                               b'Cache-Control: max-age=3600\r\nAccept-Ranges: bytes\r\n'
+                               + f'ETag: {ETAG}\r\nContent-Range: bytes {start}-{end}/{len(ENTITY)}\r\n'
+                                 f'Content-Length: {len(data)}\r\nConnection: close\r\n\r\n'.encode('ascii') + data)
+                return
             data = BODY.encode('ascii')
             stream.sendall(b'HTTP/1.1 200 Fine\r\nContent-Type: text/plain\r\nCache-Control: max-age=3600\r\n'
                            + f'Content-Length: {len(data)}\r\nConnection: close\r\n\r\n'.encode('ascii') + data)
@@ -117,23 +135,27 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
     context: ssl.SSLContext
+    sparse: bool
 
 
-def serve(*, http2: bool = False) -> None:
+def serve(*, http2: bool = False, sparse: bool = False) -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain('/fixture/chain.pem', '/fixture/key.pem')
     context.set_alpn_protocols(['h2'] if http2 else ['http/1.1'])
     with Server(('127.0.0.1', 1080), Peer) as server:
         server.context = context
+        server.sparse = sparse
         (EVIDENCE / 'ready').write_text('ready')
         server.serve_forever()
 
 
-def observe(*, block_favicon: bool = True) -> None:
+def observe(*, block_favicon: bool = True, requested_range: str | None = None) -> None:
     client = Cdp.connect_when_ready()
     try:
         page = client.page()
         client.send('Network.enable', session=page)
+        if requested_range is not None:
+            client.send('Network.setExtraHTTPHeaders', {'headers': {'Range': requested_range}}, session=page)
         if block_favicon:
             client.send('Network.setBlockedURLs', {'urls': ['*favicon.ico']}, session=page)
         navigation = client.send('Page.navigate', {'url': f'https://{HOST}/document'}, session=page)
@@ -150,11 +172,11 @@ def observe(*, block_favicon: bool = True) -> None:
         client.close()
 
 
-def candidate() -> None:
+def candidate(*, requested_range: str | None = None) -> None:
     with subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=subprocess.DEVNULL,
                           user=1000, group=27, extra_groups=[]) as service:
         try:
-            observe(block_favicon=False)
+            observe(block_favicon=False, requested_range=requested_range)
             if service.wait(timeout=15) != 0:
                 raise RuntimeError('candidate did not exit cleanly')
         finally:
@@ -164,4 +186,7 @@ def candidate() -> None:
 
 
 if __name__ == '__main__':
-    {'serve': serve, 'serve-h2': lambda: serve(http2=True), 'observe': observe, 'candidate': candidate}[sys.argv[1]]()
+    requested_range = sys.argv[2] if len(sys.argv) > 2 else None
+    {'serve': serve, 'serve-h2': lambda: serve(http2=True), 'serve-sparse': lambda: serve(sparse=True),
+     'observe': lambda: observe(requested_range=requested_range),
+     'candidate': lambda: candidate(requested_range=requested_range)}[sys.argv[1]]()
