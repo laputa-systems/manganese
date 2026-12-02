@@ -886,9 +886,29 @@ cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless
   --test network_role network_worker_sets_no_new_privileges_before_serving_requests
 ```
 
-An x86-64 Linux syscall trace observed one successful `PR_SET_NO_NEW_PRIVS`
-call for the child. The frozen ABI census includes this operation. Seccomp,
-broker tests and a complete process-host ABI trace remain under M4.
+An x86-64 Linux syscall trace observed `PR_SET_NO_NEW_PRIVS` followed by
+`seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, ...)` in the child.
+The frozen ABI census includes both operations. The integration test requires
+one additional filter in the child and checks that the parent keeps its
+original filter count.
+
+The socket rules port `RestrictSocketForNetworkService` from the pinned
+Linux source. The parent continues to own profile policy. The child accepts
+ordinary Unix stream sockets and IPv4 or IPv6 TCP and UDP sockets, returns
+`EPERM` for Unix datagrams, and traps other socket argument classes. The native
+headless launch uses an in-process network service. The candidate uses the
+Linux out-of-process policy as its source reference. [Pinned Chromium socket
+policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/bpf_network_policy_linux.cc)
+
+Run the kernel decision tests with:
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --lib network_sandbox
+```
+
+The other syscall classes, broker decisions, a full ABI trace, and
+appliance-kernel qualification remain under M4.
 The child preserves the HTTP/1 reason phrase, ordered duplicate fields, negotiated
 protocol and verified certificate chain in the head. Fixtures exercise HTTP/1,
 verified TLS over HTTP/1 and HTTP/2, and hostname rejection.

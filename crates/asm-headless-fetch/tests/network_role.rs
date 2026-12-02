@@ -102,8 +102,8 @@ fn the_network_role_propagates_certificate_rejection() {
 
 #[test]
 fn network_worker_sets_no_new_privileges_before_serving_requests() {
-    let privilege_flag = |status: &str| {
-        status.lines().find_map(|line| line.strip_prefix("NoNewPrivs:")).map(str::trim).map(str::to_owned)
+    let field = |status: &str, key: &str| {
+        status.lines().find_map(|line| line.strip_prefix(key)).map(str::trim).map(str::to_owned)
     };
     let parent_before = std::fs::read_to_string("/proc/self/status").unwrap();
     let mut relay = spawn_relay(RelayMode::Complete(b"platform witness".to_vec()));
@@ -111,9 +111,14 @@ fn network_worker_sets_no_new_privileges_before_serving_requests() {
     let response = smol::block_on(worker.fetch("http://forms.test/platform", Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
     assert_eq!(response.body, b"platform witness");
     let child = format!("/proc/{}/status", worker.pid());
-    assert_eq!(privilege_flag(&std::fs::read_to_string(child).unwrap()).as_deref(), Some("1"));
+    let child = std::fs::read_to_string(child).unwrap();
+    assert_eq!(field(&child, "NoNewPrivs:").as_deref(), Some("1"));
+    assert_eq!(field(&child, "Seccomp:").as_deref(), Some("2"));
+    let count = |status: &str| field(status, "Seccomp_filters:").unwrap().parse::<u32>().unwrap();
+    assert_eq!(count(&child), count(&parent_before) + 1);
     let parent_after = std::fs::read_to_string("/proc/self/status").unwrap();
-    assert_eq!(privilege_flag(&parent_before), privilege_flag(&parent_after));
+    assert_eq!(field(&parent_before, "NoNewPrivs:"), field(&parent_after, "NoNewPrivs:"));
+    assert_eq!(count(&parent_before), count(&parent_after));
     assert!(worker.close().unwrap().success());
     relay.stop_and_join();
 }

@@ -55,6 +55,7 @@ pub use netlog::{NetLog, Param, SourceType};
 
 mod navigation;
 pub mod network_role;
+mod network_sandbox;
 mod network_trace;
 mod process_documents;
 mod resource_fetch;

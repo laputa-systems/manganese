@@ -198,6 +198,7 @@ dependencies = [
  "laputa-brotli",
  "laputa-h2-futures-lite",
  "laputa-smol",
+ "libc",
  "manganese-adblock",
  "manganese-url",
  "net-policy",
