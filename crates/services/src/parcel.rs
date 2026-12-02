@@ -208,6 +208,40 @@ pub enum RouterTransfer {
 }
 
 impl RouterTransfer {
+    /// Appends bypassed portal descriptors for the supplied central and decaying sublinks.
+    /// The caller owns and reserves each shared state before publishing the returned frame.
+    ///
+    /// # Errors
+    /// Rejects empty transfers, oversized frames and invalid route allocations.
+    pub fn frame(parcel: InlineParcel, payload: &[u8], routes: &[(u64, u64, &crate::RouterState)]) -> io::Result<Vec<u8>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid portal transfer");
+        let count = routes.len();
+        if count == 0 || count > crate::MAX_FRAME_SIZE / 100 || payload.len() != parcel.payload_len { return Err(invalid()); }
+        let handles = HEADER_BYTES + payload.len() + parcel.padding();
+        let handle_bytes = (8 + count * 4).next_multiple_of(8);
+        let routers = handles + handle_bytes;
+        let length = routers + 8 + count * 96;
+        if length > HEADER_BYTES + crate::MAX_FRAME_SIZE { return Err(invalid()); }
+        let mut frame = parcel.header()?.to_vec();
+        frame.extend_from_slice(payload);
+        frame.resize(length, 0);
+        for (at, value) in [(4, length), (92, handles - 16), (96, routers - 16), (handles, handle_bytes),
+            (handles + 4, count), (routers, 8 + count * 96), (routers + 4, count)] {
+            frame[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        for (i, &(central, decaying, state)) in routes.iter().enumerate() {
+            let at = routers + 8 + i * 96;
+            frame[at + 8..at + 16].copy_from_slice(&central.to_le_bytes());
+            frame[at + 24..at + 28].copy_from_slice(&state.offset().to_le_bytes());
+            frame[at + 28..at + 32].copy_from_slice(&64u32.to_le_bytes());
+            frame[at + 32..at + 40].copy_from_slice(&decaying.to_le_bytes());
+            frame[at + 64] = 2;
+        }
+        let (_, table) = RouterTable::from_header(frame[..HEADER_BYTES].try_into().unwrap())?;
+        table.decode(&frame[handles..], parcel.sublink)?;
+        Ok(frame)
+    }
+
     /// Reads the single portal handle and its router descriptor after the parcel payload.
     ///
     /// # Errors

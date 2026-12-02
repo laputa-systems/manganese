@@ -7,11 +7,11 @@ use services::{NodeLinkMemory, RouterState};
 use services::parcel::{InlineParcel, RouterTransfer};
 use super::{mojo::{Reply, binds, message, wide, word}, protocol};
 
-const BIND_SERVICE: u32 = 0x486a8d0b;
-const SET_UP_HTTP_AUTH: u32 = 0x5897af6f;
-const CONFIGURE_HTTP_AUTH_PREFS: u32 = 0x4e3f3e6d;
+pub(super) const BIND_SERVICE: u32 = 0x486a8d0b;
+pub(super) const SET_UP_HTTP_AUTH: u32 = 0x5897af6f;
+pub(super) const CONFIGURE_HTTP_AUTH_PREFS: u32 = 0x4e3f3e6d;
 const START_NET_LOG: u32 = 0x68bf0b64;
-const SET_PARAMS: u32 = 0x55a4cbf2;
+pub(super) const SET_PARAMS: u32 = 0x55a4cbf2;
 const GET_MANAGER: u32 = 0x4ee5ac24;
 const ATTACH_NETLOG_PROXY: u32 = 0x4d76356f;
 const UPDATE_CAPTURE_MODES: u32 = 0x71a32b0f;

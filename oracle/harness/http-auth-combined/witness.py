@@ -44,11 +44,11 @@ CASES = [
 ]
 
 
-def exercise(client: Cdp, origins: list[Origin]) -> None:
+def exercise(client: Cdp, origins: list[Origin], address_override: str | None = None) -> None:
     session = auth_page(client)
     for origin in origins:
         case = origin.case
-        address = f'http://127.0.0.1:{origin.server_port}'
+        address = address_override or f'http://127.0.0.1:{origin.server_port}'
         request, network = navigate(client, session, address + '/protected?x=1')
         if not case.scheme:
             finish(client, session, network)
@@ -85,7 +85,10 @@ def main() -> None:
     parser.add_argument('chrome', nargs='?', type=chrome_path, help='path to the pinned browser executable')
     parser.add_argument('--candidate', action='store_true', help='read the candidate CDP endpoint from stdin')
     parser.add_argument('--managed', choices=('basic', 'digest'), help='exercise the running managed Hydrogen session')
+    parser.add_argument('--document-service', type=pathlib.Path, help='launch the candidate for the managed policy comparison')
     args = parser.parse_args()
+    if args.document_service and not args.managed:
+        parser.error('--document-service requires --managed')
     if sum((args.candidate, args.chrome is not None, args.managed is not None)) != 1:
         parser.error('choose a Hydrogen executable, --candidate, or --managed')
     with contextlib.ExitStack() as cleanup:
@@ -103,9 +106,40 @@ def main() -> None:
             cleanup.callback(origin.shutdown)
             origins.append(origin)
         if args.managed:
+            from contract import fixture
+            evidence = cleanup.enter_context(tempfile.TemporaryDirectory())
+            fixture.LOG = pathlib.Path(evidence) / 'connects.jsonl'
+            class AuthRelay(fixture.Socks):
+                http_address = origins[0].server_address
+            relay = cleanup.enter_context(fixture.Server(('127.0.0.1', 1080), AuthRelay))
+            worker = threading.Thread(target=relay.serve_forever)
+            worker.start()
+            cleanup.callback(worker.join)
+            cleanup.callback(relay.shutdown)
+            service = None
+            if args.document_service:
+                service = subprocess.Popen([args.document_service, '/root.der'])
+                def stop_service() -> None:
+                    if service.poll() is None:
+                        service.kill()
+                    service.wait()
+                cleanup.callback(stop_service)
             client = Cdp.connect_when_ready()
             cleanup.callback(client.close)
-            exercise(client, origins)
+            if service:
+                owner = pathlib.Path(f'/proc/{service.pid}')
+                child_pid, = (owner / f'task/{service.pid}/children').read_text().split()
+                child = pathlib.Path('/proc') / child_pid
+                if not os.path.samefile(owner / 'exe', child / 'exe'):
+                    raise ValueError('document launcher did not exec its own network role')
+            exercise(client, origins, 'http://localhost')
+            tunnels = [json.loads(line) for line in fixture.LOG.read_text().splitlines()]
+            if sum(row['host'] == 'localhost' and row['port'] == 80 for row in tunnels) < 2:
+                raise ValueError('expected separate SOCKS tunnels for the challenge and retry')
+            if service:
+                client.send('Browser.close')
+                if service.wait(timeout=8) or child.exists():
+                    raise ValueError('document launcher failed to shut down and reap the network role')
             return
         if args.candidate:
             print(*(origin.server_port for origin in origins), flush=True)

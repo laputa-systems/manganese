@@ -1234,17 +1234,30 @@ data is a distinct consumer. Candidate dispatch for NetworkService parcel sequen
 
 #### Native HTTP auth preferences
 
-Run both commands on native Linux x86-64 with the headed Hydrogen launch inputs.
+Build the document launcher with the adapted network-worker standard library on native
+Linux x86-64. Run both comparisons with the headed Hydrogen launch inputs:
 
 ```sh
-python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes basic
-python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes digest
+cargo build --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --no-default-features --example document_service
+launcher="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes basic --document-service "$launcher"
+python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes digest --document-service "$launcher"
 ```
 
-Each run installs the managed AuthSchemes policy. A loopback origin serves
-the same two separate Basic and Digest challenges. The comparison checks
-the CDP challenge, the authorized retry at the origin and the allowed scheme
-in the ConfigureHttpAuthPrefs parcel delivered to the network child.
+Both browsers read conflicting AuthSchemes settings in the managed policy directory.
+The last filename in lexicographic order determines the scheme. Each browser
+navigates through SOCKS to a loopback origin offering Basic and Digest in
+separate response headers. The witness checks the CDP challenge, the origin's
+authorized retry, and the candidate's same-executable network child and shutdown.
+Omitting `--document-service` runs the Hydrogen side alone.
+
+The candidate browser allocates service, observer and resolver routes from the
+shared ipcz link, binds NetworkService on the initial portal, sends SetParams,
+and configures auth with native Mojo messages. It waits for the matching QueryVersion reply
+and stable shared router states before serving a document. The launcher uses
+default unknown connection information with no initial interface snapshot.
+The observer and resolver have no active notifications in this slice.
+[Chromium managed policy loader](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/components/policy/core/common/config_dir_policy_loader.cc)
 
 The candidate worker accepts SetUpHttpAuth with the frozen empty external
 library name and applies subsequent ConfigureHttpAuthPrefs updates. Each
@@ -1265,9 +1278,8 @@ The first check exercises the document selector with captured default and
 managed parcels. The second changes the policy between two real 401
 responses on the same execed worker and checks the preferences delivered
 with each head. Default-policy browser-session tests cover CDP and the
-origin retry on local and process transports. A managed candidate launch
-through CDP, preemptive credential reuse across a policy change, and origin
-exceptions remain open. Kerberos/GSSAPI is excluded by the appliance contract.
+origin retry on local and process transports. Live file-policy reload, preemptive credential reuse across a policy change,
+and origin exceptions remain open. Kerberos/GSSAPI is excluded by the appliance contract.
 
 #### Frozen NetLog proxy
 

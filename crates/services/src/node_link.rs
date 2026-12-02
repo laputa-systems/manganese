@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -62,6 +62,20 @@ pub struct NodeLinkMemory {
 }
 
 impl NodeLinkMemory {
+    /// Reserves consecutive sublinks from the shared primary buffer and returns the first ID.
+    ///
+    /// # Errors
+    /// Returns an error for an empty reservation, an invalid counter, or exhausted IDs.
+    pub fn allocate_sublinks(&self, count: u64) -> io::Result<u64> {
+        if count == 0 { return Err(io::ErrorKind::InvalidInput.into()); }
+        // SAFETY: the live page-aligned mapping contains the ipcz atomic u64 ID generator at offset 8.
+        let counter = unsafe { AtomicU64::from_ptr(self.mapping.0.as_ptr().cast::<u64>().add(1)) };
+        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            if next < MAX_INITIAL_PORTALS { return None; }
+            next.checked_add(count)
+        }).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid shared sublink counter"))
+    }
+
     /// Returns the central sublink for a local initial portal.
     ///
     /// # Errors
@@ -184,7 +198,6 @@ pub(super) fn accept(stream: &UnixStream) -> io::Result<NodeLinkMemory> {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const FROZEN: &[u8; INVITATION_BYTES] = include_bytes!("../tests/data/hydrogen-broker-invitation.bin");
 
@@ -237,12 +250,10 @@ mod tests {
             assert_eq!(status, if index < 3 { 3 } else { 0 });
         }
         drop(file);
-        // SAFETY: both mappings contain the same aligned, initialized 64-bit sublink counter.
-        let next = unsafe { AtomicU64::from_ptr(peer.mapping.0.as_ptr().cast::<u64>().add(1)) };
-        assert_eq!(next.fetch_add(1, Ordering::Relaxed), 12);
+        assert_eq!(peer.allocate_sublinks(2)?, 12);
+        assert_eq!(owner.allocate_sublinks(u64::MAX).unwrap_err().kind(), io::ErrorKind::InvalidData);
         drop(peer);
-        // SAFETY: the browser owns its independent mapping of the same counter.
-        assert_eq!(unsafe { AtomicU64::from_ptr(owner.mapping.0.as_ptr().cast::<u64>().add(1)) }.load(Ordering::Relaxed), 13);
+        assert_eq!(owner.allocate_sublinks(1)?, 14);
         Ok(())
     }
 

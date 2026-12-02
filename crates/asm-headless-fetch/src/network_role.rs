@@ -1,3 +1,4 @@
+mod browser_binding;
 mod histogram;
 mod mojo;
 mod native_service;
@@ -380,9 +381,22 @@ impl NetworkRole {
     /// The child sends its network greeting and receives the anchor through [`serve_with_inherited_trust_anchor`].
     ///
     /// # Errors
-    /// Returns an I/O error if setup fails or the expected greeting does not arrive within five seconds of spawn.
+    /// Returns an I/O error if launch, the network greeting or native service setup fails.
     pub fn spawn_with_trust_anchor(command: Command, der: &[u8]) -> io::Result<Self> {
-        Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, der)?)
+        Self::spawn_with_http_auth(command, der, "basic,digest,ntlm,negotiate")
+    }
+
+    /// Binds the native NetworkService and installs the browser's comma-separated AuthSchemes policy.
+    ///
+    /// # Errors
+    /// Returns an error if launch or native setup fails or the service does not acknowledge setup within five seconds.
+    pub fn spawn_with_http_auth(command: Command, der: &[u8], schemes: &str) -> io::Result<Self> {
+        let mut role = Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, der)?)?;
+        smol::block_on(smol::future::or(role.socket.bind_network_service(schemes), async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+            Err(io::ErrorKind::TimedOut.into())
+        }))?;
+        Ok(role)
     }
 
     fn from_process(worker: services::NetworkProcess) -> io::Result<Self> {
@@ -517,6 +531,7 @@ pub(crate) struct Socket {
     receiving: smol::lock::Mutex<InboundPortals>,
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
+    browser_routes: Vec<services::RouterState>,
 }
 
 fn advance(sequence: &mut u64) -> io::Result<()> {
@@ -529,7 +544,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), browser_routes: Vec::new() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }

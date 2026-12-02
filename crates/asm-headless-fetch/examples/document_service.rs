@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::process::Command;
 
 use asm_headless_fetch::network_role::{self, NetworkRole};
@@ -25,7 +26,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else { None };
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("--network-role");
-    let role = NetworkRole::spawn_with_trust_anchor(command, &std::fs::read(first)?)?;
+    let der = std::fs::read(first)?;
+    let role = match managed_auth_schemes(Path::new("/etc/chromium/policies/managed"))? {
+        Some(schemes) => NetworkRole::spawn_with_http_auth(command, &der, &schemes)?,
+        None => NetworkRole::spawn_with_trust_anchor(command, &der)?,
+    };
     let service = NavigationService::start_with_profile_and_network_role(SocketAddr::from((Ipv4Addr::LOCALHOST, 9221)),
         NavigationProfile { directory: "/profile".into(), disk_cache_root: Some("/tmp/cache".into()), adblock_seed, hsts_preloads }, role)?;
     let trace = if std::env::var_os("MANGANESE_NETWORK_TRACE").is_some_and(|value| value == "1") {
@@ -34,6 +39,39 @@ fn main() -> Result<(), Box<dyn Error>> {
     service.wait_for_shutdown()?;
     if let Some(trace) = trace { write_network_trace(trace.take())?; }
     Ok(())
+}
+
+fn managed_auth_schemes(directory: &Path) -> io::Result<Option<String>> {
+    use serde::Deserialize;
+    use serde_json_lenient::{Deserializer, Value};
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_file() { files.push(path); }
+    }
+    files.sort_unstable();
+    for path in files.into_iter().rev() {
+        let contents = match std::fs::read(&path) {
+            Ok(contents) => contents,
+            Err(error) => { eprintln!("{}: {error}", path.display()); continue; }
+        };
+        let mut json = Deserializer::from_slice(contents.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&contents));
+        json.set_ignore_trailing_commas(true);
+        json.set_allow_comments(true);
+        match Value::deserialize(&mut json).and_then(|value| json.end().map(|()| value)) {
+            Ok(Value::Object(values)) => {
+                if let Some(value) = values.get("AuthSchemes") { return Ok(value.as_str().map(str::to_owned)); }
+            }
+            Ok(_) => eprintln!("{}: expected a policy dictionary", path.display()),
+            Err(error) => eprintln!("{}: {error}", path.display()),
+        }
+    }
+    Ok(None)
 }
 
 fn write_network_trace(mut trace: diagnostics::Batch) -> Result<(), Box<dyn Error>> {

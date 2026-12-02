@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
 
 import network_invitation as wire
@@ -121,6 +122,11 @@ def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes], bytes]
     return bind, parcels, manager
 
 
+def auth_policies(scheme: str) -> dict[str, str]:
+    other = 'digest' if scheme == 'basic' else 'basic'
+    return {name: json.dumps({'AuthSchemes': value}) for name, value in [('10-default', other), ('20-selected', scheme)]}
+
+
 def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) -> Path:
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen NetworkService comparison requires a native x86_64 host')
@@ -131,8 +137,10 @@ def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) ->
     session = launch.open_session(root, launch.resolve_archive(root, 'x86_64', None, None))
     try:
         if auth_schemes is not None:
-            policy = base64.b64encode(json.dumps({"AuthSchemes": auth_schemes}).encode()).decode("ascii")
-            session.root(f'mkdir -p /etc/chromium/policies/managed && echo {policy} | base64 -d > /etc/chromium/policies/managed/auth.json')
+            session.root('mkdir -p /etc/chromium/policies/managed')
+            for name, policy in auth_policies(auth_schemes).items():
+                encoded = base64.b64encode(policy.encode()).decode('ascii')
+                session.root(f'echo {encoded} | base64 -d > /etc/chromium/policies/managed/{name}.json')
         _, browser = session.start_browser('headed', extra=(
             '--trace-startup=mojom,mojom.flow,toplevel,toplevel.flow,ipc,disabled-by-default-mojom', '--trace-startup-format=json',
             '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json', *extra))
@@ -157,10 +165,12 @@ def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) ->
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--auth-schemes', choices=('basic', 'digest'))
+    parser.add_argument('--document-service', type=Path, help='also exercise this candidate executable under the same managed policy')
     args = parser.parse_args()
+    if args.document_service and not args.auth_schemes:
+        parser.error('--document-service requires --auth-schemes')
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
-    switches = ('--no-proxy-server',) if args.auth_schemes else ()
-    directory = capture_startup(root, *switches, auth_schemes=args.auth_schemes)
+    directory = capture_startup(root, auth_schemes=args.auth_schemes)
     bind, parcels, manager = compare(directory, root / 'profile/network-methods.json')
     if args.auth_schemes:
         packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
@@ -177,6 +187,18 @@ def main() -> None:
     for sequence, (method, parcel) in enumerate(zip(METHODS, parcels, strict=True)):
         (root / f'queued-{sequence}-{method}.bin').write_bytes(parcel)
         print(f'{sequence:2} {method:34} {len(parcel):5} bytes')
+    if args.document_service:
+        policies = root / 'managed'
+        policies.mkdir()
+        for name, policy in auth_policies(args.auth_schemes).items():
+            (policies / f'{name}.json').write_text(policy)
+        subprocess.run(['docker', 'run', '--rm', '--network', 'none',
+                        '-v', f'{launch.ROOT}/oracle:/repo/oracle:ro',
+                        '-v', f'{policies}:/etc/chromium/policies/managed:ro',
+                        '-v', f'{args.document_service.resolve(strict=True)}:/document-service:ro',
+                        '-v', f'{launch.ROOT}/crates/asm-headless-fetch/data/root.der:/root.der:ro',
+                        launch.PROBE_IMAGE, 'python3', '-B', '/repo/oracle/harness/http-auth-combined/witness.py',
+                        '--managed', args.auth_schemes, '--document-service', '/document-service'], check=True, timeout=90)
     print(root)
 
 
