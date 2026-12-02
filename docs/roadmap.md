@@ -6,7 +6,9 @@ This is the single plan for this repository: all current and future work, and th
 
 - **Active 2026-12-02.** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and filters socket creation, exec, and direct pathname opens and mutations. The browser queues a read-only shared-memory trust anchor for the child before exec. One thread drives the network reactor using the censused epoll operations. [M4 process-host evidence](oracle.md#network-process-request-witness)
 - **Service handoff:** The bounded [M3 service checkpoint](#m3-service-checkpoint) passed. Both transports completed Resume and the held-body redirect checks. Remaining M3 service work stays with its existing owners.
-- **Next.** Deliver the remaining content codings through the native client. Native document GETs now support browser follow and cancellation on redirect heads. The HTTP/1.1 redirect exchange and both request hops matched Hydrogen; verified H2 redirects passed an execed-child regression. The child streams plain, gzip and deflate documents through its body pipe, including verified HTTPS over HTTP/1.1 and H2. Both HTTPS comparisons matched the frozen browser’s document bytes, serialized HTTP headers and negotiated session metadata on a common origin. Ordinary launcher navigation still uses the assembly protocol. Retain the adapted build's request and shutdown ABI checks and run the accepted process host under the appliance kernel for N8. [Native context and frozen loader comparison](oracle.md#native-document-network-context) · [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
+- **Next.** Route ordinary launcher document navigation through the native network worker. Deliver caller headers and trusted activation through the live factory while validating isolation and endpoints. Prove sequential loads with router-block reuse and cancellation of one held load while a sibling completes. Exercise cookies, redirects and cancellation through ordinary navigation. Qualify that launcher and worker from one identified Cargo build with the pinned, adapted standard library, including signal, shutdown and ABI checks. Investigate the six parallel download/TLS failures against the recorded serial result.
+- **Current boundary.** Ordinary navigation uses the assembly protocol. A dedicated native worker handles redirect follow and cancellation and streams plain, gzip and deflate documents. Broker grants, full process-host ABI and appliance-kernel N8 remain open. [Native document evidence](oracle.md#native-document-network-context)
+- **Scope.** The Rust ports of Blink and V8 are out of scope. M6 integrates the retained engines with the surrounding Rust browser. M8 retains the observable appliance and client qualification. [Decision 18](#decisions)
 - **Environment:** N5's eleven Shadowdriver categories passed on frozen Hydrogen. N6 is resolved for the current lock. Candidate client compatibility, the appliance relay, N4, N8, and the long soak remain open. [Environment gates](#needs-environment)
 
 ## Resume: owner reorientation (2026-11-28)
@@ -240,7 +242,7 @@ their existing service owners.
 |---|---|
 | M4 | Use the network service as the first `process-host` consumer. Separate reusable entry points from scripted peers and certificate fixtures at that consumer. Exercise real launch, IPC, shared memory, ABI, broker and sandbox decisions. N8 runs the accepted assembly on the appliance kernel. |
 | M5 and M6 | Own graphics, layout, DOM, renderer lifecycle, renderer input, and browser bindings. Bind downloads Retry and Resume, file inputs, forms, and page-driven network and storage at this stage. The unchanged client reaches its first unsupported renderer call, `Emulation.setDeviceMetricsOverride`. Implement renderer-facing responses alongside their underlying behavior. |
-| M7 | Replace the test-only V8 bridge with Rust V8 and delete the bridge after the M6 assemblies pass with the replacement. |
+| M7 | Retired by decision 18. Engine integration belongs to M6. |
 | M8 | Run the complete frozen client workloads against the assembled candidate, including headed and headless modes. Qualify the drop-in appliance archive, relay and soak. |
 
 ### M4 — platform, sandbox and IPC (*box* unless marked)
@@ -286,52 +288,33 @@ The worker returns Chromium's broker denial errno for ungranted access checks, s
 | `webgl` | I06 to I13, I15 to I17 | GPU command buffer to pixels, exact with the oracle's software path |
 | `replay` (*asm*) | M5 exit | Captured paint and compositor streams from real pages match Hydrogen's screenshots exactly |
 
-### M6 — Blink and content (*box* unless marked)
+### M6 — renderer integration and content
+
+Blink supplies the DOM, parser, style, layout, paint and Oilpan. V8 supplies JavaScript, Wasm, garbage collection, JIT and inspector behavior. Manganese owns the renderer host and its connections to the Rust services, graphics, input and CDP. Exercise callback lifetime, exception propagation, microtasks and worker shutdown across the actual embedding boundary.
 
 | ID | TODOs | Note |
 |---|---|---|
-| `blink-foundation` | F01, C03 | Oilpan in Rust |
-| `html-parser` | F02 | html5lib-tests plus the oracle's own dumps |
-| `dom` | F03, F05, F06, F14 | |
-| `bindings` | F04, E09 | Against native V8 through the test-only bridge. The bridge's own acceptance: callback re-entry, cross-heap roots and weak wrappers, exception propagation in both directions, microtask checkpoints and worker termination, each with a fixture that fails when the bridge is wrong |
-| `css` | G01, G02 | |
-| `layout` | G03, G04, G05, G06 | Layout dumps |
-| `paint` | G07, G08, G09 | |
 | `navigation` | F07, F08, F09, F10, F11, F15, D05 | |
 | `media-pipeline` | K04, K13 to K18 | |
 | `svg` | M09 | resvg/usvg components where compatible; live SVG DOM through Blink |
 | `image-qualification` | M12 | Canvas export, screenshots and animated image timing; needs every M2 image box |
-| `text-qualification` | H09 | Real pages, selection, accessibility and screenshots in both modes; needs `glyph-masks`, `layout` and `font-match` |
+| `text-qualification` | H09 | Real pages, selection, accessibility and screenshots in both modes; needs `glyph-masks`, integrated Blink layout and `font-match` |
 | `shell` | R01, R02, R06, R07, R08, R09, B03 | |
 | `extensions` | R05 | Extension suite tests (contract 7.6) |
 | `cdp-domains` | S02 to S08, S10, S12 to S14 | |
 | `static-renderer` (*asm*) | M6 | JS-off pages match Hydrogen's screenshots and layout dumps |
-| `blink-bridged` (*asm*) | M6 exit | Rust Blink with the V8 bridge passes the WPT subset, the extension suite and CDP DOM and Runtime transcripts |
+| `renderer-integration` (*asm*) | M6 exit | Retained Blink and V8 drive page requests, storage, input and graphics through their production bindings. The WPT subset, extension suite and CDP DOM and Runtime transcripts qualify the assembled renderer. |
+| `intl` | H07 | Verify observable Intl output against the frozen browser. |
 
-### M7 — V8, last (*box* unless marked)
+### M7 — engine rewrites out of scope
 
-| ID | TODOs | Note |
-|---|---|---|
-| `v8-parser` | E01 | Test262 parse-phase tests, early errors and their exact messages |
-| `v8-runtime` | E02 | Tagged values, objects, shapes and builtins; numeric primitives exact (`Math`, number formatting) |
-| `v8-ignition` | E03 | Interpreter execution, exceptions, interrupts and microtask order on Test262 and mjsunit subsets |
-| `v8-heap` | E06, C04 | Handles, rooting, barriers, weak references, finalization and collection under stress |
-| `v8-baseline` | E04 | Baseline compilation and calling conventions on x86_64 |
-| `v8-optimizing` | E05, E14 | Safepoints, deoptimization, OSR and tier transitions; outputs equal to the interpreter's |
-| `v8-regexp` | E07 | ECMAScript regexp semantics, exact with Irregexp |
-| `v8-wasm` | E08 | Wasm spec tests and the JS/Wasm embedding |
-| `v8-snapshot` | E10 | Reproducible builtins and snapshot generation |
-| `v8-inspector` | E11 | Debugger, profiler and Runtime transcripts |
-| `v8-scheduling` | E12, E13 | Termination, workers, SharedArrayBuffer gating; component-reuse boundary |
-| `v8` | none | Outer box: the full `d8` behavior on Test262, mjsunit and captured scripts; each unit above leaves it visibly incomplete until all pass |
-| `intl` | H07 | Intl output exact with ICU4C |
-| `rust-v8` (*asm*) | M7 exit | Rust V8 replaces the bridge in every M6 assembly; the bridge is deleted |
+Decision 18 retires the Blink and V8 rewrite work, including bridge deletion. M8 follows renderer integration in M6.
 
 ### M8 — integration and release
 
 | ID | TODOs | Owns | Prerequisites | Acceptance |
 |---|---|---|---|---|
-| `m8-browser` | T11, U06 | `crates/manganese/` | M7 | `make assembly A=browser`: the full browser passes the M6 and M7 assembly goldens |
+| `m8-browser` | T11, U06 | `crates/manganese/` | M6 renderer integration | `make assembly A=browser`: the full browser passes the M6 assembly goldens |
 | `m8-archive` | T04, T05, T07, T08, T12 | `release/` | `m8-browser` | `make archive`: Cargo-only offline build (`cargo build --release --locked --offline --target x86_64-unknown-linux-musl`) produces an archive that the frozen verifier accepts, with the ELF rules of contract 1.4 and 1.8 |
 | `m8-contract` | U02, U03, U07, U08, U09, U10, U11, J10 | none | `m8-archive` | `make contract ARCHIVE=<manganese archive>` gives the same results as on the oracle archive for every clause except the improvement clauses, which pass their own absolute assertions (contract, Expected differences): 100 `/json/protocol` requests survived, and the 60-minute soak with no lost CDP session and no unbounded footprint growth |
 | `m8-persona` | U16 | none | `m8-archive` | `make persona ARCHIVE=<manganese archive>`: the U16 report shows no unapproved difference from the oracle |
@@ -371,7 +354,7 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 1. Requirements are frozen at manifest version 1; the oracle is the production package revision 2 archive per architecture (A01). Manifest version 2 (decision 17) keeps both archives frozen and compares against the x86_64 one.
 2. The project is self-contained: Chromium is only the oracle, and nothing depends on the repositories it was frozen from.
 3. Method: golden boxes and hill-climbing first, bottom-up Rust-only integration last.
-4. Order: tooling and oracle, then leaf libraries, services, platform, graphics, Blink, and V8 last. The V8 inspector and debugger are retained.
+4. Original order (engine ports superseded by decision 18): tooling and oracle, then leaf libraries, services, platform, graphics, Blink, and V8 last. The V8 inspector and debugger are retained.
 5. Nothing reaches the appliance until the assembled browser passes the appliance contract.
 6. Persona parity is required (F16).
 7. GPU and network services stay out of process in both modes.
@@ -388,6 +371,10 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 **Owner, 2026-11-28.**
 
 17. Linux x86-64 only. The campaign target is `x86_64-unknown-linux-musl`, qualified on native Linux x86-64 against the x86-64 appliance image and kernel. arm64 is outside the campaign: it is not an environment request, an acceptance prerequisite or a release blocker, and reintroducing it needs a new owner decision. The requirements and the appliance contract record this at manifest version 2. Frozen archives, source-oracle inputs and captures, existing receipts and vendored portable ARM code keep their provenance, and Chromium is not refrozen. The x86-64 persona is unchanged, so unchanged golden blobs are reused with their provenance.
+
+**Owner, 2026-12-02.**
+
+18. Retain Blink and V8. Their Rust reimplementations are outside the roadmap. Continue the surrounding Rust service, platform, graphics and browser work on Linux x86-64 musl. Track the retained engine build, link and packaging boundary before release. The frozen version 2 Rust-purity requirement still excludes these native engines; claiming final closure requires an explicit manifest amendment defining permitted inputs and their transitive closure. The appliance behavior, persona and client comparisons still apply.
 
 **Prescribed** (reason; what would reverse it).
 
