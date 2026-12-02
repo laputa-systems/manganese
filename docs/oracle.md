@@ -340,6 +340,9 @@ Concurrent page loads of a fresh response receive distinct loader IDs and use on
 request. The second page receives headers while the origin holds the body open and can
 finish after the first page closes. A short response reports a content-length mismatch
 to both readers. A separate case holds the headers until both pages issue their requests.
+Add `--lock-timeout` to hold the first response before its headers until the second
+page bypasses the lock. Both browsers wait about 20 seconds before starting the
+second origin request. A third page reads the first response from cache.
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run

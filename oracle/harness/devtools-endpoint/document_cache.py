@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
 from threading import Event, Thread
+from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from cdp import Cdp
@@ -163,19 +165,80 @@ def concurrent_readers(endpoint: str, url: str, release: Event, hits: list[None]
             client.close()
 
 
+def lock_timeout(endpoint: str, url: str, entered: Event, release: Event, arrivals: list[float]) -> None:
+    with ExitStack() as stack:
+        pages = []
+        for _ in range(3):
+            client = Cdp.connect(endpoint)
+            stack.callback(client.close)
+            session = client.page()
+            target = client.send('Target.getTargetInfo', session=session)['targetInfo']['targetId']
+            stack.callback(client.send, 'Target.closeTarget', {'targetId': target})
+            client.send('Network.enable', session=session)
+            pages.append((client, session))
+
+        def load(client: Cdp, session: str) -> tuple[bool, dict]:
+            navigation = client.send('Page.navigate', {'url': url}, session=session, timeout=35)
+            response = client.wait_event('Network.responseReceived', session=session)
+            finished = client.wait_event('Network.loadingFinished', session=session)
+            loader = navigation['loaderId']
+            if response['requestId'] != loader or finished['requestId'] != loader:
+                raise ValueError('cache-lock events belong to another navigation')
+            body = client.send('Network.getResponseBody', {'requestId': loader}, session=session)
+            return response['response']['fromDiskCache'], body
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            owner = pool.submit(load, *pages[0])
+            try:
+                if not entered.wait(5):
+                    raise TimeoutError('the first request did not reach the origin')
+                follower = load(*pages[1])
+            finally:
+                release.set()
+            first = owner.result()
+        third = load(*pages[2])
+        expected = [
+            (False, {'body': 'owner', 'base64Encoded': False}),
+            (False, {'body': 'bypass', 'base64Encoded': False}),
+            (True, {'body': 'owner', 'base64Encoded': False}),
+        ]
+        if [first, follower, third] != expected or len(arrivals) != 2:
+            raise ValueError(f'cache-lock timeout: got {[first, follower, third]}, origin requests={len(arrivals)}')
+        if not 19 <= arrivals[1] - arrivals[0] < 35:
+            raise ValueError('the second origin request did not wait for the 20-second cache lock')
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bctl-session', help='an isolated headless session permitting the loopback fixture')
+    parser.add_argument('--lock-timeout', action='store_true', help='hold the first response past the cache-lock timeout')
     args = parser.parse_args()
     requests = []
     release = Event()
     outstanding = []
     head_gate = (Event(), Event())
+    lock_arrivals: list[float] = []
+    lock_gate = (Event(), Event())
     transfers = {path: (Event(), []) for path in ('/parallel', '/close-first', '/truncated', '/before-head')}
     transfers['/outstanding'] = (release, outstanding)
 
     class Origin(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            if self.path == '/lock-timeout':
+                lock_arrivals.append(monotonic())
+                first = len(lock_arrivals) == 1
+                if first:
+                    lock_gate[0].set()
+                    if not lock_gate[1].wait(40):
+                        return
+                body = b'owner' if first else b'bypass'
+                self.send_response(200)
+                self.send_header('Cache-Control', 'max-age=600')
+                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path in transfers:
                 resume, hits = transfers[self.path]
                 hits.append(None)
@@ -228,6 +291,10 @@ def main() -> None:
                 print(f'127.0.0.1:{origin.server_port}', flush=True)
                 endpoint = input()
             try:
+                if args.lock_timeout:
+                    lock_timeout(endpoint, f'http://127.0.0.1:{origin.server_port}/lock-timeout',
+                                 *lock_gate, lock_arrivals)
+                    return
                 compare(endpoint, origin, requests, False)
                 requests.clear()
                 compare(endpoint, origin, requests, True)

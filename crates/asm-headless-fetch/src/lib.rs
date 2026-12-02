@@ -252,8 +252,15 @@ fn relay_loop(
     mode: RelayMode,
     observations: Arc<RelayObservations>,
 ) {
-    if let RelayMode::HttpsConcurrent(origins) = mode {
-        return concurrent_https_relay(listener, stop, stop_rx, origins, observations);
+    match mode {
+        RelayMode::HttpsConcurrent(origins) => {
+            assert!(origins.len() <= 34, "the concurrent fixture accepts at most 34 origins");
+            return concurrent_relay(listener, stop, stop_rx, origins.into_iter().map(RelayMode::Https), observations);
+        }
+        RelayMode::Forward(target) => {
+            return concurrent_relay(listener, stop, stop_rx, std::iter::repeat_with(|| RelayMode::Forward(target)), observations);
+        }
+        _ => {}
     }
     listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
     let mut connection_index = 0;
@@ -274,29 +281,26 @@ fn relay_loop(
     }
 }
 
-fn concurrent_https_relay(
+fn concurrent_relay(
     listener: StdTcpListener, stop: Arc<AtomicBool>, stop_rx: SyncReceiver<()>,
-    origins: Vec<HttpsOrigin>, observations: Arc<RelayObservations>,
+    mut modes: impl Iterator<Item = RelayMode>, observations: Arc<RelayObservations>,
 ) {
     struct StopOnExit(Arc<AtomicBool>);
     impl Drop for StopOnExit {
         fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
     }
-    assert!(origins.len() <= 34, "the concurrent fixture accepts at most 34 origins");
     listener.set_nonblocking(true).expect("the relay accept loop is nonblocking");
-    let mut origins = origins.into_iter();
     std::thread::scope(|scope| {
         let _shutdown = StopOnExit(Arc::clone(&stop));
-        let mut workers = Vec::new();
         while !stop.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let Some(origin) = origins.next() else { break };
+                    let Some(mode) = modes.next() else { break };
                     let stop = Arc::clone(&stop);
                     let observations = Arc::clone(&observations);
-                    workers.push(scope.spawn(move || {
-                        handle_connection(&mut stream, &RelayMode::Https(origin), 0, &observations, &stop);
-                    }));
+                    scope.spawn(move || {
+                        handle_connection(&mut stream, &mode, 0, &observations, &stop);
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     match stop_rx.recv_timeout(RELAY_POLL_INTERVAL) {
@@ -306,10 +310,6 @@ fn concurrent_https_relay(
                 }
                 Err(error) => panic!("relay accept failed: {error}"),
             }
-        }
-        stop.store(true, Ordering::SeqCst);
-        for worker in workers {
-            worker.join().expect("a concurrent relay worker completes");
         }
     });
 }

@@ -86,8 +86,17 @@ fn completed_document(service: &NavigationService, frame: &str) -> NetworkRespon
 
 #[test]
 fn the_appliance_client_observes_fresh_and_bypassed_document_gets() {
+    run_document_cache_probe(&[]);
+}
+
+#[test]
+fn a_document_bypasses_the_cache_after_the_entry_lock_times_out() {
+    run_document_cache_probe(&["--lock-timeout"]);
+}
+
+fn run_document_cache_probe(args: &[&str]) {
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cache.py");
-    let mut peer = Command::new("python3").arg("-B").arg(probe)
+    let mut peer = Command::new("python3").arg("-B").arg(probe).args(args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut origin = String::new();
     BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
