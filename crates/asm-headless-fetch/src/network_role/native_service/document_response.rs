@@ -127,7 +127,8 @@ pub(in crate::network_role) fn response_message(response: &NativeDocumentHead, r
     string(&mut bytes, wrapper + 8, &raw);
     string(&mut bytes, head + 40, mime.as_bytes());
     string(&mut bytes, head + 48, charset.as_bytes());
-    field(&mut bytes, head + 56, headers.content_length().unwrap_or(-1) as u64);
+    let decoded_length = headers.content_length().filter(|_| headers.enumerate_header(b"content-encoding").next().is_none());
+    field(&mut bytes, head + 56, decoded_length.unwrap_or(-1) as u64);
     field(&mut bytes, head + 64, response.header_bytes);
     let version = headers.version();
     let alpn = response.session.as_ref().and_then(|s| s.alpn);

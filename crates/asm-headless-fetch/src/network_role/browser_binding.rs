@@ -211,6 +211,7 @@ impl NativeDocumentLoad {
         let state = link.adopt_router_state(state_offset)?;
         state.mark_stable();
         socket.browser_routes.insert(sublink, state);
+        let compressed = metadata.headers.enumerate_header(b"content-encoding").next().is_some();
         observe(&metadata);
         let mut sequence = 0;
         let mut body = Vec::new();
@@ -219,7 +220,7 @@ impl NativeDocumentLoad {
                 return Err(protocol("missing native document completion").into());
             };
             if parcel.sublink == self.client && parcel.parcel_sequence == 1 {
-                break super::native_service::document_completion::status(&bytes, body.len() as u64)?;
+                break super::native_service::document_completion::status(&bytes, body.len() as u64, compressed)?;
             }
             if parcel.sublink != sublink || parcel.parcel_sequence != sequence { return Err(protocol("unexpected document pipe update").into()); }
             let update = bytes.as_slice().try_into().map_err(|_| protocol("invalid document pipe write size"))?;

@@ -10,6 +10,7 @@ use super::native_service::{BoundDocument, document_completion, document_respons
 use super::{ChildTransport, ERR_NOT_IMPLEMENTED, OutgoingChunk, Socket, advance, protocol};
 use crate::{Cdp, NetLog};
 use crate::cdp::NativeDocumentHead;
+use crate::content_decoding::{Coding, GzipDecoder, codings};
 
 #[derive(Debug)]
 pub(super) struct PipeReaderUpdates {
@@ -61,13 +62,15 @@ impl Socket {
 }
 
 struct Published {
-    bytes: u64,
+    encoded: u64,
+    decoded: u64,
     header_bytes: u64,
     body_route: Option<(u64, u64)>,
 }
 
 enum DeliveryError {
     UnsupportedResponse,
+    BodyFailure(i32, Published),
     Io(io::Error),
 }
 
@@ -75,48 +78,88 @@ impl From<io::Error> for DeliveryError {
     fn from(error: io::Error) -> Self { Self::Io(error) }
 }
 
-async fn publish(socket: &Socket, client: u64, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
-    heads: smol::channel::Receiver<NativeDocumentHead>,
-    chunks: smol::channel::Receiver<OutgoingChunk>) -> Result<Published, DeliveryError> {
-    let mut published = Published { bytes: 0, header_bytes: 0, body_route: None };
-    let Ok(head) = heads.recv().await else { return Ok(published); };
-    if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps)
-        || head.headers.enumerate_header(b"content-encoding").next().is_some() || http1::redirect::is_redirect_status(head.headers.response_code()) {
-        return Err(DeliveryError::UnsupportedResponse);
-    }
-    published.header_bytes = head.header_bytes;
-    let payload = document_response::response_message(&head, relay, start, document_response::ResponseTime::now())?;
-    let (mut producer, route, state) = socket.publish_pipe(client, &payload).await?;
-    let (space, freed) = smol::channel::bounded(1);
-    socket.pipe_reader.replace(Some(PipeReaderUpdates { route, sequence: 0, outstanding: 0, freed: 0, space, _state: state }));
-    let mut sequence = 0;
-    while let Ok(chunk) = chunks.recv().await {
-        let mut bytes = chunk.bytes.as_slice();
+struct DocumentPipe<'a> {
+    socket: &'a Socket,
+    producer: BodyPipeProducer,
+    freed: smol::channel::Receiver<()>,
+    route: u64,
+    sequence: u64,
+    decoded: u64,
+}
+
+impl DocumentPipe<'_> {
+    async fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let count = {
-                let mut reader = socket.pipe_reader.borrow_mut();
+                let mut reader = self.socket.pipe_reader.borrow_mut();
                 let reader = reader.as_mut().expect("the active document owns its pipe");
                 let freed = std::mem::take(&mut reader.freed);
-                if freed > 0 { producer.consumer_update(freed.to_le_bytes())?; }
-                let count = producer.write(bytes);
+                if freed > 0 { self.producer.consumer_update(freed.to_le_bytes())?; }
+                let count = self.producer.write(bytes);
                 reader.outstanding += count as u32;
                 count
             };
             if count == 0 {
-                freed.recv().await.map_err(|_| protocol("document pipe reader closed"))?;
+                self.freed.recv().await.map_err(|_| protocol("document pipe reader closed"))?;
                 continue;
             }
             {
-                let mut sending = socket.sending.lock().await;
-                socket.write_native_parcel(route, sequence, &mut sending.node, &(count as u32).to_le_bytes()).await?;
+                let mut sending = self.socket.sending.lock().await;
+                self.socket.write_native_parcel(self.route, self.sequence, &mut sending.node, &(count as u32).to_le_bytes()).await?;
             }
-            advance(&mut sequence)?;
-            published.bytes += count as u64;
+            advance(&mut self.sequence)?;
+            self.decoded += count as u64;
             bytes = &bytes[count..];
+        }
+        Ok(())
+    }
+}
+
+async fn publish(socket: &Socket, client: u64, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
+    heads: smol::channel::Receiver<NativeDocumentHead>,
+    chunks: smol::channel::Receiver<OutgoingChunk>) -> Result<Published, DeliveryError> {
+    let mut published = Published { encoded: 0, decoded: 0, header_bytes: 0, body_route: None };
+    let Ok(head) = heads.recv().await else { return Ok(published); };
+    if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps)
+        || http1::redirect::is_redirect_status(head.headers.response_code()) {
+        return Err(DeliveryError::UnsupportedResponse);
+    }
+    let mut gzip = match codings(&head.headers.header_lines()).as_slice() {
+        [] if head.headers.enumerate_header(b"content-encoding").next().is_none() => None,
+        [Coding::Gzip] => Some((GzipDecoder::new(), vec![0; 32768])),
+        _ => return Err(DeliveryError::UnsupportedResponse),
+    };
+    published.header_bytes = head.header_bytes;
+    let payload = document_response::response_message(&head, relay, start, document_response::ResponseTime::now())?;
+    let (producer, route, state) = socket.publish_pipe(client, &payload).await?;
+    let (space, freed) = smol::channel::bounded(1);
+    socket.pipe_reader.replace(Some(PipeReaderUpdates { route, sequence: 0, outstanding: 0, freed: 0, space, _state: state }));
+    let mut pipe = DocumentPipe { socket, producer, freed, route, sequence: 0, decoded: 0 };
+    let mut failure = None;
+    'body: while let Ok(chunk) = chunks.recv().await {
+        published.encoded += chunk.bytes.len() as u64;
+        if let Some((decoder, output)) = &mut gzip {
+            let mut bytes = chunk.bytes.as_slice();
+            loop {
+                let Ok(count) = decoder.read(&mut bytes, output) else {
+                    failure = Some(http1::net_error::NetError::ContentDecodingFailed as i32);
+                    break 'body;
+                };
+                if pipe.decoded + count as u64 > super::MAX_DOCUMENT_BYTES as u64 {
+                    failure = Some(crate::cdp::ERR_FAILED);
+                    break 'body;
+                }
+                pipe.write(&output[..count]).await?;
+                if bytes.is_empty() && count < output.len() { break; }
+            }
+        } else {
+            pipe.write(&chunk.bytes).await?;
         }
         let _ = chunk.sent.try_send(());
     }
-    published.body_route = Some((route, sequence));
+    published.decoded = pipe.decoded;
+    published.body_route = Some((route, pipe.sequence));
+    if let Some(error) = failure { return Err(DeliveryError::BodyFailure(error, published)); }
     Ok(published)
 }
 
@@ -141,10 +184,12 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
                 Ok(_) if published.body_route.is_some() => 0,
                 Ok(_) => return Err(protocol("document completed without a response head")),
             };
-            let total = length.map_or(published.header_bytes + published.bytes, |n| n as u64);
-            (u64::from(published.body_route.is_some()), published.body_route, document_completion::finished(error, total, published.bytes))
+            let total = length.map_or(published.header_bytes + published.encoded, |n| n as u64);
+            (u64::from(published.body_route.is_some()), published.body_route, document_completion::finished(error, total, published.encoded, published.decoded))
         }
-        Err(DeliveryError::UnsupportedResponse) => (0, None, document_completion::finished(ERR_NOT_IMPLEMENTED, 0, 0)),
+        Err(DeliveryError::UnsupportedResponse) => (0, None, document_completion::finished(ERR_NOT_IMPLEMENTED, 0, 0, 0)),
+        Err(DeliveryError::BodyFailure(error, published)) => (1, published.body_route,
+            document_completion::finished(error, published.header_bytes + published.encoded, published.encoded, published.decoded)),
         Err(DeliveryError::Io(e)) => return Err(e),
     };
     let mut sending = socket.sending.lock().await;

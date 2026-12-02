@@ -1408,7 +1408,10 @@ header and compare a 2.2 MB body that wraps the 2 MiB ring. The network-role
 ABI diagnostic below also accepts the native transfer and held-load shutdown.
 Trace `cloned_document_factory_delivers_filtered_http_head_and_a_body_larger_than_the_pipe`
 and `cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_load`.
-Encoded bodies, redirect callbacks and serialization of individual signed
+For gzip, the child inflates incrementally into the same ring and reports separate
+encoded and decoded body sizes in OnComplete. The execed tests cover decoded
+output larger than the pipe and a malformed gzip prefix on a held connection.
+Other content codings, redirect callbacks and serialization of individual signed
 certificate timestamps remain open. Those response
 heads return ERR_NOT_IMPLEMENTED. Detailed transport timing, sniffing and
 parsed policy headers remain outside this comparison. Ordinary launcher
@@ -1444,7 +1447,7 @@ For the paired comparison, build `network-role-witness` with
 `cargo build --locked -p asm-headless-fetch --target x86_64-unknown-linux-musl --bin network-role-witness`
 in the adapted build environment. Pass
 `--network-witness "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/network-role-witness"`
-to both probe invocations. The candidate receives the same trust root and
+to the plain and gzip invocations for each protocol. The candidate receives the same trust root and
 repeats the document GET through its execed child against the same origin
 configuration. The comparison checks the full body, serialized headers, head
 byte count, ALPN, both certificate paths, public key hashes, handshake type,

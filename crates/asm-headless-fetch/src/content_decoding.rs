@@ -96,11 +96,20 @@ pub(crate) async fn decode(mode: BodyMode, status: i32, headers: &[(&[u8], &[u8]
 pub(crate) async fn decode_codings(codings: &[Coding], mut body: Vec<u8>, limit: usize) -> Result<Vec<u8>, ()> {
     for coding in codings.iter().rev() {
         body = match coding {
-            Coding::Gzip => match gzip_body(&body)? {
-                Some(input) => Box::pin(inflate(input, false, false, limit)).await?,
-                None => Vec::new(),
-            },
-            Coding::Deflate => Box::pin(inflate(&body, true, true, limit)).await?,
+            Coding::Gzip => {
+                let mut decoder = GzipDecoder::new();
+                let mut bytes = body.as_slice();
+                let mut output = Vec::new();
+                let mut chunk = vec![0; 32768];
+                loop {
+                    let count = decoder.read(&mut bytes, &mut chunk)?;
+                    append(&mut output, &chunk[..count], limit)?;
+                    if bytes.is_empty() && count < chunk.len() { break; }
+                    smol::future::yield_now().await;
+                }
+                output
+            }
+            Coding::Deflate => Box::pin(decode_deflate(&body, limit)).await?,
             Coding::Brotli => Box::pin(decode_brotli(&body, limit)).await?,
             Coding::Zstd => Box::pin(decode_zstd(&body, limit)).await?,
         };
@@ -116,34 +125,83 @@ fn append(output: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), ()> {
     Ok(())
 }
 
-fn gzip_body(input: &[u8]) -> Result<Option<&[u8]>, ()> {
-    for (index, expected) in [0x1f, 0x8b, 8].into_iter().enumerate() {
-        match input.get(index) {
-            Some(actual) if *actual != expected => return Err(()),
-            None => return Ok(None),
-            _ => {}
-        }
-    }
-    if input.len() < 10 { return Ok(None); }
-    let flags = input[3];
-    let mut offset = 10;
-    if flags & 4 != 0 {
-        let Some(bytes) = input.get(offset..offset + 2) else { return Ok(None); };
-        offset += 2 + usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-        if offset > input.len() { return Ok(None); }
-    }
-    for flag in [8, 16] {
-        if flags & flag != 0 {
-            let Some(end) = input[offset..].iter().position(|byte| *byte == 0) else { return Ok(None); };
-            offset += end + 1;
-        }
-    }
-    if flags & 2 != 0 { offset += 2; }
-    Ok(input.get(offset..))
+#[derive(Default)]
+struct GzipHeader {
+    fixed: usize,
+    flags: u8,
+    extra_length: [u8; 2],
+    length_bytes: usize,
+    extra_remaining: usize,
+    crc_bytes: usize,
 }
 
-async fn inflate(input: &[u8], header: bool, raw_fallback: bool, limit: usize) -> Result<Vec<u8>, ()> {
-    let mut stream = Inflate::new(header, 15);
+impl GzipHeader {
+    fn consume<'a>(&mut self, mut input: &'a [u8]) -> Result<Option<&'a [u8]>, ()> {
+        while self.fixed < 10 {
+            let Some((&byte, rest)) = input.split_first() else { return Ok(None); };
+            if [0x1f, 0x8b, 8].get(self.fixed).is_some_and(|&expected| expected != byte) { return Err(()); }
+            if self.fixed == 3 { self.flags = byte; }
+            self.fixed += 1;
+            input = rest;
+        }
+        if self.flags & 4 != 0 {
+            while self.length_bytes < 2 {
+                let Some((&byte, rest)) = input.split_first() else { return Ok(None); };
+                self.extra_length[self.length_bytes] = byte;
+                self.length_bytes += 1;
+                if self.length_bytes == 2 { self.extra_remaining = usize::from(u16::from_le_bytes(self.extra_length)); }
+                input = rest;
+            }
+            let skip = self.extra_remaining.min(input.len());
+            self.extra_remaining -= skip;
+            input = &input[skip..];
+            if self.extra_remaining != 0 { return Ok(None); }
+            self.flags &= !4;
+        }
+        for flag in [8, 16] {
+            if self.flags & flag == 0 { continue; }
+            let Some(end) = input.iter().position(|&b| b == 0) else { return Ok(None); };
+            input = &input[end + 1..];
+            self.flags &= !flag;
+        }
+        if self.flags & 2 != 0 {
+            let skip = (2 - self.crc_bytes).min(input.len());
+            self.crc_bytes += skip;
+            input = &input[skip..];
+            if self.crc_bytes != 2 { return Ok(None); }
+            self.flags &= !2;
+        }
+        Ok(Some(input))
+    }
+}
+
+pub(crate) struct GzipDecoder {
+    header: GzipHeader,
+    stream: Inflate,
+    ended: bool,
+}
+
+impl GzipDecoder {
+    pub(crate) fn new() -> Self {
+        Self { header: GzipHeader::default(), stream: Inflate::new(false, 15), ended: false }
+    }
+
+    pub(crate) fn read(&mut self, bytes: &mut &[u8], output: &mut [u8]) -> Result<usize, ()> {
+        let Some(input) = self.header.consume(bytes)? else { *bytes = &[]; return Ok(0); };
+        if self.ended { *bytes = &[]; return Ok(0); }
+        let before = (self.stream.total_in(), self.stream.total_out());
+        let status = self.stream.decompress(input, output, InflateFlush::NoFlush).map_err(|_| ())?;
+        self.ended = status == Status::StreamEnd;
+        let consumed = (self.stream.total_in() - before.0) as usize;
+        let produced = (self.stream.total_out() - before.1) as usize;
+        if !self.ended && !input.is_empty() && consumed == 0 && produced == 0 { return Err(()); }
+        *bytes = if self.ended { &[] } else { &input[consumed..] };
+        Ok(produced)
+    }
+}
+
+async fn decode_deflate(input: &[u8], limit: usize) -> Result<Vec<u8>, ()> {
+    let mut stream = Inflate::new(true, 15);
     let mut output = Vec::new();
     let mut offset = 0;
     let mut first = true;
@@ -154,7 +212,7 @@ async fn inflate(input: &[u8], header: bool, raw_fallback: bool, limit: usize) -
         let before_out = stream.total_out();
         let status = match stream.decompress(&input[offset..], &mut chunk, InflateFlush::NoFlush) {
             Ok(status) => status,
-            Err(_) if first && raw_fallback => {
+            Err(_) if first => {
                 stream = Inflate::new(false, 15);
                 first = false;
                 continue;
@@ -374,5 +432,20 @@ mod tests {
         assert_eq!(run(b"br", &BR[..BR.len()-4]).unwrap(), b"<!doctype html><title>decoded</title><p>body ");
         assert_eq!(run(b"zstd", &ZSTD[..ZSTD.len()-5]).unwrap(), &HTML[..HTML.len()-1]);
         assert_eq!(run(b"zstd", &[ZSTD, ZSTD].concat()).unwrap(), [HTML, HTML].concat());
+    }
+
+    #[test]
+    fn gzip_decodes_across_every_header_boundary() {
+        let gzip = b"\x1f\x8b\x08\x1e\0\0\0\0\0\x03\x03\0abcname\0note\0\0\0\x01\x03\x00\xfc\xffend";
+        let mut decoder = GzipDecoder::new();
+        let mut output = Vec::new();
+        for byte in gzip {
+            let mut input = std::slice::from_ref(byte);
+            let mut chunk = [0; 8];
+            let count = decoder.read(&mut input, &mut chunk).unwrap();
+            assert!(input.is_empty());
+            output.extend_from_slice(&chunk[..count]);
+        }
+        assert_eq!(output, b"end");
     }
 }
