@@ -1,3 +1,5 @@
+mod histogram;
+
 use std::collections::HashMap;
 use std::cell::RefCell;
 use std::fmt;
@@ -488,12 +490,29 @@ impl Drop for PendingRequest<'_> {
 
 const NETWORK_SERVICE_PORTAL: u32 = 1;
 
+#[derive(Debug, Default)]
+struct Sequences {
+    node: u64,
+    initial: u64,
+}
+
+#[derive(Debug, Default)]
+struct InboundPortals {
+    sequences: Sequences,
+    histogram: Option<histogram::Binding>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Socket {
     stream: Async<UnixStream>,
     node_link: Option<services::NodeLinkMemory>,
-    receiving_sequence: std::sync::atomic::AtomicU64,
-    sending: smol::lock::Mutex<u64>,
+    receiving: smol::lock::Mutex<InboundPortals>,
+    sending: smol::lock::Mutex<Sequences>,
+}
+
+fn advance(sequence: &mut u64) -> io::Result<()> {
+    *sequence = sequence.checked_add(1).ok_or_else(|| protocol("parcel sequence exhausted"))?;
+    Ok(())
 }
 
 impl Socket {
@@ -501,55 +520,75 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving_sequence: 0.into(), sending: smol::lock::Mutex::new(0) })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
 
+    async fn write_parcel(&self, sublink: u64, parcel_sequence: u64, node: &mut u64, payload: &[u8]) -> io::Result<()> {
+        let parcel = services::parcel::InlineParcel { sublink, node_sequence: *node, parcel_sequence, payload_len: payload.len() };
+        let header = parcel.header()?;
+        let mut pending = PendingRequest { socket: self, completed: false };
+        let mut stream = &self.stream;
+        stream.write_all(&header).await?;
+        stream.write_all(payload).await?;
+        stream.write_all(&[0; 7][..parcel.padding()]).await?;
+        advance(node)?;
+        pending.completed = true;
+        Ok(())
+    }
+
     pub(crate) async fn send(&self, message: &impl Serialize) -> io::Result<()> {
         let payload = serde_json_lenient::to_vec(message).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
-        let mut sequence = self.sending.lock().await;
-        let mut stream = &self.stream;
+        let mut sequences = self.sending.lock().await;
         if let Some(link) = &self.node_link {
-            let parcel = services::parcel::InlineParcel {
-                sublink: link.initial_sublink(NETWORK_SERVICE_PORTAL)?,
-                node_sequence: *sequence,
-                parcel_sequence: *sequence,
-                payload_len: payload.len(),
-            };
-            let next = sequence.checked_add(1).ok_or_else(|| protocol("parcel sequence exhausted"))?;
-            let header = parcel.header()?;
-            let mut pending = PendingRequest { socket: self, completed: false };
-            stream.write_all(&header).await?;
-            stream.write_all(&payload).await?;
-            stream.write_all(&[0; 7][..parcel.padding()]).await?;
-            *sequence = next;
-            pending.completed = true;
-            Ok(())
+            let route = link.initial_sublink(NETWORK_SERVICE_PORTAL)?;
+            self.write_parcel(route, sequences.initial, &mut sequences.node, &payload).await?;
+            advance(&mut sequences.initial)
         } else {
+            let mut stream = &self.stream;
             stream.write_all(&services::encode_length(payload.len())?).await?;
             stream.write_all(&payload).await
         }
     }
 
-    pub(crate) async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
-        use std::sync::atomic::Ordering;
-        let bytes = if let Some(link) = &self.node_link {
-            let mut stream = crate::socket_io::ParcelReader(&self.stream);
-            let mut header = [0; services::parcel::HEADER_BYTES];
+    async fn receive_service_payload(&self, link: &services::NodeLinkMemory) -> io::Result<Option<Vec<u8>>> {
+        use services::parcel::{HEADER_BYTES, InlineParcel, validate_channel_prefix};
+        let initial = link.initial_sublink(NETWORK_SERVICE_PORTAL)?;
+        let mut stream = crate::socket_io::ParcelReader(&self.stream);
+        let mut inbound = self.receiving.lock().await;
+        loop {
+            let mut header = [0; HEADER_BYTES];
             if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
             stream.read_exact(&mut header[1..8]).await?;
-            services::parcel::validate_channel_prefix(header[..8].try_into().unwrap())?;
+            validate_channel_prefix(header[..8].try_into().unwrap())?;
             stream.read_exact(&mut header[8..]).await?;
-            let parcel = services::parcel::InlineParcel::decode(&header)?;
-            let expected = self.receiving_sequence.load(Ordering::Relaxed);
-            if parcel.sublink != link.initial_sublink(NETWORK_SERVICE_PORTAL)? || parcel.node_sequence != expected || parcel.parcel_sequence != expected {
-                return Err(protocol("unexpected network service parcel route or sequence"));
+            let transferred = header[92..96] != [0; 4] && inbound.histogram.is_some();
+            let parcel = if transferred { InlineParcel::decode_with_router(&header)? } else { InlineParcel::decode(&header)? };
+            if parcel.node_sequence != inbound.sequences.node || (parcel.sublink == initial && parcel.parcel_sequence != inbound.sequences.initial) {
+                return Err(protocol("unexpected network parcel sequence"));
             }
             let mut bytes = vec![0; parcel.payload_len];
             stream.read_exact(&mut bytes).await?;
             stream.read_exact(&mut [0; 7][..parcel.padding()]).await?;
-            self.receiving_sequence.store(expected.checked_add(1).ok_or_else(|| protocol("parcel sequence exhausted"))?, Ordering::Relaxed);
+            advance(&mut inbound.sequences.node)?;
+            if parcel.sublink == initial {
+                advance(&mut inbound.sequences.initial)?;
+                if !transferred { return Ok(Some(bytes)); }
+            }
+            let binding = inbound.histogram.as_mut().ok_or_else(|| protocol("unexpected network parcel route"))?;
+            let mut router = [0; 120];
+            if transferred { stream.read_exact(&mut router).await?; }
+            if let Some(reply) = binding.dispatch(parcel, &bytes, transferred.then_some(&router))? {
+                let mut sending = self.sending.lock().await;
+                self.write_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?;
+            }
+        }
+    }
+
+    pub(crate) async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        let bytes = if let Some(link) = &self.node_link {
+            let Some(bytes) = self.receive_service_payload(link).await? else { return Ok(None); };
             bytes
         } else {
             let mut stream = crate::socket_io::SocketReader(&self.stream);
@@ -606,7 +645,9 @@ fn serve_with_bootstrap(relay: SocketAddr,
     let sandbox = crate::network_sandbox::install()?;
     smol::initialize_caller_driven_stream_reactor(sandbox.new_epoll()?)?;
     let (channel, tls) = initialize()?;
-    let socket = Rc::new(Socket::new(channel)?);
+    let mut socket = Socket::new(channel)?;
+    socket.receiving.get_mut().histogram = Some(histogram::Binding::Unbound);
+    let socket = Rc::new(socket);
     let executor = Rc::new(smol::LocalExecutor::new());
     let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,
         sessions: crate::https::DocumentSessions::new(&executor) });

@@ -1166,9 +1166,18 @@ A 512-byte trace can truncate the coalesced receive before the third parcel.
 | 1 | 12 | The 320-byte factory request transfers the fetcher receiver. Its central route on sublink 13 uses a 64-byte router state in the primary mapping. Its former peer will forward one queued parcel on sublink 14. |
 | 2 | 14 | The 192-byte frame carries the first fetcher request at parcel sequence zero. The receiver must drain it before retiring sublink 14. |
 
-The factory defines one method, `CreateFetcher`. The candidate still needs
-to adopt these descriptors, deliver the queued requests and bind the native
-interface. Shared-fragment parcel data and subsequent route closure remain open.
+The worker binds the named histogram factory, consumes its single
+`CreateFetcher` call with an absent shared histogram region, and dispatches
+`Ping` on the transferred fetcher. The exec witness replays the broker frames
+with a fresh request ID, reads the correlated Mojo reply on sublink 13, then
+pings that central route again. An ordinary fetch on sublink 1 verifies its
+parcel sequence remains independent of the shared node sequence. Sending
+another ping on the retired sublink 14 terminates the malformed session.
+
+This witness uses inline replies. It validates the transferred router-state
+fragment’s location and size. Taking ownership of the shared block, updating
+its stable bits, releasing it, and exchanging native route-control messages
+remain open. The witness does not run Hydrogen as the candidate’s broker.
 [Chromium histogram interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/components/metrics/public/mojom/histogram_fetcher.mojom)
 and [router deserialization](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/router.cc#710).
 
@@ -1248,12 +1257,12 @@ stack witness separately requires the overflow diagnostic and SIGABRT.
 
 The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
 adapted probe issued zero, installed both alternate stacks, identified the
-overflowing thread on stderr and terminated with `SIGABRT`. The 13 network-role and two signal-mask
+overflowing thread on stderr and terminated with `SIGABRT`. The 14 network-role and two signal-mask
 tests passed. The real request trace matched all 100 observed entries in the
-frozen census. To trace the twelve ordinary network-role cases, replace the
+frozen census. To trace the thirteen ordinary network-role cases, replace the
 `--exact` argument and test name with
 `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
-With the network SIGSYS handler, shared node-link mapping and inline portal traffic, all 107 observed entries matched, including worker startup and shutdown.
+With the network SIGSYS handler, shared node-link mapping and transferred-portal traffic, all 107 observed entries matched, including worker startup and shutdown.
 Use the same exported variables with `make https-document-service` for the frozen
 navigation comparison.
 
