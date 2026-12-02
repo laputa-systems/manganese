@@ -63,6 +63,7 @@ pub fn leveldb_options() -> ChromiumOptions {
 pub enum Corruption {
     ScopesMetadata,
     ScopeMetadata,
+    ScopeUndo,
     SchemaVersion,
     DataVersion,
     DatabaseName,
@@ -258,7 +259,7 @@ impl BackingStore {
     /// # Errors
     ///
     /// Fails when LevelDB cannot open the database, when the schema is not version 5, when the
-    /// values use a newer data format than this crate writes, and when a scope has not committed.
+    /// values use a newer data format than this crate writes, and when scope metadata or undo operations are invalid.
     pub fn open(path: &Path, origin_identifier: &str) -> Result<BackingStore, StoreError> {
         let db = leveldb::open_db(path, &leveldb_options()).map_err(StoreError::Engine)?;
         let mut store = BackingStore { db, origin_identifier: origin_identifier.to_string() };
@@ -330,10 +331,58 @@ impl BackingStore {
         for (key, value) in self.scan_prefix(&scopes::scope_metadata_prefix())? {
             let scope = scopes::decode_scope_number(&key).ok_or(StoreError::Corrupt(Corruption::ScopeMetadata))?;
             if scopes::scope_holds_locks(&value).ok_or(StoreError::Corrupt(Corruption::ScopeMetadata))? {
-                return Err(StoreError::UncommittedScope(scope));
+                self.revert_scope(scope, &key)?;
             }
         }
         Ok(())
+    }
+
+    fn revert_scope(&mut self, scope: i64, metadata_key: &[u8]) -> Result<(), StoreError> {
+        let prefix = scopes::undo_prefix(scope);
+        let task_prefix = scopes::tasks_prefix(scope);
+        let mut cleanup_prefix = task_prefix.clone();
+        cleanup_prefix.push(1);
+        for (key, _) in self.scan_prefix(&task_prefix)? {
+            if !scopes::valid_task_key(&key, &prefix) && !scopes::valid_task_key(&key, &cleanup_prefix) {
+                return Err(StoreError::Corrupt(Corruption::ScopeUndo));
+            }
+        }
+        let mut undo = Vec::new();
+        for (key, value) in self.scan_prefix(&prefix)? {
+            if !scopes::valid_task_key(&key, &prefix) {
+                return Err(StoreError::Corrupt(Corruption::ScopeUndo));
+            }
+            let task = scopes::decode_undo(&value).ok_or(StoreError::Corrupt(Corruption::ScopeUndo))?;
+            if let scopes::UndoTask::DeleteRange(begin, end) = &task {
+                let scope_key = coding::scopes_prefix();
+                if comparator::compare_keys(begin, end) != Ordering::Less
+                    || (comparator::compare_keys(begin, &scope_key) != Ordering::Greater
+                        && comparator::compare_keys(&scope_key, end) == Ordering::Less) {
+                    return Err(StoreError::Corrupt(Corruption::ScopeUndo));
+                }
+            }
+            undo.push((key, task));
+        }
+        for (key, task) in undo {
+            let mut batch = WriteBatch::default();
+            match task {
+                scopes::UndoTask::Put(key, value) => batch.put(&key, &value),
+                scopes::UndoTask::Delete(key) => batch.delete(&key),
+                scopes::UndoTask::DeleteRange(begin, end) => {
+                    for (key, _) in self.scan(&begin, &end)? {
+                        batch.delete(&key);
+                    }
+                }
+            }
+            batch.delete(&key);
+            self.db.write(batch, true).map_err(StoreError::Engine)?;
+        }
+        let mut batch = WriteBatch::default();
+        for (key, _) in self.scan_prefix(&scopes::tasks_prefix(scope))? {
+            batch.delete(&key);
+        }
+        batch.delete(metadata_key);
+        self.db.write(batch, true).map_err(StoreError::Engine)
     }
 
     fn initialize_schema(&mut self) -> Result<(), StoreError> {
