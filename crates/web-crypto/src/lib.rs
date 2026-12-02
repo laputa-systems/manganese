@@ -4,6 +4,7 @@
 //! This crate does not implement browser bindings or origin isolation.
 
 use graviola::aead::AesGcm;
+use graviola::hazmat::AesCbc;
 use graviola::hashing::{Hash, Sha256, Sha384, Sha512};
 use graviola::hashing::hmac::Hmac;
 use zeroize::Zeroizing;
@@ -111,6 +112,82 @@ impl KeyMaterial {
 
     fn require(&self, usage: KeyUsage) -> Result<(), Error> {
         if self.usages.contains(&usage) { Ok(()) } else { Err(Error::InvalidAccess) }
+    }
+}
+
+/// An AES-CBC key with Web Crypto usage and extractability restrictions.
+/// The provider supports 128- and 256-bit keys; 192-bit keys return `Operation`.
+pub struct AesCbcKey(KeyMaterial);
+
+impl std::fmt::Debug for AesCbcKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AesCbcKey([REDACTED])") }
+}
+
+impl AesCbcKey {
+    /// Generates a key using the system RNG.
+    pub fn generate(length_bits: u16, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
+        if !matches!(length_bits, 128 | 256) { return Err(Error::Operation); }
+        if usages.is_empty() { return Err(Error::Syntax); }
+        let bytes = random_key_bytes(u32::from(length_bits))?;
+        Ok(Self(KeyMaterial { bytes, extractable, usages }))
+    }
+
+    pub fn length_bits(&self) -> usize { self.0.bytes.len() * 8 }
+    pub fn usages(&self) -> &[KeyUsage] { &self.0.usages }
+
+    pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
+        match bytes.len() { 16 | 32 => Ok(Self(KeyMaterial::new(bytes, extractable, &usages)?)), 24 => Err(Error::Operation), _ => Err(Error::Data) }
+    }
+
+    /// Imports a symmetric JWK after Web IDL conversion.
+    pub fn import_jwk(input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
+        let bytes = jwk::import(input, extractable, &usages, "enc")?;
+        let alg = match bytes.len() { 16 => "A128CBC", 24 => "A192CBC", 32 => "A256CBC", _ => return Err(Error::Data) };
+        if input.alg.as_deref().is_some_and(|value| value != alg) { return Err(Error::Data); }
+        Self::import_raw(&bytes, extractable, &usages)
+    }
+
+    /// Exports the key as a symmetric JWK if it is extractable.
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        let bytes = Zeroizing::new(self.0.export()?);
+        Ok(jwk::export(&bytes, &self.0.usages, if bytes.len() == 16 { "A128CBC" } else { "A256CBC" }))
+    }
+
+    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { self.0.export() }
+
+    /// Encrypts with AES-CBC and PKCS#7 padding. The caller supplies a fresh unpredictable IV.
+    pub fn encrypt(&self, iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0.require(KeyUsage::Encrypt)?;
+        let iv = iv.try_into().map_err(|_| Error::Operation)?;
+        let padding = 16 - plaintext.len() % 16;
+        let size = plaintext.len().checked_add(padding).ok_or(Error::Operation)?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(size).map_err(|_| Error::Operation)?;
+        result.extend_from_slice(plaintext);
+        result.resize(size, padding as u8);
+        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.encrypt(iv, &mut result).map_err(|_| Error::Operation)?;
+        Ok(result)
+    }
+
+    /// Decrypts AES-CBC and verifies PKCS#7 padding. CBC does not authenticate ciphertext.
+    pub fn decrypt(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0.require(KeyUsage::Decrypt)?;
+        let iv = iv.try_into().map_err(|_| Error::Operation)?;
+        if ciphertext.is_empty() || ciphertext.len() % 16 != 0 { return Err(Error::Operation); }
+        let mut result = Zeroizing::new(ciphertext.to_vec());
+        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.decrypt(iv, &mut result).map_err(|_| Error::Operation)?;
+        let padding = result[result.len() - 1];
+        let mut invalid = u8::from(padding == 0 || padding > 16);
+        for offset in 0..16 {
+            let mask = ((offset as u16).wrapping_sub(u16::from(padding)) >> 8) as u8;
+            invalid |= (result[result.len() - 1 - offset] ^ padding) & mask;
+        }
+        if invalid != 0 { return Err(Error::Operation); }
+        let plain_length = result.len() - usize::from(padding);
+        Ok(result[..plain_length].to_vec())
     }
 }
 
