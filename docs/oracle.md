@@ -1154,8 +1154,23 @@ and transfers a portal without a Unix descriptor. The router descriptor names
 sublink 12 and marks its peer closed after one incoming parcel. A separate 184-byte child
 parcel on sublink 2 carries 64 inline bytes without a transferred object.
 The codec test decodes that second frame and reproduces its header exactly.
-Transferred routers, shared fragments, subsequent route closure and the
-native Mojo interface bind remain open.
+To capture the next two broker parcels, repeat the headed launch in a fresh
+trace root with `MANGANESE_ABI_TRACE_STRING_BYTES=1024`. Run the extractor
+with `--transfers` in place of `--parcels`. It compares all three sends on the
+browser end of the invitation socket with the bytes received on the child end.
+A 512-byte trace can truncate the coalesced receive before the third parcel.
+
+| Broker node sequence | Receiving sublink | Child-visible operation |
+|---|---|---|
+| 0 | 1 | Bind the histogram factory receiver. Its peripheral route on sublink 12 has one incoming parcel before closure. |
+| 1 | 12 | The 320-byte factory request transfers the fetcher receiver. Its central route on sublink 13 uses a 64-byte router state in the primary mapping. Its former peer will forward one queued parcel on sublink 14. |
+| 2 | 14 | The 192-byte frame carries the first fetcher request at parcel sequence zero. The receiver must drain it before retiring sublink 14. |
+
+The factory defines one method, `CreateFetcher`. The candidate still needs
+to adopt these descriptors, deliver the queued requests and bind the native
+interface. Shared-fragment parcel data and subsequent route closure remain open.
+[Chromium histogram interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/components/metrics/public/mojom/histogram_fetcher.mojom)
+and [router deserialization](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/router.cc#710).
 
 #### Network-role ABI diagnostic
 

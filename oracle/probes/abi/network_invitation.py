@@ -105,15 +105,97 @@ def initial_parcels(directory: Path, invitation: bytes) -> dict[str, bytes]:
     raise ValueError('first parcel received on sublink 1 did not match a browser send')
 
 
+def transferred_router(packet: bytes) -> tuple[int, ...]:
+    handles, routers = struct.unpack_from('<II', packet, 92)
+    handles += 16
+    routers += 16
+    if (handles < 120 or handles + 16 != routers or routers + 104 != len(packet)
+            or struct.unpack_from('<IIII', packet, handles) != (16, 1, 0, 0)
+            or struct.unpack_from('<II', packet, routers) != (104, 1)):
+        raise ValueError('expected one transferred portal and one router descriptor')
+    return struct.unpack_from('<QQQIIQQQQQ', packet, routers + 8)
+
+
+def transferred_parcels(directory: Path, invitation: bytes) -> dict[str, bytes]:
+    files = sorted(directory.glob('trace.[0-9]*'))
+    roles = census.trace_roles(files)
+    broker = [p for p in files if roles.get(int(p.suffix[1:])) == 'browser']
+    sockets = set()
+    for path in broker:
+        with path.open() as trace:
+            for line in trace:
+                if line.startswith('sendmsg(') and frame(line.rstrip(), 0, 1) == invitation:
+                    sockets.add(SOCKET.match(line)[1])
+    if len(sockets) != 1:
+        raise ValueError('missing unique broker socket for network invitation')
+    socket = sockets.pop()
+    by_sequence = {}
+    for path in broker:
+        with path.open() as trace:
+            for line in trace:
+                if not line.startswith('sendto(') or not (match := SOCKET.match(line)) or match[1] != socket:
+                    continue
+                if data := frame(line.rstrip(), 20, 0):
+                    sequence, = struct.unpack_from('<Q', data, 24)
+                    if sequence < 3:
+                        if sequence in by_sequence:
+                            raise ValueError('duplicate initial broker parcel sequence')
+                        by_sequence[sequence] = data
+    if len(by_sequence) != 3:
+        raise ValueError('missing three broker parcels on the invitation socket')
+    packets = [by_sequence[i] for i in range(3)]
+    for sequence, (data, route) in enumerate(zip(packets, (1, 12, 14), strict=True)):
+        if (len(data) < 120 or struct.unpack_from('<Q', data, 24) != (sequence,)
+                or struct.unpack_from('<QQ', data, 48) != (route, 0)):
+            raise ValueError('unexpected initial broker route or sequence')
+    closed_length, factory_route, buffer, offset, size, _, _, incoming, _, flags = transferred_router(packets[0])
+    if ((closed_length, factory_route, buffer, offset, size, incoming, flags) != (1, 12, 2**64 - 1, 0, 0, 0, 1)
+            or b'metrics.mojom.ChildHistogramFetcherFactory' not in packets[0][120:272]):
+        raise ValueError('expected a factory receiver with one incoming parcel before closure')
+    _, fetcher_route, buffer, offset, size, decaying, outgoing, incoming, count, flags = transferred_router(packets[1])
+    if ((fetcher_route, buffer, size, decaying, outgoing, incoming, count, flags) != (13, 0, 64, 14, 0, 0, 1, 2)
+            or offset % 64 or not 1024 <= offset <= 131072 - size):
+        raise ValueError('expected a central fetcher router with one queued parcel on its decaying link')
+    expected = b''.join(packets)
+    for path in files:
+        if roles.get(int(path.suffix[1:])) != NETWORK:
+            continue
+        with path.open() as trace:
+            socket = None
+            received = 0
+            for line in trace:
+                if not line.startswith('recvmsg(') or not (match := SOCKET.match(line)):
+                    continue
+                if socket is None:
+                    if frame(line.rstrip(), 0, 1) == invitation:
+                        socket = match[1]
+                    continue
+                if match[1] != socket or not (payload := re.search(r'iov_base=' + QUOTED, line)):
+                    continue
+                visible = ast.literal_eval('b' + payload[1])[:len(expected) - received]
+                if visible != expected[received:received + len(visible)]:
+                    raise ValueError('child transfer chain differs from the browser sends')
+                received += len(visible)
+                if received == len(expected):
+                    return dict(zip(('first-browser-parcel', 'factory-create-fetcher', 'fetcher-first-request'),
+                                    packets, strict=True))
+                if not line.rstrip().endswith(f' = {len(visible)}'):
+                    raise ValueError('incomplete child transfer chain; capture 1024 bytes per trace string')
+    raise ValueError('network child did not receive the complete transfer chain')
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('trace', type=Path)
     parser.add_argument('output', type=Path, help='new directory for the captured wire messages')
     parser.add_argument('--parcels', action='store_true', help='also capture the first browser parcel and an inline child parcel')
+    parser.add_argument('--transfers', action='store_true', help='also capture both transfers and the queued fetcher request')
     args = parser.parse_args()
     try:
         invitation, reply = capture(args.trace)
         parcels = initial_parcels(args.trace, invitation) if args.parcels else {}
+        if args.transfers:
+            parcels.update(transferred_parcels(args.trace, invitation))
         if args.output.exists():
             raise FileExistsError(f'output directory already exists: {args.output}')
         with tempfile.TemporaryDirectory(dir=args.output.parent) as staging:
