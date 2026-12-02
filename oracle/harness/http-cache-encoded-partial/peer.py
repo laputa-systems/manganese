@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import socketserver
 import struct
+import subprocess
 import sys
 from time import monotonic
 
@@ -89,12 +90,13 @@ class Peer(socketserver.BaseRequestHandler):
         self.request.sendall(response)
 
 
-def observe() -> None:
+def observe(*, candidate: bool = False) -> None:
     client = Cdp.connect_when_ready()
     try:
         page = client.page()
         client.send('Network.enable', session=page)
-        client.send('Network.setBlockedURLs', {'urls': ['*favicon.ico']}, session=page)
+        if not candidate:
+            client.send('Network.setBlockedURLs', {'urls': ['*favicon.ico']}, session=page)
         if MODE != 'truncated':
             end = len(ENCODED) - 1 if MODE == 'member' else PREFIX - 1
             client.send('Network.setExtraHTTPHeaders', {'headers': {'Range': f'bytes=0-{end}'}}, session=page)
@@ -130,5 +132,16 @@ if __name__ == '__main__':
             (EVIDENCE / 'encoded').write_bytes(ENCODED)
             (EVIDENCE / 'ready').write_text('ready')
             server.serve_forever()
+    elif sys.argv[1] == 'candidate':
+        with subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=subprocess.DEVNULL,
+                              user=1000, group=27, extra_groups=[]) as service:
+            try:
+                observe(candidate=True)
+                if service.wait(timeout=15) != 0:
+                    raise RuntimeError('candidate did not exit cleanly')
+            finally:
+                if service.poll() is None:
+                    service.kill()
+                    service.wait()
     else:
         observe()
