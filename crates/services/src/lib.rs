@@ -186,9 +186,20 @@ impl NetworkProcess {
     fn spawn_on_channel(mut command: Command, parent: UnixStream, child_socket: UnixStream) -> io::Result<Self> {
         let control = parent.try_clone()?;
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
-        // SAFETY: the callback uses a stack buffer and only prepares
-        // descriptor flags with async-signal-safe operations in the fork child.
-        unsafe { command.pre_exec(exec_fds::mark_inherited_descriptors_close_on_exec) };
+        // SAFETY: the fork child uses stack storage and async-signal-safe
+        // operations to prepare dispositions and descriptor flags for exec.
+        unsafe {
+            command.pre_exec(|| {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_DFL;
+                for signal in [libc::SIGBUS, libc::SIGSEGV] {
+                    if libc::sigaction(signal, &raw const action, std::ptr::null_mut()) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                exec_fds::mark_inherited_descriptors_close_on_exec()
+            });
+        }
         let child = command.spawn()?;
         Ok(Self { channel: Channel(parent), guard: ProcessGuard { control, child: Some(child) } })
     }

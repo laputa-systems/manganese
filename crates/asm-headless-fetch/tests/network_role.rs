@@ -64,10 +64,22 @@ fn check_navigation(endpoint: &str, url: &str, protocol: &str) {
 
 #[test]
 fn worker_runtime_reports_stack_overflow_before_aborting() {
+    use std::os::unix::process::CommandExt;
+
     let (mut diagnostic, child_stderr) = UnixStream::pair().unwrap();
     diagnostic.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
     command.arg("--verify-stack-guard").stderr(Stdio::from(OwnedFd::from(child_stderr)));
+    // SAFETY: the callback changes only the fork child's dispositions using
+    // async-signal-safe calls before the process-host launch callback runs.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGSEGV, libc::SIGBUS] {
+                if libc::signal(signal, libc::SIG_IGN) == libc::SIG_ERR { return Err(std::io::Error::last_os_error()); }
+            }
+            Ok(())
+        });
+    }
     let worker = NetworkRole::spawn(command).unwrap();
     let status = worker.close().unwrap();
     let mut stderr = String::new();

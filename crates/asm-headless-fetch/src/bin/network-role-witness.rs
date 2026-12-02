@@ -90,6 +90,15 @@ fn verify_stack_guard() -> io::Result<()> {
     // SAFETY: a successful query initialized the output buffer.
     let stack = unsafe { stack.assume_init() };
     assert_eq!(stack.ss_flags & libc::SS_DISABLE, 0, "startup must enable the alternate stack");
+    for signal in [libc::SIGBUS, libc::SIGSEGV] {
+        let mut disposition = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: a null action queries the disposition into the supplied buffer.
+        if unsafe { libc::sigaction(signal, std::ptr::null(), disposition.as_mut_ptr()) } == -1 { return Err(io::Error::last_os_error()); }
+        // SAFETY: sigaction successfully initialized the output buffer.
+        let disposition = unsafe { disposition.assume_init() };
+        assert!(!matches!(disposition.sa_sigaction, libc::SIG_IGN | libc::SIG_DFL), "missing handler for signal {signal}");
+        assert_ne!(disposition.sa_flags & libc::SA_ONSTACK, 0, "signal {signal} must use the alternate stack");
+    }
     std::thread::Builder::new().name("network-role-stack-probe".into()).stack_size(64 * 1024)
         .spawn(|| consume_stack(128))?.join().unwrap();
     Err(io::Error::other("the guarded thread returned after exhausting its stack"))

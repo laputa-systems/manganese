@@ -1100,8 +1100,10 @@ request trace found five of 90 entries outside the census. Four signal
 combinations and the main thread's alternate-stack `MAP_STACK` mapping
 occur in Rust startup after `execve`.
 The `worker_runtime_reports_stack_overflow_before_aborting` test uses the process
-launcher to check that startup enabled the main thread's alternate signal stack.
-It exhausts a guarded Rust thread and requires the thread's overflow diagnostic
+launcher with SIGBUS and SIGSEGV initially ignored in the fork child. Ignored
+dispositions survive exec, so the launcher resets both before entering the new
+image. The witness checks that startup enabled the main thread's alternate
+signal stack and installed both handlers on it. It exhausts a guarded Rust thread and requires the thread's overflow diagnostic
 on stderr and `SIGABRT` in the exit status returned to the parent.
 
 Build the network-role suite with the adapted x86-64 musl standard library
@@ -1125,8 +1127,8 @@ The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
 adapted probe issued zero, installed both alternate stacks, identified the
 overflowing thread on stderr and terminated with `SIGABRT`. All 13
 network-role tests passed with the adapted library. Its request trace had
-four of 89 entries outside the census. The twelve ordinary network-role
-cases had the same four of 92. All four are SIGBUS and SIGSEGV disposition
+four of 91 entries outside the census. The twelve ordinary network-role
+cases had the same four of 94. All four are SIGBUS and SIGSEGV disposition
 queries and installations. Use the same exported variables with
 `make https-document-service` for the frozen comparison.
 
