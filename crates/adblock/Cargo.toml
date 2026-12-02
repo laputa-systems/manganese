@@ -1,0 +1,9 @@
+[package]
+name = "manganese-adblock"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+adblock = { version = "=0.13.2", default-features = false, features = ["css-validation", "full-regex-handling"] }
+manganese-url = { path = "../url" }
