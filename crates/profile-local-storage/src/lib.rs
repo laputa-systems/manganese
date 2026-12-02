@@ -1,3 +1,6 @@
+mod key_order;
+pub use key_order::KeyOrder;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
