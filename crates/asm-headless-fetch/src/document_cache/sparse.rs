@@ -3,31 +3,40 @@ use std::rc::Rc;
 
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo};
+use http1::request_url::Scheme;
 use http_cache::cache::{ByteRange, Cached, ContentRange};
-use http_cache::chromium_metadata;
+use http_cache::chromium_metadata::{self, HttpsMetadata, HttpsProtocol};
 use http_cache::simple::{SimpleCache, SparseRange};
 
-use super::{DocumentCache, Lookup, Pending, PendingWrite, MAX_ENTRY_BYTES, now};
+use super::{DocumentCache, Lookup, Pending, PendingWrite, MAX_ENTRY_BYTES, https_connection, now};
 use crate::{Cdp, FetchError, NetworkResponse};
 
 struct Entity {
     policy: Cached,
+    security: Option<HttpsMetadata>,
     size: u64,
     tag: Vec<u8>,
     ranges: Vec<SparseRange>,
 }
 
 impl Entity {
-    fn load(disk: &SimpleCache, key: &str) -> Option<Self> {
+    fn load(disk: &SimpleCache, key: &str, scheme: Scheme) -> Option<Self> {
         let streams = disk.read_sparse(key).ok()??;
-        let policy = chromium_metadata::decode_sparse(&streams.metadata)?;
+        let (policy, security) = match scheme {
+            Scheme::Http => (chromium_metadata::decode_sparse(&streams.metadata)?, None),
+            Scheme::Https => {
+                let (policy, security) = chromium_metadata::decode_sparse_https(&streams.metadata)?;
+                crate::cdp::tls_security_names(security.connection.tls_version, security.connection.cipher_suite)?;
+                (policy, Some(security))
+            }
+        };
         let headers = policy.headers();
         let size = ContentRange::parse(&headers.normalized_header(b"content-range")?)?.total;
         let content_length = i64::try_from(size).ok()?;
         let tag = strong_tag(headers)?;
         if headers.has_header(b"content-encoding") || headers.content_length() != Some(content_length)
             || streams.ranges.iter().any(|range| range.offset + range.bytes.len() as u64 > size) { return None; }
-        Some(Self { policy, size, tag, ranges: streams.ranges })
+        Some(Self { policy, security, size, tag, ranges: streams.ranges })
     }
 
     fn read(&self, interval: &Range<u64>) -> Option<Vec<u8>> {
@@ -72,10 +81,22 @@ impl Entity {
         let fields: Vec<_> = headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
         let content_type = stored.normalized_header(b"content-type").unwrap_or_default();
         let mime = crate::cdp::media_type(&content_type);
-        let protocol = if stored.version().minor == 0 { "http/1.0" } else { "http/1.1" };
+        let protocol = if let Some(security) = &self.security {
+            cdp.set_verified_chain(Some(&security.chain));
+            cdp.set_certificate_transparency(Some(tls_client::CtCompliance::DetailsNotAvailable));
+            cdp.set_tls_parameters(Some(security.connection.tls_version), Some(security.connection.cipher_suite));
+            match security.connection.protocol { HttpsProtocol::Http10 => "http/1.0", HttpsProtocol::Http11 => "http/1.1", HttpsProtocol::H2 => "h2" }
+        } else if stored.version().minor == 0 { "http/1.0" } else { "http/1.1" };
         cdp.response_received_head(status_code, &mime, protocol, delivery.from_disk, &String::from_utf8_lossy(status_text), &fields);
         cdp.body_finished(delivery.transferred, &fields, &body);
         NetworkResponse { status: status_code, headers, body }
+    }
+
+    fn metadata(&self) -> Option<Vec<u8>> {
+        match &self.security {
+            Some(security) => chromium_metadata::encode_sparse_https(&self.policy, security.connection, &security.chain),
+            None => chromium_metadata::encode_sparse(&self.policy),
+        }
     }
 }
 
@@ -91,12 +112,12 @@ pub(super) fn strong_tag(headers: &http1::response_headers::HttpResponseHeaders)
     Some(tag)
 }
 
-pub(super) fn lookup(cache: &Rc<DocumentCache>, key: String, range: ByteRange, info: &mut RequestInfo,
+pub(super) fn lookup(cache: &Rc<DocumentCache>, key: String, scheme: Scheme, range: ByteRange, info: &mut RequestInfo,
     request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
     let Some(disk) = &cache.disk else { return Lookup::Fetch(None); };
     let time = now();
     if info.cache_load == CacheLoad::Normal
-        && let Some(entity) = Entity::load(disk, &key)
+        && let Some(entity) = Entity::load(disk, &key, scheme)
         && entity.policy.fresh_for(|name| request.header(name), time)
         && let Some(interval) = range.inside(entity.size) {
         if let Some(body) = entity.read(&interval) {
@@ -117,7 +138,7 @@ pub(super) fn lookup(cache: &Rc<DocumentCache>, key: String, range: ByteRange, i
         *request = prepared;
     }
     Lookup::Fetch(Some(Pending(PendingWrite::Sparse(Write {
-        cache: Rc::clone(cache), key, range, time, generation: cache.disk_generation.get(), request: request.clone(),
+        cache: Rc::clone(cache), key, scheme, range, time, generation: cache.disk_generation.get(), request: request.clone(),
     }))))
 }
 
@@ -141,9 +162,9 @@ pub(crate) struct Repair {
     view: View,
 }
 
-pub(super) fn lookup_complete(cache: &Rc<DocumentCache>, key: &str, request: &PreparedRequest, cdp: &Cdp) -> Option<Lookup> {
+pub(super) fn lookup_complete(cache: &Rc<DocumentCache>, key: &str, scheme: Scheme, request: &PreparedRequest, cdp: &Cdp) -> Option<Lookup> {
     let disk = cache.disk.as_ref()?;
-    let entity = Entity::load(disk, key)?;
+    let entity = Entity::load(disk, key, scheme)?;
     if entity.size > MAX_ENTRY_BYTES as u64 || !entity.policy.fresh_for(|name| request.header(name), now()) { return None; }
     let whole = 0..entity.size;
     let missing = entity.missing(&whole);
@@ -192,7 +213,7 @@ impl Repair {
         if !cacheable { self.discard(); }
         else if self.generation == self.cache.disk_generation.get() {
             let disk = self.cache.disk.as_ref().expect("a repair belongs to the disk cache");
-            if let Some(metadata) = chromium_metadata::encode_sparse(&self.entity.policy) {
+            if let Some(metadata) = self.entity.metadata() {
                 self.cache.disk_changed();
                 let _ = disk.write_sparse(&self.key, &metadata, &self.entity.ranges);
             }
@@ -247,6 +268,7 @@ fn discard_if_current(cache: &DocumentCache, key: &str, generation: u64) {
 pub(super) struct Write {
     cache: Rc<DocumentCache>,
     key: String,
+    scheme: Scheme,
     range: ByteRange,
     time: i64,
     generation: u64,
@@ -257,13 +279,13 @@ impl Write {
     pub(super) fn finish(self, response: NetworkResponse, head: Option<crate::cdp::ResponseIdentity>) -> NetworkResponse {
         if self.generation != self.cache.disk_generation.get() { return response; }
         if response.status == 200 || no_store(&response) { discard_if_current(&self.cache, &self.key, self.generation); }
-        else if let Some(head) = head && let Some(metadata) = self.metadata(&response, &head) { self.store(metadata, &response.body); }
+        else if let Some(head) = head && let Some(metadata) = self.metadata(&response, &head) { self.store(metadata, &head, &response.body); }
         response
     }
 
     fn metadata(&self, response: &NetworkResponse, head: &crate::cdp::ResponseIdentity) -> Option<(Cached, ContentRange, Vec<u8>)> {
         if response.status != 206 || response.body.len() > MAX_ENTRY_BYTES { return None; }
-        let version = match head.protocol.as_str() { "http/1.0" => "HTTP/1.0", "http/1.1" => "HTTP/1.1", _ => return None };
+        let version = match head.protocol.as_str() { "http/1.0" => "HTTP/1.0", "http/1.1" => "HTTP/1.1", "h2" => "HTTP/2.0", _ => return None };
         let status = format!("{version} 206 {}", head.status_text);
         let raw = http_cache::headers::build(status.as_bytes(), &response.headers);
         if raw.has_header(b"content-encoding") { return None; }
@@ -279,14 +301,22 @@ impl Write {
         Some((cached, content, tag))
     }
 
-    fn store(&self, (cached, content, tag): (Cached, ContentRange, Vec<u8>), body: &[u8]) {
+    fn store(&self, (cached, content, tag): (Cached, ContentRange, Vec<u8>), head: &crate::cdp::ResponseIdentity, body: &[u8]) {
         let disk = self.cache.disk.as_ref().expect("a range write belongs to a disk cache");
-        if disk.read(&self.key).ok().flatten().is_some_and(|streams| chromium_metadata::decode(&streams.metadata).is_some()) { return; }
-        let mut ranges = Entity::load(disk, &self.key).filter(|entry| entry.tag == tag && entry.size == content.total
+        if disk.read(&self.key).ok().flatten().is_some_and(|streams| match self.scheme {
+            Scheme::Http => chromium_metadata::decode(&streams.metadata).is_some(),
+            Scheme::Https => chromium_metadata::decode_https(&streams.metadata).is_some(),
+        }) { return; }
+        let mut ranges = Entity::load(disk, &self.key, self.scheme).filter(|entry| entry.tag == tag && entry.size == content.total
                 && entry.policy.matches_vary(|name| self.request.header(name)))
             .map_or_else(Vec::new, |entry| entry.ranges);
         insert(&mut ranges, content.bytes, body);
-        if let Some(metadata) = chromium_metadata::encode_sparse(&cached) {
+        let metadata = match self.scheme {
+            Scheme::Http => chromium_metadata::encode_sparse(&cached),
+            Scheme::Https => head.tls.and_then(|tls| https_connection(&head.protocol, tls)).zip(head.chain.as_deref())
+                .and_then(|(connection, chain)| chromium_metadata::encode_sparse_https(&cached, connection, chain)),
+        };
+        if let Some(metadata) = metadata {
             self.cache.disk_changed();
             let _ = disk.write_sparse(&self.key, &metadata, &ranges);
         }

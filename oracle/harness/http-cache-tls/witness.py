@@ -17,14 +17,14 @@ import launch
 from witness_signals import run_interruptible
 
 
-def inspect_sparse(cache: Path, entity: str, chain: list[str], end: int) -> dict:
+def inspect_sparse(cache: Path, entity: str, chain: list[str], end: int, expected_flags: tuple[int, int]) -> dict:
     paths = [path for path in cache.rglob('*_0') if b'HTTP/1.1 206' in path.read_bytes()]
     if len(paths) != 1:
         raise ValueError(f'expected one sparse metadata stream, got {paths}')
     raw = paths[0].read_bytes()
     position = raw.index(b'HTTP/1.1 206') - 40
     _, flags, extra = struct.unpack_from('<III', raw, position)
-    if (flags, extra) != (0x82474503, 6):
+    if (flags, extra) != expected_flags:
         raise ValueError(f'unexpected sparse TLS metadata flags: {flags:#x}, {extra:#x}')
     header_length = struct.unpack_from('<I', raw, position + 36)[0]
     position += 40 + ((header_length + 3) & ~3)
@@ -128,7 +128,13 @@ def main() -> None:
                 raise RuntimeError('browser did not exit cleanly')
             browser = None
             if args.sparse and index in (0, 3):
-                layout = inspect_sparse(session.profile / 'cache', entity, expected_chain, 65536 if index == 0 else 196608)
+                expected_flags = (0x82474503, 6)
+                if use_candidate:
+                    expected_flags = (0x80050503, 4)
+                elif args.candidate_first:
+                    expected_flags = (0x82450503, 4)
+                layout = inspect_sparse(session.profile / 'cache', entity, expected_chain, 65536 if index == 0 else 196608,
+                                        expected_flags)
                 (files / f'sparse-layout-{index}.json').write_text(json.dumps(layout, indent=2))
             connections = (files / 'connections.jsonl').read_text().splitlines()
             requests = (files / 'requests.jsonl').read_text().splitlines()

@@ -1650,20 +1650,9 @@ async fn https_request_through(
     let Ok(mut request) = http1::client::PreparedRequest::new(&info) else {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     };
-    let retained = RetainedConnections::default();
-    let egress = egress(relay, counter, &retained);
     let negotiated = Cell::new(None);
+    let exchange = HttpsExchange { relay, counter: &counter, url, tls, log, executor: &executor, negotiated: &negotiated };
     let outcome = executor.run(async {
-        let tasks = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let handles = tasks.clone();
-        let exec = &executor;
-        let spawn = move |future: Pin<Box<dyn Future<Output = ()>>>| {
-            handles.borrow_mut().push(exec.spawn(future));
-        };
-        let close_attempt = || {
-            tasks.borrow_mut().clear();
-            retained.release();
-        };
         let mut cdp_guard = CdpRequestGuard::new(cdp);
         let authorized = match &kind {
             HttpsRequest::Streamed(streamed) => {
@@ -1677,228 +1666,25 @@ async fn https_request_through(
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
-            crate::document_cache::Lookup::Repair(_) => unreachable!("sparse disk entries are plain HTTP"),
-        };
-        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.capture_cache_body(); }
-        let fetch = async {
-            let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
-            crate::netlog::proxy_resolution(log, relay);
-            let mut misdirection = Misdirection::Retry;
-            let mut h2_session_id = 0;
-            let mut unprocessed_retries = 0;
-            let mut retry_unprocessed = || {
-                if unprocessed_retries >= MAX_H2_UNPROCESSED_RETRIES {
-                    return false;
-                }
-                unprocessed_retries += 1;
-                log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_AFTER_ERROR",
-                    &[("net_error", Param::Int(i64::from(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM)))]);
-                true
-            };
-            loop {
-                let destination = request.destination();
-                let pool = sessions.as_ref().map(|(owner, partition)| {
-                    let key = SessionKey { destination: destination.clone(), partition: partition.clone() };
-                    (*owner, owner.origin(key, tls))
-                });
-                let cached = pool.as_ref().filter(|_| protocols.contains(&NextProto::Http2)).and_then(|(_, origin)| origin.http2());
-                let reused = cached.is_some();
-                let dialed = if let Some(session) = cached {
-                    negotiated.set(Some(Some(NextProto::Http2)));
-                    Dialed::Http2(session)
-                } else {
-                    let connection_tls = pool.as_ref().map_or(tls, |(_, origin)| &origin.tls);
-                    match dial_https(&egress, &retained, relay, connection_tls, &destination, protocols, &negotiated, log).await {
-                        Ok(Dialed::Http1(connected)) => {
-                            SessionSecurity::from_stream(&connected.stream).report(cdp);
-                            Dialed::Http1(connected)
-                        }
-                        Ok(Dialed::Http2(stream)) => {
-                            let security = SessionSecurity::from_stream(&stream);
-                            let (client, connection) = match h2_client::connect(stream).await {
-                                Ok(connected) => connected,
-                                Err(error) => {
-                                    let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
-                                    cdp.loading_failed(&fetch_error_text(&error), false);
-                                    return Err(error);
-                                }
-                            };
-                            let drive = async move { let _ = connection.await; };
-                            let driver = match &pool {
-                                Some((pool, _)) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
-                                None => executor.spawn(drive),
-                            };
-                            let session = Rc::new(DocumentSession { client, driver, security });
-                            if let Some((_, origin)) = &pool { origin.http2.replace(Some(Rc::clone(&session))); }
-                            Dialed::Http2(session)
-                        }
-                        Err(error) => {
-                            let error = FetchError::from(error);
-                            cdp.loading_failed(&fetch_error_text(&error), false);
-                            return Err(error);
-                        }
-                    }
-                };
-                match dialed {
-                    Dialed::Http1(_) if matches!(kind, HttpsRequest::Streamed(_)) => {
-                        let error = FetchError::StreamedUpload(StreamingUploadFailure::Alpn);
-                        cdp.loading_failed(&fetch_error_text(&error), false);
-                        return Err(error);
-                    }
-                    Dialed::Http1(connected) => {
-                        let wire = request.wire_bytes();
-                        crate::netlog::request_body(log, &wire);
-                        crate::netlog::request_sent(log, &wire);
-                        log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                        let mut response = match client::send_attempt(&request, connected, misdirection, &spawn).await {
-                            Ok(client::Attempt::Response(response)) => response,
-                            Ok(client::Attempt::Misdirected) => {
-                                log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                                log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST", &[]);
-                                misdirection = Misdirection::Accept;
-                                close_attempt();
-                                continue;
-                            }
-                            Err(error) => {
-                                let error = FetchError::from(error.map_connect(|never| match never {}));
-                                cdp.loading_failed(&fetch_error_text(&error), false);
-                                return Err(error);
-                            }
-                        };
-                        crate::netlog::response_headers(log, &response.headers);
-                        log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
-                        if let Some(gate) = head_gate {
-                            let status = response.headers.response_code();
-                            let headers = response.headers.header_lines();
-                            match gate(status, &headers).resolve().await {
-                                crate::resource_fetch::HeadAction::Read => {}
-                                crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
-                                crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
-                            }
-                        }
-                        match cdp.http1_head_decision(&response.headers).await {
-                            crate::resource_fetch::HeadAction::Read => {}
-                            crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
-                            crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
-                        }
-                        let mut body = Vec::new();
-                        let mut transferred = 0;
-                        loop {
-                            log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                            let next = response.next_chunk().await;
-                            log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                            match next {
-                                Some(Ok(chunk)) => {
-                                    transferred += chunk.len();
-                                    cdp.receive_chunk(&chunk, &mut body).await;
-                                }
-                                Some(Err(error)) => {
-                                    let error = body_error(error);
-                                    cdp.loading_failed(&fetch_error_text(&error), false);
-                                    return Err(error);
-                                }
-                                None => break,
-                            }
-                        }
-                        let encoded_length = crate::cdp::encoded_data_length(&response.headers, transferred);
-                        let body = match cdp.decode_body(body_mode, response.headers.response_code(), &response.headers.header_lines(), body).await {
-                            Ok(body) => body,
-                            Err(()) => {
-                                let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
-                                cdp.loading_failed(&fetch_error_text(&error), false);
-                                return Err(error);
-                            }
-                        };
-                        cdp.finish_download().await;
-                        cdp.body_finished(encoded_length, &response.headers.header_lines(), &body);
-                        let headers = response.headers.header_lines().into_iter()
-                            .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
-                        return Ok(NetworkResponse { status: response.headers.response_code(), headers, body });
-                    }
-                    Dialed::Http2(session) => {
-                        session.security.report(cdp);
-                        let client = &session.client;
-                        h2_session_id += 1;
-                        crate::netlog::h2_session_begin(log, h2_session_id, destination.host());
-                        if let HttpsRequest::Streamed(streamed) = &mut kind {
-                            return match send_h2_streamed(client, streamed, log, h2_session_id).await {
-                                Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await,
-                                Err(error) => {
-                                    cdp.loading_failed(&fetch_error_text(&error), false);
-                                    crate::netlog::h2_session_close(log, h2_session_id);
-                                    Err(error)
-                                }
-                            };
-                        }
-                        let (request, priority) = match &kind {
-                            HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                            HttpsRequest::Navigation | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) => (
-                                h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
-                                h2_client::RequestPriority::Highest,
-                            ),
-                            HttpsRequest::Post(post) => (
-                                h2_navigation_builder(&info, &request, url)
-                                    .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
-                                h2_client::RequestPriority::Highest,
-                            ),
-                            HttpsRequest::Resource { .. } => {
-                                let body = match &info.upload {
-                                    http1::request::UploadBody::Bytes(body) => body.clone().into(),
-                                    _ => Default::default(),
-                                };
-                                let request = h2_navigation_builder(&info, &request, url).body(body)
-                                    .map_err(|_| FetchError::InvalidTarget)?;
-                                (request, h2_client::RequestPriority::DEFAULT)
-                            }
-                            HttpsRequest::Streamed(_) => unreachable!("streaming requests use the send half"),
-                        };
-                        let open = async {
-                            loop {
-                                let pending = client.start_request_with_body(request.clone(), priority).await?;
-                                let stream_id = pending.stream_id();
-                                let end = if request.body().is_empty() { H2RequestEnd::Headers } else { H2RequestEnd::Data };
-                                crate::netlog::h2_request_sent(log, h2_session_id, &request, priority.wire_weight(), stream_id, end);
-                                match pending.response().await {
-                                    Ok(response) => break Ok((response, stream_id)),
-                                    Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
-                                        && error.reason() == Some(H2_REFUSED_STREAM)
-                                        && retry_unprocessed() => {}
-                                    Err(error) => break Err(error),
-                                }
-                            }
-                        };
-                        let (response, stream_id) = match open.await {
-                            Ok(opened) => opened,
-                            Err(error) if (h2_unprocessed_goaway(&error) || (reused && error.kind() == h2_client::ErrorKind::Closed))
-                                && retry_unprocessed() =>
-                            {
-                                crate::netlog::h2_session_close(log, h2_session_id);
-                                if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
-                                close_attempt();
-                                continue;
-                            }
-                            Err(error) if h2_http1_required(&error) => {
-                                protocols = &HTTP1_ONLY;
-                                crate::netlog::h2_session_close(log, h2_session_id);
-                                if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
-                                close_attempt();
-                                continue;
-                            }
-                            Err(error) => {
-                                if error.is_peer_goaway() {
-                                    if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
-                                    crate::netlog::h2_session_close(log, h2_session_id);
-                                }
-                                let error = FetchError::Http2(error);
-                                cdp.loading_failed(&fetch_error_text(&error), false);
-                                return Err(error);
-                            }
-                        };
-                        return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await;
-                    }
-                }
+            crate::document_cache::Lookup::Repair(repair) => {
+                let HttpsRequest::Document(_, sessions, gate) = &kind else { unreachable!("a repair belongs to a cached document"); };
+                let (sessions, gate) = (*sessions, *gate);
+                let exchange = &exchange;
+                let result = repair.deliver(&info, cdp, |info| async move {
+                    let private = Cdp::recording_identity();
+                    let request = http1::client::PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
+                    let mut kind = HttpsRequest::IsolatedDocument(&info, sessions);
+                    let response = Box::pin(exchange.send(&mut kind, &info, &request, Some((sessions, SessionPartition::Navigation)),
+                        crate::content_decoding::BodyMode::Document, Some(gate), &private)).await?;
+                    let identity = private.take_response_identity().ok_or(FetchError::InvalidTarget)?;
+                    Ok(crate::document_cache::RangeReply { response, identity, transferred: private.transport_length().unwrap_or(0) })
+                }).await?;
+                if let Some(response) = result { return Ok(response); }
+                None
             }
         };
+        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.capture_cache_body(); }
+        let fetch = Box::pin(exchange.send(&mut kind, &info, &request, sessions, body_mode, head_gate, cdp));
         let outcome = if let Some(deadline) = deadline {
             let cancel = async {
                 match deadline.wait().await {
@@ -1916,11 +1702,255 @@ async fn https_request_through(
         } else {
             fetch.await
         };
-        close_attempt();
         if outcome.is_ok() && cdp.has_auth_retry() { cdp_guard.disarm(); }
         outcome.map(|response| match pending { Some(write) => write.finish(response, cdp.take_encoded_body(), cdp), None => response })
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
+}
+
+struct HttpsExchange<'a, 'tasks> {
+    relay: SocketAddr,
+    counter: &'a Arc<ConnectionCounter>,
+    url: &'a str,
+    tls: &'a BrowserTls,
+    log: &'a NetLog,
+    executor: &'a smol::LocalExecutor<'tasks>,
+    negotiated: &'a Cell<Option<Option<NextProto>>>,
+}
+
+impl HttpsExchange<'_, '_> {
+    async fn send(&self, kind: &mut HttpsRequest<'_>, info: &http1::request::RequestInfo, request: &http1::client::PreparedRequest,
+        sessions: Option<(&DocumentSessions, SessionPartition)>, body_mode: crate::content_decoding::BodyMode,
+        head_gate: Option<&crate::resource_fetch::ResponseHeadGate<'_>>, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+        let Self { relay, counter, url, tls, log, executor, negotiated } = *self;
+        let retained = RetainedConnections::default();
+        let egress = egress(relay, Arc::clone(counter), &retained);
+        let tasks = std::cell::RefCell::new(Vec::new());
+        let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| {
+            tasks.borrow_mut().push(executor.spawn(future));
+        };
+        let close_attempt = || {
+            tasks.borrow_mut().clear();
+            retained.release();
+        };
+        let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
+        crate::netlog::proxy_resolution(log, relay);
+        let mut misdirection = Misdirection::Retry;
+        let mut h2_session_id = 0;
+        let mut unprocessed_retries = 0;
+        let mut retry_unprocessed = || {
+            if unprocessed_retries >= MAX_H2_UNPROCESSED_RETRIES {
+                return false;
+            }
+            unprocessed_retries += 1;
+            log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_AFTER_ERROR",
+                &[("net_error", Param::Int(i64::from(crate::cdp::ERR_HTTP2_SERVER_REFUSED_STREAM)))]);
+            true
+        };
+        loop {
+            let destination = request.destination();
+            let pool = sessions.as_ref().map(|(owner, partition)| {
+                let key = SessionKey { destination: destination.clone(), partition: partition.clone() };
+                (*owner, owner.origin(key, tls))
+            });
+            let cached = pool.as_ref().filter(|_| protocols.contains(&NextProto::Http2)).and_then(|(_, origin)| origin.http2());
+            let reused = cached.is_some();
+            let dialed = if let Some(session) = cached {
+                negotiated.set(Some(Some(NextProto::Http2)));
+                Dialed::Http2(session)
+            } else {
+                let connection_tls = pool.as_ref().map_or(tls, |(_, origin)| &origin.tls);
+                match dial_https(&egress, &retained, relay, connection_tls, &destination, protocols, negotiated, log).await {
+                    Ok(Dialed::Http1(connected)) => {
+                        SessionSecurity::from_stream(&connected.stream).report(cdp);
+                        Dialed::Http1(connected)
+                    }
+                    Ok(Dialed::Http2(stream)) => {
+                        let security = SessionSecurity::from_stream(&stream);
+                        let (client, connection) = match h2_client::connect(stream).await {
+                            Ok(connected) => connected,
+                            Err(error) => {
+                                let error = FetchError::Http1(SendError::Connect(HttpsDialError::Http2(error)));
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                return Err(error);
+                            }
+                        };
+                        let drive = async move { let _ = connection.await; };
+                        let driver = match &pool {
+                            Some((pool, _)) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
+                            None => executor.spawn(drive),
+                        };
+                        let session = Rc::new(DocumentSession { client, driver, security });
+                        if let Some((_, origin)) = &pool { origin.http2.replace(Some(Rc::clone(&session))); }
+                        Dialed::Http2(session)
+                    }
+                    Err(error) => {
+                        let error = FetchError::from(error);
+                        cdp.loading_failed(&fetch_error_text(&error), false);
+                        return Err(error);
+                    }
+                }
+            };
+            match dialed {
+                Dialed::Http1(_) if matches!(kind, HttpsRequest::Streamed(_)) => {
+                    let error = FetchError::StreamedUpload(StreamingUploadFailure::Alpn);
+                    cdp.loading_failed(&fetch_error_text(&error), false);
+                    return Err(error);
+                }
+                Dialed::Http1(connected) => {
+                    let wire = request.wire_bytes();
+                    crate::netlog::request_body(log, &wire);
+                    crate::netlog::request_sent(log, &wire);
+                    log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                    let mut response = match client::send_attempt(request, connected, misdirection, &spawn).await {
+                        Ok(client::Attempt::Response(response)) => response,
+                        Ok(client::Attempt::Misdirected) => {
+                            log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                            log.event(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_RESTART_MISDIRECTED_REQUEST", &[]);
+                            misdirection = Misdirection::Accept;
+                            close_attempt();
+                            continue;
+                        }
+                        Err(error) => {
+                            let error = FetchError::from(error.map_connect(|never| match never {}));
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
+                    };
+                    crate::netlog::response_headers(log, &response.headers);
+                    log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                    if let Some(gate) = head_gate {
+                        let status = response.headers.response_code();
+                        let headers = response.headers.header_lines();
+                        match gate(status, &headers).resolve().await {
+                            crate::resource_fetch::HeadAction::Read => {}
+                            crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
+                            crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
+                        }
+                    }
+                    match cdp.http1_head_decision(&response.headers).await {
+                        crate::resource_fetch::HeadAction::Read => {}
+                        crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
+                        crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
+                    }
+                    let mut body = Vec::new();
+                    let mut transferred = 0;
+                    loop {
+                        log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+                        let next = response.next_chunk().await;
+                        log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
+                        match next {
+                            Some(Ok(chunk)) => {
+                                transferred += chunk.len();
+                                cdp.receive_chunk(&chunk, &mut body).await;
+                            }
+                            Some(Err(error)) => {
+                                let error = body_error(error);
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                return Err(error);
+                            }
+                            None => break,
+                        }
+                    }
+                    let encoded_length = crate::cdp::encoded_data_length(&response.headers, transferred);
+                    let body = match cdp.decode_body(body_mode, response.headers.response_code(), &response.headers.header_lines(), body).await {
+                        Ok(body) => body,
+                        Err(()) => {
+                            let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
+                    };
+                    cdp.finish_download().await;
+                    cdp.body_finished(encoded_length, &response.headers.header_lines(), &body);
+                    let headers = response.headers.header_lines().into_iter()
+                        .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+                    return Ok(NetworkResponse { status: response.headers.response_code(), headers, body });
+                }
+                Dialed::Http2(session) => {
+                    session.security.report(cdp);
+                    let client = &session.client;
+                    h2_session_id += 1;
+                    crate::netlog::h2_session_begin(log, h2_session_id, destination.host());
+                    if let HttpsRequest::Streamed(streamed) = kind {
+                        return match send_h2_streamed(client, streamed, log, h2_session_id).await {
+                            Ok((response, stream_id)) => complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await,
+                            Err(error) => {
+                                cdp.loading_failed(&fetch_error_text(&error), false);
+                                crate::netlog::h2_session_close(log, h2_session_id);
+                                Err(error)
+                            }
+                        };
+                    }
+                    let (request, priority) = match &kind {
+                        HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
+                        HttpsRequest::Navigation | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) => (
+                            h2_navigation_builder(info, request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
+                            h2_client::RequestPriority::Highest,
+                        ),
+                        HttpsRequest::Post(post) => (
+                            h2_navigation_builder(info, request, url)
+                                .body(post.body.to_vec().into()).expect("a valid HTTP/2 POST"),
+                            h2_client::RequestPriority::Highest,
+                        ),
+                        HttpsRequest::Resource { .. } => {
+                            let body = match &info.upload {
+                                http1::request::UploadBody::Bytes(body) => body.clone().into(),
+                                _ => Default::default(),
+                            };
+                            let request = h2_navigation_builder(info, request, url).body(body)
+                                .map_err(|_| FetchError::InvalidTarget)?;
+                            (request, h2_client::RequestPriority::DEFAULT)
+                        }
+                        HttpsRequest::Streamed(_) => unreachable!("streaming requests use the send half"),
+                    };
+                    let open = async {
+                        loop {
+                            let pending = client.start_request_with_body(request.clone(), priority).await?;
+                            let stream_id = pending.stream_id();
+                            let end = if request.body().is_empty() { H2RequestEnd::Headers } else { H2RequestEnd::Data };
+                            crate::netlog::h2_request_sent(log, h2_session_id, &request, priority.wire_weight(), stream_id, end);
+                            match pending.response().await {
+                                Ok(response) => break Ok((response, stream_id)),
+                                Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
+                                    && error.reason() == Some(H2_REFUSED_STREAM)
+                                    && retry_unprocessed() => {}
+                                Err(error) => break Err(error),
+                            }
+                        }
+                    };
+                    let (response, stream_id) = match open.await {
+                        Ok(opened) => opened,
+                        Err(error) if (h2_unprocessed_goaway(&error) || (reused && error.kind() == h2_client::ErrorKind::Closed))
+                            && retry_unprocessed() =>
+                        {
+                            crate::netlog::h2_session_close(log, h2_session_id);
+                            if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
+                            close_attempt();
+                            continue;
+                        }
+                        Err(error) if h2_http1_required(&error) => {
+                            protocols = &HTTP1_ONLY;
+                            crate::netlog::h2_session_close(log, h2_session_id);
+                            if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
+                            close_attempt();
+                            continue;
+                        }
+                        Err(error) => {
+                            if error.is_peer_goaway() {
+                                if let Some((_, origin)) = &pool { origin.discard_http2(&session); }
+                                crate::netlog::h2_session_close(log, h2_session_id);
+                            }
+                            let error = FetchError::Http2(error);
+                            cdp.loading_failed(&fetch_error_text(&error), false);
+                            return Err(error);
+                        }
+                    };
+                    return complete_h2_response(response, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await;
+                }
+            }
+        }
+    }
 }
 
 async fn complete_h2_response(

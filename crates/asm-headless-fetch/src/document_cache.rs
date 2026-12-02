@@ -269,8 +269,8 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
     if [b"authorization".as_slice(), b"if-range", b"if-match", b"if-unmodified-since", b"if-none-match", b"if-modified-since"]
         .iter().any(|name| request.header(name).is_some()) { return Lookup::Fetch(None); }
     if let Some(value) = request.header(b"range") {
-        if scheme == Scheme::Http && let Some(range) = http_cache::cache::ByteRange::parse(value) {
-            return sparse::lookup(cache, key, range, info, request, cdp);
+        if let Some(range) = http_cache::cache::ByteRange::parse(value) {
+            return sparse::lookup(cache, key, scheme, range, info, request, cdp);
         }
         return Lookup::Fetch(None);
     }
@@ -287,9 +287,9 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
         if !in_memory {
             disk_document = Document::from_disk(disk, &key, scheme).await.map(Rc::new);
             if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
-            if normal && scheme == Scheme::Http && disk_document.is_none() && generation == cache.disk_generation.get()
-                && let Some(lookup) = truncated::lookup(cache, &key, request).or_else(|| sparse::lookup_complete(cache, &key, request, cdp)) {
-                return lookup;
+            if normal && disk_document.is_none() && generation == cache.disk_generation.get() {
+                let truncated = (scheme == Scheme::Http).then(|| truncated::lookup(cache, &key, request)).flatten();
+                if let Some(lookup) = truncated.or_else(|| sparse::lookup_complete(cache, &key, scheme, request, cdp)) { return lookup; }
             }
         }
     }
@@ -415,14 +415,7 @@ impl PendingDocument {
 impl CachedHead {
     fn disk_metadata(&self, scheme: Scheme) -> Option<Vec<u8>> {
         if scheme == Scheme::Http { return chromium_metadata::encode(&self.policy); }
-        let (tls_version, cipher_suite) = self.info.tls?;
-        let protocol = match self.info.protocol.as_str() {
-            "http/1.0" => HttpsProtocol::Http10,
-            "http/1.1" => HttpsProtocol::Http11,
-            "h2" => HttpsProtocol::H2,
-            _ => return None,
-        };
-        let connection = HttpsConnection { protocol, tls_version, cipher_suite };
+        let connection = https_connection(&self.info.protocol, self.info.tls?)?;
         chromium_metadata::encode_https(&self.policy, connection, self.info.chain.as_deref()?)
     }
 
@@ -437,6 +430,16 @@ impl CachedHead {
         let policy = Cached::complete_get(&headers, |name| request.header(name), request_time, now())?;
         Some(Self { policy, info })
     }
+}
+
+fn https_connection(protocol: &str, (tls_version, cipher_suite): (u16, u16)) -> Option<HttpsConnection> {
+    let protocol = match protocol {
+        "http/1.0" => HttpsProtocol::Http10,
+        "http/1.1" => HttpsProtocol::Http11,
+        "h2" => HttpsProtocol::H2,
+        _ => return None,
+    };
+    Some(HttpsConnection { protocol, tls_version, cipher_suite })
 }
 
 type SharedBody = Result<Rc<Vec<u8>>, i32>;

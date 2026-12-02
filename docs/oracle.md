@@ -376,17 +376,17 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   --test browser_session disk_cache_reopens -- --include-ignored
 ```
 
-The restart witness launches Hydrogen with `--no-sandbox` on the native host. The production
-guest and profile recovery under abrupt shutdown still need coverage.
+The plain HTTP restart witness launches Hydrogen with `--no-sandbox` on the native host.
 
 The HTTPS restart witness runs the pinned browser with a private trust root in a disposable
 container. Both writer orders reuse the same profile and cache. The first load verifies the
 certificate over SOCKS. The next load reads from disk with zero transfer bytes and no new
 SOCKS connection or GET. Both browsers preserve the body, HTTP/1.1, the TLS version and cipher,
 and the exact verified certificate chain. Certificate transparency is `unknown` after restart.
-The candidate's gzip HTTP/2 restart test checks both transports, with the same certificate and
-only one origin stream. The HTTPS disk reader supports complete responses with a zero certificate
-status and TLS 1.2 or 1.3. Full certificate-detail event parity and mixed HTTP/2 handoff remain open.
+The complete-response witness with `--http2` verifies both writer orders and sees only the
+original stream. The candidate's gzip HTTP/2 restart test exercises both internal transports.
+The HTTPS disk reader supports complete responses with a zero certificate status and TLS 1.2
+or 1.3. Full certificate-detail event parity remains open.
 [Chromium response metadata](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_response_info.cc)
 
 ```sh
@@ -407,8 +407,9 @@ Both live transports match this origin sequence and serve the exact reconstructe
 body. The mixed run starts with a Hydrogen entry, reads and extends it in Manganese,
 and completes it in Hydrogen after another restart. DevTools sends the Range header
 before or after `Network.enable` and clears it through `Network.disable`. The live
-sparse path covers complete unencoded HTTP intervals with a strong ETag. HTTPS
-and encoded intervals remain open.
+sparse path covers complete unencoded intervals with a strong ETag. Over trusted HTTPS
+with HTTP/1.1, the `--sparse` witness verifies both writer orders, the served certificate
+chain and the exact network intervals and on-disk bytes. Encoded intervals remain open.
 [Chromium sparse file format](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_entry_format.h)
 
 ```sh
@@ -417,6 +418,10 @@ python3 -B oracle/harness/http-cache-range/witness.py "$scratch" --frozen-browse
 MANGANESE_FROZEN_BROWSER="$BROWSER/chrome" \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session disk_cache_reopens_sparse_ranges_in_both_transports
+python3 -B oracle/harness/http-cache-tls/witness.py "$BROWSER_ROOT" --sparse --candidate "$DOCUMENT_SERVICE"
+python3 -B oracle/harness/http-cache-tls/witness.py "$BROWSER_ROOT" --sparse --candidate "$DOCUMENT_SERVICE" --candidate-first
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test cdp_delivery a_sparse_https_document_fetches_only_the_missing_interval_after_restart
 ```
 
 The truncated-response witness closes a cacheable HTTP 200 after 64 KiB of a
@@ -429,13 +434,21 @@ origin request. Both Manganese transports pass with either writer order and in
 candidate-only runs. The execed child sends the prefix over the bounded cache
 channel only for an eligible request ending in a content-length mismatch. The
 live recovery path covers unencoded plain HTTP responses with `Accept-Ranges: bytes`
-and a strong ETag. Abrupt process death and HTTPS recovery remain open.
+and a strong ETag. HTTPS recovery remains open.
 
 ```sh
 MANGANESE_FROZEN_BROWSER="$BROWSER/chrome" \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session disk_cache_recovers_truncated_documents_in_both_transports
 ```
+
+The [abrupt browser death witness](../oracle/harness/http-cache-crash/README.md) tests
+two kill points on plain HTTP. Both Manganese transports and Hydrogen re-fetch after
+the browser dies with the origin held open mid-body. A kill after CDP completes the
+response and returns its body leaves an entry that all three paths reopen without
+an origin request. The Hydrogen run confirms the mid-body bytes through CDP streaming.
+The Manganese runs use the response head and the origin's flushed prefix as the
+kill condition.
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run

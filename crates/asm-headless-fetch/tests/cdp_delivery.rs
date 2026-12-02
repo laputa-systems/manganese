@@ -1901,6 +1901,53 @@ fn an_encoded_h2_document_keeps_its_verified_chain_after_restart() {
 }
 
 #[test]
+fn a_sparse_https_document_fetches_only_the_missing_interval_after_restart() {
+    let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("https-sparse-profile-{}", std::process::id()));
+    std::fs::create_dir(&profile).unwrap();
+    let partial = |range, body: &str| HttpsOrigin::new(OriginScript::Respond {
+        response: format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/6\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nETag: \"one\"\r\nAccept-Ranges: bytes\r\nContent-Type: text/plain\r\n\r\n{body}", body.len()).into_bytes(),
+        closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![partial("0-2", "abc"), partial("3-4", "de")]));
+    for (range, body, hit, ct) in [
+        ("0-2", "abc", false, "not-compliant"),
+        ("1-4", "bcde", true, "unknown"),
+        ("1-4", "bcde", true, "unknown"),
+    ] {
+        let service = NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)),
+            relay.address(), Arc::clone(relay.counter()), fixture_tls, profile.clone()).unwrap();
+        let address = service.endpoint().local_addr();
+        let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        page.send_text(format!(r#"{{"id":2,"method":"Network.setExtraHTTPHeaders","params":{{"headers":{{"Range":"bytes={range}"}}}}}}"#).as_bytes());
+        assert_eq!(page.read_text(), r#"{"id":2,"result":{}}"#);
+        page.send_text(br#"{"id":3,"method":"Page.navigate","params":{"url":"https://verified.https.test/sparse"}}"#);
+        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let response = messages.iter().find(|message| message.contains("Network.responseReceived")).unwrap();
+        assert!(response.contains(r#""protocol":"http/1.1""#));
+        assert!(response.contains(r#""securityState":"secure""#));
+        assert!(response.contains(&format!(r#""fromDiskCache":{hit}"#)), "{response}");
+        assert!(response.contains(&format!(r#""certificateTransparencyCompliance":"{ct}"#)), "{response}");
+        let document = completion(&service).outcome.unwrap();
+        assert_eq!(document.status, 206);
+        assert_eq!(document.body, body.as_bytes());
+        page.send_text(br#"{"id":4,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test"}}"#);
+        assert!(page.read_text().contains(&base64(include_bytes!("../data/leaf.der"))));
+        let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+        browser.send_text(br#"{"id":5,"method":"Browser.close"}"#);
+        assert_eq!(browser.read_text(), r#"{"id":5,"result":{}}"#);
+        service.wait_for_shutdown().unwrap();
+    }
+    let request = relay.observations().request.lock().unwrap().to_ascii_lowercase();
+    assert!(request.contains("\r\nrange: bytes=3-4\r\n"), "{request}");
+    assert!(request.contains("\r\nif-range: \"one\"\r\n"), "{request}");
+    relay.stop_and_join();
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
 fn an_h2_not_modified_response_revalidates_the_stored_entity() {
     let first = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 Fine\r\nCache-Control: max-age=0\r\nETag: \"original\"\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody".to_vec(),
