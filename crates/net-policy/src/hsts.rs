@@ -1,22 +1,113 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use url_parser::{Host, Url};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
+use serde_json_lenient::{json, Value};
 
 const MAX_AGE: u64 = 365 * 24 * 60 * 60;
 
 /// Dynamic HSTS rules observed during this process.
 #[derive(Debug, Default)]
 pub struct HstsState {
-    hosts: HashMap<String, Entry>,
+    hosts: HashMap<[u8; 32], Entry>,
 }
 
 #[derive(Debug)]
 struct Entry {
     expiry: Instant,
     include_subdomains: bool,
+    observed: Observed,
 }
 
+#[derive(Debug)]
+enum Observed {
+    Monotonic(Instant),
+    UnixSeconds(f64),
+}
+
+/// A profile is unsupported or cannot be decoded without losing data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileError {
+    /// The profile version is not supported.
+    UnsupportedVersion,
+    /// The input cannot be read without discarding unknown or malformed data.
+    Malformed,
+    /// The supplied clock readings cannot represent a stored time.
+    InvalidTime,
+}
+
+impl std::fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnsupportedVersion => "unsupported TransportSecurity version",
+            Self::Malformed => "malformed or unpreservable TransportSecurity data",
+            Self::InvalidTime => "invalid TransportSecurity clock conversion",
+        })
+    }
+}
+
+impl std::error::Error for ProfileError {}
+
 impl HstsState {
+    /// Decodes Chromium version 2 profile data at corresponding clock readings.
+    ///
+    /// # Errors
+    /// Returns an error if the profile is unsupported or cannot be safely rewritten,
+    /// or if the clock conversion is not representable.
+    pub fn from_transport_security(data: &[u8], now: Instant, unix_seconds: f64) -> Result<Self, ProfileError> {
+        if !unix_seconds.is_finite() { return Err(ProfileError::InvalidTime); }
+        let value: Value = serde_json_lenient::from_slice(data).map_err(|_| ProfileError::Malformed)?;
+        let object = value.as_object().ok_or(ProfileError::Malformed)?;
+        let version = object.get("version").and_then(Value::as_i64).ok_or(ProfileError::Malformed)?;
+        if version != 2 { return Err(ProfileError::UnsupportedVersion); }
+        if object.len() != 2 { return Err(ProfileError::Malformed); }
+        let entries = object.get("sts").and_then(Value::as_array).ok_or(ProfileError::Malformed)?;
+        let mut hosts = HashMap::new();
+        for value in entries {
+            let entry = value.as_object().ok_or(ProfileError::Malformed)?;
+            if entry.len() != 5 { return Err(ProfileError::Malformed); }
+            let host = entry.get("host").and_then(Value::as_str).ok_or(ProfileError::Malformed)?;
+            let decoded = STANDARD.decode(host).map_err(|_| ProfileError::Malformed)?;
+            let key: [u8; 32] = decoded.try_into().map_err(|_| ProfileError::Malformed)?;
+            let include_subdomains = entry.get("sts_include_subdomains").and_then(Value::as_bool).ok_or(ProfileError::Malformed)?;
+            let observed = entry.get("sts_observed").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or(ProfileError::Malformed)?;
+            let expiry = entry.get("expiry").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or(ProfileError::Malformed)?;
+            let mode = entry.get("mode").and_then(Value::as_str).ok_or(ProfileError::Malformed)?;
+            if mode != "force-https" && mode != "default" { return Err(ProfileError::Malformed); }
+            if expiry < unix_seconds || mode == "default" { continue; }
+            let duration = Duration::try_from_secs_f64(expiry - unix_seconds).map_err(|_| ProfileError::InvalidTime)?;
+            let expiry = now.checked_add(duration).ok_or(ProfileError::InvalidTime)?;
+            if hosts.insert(key, Entry { expiry, include_subdomains, observed: Observed::UnixSeconds(observed) }).is_some() {
+                return Err(ProfileError::Malformed);
+            }
+        }
+        Ok(Self { hosts })
+    }
+
+    /// Encodes live rules as Chromium version 2 profile data at corresponding clock readings.
+    ///
+    /// # Errors
+    /// Returns an error if the clock conversion or serialization fails.
+    pub fn to_transport_security(&self, now: Instant, unix_seconds: f64) -> Result<Vec<u8>, ProfileError> {
+        if !unix_seconds.is_finite() { return Err(ProfileError::InvalidTime); }
+        let mut entries = Vec::new();
+        for (host, entry) in &self.hosts {
+            if entry.expiry < now { continue; }
+            let expiry = unix_seconds + entry.expiry.duration_since(now).as_secs_f64();
+            let observed = match entry.observed {
+                Observed::UnixSeconds(value) => value,
+                Observed::Monotonic(value) if value <= now => unix_seconds - now.duration_since(value).as_secs_f64(),
+                Observed::Monotonic(value) => unix_seconds + value.duration_since(now).as_secs_f64(),
+            };
+            if !expiry.is_finite() || !observed.is_finite() { return Err(ProfileError::InvalidTime); }
+            entries.push(json!({"host": STANDARD.encode(host), "sts_include_subdomains": entry.include_subdomains,
+                "sts_observed": observed, "expiry": expiry, "mode": "force-https"}));
+        }
+        entries.sort_by(|a, b| a["host"].as_str().cmp(&b["host"].as_str()));
+        serde_json_lenient::to_vec(&json!({"version": 2, "sts": entries})).map_err(|_| ProfileError::Malformed)
+    }
+
     /// The caller must authenticate the HTTPS response and supply only its first STS header.
     /// Returns false for an ineligible URL or malformed header, leaving state unchanged.
     pub fn observe_authenticated_https(&mut self, url: &Url, header: &str, now: Instant) -> bool {
@@ -25,10 +116,11 @@ impl HstsState {
         }
         let Some(host) = eligible_host(url) else { return false };
         let Some((age, include_subdomains)) = parse_header(header) else { return false };
+        let key = host_hash(host);
         if age == 0 {
-            self.hosts.remove(host);
+            self.hosts.remove(&key);
         } else {
-            self.hosts.insert(host.to_owned(), Entry { expiry: now + Duration::from_secs(age), include_subdomains });
+            self.hosts.insert(key, Entry { expiry: now + Duration::from_secs(age), include_subdomains, observed: Observed::Monotonic(now) });
         }
         true
     }
@@ -39,9 +131,10 @@ impl HstsState {
         let host = eligible_host(url)?;
         let mut suffix = host;
         loop {
-            if let Some(entry) = self.hosts.get(suffix) {
+            let key = host_hash(suffix);
+            if let Some(entry) = self.hosts.get(&key) {
                 if now > entry.expiry {
-                    self.hosts.remove(suffix);
+                    self.hosts.remove(&key);
                 } else if suffix == host || entry.include_subdomains {
                     let mut upgraded = url.clone();
                     upgraded.set_scheme("https").ok()?;
@@ -54,6 +147,16 @@ impl HstsState {
             };
         }
     }
+}
+
+fn host_hash(host: &str) -> [u8; 32] {
+    let mut wire = Vec::with_capacity(host.len() + 2);
+    for label in host.split('.') {
+        wire.push(label.len() as u8);
+        wire.extend(label.bytes().map(|byte| byte.to_ascii_lowercase()));
+    }
+    wire.push(0);
+    Sha256::digest(&wire).into()
 }
 
 fn eligible_host(url: &Url) -> Option<&str> {
