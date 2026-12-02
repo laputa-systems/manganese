@@ -177,7 +177,7 @@ pub async fn fetch_cors_resource(
 ) -> Result<CorsResponse, CorsResourceError> {
     let policy = ResourceHopPolicy { mode: ResourceMode::Cors, origin: HopOrigin::Unchanged,
         referrer: request.document_url, referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, preflights: None,
-        transport_security: None, top_level_site: None };
+        transport_security: None, top_level_site: None, redirect: None };
     let cancel = async {
         Err(cancelled(deadline).await)
     };
@@ -203,6 +203,7 @@ pub(crate) enum HopOrigin {
 
 pub(crate) struct ResourceHopPolicy<'a> {
     pub(crate) mode: ResourceMode,
+    pub(crate) redirect: Option<ResourceRedirectMode>,
     pub(crate) origin: HopOrigin,
     pub(crate) referrer: &'a str,
     pub(crate) referrer_policy: u8,
@@ -223,6 +224,7 @@ enum ConnectionCredentials { Allowed, Omitted }
 pub(crate) struct ResourceHop {
     pub(crate) response: ResourceResponse,
     pub(crate) redirect: Option<RedirectHead>,
+    pub(crate) redirect_status: bool,
     pub(crate) sent_referrer: String,
 }
 
@@ -335,8 +337,22 @@ impl ResourceTransport<'_> {
             if cross_origin && mode == ResourceMode::Cors {
                 cors::check_response(&origin, request.credentials, &access_headers(headers, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
             }
-            Ok(stream.map_or(HeadAction::Read, |stream| stream.check_head(status, headers, &destination)))
+            if http1::redirect::is_redirect_status(status) && policy.redirect.is_some() {
+                let mut locations = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"location"));
+                let first = locations.next();
+                if policy.redirect == Some(ResourceRedirectMode::Manual) || locations.next().is_some()
+                    || first.is_some_and(|(_, value)| !value.trim_ascii().is_empty()) {
+                    return Ok(HeadAction::Finish);
+                }
+            }
+            Ok(stream.map_or(HeadAction::Read, |stream| {
+                let fields: Vec<_> = headers.iter().copied().filter(|(name, value)| {
+                    !http1::redirect::is_redirect_status(status) || !name.eq_ignore_ascii_case(b"location") || !value.trim_ascii().is_empty()
+                }).collect();
+                stream.check_head(status, &fields, &destination)
+            }))
         }).await?;
+        let redirect_status = http1::redirect::is_redirect_status(response.status);
         let redirect = redirect_head(&response)?;
         let response = if cross_origin && mode == ResourceMode::NoCors {
             ResourceResponse::Opaque
@@ -347,7 +363,7 @@ impl ResourceTransport<'_> {
                 .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
             ResourceResponse::Readable(CorsResponse { status: response.status, headers, body: response.body })
         };
-        Ok(ResourceHop { response, redirect, sent_referrer: referrer })
+        Ok(ResourceHop { response, redirect, redirect_status, sent_referrer: referrer })
     }
 
     async fn hop(&self, url: &str, info: RequestInfo,
@@ -413,6 +429,7 @@ fn redirect_head(response: &NetworkResponse) -> Result<Option<RedirectHead>, Cor
     if locations.next().is_some() {
         return Err(CorsResourceError::Network(FetchError::Redirect(crate::RedirectFailure::Invalid)));
     }
+    if location.trim_ascii().is_empty() { return Ok(None); }
     let referrer_policy = response.headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
         .find_map(|(_, value)| fetch::referrer::from_header(value));
     Ok(Some(RedirectHead { status: response.status, location: location.clone(), referrer_policy }))
