@@ -1,5 +1,6 @@
 //! Cross-origin response and preflight decisions for HTTP network requests.
 
+use std::time::Duration;
 use url_parser::{Origin, Url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +122,7 @@ impl std::fmt::Display for CorsError {
 impl std::error::Error for CorsError {}
 
 /// The names must be the unsafe, non-forbidden request header names selected by the caller.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct PreflightRequest<'a> {
     pub method: &'a str,
     pub unsafe_header_names: &'a [&'a str],
@@ -158,8 +159,12 @@ pub fn check_preflight(origin: &InitiatorOrigin, credentials: CredentialsMode, r
     }
     let methods = parse_list(normalized_header(headers, "access-control-allow-methods")).ok_or(CorsError::InvalidMethods)?;
     let allowed_headers = parse_list(normalized_header(headers, "access-control-allow-headers")).ok_or(CorsError::InvalidHeaders)?;
+    check_permissions(credentials == CredentialsMode::Include, request, &methods, &allowed_headers)
+}
+
+fn check_permissions(credentialed: bool, request: PreflightRequest<'_>, methods: &[String], allowed_headers: &[String]) -> Result<(), CorsError> {
     let safelisted = ["GET", "HEAD", "POST"].iter().any(|safe| request.method.eq_ignore_ascii_case(safe));
-    let wildcard = credentials != CredentialsMode::Include;
+    let wildcard = !credentialed;
     if !safelisted && !methods.iter().any(|method| method == request.method || (wildcard && method == "*")) {
         return Err(CorsError::MethodDisallowed);
     }
@@ -174,6 +179,70 @@ pub fn check_preflight(origin: &InitiatorOrigin, credentials: CredentialsMode, r
         }
     }
     Ok(())
+}
+
+#[derive(Debug)]
+struct CachedPreflight<P> {
+    origin: String,
+    url: String,
+    partition: P,
+    credentials: bool,
+    methods: Vec<String>,
+    headers: Vec<String>,
+    expires: Duration,
+}
+
+/// A bounded CORS preflight cache.
+///
+/// Times must be nondecreasing monotonic durations from one caller-chosen epoch.
+/// URLs must use the same canonical serialization for insertion and lookup.
+#[derive(Debug)]
+pub struct PreflightCache<P> {
+    entries: Vec<CachedPreflight<P>>,
+}
+
+impl<P: Eq> Default for PreflightCache<P> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<P: Eq> PreflightCache<P> {
+    #[must_use]
+    pub fn new() -> Self { Self { entries: Vec::new() } }
+
+    /// Validates a preflight and caches its permissions for the supplied partition.
+    ///
+    /// # Errors
+    /// Returns the failed preflight check and leaves the cache unchanged.
+    pub fn insert(&mut self, origin: &InitiatorOrigin, url: &str, partition: P, credentials: CredentialsMode, request: PreflightRequest<'_>, status: u16, headers: &[(&str, &str)], now: Duration) -> Result<(), CorsError> {
+        check_preflight(origin, credentials, request, status, headers)?;
+        if url.len() >= 1024 { return Ok(()); }
+        let methods = parse_list(normalized_header(headers, "access-control-allow-methods")).ok_or(CorsError::InvalidMethods)?;
+        let allowed_headers = parse_list(normalized_header(headers, "access-control-allow-headers")).ok_or(CorsError::InvalidHeaders)?;
+        let age = normalized_header(headers, "access-control-max-age")
+            .and_then(|value| value.parse::<i64>().ok())
+            .map_or(5, |seconds| seconds.clamp(0, 7200) as u64);
+        let serialized = origin.serialize();
+        if let Some(index) = self.entries.iter().position(|entry| entry.origin == serialized && entry.url == url && entry.partition == partition) {
+            self.entries.remove(index);
+        } else if self.entries.len() >= 1024 {
+            self.entries.drain(..10);
+        }
+        self.entries.push(CachedPreflight { origin: serialized, url: url.to_owned(), partition, credentials: credentials == CredentialsMode::Include, methods, headers: allowed_headers, expires: now.saturating_add(Duration::from_secs(age)) });
+        Ok(())
+    }
+
+    /// Returns whether cached permissions allow the request; stale or insufficient entries are removed.
+    #[must_use]
+    pub fn allows(&mut self, origin: &InitiatorOrigin, url: &str, partition: &P, credentials: CredentialsMode, request: PreflightRequest<'_>, now: Duration) -> bool {
+        let serialized = origin.serialize();
+        let Some(index) = self.entries.iter().position(|entry| entry.origin == serialized && entry.url == url && &entry.partition == partition) else { return false; };
+        let entry = &self.entries[index];
+        let request = PreflightRequest { non_wildcard_headers: NonWildcardHeaders::Enforced, ..request };
+        let allowed = now < entry.expires && (entry.credentials || credentials != CredentialsMode::Include)
+            && check_permissions(entry.credentials, request, &entry.methods, &entry.headers).is_ok();
+        if !allowed { self.entries.remove(index); }
+        allowed
+    }
 }
 
 fn normalized_header(headers: &[(&str, &str)], name: &str) -> Option<String> {
