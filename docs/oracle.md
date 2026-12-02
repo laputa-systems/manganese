@@ -1264,13 +1264,23 @@ the browser-to-child channel, the request arrives on a receiver transferred
 by the factory route. That factory route was transferred on the first receiver
 of a typed CreateNetworkContext message. These checks derive each central
 sublink from the capture. The two intermediate transfers carry shared payloads
-whose bytes are absent from the syscall trace.
+whose bytes are absent from the syscall trace. The run directory contains
+`document-factory-transfer.bin`, the frame that transferred the factory receiver.
 
 The candidate browser allocates service, observer and resolver routes from the
 shared ipcz link, binds NetworkService on the initial portal, sends SetParams,
 and configures auth with native Mojo messages. It waits for the matching QueryVersion reply
 and stable shared router states before serving a document. The launcher uses
 default unknown connection information with no initial interface snapshot.
+SetParams carries its Mojo payload in a primary shared-memory block and the
+observer and resolver descriptors on the socket. The browser keeps ownership
+until it writes the frame. The child claims the published length, copies the
+payload, and returns the block to its pool. An unavailable block selects the
+inline encoding. The worker accepts these shared payloads on router transfers
+in 256- through 4096-byte primary blocks. Secondary buffers and shared
+payloads without router transfers remain open. The services test reads the
+captured Digest factory-transfer frame with a newly allocated payload. It
+checks the two router descriptors, exact bytes, invalid extents and block reuse.
 The observer and resolver have no active notifications in this slice.
 [Chromium managed policy loader](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/components/policy/core/common/config_dir_policy_loader.cc)
 

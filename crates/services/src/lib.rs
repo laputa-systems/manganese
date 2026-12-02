@@ -17,7 +17,7 @@ pub mod parcel;
 
 #[doc(inline)]
 pub use bootstrap::receive_chunk as receive_with_descriptor;
-pub use node_link::{NodeLinkMemory, RouterState, RouterTransferReservation};
+pub use node_link::{DataFragment, NodeLinkMemory, RouterState, RouterTransferReservation};
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;

@@ -73,9 +73,14 @@ impl Socket {
             for state in &states { state.mark_stable(); }
             let routes: Vec<_> = links.iter().zip(&states).map(|(&central, state)| (central, central + 1, state)).collect();
             let parcel = InlineParcel { sublink: route, node_sequence: node, parcel_sequence: 0, payload_len: payload.len() };
-            let frame = RouterTransfer::frame(parcel, &payload, &routes)?;
+            let fragment = if route == service { link.allocate_data(&payload)? } else { None };
+            let frame = match &fragment {
+                Some(data) => RouterTransfer::shared_frame(parcel, data, &routes)?,
+                None => RouterTransfer::frame(parcel, &payload, &routes)?,
+            };
             let reservations = states.iter().map(|state| state.reserve_transfer()).collect::<io::Result<Vec<_>>>()?;
             (&self.stream).write_all(&frame).await?;
+            if let Some(data) = fragment { data.sent(); }
             for transfer in reservations { transfer.sent(); }
             self.browser_routes.extend(states);
             advance(&mut node)?;

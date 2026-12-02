@@ -1,3 +1,6 @@
+mod block_pool;
+mod data_fragment;
+pub use data_fragment::DataFragment;
 mod router_state;
 pub use router_state::{RouterState, RouterTransferReservation};
 
@@ -23,10 +26,7 @@ const STATUS_OFFSET: usize = 4;
 const BLOCK_REGIONS: [(usize, i16); 6] = [(64, 1484), (256, 9), (512, 8), (1024, 4), (2048, 4), (4096, 4)];
 
 pub(super) fn router_block_offset(offset: u32) -> bool {
-    let start = INITIAL_STATES_OFFSET + MAX_INITIAL_PORTALS as usize * ROUTER_STATE_BYTES;
-    let (stride, blocks) = BLOCK_REGIONS[0];
-    let offset = offset as usize;
-    offset % stride == 0 && (start + stride..start + stride * blocks as usize).contains(&offset)
+    block_pool::ROUTERS.contains(offset as usize)
 }
 
 #[derive(Debug)]

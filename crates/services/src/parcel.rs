@@ -1,4 +1,4 @@
-//! The ipcz AcceptParcel encoding for inline bytes and a single transferred router.
+//! The ipcz AcceptParcel encoding for inline payloads, shared blocks and transferred handles.
 
 use std::io;
 
@@ -43,9 +43,19 @@ impl InlineParcel {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid inline parcel length"));
         }
         let extent = self.payload_len + self.padding();
+        let mut data = self.channel_header(HEADER_BYTES + extent, ticks);
+        let params = &mut data[40..112];
+        params[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        params[48..52].copy_from_slice(&96u32.to_le_bytes());
+        data[112..116].copy_from_slice(&((8 + extent) as u32).to_le_bytes());
+        data[116..120].copy_from_slice(&(self.payload_len as u32).to_le_bytes());
+        Ok(data)
+    }
+
+    fn channel_header(self, length: usize, ticks: i64) -> [u8; HEADER_BYTES] {
         let mut data = [0; HEADER_BYTES];
         crate::network_greeting::write_channel_header(&mut data, ticks, 0);
-        data[4..8].copy_from_slice(&((HEADER_BYTES + extent) as u32).to_le_bytes());
+        data[4..8].copy_from_slice(&(length as u32).to_le_bytes());
         data[16] = 24;
         data[18] = 20;
         data[24..32].copy_from_slice(&self.node_sequence.to_le_bytes());
@@ -54,11 +64,7 @@ impl InlineParcel {
         params[8..16].copy_from_slice(&self.sublink.to_le_bytes());
         params[16..24].copy_from_slice(&self.parcel_sequence.to_le_bytes());
         params[28..32].copy_from_slice(&1u32.to_le_bytes());
-        params[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
-        params[48..52].copy_from_slice(&96u32.to_le_bytes());
-        data[112..116].copy_from_slice(&((8 + extent) as u32).to_le_bytes());
-        data[116..120].copy_from_slice(&(self.payload_len as u32).to_le_bytes());
-        Ok(data)
+        data
     }
 
     /// Decodes an inline payload followed by a handle-type array and one router descriptor.
@@ -145,6 +151,47 @@ pub struct RouterTable {
     handles: usize,
 }
 
+/// A shared payload descriptor and its router table awaiting the rest of the channel frame.
+#[derive(Debug)]
+pub struct SharedRouterParcel {
+    routing: InlineParcel,
+    table: RouterTable,
+    fragment: (u32, u32),
+}
+
+impl SharedRouterParcel {
+    /// Validates the header without claiming the sender's block.
+    ///
+    /// # Errors
+    /// Rejects incompatible channel, fragment-buffer and router-table fields.
+    pub fn from_header(header: &[u8; HEADER_BYTES]) -> io::Result<Self> {
+        validate_channel_prefix(header[..8].try_into().unwrap())?;
+        let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+        let wide = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap());
+        let frame = word(4) as usize;
+        let routers = word(96) as usize + 16;
+        let table = RouterTable::extents(frame, 112, routers)?;
+        let parcel = InlineParcel { sublink: wide(48), node_sequence: wide(24), parcel_sequence: wide(56), payload_len: 0 };
+        let expected = table.shared_header(parcel, (word(80), word(84)), wide(8) as i64);
+        if *header != expected { return Err(invalid_table()); }
+        Ok(Self { routing: parcel, table, fragment: (word(80), word(84)) })
+    }
+
+    /// Total handle and router bytes starting at offset 112 of the channel frame.
+    pub fn trailer_len(&self) -> usize { self.table.trailer_len() }
+
+    /// Claims the payload after the complete router table arrives.
+    ///
+    /// # Errors
+    /// Rejects invalid router descriptors, offsets, block sizes and published lengths.
+    pub fn receive(self, link: &crate::NodeLinkMemory, trailer: &[u8]) -> io::Result<(InlineParcel, Vec<u8>, Vec<RouterTransfer>)> {
+        let routers = self.table.decode(trailer, self.routing.sublink)?;
+        let bytes = link.take_data(self.fragment.0, self.fragment.1)?;
+        let routing = InlineParcel { payload_len: bytes.len(), ..self.routing };
+        Ok((routing, bytes, routers))
+    }
+}
+
 impl RouterTable {
     /// Checks the frame and both array offsets before reading any descriptors.
     ///
@@ -156,16 +203,31 @@ impl RouterTable {
         let frame = word(4);
         let handles = word(92) + 16;
         let routers = word(96) + 16;
-        let descriptor_bytes = frame.checked_sub(routers + 8).ok_or_else(invalid_table)?;
-        let count = descriptor_bytes / 96;
-        let handle_bytes = (8 + count * 4).next_multiple_of(8);
-        if count == 0 || descriptor_bytes % 96 != 0 || handles + handle_bytes != routers || handles < HEADER_BYTES {
-            return Err(invalid_table());
-        }
+        let table = Self::extents(frame, handles, routers)?;
+        if handles < HEADER_BYTES { return Err(invalid_table()); }
         let mut inline = *header;
         inline[4..8].copy_from_slice(&(handles as u32).to_le_bytes());
         inline[92..100].fill(0);
-        Ok((InlineParcel::decode(&inline)?, Self { count, handles: handle_bytes }))
+        Ok((InlineParcel::decode(&inline)?, table))
+    }
+
+    fn extents(frame: usize, handles: usize, routers: usize) -> io::Result<Self> {
+        let descriptor_bytes = frame.checked_sub(routers + 8).ok_or_else(invalid_table)?;
+        let count = descriptor_bytes / 96;
+        let handle_bytes = (8 + count * 4).next_multiple_of(8);
+        if count == 0 || descriptor_bytes % 96 != 0 || handles + handle_bytes != routers {
+            return Err(invalid_table());
+        }
+        Ok(Self { count, handles: handle_bytes })
+    }
+
+    fn shared_header(self, parcel: InlineParcel, fragment: (u32, u32), ticks: i64) -> [u8; HEADER_BYTES] {
+        let mut header = parcel.channel_header(112 + self.trailer_len(), ticks);
+        for (at, value) in [(80, fragment.0), (84, fragment.1), (92, 96), (96, 96 + self.handles as u32),
+            (112, self.handles as u32), (116, self.count as u32)] {
+            header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        header
     }
 
     /// Total bytes following the padded inline payload.
@@ -214,19 +276,31 @@ impl RouterTransfer {
     /// # Errors
     /// Rejects empty transfers, oversized frames and invalid route allocations.
     pub fn frame(parcel: InlineParcel, payload: &[u8], routes: &[(u64, u64, &crate::RouterState)]) -> io::Result<Vec<u8>> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid portal transfer");
-        let count = routes.len();
-        if count == 0 || count > crate::MAX_FRAME_SIZE / 100 || payload.len() != parcel.payload_len { return Err(invalid()); }
+        let table = Self::table(routes.len())?;
+        if payload.len() != parcel.payload_len { return Err(io::ErrorKind::InvalidInput.into()); }
         let handles = HEADER_BYTES + payload.len() + parcel.padding();
-        let handle_bytes = (8 + count * 4).next_multiple_of(8);
-        let routers = handles + handle_bytes;
-        let length = routers + 8 + count * 96;
-        if length > HEADER_BYTES + crate::MAX_FRAME_SIZE { return Err(invalid()); }
+        let length = handles + table.trailer_len();
+        if length > HEADER_BYTES + crate::MAX_FRAME_SIZE { return Err(io::ErrorKind::InvalidInput.into()); }
         let mut frame = parcel.header()?.to_vec();
         frame.extend_from_slice(payload);
-        frame.resize(length, 0);
-        for (at, value) in [(4, length), (92, handles - 16), (96, routers - 16), (handles, handle_bytes),
-            (handles + 4, count), (routers, 8 + count * 96), (routers + 4, count)] {
+        frame.resize(handles, 0);
+        for (at, value) in [(4, length), (92, handles - 16), (96, handles + table.handles - 16)] {
+            frame[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        Self::append_routes(&mut frame, table, routes, parcel.sublink)?;
+        Ok(frame)
+    }
+
+    fn table(count: usize) -> io::Result<RouterTable> {
+        if count == 0 || count > crate::MAX_FRAME_SIZE / 100 { return Err(io::ErrorKind::InvalidInput.into()); }
+        Ok(RouterTable { count, handles: (8 + count * 4).next_multiple_of(8) })
+    }
+
+    fn append_routes(frame: &mut Vec<u8>, table: RouterTable, routes: &[(u64, u64, &crate::RouterState)], sublink: u64) -> io::Result<()> {
+        let handles = frame.len();
+        let routers = handles + table.handles;
+        frame.resize(handles + table.trailer_len(), 0);
+        for (at, value) in [(handles, table.handles), (handles + 4, table.count), (routers, 8 + table.count * 96), (routers + 4, table.count)] {
             frame[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
         }
         for (i, &(central, decaying, state)) in routes.iter().enumerate() {
@@ -237,8 +311,23 @@ impl RouterTransfer {
             frame[at + 32..at + 40].copy_from_slice(&decaying.to_le_bytes());
             frame[at + 64] = 2;
         }
-        let (_, table) = RouterTable::from_header(frame[..HEADER_BYTES].try_into().unwrap())?;
-        table.decode(&frame[handles..], parcel.sublink)?;
+        table.decode(&frame[handles..], sublink)?;
+        Ok(())
+    }
+
+    /// Encodes the same router transfer with the payload carried in a reserved shared block.
+    ///
+    /// # Errors
+    /// Returns an error if any route or its handle table cannot be represented.
+    pub fn shared_frame(parcel: InlineParcel, fragment: &crate::DataFragment<'_>, routes: &[(u64, u64, &crate::RouterState)])
+        -> io::Result<Vec<u8>> {
+        let table = Self::table(routes.len())?;
+        if parcel.payload_len != fragment.payload_len || 112 + table.trailer_len() > HEADER_BYTES + crate::MAX_FRAME_SIZE {
+            return Err(invalid_table());
+        }
+        let header = table.shared_header(parcel, fragment.descriptor(), crate::network_greeting::ticks_us());
+        let mut frame = header[..112].to_vec();
+        Self::append_routes(&mut frame, table, routes, parcel.sublink)?;
         Ok(frame)
     }
 

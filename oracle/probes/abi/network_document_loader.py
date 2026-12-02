@@ -64,7 +64,7 @@ def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tup
     return contexts_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes']
 
 
-def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> None:
+def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> bytes:
     def target(payload: bytes) -> bytes:
         def dereference(at: int) -> int:
             return at + struct.unpack_from('<Q', payload, at)[0]
@@ -79,9 +79,9 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
             raise ValueError('invalid managed request URL extent')
         return payload[text + 8:text + extent]
 
-    parents: dict[int, int] = {}
+    transfers: dict[int, bytes] = {}
     context_routes = set()
-    document_routes = []
+    factories = []
     for frame in frames:
         route, = struct.unpack_from('<Q', frame, 48)
         data, _, routers = struct.unpack_from('<III', frame, 88)
@@ -91,21 +91,22 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
             payload = frame[data + 24:data + 24 + length]
         identity = struct.unpack_from('<I4xI', payload, 12) if len(payload) >= 56 else None
         if identity in requests and len(payload) == size and target(payload) == url.encode():
-            factory = parents.get(route)
-            if factory is None or parents.get(factory) not in context_routes:
+            clone = transfers.get(route)
+            factory = None if clone is None else transfers.get(struct.unpack_from('<Q', clone, 48)[0])
+            if factory is None or struct.unpack_from('<Q', factory, 48)[0] not in context_routes:
                 raise ValueError('document factory receiver did not originate on a captured NetworkContext')
-            document_routes.append(route)
+            factories.append(factory)
         if not routers:
             continue
         extent, count = struct.unpack_from('<II', frame, routers + 16)
         if extent != 8 + 96 * count or routers + 16 + extent > len(frame):
             raise ValueError('invalid captured router table')
         central, = struct.unpack_from('<Q', frame, routers + 32)
-        if central in parents:
+        if central in transfers:
             raise ValueError('duplicate transferred receiver')
-        parents[central] = route
+        transfers[central] = frame
         if identity in contexts:
             if struct.unpack_from('<III', payload, 56) != (24, 0, 0):
                 raise ValueError('unexpected NetworkContext receiver index')
             context_routes.add(central)
-    unique(document_routes, 'inline managed document request')
+    return unique(factories, 'factory for the inline managed document request')

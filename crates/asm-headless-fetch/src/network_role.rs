@@ -597,9 +597,21 @@ impl Socket {
             validate_channel_prefix(&prefix)?;
             stream.read_exact(&mut header[8..]).await?;
             let transferred = header[92..96] != [0; 4] && inbound.histogram.is_some();
+            let shared = transferred && header[88..92] == [0; 4];
+            let mut shared_bytes = None;
+            let mut routers = Vec::new();
             let (parcel, table, file_transfer) = if let Some(descriptor) = descriptor {
                 let (parcel, file) = services::parcel::FileTransfer::from_header(&header)?;
                 (parcel, None, Some((file, descriptor)))
+            } else if shared {
+                let message = services::parcel::SharedRouterParcel::from_header(&header)?;
+                let mut trailer = vec![0; message.trailer_len()];
+                trailer[..8].copy_from_slice(&header[112..]);
+                stream.read_exact(&mut trailer[8..]).await?;
+                let (parcel, bytes, received) = message.receive(link, &trailer)?;
+                shared_bytes = Some(bytes);
+                routers = received;
+                (parcel, None, None)
             } else if transferred {
                 let (parcel, table) = services::parcel::RouterTable::from_header(&header)?;
                 (parcel, Some(table), None)
@@ -607,9 +619,12 @@ impl Socket {
             if parcel.node_sequence != inbound.sequences.node || (parcel.sublink == initial && parcel.parcel_sequence != inbound.sequences.initial) {
                 return Err(protocol("unexpected network parcel sequence"));
             }
-            let mut bytes = vec![0; parcel.payload_len];
-            stream.read_exact(&mut bytes).await?;
-            stream.read_exact(&mut [0; 7][..parcel.padding()]).await?;
+            let bytes = if let Some(bytes) = shared_bytes { bytes } else {
+                let mut bytes = vec![0; parcel.payload_len];
+                stream.read_exact(&mut bytes).await?;
+                stream.read_exact(&mut [0; 7][..parcel.padding()]).await?;
+                bytes
+            };
             advance(&mut inbound.sequences.node)?;
             if let Some((file, descriptor)) = file_transfer {
                 let mut trailer = [0; 56];
@@ -622,11 +637,11 @@ impl Socket {
                 advance(&mut inbound.sequences.initial)?;
                 if !transferred { return Ok(Some(bytes)); }
             }
-            let routers = if let Some(table) = table {
+            if let Some(table) = table {
                 let mut trailer = vec![0; table.trailer_len()];
                 stream.read_exact(&mut trailer).await?;
-                table.decode(&trailer, parcel.sublink)?
-            } else { Vec::new() };
+                routers = table.decode(&trailer, parcel.sublink)?;
+            }
             for router in &routers {
                 use services::parcel::RouterTransfer;
                 let sublink = match *router {

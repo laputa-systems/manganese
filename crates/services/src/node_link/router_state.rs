@@ -2,11 +2,8 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::{BLOCK_REGIONS, INITIAL_STATES_OFFSET, MAX_INITIAL_PORTALS, Mapping, NodeLinkMemory, PRIMARY_BYTES,
-    ROUTER_STATE_BYTES, STATUS_OFFSET, router_block_offset};
-
-const POOL: usize = INITIAL_STATES_OFFSET + MAX_INITIAL_PORTALS as usize * ROUTER_STATE_BYTES;
-const COUNT: usize = BLOCK_REGIONS[0].1 as usize;
+use super::block_pool::ROUTERS;
+use super::{Mapping, NodeLinkMemory, PRIMARY_BYTES, ROUTER_STATE_BYTES, STATUS_OFFSET, router_block_offset};
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid shared router-state block") }
 
@@ -17,72 +14,6 @@ impl Mapping {
         // accesses to this aligned four-byte field use the ipcz atomic wire representation.
         unsafe { AtomicU32::from_ptr(self.0.as_ptr().cast::<u8>().add(offset).cast()) }
     }
-
-    fn pop_router_block(&self) -> io::Result<usize> {
-        let head = self.word(POOL);
-        let mut old = head.load(Ordering::Acquire);
-        loop {
-            let index = block_after(0, old)?;
-            if index == 0 { return Err(io::Error::new(io::ErrorKind::OutOfMemory, "primary router-state pool exhausted")); }
-            let offset = POOL + index * ROUTER_STATE_BYTES;
-            let next = block_after(index, self.word(offset).load(Ordering::Acquire));
-            let next = match next {
-                Ok(next) if next != index => next,
-                _ if head.load(Ordering::Acquire) != old => { old = head.load(Ordering::Acquire); continue; }
-                _ => return Err(invalid()),
-            };
-            match head.compare_exchange_weak(old, head_for(old, next), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(offset),
-                Err(changed) => old = changed,
-            }
-        }
-    }
-
-    fn is_free_router_block(&self, offset: usize) -> io::Result<bool> {
-        let head = self.word(POOL);
-        loop {
-            let observed = head.load(Ordering::Acquire);
-            let mut index = block_after(0, observed)?;
-            let mut result = Err(invalid());
-            for _ in 0..COUNT {
-                if index == 0 { result = Ok(false); break; }
-                let current = POOL + index * ROUTER_STATE_BYTES;
-                if current == offset { result = Ok(true); break; }
-                let Ok(next) = block_after(index, self.word(current).load(Ordering::Acquire)) else { break; };
-                index = next;
-            }
-            if head.load(Ordering::Acquire) == observed { return result; }
-        }
-    }
-
-    fn return_router_block(&self, offset: usize) -> io::Result<()> {
-        let index = (offset - POOL) / ROUTER_STATE_BYTES;
-        let head = self.word(POOL);
-        let mut old = head.load(Ordering::Acquire);
-        loop {
-            let first = block_after(0, old)?;
-            if first == index { return Err(invalid()); }
-            self.word(offset).store(relative(index, first), Ordering::Release);
-            match head.compare_exchange_weak(old, head_for(old, index), Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Ok(()),
-                Err(changed) => old = changed,
-            }
-        }
-    }
-}
-
-fn block_after(index: usize, header: u32) -> io::Result<usize> {
-    let next = index as i32 + 1 + i32::from((header >> 16) as i16);
-    if !(0..COUNT as i32).contains(&next) { return Err(invalid()); }
-    Ok(next as usize)
-}
-
-fn relative(index: usize, next: usize) -> u32 {
-    ((next as i32 - index as i32 - 1) as u32) << 16
-}
-
-fn head_for(previous: u32, first: usize) -> u32 {
-    relative(0, first) | u32::from((previous as u16).wrapping_add(1))
 }
 
 /// An owned reference to a central router state in a node link's shared primary buffer.
@@ -99,7 +30,7 @@ impl NodeLinkMemory {
     /// # Errors
     /// Returns an error if the primary pool is exhausted or its free list is invalid.
     pub fn allocate_router_state(&self) -> io::Result<RouterState> {
-        let offset = self.mapping.pop_router_block()?;
+        let offset = ROUTERS.allocate(&self.mapping)?;
         for byte in (4..ROUTER_STATE_BYTES).step_by(4) {
             self.mapping.word(offset + byte).store(0, Ordering::Relaxed);
         }
@@ -117,7 +48,7 @@ impl NodeLinkMemory {
         let offset = offset as usize;
         let refs = self.mapping.word(offset).load(Ordering::Acquire);
         // ipcz free blocks have a zero low halfword and a signed successor in the high halfword.
-        if (refs as i32) <= 0 || (refs as u16 == 0 && self.mapping.is_free_router_block(offset)?) { return Err(invalid()); }
+        if (refs as i32) <= 0 || (refs as u16 == 0 && ROUTERS.is_free(&self.mapping, offset)?) { return Err(invalid()); }
         Ok(RouterState { mapping: Arc::clone(&self.mapping), offset, stable_bit: 2 })
     }
 }
@@ -150,7 +81,7 @@ impl RouterState {
     fn release(&self) -> io::Result<()> {
         let previous = self.mapping.word(self.offset).try_update(Ordering::AcqRel, Ordering::Acquire, |refs|
             ((refs as i32) > 0).then(|| refs - 1)).map_err(|_| invalid())?;
-        if previous == 1 { self.mapping.return_router_block(self.offset)?; }
+        if previous == 1 { ROUTERS.release(&self.mapping, self.offset)?; }
         Ok(())
     }
 }
@@ -188,6 +119,9 @@ mod tests {
     use crate::node_link::{accept, offer};
     use std::collections::HashSet;
     use std::os::unix::net::UnixStream;
+
+    const POOL: usize = super::super::INITIAL_STATES_OFFSET + super::super::MAX_INITIAL_PORTALS as usize * ROUTER_STATE_BYTES;
+    const COUNT: usize = super::super::BLOCK_REGIONS[0].1 as usize;
 
     fn drain(link: &NodeLinkMemory) -> Vec<RouterState> {
         let mut live = Vec::new();
