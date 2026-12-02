@@ -939,15 +939,18 @@ Linux out-of-process policy as its source reference. [Pinned Chromium socket
 policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/bpf_network_policy_linux.cc)
 
 The network worker receives no pathname grants. The browser owns the trust
-anchor, profile, cache and download paths. The filter returns `EPERM` for
-direct opens and pathname mutations
-including creation, rename and unlink. It traps `openat2`, file-handle opens
-and `io_uring` entry points. Already-open descriptors remain usable. The
-kernel probes verify the original file stays intact, new paths stay absent,
-and the preopened file can still be read. Chromium's out-of-process policy
-can delegate some pathname operations to a broker. Its allowlisted grants
-and metadata handling remain open. [Pinned Chromium network broker
-hook](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc)
+anchor, profile, cache and download paths. For ungranted paths, the filter returns the Chromium
+broker's `EACCES` for access checks, readlink, file watches, opens, mkdir,
+rename, rmdir and unlink. Other restricted pathname mutations return `EPERM`.
+The filter traps `openat2`, file-handle opens and `io_uring` entry points.
+The kernel fixture checks access, reads a symlink and adds a watch before
+sandbox entry. After entry all three return `EACCES` and an already-open
+file still supplies metadata and bytes. The fixture also checks that a directory
+descriptor other than `AT_FDCWD` returns `EPERM` for an access check and that
+a nonzero `renameat2` flag returns `EINVAL`. Broker IPC, positive grants and
+pathname stat decisions remain open. Stat qualification must preserve Chromium's
+`fstatat(fd, "", ..., AT_EMPTY_PATH)` rewrite to descriptor-based `fstat`. [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
+and [broker denial errno](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/sandbox_linux.cc#550)
 
 The document launcher reads the DER trust anchor in the browser and copies
 it into a fixed-size `MFD_NOEXEC_SEAL` memfd through a shared mapping. It unmaps

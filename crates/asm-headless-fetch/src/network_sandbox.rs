@@ -99,18 +99,42 @@ const NETWORK_PREFIX: [sock_filter; 45] = [
 
 // The network worker has no pathname grants. The browser owns profile and
 // download paths, and the launcher loads trust material before sandbox entry.
+struct BrokerArg {
+    index: u32,
+    mask: u32,
+    expected: u32,
+    errno: i32,
+}
+
+const fn cwd(index: u32) -> BrokerArg {
+    BrokerArg { index, mask: u32::MAX, expected: libc::AT_FDCWD as u32, errno: EPERM }
+}
+
+// Pinned Chromium SyscallDispatcher validates directory descriptors and flags
+// before the broker checks a path against its grants.
+const BROKER_PATHS: &[(libc::c_long, &[BrokerArg])] = &[
+    (libc::SYS_access, &[]), (libc::SYS_faccessat, &[cwd(0)]), (libc::SYS_faccessat2, &[cwd(0)]),
+    (libc::SYS_readlink, &[]), (libc::SYS_readlinkat, &[cwd(0)]), (libc::SYS_inotify_add_watch, &[]),
+    (libc::SYS_open, &[]), (libc::SYS_openat, &[cwd(0)]),
+    (libc::SYS_mkdir, &[]), (libc::SYS_mkdirat, &[cwd(0)]), (libc::SYS_rmdir, &[]),
+    (libc::SYS_unlink, &[]),
+    (libc::SYS_unlinkat, &[cwd(0), BrokerArg { index: 2, mask: !(libc::AT_REMOVEDIR as u32), expected: 0, errno: EPERM }]),
+    (libc::SYS_rename, &[]), (libc::SYS_renameat, &[cwd(0), cwd(2)]),
+    (libc::SYS_renameat2, &[cwd(0), cwd(2), BrokerArg { index: 4, mask: u32::MAX, expected: 0, errno: libc::EINVAL }]),
+];
+
+const fn broker_program_len() -> usize {
+    let mut length = 0;
+    let mut i = 0;
+    while i < BROKER_PATHS.len() {
+        length += 2 + 4 * BROKER_PATHS[i].1.len();
+        i += 1;
+    }
+    length
+}
+
 const PATH_DENIED: &[libc::c_long] = &[
-    libc::SYS_open,
-    libc::SYS_openat,
     libc::SYS_creat,
-    libc::SYS_mkdir,
-    libc::SYS_mkdirat,
-    libc::SYS_rmdir,
-    libc::SYS_unlink,
-    libc::SYS_unlinkat,
-    libc::SYS_rename,
-    libc::SYS_renameat,
-    libc::SYS_renameat2,
     libc::SYS_link,
     libc::SYS_linkat,
     libc::SYS_symlink,
@@ -139,25 +163,46 @@ const PATH_TRAPPED: &[libc::c_long] = &[
     libc::SYS_io_uring_register,
 ];
 
-const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
+const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + broker_program_len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
+
+const fn append_rules<'a>(instructions: &'a mut [sock_filter], syscalls: &[libc::c_long], action: u32) -> &'a mut [sock_filter] {
+    let (rules, rest) = instructions.split_at_mut(2 * syscalls.len());
+    let mut index = 0;
+    while index < syscalls.len() {
+        rules[2 * index] = equal(syscalls[index] as u32, 0, 1, 2);
+        rules[2 * index + 1] = result(action);
+        index += 1;
+    }
+    rest
+}
 
 const fn network_filter() -> [sock_filter; FILTER_LENGTH] {
     let mut instructions = [result(SECCOMP_RET_ALLOW); FILTER_LENGTH];
     let (prefix, tail) = instructions.split_at_mut(NETWORK_PREFIX.len());
     prefix.copy_from_slice(&NETWORK_PREFIX);
-    let mut index = 0;
-    while index < PATH_DENIED.len() {
-        tail[2 * index] = equal(PATH_DENIED[index] as u32, 0, 1, 2);
-        tail[2 * index + 1] = result(SECCOMP_RET_ERRNO | EPERM as u32);
-        index += 1;
+    let (broker, tail) = tail.split_at_mut(broker_program_len());
+    let mut i = 0;
+    let mut pc = 0;
+    while i < BROKER_PATHS.len() {
+        let (syscall, checks) = BROKER_PATHS[i];
+        broker[pc] = equal(syscall as u32, 0, 1, (2 + 4 * checks.len()) as u8);
+        pc += 1;
+        let mut j = 0;
+        while j < checks.len() {
+            let check = &checks[j];
+            broker[pc] = load(arg(check.index));
+            broker[pc + 1] = operation(BPF_ALU | BPF_AND | BPF_K, check.mask);
+            broker[pc + 2] = equal(check.expected, 0, 2, 1);
+            broker[pc + 3] = result(SECCOMP_RET_ERRNO | check.errno as u32);
+            pc += 4;
+            j += 1;
+        }
+        broker[pc] = result(SECCOMP_RET_ERRNO | libc::EACCES as u32);
+        pc += 1;
+        i += 1;
     }
-    let (_, trap_tail) = tail.split_at_mut(2 * PATH_DENIED.len());
-    index = 0;
-    while index < PATH_TRAPPED.len() {
-        trap_tail[2 * index] = equal(PATH_TRAPPED[index] as u32, 0, 1, 2);
-        trap_tail[2 * index + 1] = result(SECCOMP_RET_TRAP);
-        index += 1;
-    }
+    let tail = append_rules(tail, PATH_DENIED, SECCOMP_RET_ERRNO | EPERM as u32);
+    append_rules(tail, PATH_TRAPPED, SECCOMP_RET_TRAP);
     instructions
 }
 
@@ -321,16 +366,31 @@ mod tests {
     #[test]
     #[ignore = "execed by the network filesystem policy test"]
     fn filesystem_probe() {
+        use rustix::fs::{Access, access, inotify};
+
         let root = PathBuf::from(std::env::var_os(FILESYSTEM_FIXTURE).unwrap());
         let path = root.join("input");
         let mut input = File::open(&path).unwrap();
+        let link = root.join("link");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("input"));
+        access(&path, Access::EXISTS).unwrap();
+        let monitor = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        let watch = inotify::add_watch(&monitor, &path, inotify::WatchFlags::ATTRIB).unwrap();
+        inotify::remove_watch(&monitor, watch).unwrap();
         install().unwrap();
 
-        assert_eq!(File::open(&path).unwrap_err().raw_os_error(), Some(EPERM));
-        assert_eq!(File::create_new(root.join("new")).unwrap_err().raw_os_error(), Some(EPERM));
-        assert_eq!(fs::create_dir(root.join("dir")).unwrap_err().raw_os_error(), Some(EPERM));
-        assert_eq!(fs::rename(&path, root.join("renamed")).unwrap_err().raw_os_error(), Some(EPERM));
-        assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(EPERM));
+        assert_eq!(fs::read_link(&link).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(access(&path, Access::EXISTS).unwrap_err(), rustix::io::Errno::ACCESS);
+        assert_eq!(inotify::add_watch(&monitor, &path, inotify::WatchFlags::ATTRIB).unwrap_err(), rustix::io::Errno::ACCESS);
+
+        assert_eq!(rustix::fs::accessat(&input, &path, Access::EXISTS, rustix::fs::AtFlags::empty()).unwrap_err(), rustix::io::Errno::PERM);
+        assert_eq!(rustix::fs::renameat_with(rustix::fs::CWD, &path, rustix::fs::CWD, root.join("new"),
+            rustix::fs::RenameFlags::NOREPLACE).unwrap_err(), rustix::io::Errno::INVAL);
+        assert_eq!(File::open(&path).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(File::create_new(root.join("new")).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(fs::create_dir(root.join("dir")).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(fs::rename(&path, root.join("renamed")).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         for &number in PATH_DENIED {
             // SAFETY: the first argument is neither a valid pointer nor an open
@@ -376,13 +436,14 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let fixture = Fixture(root);
         fs::write(fixture.0.join("input"), b"owned by fd\n").unwrap();
+        std::os::unix::fs::symlink("input", fixture.0.join("link")).unwrap();
         let current = std::env::current_exe().unwrap();
         let output = Command::new(&current)
             .args(["--exact", "network_sandbox::tests::filesystem_probe", "--ignored"])
             .env(FILESYSTEM_FIXTURE, &fixture.0).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
         assert_eq!(fs::read(fixture.0.join("input")).unwrap(), b"owned by fd\n");
-        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
 
         for &number in PATH_TRAPPED {
             let output = Command::new(&current)
