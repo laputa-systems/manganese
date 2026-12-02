@@ -73,6 +73,7 @@ pub(crate) struct SessionSink {
     page_enabled: AtomicBool,
     download_events: AtomicBool,
     cache_disabled: AtomicBool,
+    extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     active: AtomicBool,
     session_id: Option<String>,
     attachment_count: Option<Arc<AtomicUsize>>,
@@ -228,6 +229,7 @@ impl Handler {
             fetch: Mutex::default(),
             page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
+            extra_headers: Mutex::default(),
             active: AtomicBool::new(true),
             session_id: None,
             attachment_count: None,
@@ -258,7 +260,7 @@ impl Handler {
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),
@@ -518,7 +520,7 @@ impl Handler {
         if let Some(sender) = &self.navigation
             && (target.url.starts_with("http://") || target.url.starts_with("https://"))
         {
-            let command = NavigationCommand { target_id: target.id.clone(), url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default,
+            let command = NavigationCommand { target_id: target.id.clone(), url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Vec::new(),
                 reply: Some(NavigationReply::Initial), target_closed: target.closed(),
                 registry: Arc::downgrade(&self.registry), admission: None };
             if !sender.try_send(command) {
@@ -635,6 +637,24 @@ impl Handler {
         }
     }
 
+    fn extra_headers(&self, target: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (session, sink) in sessions.iter() {
+            if !matches!(session, Session::Page(id) if id == target) { continue; }
+            let Some(sink) = sink.upgrade().filter(|sink| sink.is_active()) else { continue; };
+            for (name, value) in sink.extra_headers.lock().expect("extra headers are not poisoned").iter() {
+                if let Some(entry) = headers.iter_mut().find(|(existing, _)| existing.eq_ignore_ascii_case(name)) {
+                    *entry = (name.clone(), value.clone());
+                } else {
+                    headers.push((name.clone(), value.clone()));
+                }
+            }
+        }
+        headers
+    }
+
     pub(crate) fn handle_session_control(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         if self.navigation.is_some() && sink.is_active() && let Some(result) = crate::cdp::download_command(message, sink.session_id.is_some(), |id| id == self.registry().context_id()) {
             let reply = match result {
@@ -660,6 +680,17 @@ impl Handler {
         }
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
+        if self.navigation.is_some() && self.registry().get(target).is_some_and(|target| target.kind == TargetKind::Page)
+            && let Some(result) = crate::cdp::extra_headers_command(message, sink.session_id.is_some()) {
+            let reply = match result {
+                Ok((id, headers)) => {
+                    *sink.extra_headers.lock().expect("extra headers are not poisoned") = headers;
+                    crate::cdp::discovery_reply(id)
+                }
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         if self.navigation.is_some() && let Some(command) = crate::cdp::fetch_command(message, sink.session_id.is_some()) {
             use crate::cdp::FetchCommand;
             let reply = match command {
@@ -700,6 +731,7 @@ impl Handler {
             SessionControl::DisableNetwork => {
                 sink.network.lock().expect("session network state is not poisoned").take();
                 sink.cache_disabled.store(false, Ordering::SeqCst);
+                sink.extra_headers.lock().expect("extra headers are not poisoned").clear();
             }
             SessionControl::EnableNetwork { resource, total } => {
                 let mut network = sink.network.lock().expect("session network state is not poisoned");
@@ -736,7 +768,7 @@ impl Handler {
         match crate::cdp::navigation_request(message, sink.session_id.is_some())? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok(crate::cdp::NavigateRequest { id, url, referrer }) => {
-                let command = NavigationCommand { target_id: target_id.clone(), url, referrer, cache_policy: self.cache_policy(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
+                let command = NavigationCommand { target_id: target_id.clone(), url, referrer, cache_policy: self.cache_policy(target_id), extra_headers: self.extra_headers(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
                     registry: Arc::downgrade(&self.registry), admission: None };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })

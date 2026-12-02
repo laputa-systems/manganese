@@ -93,6 +93,7 @@ pub struct NavigationCommand {
     pub(crate) url: String,
     pub(crate) referrer: Option<NavigationReferrer>,
     pub(crate) cache_policy: CachePolicy,
+    pub(crate) extra_headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) reply: Option<NavigationReply>,
     pub(crate) target_closed: Receiver<()>,
     pub(crate) registry: Weak<Mutex<Registry>>,
@@ -227,6 +228,8 @@ impl NavigationCommand {
 
     /// The target's cache policy at the time the navigation was requested.
     pub fn cache_policy(&self) -> CachePolicy { self.cache_policy }
+    /// Header overrides captured from the target's active debugger sessions.
+    pub fn extra_headers(&self) -> &[(Vec<u8>, Vec<u8>)] { &self.extra_headers }
     /// The page lifetime, which outlives a detached debugger session.
     pub fn target_lifetime(&self) -> TargetLifetime { TargetLifetime(self.target_closed.clone()) }
 

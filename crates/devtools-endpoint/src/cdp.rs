@@ -129,6 +129,45 @@ pub(crate) enum SessionControl {
     LifecycleEnabled(bool),
 }
 
+pub(crate) fn extra_headers_command(message: &[u8], attached: bool) -> Option<Result<(i32, Vec<(Vec<u8>, Vec<u8>)>), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Network.setExtraHTTPHeaders" || (!attached && !command.session_id().is_empty()) { return None; }
+    let id = command.call_id()?;
+    let fields = [Field { name: "headers", kind: FieldKind::Object, optional: false }];
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    let Some(FieldValue::Object(ref object)) = values[0] else { unreachable!("the headers object is required") };
+    let mut tokenizer = Tokenizer::new(object);
+    tokenizer.enter_envelope();
+    tokenizer.next();
+    let mut headers = Vec::new();
+    while tokenizer.token() != Token::Stop {
+        let name = match tokenizer.token() {
+            Token::String8 => tokenizer.string8().to_vec(),
+            Token::String16 => tokenizer.string16().into_bytes(),
+            _ => unreachable!("JSON object keys are strings"),
+        };
+        tokenizer.next();
+        let value = match tokenizer.token() {
+            Token::String8 => tokenizer.string8().to_vec(),
+            Token::String16 => tokenizer.string16().into_bytes(),
+            _ => return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid header value, string expected").serialize())),
+        };
+        if name.is_empty() || !name.iter().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(byte)) {
+            return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid header name").serialize()));
+        }
+        if value.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n')) {
+            return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Invalid header value").serialize()));
+        }
+        headers.push((name, value));
+        tokenizer.next();
+    }
+    Some(Ok((id, headers)))
+}
+
 pub(crate) enum FetchCommand {
     Enable { handle_auth: bool },
     Disable,
