@@ -18,3 +18,5 @@ base64 = "=0.22.1"
 sha2 = "=0.10.9"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json_lenient = { version = "=0.2.4", features = ["float_roundtrip"] }
+md-5 = "=0.10.6"
+graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
