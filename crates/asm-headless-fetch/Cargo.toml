@@ -15,7 +15,7 @@ required-features = ["test-support"]
 [dependencies]
 graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
 percent-encoding = "2.3.2"
-rustix = { version = "1.1.6", features = ["event", "fs", "thread", "time", "use-libc-auxv"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "pipe", "thread", "time", "use-libc-auxv"] }
 libc = "=0.2.191"
 http-cache = { path = "../http-cache" }
 fetch = { path = "../fetch" }

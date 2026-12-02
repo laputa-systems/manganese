@@ -6,7 +6,7 @@ This is the single plan for this repository: all current and future work, and th
 
 - **Active 2026-12-02.** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and filters socket creation, exec, and direct pathname opens and mutations. The browser queues a read-only shared-memory trust anchor for the child before exec. One thread drives the network reactor using the censused epoll operations. [M4 process-host evidence](oracle.md#network-process-request-witness)
 - **Service handoff:** The bounded [M3 service checkpoint](#m3-service-checkpoint) passed. Both transports completed Resume and the held-body redirect checks. Remaining M3 service work stays with its existing owners.
-- **Next.** Bring the network role's descriptor rewrite within the frozen ABI census and exercise positive broker grants. Retain the adapted build's request and shutdown ABI checks while extending process-host coverage. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
+- **Next.** Record the frozen Mojo invitation and descriptor transfer for the network child, then qualify candidate IPC against those messages. Exercise positive broker grants when a retained consumer needs a broker-owned path. Retain the adapted build's request and shutdown ABI checks while extending process-host coverage. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
 - **Environment:** N5's eleven Shadowdriver categories passed on frozen Hydrogen. N6 is resolved for the current lock. Candidate client compatibility, the appliance relay, N4, N8, and the long soak remain open. [Environment gates](#needs-environment)
 
 ## Resume: owner reorientation (2026-11-28)
@@ -262,7 +262,7 @@ The epoll creation and registration calls in the HTTP, verified HTTPS and H2
 trace match the census, as do IPv4 relay socket setup and inherited IPC peer
 validation. The worker's executor drives epoll on its own thread. Its traced HTTP and verified HTTPS
 requests matched all 100 observed ABI entries. The twelve ordinary network-role
-cases, including relay refusal, matched all 103. A separate external fault test
+cases, including relay refusal and SIGSYS handler installation, matched all 104. A separate external fault test
 preserved signal delivery and recorded three entries outside the frozen census.
 The worker returns Chromium's broker denial errno for ungranted access checks, symlink reads, watches, legacy stat calls, opens, directory creation, renames and removals. The exact basic `statx` mask triggers the legacy fallback. Broker IPC, positive grants and the complete process-host ABI remain open. [Network process evidence](oracle.md#network-process-request-witness)
 

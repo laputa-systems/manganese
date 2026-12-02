@@ -959,13 +959,15 @@ directory descriptor first (`EPERM` unless it is `AT_FDCWD`), then the flags
 (`EINVAL` for bits other than `AT_SYMLINK_NOFOLLOW`). Valid ungranted queries
 return `EACCES`. Combining `AT_EMPTY_PATH` with another flag returns `EPERM`.
 With exactly `AT_EMPTY_PATH`, the seccomp filter traps the syscall. The
-SIGSYS handler asks the kernel to copy one pathname byte from its own process.
-A nonempty pathname returns `EPERM`. An empty string issues `fstat` on the
-original descriptor, preserving the kernel's metadata and descriptor errors.
-The path never reaches a filesystem lookup. The fixture checks the preopened
-file's device, inode and size, an invalid descriptor, and an ungranted symlink.
-This targeted probe uses `process_vm_readv`, which is outside the frozen
-syscall census. Qualification of this path against the release ABI stays open.
+SIGSYS handler copies the first pathname byte through a fresh close-on-exec
+pipe. Both ends close before the handler decides the result. A nonempty
+pathname returns `EPERM`. An empty string issues `fstat` on the original
+descriptor. If the worker cannot allocate two pipe descriptors, the call
+returns the allocation error. The fixture checks the preopened file's device,
+inode and size, a recently closed descriptor, and an ungranted symlink.
+It passes with `process_vm_readv` unavailable. The observed handler operations
+are in the frozen census. The fixture deliberately supplies `AT_EMPTY_PATH`,
+which the frozen workload did not observe on an incoming `newfstatat` call.
 Broker IPC and positive grants remain open. [Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
 and [broker denial errno](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/sandbox_linux.cc#550)
 
@@ -1164,7 +1166,7 @@ tests passed. The real request trace matched all 100 observed entries in the
 frozen census. To trace the twelve ordinary network-role cases, replace the
 `--exact` argument and test name with
 `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
-All 103 entries matched, including worker startup and shutdown.
+With the network SIGSYS handler installed, all 104 entries matched, including worker startup and shutdown.
 Use the same exported variables with `make https-document-service` for the frozen
 navigation comparison.
 

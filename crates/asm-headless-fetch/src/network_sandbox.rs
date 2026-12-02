@@ -269,6 +269,32 @@ impl NetworkSandbox {
     }
 }
 
+fn pathname_is_empty(address: i64) -> rustix::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    use rustix::io::{Errno, retry_on_intr};
+    use rustix::pipe::{PipeFlags, pipe_with};
+
+    let (reader, writer) = pipe_with(PipeFlags::CLOEXEC)?;
+    retry_on_intr(|| {
+        // SAFETY: Linux validates the syscall's source address during the one-byte copy.
+        // No Rust reference is formed to memory supplied by the interrupted thread.
+        let count = unsafe { libc::syscall(libc::SYS_write, writer.as_raw_fd(), address, 1usize) };
+        match count {
+            1 => Ok(()),
+            -1 => {
+                // SAFETY: the failed syscall set errno in this thread's live musl slot.
+                Err(Errno::from_raw_os_error(unsafe { *libc::__errno_location() }))
+            }
+            _ => Err(Errno::IO),
+        }
+    })?;
+    let mut byte = [0];
+    match retry_on_intr(|| rustix::io::read(&reader, &mut byte))? {
+        1 => Ok(byte[0] == 0),
+        _ => Err(Errno::IO),
+    }
+}
+
 extern "C" fn network_sigsys(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: SA_SIGINFO supplies initialized siginfo and ucontext records for this handler.
     let (code, tag) = unsafe { ((*info).si_code, (*info).si_errno) };
@@ -288,27 +314,18 @@ extern "C" fn network_sigsys(signal: i32, info: *mut libc::siginfo_t, context: *
     let errno = unsafe { libc::__errno_location() };
     // SAFETY: musl provides a live errno slot for each thread.
     let saved_errno = unsafe { *errno };
-    let mut first = 0u8;
-    let local = libc::iovec { iov_base: (&raw mut first).cast(), iov_len: 1 };
-    let remote = libc::iovec { iov_base: regs[libc::REG_RSI as usize] as *mut _, iov_len: 1 };
     let result = if regs[libc::REG_R10 as usize] != i64::from(libc::AT_EMPTY_PATH) {
         -i64::from(EPERM)
     } else {
-        // SAFETY: the kernel validates the caller's pathname address and copies at most one byte
-        // into the live local buffer. The source is restricted to this process.
-        let count = unsafe { libc::process_vm_readv(libc::getpid(), &raw const local, 1, &raw const remote, 1, 0) };
-        if count < 0 {
-            // SAFETY: process_vm_readv set this thread's errno.
-            -i64::from(unsafe { *errno })
-        } else if count != 1 {
-            -i64::from(libc::EFAULT)
-        } else if first != 0 {
-            -i64::from(EPERM)
-        } else {
-            // SAFETY: fstat receives only the original descriptor and a kernel-checked output address.
-            let rc = unsafe { libc::syscall(libc::SYS_fstat, regs[libc::REG_RDI as usize], regs[libc::REG_RDX as usize]) };
-            // SAFETY: a failed syscall sets the current thread's errno.
-            if rc < 0 { -i64::from(unsafe { *errno }) } else { rc }
+        match pathname_is_empty(regs[libc::REG_RSI as usize]) {
+            Err(error) => -i64::from(error.raw_os_error()),
+            Ok(false) => -i64::from(EPERM),
+            Ok(true) => {
+                // SAFETY: fstat receives only the original descriptor and a kernel-checked output address.
+                let rc = unsafe { libc::syscall(libc::SYS_fstat, regs[libc::REG_RDI as usize], regs[libc::REG_RDX as usize]) };
+                // SAFETY: a failed syscall sets the current thread's errno.
+                if rc < 0 { -i64::from(unsafe { *errno }) } else { rc }
+            }
         }
     };
     // SAFETY: the kernel resumes this thread with RAX as the syscall result on signal return.
@@ -531,7 +548,10 @@ mod tests {
         ] {
             assert_eq!(statat(fd, &link_name, flags).err().unwrap().raw_os_error(), Some(errno));
         }
-        assert_eq!(statat(-1, c"", libc::AT_EMPTY_PATH).err().unwrap().raw_os_error(), Some(libc::EBADF));
+        let duplicate = input.try_clone().unwrap();
+        let closed = duplicate.as_raw_fd();
+        drop(duplicate);
+        assert_eq!(statat(closed, c"", libc::AT_EMPTY_PATH).err().unwrap().raw_os_error(), Some(libc::EBADF));
         let after = statat(input.as_raw_fd(), c"", libc::AT_EMPTY_PATH).unwrap();
         assert_eq!((after.st_dev, after.st_ino, after.st_size), (inherited.st_dev, inherited.st_ino, 12));
         for syscall in [libc::SYS_stat, libc::SYS_lstat] {
