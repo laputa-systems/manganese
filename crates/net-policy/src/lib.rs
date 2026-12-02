@@ -30,3 +30,5 @@ pub use settings::CookieSettings;
 
 pub mod hsts;
 pub mod https_upgrades;
+
+pub mod http_auth;

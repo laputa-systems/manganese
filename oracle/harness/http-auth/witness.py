@@ -1,0 +1,114 @@
+import argparse
+import http.server
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'oracle/launch'))
+from cdp import Cdp
+
+requests = []
+
+class Origin(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == '/favicon.ico':
+            self.send_response(404)
+            self.end_headers()
+            return
+        authorization = self.headers.get('Authorization')
+        requests.append((self.server.server_port, self.path, authorization))
+        if authorization == 'Basic dXNlcjpwYXNz':
+            self.send_response(200)
+        else:
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'bAsIc realm="witness realm"')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def log_message(self, *_args):
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('chrome')
+    args = parser.parse_args()
+    origins = [http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin) for _ in range(4)]
+    for origin in origins:
+        threading.Thread(target=origin.serve_forever, daemon=True).start()
+    with tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp') as profile:
+        browser = subprocess.Popen([args.chrome, '--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server',
+                                    '--remote-debugging-port=0', f'--user-data-dir={profile}', 'about:blank'],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            active = pathlib.Path(profile) / 'DevToolsActivePort'
+            deadline = time.monotonic() + 20
+            while not active.exists():
+                if browser.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError('browser did not start')
+                time.sleep(.05)
+            port, path = active.read_text().splitlines()[:2]
+            client = Cdp(f'ws://127.0.0.1:{port}{path}')
+            session = client.page()
+            observed = []
+            receive = client._receive
+            def record(deadline):
+                message = receive(deadline)
+                if message.get('method', '').startswith('Fetch.'):
+                    observed.append(message)
+                return message
+            client._receive = record
+            client.send('Page.enable', {}, session)
+            client.send('Fetch.enable', {'handleAuthRequests': True}, session)
+            for index, origin in enumerate(origins):
+                url = f'http://127.0.0.1:{origin.server_port}/protected'
+                client.next_id += 1
+                client.socket.send_text(json.dumps({'id': client.next_id, 'method': 'Page.navigate',
+                                                    'params': {'url': url}, 'sessionId': session}))
+                while True:
+                    paused = client.wait_event('Fetch.requestPaused', session)
+                    client.send('Fetch.continueRequest', {'requestId': paused['requestId']}, session)
+                    if paused['request']['url'] == url:
+                        break
+                challenge = client.wait_event('Fetch.authRequired', session)
+                details = challenge['authChallenge']
+                assert details == {'source': 'Server', 'origin': f'http://127.0.0.1:{origin.server_port}',
+                                   'scheme': 'basic', 'realm': 'witness realm'}, details
+                assert requests[-1] == (origin.server_port, '/protected', None), requests
+                assert paused['resourceType'] == 'Document'
+                assert challenge['requestId'] == paused['requestId']
+                assert challenge['request'] == paused['request']
+                assert challenge['frameId'] == paused['frameId']
+                assert challenge['resourceType'] == 'Document'
+                response = ['ProvideCredentials', 'ProvideCredentials', 'CancelAuth', 'Default'][index]
+                auth = {'response': response}
+                if response == 'ProvideCredentials':
+                    auth.update(username='user', password='pass')
+                client.send('Fetch.continueWithAuth', {'requestId': challenge['requestId'],
+                            'authChallengeResponse': auth}, session)
+                client.wait_event('Page.loadEventFired', session, timeout=10)
+                relevant = [event for event in observed if event['params'].get('requestId') == paused['requestId']]
+                assert [event['method'] for event in relevant] == ['Fetch.requestPaused', 'Fetch.authRequired'], relevant
+                matching = [entry for entry in requests if entry[0] == origin.server_port]
+                expected = [(origin.server_port, '/protected', None)]
+                if response == 'ProvideCredentials':
+                    expected.append((origin.server_port, '/protected', 'Basic dXNlcjpwYXNz'))
+                assert matching == expected, matching
+                print(json.dumps({'origin': index, 'response': response, 'challenge': details,
+                                  'requests': matching, 'fetch_order': [event['method'] for event in relevant]}))
+                observed.clear()
+            client.close()
+        finally:
+            browser.terminate()
+            browser.wait(timeout=10)
+            for origin in origins:
+                origin.shutdown()
+                origin.server_close()
+
+if __name__ == '__main__':
+    main()
