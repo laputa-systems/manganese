@@ -74,7 +74,7 @@ impl StorageKey {
 }
 
 /// JavaScript string code units, including unpaired surrogates.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DomString(pub Vec<u16>);
 
 impl From<&str> for DomString {
@@ -115,7 +115,18 @@ impl ProfileStorage {
         let path = profile.join("Default/Local Storage/leveldb");
         fs::create_dir_all(path.parent().expect("a LevelDB parent"))?;
         let options = ChromiumOptions { create_if_missing: true, ..ChromiumOptions::default() };
-        let mut db = leveldb::open_db(&path, &options)?;
+        Self::from_database(leveldb::open_db(&path, &options)?)
+    }
+
+    /// Starts an independent store for an ephemeral browser profile.
+    ///
+    /// # Errors
+    /// Returns a database error if the in-memory engine cannot initialize.
+    pub fn in_memory() -> Result<Self> {
+        Self::from_database(DB::open("local-storage", leveldb::engine::in_memory())?)
+    }
+
+    fn from_database(mut db: DB) -> Result<Self> {
         match db.get_with_options(b"VERSION", ReadOptions { verify_checksums: true, fill_cache: true })? {
             Some(version) if version.as_ref() != b"1" => return Err(Error::InvalidVersion),
             None => {

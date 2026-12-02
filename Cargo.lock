@@ -202,6 +202,7 @@ dependencies = [
  "percent-encoding",
  "profile-cookies",
  "profile-history",
+ "profile-local-storage",
  "profile-preferences",
  "runtime",
  "rustix",

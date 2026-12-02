@@ -244,6 +244,11 @@ fn document_content_streams_while_the_origin_connection_is_open() {
     run_origin_fixture("network-stream-content/witness.py", &[], &[0; 4], 4);
 }
 
+#[test]
+fn local_storage_commands_resolve_the_committed_origin_and_broadcast_to_it() {
+    run_origin_fixture("dom-storage/witness.py", &["--local-only"], &[0, 1, 0], 34);
+}
+
 fn run_origin_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
         let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);

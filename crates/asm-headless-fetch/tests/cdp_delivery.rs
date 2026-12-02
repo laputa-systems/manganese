@@ -2046,6 +2046,36 @@ fn an_h2_range_document_rejects_unadvertised_gzip_before_reporting_headers() {
 }
 
 #[test]
+fn devtools_local_storage_reopens_persistent_values_after_browser_restart() {
+    let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("dom-storage-profile-{}", std::process::id()));
+    std::fs::create_dir(&profile).unwrap();
+    for reopened in [false, true] {
+        let mut relay = spawn_relay(RelayMode::Complete(PAGE.to_vec()));
+        let service = NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)),
+            relay.address(), Arc::clone(relay.counter()), fixture_tls, profile.clone()).unwrap();
+        let address = service.endpoint().local_addr();
+        let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"http://forms.test/local-storage"}}"#);
+        assert!(!page.read_text().contains("errorText"));
+        assert!(completion(&service).outcome.is_ok());
+        page.send_text(br#"{"id":2,"method":"DOMStorage.getDOMStorageItems","params":{"storageId":{"storageKey":"http://forms.test/","isLocalStorage":true}}}"#);
+        let expected = if reopened { r#"{"id":2,"result":{"entries":[["\ud801","\udffe"]]}}"# } else { r#"{"id":2,"result":{"entries":[]}}"# };
+        assert_eq!(page.read_text().to_ascii_lowercase(), expected);
+        if !reopened {
+            page.send_text(br#"{"id":3,"method":"DOMStorage.setDOMStorageItem","params":{"storageId":{"securityOrigin":"http://forms.test","isLocalStorage":true},"key":"\ud801","value":"\udffe"}}"#);
+            assert_eq!(page.read_text(), r#"{"id":3,"result":{}}"#);
+        }
+        let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+        browser.send_text(br#"{"id":4,"method":"Browser.close"}"#);
+        assert_eq!(browser.read_text(), r#"{"id":4,"result":{}}"#);
+        service.wait_for_shutdown().unwrap();
+        relay.stop_and_join();
+    }
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
 fn an_h2_not_modified_response_revalidates_the_stored_entity() {
     let first = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 Fine\r\nCache-Control: max-age=0\r\nETag: \"original\"\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\nbody".to_vec(),

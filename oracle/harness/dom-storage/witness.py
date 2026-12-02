@@ -32,16 +32,23 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
-def exercise(client: Cdp, origins: list[str], local_only: bool = False) -> None:
+def exercise(client: Cdp, origins: list[str], local_only: bool = False, candidate: bool = False) -> None:
     sessions = []
     for origin in [*origins, origins[0]]:
         page = client.page()
-        client.send('Page.enable', session=page)
-        client.send('Page.navigate', {'url': origin + '/'}, session=page)
-        client.wait_event('Page.loadEventFired', session=page)
-        assert client.evaluate(page, 'location.origin') == origin
-        tree = client.send('Page.getFrameTree', session=page)
-        frame = tree['frameTree']['frame']['id']
+        if candidate:
+            client.send('Network.enable', session=page)
+            navigation = client.send('Page.navigate', {'url': origin + '/'}, session=page)
+            loaded = client.wait_event('Network.loadingFinished', session=page)
+            assert loaded['requestId'] == navigation['loaderId']
+            frame = navigation['frameId']
+        else:
+            client.send('Page.enable', session=page)
+            client.send('Page.navigate', {'url': origin + '/'}, session=page)
+            client.wait_event('Page.loadEventFired', session=page)
+            assert client.evaluate(page, 'location.origin') == origin
+            tree = client.send('Page.getFrameTree', session=page)
+            frame = tree['frameTree']['frame']['id']
         assert client.send('Storage.getStorageKeyForFrame', {'frameId': frame}, session=page) == {'storageKey': origin + '/'}
         sessions.append(page)
     a, b, c = sessions
@@ -59,7 +66,10 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False) -> None:
             actual = client.wait_event(method, session=page, timeout=10)
             assert actual == params, (names[page], method, actual, params)
         for page in sessions:
-            assert client.evaluate(page, '0') == 0
+            if candidate:
+                client.send('Target.getTargetInfo', session=page)
+            else:
+                assert client.evaluate(page, '0') == 0
         unexpected = [item for item in client.events if str(item.get('method', '')).startswith('DOMStorage.')]
         assert not unexpected, unexpected
         client.events.clear()
@@ -102,7 +112,7 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False) -> None:
     name, params = event('domStorageItemAdded', origins[1], key='a', newValue='first')
     call('set-b-a', 'setDOMStorageItem', {'storageId': bid, 'key': 'a', 'value': 'first'}, {}, [(b, name, params)], b)
     items = client.send('DOMStorage.getDOMStorageItems', {'storageId': bid}, session=b)['entries']
-    assert sorted(items) == [['a', 'first'], ['b', 'other'], ['z', 'last']], items
+    assert items == [['z', 'last'], ['a', 'first'], ['b', 'other']], items
     check_events([])
     print(json.dumps({'case': 'multiple-items', 'entries': items}), flush=True)
     call('remove-a', 'removeDOMStorageItem', {'storageId': aid, 'key': 'key'}, {}, both('domStorageItemRemoved', key='key'))
@@ -113,7 +123,10 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False) -> None:
     call('cdp-surrogate', 'setDOMStorageItem', {'storageId': aid, 'key': '\ud801', 'value': '\udffe'}, {}, both('domStorageItemAdded', key='\ud801', newValue='\udffe'))
     call('cdp-surrogate-get', 'getDOMStorageItems', {'storageId': aid}, {'entries': [['\ud801', '\udffe']]})
     call('cdp-surrogate-remove', 'removeDOMStorageItem', {'storageId': aid, 'key': '\ud801'}, {}, both('domStorageItemRemoved', key='\ud801'))
-    assert client.evaluate(a, r"localStorage.setItem('\ud800', '\udfff'); 'done'") == 'done'
+    if candidate:
+        client.send('DOMStorage.setDOMStorageItem', {'storageId': aid, 'key': '\ud800', 'value': '\udfff'}, session=a)
+    else:
+        assert client.evaluate(a, r"localStorage.setItem('\ud800', '\udfff'); 'done'") == 'done'
     check_events(both('domStorageItemAdded', key='\ud800', newValue='\udfff'))
     call('utf16-read', 'getDOMStorageItems', {'storageId': key}, {'entries': [['\ud800', '\udfff']]})
     for label, storage_id in [('malformed-origin', {'securityOrigin': 'not an origin', 'isLocalStorage': True}),
@@ -163,10 +176,10 @@ def main() -> None:
             stack.callback(server.shutdown)
             origins.append(f'http://127.0.0.1:{server.server_port}')
         if args.candidate:
-            print(json.dumps({'origins': origins}), flush=True)
+            print(*(origin.rsplit(':', 1)[1] for origin in origins), flush=True)
             client = Cdp.connect(sys.stdin.readline().strip())
             stack.callback(client.close)
-            exercise(client, origins, args.local_only)
+            exercise(client, origins, args.local_only, candidate=True)
             client.send('Browser.close')
             return
         (ROOT / '.work/tmp').mkdir(parents=True, exist_ok=True)

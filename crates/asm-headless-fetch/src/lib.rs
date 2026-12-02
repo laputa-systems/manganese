@@ -45,6 +45,7 @@ mod document_cache;
 mod http_allowance;
 mod download;
 mod download_type;
+mod local_storage;
 
 mod netlog;
 pub use netlog::{NetLog, Param, SourceType};

@@ -395,6 +395,8 @@ impl NavigationService {
         let diagnostics = network_diagnostics.clone();
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let clears = endpoint.register_cache_owner()?;
+        let storage_requests = endpoint.register_local_storage()?;
+        let storage_profile = profile.as_ref().map(|profile| profile.directory.clone());
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
         let publisher = endpoint.event_publisher();
@@ -448,6 +450,8 @@ impl NavigationService {
             let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
+            let (storage_stop, storage_stopped) = smol::channel::bounded(1);
+            let storage_worker = executor.spawn(crate::local_storage::serve(storage_requests, storage_stopped, storage_profile));
             let (transport, process_worker) = match transport {
                 TransportConfig::Local { relay, counter, tls } => (Transport::Local(LocalTransport {
                     relay, counter, tls: tls(), sessions: crate::https::DocumentSessions::new(&executor) }), None),
@@ -472,6 +476,7 @@ impl NavigationService {
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(async {
                 consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
+                storage_stop.close();
                 resource_worker.cancel().await;
                 if let Transport::Process(process) = &network.transport { process.close(); }
                 network.transport_security.close();
@@ -479,7 +484,8 @@ impl NavigationService {
                 let hsts = match writer { Some(writer) => writer.await, None => Ok(()) };
                 let allowance = match allowance_writer { Some(writer) => writer.await, None => Ok(()) };
                 let process = match process_worker { Some(worker) => worker.await, None => Ok(()) };
-                hsts.and(allowance).and(process)
+                let storage = storage_worker.await;
+                hsts.and(allowance).and(process).and(storage)
             }))
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
