@@ -14,12 +14,12 @@ use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use net_policy::hsts::HstsPreloads;
-use net_policy::https_upgrades::HttpsUpgrades;
 use runtime::{Deadline, DeadlineTrigger};
 use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
+use crate::http_allowance::HttpAllowance;
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
 use crate::transport_security::TransportSecurity;
 
@@ -43,7 +43,7 @@ struct PageNetwork {
     cookie_settings: net_policy::CookieSettings,
     preflights: BrowserPreflights,
     transport_security: TransportSecurity,
-    https_upgrades: RefCell<HttpsUpgrades>,
+    https_upgrades: HttpAllowance,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -259,6 +259,14 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
+            let (https_upgrades, allowance_writer) = match profile.as_ref().map(|profile| HttpAllowance::open(profile.directory.clone())).transpose() {
+                Ok(Some((policy, writer))) => (policy, Some(writer)),
+                Ok(None) => (HttpAllowance::default(), None),
+                Err(error) => {
+                    eprintln!("loading HTTP fallback allowances: {error}");
+                    (HttpAllowance::default(), None)
+                }
+            };
             let (cookies, history, disk, filters, transport_security, hsts_writer) = match profile {
                 Some(NavigationProfile { directory, disk_cache_root, adblock_seed, hsts_preloads }) => {
                     let default = directory.join("Default");
@@ -298,18 +306,25 @@ impl NavigationService {
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
                 downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
-                preflights: BrowserPreflights::new(), transport_security, https_upgrades: RefCell::default() });
+                preflights: BrowserPreflights::new(), transport_security, https_upgrades });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
                 let network = Rc::clone(&network);
                 executor.spawn(async move { writer.run(&network.transport_security).await })
+            });
+            let allowance_writer = allowance_writer.map(|writer| {
+                let network = Rc::clone(&network);
+                executor.spawn(async move { writer.run(&network.https_upgrades).await })
             });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(async {
                 consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
                 resource_worker.cancel().await;
                 network.transport_security.close();
-                match writer { Some(writer) => writer.await, None => Ok(()) }
+                network.https_upgrades.close();
+                let hsts = match writer { Some(writer) => writer.await, None => Ok(()) };
+                let allowance = match allowance_writer { Some(writer) => writer.await, None => Ok(()) };
+                hsts.and(allowance)
             }))
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
@@ -585,12 +600,9 @@ async fn navigate(
             let redirect = if let Some(upgraded) = network.transport_security.upgrade(&parsed) {
                 fallback = None;
                 Some((upgraded, NavigationRedirect::Hsts))
-            } else if let Some(upgraded) = {
-                let mut policy = network.https_upgrades.borrow_mut();
-                policy.destination(&parsed, Instant::now())
-            } {
+            } else if let Some(upgraded) = network.https_upgrades.destination(&parsed) {
                 if upgraded_urls.contains(&parsed) && let Some(UpgradeAttempt { original, .. }) = fallback.take() {
-                    network.https_upgrades.borrow_mut().allow_fallback(&original, Instant::now());
+                    network.https_upgrades.allow_fallback(&original);
                     Some((original, NavigationRedirect::HttpsUpgrades))
                 } else {
                     upgraded_urls.push(parsed.clone());
@@ -663,7 +675,7 @@ async fn navigate(
             }
             FirstNavigationResult::UpgradeTimedOut => {
                 let attempt = fallback.take().expect("the upgrade timeout belongs to a provisional HTTPS request");
-                network.https_upgrades.borrow_mut().allow_fallback(&attempt.original, Instant::now());
+                network.https_upgrades.allow_fallback(&attempt.original);
                 cdp.ensure_navigation_request(&url);
                 redirect_response = Some(synthetic_redirect(&cdp, &head_rx, &attempt.original, NavigationRedirect::HttpsUpgrades));
                 cdp.follow_redirect();
@@ -711,7 +723,7 @@ async fn navigate(
                     if hops < MAX_DOCUMENT_REQUESTS
                         && matches!(result, Err(FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)))
                         && let Some(UpgradeAttempt { original, .. }) = fallback.take() {
-                        network.https_upgrades.borrow_mut().allow_fallback(&original, Instant::now());
+                        network.https_upgrades.allow_fallback(&original);
                         redirect_response = Some(synthetic_redirect(&cdp, &head_rx, &original, NavigationRedirect::HttpsUpgrades));
                         cdp.follow_redirect();
                         url = original.into();

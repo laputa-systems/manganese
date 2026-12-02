@@ -319,6 +319,34 @@ fn automatic_https_upgrade_and_fallback_match_frozen_navigation() {
 }
 
 #[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
+    let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("https-allowance-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_https_upgrades.py");
+    let child = Command::new("python3").arg("-B").arg(script).arg(&root).arg("--profile-handoff")
+        .arg("--frozen-browser").arg(native).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut fixture = FixtureProbe(child);
+    let mut input = fixture.0.stdin.take().unwrap();
+    let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
+    let relay = output.next().expect("probe publishes the refusing SOCKS relay").unwrap().parse().unwrap();
+    for name in ["native", "candidate"] {
+        assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
+        let counter = Arc::new(ConnectionCounter::default());
+        let service = NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
+            Arc::clone(&counter), fixture_tls, root.join(name)).unwrap();
+        writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+        assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
+        service.wait_for_shutdown().unwrap();
+        assert_eq!(counter.active(), 0);
+    }
+    assert!(fixture.0.wait().unwrap().success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("document-downloads-{}", std::process::id()));

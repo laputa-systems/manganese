@@ -597,8 +597,12 @@ port. It keeps the loader across the two `HttpsUpgrades` redirects and makes a
 failed attempt provisional until a response or fallback is chosen. If its TLS
 peer stalls, the three-second navigation timer closes that connection and
 permits the original HTTP URL. A failed attempt grants the exact host a
-seven-day allowance and later use renews it. HSTS remains mandatory even when
-an allowance exists. The fallback allowance currently lives in browser memory.
+15-day allowance and later use renews it. HSTS remains mandatory even when
+an allowance exists. The default storage partition uses Chromium's
+`profile.content_settings.exceptions.http_allowed` in `Default/Preferences`.
+The two browsers reopen each other's allowances and skip the TLS attempt.
+An unreadable Preferences file leaves the new allowance in memory and retains
+the original file.
 
 The frozen comparison covers initial and repeated navigation after a failed
 upgrade, a stalled TLS peer, explicit HTTPS, non-default ports, unknown registry
@@ -609,6 +613,9 @@ Both browsers use one loopback relay and send identical address sequences.
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session automatic_https_upgrade -- --ignored --test-threads=1
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session automatic_https_fallback_allowance -- --ignored --test-threads=1
 ```
 
 ### Network process request witness

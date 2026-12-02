@@ -110,11 +110,44 @@ def probe(chrome: Path, root: Path, *, compare: bool) -> None:
         raise ValueError('the stalled HTTPS sockets must close on automatic fallback')
 
 
+def profile_handoff(chrome: Path, root: Path) -> None:
+    fixture.LOG = root / 'relay.jsonl'
+    learned = 'http://example.com/first'
+    first = (learned, 'https://example.com/first', learned)
+    reopened = ('http://example.com/reopened',)
+    with fixture.Server(('127.0.0.1', 0), ProbeSocks) as relay:
+        address = f'127.0.0.1:{relay.server_address[1]}'
+        print(address, flush=True)
+        worker = Thread(target=relay.serve_forever)
+        worker.start()
+        try:
+            for directory, author, reader in (('native', chrome, None), ('candidate', None, chrome)):
+                profile = root / directory
+                with browser_session(author, profile, root / 'disk', address) as client:
+                    navigation(client, first)
+                with browser_session(reader, profile, root / 'disk', address) as client:
+                    navigation(client, reopened)
+        finally:
+            relay.shutdown()
+            worker.join()
+    attempts = tuple((row['host'], row['port']) for row in map(json.loads, fixture.LOG.read_text().splitlines()))
+    expected = (('example.com', 443), ('example.com', 80), ('example.com', 80)) * 2
+    if attempts != expected:
+        raise ValueError(f'expected the persisted allowance to reach {expected}, got {attempts}')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('scratch', type=Path)
     parser.add_argument('--frozen-browser', type=Path, required=True)
-    parser.add_argument('--compare', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--compare', action='store_true')
+    mode.add_argument('--profile-handoff', action='store_true')
     args = parser.parse_args()
-    with TemporaryDirectory(prefix='https-upgrades-', dir=args.scratch.resolve(strict=True)) as scratch:
-        probe(args.frozen_browser.resolve(strict=True), Path(scratch), compare=args.compare)
+    source = args.frozen_browser.resolve(strict=True)
+    root = args.scratch.resolve(strict=True)
+    if args.profile_handoff:
+        profile_handoff(source, root)
+    else:
+        with TemporaryDirectory(prefix='https-upgrades-', dir=root) as scratch:
+            probe(source, Path(scratch), compare=args.compare)

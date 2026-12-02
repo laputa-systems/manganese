@@ -1,40 +1,54 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use url_parser::{Host, Url};
 
-const HTTP_ALLOWANCE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const HTTP_ALLOWANCE: Duration = Duration::from_secs(15 * 24 * 60 * 60);
 
 /// Chromium's default automatic upgrade policy for outermost GET navigations.
 #[derive(Default, Debug)]
 pub struct HttpsUpgrades {
-    http_allowed_until: HashMap<String, Instant>,
+    http_allowed_until: HashMap<String, SystemTime>,
+}
+
+/// The default navigation upgrade decision for one URL.
+#[derive(Debug)]
+pub enum Decision {
+    Upgrade(Url),
+    AllowHttpUntil(SystemTime),
+    Exempt,
 }
 
 impl HttpsUpgrades {
+    /// Restores exact-host allowances from the browser's default storage partition.
+    pub fn from_allowances(allowances: impl IntoIterator<Item = (String, SystemTime)>) -> Self {
+        Self { http_allowed_until: allowances.into_iter().collect() }
+    }
+
     /// Returns the provisional HTTPS destination and extends a live HTTP allowance on reuse.
-    pub fn destination(&mut self, url: &Url, now: Instant) -> Option<Url> {
-        if url.scheme() != "http" || url.port().is_some() || !url.host().is_some_and(public_host) { return None; }
-        let host = url.host_str()?;
+    pub fn decide(&mut self, url: &Url, now: SystemTime) -> Decision {
+        if url.scheme() != "http" || url.port().is_some() || !url.host().is_some_and(public_host) { return Decision::Exempt; }
+        let Some(host) = url.host_str() else { return Decision::Exempt; };
         if let Some(expiry) = self.http_allowed_until.get_mut(host) {
             if now < *expiry {
-                *expiry = now + HTTP_ALLOWANCE;
-                return None;
+                if let Some(renewed) = now.checked_add(HTTP_ALLOWANCE) { *expiry = renewed; }
+                return Decision::AllowHttpUntil(*expiry);
             }
             self.http_allowed_until.remove(host);
         }
         let mut https = url.clone();
-        https.set_scheme("https").ok()?;
-        Some(https)
+        if https.set_scheme("https").is_err() { return Decision::Exempt; }
+        Decision::Upgrade(https)
     }
 
     /// Allows HTTP to a host following a failed provisional HTTPS request.
-    pub fn allow_fallback(&mut self, original: &Url, now: Instant) {
-        if let Some(host) = original.host_str() {
-            self.http_allowed_until.retain(|_, expiry| *expiry > now);
-            self.http_allowed_until.insert(host.to_owned(), now + HTTP_ALLOWANCE);
-        }
+    pub fn allow_fallback(&mut self, original: &Url, now: SystemTime) -> Option<SystemTime> {
+        let host = original.host_str()?;
+        self.http_allowed_until.retain(|_, expiry| *expiry > now);
+        let expiry = now.checked_add(HTTP_ALLOWANCE)?;
+        self.http_allowed_until.insert(host.to_owned(), expiry);
+        Some(expiry)
     }
 }
 

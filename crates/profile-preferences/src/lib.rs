@@ -112,6 +112,8 @@ pub enum Error {
     Json { path: PathBuf, source: serde_json_lenient::Error },
     NotObject { path: PathBuf, found: ValueKind },
     AdblockNotObject { found: ValueKind },
+    HttpAllowanceNotObject { field: &'static str, found: ValueKind },
+    InvalidHttpAllowance,
     Serialize(serde_json_lenient::Error),
 }
 
@@ -122,6 +124,8 @@ impl fmt::Display for Error {
             Self::Json { path, source } => write!(formatter, "{} is not valid Preferences JSON: {source}", path.display()),
             Self::NotObject { path, found } => write!(formatter, "{} holds a JSON {found}, not an object", path.display()),
             Self::AdblockNotObject { found } => write!(formatter, "adblock holds a JSON {found}, not an object"),
+            Self::HttpAllowanceNotObject { field, found } => write!(formatter, "{field} holds a JSON {found}, not an object"),
+            Self::InvalidHttpAllowance => formatter.write_str("the HTTP allowance has an invalid host or time"),
             Self::Serialize(source) => write!(formatter, "the Preferences document does not serialize: {source}"),
         }
     }
@@ -133,10 +137,12 @@ impl std::error::Error for Error {
             Self::Io { source, .. } => Some(source),
             Self::Json { source, .. } => Some(source),
             Self::Serialize(source) => Some(source),
-            Self::NotObject { .. } | Self::AdblockNotObject { .. } => None,
+            Self::NotObject { .. } | Self::AdblockNotObject { .. } | Self::HttpAllowanceNotObject { .. } | Self::InvalidHttpAllowance => None,
         }
     }
 }
+
+mod http_allowance;
 
 /// A Preferences document loaded from one profile.
 #[derive(Debug)]
