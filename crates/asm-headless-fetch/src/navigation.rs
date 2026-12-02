@@ -79,6 +79,7 @@ struct CompletedNavigation {
 }
 
 /// Filesystem locations for a profile that is open exclusively in this browser.
+#[derive(Debug)]
 pub struct NavigationProfile {
     /// Chromium's user data directory, which contains `Default`.
     pub directory: PathBuf,
@@ -122,6 +123,9 @@ impl NavigationService {
     }
 
     /// Starts with the Cookies, History and HTTP cache stores in the profile's Default directory.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
         Self::start_with_profile_storage(address, relay, counter, tls, NavigationProfile { directory: profile, disk_cache_root: None })
     }

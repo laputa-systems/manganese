@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
-use rustix::fs::{open, Mode, OFlags};
+use rustix::fs::{self as fs_sys, AtFlags, Mode, OFlags};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
@@ -23,7 +23,8 @@ pub struct Streams {
 }
 
 /// Access to a Chromium Simple Cache directory while no other process has it open.
-/// Directory paths follow symlinks; entry reads reject final symlinks and non-regular files.
+/// The cache directory path follows symlinks. The `index-dir` path component and entry
+/// reads reject symlinks. Removal acts on entry links themselves.
 /// A completed replacement is atomic but is not guaranteed durable across a crash.
 #[derive(Debug)]
 pub struct SimpleCache {
@@ -36,8 +37,11 @@ impl SimpleCache {
     }
 
     /// Returns no entry when the file is absent, and InvalidData for a corrupt entry.
+    ///
+    /// # Errors
+    /// Returns an I/O error if an existing entry cannot be opened, read or decoded.
     pub fn read(&self, key: &str) -> io::Result<Option<Streams>> {
-        let file = match open(self.entry_path(key, "0"), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
+        let file = match fs_sys::open(self.entry_path(key, "0"), OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -51,7 +55,10 @@ impl SimpleCache {
     }
 
     /// Replaces a complete entry and invalidates Chromium's persisted index.
+    ///
+    /// # Errors
     /// Returns StorageFull when recognized entries exceed the persistent budget.
+    /// Returns an I/O error if the entry is too large, corrupt or cannot be replaced.
     pub fn write(&self, key: &str, metadata: &[u8], body: &[u8]) -> io::Result<()> {
         let data_len = key.len().checked_add(metadata.len()).and_then(|size| size.checked_add(body.len())).ok_or_else(too_large)?;
         if data_len > MAX_ENTRY_DATA { return Err(too_large()); }
@@ -71,7 +78,10 @@ impl SimpleCache {
         result
     }
 
-    /// Removes an entry and its associated streams; corrupt entries return InvalidData.
+    /// Removes an entry and its associated streams.
+    ///
+    /// # Errors
+    /// Returns InvalidData for a corrupt entry and an I/O error if removal fails.
     pub fn doom(&self, key: &str) -> io::Result<()> {
         self.read(key)?;
         self.invalidate_index()?;
@@ -82,6 +92,9 @@ impl SimpleCache {
     }
 
     /// Removes entry files and invalidates the persisted index, preserving other files.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the index cannot be invalidated or an entry cannot be removed.
     pub fn clear(&self) -> io::Result<()> {
         self.invalidate_index()?;
         let entries = match fs::read_dir(&self.directory) {
@@ -134,7 +147,16 @@ impl SimpleCache {
     }
 
     fn invalidate_index(&self) -> io::Result<()> {
-        remove_if_present(&self.directory.join("index-dir/the-real-index"))
+        let directory = match fs_sys::open(self.directory.join("index-dir"),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+            Ok(directory) => directory,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        match fs_sys::unlinkat(&directory, "the-real-index", AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -377,5 +399,20 @@ mod tests {
         assert_eq!(cache.read("two").unwrap(), None);
         assert_eq!(fs::read(directory.join("unrelated")).unwrap(), b"keep");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn index_invalidation_does_not_follow_a_link_out_of_the_cache() {
+        let root = directory();
+        let profile_cache = root.join("Cache_Data");
+        let other = root.join("other");
+        fs::create_dir_all(&profile_cache).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("the-real-index"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&other, profile_cache.join("index-dir")).unwrap();
+        let cache = SimpleCache::new(&profile_cache);
+        assert!(cache.clear().is_err());
+        assert_eq!(fs::read(other.join("the-real-index")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
     }
 }

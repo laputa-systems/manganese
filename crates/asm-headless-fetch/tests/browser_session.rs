@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,6 +123,13 @@ fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
 }
 
 fn run_disk_cache_probe(browser: Option<&Path>) {
+    struct RestartProbe(Child);
+    impl Drop for RestartProbe {
+        fn drop(&mut self) {
+            if let Err(error) = self.0.wait() { eprintln!("could not reap the cache restart probe: {error}"); }
+        }
+    }
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("disk-cache-restart-{}-{}", std::process::id(), if browser.is_some() { "frozen" } else { "local" }));
     std::fs::create_dir_all(root.join("profile/Default")).unwrap();
@@ -130,9 +137,9 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
     let mut process = Command::new("python3");
     process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
-    let mut peer = process.spawn().expect("the cache restart probe starts");
-    let mut input = peer.stdin.take().unwrap();
-    let mut responses = BufReader::new(peer.stdout.take().unwrap()).lines();
+    let mut peer = RestartProbe(process.spawn().expect("the cache restart probe starts"));
+    let mut input = peer.0.stdin.take().expect("the cache restart probe accepts commands");
+    let mut responses = BufReader::new(peer.0.stdout.take().expect("the cache restart probe reports its state")).lines();
     let relay = responses.next().expect("the probe publishes its SOCKS address").unwrap().parse().unwrap();
     while let Some(start) = responses.next() {
         assert_eq!(start.unwrap(), "start");
@@ -145,7 +152,7 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
         service.wait_for_shutdown().unwrap();
         assert_eq!(counter.active(), 0);
     }
-    assert!(peer.wait().unwrap().success(), "the origin and CDP cache results must match across restarts");
+    assert!(peer.0.wait().unwrap().success(), "the origin and CDP cache results must match across restarts");
     std::fs::remove_dir_all(root).unwrap();
 }
 

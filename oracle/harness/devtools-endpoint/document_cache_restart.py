@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 import os
 import subprocess
@@ -65,15 +65,17 @@ def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str)
 
 def check(client: Cdp, path: str, from_cache: bool, body: str) -> None:
     page = client.page()
-    client.send('Network.enable', session=page)
-    navigate = client.send('Page.navigate', {'url': f'http://forms.test/{path}'}, session=page)
-    response = client.wait_event('Network.responseReceived', session=page)
-    finished = client.wait_event('Network.loadingFinished', session=page)
-    loader = navigate['loaderId']
-    content = client.send('Network.getResponseBody', {'requestId': loader}, session=page)
-    headers = response['response']
-    actual = (response['requestId'], finished['requestId'], headers['status'], headers['statusText'],
-              headers['fromDiskCache'], content)
+    client.send('Network.enable', session=page, timeout=5)
+    navigate = client.send('Page.navigate', {'url': f'http://forms.test/{path}'}, session=page, timeout=5)
+    response = client.wait_event('Network.responseReceived', session=page, timeout=5)
+    finished = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+    loader = navigate.get('loaderId')
+    headers = response.get('response')
+    if not isinstance(loader, str) or not isinstance(headers, dict):
+        raise ValueError(f'{path}: missing CDP loader or response')
+    content = client.send('Network.getResponseBody', {'requestId': loader}, session=page, timeout=5)
+    actual = (response.get('requestId'), finished.get('requestId'), headers.get('status'), headers.get('statusText'),
+              headers.get('fromDiskCache'), content)
     expected = (loader, loader, 200, 'Fine', from_cache, {'body': body, 'base64Encoded': False})
     if actual != expected:
         raise ValueError(f'{path}: expected {expected}, got {actual}')
@@ -81,8 +83,8 @@ def check(client: Cdp, path: str, from_cache: bool, body: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('root', type=Path)
-    parser.add_argument('--frozen-browser', type=Path)
+    parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
+    parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
     args = parser.parse_args()
     root = args.root.resolve(strict=True)
     profile, disk = root / 'profile', root / 'disk'
@@ -106,31 +108,33 @@ def main() -> None:
             self.end_headers()
             self.wfile.write(body)
 
-    with fixture.Server(('127.0.0.1', 0), Origin) as origin, fixture.Server(('127.0.0.1', 0), fixture.Socks) as socks:
+    def stop_server(server: fixture.Server, worker: Thread) -> None:
+        server.shutdown()
+        worker.join()
+
+    with ExitStack() as cleanup:
+        origin = cleanup.enter_context(fixture.Server(('127.0.0.1', 0), Origin))
+        socks = cleanup.enter_context(fixture.Server(('127.0.0.1', 0), fixture.Socks))
         fixture.Socks.http_address = origin.server_address
-        servers = [Thread(target=server.serve_forever) for server in (origin, socks)]
-        for worker in servers:
+        for server in (origin, socks):
+            worker = Thread(target=server.serve_forever)
             worker.start()
+            cleanup.callback(stop_server, server, worker)
         relay = f'127.0.0.1:{socks.server_address[1]}'
         print(relay, flush=True)
-        try:
-            with browser_session(args.frozen_browser, profile, disk, relay) as client:
-                check(client, 'first', False, 'first-1')
-            with browser_session(None, profile, disk, relay) as client:
-                check(client, 'first', True, 'first-1')
-                page = client.page()
-                client.send('Network.clearBrowserCache', session=page)
-                check(client, 'second', False, 'second-2')
-            with browser_session(args.frozen_browser, profile, disk, relay) as client:
-                check(client, 'second', True, 'second-2')
-                check(client, 'first', False, 'first-3')
-            expected = ['/first', '/second', '/first']
-            if requests != expected:
-                raise ValueError(f'expected origin requests {expected}, got {requests}')
-        finally:
-            for server, worker in zip((origin, socks), servers):
-                server.shutdown()
-                worker.join()
+        with browser_session(args.frozen_browser, profile, disk, relay) as client:
+            check(client, 'first', False, 'first-1')
+        with browser_session(None, profile, disk, relay) as client:
+            check(client, 'first', True, 'first-1')
+            page = client.page()
+            client.send('Network.clearBrowserCache', session=page, timeout=5)
+            check(client, 'second', False, 'second-2')
+        with browser_session(args.frozen_browser, profile, disk, relay) as client:
+            check(client, 'second', True, 'second-2')
+            check(client, 'first', False, 'first-3')
+        expected = ['/first', '/second', '/first']
+        if requests != expected:
+            raise ValueError(f'expected origin requests {expected}, got {requests}')
 
 
 if __name__ == '__main__':
