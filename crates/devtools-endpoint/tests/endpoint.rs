@@ -1026,16 +1026,27 @@ fn local_storage_commands_are_correlated_and_published_after_reply() {
     let (endpoint, navigation) = Endpoint::start_with_navigation(
         SocketAddr::from(([127, 0, 0, 1], 0)), launch::config(), launch::registry(Box::new(SequenceIds::new())),
     ).unwrap();
-    let storage = endpoint.register_local_storage().unwrap();
-    assert!(endpoint.register_local_storage().is_err());
     let path = format!("/devtools/page/{}", launch::PAGE_ID);
     let mut first = websocket(&endpoint, &path, "");
+    let key_request = format!(r#"{{"id":20,"method":"Storage.getStorageKeyForFrame","params":{{"frameId":"{}"}}}}"#, launch::PAGE_ID);
+    send_command(&mut first, &key_request);
+    assert!(next_message(&mut first).contains(r#""code":-32601"#));
+    let storage = endpoint.register_local_storage().unwrap();
+    assert!(endpoint.register_local_storage().is_err());
     let mut second = websocket(&endpoint, &path, "");
     send_command(&mut first, r#"{"id":1,"method":"Page.navigate","params":{"url":"http://a.test/"}}"#);
     let navigation = smol::block_on(navigation.recv()).unwrap();
     assert!(navigation.commit_loader("http://a.test/", None, "loader"));
     navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: Some("loader".into()), error_text: None, is_download: false });
     assert!(next_message(&mut first).contains(r#""id":1,"result""#));
+    send_command(&mut first, &key_request);
+    assert_eq!(next_message(&mut first), r#"{"id":20,"result":{"storageKey":"http://a.test/"}}"#);
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    send_command(&mut browser, &format!(r#"{{"id":21,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    let session = field(&next_message(&mut browser), "sessionId");
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+    send_command(&mut browser, &format!(r#"{{"id":22,"method":"Storage.getStorageKeyForFrame","params":{{"frameId":"{}"}},"sessionId":"{session}"}}"#, launch::PAGE_ID));
+    assert_eq!(next_message(&mut browser), format!(r#"{{"id":22,"result":{{"storageKey":"http://a.test/"}},"sessionId":"{session}"}}"#));
     for page in [&mut first, &mut second] {
         send_command(page, r#"{"id":2,"method":"DOMStorage.enable"}"#);
         assert_eq!(next_message(page), r#"{"id":2,"result":{}}"#);
