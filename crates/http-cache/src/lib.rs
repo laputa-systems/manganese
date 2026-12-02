@@ -8,3 +8,5 @@ pub mod cache;
 pub mod headers;
 pub mod key;
 pub mod session;
+
+pub mod simple;
