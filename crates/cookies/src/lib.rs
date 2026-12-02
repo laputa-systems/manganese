@@ -9,7 +9,7 @@ mod status;
 mod store;
 
 #[doc(inline)]
-pub use client::CookieJar;
+pub use client::{CookieJar, ResourceCookieContext, ResourceSameSite};
 #[doc(inline)]
 pub use session::Session;
 
