@@ -75,13 +75,14 @@ builder_base() {
     docker pull -q "$image" >/dev/null && docker run --rm --network=none "$image" /bin/true
 }
 
-musl_link_mode() {
+musl_link_mode() (
     triple=x86_64-unknown-linux-musl
     [ "$(uname -m)" = x86_64 ] || { echo "the campaign target is $triple; this host is $(uname -m)"; return 1; }
     loader=/lib/ld-musl-x86_64.so.1
-    probe=$root/.work/tmp/link-probe
-    rm -rf "$probe"
-    mkdir -p "$probe/src"
+    mkdir -p "$root/.work/tmp" || return 1
+    probe=$(mktemp -d "$root/.work/tmp/link-probe-XXXXXX") || return 1
+    trap 'rm -rf "$probe"' 0
+    mkdir "$probe/src" || return 1
     printf '[package]\nname = "link-probe"\nversion = "0.0.0"\nedition = "2024"\n\n[workspace]\n' > "$probe/Cargo.toml"
     printf 'fn main() { println!("Chromium 156.0.8078.79"); }\n' > "$probe/src/main.rs"
     RUSTC_WRAPPER=kache cargo build -q --release --manifest-path "$probe/Cargo.toml" --target "$triple" || return 1
@@ -92,7 +93,7 @@ musl_link_mode() {
     [ "$needed" = "libc.musl-x86_64.so.1 " ] || { echo "DT_NEEDED is '$needed', want only musl libc"; return 1; }
     [ "$("$bin")" = "Chromium 156.0.8078.79" ] || { echo "direct run failed"; return 1; }
     [ "$("$loader" "$bin")" = "Chromium 156.0.8078.79" ] || { echo "run through $loader failed"; return 1; }
-}
+)
 
 step frozen-tree frozen_tree
 step frozen-evidence frozen_evidence
