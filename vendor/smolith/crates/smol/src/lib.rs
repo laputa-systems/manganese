@@ -45,7 +45,7 @@ doc_comment::doctest!("../README.md");
 #[doc(inline)]
 pub use {
     async_executor::{Executor, LocalExecutor, Task},
-    async_io::{block_on, Async, Timer},
+    async_io::{block_on, initialize_reactor_without_timerfd, Async, Timer},
     blocking::{unblock, Unblock},
     futures_lite::{future, io, pin, ready, stream},
 };

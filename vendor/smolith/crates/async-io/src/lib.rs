@@ -92,6 +92,19 @@ pub mod os;
 pub use driver::block_on;
 pub use reactor::{Readable, ReadableOwned, Writable, WritableOwned};
 
+/// Initializes this process's reactor without a timerfd.
+///
+/// Call at startup before using async I/O or timers. On the Linux and Android
+/// epoll backend, the host's epoll wait ABI determines timeout precision.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::AlreadyExists`] if the reactor has already been
+/// initialized, or an I/O error if the poller could not be created.
+pub fn initialize_reactor_without_timerfd() -> io::Result<()> {
+    Reactor::initialize_without_timerfd()
+}
+
 /// A future or stream that emits timed events.
 ///
 /// Timers are futures that output a single [`Instant`] when they fire.

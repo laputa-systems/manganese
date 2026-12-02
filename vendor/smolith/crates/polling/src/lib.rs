@@ -439,11 +439,35 @@ impl Poller {
     /// # std::io::Result::Ok(())
     /// ```
     pub fn new() -> io::Result<Poller> {
-        Ok(Poller {
-            poller: sys::Poller::new()?,
+        Ok(Self::from_backend(sys::Poller::new()?))
+    }
+
+    /// Creates a poller without a timerfd.
+    ///
+    /// On the Linux and Android epoll backend, deadlines go directly to the wait
+    /// operation. Timeout precision depends on the host's epoll ABI.
+    /// Backends that already wait without a timerfd use their normal behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the poller or its notifier could not be created.
+    pub fn new_without_timerfd() -> io::Result<Poller> {
+        cfg_if! {
+            if #[cfg(all(any(target_os = "linux", target_os = "android"), not(polling_test_poll_backend)))] {
+                let poller = sys::Poller::new_without_timerfd()?;
+            } else {
+                let poller = sys::Poller::new()?;
+            }
+        }
+        Ok(Self::from_backend(poller))
+    }
+
+    fn from_backend(poller: sys::Poller) -> Self {
+        Self {
+            poller,
             lock: Mutex::new(()),
             notified: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Tell whether or not this `Poller` supports level-triggered polling.

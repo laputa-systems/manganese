@@ -101,7 +101,7 @@ fn the_network_role_propagates_certificate_rejection() {
 }
 
 #[test]
-fn network_worker_sets_no_new_privileges_before_serving_requests() {
+fn network_worker_applies_process_host_policy_before_serving_requests() {
     let field = |status: &str, key: &str| {
         status.lines().find_map(|line| line.strip_prefix(key)).map(str::trim).map(str::to_owned)
     };
@@ -116,6 +116,9 @@ fn network_worker_sets_no_new_privileges_before_serving_requests() {
     assert_eq!(field(&child, "Seccomp:").as_deref(), Some("2"));
     let count = |status: &str| field(status, "Seccomp_filters:").unwrap().parse::<u32>().unwrap();
     assert_eq!(count(&child), count(&parent_before) + 1);
+    for fd in std::fs::read_dir(format!("/proc/{}/fd", worker.pid())).unwrap() {
+        assert_ne!(std::fs::read_link(fd.unwrap().path()).unwrap(), Path::new("anon_inode:[timerfd]"));
+    }
     let parent_after = std::fs::read_to_string("/proc/self/status").unwrap();
     assert_eq!(field(&parent_before, "NoNewPrivs:"), field(&parent_after, "NoNewPrivs:"));
     assert_eq!(count(&parent_before), count(&parent_after));

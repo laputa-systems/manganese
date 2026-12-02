@@ -39,6 +39,26 @@ pub struct Poller {
 impl Poller {
     /// Creates a new poller.
     pub fn new() -> io::Result<Poller> {
+        Self::new_with_timer(
+            #[cfg(not(target_os = "redox"))]
+            || {
+                timerfd_create(
+                    TimerfdClockId::Monotonic,
+                    TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+                )
+                .ok()
+            },
+        )
+    }
+
+    #[cfg(not(target_os = "redox"))]
+    pub fn new_without_timerfd() -> io::Result<Poller> {
+        Self::new_with_timer(|| None)
+    }
+
+    fn new_with_timer(
+        #[cfg(not(target_os = "redox"))] create_timer: impl FnOnce() -> Option<OwnedFd>,
+    ) -> io::Result<Poller> {
         // Create an epoll instance.
         //
         // Use `epoll_create1` with `EPOLL_CLOEXEC`.
@@ -47,11 +67,7 @@ impl Poller {
         // Set up notifier and timerfd.
         let notifier = Notifier::new()?;
         #[cfg(not(target_os = "redox"))]
-        let timer_fd = timerfd_create(
-            TimerfdClockId::Monotonic,
-            TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
-        )
-        .ok();
+        let timer_fd = create_timer();
 
         let poller = Poller {
             epoll_fd,

@@ -487,6 +487,7 @@ impl Socket {
 pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
     rustix::thread::set_no_new_privs(true)?;
     crate::network_sandbox::install_socket_filter()?;
+    smol::initialize_reactor_without_timerfd()?;
     let socket = Rc::new(Socket::new(services::Channel::attach_stdin()?.into_stream())?);
     let executor = Rc::new(smol::LocalExecutor::new());
     let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,

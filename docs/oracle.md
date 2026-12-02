@@ -876,14 +876,15 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 The musl assembly execs a separate network role with a private inherited Unix socket.
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
 and receives the response head, then the body over the bounded control channel.
-The role applies Linux `PR_SET_NO_NEW_PRIVS` before accepting control traffic.
+The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its socket filter,
+and initializes Smol without a timerfd before accepting control traffic.
 The process-host test transfers a real HTTP response, reads `NoNewPrivs: 1`
-from the child, compares the parent's before and after state, and reaps the
-child. Run it with:
+from the child, checks the child's filters and open descriptors, compares the
+parent's before and after state, and reaps the child. Run it with:
 
 ```sh
 cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
-  --test network_role network_worker_sets_no_new_privileges_before_serving_requests
+  --test network_role network_worker_applies_process_host_policy_before_serving_requests
 ```
 
 An x86-64 Linux syscall trace observed `PR_SET_NO_NEW_PRIVS` followed by
@@ -1017,10 +1018,13 @@ python3 -B oracle/probes/abi/check.py "$trace_root" \
 The comparison rejects incomplete or unattributed traces and reports
 arguments, paths, ioctls, and syscall names outside the frozen census.
 The diagnostic removes the fixture supervisor from the checked role set.
-It confirmed that descriptor setup stopped using `FIONBIO` and now uses
-the censused `fcntl` operations. Of 101 observed network-role ABI entries,
-25 remain outside the census. The remaining entries include timerfd
-creation and arming, epoll options, and runtime signal setup.
+The censused `fcntl` operations replace `FIONBIO` for the inherited control
+socket. Smol's explicit reactor startup sends the network child's observed
+deadlines through `epoll_pwait`. The same HTTP/1, verified HTTP/1 and
+verified HTTP/2 trace reported four fewer out-of-census entries, all
+from timerfd creation or arming. Of 96 observed
+network-role ABI entries, 21 remain outside the census, including epoll
+options and runtime signal setup.
 
 ### Network diagnostics
 

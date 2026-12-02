@@ -45,6 +45,8 @@ const TIMER_QUEUE_SIZE: usize = 100;
 const READ: usize = 0;
 const WRITE: usize = 1;
 
+static REACTOR: OnceLock<Reactor> = OnceLock::new();
+
 /// The reactor.
 ///
 /// There is only one global instance of this type, accessible by [`Reactor::get()`].
@@ -86,19 +88,33 @@ pub(crate) struct Reactor {
 impl Reactor {
     /// Returns a reference to the reactor.
     pub(crate) fn get() -> &'static Reactor {
-        static REACTOR: OnceLock<Reactor> = OnceLock::new();
-
         REACTOR.get_or_init(|| {
             crate::driver::init();
-            Reactor {
-                poller: Poller::new().expect("cannot initialize I/O event notification"),
-                ticker: AtomicUsize::new(0),
-                sources: Mutex::new(Slab::new()),
-                events: Mutex::new(Events::new()),
-                timers: Mutex::new(Timers::new()),
-                timer_ops: ConcurrentQueue::bounded(TIMER_QUEUE_SIZE),
-            }
+            Self::new(Poller::new().expect("cannot initialize I/O event notification"))
         })
+    }
+
+    pub(crate) fn initialize_without_timerfd() -> io::Result<()> {
+        if REACTOR.get().is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let poller = Poller::new_without_timerfd()?;
+        REACTOR
+            .set(Self::new(poller))
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        crate::driver::init();
+        Ok(())
+    }
+
+    fn new(poller: Poller) -> Self {
+        Self {
+            poller,
+            ticker: AtomicUsize::new(0),
+            sources: Mutex::new(Slab::new()),
+            events: Mutex::new(Events::new()),
+            timers: Mutex::new(Timers::new()),
+            timer_ops: ConcurrentQueue::bounded(TIMER_QUEUE_SIZE),
+        }
     }
 
     /// Returns the current ticker.
