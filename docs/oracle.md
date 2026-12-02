@@ -871,6 +871,31 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   --test browser_session automatic_https_fallback_allowance -- --ignored --test-threads=1
 ```
 
+### Parallel service checkpoint investigation
+
+Two local musl aggregate logs recorded failures at the service checkpoint.
+`service-checkpoint-headless-fetch.log` ended at 13:31:24 UTC on 2026-12-02
+and reported a 112.01-second browser-session run. Its failures were
+`a_published_download_is_reconciled_after_the_history_write_fails`,
+`abandoning_a_resume_closes_the_origin_and_keeps_the_checkpoint`, and
+`a_reopened_browser_recognizes_the_guid_of_its_completed_download`.
+`service-checkpoint-headless-final.log` ended at 13:40:49 UTC and reported a
+7.39-second library run. Its failures were
+`navigation_reports_form_body_and_verified_h2_headers`,
+`verified_navigation_publishes_the_received_headers_and_failure`, and
+`child_streams_verified_https_before_origin_finishes`. The recorded completion
+times and durations indicate separate runs, assuming the log timestamps were not
+changed later. The similar numbers in panic messages identify test threads and
+do not establish that the aggregates overlapped.
+
+The original executables were unavailable and the logs do not identify an exact
+source revision. On the nearby committed revision `eaa6bfc`, a bounded run of
+the three named library tests and the three named browser-session tests in two
+simultaneous processes, using default test parallelism, passed all six. The
+library group took 0.20 seconds and the browser group 27.58 seconds. This is a
+reconstruction, not a replay of the original artifacts; the original failures'
+cause remains open.
+
 ### Network process request witness
 
 The musl assembly execs a separate network role with a private inherited Unix socket.
