@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 use std::sync::OnceLock;
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_pointer_width = "64")))]
-compile_error!("the network socket filter requires Linux x86-64");
+compile_error!("the network sandbox requires Linux x86-64");
 
 use libc::{
     AF_INET, AF_INET6, AF_UNIX, BPF_ABS, BPF_ALU, BPF_AND, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_K, BPF_LD,
@@ -49,7 +49,7 @@ const TRAP: u8 = 41;
 const DENY_EXEC: u8 = 42;
 
 // Chromium 156.0.8078.79 Linux network and baseline policy decisions for sockets and exec.
-static NETWORK_FILTER: [sock_filter; 46] = [
+const NETWORK_PREFIX: [sock_filter; 45] = [
     load(ARCH),
     equal(AUDIT_ARCH_X86_64, 1, 3, 2),
     result(SECCOMP_RET_KILL_PROCESS),
@@ -95,8 +95,73 @@ static NETWORK_FILTER: [sock_filter; 46] = [
     result(SECCOMP_RET_ERRNO | EPERM as u32),
     equal(SYS_execveat as u32, 43, 44, 45),
     result(SECCOMP_RET_TRAP),
-    result(SECCOMP_RET_ALLOW),
 ];
+
+// The network worker has no pathname grants. The browser owns profile and
+// download paths, and the launcher loads trust material before sandbox entry.
+const PATH_DENIED: &[libc::c_long] = &[
+    libc::SYS_open,
+    libc::SYS_openat,
+    libc::SYS_creat,
+    libc::SYS_mkdir,
+    libc::SYS_mkdirat,
+    libc::SYS_rmdir,
+    libc::SYS_unlink,
+    libc::SYS_unlinkat,
+    libc::SYS_rename,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_link,
+    libc::SYS_linkat,
+    libc::SYS_symlink,
+    libc::SYS_symlinkat,
+    libc::SYS_mknod,
+    libc::SYS_mknodat,
+    libc::SYS_truncate,
+    libc::SYS_chmod,
+    libc::SYS_fchmodat,
+    libc::SYS_chown,
+    libc::SYS_lchown,
+    libc::SYS_fchownat,
+    libc::SYS_utime,
+    libc::SYS_utimes,
+    libc::SYS_futimesat,
+    libc::SYS_utimensat,
+];
+
+const PATH_TRAPPED: &[libc::c_long] = &[
+    libc::SYS_openat2,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_fchmodat2,
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+];
+
+const FILTER_LENGTH: usize = NETWORK_PREFIX.len() + 2 * (PATH_DENIED.len() + PATH_TRAPPED.len()) + 1;
+
+const fn network_filter() -> [sock_filter; FILTER_LENGTH] {
+    let mut instructions = [result(SECCOMP_RET_ALLOW); FILTER_LENGTH];
+    let (prefix, tail) = instructions.split_at_mut(NETWORK_PREFIX.len());
+    prefix.copy_from_slice(&NETWORK_PREFIX);
+    let mut index = 0;
+    while index < PATH_DENIED.len() {
+        tail[2 * index] = equal(PATH_DENIED[index] as u32, 0, 1, 2);
+        tail[2 * index + 1] = result(SECCOMP_RET_ERRNO | EPERM as u32);
+        index += 1;
+    }
+    let (_, trap_tail) = tail.split_at_mut(2 * PATH_DENIED.len());
+    index = 0;
+    while index < PATH_TRAPPED.len() {
+        trap_tail[2 * index] = equal(PATH_TRAPPED[index] as u32, 0, 1, 2);
+        trap_tail[2 * index + 1] = result(SECCOMP_RET_TRAP);
+        index += 1;
+    }
+    instructions
+}
+
+static NETWORK_FILTER: [sock_filter; FILTER_LENGTH] = network_filter();
 
 pub(crate) struct NetworkSandbox(());
 
@@ -142,12 +207,17 @@ pub(crate) fn install() -> io::Result<&'static NetworkSandbox> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
+    use std::io::Read;
     use std::os::fd::FromRawFd;
     use std::os::unix::process::ExitStatusExt;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     const PROBE: &str = "MANGANESE_SOCKET_POLICY_CASE";
     const EXEC_PROBE: &str = "MANGANESE_EXEC_POLICY_CASE";
+    const FILESYSTEM_FIXTURE: &str = "MANGANESE_FILESYSTEM_POLICY_FIXTURE";
+    const FILESYSTEM_SYSCALL: &str = "MANGANESE_FILESYSTEM_POLICY_SYSCALL";
 
     fn socket(domain: u64, kind: u64, protocol: u64) -> io::Result<OwnedFd> {
         // SAFETY: socket takes integer values and returns a fresh descriptor on success.
@@ -245,6 +315,80 @@ mod tests {
             } else {
                 assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{case}: {}", String::from_utf8_lossy(&output.stdout));
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "execed by the network filesystem policy test"]
+    fn filesystem_probe() {
+        let root = PathBuf::from(std::env::var_os(FILESYSTEM_FIXTURE).unwrap());
+        let path = root.join("input");
+        let mut input = File::open(&path).unwrap();
+        install().unwrap();
+
+        assert_eq!(File::open(&path).unwrap_err().raw_os_error(), Some(EPERM));
+        assert_eq!(File::create_new(root.join("new")).unwrap_err().raw_os_error(), Some(EPERM));
+        assert_eq!(fs::create_dir(root.join("dir")).unwrap_err().raw_os_error(), Some(EPERM));
+        assert_eq!(fs::rename(&path, root.join("renamed")).unwrap_err().raw_os_error(), Some(EPERM));
+        assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(EPERM));
+
+        for &number in PATH_DENIED {
+            // SAFETY: the first argument is neither a valid pointer nor an open
+            // descriptor. Any later pointers are null.
+            let result = unsafe {
+                libc::syscall(number, libc::c_long::from(libc::AT_FDCWD), 0usize, 0usize, 0usize, 0usize, 0usize)
+            };
+            assert_eq!(result, -1, "syscall {number}");
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(EPERM), "syscall {number}");
+        }
+        assert_eq!(input.metadata().unwrap().len(), 12);
+        let mut contents = [0; 12];
+        input.read_exact(&mut contents).unwrap();
+        assert_eq!(&contents, b"owned by fd\n");
+    }
+
+    #[test]
+    #[ignore = "execed by the network filesystem policy test"]
+    fn filesystem_trap_probe() {
+        let number = std::env::var(FILESYSTEM_SYSCALL).unwrap().parse::<libc::c_long>().unwrap();
+        assert!(PATH_TRAPPED.contains(&number));
+        install().unwrap();
+        // SAFETY: every selected syscall receives invalid pointers or file descriptors.
+        unsafe {
+            libc::syscall(number, libc::c_long::from(libc::AT_FDCWD), 0usize, 0usize, 0usize, 0usize, 0usize)
+        };
+        panic!("the kernel returned from filesystem syscall {number}");
+    }
+
+    #[test]
+    fn the_worker_uses_inherited_files_and_cannot_open_or_mutate_paths() {
+        struct Fixture(PathBuf);
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
+        fs::create_dir_all(&scratch).unwrap();
+        let root = scratch.join(format!("network-path-policy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        fs::write(fixture.0.join("input"), b"owned by fd\n").unwrap();
+        let current = std::env::current_exe().unwrap();
+        let output = Command::new(&current)
+            .args(["--exact", "network_sandbox::tests::filesystem_probe", "--ignored"])
+            .env(FILESYSTEM_FIXTURE, &fixture.0).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+        assert_eq!(fs::read(fixture.0.join("input")).unwrap(), b"owned by fd\n");
+        assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+
+        for &number in PATH_TRAPPED {
+            let output = Command::new(&current)
+                .args(["--exact", "network_sandbox::tests::filesystem_trap_probe", "--ignored"])
+                .env(FILESYSTEM_SYSCALL, number.to_string()).output().unwrap();
+            assert_eq!(output.status.signal(), Some(libc::SIGSYS), "{number}: {}", String::from_utf8_lossy(&output.stdout));
         }
     }
 }

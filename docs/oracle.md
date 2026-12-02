@@ -876,8 +876,8 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 The musl assembly execs a separate network role with a private inherited Unix socket.
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
 and receives the response head, then the body over the bounded control channel.
-The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its socket and exec
-filter, and selects Smol's level-triggered stream reactor before accepting
+The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its seccomp filter,
+and selects Smol's level-triggered stream reactor before accepting
 control traffic. The filter denies `execve` with `EPERM` and traps
 `execveat`. With execution denied, the worker creates its epoll instance
 with `epoll_create1(0)`, sets `FD_CLOEXEC` with `fcntl`, and transfers
@@ -920,6 +920,17 @@ ordinary Unix stream sockets and IPv4 or IPv6 TCP and UDP sockets, returns
 headless launch uses an in-process network service. The candidate uses the
 Linux out-of-process policy as its source reference. [Pinned Chromium socket
 policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/bpf_network_policy_linux.cc)
+
+The network worker receives no pathname grants. Trust material is loaded before
+filter installation, and the browser owns the profile, cache and download
+paths. The filter returns `EPERM` for direct opens and pathname mutations
+including creation, rename and unlink. It traps `openat2`, file-handle opens
+and `io_uring` entry points. Already-open descriptors remain usable. The
+kernel probes verify the original file stays intact, new paths stay absent,
+and the preopened file can still be read. Chromium's out-of-process policy
+can delegate some pathname operations to a broker. Its allowlisted grants
+and metadata handling remain open. [Pinned Chromium network broker
+hook](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc)
 
 Run the kernel decision tests with:
 
