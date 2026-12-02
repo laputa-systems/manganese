@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, TcpStream as StdTcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream as StdTcpStream};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,9 +18,11 @@ use http1::response_reader::ConnectionVerdict;
 use http1::stream_parser::SocketLiveness;
 use runtime::Deadline;
 use smol::channel::{self, Sender as AsyncSender};
-use smol::net::TcpStream as AsyncTcpStream;
 use smol::{Async, Task};
 use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunnel};
+
+mod socket_io;
+use socket_io::SocketReader;
 
 mod https;
 pub use https::{
@@ -116,13 +118,13 @@ impl RetainedConnections {
 }
 
 pub struct TrackedStream {
-    inner: AsyncTcpStream,
+    inner: Async<StdTcpStream>,
     _guard: ConnectionGuard,
 }
 
 impl AsyncRead for TrackedStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        Pin::new(&mut SocketReader(&self.inner)).poll_read(cx, buf)
     }
 }
 
@@ -135,8 +137,8 @@ impl AsyncWrite for TrackedStream {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
-    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_close(cx)
+    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(self.inner.get_ref().shutdown(Shutdown::Write))
     }
 }
 
@@ -167,7 +169,7 @@ impl RelayDialer for TrackedRelay {
         Box::pin(async move {
             let stream = Async::<StdTcpStream>::connect(relay).await?;
             retained.retain(stream.get_ref());
-            Ok(TrackedStream { inner: AsyncTcpStream::from(stream), _guard: ConnectionGuard::new(counter) })
+            Ok(TrackedStream { inner: stream, _guard: ConnectionGuard::new(counter) })
         })
     }
 }

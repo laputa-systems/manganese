@@ -1022,9 +1022,11 @@ The censused `fcntl` operations replace `FIONBIO` for the inherited control
 socket. Smol's explicit reactor startup sends the network child's observed
 deadlines through `epoll_pwait`. The same HTTP/1, verified HTTP/1 and
 verified HTTP/2 trace reported four fewer out-of-census entries, all
-from timerfd creation or arming. Of 96 observed
-network-role ABI entries, 21 remain outside the census, including epoll
-options and runtime signal setup.
+from timerfd creation or arming. The IPC and SOCKS byte streams use
+`read(2)` through the Smol readiness registration. This removed the
+`recvfrom` entry with flags zero and null address arguments. Of 94
+observed network-role ABI entries, 20 remain outside the census,
+including epoll options and runtime signal setup.
 
 ### Network diagnostics
 

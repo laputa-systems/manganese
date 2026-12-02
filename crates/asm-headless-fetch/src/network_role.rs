@@ -461,7 +461,7 @@ impl Socket {
     }
 
     pub(crate) async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
-        let mut stream = &self.stream;
+        let mut stream = crate::socket_io::SocketReader(&self.stream);
         let mut header = [0u8; 4];
         if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
         stream.read_exact(&mut header[1..]).await?;

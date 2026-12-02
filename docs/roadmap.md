@@ -252,7 +252,8 @@ outcomes. The document service builds without assembly test support.
 The ABI diagnostic compares the network child's completed traces with the
 frozen census. The censused `fcntl` operation sets up the IPC socket.
 Smol's reactor sends the network child's observed deadlines to `epoll_pwait`.
-The HTTP, verified HTTPS and H2 trace has 21 entries outside the census.
+The IPC and SOCKS byte streams use the censused `read(2)` operation.
+The HTTP, verified HTTPS and H2 trace has 20 entries outside the census.
 The complete process-host ABI and broker remain open. [Network process evidence](oracle.md#network-process-request-witness)
 
 | ID | TODOs | Note |
