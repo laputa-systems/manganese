@@ -1678,6 +1678,7 @@ async fn https_request_through(
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
         };
+        if pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk) { cdp.preserve_encoded_body(); }
         let fetch = async {
             let mut protocols: &[NextProto] = &CHROMIUM_PROTOCOLS;
             crate::netlog::proxy_resolution(log, relay);
@@ -1799,7 +1800,7 @@ async fn https_request_through(
                             }
                         }
                         let encoded_length = crate::cdp::encoded_data_length(&response.headers, transferred);
-                        let body = match crate::content_decoding::decode(cdp.decoding_mode(body_mode), response.headers.response_code(), &response.headers.header_lines(), body).await {
+                        let body = match cdp.decode_body(body_mode, response.headers.response_code(), &response.headers.header_lines(), body).await {
                             Ok(body) => body,
                             Err(()) => {
                                 let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));
@@ -1916,7 +1917,7 @@ async fn https_request_through(
         };
         close_attempt();
         if outcome.is_ok() && cdp.has_auth_retry() { cdp_guard.disarm(); }
-        outcome.map(|response| match pending { Some(write) => write.finish(response, None, cdp), None => response })
+        outcome.map(|response| match pending { Some(write) => write.finish(response, cdp.take_encoded_body(), cdp), None => response })
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
 }
@@ -1969,7 +1970,7 @@ async fn complete_h2_response(
     let encoded_bytes = usize::try_from(response.encoded_data_length())
         .expect("the transfer size fits the x86-64 target");
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
-    let body = match crate::content_decoding::decode(cdp.decoding_mode(mode), i32::from(response.status()), &headers, body).await {
+    let body = match cdp.decode_body(mode, i32::from(response.status()), &headers, body).await {
         Ok(body) => body,
         Err(()) => {
             let error = FetchError::Http1(SendError::Net(http1::net_error::NetError::ContentDecodingFailed));

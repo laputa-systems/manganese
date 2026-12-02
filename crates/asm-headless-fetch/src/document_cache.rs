@@ -9,7 +9,7 @@ use http1::request::{CacheLoad, RequestInfo};
 use http1::request_url::{RequestUrl, Scheme};
 use http1::response_headers::HttpVersion;
 use http_cache::cache::Cached;
-use http_cache::chromium_metadata;
+use http_cache::chromium_metadata::{self, HttpsConnection, HttpsProtocol};
 use http_cache::simple::SimpleCache;
 
 use crate::content_decoding::{self, Coding};
@@ -76,26 +76,35 @@ impl CachedHead {
 }
 
 impl Document {
-    async fn from_disk(disk: &SimpleCache, key: &str) -> Option<Self> {
+    async fn from_disk(disk: &SimpleCache, key: &str, scheme: Scheme) -> Option<Self> {
         let streams = disk.read(key).ok()??;
-        let policy = chromium_metadata::decode(&streams.metadata)?;
+        let (policy, security) = match scheme {
+            Scheme::Http => (chromium_metadata::decode(&streams.metadata)?, None),
+            Scheme::Https => {
+                let (policy, security) = chromium_metadata::decode_https(&streams.metadata)?;
+                crate::cdp::tls_security_names(security.connection.tls_version, security.connection.cipher_suite)?;
+                (policy, Some(security))
+            }
+        };
         let headers = policy.headers();
         if headers.content_length().is_some_and(|len| len != streams.body.len() as i64) {
             return None;
         }
-        let protocol = match headers.version() {
-            HttpVersion { major: 1, minor: 0 } => "http/1.0",
-            HttpVersion { major: 1, minor: 1 } => "http/1.1",
+        let protocol = match (security.as_ref().map(|info| info.connection.protocol), headers.version()) {
+            (Some(HttpsProtocol::H2), _) => "h2",
+            (_, HttpVersion { major: 1, minor: 0 }) => "http/1.0",
+            (_, HttpVersion { major: 1, minor: 1 }) => "http/1.1",
             _ => return None,
         };
         let status = headers.status_line().splitn(3, |&byte| byte == b' ').nth(2).unwrap_or_default();
+        let tls = security.as_ref().map(|info| (info.connection.tls_version, info.connection.cipher_suite));
         let info = ResponseInfo {
             protocol: protocol.into(),
             status_text: String::from_utf8_lossy(status).into_owned(),
             mime_type: crate::cdp::media_type(&headers.normalized_header(b"content-type").unwrap_or_default()),
-            chain: None,
-            ct: None,
-            tls: None,
+            ct: tls.map(|_| tls_client::CtCompliance::DetailsNotAvailable),
+            chain: security.map(|info| info.chain),
+            tls,
         };
         let fields = headers.header_lines();
         if crate::download::is_download(200, &fields, &info.mime_type) { return None; }
@@ -231,14 +240,14 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
     if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
     let generation = cache.disk_generation.get();
     let mut disk_document = None;
-    if scheme == Scheme::Http && info.cache_load != CacheLoad::BypassCache && let Some(disk) = &cache.disk {
+    if info.cache_load != CacheLoad::BypassCache && let Some(disk) = &cache.disk {
         let in_memory = cache.entries.borrow().iter().any(|entry| {
             let live = Rc::strong_count(entry) > 1;
             let entry = entry.borrow();
             entry.key == key && (live || entry.document.is_some())
         });
         if !in_memory {
-            disk_document = Document::from_disk(disk, &key).await.map(Rc::new);
+            disk_document = Document::from_disk(disk, &key, scheme).await.map(Rc::new);
             if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
         }
     }
@@ -294,7 +303,7 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
 }
 
 impl Pending {
-    pub(crate) fn writes_disk(&self) -> bool { self.scheme == Scheme::Http && self.cache.disk.is_some() }
+    pub(crate) fn writes_disk(&self) -> bool { self.cache.disk.is_some() }
 
     pub(crate) fn finish(self, response: NetworkResponse, encoded: Option<Vec<u8>>, cdp: &Cdp) -> NetworkResponse {
         let (response, encoded) = match cdp.take_validated() {
@@ -316,7 +325,7 @@ impl Pending {
             let size = size + encoded.as_ref().map_or(0, |bytes| bytes.len());
             Some(Rc::new(Document { head, body: response.body.clone(), encoded, size }))
         });
-        if scheme == Scheme::Http && let Some(disk) = &cache.disk {
+        if let Some(disk) = &cache.disk {
             cache.disk_changed();
             let written = entry.document.as_ref().is_some_and(|document| {
                 let policy = &document.head.policy;
@@ -325,7 +334,7 @@ impl Pending {
                     if policy.headers().content_length().is_some_and(|length| length != encoded.len() as i64) { return false; }
                     encoded.as_slice()
                 } else { &response.body };
-                chromium_metadata::encode(policy).is_some_and(|metadata| disk.write(&entry.key, &metadata, body).is_ok())
+                document.head.disk_metadata(scheme).is_some_and(|metadata| disk.write(&entry.key, &metadata, body).is_ok())
             });
             if !written { let _ = disk.doom(&entry.key); }
         }
@@ -337,6 +346,19 @@ impl Pending {
 
 
 impl CachedHead {
+    fn disk_metadata(&self, scheme: Scheme) -> Option<Vec<u8>> {
+        if scheme == Scheme::Http { return chromium_metadata::encode(&self.policy); }
+        let (tls_version, cipher_suite) = self.info.tls?;
+        let protocol = match self.info.protocol.as_str() {
+            "http/1.0" => HttpsProtocol::Http10,
+            "http/1.1" => HttpsProtocol::Http11,
+            "h2" => HttpsProtocol::H2,
+            _ => return None,
+        };
+        let connection = HttpsConnection { protocol, tls_version, cipher_suite };
+        chromium_metadata::encode_https(&self.policy, connection, self.info.chain.as_deref()?)
+    }
+
     fn new(info: ResponseInfo, fields: &[(&[u8], &[u8])], request: &PreparedRequest, request_time: i64) -> Option<Self> {
         if crate::download::is_download(200, fields, &info.mime_type) { return None; }
         let version = match info.protocol.as_str() {

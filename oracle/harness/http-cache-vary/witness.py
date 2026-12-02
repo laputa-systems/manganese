@@ -9,7 +9,8 @@ import sys
 from threading import Thread
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'devtools-endpoint'))
-from document_cache_restart import Cdp, browser_session, check, fixture, run_interruptible
+from document_cache_restart import Cdp, browser_session, check, fixture
+from witness_signals import run_interruptible
 
 
 def main() -> None:

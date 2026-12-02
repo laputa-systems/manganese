@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::process::{Child, Command, Stdio};
 
 use asm_headless_fetch::{
-    Cdp, Closing, Credential, FetchError, HttpsOrigin, NavigationService, NetLog, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, https_navigate_through_traced, rsa_fixture_tls, spawn_relay,
+    Cdp, Closing, Credential, FetchError, HttpsOrigin, NavigationProfile, NavigationService, NetLog, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, https_navigate_through_traced, rsa_fixture_tls, spawn_relay,
 };
 use asm_headless_fetch::network_role::NetworkRole;
 use devtools_endpoint::handler::Session;
@@ -15,6 +15,7 @@ const CAPTURE: &str = include_str!("../data/cdp/browser-https.json");
 const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<!doctype html>ok!!!";
 const CLIENT_KEY: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 const WITNESS_URL: &str = "https://verified.https.test/witness";
+const GZIP_DOCUMENT: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xb3\x51\x4c\xc9\x4f\x2e\xa9\x2c\x48\x55\xc8\x28\xc9\xcd\xb1\xb3\x29\xc9\x2c\xc9\x49\xb5\x4b\x49\x4d\xce\x4f\x49\x4d\xb1\xd1\x87\x70\x6d\x0a\xec\x92\xf2\x53\x2a\x15\x72\x13\x8b\xb2\x53\x8b\x6c\xf4\x0b\xec\x00\xca\x7c\xa1\xec\x37\x00\x00\x00";
 
 #[test]
 fn fetch_pause_requires_the_owning_session_before_socks_egress() {
@@ -1016,8 +1017,7 @@ fn discovery_reports_committed_document_url() {
 
 #[test]
 fn compressed_document_terminal_uses_wire_bytes_and_reports_decoder_errors() {
-    let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xb3\x51\x4c\xc9\x4f\x2e\xa9\x2c\x48\x55\xc8\x28\xc9\xcd\xb1\xb3\x29\xc9\x2c\xc9\x49\xb5\x4b\x49\x4d\xce\x4f\x49\x4d\xb1\xd1\x87\x70\x6d\x0a\xec\x92\xf2\x53\x2a\x15\x72\x13\x8b\xb2\x53\x8b\x6c\xf4\x0b\xec\x00\xca\x7c\xa1\xec\x37\x00\x00\x00";
-    for (body, succeeds) in [(gzip.as_slice(), true), (b"not gzip".as_slice(), false)] {
+    for (body, succeeds) in [(GZIP_DOCUMENT, true), (b"not gzip".as_slice(), false)] {
         let mut wire = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
         wire.extend_from_slice(body);
         let wire_len = wire.len();
@@ -1844,6 +1844,60 @@ fn a_cookie_vary_miss_replaces_an_h1_document_with_a_reusable_h2_document() {
     browser.close_and_expect_shutdown();
     drop(service);
     relay.stop_and_join();
+}
+
+#[test]
+fn an_encoded_h2_document_keeps_its_verified_chain_after_restart() {
+    let mut block = vec![0x88];
+    for (index, value) in [(24u8, "max-age=3600"), (26, "gzip"), (31, "text/html")] {
+        block.extend_from_slice(&[0x0f, index - 15, value.len() as u8]);
+        block.extend_from_slice(value.as_bytes());
+    }
+    let mut frames = vec![0, 0, block.len() as u8, 1, 4, 0, 0, 0, 1];
+    frames.extend(block);
+    frames.extend_from_slice(&[0, 0, GZIP_DOCUMENT.len() as u8, 0, 1, 0, 0, 0, 1]);
+    frames.extend_from_slice(GZIP_DOCUMENT);
+    for process in [false, true] {
+        let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("h2-disk-profile-{}-{process}", std::process::id()));
+        std::fs::create_dir(&profile).unwrap();
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames.clone()));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        for (hit, ct) in [(false, "not-compliant"), (true, "unknown")] {
+            let address = SocketAddr::from(([127, 0, 0, 1], 0));
+            let service = if process {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+                command.arg("--network-role").arg(relay.address().to_string());
+                let storage = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+                NavigationService::start_with_profile_and_network_role(address, storage, NetworkRole::spawn(command).unwrap())
+            } else {
+                NavigationService::start_with_profile(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, profile.clone())
+            }.unwrap();
+            let address = service.endpoint().local_addr();
+            let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+            page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+            assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+            page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/cached"}}"#);
+            let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+            let response = messages.iter().find(|message| message.contains("Network.responseReceived")).unwrap();
+            assert!(response.contains(r#""protocol":"h2""#));
+            assert!(response.contains(r#""securityState":"secure""#));
+            assert!(response.contains(&format!(r#""fromDiskCache":{hit}"#)));
+            assert!(response.contains(&format!(r#""certificateTransparencyCompliance":"{ct}""#)));
+            let document = completion(&service).outcome.unwrap();
+            assert_eq!(document.body, b"<!doctype html><title>decoded</title><p>body marker</p>");
+            page.send_text(br#"{"id":3,"method":"Network.getCertificate","params":{"origin":"https://verified.https.test"}}"#);
+            assert!(page.read_text().contains(&base64(include_bytes!("../data/leaf.der"))));
+            let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+            browser.send_text(br#"{"id":4,"method":"Browser.close"}"#);
+            assert_eq!(browser.read_text(), r#"{"id":4,"result":{}}"#);
+            service.wait_for_shutdown().unwrap();
+        }
+        assert_eq!(*relay.observations().h2.request_streams.lock().unwrap(), [1]);
+        relay.stop_and_join();
+        std::fs::remove_dir_all(profile).unwrap();
+    }
 }
 
 #[test]

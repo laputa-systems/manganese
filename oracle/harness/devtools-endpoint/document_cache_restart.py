@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 import gzip
 from pathlib import Path
@@ -15,35 +15,12 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic, sleep
-from types import FrameType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 import appliance
 from cdp import Cdp
 from contract import fixture
-
-_INTERRUPT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
-
-
-class Interrupted(BaseException):
-    def __init__(self, signum: int) -> None:
-        self.signum = signum
-
-
-def run_interruptible(run: Callable[[], None]) -> None:
-    def interrupt(signum: int, _frame: FrameType | None) -> None:
-        for sig in _INTERRUPT_SIGNALS:
-            signal.signal(sig, signal.SIG_IGN)
-        raise Interrupted(signum)
-
-    for sig in _INTERRUPT_SIGNALS:
-        signal.signal(sig, interrupt)
-    try:
-        run()
-    except Interrupted as error:
-        print('Interrupted. Run again with a fresh scratch directory.', file=sys.stderr)
-        signal.signal(error.signum, signal.SIG_DFL)
-        os.kill(os.getpid(), error.signum)
+from witness_signals import run_interruptible
 
 
 @contextmanager

@@ -3,7 +3,6 @@
 import argparse
 import base64
 import json
-import os
 from pathlib import Path
 import sys
 from time import monotonic, sleep
@@ -13,10 +12,11 @@ sys.path.insert(0, str(ROOT / 'oracle/launch'))
 sys.path.insert(0, str(ROOT / 'oracle/harness/https'))
 import fixture
 import launch
+from witness_signals import run_interruptible
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Ctrl-C removes the disposable session and exits by SIGINT.')
     parser.add_argument('browser_root', type=Path, help='verified extracted Hydrogen browser root')
     parser.add_argument('--candidate', type=Path, help='document-service executable for one session')
     parser.add_argument('--candidate-first', action='store_true', help='use the candidate as the writer')
@@ -35,9 +35,11 @@ def main():
     (files / 'key.pem').write_bytes(case['key'].path.read_bytes())
     (files / 'root.der').write_bytes(base64.b64decode(policy['CACertificates'][0]))
     launch.ensure_probe_image()
-    session = launch.Session(run_dir, browser_root, f'manganese-cache-tls-{os.getpid()}')
+    name = f'manganese-cache-tls-{run_dir.name}'
+    session = None
     browser = None
     try:
+        session = launch.Session(run_dir, browser_root, name)
         encoded = base64.b64encode(json.dumps(policy).encode()).decode('ascii')
         session.root(f'mkdir -p {fixture.POLICY_DIR} && echo {encoded} | base64 -d > {fixture.POLICY_DIR}/{fixture.POLICY_FILE} && chmod 644 {fixture.POLICY_DIR}/{fixture.POLICY_FILE}')
         mounts = {ROOT / 'oracle/harness/http-cache-tls': '/witness:ro', files: '/fixture'}
@@ -94,8 +96,11 @@ def main():
         if browser is not None and browser.poll() is None:
             browser.kill()
             browser.wait()
-        session.close()
+        if session is not None:
+            session.close()
+        else:
+            launch.run(['docker', 'rm', '-f', name])
 
 
 if __name__ == '__main__':
-    main()
+    run_interruptible(main)

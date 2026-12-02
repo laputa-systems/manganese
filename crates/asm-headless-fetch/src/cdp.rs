@@ -78,7 +78,7 @@ impl ResponseHead {
     }
 }
 
-fn tls_security_names(version: u16, suite: u16) -> Option<(&'static str, &'static str, &'static str)> {
+pub(crate) fn tls_security_names(version: u16, suite: u16) -> Option<(&'static str, &'static str, &'static str)> {
     let (protocol, cipher, exchange) = match (version, suite) {
         (0x0304, 0x1301) => ("TLS 1.3", "AES_128_GCM", ""),
         (0x0304, 0x1302) => ("TLS 1.3", "AES_256_GCM", ""),
@@ -216,7 +216,7 @@ impl Cdp {
             ..Self::with_transport_head(transport_head) }
     }
 
-    pub(crate) fn decoding_mode(&self, mode: BodyMode) -> BodyMode {
+    fn decoding_mode(&self, mode: BodyMode) -> BodyMode {
         if self.transport_download.as_ref().is_some_and(|download| download.active.get()) { BodyMode::Raw } else { mode }
     }
 
@@ -527,6 +527,10 @@ impl Cdp {
                 security_fields.push(format!("\"certificateTransparencyCompliance\":{}", string(value)));
             }
             let security = if security_fields.is_empty() { String::new() } else { format!(",\"securityDetails\":{{{}}}", security_fields.join(",")) };
+            let security_state = if self.tls_parameters.get().is_some() && self.verified_chain.borrow().as_ref().is_some_and(|chain| !chain.is_empty()) {
+                ",\"securityState\":\"secure\""
+            } else { "" };
+            let transfer = if from_disk_cache { ",\"encodedDataLength\":0" } else { "" };
             if status == 200 && !from_disk_cache {
                 let info = crate::document_cache::ResponseInfo {
                     protocol: protocol.to_owned(), status_text: status_text.to_owned(), mime_type: mime_type.to_owned(),
@@ -537,7 +541,7 @@ impl Cdp {
             } else {
                 navigation.flight.unavailable();
             }
-            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{security}}}", string(&request.url), string(status_text), header_object(headers, b"set-cookie"), string(mime_type), string(protocol));
+            let response = format!("{{\"url\":{},\"status\":{status},\"statusText\":{},\"headers\":{},\"mimeType\":{},\"protocol\":{},\"fromDiskCache\":{from_disk_cache}{transfer}{security_state}{security}}}", string(&request.url), string(status_text), header_object(headers, b"set-cookie"), string(mime_type), string(protocol));
             if let Some(location) = location { redirect = Some((location, response)); }
             else if status != 304 { (navigation.publish)(&format!("{{\"method\":\"Network.responseReceived\",\"params\":{{\"requestId\":{},\"loaderId\":{},\"frameId\":{},\"timestamp\":{timestamp},\"type\":\"Document\",\"response\":{response},\"hasExtraInfo\":false}}}}", string(&navigation.loader_id), string(&navigation.loader_id), string(&navigation.frame_id))); }
         }

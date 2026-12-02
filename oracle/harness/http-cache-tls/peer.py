@@ -17,7 +17,7 @@ EVIDENCE = Path('/fixture')
 
 
 class Peer(socketserver.BaseRequestHandler):
-    def exact(self, length):
+    def exact(self, length: int) -> bytes:
         result = b''
         while len(result) < length:
             part = self.request.recv(length - len(result))
@@ -26,7 +26,7 @@ class Peer(socketserver.BaseRequestHandler):
             result += part
         return result
 
-    def handle(self):
+    def handle(self) -> None:
         version, count = self.exact(2)
         methods = self.exact(count)
         if version != 5 or 0 not in methods:
@@ -43,7 +43,10 @@ class Peer(socketserver.BaseRequestHandler):
         with (EVIDENCE / 'connections.jsonl').open('a') as log:
             log.write(json.dumps({'host': host, 'port': port}) + '\n')
         self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
-        with self.server.context.wrap_socket(self.request, server_side=True) as stream:
+        server = self.server
+        if not isinstance(server, Server):
+            raise TypeError('the TLS peer requires a server with a certificate context')
+        with server.context.wrap_socket(self.request, server_side=True) as stream:
             request = b''
             while b'\r\n\r\n' not in request:
                 part = stream.recv(4096)
@@ -62,9 +65,10 @@ class Peer(socketserver.BaseRequestHandler):
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+    context: ssl.SSLContext
 
 
-def serve():
+def serve() -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain('/fixture/chain.pem', '/fixture/key.pem')
     context.set_alpn_protocols(['http/1.1'])
@@ -74,7 +78,7 @@ def serve():
         server.serve_forever()
 
 
-def observe(block_favicon=True):
+def observe(*, block_favicon: bool = True) -> None:
     client = Cdp.connect_when_ready()
     try:
         page = client.page()
@@ -95,7 +99,7 @@ def observe(block_favicon=True):
         client.close()
 
 
-def candidate():
+def candidate() -> None:
     with subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=subprocess.DEVNULL,
                           user=1000, group=27, extra_groups=[]) as service:
         try:

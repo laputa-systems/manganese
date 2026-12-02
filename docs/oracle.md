@@ -373,8 +373,25 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
 ```
 
 The restart witness launches Hydrogen with `--no-sandbox` on the native host. The production
-guest and profile recovery under abrupt shutdown still need coverage. HTTPS entries,
-legacy MD5 Vary metadata, stacked content codings and sparse entries still need persistence support.
+guest and profile recovery under abrupt shutdown still need coverage. Legacy MD5 Vary
+metadata, stacked content codings and sparse entries still need persistence support.
+
+The HTTPS restart witness runs the pinned browser with a private trust root in a disposable
+container. Both writer orders reuse the same profile and cache. The first load verifies the
+certificate over SOCKS. The next load reads from disk with zero transfer bytes and no new
+SOCKS connection or GET. Both browsers preserve the body, HTTP/1.1, the TLS version and cipher,
+and the exact verified certificate chain. Certificate transparency is `unknown` after restart.
+The candidate's gzip HTTP/2 restart test checks both transports, with the same certificate and
+only one origin stream. The HTTPS disk reader supports complete responses with a zero certificate
+status and TLS 1.2 or 1.3. Full certificate-detail event parity and mixed HTTP/2 handoff remain open.
+[Chromium response metadata](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_response_info.cc)
+
+```sh
+python3 -B oracle/harness/http-cache-tls/witness.py "$BROWSER_ROOT" --candidate "$DOCUMENT_SERVICE"
+python3 -B oracle/harness/http-cache-tls/witness.py "$BROWSER_ROOT" --candidate "$DOCUMENT_SERVICE" --candidate-first
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test cdp_delivery an_encoded_h2_document_keeps_its_verified_chain_after_restart
+```
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
