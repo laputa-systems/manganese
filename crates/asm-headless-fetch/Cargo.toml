@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 percent-encoding = "2.3.2"
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs", "thread", "time"] }
 http-cache = { path = "../http-cache" }
 fetch = { path = "../fetch" }
 net-policy = { path = "../net-policy" }
@@ -21,6 +21,7 @@ serde_json_lenient = "=0.2.4"
 serde = { version = "=1.0.229", features = ["derive"] }
 services = { path = "../services" }
 devtools-endpoint = { path = "../devtools-endpoint" }
+diagnostics = { path = "../diagnostics" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }
 http = "1.5.0"

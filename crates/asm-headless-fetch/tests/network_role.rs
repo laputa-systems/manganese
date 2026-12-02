@@ -165,7 +165,10 @@ fn closing_a_cdp_target_cancels_the_childs_document_and_reuses_the_role() {
         closing: Closing::CloseNotify,
     });
     let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
-    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), spawn(relay.address())).unwrap();
+    let role = spawn(relay.address());
+    let worker_pid = role.pid();
+    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), role).unwrap();
+    let trace = service.enable_network_diagnostics().unwrap();
     let endpoint = format!("http://{}", service.endpoint().local_addr());
     let probe = held_target(&endpoint, "https://verified.https.test/stalled");
     assert!(wait_signal(seen));
@@ -174,6 +177,26 @@ fn closing_a_cdp_target_cancels_the_childs_document_and_reuses_the_role() {
     check_navigation(&endpoint, "https://verified.https.test/after-close", "http/1.1");
     drop(service);
     relay.stop_and_join();
+
+    let batch = trace.take();
+    assert_eq!(batch.dropped, 0);
+    let browser_pid = std::process::id();
+    assert_request_trace(&batch.records, 1, &[(browser_pid, "browser.request_submitted"),
+        (worker_pid, "network.request_started"), (browser_pid, "browser.cancel_requested"),
+        (worker_pid, "network.request_cancelled"), (browser_pid, "browser.request_ended")]);
+    assert_request_trace(&batch.records, 2, &[(browser_pid, "browser.request_submitted"),
+        (worker_pid, "network.request_started"), (worker_pid, "network.response_head"),
+        (browser_pid, "browser.response_head"), (worker_pid, "network.request_finished"),
+        (browser_pid, "browser.request_ended")]);
+}
+
+fn assert_request_trace(records: &[diagnostics::Record], id: u64, expected: &[(u32, &str)]) {
+    let field = diagnostics::OwnedField { name: "request".into(), value: diagnostics::OwnedValue::Unsigned(id) };
+    let matches: Vec<_> = records.iter().filter(|record| record.fields.as_slice() == std::slice::from_ref(&field)).collect();
+    assert_eq!(matches.iter().map(|record| (record.context.process, record.name.as_str())).collect::<Vec<_>>(), expected);
+    let submitted = matches.first().unwrap().context.time_ns;
+    let ended = matches.last().unwrap().context.time_ns;
+    assert!(matches.iter().all(|record| record.context.thread > 0 && (submitted..=ended).contains(&record.context.time_ns)));
 }
 
 #[test]

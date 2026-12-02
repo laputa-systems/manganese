@@ -17,6 +17,7 @@ use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog,
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use crate::resource_fetch::{HeadAction, HeadDecision};
+use crate::network_trace::{Stamp, WorkerPhase};
 
 pub(crate) const BODY_FRAME: usize = 64 * 1024;
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -24,7 +25,7 @@ pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClientMessage {
-    Fetch { id: u64, url: String, parameters: RequestParameters },
+    Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
     DownloadCredit { id: u64 },
@@ -35,6 +36,7 @@ pub(crate) enum ServerMessage {
     Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
     DownloadData { id: u64, bytes: Vec<u8> },
+    Trace { id: u64, phase: WorkerPhase, stamp: Stamp },
     Finished { id: u64, encoded_length: usize },
     Failed { id: u64, code: i32 },
     Cancelled { id: u64 },
@@ -169,7 +171,7 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Head { id, .. } | Self::Data { id, .. } | Self::DownloadData { id, .. } | Self::Finished { id, .. }
+            Self::Head { id, .. } | Self::Data { id, .. } | Self::DownloadData { id, .. } | Self::Trace { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
         }
     }
@@ -286,7 +288,7 @@ impl NetworkRole {
         self.sequence = self.sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
         let id = self.sequence;
         let mut pending = PendingRequest { socket: &self.socket, completed: false };
-        self.socket.send(&ClientMessage::Fetch { id, url: url.to_owned(), parameters: RequestParameters::Raw }).await?;
+        self.socket.send(&ClientMessage::Fetch { id, url: url.to_owned(), parameters: RequestParameters::Raw, trace: false }).await?;
         let mut cancelled = false;
         let mut response = InboundResponse::default();
         let result = loop {
@@ -445,10 +447,11 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     }
                 }
             }
-            Some(ClientMessage::Fetch { id, url, parameters }) if id > last => {
+            Some(ClientMessage::Fetch { id, url, parameters, trace }) if id > last => {
                 last = id;
                 if active.len() == MAX_ACTIVE_REQUESTS {
-                    socket.send(&ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
+                    let peer = ExchangePeer { socket, id, trace };
+                    peer.finish(ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
                 } else {
                     let (cancel, cancelled) = smol::channel::bounded(1);
                     let (decision, answer) = if parameters.waits_for_head_decision() {
@@ -463,7 +466,8 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let socket = Rc::clone(socket);
                     let transport = Rc::clone(&transport);
                     let task = executor.spawn(async move {
-                        let result = run_request(&socket, id, &url, parameters, &transport, &cancelled, answer, downloads).await;
+                        let peer = ExchangePeer { socket: &socket, id, trace };
+                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads).await;
                         let _ = completed.try_send(id);
                         result
                     });
@@ -475,25 +479,58 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     }
 }
 
-async fn run_request(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, transport: &ChildTransport,
+struct ExchangePeer<'a> {
+    socket: &'a Socket,
+    id: u64,
+    trace: bool,
+}
+
+impl ExchangePeer<'_> {
+    async fn mark(&self, phase: WorkerPhase) -> io::Result<()> {
+        if self.trace && let Some(stamp) = Stamp::now() {
+            self.socket.send(&ServerMessage::Trace { id: self.id, phase, stamp }).await?;
+        }
+        Ok(())
+    }
+
+    async fn head(&self, response: TransportHead) -> io::Result<()> {
+        self.mark(WorkerPhase::ResponseHead).await?;
+        self.socket.send(&ServerMessage::Head { id: self.id, response }).await
+    }
+
+    async fn finish(&self, message: ServerMessage) -> io::Result<()> {
+        let phase = match message {
+            ServerMessage::Finished { .. } => WorkerPhase::Finished,
+            ServerMessage::Failed { .. } => WorkerPhase::Failed,
+            ServerMessage::Cancelled { .. } => WorkerPhase::Cancelled,
+            _ => unreachable!("only a terminal response ends the exchange"),
+        };
+        self.mark(phase).await?;
+        self.socket.send(&message).await
+    }
+}
+
+async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
     downloads: Option<smol::channel::Receiver<()>>) -> io::Result<()> {
-    let result = match execute(socket, id, url, parameters, transport, cancelled, answer, downloads).await? {
+    let id = peer.id;
+    peer.mark(WorkerPhase::Started).await?;
+    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads).await? {
         Some(response) => response,
-        None => return socket.send(&ServerMessage::Cancelled { id }).await,
+        None => return peer.finish(ServerMessage::Cancelled { id }).await,
     };
     let ProcessResponse { response, encoded_length } = match result {
         Ok(response) if response.response.body.len() <= MAX_DOCUMENT_BYTES => response,
         Err(error) => {
-            return socket.send(&ServerMessage::Failed { id, code: error.net_error().unwrap_or(crate::cdp::ERR_FAILED) }).await;
+            return peer.finish(ServerMessage::Failed { id, code: error.net_error().unwrap_or(crate::cdp::ERR_FAILED) }).await;
         }
-        Ok(_) => return socket.send(&ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await,
+        Ok(_) => return peer.finish(ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await,
     };
     for bytes in response.body.chunks(BODY_FRAME) {
-        if cancelled.try_recv().is_ok() { return socket.send(&ServerMessage::Cancelled { id }).await; }
-        socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?;
+        if cancelled.try_recv().is_ok() { return peer.finish(ServerMessage::Cancelled { id }).await; }
+        peer.socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?;
     }
-    socket.send(&ServerMessage::Finished { id, encoded_length }).await
+    peer.finish(ServerMessage::Finished { id, encoded_length }).await
 }
 
 enum Exchange {
@@ -503,7 +540,7 @@ enum Exchange {
     Finished(Result<ProcessResponse, FetchError>),
 }
 
-async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, transport: &ChildTransport,
+async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
     downloads: Option<smol::channel::Receiver<()>>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
@@ -526,13 +563,13 @@ async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParamet
         match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
             Exchange::Cancelled => return Ok(None),
             Exchange::Head(response) => {
-                socket.send(&ServerMessage::Head { id, response }).await?;
+                peer.head(response).await?;
                 reported = true;
             }
             Exchange::DownloadData(chunk) => {
                 let credits = downloads.as_ref().expect("a streaming document receives download credits");
                 for bytes in chunk.bytes.chunks(BODY_FRAME) {
-                    socket.send(&ServerMessage::DownloadData { id, bytes: bytes.to_vec() }).await?;
+                    peer.socket.send(&ServerMessage::DownloadData { id: peer.id, bytes: bytes.to_vec() }).await?;
                     let granted = smol::future::or(async { let _ = cancelled.recv().await; false },
                         async { credits.recv().await.is_ok() }).await;
                     if !granted { return Ok(None); }
@@ -541,7 +578,7 @@ async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParamet
             }
             Exchange::Finished(result) => {
                 if !reported && let Ok(response) = heads.try_recv() {
-                    socket.send(&ServerMessage::Head { id, response }).await?;
+                    peer.head(response).await?;
                 } else if !reported && result.is_ok() {
                     return Err(protocol("the network transport finished without a response head"));
                 }

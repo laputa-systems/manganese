@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -263,6 +263,7 @@ pub struct NavigationService {
     endpoint: Endpoint,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     resources: Sender<ResourceJob>,
+    network_diagnostics: Option<Arc<OnceLock<diagnostics::Collector>>>,
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
@@ -337,6 +338,8 @@ impl NavigationService {
     }
 
     fn start_for_profile(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
+        let network_diagnostics = matches!(transport, TransportConfig::Process(_)).then(|| Arc::new(OnceLock::new()));
+        let diagnostics = network_diagnostics.clone();
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
         let clears = endpoint.register_cache_owner()?;
         let completed = Arc::new(Mutex::new(HashMap::new()));
@@ -396,7 +399,8 @@ impl NavigationService {
                 TransportConfig::Local { relay, counter, tls } => (Transport::Local(LocalTransport {
                     relay, counter, tls: tls(), sessions: crate::https::DocumentSessions::new(&executor) }), None),
                 TransportConfig::Process(role) => {
-                    let (process, worker) = ProcessDocuments::start(&executor, role);
+                    let trace = diagnostics.expect("the process transport has a diagnostics handle");
+                    let (process, worker) = ProcessDocuments::start(&executor, role, trace);
                     (Transport::Process(process), Some(worker))
                 }
             };
@@ -429,7 +433,13 @@ impl NavigationService {
             let _ = worker.join();
             return Err(error);
         }
-        Ok(Self { endpoint, completed, resources, stop: Some(stop), worker: Some(worker) })
+        Ok(Self { endpoint, completed, resources, network_diagnostics, stop: Some(stop), worker: Some(worker) })
+    }
+
+    /// Collects future requests in a bounded local trace shared by the browser and network processes.
+    /// Each call returns the same collector. An in-process service has no network child to trace.
+    pub fn enable_network_diagnostics(&self) -> Option<diagnostics::Collector> {
+        self.network_diagnostics.as_ref().map(|trace| trace.get_or_init(|| diagnostics::Collector::new(4096, 256)).clone())
     }
 
     /// Returns the endpoint serving HTTP discovery and WebSocket sessions.

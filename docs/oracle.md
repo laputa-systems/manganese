@@ -678,6 +678,22 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   --test browser_session process_backed -- --test-threads=1
 ```
 
+### Network diagnostics
+
+`MANGANESE_NETWORK_TRACE=1 make https-document-service` runs the frozen
+navigation comparison and saves the candidate's trace in `network-trace/events.json`
+under the run directory. The collector accepts up to 4,096 records of at most
+256 payload bytes and counts rejected records. Each record includes the process
+and thread IDs, a request ID scoped to the control connection, and a timestamp
+from Linux `CLOCK_MONOTONIC`. The browser and its child share that clock. The
+diagnostic channel carries request milestones without URL, header or body data.
+
+The launcher emits Chrome JSON instant events in timestamp order on stdout after
+shutdown. The comparison checks both process IDs, event order, stable request
+identity and the payload shape. A separate integration test correlates canceled
+and completed requests with the actual relay and browser outcomes. Renderer and
+GPU instrumentation remains open. [Chrome JSON trace format](https://perfetto.dev/docs/getting-started/other-formats#chrome-json-format)
+
 ### Symmetric Web Crypto
 
 The backend uses the pinned Graviola provider for SHA-2, HMAC and AES-GCM. It routes

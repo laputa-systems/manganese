@@ -185,6 +185,7 @@ version = "0.1.0"
 dependencies = [
  "cookies",
  "devtools-endpoint",
+ "diagnostics",
  "fetch",
  "futures-io",
  "h12tiny-core",

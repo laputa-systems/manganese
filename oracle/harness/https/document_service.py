@@ -1,5 +1,6 @@
 """Compare the live document service with the frozen browser using the same CDP client, SOCKS relay and TLS origins."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,9 @@ def observe_service(config: str) -> None:
     sys.path.insert(0, '/launch')
     from probe import readiness, shutdown
 
-    with subprocess.Popen(['/document-service', '/fixture/root.der']) as service:
+    trace_path = Path('/network-trace/events.json') if os.environ.get('MANGANESE_NETWORK_TRACE') == '1' else None
+    output = trace_path.open('xb') if trace_path else nullcontext(None)
+    with output as trace, subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=trace) as service:
         try:
             ready = readiness()
             if not ready['ok']:
@@ -35,10 +38,31 @@ def observe_service(config: str) -> None:
                 raise RuntimeError('document service failed during shutdown')
             if child.exists():
                 raise RuntimeError('the network process survived document service shutdown')
+            if trace_path:
+                verify_trace(trace_path, service.pid, int(children[0]))
         finally:
             if service.poll() is None:
                 service.kill()
                 service.wait()
+
+
+def verify_trace(path: Path, browser: int, worker: int) -> None:
+    events = json.loads(path.read_bytes())
+    if not 0 < len(events) <= 4096 or {event['pid'] for event in events} != {browser, worker}:
+        raise ValueError('expected a bounded trace from the browser and its network child')
+    requests: dict[int, set[str]] = {}
+    previous = 0
+    for event in events:
+        role = 'browser.' if event['pid'] == browser else 'network.'
+        if (event['cat'], event['ph'], event['s']) != ('manganese.network', 'I', 't') or not event['name'].startswith(role):
+            raise ValueError(f'invalid network trace event: {event}')
+        if event['tid'] <= 0 or event['ts'] < previous or list(event['args']) != ['request']:
+            raise ValueError(f'invalid network trace context: {event}')
+        previous = event['ts']
+        requests.setdefault(event['args']['request'], set()).add(event['name'])
+    if not any({'browser.request_submitted', 'network.request_started', 'network.response_head',
+                'network.request_finished', 'browser.request_ended'} <= names for names in requests.values()):
+        raise ValueError('the trace has no complete request shared by both processes')
 
 
 def document(raw, case):
@@ -147,10 +171,16 @@ def main() -> None:
                          capture_request_cookies=cookies, capture_response_body=bodies)
     files = result['run_dir'] / 'fixture'
     (files / 'root.der').write_bytes(trust[0].der)
+    trace_args = []
+    if os.environ.get('MANGANESE_NETWORK_TRACE') == '1':
+        trace_dir = result['run_dir'] / 'network-trace'
+        trace_dir.mkdir()
+        trace_args = ['-e', 'MANGANESE_NETWORK_TRACE=1', '-v', f'{trace_dir}:/network-trace']
     candidate = subprocess.run([
         'docker', 'run', '--rm', '--network', 'none',
         '-v', f'{binary}:/document-service:ro', '-v', f'{files}:/fixture:ro',
         '-v', f'{root / "oracle/launch"}:/launch:ro', '-v', f'{Path(__file__).resolve().parent}:/https:ro',
+        *trace_args,
         launch.PROBE_IMAGE, 'python3', '-B', '/https/document_service.py', '--observe', json.dumps(result['config']),
     ], stdout=subprocess.PIPE, text=True)
     if candidate.returncode:

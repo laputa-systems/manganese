@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
+use diagnostics::Collector;
 use smol::channel::{Receiver, Sender};
 
 use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkHead, NetworkRole,
     ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
 use crate::resource_fetch::HeadAction;
+use crate::network_trace::browser_mark;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
 
@@ -23,13 +26,14 @@ struct Request {
     result: Sender<Result<ProcessResponse, RequestError>>,
 }
 
-struct ActiveRequest {
+struct ActiveRequest<'a> {
     notices: Sender<Notice>,
     result: Sender<Result<ProcessResponse, RequestError>>,
     response: InboundResponse,
     cancelled: bool,
     waits_for_decision: bool,
     download: DownloadState,
+    trace: Option<&'a Collector>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -51,10 +55,11 @@ enum Control {
 }
 
 impl ProcessDocuments {
-    pub(crate) fn start(executor: &smol::LocalExecutor<'_>, role: NetworkRole) -> (Self, smol::Task<io::Result<()>>) {
+    pub(crate) fn start(executor: &smol::LocalExecutor<'_>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>)
+        -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { requests: send, controls }, executor.spawn(serve(requests, receive, role)))
+        (Self { requests: send, controls }, executor.spawn(serve(requests, receive, role, diagnostics)))
     }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
@@ -98,13 +103,14 @@ impl ProcessDocuments {
     pub(crate) fn close(&self) { self.requests.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: NetworkRole) -> io::Result<()> {
+async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
+    let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
     let result = {
         let executor = smol::LocalExecutor::new();
         let (send, replies) = smol::channel::bounded(1);
         let read = executor.spawn(socket.forward(send));
-        let result = executor.run(dispatch(&socket, requests, controls, replies, sequence)).await;
+        let result = executor.run(dispatch(&socket, requests, controls, replies, sequence, pid, &diagnostics)).await;
         drop(read);
         result
     };
@@ -123,8 +129,8 @@ enum Event {
 }
 
 async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
-    mut sequence: u64) -> io::Result<()> {
-    let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
+    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>) -> io::Result<()> {
+    let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     loop {
         let queued = async {
             if active.len() < MAX_ACTIVE_REQUESTS { Event::Requested(requests.recv().await) }
@@ -152,13 +158,17 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
                 let download = if parameters.can_stream_download() { DownloadState::Available } else { DownloadState::Unsupported };
-                socket.send(&ClientMessage::Fetch { id: sequence, url, parameters }).await?;
-                active.insert(sequence, ActiveRequest { notices, result, response: InboundResponse::default(), cancelled: false, waits_for_decision, download });
+                let trace = diagnostics.get();
+                if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
+                socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
+                active.insert(sequence, ActiveRequest { notices, result, response: InboundResponse::default(), cancelled: false,
+                    waits_for_decision, download, trace });
             }
             Event::Cancel(id) => {
                 let request = active.get_mut(&id).expect("only active requests can be cancelled");
                 request.cancelled = true;
                 request.response = InboundResponse::default();
+                request.mark(id, "browser.cancel_requested");
                 socket.send(&ClientMessage::Cancel { id }).await?;
             }
             Event::Control(Control::Decide { id, action }) => {
@@ -178,8 +188,14 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 let message = reply?.ok_or_else(service_closed)?;
                 let id = message.id();
                 let request = active.get_mut(&id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wrong network request ID"))?;
+                if let ServerMessage::Trace { phase, stamp, .. } = message {
+                    let collector = request.trace.ok_or_else(|| protocol("unsolicited network trace"))?;
+                    stamp.record(collector, pid, id, phase.name());
+                    continue;
+                }
                 if request.cancelled {
                     if matches!(message, ServerMessage::Finished { .. } | ServerMessage::Failed { .. } | ServerMessage::Cancelled { .. }) {
+                        request.mark(id, "browser.request_ended");
                         active.remove(&id);
                     }
                     continue;
@@ -202,6 +218,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                             if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
                             request.download = DownloadState::Streaming;
                         }
+                        request.mark(id, "browser.response_head");
                         request.notify(Notice::Head { response, decision_id: request.waits_for_decision.then_some(id) })?;
                     }
                     Progress::Body => (),
@@ -210,6 +227,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                     }
                     Progress::Complete(result) => {
                         let request = active.remove(&id).expect("the completed request was active");
+                        request.mark(id, "browser.request_ended");
                         let _ = request.result.try_send(result);
                     }
                 }
@@ -218,7 +236,11 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
     }
 }
 
-impl ActiveRequest {
+impl ActiveRequest<'_> {
+    fn mark(&self, id: u64, name: &str) {
+        if let Some(collector) = self.trace { browser_mark(collector, id, name); }
+    }
+
     fn notify(&self, notice: Notice) -> io::Result<()> {
         if matches!(self.notices.try_send(notice), Err(smol::channel::TrySendError::Full(_))) {
             return Err(protocol("the request notice queue is full"));
