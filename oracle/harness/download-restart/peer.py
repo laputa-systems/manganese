@@ -16,6 +16,8 @@ DOWNLOADS = Path('/downloads')
 DOWNLOAD_PATH = '/home/browser/Downloads'
 ENDPOINT = 'http://127.0.0.1:9221'
 VALIDATOR = 'strong'
+HOLD_PREFIX = True
+RESTART_LOCATION: bytes | None = None
 BODY = bytes(range(251)) * 4096
 PREFIX = 131072
 
@@ -51,11 +53,16 @@ class Peer(socketserver.BaseRequestHandler):
             if not part:
                 raise ConnectionError('request ended')
             request += part
-        if not request.startswith(b'GET /attachment HTTP/1.1\r\n'):
+        first_line, _, _ = request.partition(b'\r\n')
+        if first_line != b'GET /attachment HTTP/1.1' and (RESTART_LOCATION is None or first_line != b'GET /asset HTTP/1.1'):
             raise ValueError(f'unexpected request: {request!r}')
         with (FILES / 'requests.jsonl').open('a') as log:
             log.write(json.dumps(request.decode('latin-1')) + '\n')
+        if first_line == b'GET /attachment HTTP/1.1' and RESTART_LOCATION is not None:
+            self.request.sendall(b'HTTP/1.1 302 Found\r\nLocation: ' + RESTART_LOCATION + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+            return
         count = len((FILES / 'requests.jsonl').read_text().splitlines())
+        held = HOLD_PREFIX and count == 1
         headers = {key.lower(): value.strip() for key, value in
                    (line.split(b':', 1) for line in request.split(b'\r\n')[1:] if b':' in line)}
         match = re.fullmatch(rb'bytes=(\d+)-', headers.get(b'range', b''))
@@ -74,12 +81,12 @@ class Peer(socketserver.BaseRequestHandler):
                       if VALIDATOR == 'strong' else b'ETag: W/"download-restart"\r\n' if VALIDATOR == 'weak' else b'')
         with (FILES / 'served.jsonl').open('a') as log:
             log.write(json.dumps({'status': status.decode('ascii'), 'declared': len(payload),
-                                  'sent': min(PREFIX, len(payload)) if count == 1 else len(payload)}) + '\n')
+                                  'sent': min(PREFIX, len(payload)) if held else len(payload)}) + '\n')
         self.request.sendall(b'HTTP/1.1 ' + status + b'\r\nContent-Type: application/octet-stream\r\n'
                              b'Content-Disposition: attachment; filename=restart.bin\r\n'
                              b'Accept-Ranges: bytes\r\n' + validators
-                             + f'Content-Length: {len(payload)}\r\n'.encode() + content_range + b'Connection: close\r\n\r\n' + (payload[:PREFIX] if count == 1 else payload))
-        if count != 1:
+                             + f'Content-Length: {len(payload)}\r\n'.encode() + content_range + b'Connection: close\r\n\r\n' + (payload[:PREFIX] if held else payload))
+        if not held:
             return
         (FILES / 'prefix-sent').touch()
         deadline = monotonic() + 60

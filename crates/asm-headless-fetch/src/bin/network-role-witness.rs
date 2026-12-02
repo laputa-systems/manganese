@@ -18,7 +18,11 @@ fn main() -> io::Result<()> {
         "--browser-local" | "--browser-process" | "--download-profile-local" | "--download-profile-process" => {
             let directory = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile path"))?);
             let location = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache or download path"))?);
-            if args.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected browser argument")); }
+            let manual_resume = match args.next().as_deref() {
+                None => false,
+                Some("--manual-resume") if mode.starts_with("--download-profile-") && args.next().is_none() => true,
+                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected browser argument")),
+            };
             let endpoint = SocketAddr::from(([127, 0, 0, 1], 0));
             let local = || Arc::new(ConnectionCounter::default());
             let process = || -> io::Result<NetworkRole> {
@@ -39,6 +43,15 @@ fn main() -> io::Result<()> {
             }?;
             println!("http://{}", service.endpoint().local_addr());
             io::stdout().flush()?;
+            if manual_resume {
+                let mut guid = String::new();
+                io::stdin().read_line(&mut guid)?;
+                match smol::block_on(service.resume_download(guid.trim())) {
+                    Ok(()) => println!("resumed"),
+                    Err(error) => println!("resume rejected: {error}"),
+                }
+                io::stdout().flush()?;
+            }
             service.wait_for_shutdown()
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid witness invocation")),

@@ -188,6 +188,7 @@ dependencies = [
  "diagnostics",
  "fetch",
  "futures-io",
+ "graviola",
  "h12tiny-core",
  "h2-client",
  "http",

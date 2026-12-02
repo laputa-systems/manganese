@@ -1,10 +1,12 @@
 """Drive the candidate download worker through held-body shutdown and SIGKILL."""
 
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import select
 import signal
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -23,11 +25,12 @@ def latest(profile: Path, guid: str) -> dict:
     return download_records(log, guid)[-1]
 
 
-def observe(binary: str, mode: str, root: Path, abrupt: bool) -> str:
+def observe(binary: str, mode: str, root: Path, abrupt: bool, *, durable: bool = True, validator: str = 'strong') -> str:
     profile, downloads, files = (root / name for name in ('profile', 'downloads', 'fixture'))
     for directory in (profile, downloads, files):
         directory.mkdir(parents=True)
-    peer.FILES = files
+    peer.FILES, peer.VALIDATOR, peer.HOLD_PREFIX = files, validator, True
+    peer.RESTART_LOCATION = None
     with ExitStack() as cleanup:
         server = cleanup.enter_context(socketserver.ThreadingTCPServer(('127.0.0.1', 0), peer.Peer))
         server.daemon_threads = True
@@ -59,7 +62,7 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool) -> str:
                     if partial.read_bytes() != peer.BODY[:peer.PREFIX]:
                         raise ValueError('candidate did not stage the exact held prefix')
                     if abrupt:
-                        wait_for_checkpoint(profile, guid)
+                        wait_for_checkpoint(profile, guid, peer.PREFIX if durable else 0)
                         kill(process)
                     else:
                         client.send('Browser.close', timeout=10)
@@ -75,9 +78,10 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool) -> str:
             raise ValueError('candidate issued an extra request before restart')
         if abrupt:
             expected = {'key': f'21_download,{guid}', 'guid': guid, 'urls': ['http://forms.test/attachment'],
-                        'etag': '"download-restart"', 'last_modified': 'Sat, 01 Nov 2025 00:00:00 GMT',
+                        'etag': '"download-restart"' if validator == 'strong' else '',
+                        'last_modified': 'Sat, 01 Nov 2025 00:00:00 GMT' if validator == 'strong' else '',
                         'total_bytes': len(peer.BODY), 'current_path': f'{peer.DOWNLOAD_PATH}/{name}',
-                        'target_path': f'{peer.DOWNLOAD_PATH}/restart.bin', 'received_bytes': peer.PREFIX,
+                        'target_path': f'{peer.DOWNLOAD_PATH}/restart.bin', 'received_bytes': peer.PREFIX if durable else 0,
                         'hash_hex': '', 'state': 0, 'interrupt_reason': 0}
             if latest(profile, guid) != expected or partial.read_bytes() != peer.BODY[:peer.PREFIX]:
                 raise ValueError(f'checkpoint after SIGKILL differs: {latest(profile, guid)}')
@@ -105,7 +109,7 @@ def check_canceled_history(profile: Path, guid: str) -> None:
         raise ValueError(f'shutdown History differs: {stored}')
 
 
-def wait_for_checkpoint(profile: Path, guid: str) -> None:
+def wait_for_checkpoint(profile: Path, guid: str, offset: int) -> None:
     deadline = monotonic() + 25
     while monotonic() < deadline:
         try:
@@ -113,7 +117,7 @@ def wait_for_checkpoint(profile: Path, guid: str) -> None:
         except (OSError, StopIteration, IndexError, ValueError):
             sleep(0.05)
             continue
-        if record['received_bytes'] == peer.PREFIX:
+        if record['current_path'] and record['received_bytes'] == offset:
             return
         sleep(0.05)
     raise ValueError('candidate did not persist the held prefix')
@@ -125,11 +129,142 @@ def kill(process: subprocess.Popen) -> None:
     os.killpg(process.pid, signal.SIGKILL)
 
 
+def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: str) -> None:
+    profile, downloads, files = (root / name for name in ('profile', 'downloads', 'fixture'))
+    root.mkdir(parents=True)
+    shutil.copytree(source / 'profile', profile, symlinks=True)
+    shutil.copytree(source / 'downloads', downloads, symlinks=True)
+    files.mkdir()
+    partial, = downloads.glob('*.crdownload')
+    expected = peer.BODY
+    if case == 'short':
+        with partial.open('r+b') as file:
+            file.truncate(peer.PREFIX // 2)
+    elif case == 'extra':
+        with partial.open('ab') as file:
+            file.write(b'bytes beyond the checkpoint')
+    elif case == 'alter':
+        at = 12345
+        expected = expected[:at] + bytes([expected[at] ^ 1]) + expected[at + 1:]
+        partial.write_bytes(expected[:peer.PREFIX])
+    elif case == 'symlink':
+        outside = root / 'outside-share.bin'
+        partial.rename(outside)
+        partial.symlink_to(outside)
+    peer.FILES, peer.HOLD_PREFIX = files, False
+    peer.VALIDATOR = 'weak' if case in ('weak', 'validator-mismatch') else 'strong'
+    peer.RESTART_LOCATION = b'/asset' if case in ('redirect-range', 'redirect-full') else None
+    with ExitStack() as cleanup:
+        server = cleanup.enter_context(socketserver.ThreadingTCPServer(('127.0.0.1', 0), peer.Peer))
+        server.daemon_threads = True
+        worker = Thread(target=server.serve_forever)
+        worker.start()
+        cleanup.callback(worker.join)
+        cleanup.callback(server.shutdown)
+        relay = f'127.0.0.1:{server.server_address[1]}'
+        command = [binary, f'--download-profile-{mode}', relay, profile, downloads, '--manual-resume']
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              start_new_session=True, text=True) as process:
+            try:
+                client = peer.Cdp.connect_when_ready(witness_line(process))
+                try:
+                    client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': peer.DOWNLOAD_PATH, 'eventsEnabled': True})
+                    if (files / 'requests.jsonl').exists():
+                        raise ValueError('browser restart sent a request before explicit Resume')
+                    process.stdin.write(guid + '\n')
+                    process.stdin.flush()
+                    result = witness_line(process)
+                    if case == 'symlink':
+                        if not result.startswith('resume rejected: opening the partial download:'):
+                            raise ValueError(f'the browser accepted a symlink as a staged download: {result}')
+                    elif case in ('validator-mismatch', 'redirect-range'):
+                        if result != 'resume rejected: the resumed transfer did not publish a complete file':
+                            raise ValueError(f'the browser accepted the mismatched entity: {result}')
+                    elif result != 'resumed':
+                        raise ValueError(f'browser did not complete {case} Resume: {result}')
+                    client.send('Browser.getVersion')
+                    if any(str(event.get('method', '')).startswith('Browser.download') for event in client.events):
+                        raise ValueError('Resume issued unexpected DevTools download events')
+                    client.send('Browser.close', timeout=10)
+                    if process.wait(timeout=15) != 0:
+                        raise ValueError('the resumed browser failed to exit cleanly')
+                finally:
+                    client.close()
+            finally:
+                if process.poll() is None:
+                    kill(process)
+    log = files / 'requests.jsonl'
+    requests = [json.loads(line).lower() for line in log.read_text().splitlines()] if log.exists() else []
+    rows = history(profile)['downloads']
+    if case == 'symlink':
+        if requests or rows or outside.read_bytes() != peer.BODY[:peer.PREFIX] or not partial.is_symlink():
+            raise ValueError('rejecting the symlink changed the file or issued a request')
+        return
+    ranges = [] if case in ('early', 'weak', 'redirect-full') else ['range']
+    if case in ('early', 'weak', 'short'):
+        ranges.append('full')
+    if case == 'redirect-full':
+        if len(requests) != 2 or not requests[0].startswith('get /attachment ') or not requests[1].startswith('get /asset '):
+            raise ValueError(f'full Resume did not follow the saved URL redirect: {requests}')
+        ranges.extend(['full', 'full'])
+    if len(requests) != len(ranges):
+        raise ValueError(f'unexpected request sequence after Resume: {requests}')
+    for request, kind in zip(requests, ranges, strict=True):
+        if ('\r\naccept-encoding: identity\r\n' not in request
+            or ('\r\nrange:' in request) != (kind == 'range')
+            or ('\r\nif-range:' in request) != (kind == 'range')):
+            raise ValueError(f'incorrect Resume headers: {request}')
+        if kind == 'range' and (f'\r\nrange: bytes={peer.PREFIX}-\r\n' not in request
+                                or '\r\nif-range: "download-restart"\r\n' not in request):
+            raise ValueError(f'incorrect saved Resume offset or validator: {request}')
+    if case in ('validator-mismatch', 'redirect-range'):
+        if rows or list(downloads.iterdir()) != [partial] or partial.read_bytes() != expected[:peer.PREFIX]:
+            raise ValueError('a rejected range response changed the saved transfer')
+        return
+    published = downloads / 'restart.bin'
+    if list(downloads.iterdir()) != [published] or published.read_bytes() != expected:
+        raise ValueError(f'published Resume bytes or paths differ for {case}')
+    if len(rows) != 1 or (rows[0]['guid'], rows[0]['state'], rows[0]['interrupt_reason'], rows[0]['received_bytes'],
+                          rows[0]['total_bytes'], rows[0]['current_path'], rows[0]['target_path']) != (
+        guid, 1, 13 if case == 'short' else 50, len(expected), len(expected), f'{peer.DOWNLOAD_PATH}/restart.bin', f'{peer.DOWNLOAD_PATH}/restart.bin'
+    ):
+        raise ValueError(f'completed Resume History differs: {rows}')
+    urls = [item['url'] for item in history(profile)['downloads_url_chains']]
+    expected_urls = ['http://forms.test/attachment']
+    if case == 'redirect-full':
+        expected_urls.append('http://forms.test/asset')
+    if urls != expected_urls:
+        raise ValueError(f'completed Resume URL chain differs: {urls}')
+
+
+def witness_line(process: subprocess.Popen[str]) -> str:
+    if not select.select([process.stdout], [], [], 15)[0]:
+        raise ValueError('candidate did not report its result')
+    return process.stdout.readline().strip()
+
+
 def main() -> None:
-    binary, mode, directory = sys.argv[1:]
+    binary, mode, directory, *capture = sys.argv[1:]
     root = Path(directory)
+    if capture == ['--capture']:
+        guid = observe(binary, mode, root, True)
+        identity = {'guid': guid, 'record': latest(root / 'profile', guid)}
+        (root / 'identity.json').write_text(json.dumps(identity, indent=2) + '\n')
+        return
+    if capture:
+        source = Path(capture[0])
+        identity = json.loads((source / 'identity.json').read_text())
+        resume(binary, mode, source, root, identity['guid'], 'native')
+        return
     clean = observe(binary, mode, root / 'clean', False)
     abrupt = observe(binary, mode, root / 'abrupt', True)
+    early = observe(binary, mode, root / 'early', True, durable=False)
+    weak = observe(binary, mode, root / 'weak', True, validator='weak')
+    for case in ('exact', 'short', 'extra', 'alter', 'symlink', 'validator-mismatch', 'redirect-range'):
+        resume(binary, mode, root / 'abrupt', root / f'resume-{case}', abrupt, case)
+    resume(binary, mode, root / 'early', root / 'resume-early', early, 'early')
+    resume(binary, mode, root / 'early', root / 'resume-redirect-full', early, 'redirect-full')
+    resume(binary, mode, root / 'weak', root / 'resume-weak', weak, 'weak')
     print(clean)
     print(abrupt)
 

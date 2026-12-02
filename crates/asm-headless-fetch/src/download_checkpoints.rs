@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use profile_downloads::{Checkpoint, DownloadRecord, DownloadStore};
+use profile_downloads::{Checkpoint, DownloadRecord, DownloadStore, ReceiptContext};
 use smol::channel::{Receiver, Sender};
+
+use crate::DownloadResumeError;
 
 const PROGRESS_WRITE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -33,12 +35,48 @@ impl DownloadCheckpoints {
         (Rc::new(checkpoints), pending)
     }
 
-    pub(crate) fn start(&self, checkpoint: Checkpoint) -> io::Result<()> {
-        let guid = checkpoint.guid.clone();
-        let mut record = DownloadRecord::new(checkpoint).map_err(io::Error::other)?;
+    pub(crate) fn start(&self, checkpoint: Checkpoint, receipt: ReceiptContext) -> io::Result<()> {
+        let mut record = DownloadRecord::new_with_context(checkpoint, receipt).map_err(io::Error::other)?;
         self.store(&mut record)?;
-        self.active.borrow_mut().insert(guid, ActiveCheckpoint { record, staging: None, pending_bytes: None, generation: 0 });
+        self.track(record);
         Ok(())
+    }
+
+    pub(crate) fn track(&self, record: DownloadRecord) {
+        let guid = record.checkpoint.guid.clone();
+        self.active.borrow_mut().insert(guid, ActiveCheckpoint { record, staging: None, pending_bytes: None, generation: 0 });
+    }
+
+    pub(crate) fn retained(&self, guid: &str) -> Result<DownloadRecord, DownloadResumeError> {
+        if self.active.borrow().contains_key(guid) { return Err(DownloadResumeError::AlreadyActive); }
+        let mut store = self.store.borrow_mut();
+        if store.is_none() {
+            *store = DownloadStore::open_if_exists(&self.profile).map_err(|error| DownloadResumeError::Checkpoint(io::Error::other(error)))?;
+        }
+        let store = store.as_mut().ok_or(DownloadResumeError::NotFound)?;
+        store.get(guid).map_err(|error| DownloadResumeError::Checkpoint(io::Error::other(error)))?.ok_or(DownloadResumeError::NotFound)
+    }
+
+    pub(crate) fn release(&self, guid: &str) { self.active.borrow_mut().remove(guid); }
+
+    pub(crate) fn append_redirect(&self, guid: &str, url: &str) -> io::Result<()> {
+        let mut active = self.active.borrow_mut();
+        let download = active.get_mut(guid).expect("a tracked download owns its redirect chain");
+        download.record.checkpoint.url_chain.push(url.to_owned());
+        self.store(&mut download.record)
+    }
+
+    pub(crate) fn prepare_publication(&self, guid: &str, staging: PathBuf, bytes: u64, digest: [u8; 32]) -> io::Result<()> {
+        let bytes = i64::try_from(bytes).map_err(io::Error::other)?;
+        let mut active = self.active.borrow_mut();
+        let download = active.get_mut(guid).expect("a tracked download owns its publication checkpoint");
+        download.generation += 1;
+        download.pending_bytes = None;
+        download.record.checkpoint.current_path = staging;
+        download.record.checkpoint.total_bytes = bytes;
+        download.record.checkpoint.received_bytes = bytes;
+        download.record.set_partial_hash(Some(digest));
+        self.store(&mut download.record)
     }
 
     pub(crate) fn progress(&self, guid: &str, path: &Path, file: &File, directory: &File, bytes: u64, now: Instant) -> io::Result<()> {
@@ -70,15 +108,20 @@ impl DownloadCheckpoints {
         checkpoint.total_bytes = total;
         checkpoint.etag = etag;
         checkpoint.last_modified = last_modified;
+        download.record.set_partial_hash(None);
         self.store(&mut download.record)
     }
 
     pub(crate) fn end(&self, guid: &str) -> io::Result<()> {
         if self.active.borrow_mut().remove(guid).is_some() {
-            let mut store = self.store.borrow_mut();
-            store.as_mut().expect("an active checkpoint has an open store").remove(guid).map_err(io::Error::other)?;
+            self.remove_retained(guid)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn remove_retained(&self, guid: &str) -> io::Result<()> {
+        let mut store = self.store.borrow_mut();
+        store.as_mut().expect("a loaded checkpoint has an open store").remove(guid).map_err(io::Error::other)
     }
 
     pub(crate) async fn run(&self, pending: Receiver<()>) {

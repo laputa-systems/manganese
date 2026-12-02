@@ -592,7 +592,7 @@ fn a_reopened_browser_recognizes_the_guid_of_its_completed_download() {
 }
 
 #[test]
-fn held_download_checkpoint_survives_sigkill_but_not_browser_close() {
+fn downloads_reopen_after_sigkill_and_cancel_on_browser_close() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("download-checkpoint-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
@@ -614,6 +614,109 @@ fn held_download_checkpoint_survives_sigkill_but_not_browser_close() {
         assert_eq!(record.checkpoint.received_bytes, 131072);
         assert_eq!(abrupt.records().unwrap().len(), 1);
         abrupt.close().unwrap();
+        for case in ["exact", "short", "extra", "alter", "early", "weak", "redirect-full"] {
+            let mut recovered = profile_downloads::DownloadStore::open(&directory.join(format!("resume-{case}/profile"))).unwrap();
+            assert!(recovered.records().unwrap().is_empty(), "{mode}/{case} kept a completed checkpoint");
+            recovered.close().unwrap();
+        }
+        for case in ["symlink", "validator-mismatch", "redirect-range"] {
+            let mut rejected = profile_downloads::DownloadStore::open(&directory.join(format!("resume-{case}/profile"))).unwrap();
+            let saved = rejected.get(abrupt_guid).unwrap().expect("the failed resume can still be retried");
+            assert_eq!(saved.checkpoint.received_bytes, 131072);
+            rejected.close().unwrap();
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires a pinned Hydrogen capture from the appliance-abrupt download witness"]
+fn both_transports_resume_a_frozen_hydrogen_download_in_its_profile() {
+    let capture = std::env::var_os("MANGANESE_NATIVE_DOWNLOAD_CAPTURE").expect("native download capture");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("resume-native-download-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/download-restart/candidate_checkpoint.py");
+    for mode in ["local", "process"] {
+        let directory = root.join(mode);
+        let output = Command::new("python3").arg("-B").arg(&probe)
+            .args([env!("CARGO_BIN_EXE_network-role-witness"), mode]).arg(&directory).arg(&capture).output().unwrap();
+        assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        let mut recovered = profile_downloads::DownloadStore::open(&directory.join("profile")).unwrap();
+        assert!(recovered.records().unwrap().is_empty(), "{mode} retained a completed checkpoint");
+        recovered.close().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_published_download_is_reconciled_after_the_history_write_fails() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("download-publication-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/download-restart/candidate_publication.py");
+    for mode in ["local", "process"] {
+        let directory = root.join(mode);
+        let output = Command::new("python3").arg("-B").arg(&probe)
+            .args([env!("CARGO_BIN_EXE_network-role-witness"), mode]).arg(&directory).output().unwrap();
+        assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        let guid = std::str::from_utf8(&output.stdout).unwrap().trim();
+        for case in ["published", "staged", "changed"] {
+            let mut store = profile_downloads::DownloadStore::open(&directory.join(format!("{case}/profile"))).unwrap();
+            let record = store.get(guid).unwrap();
+            assert_eq!(record.is_some(), case == "changed", "{mode}/{case} checkpoint state");
+            if let Some(record) = record { assert_eq!(record.partial_hash().len(), 32); }
+            store.close().unwrap();
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn abandoning_a_resume_closes_the_origin_and_keeps_the_checkpoint() {
+    use profile_downloads::{Checkpoint, DownloadRecord, DownloadStore};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("abandoned-download-resume-{}", std::process::id()));
+    let guid = "80000000-0000-4000-8000-000000000001";
+    for mode in ["local", "process"] {
+        let profile = root.join(mode).join("profile");
+        let share = root.join(mode).join("downloads");
+        std::fs::create_dir_all(&share).unwrap();
+        let mut store = DownloadStore::open_or_create(&profile).unwrap();
+        let mut saved = DownloadRecord::new(Checkpoint {
+            guid: guid.to_owned(), url_chain: vec!["http://forms.test/attachment".to_owned()], etag: String::new(), last_modified: String::new(),
+            total_bytes: 8, received_bytes: 0, state: 0, interrupt_reason: 0, current_path: Default::default(),
+            target_path: Path::new("/home/browser/Downloads/abandoned.bin").to_owned(),
+        }).unwrap();
+        store.put(&mut saved).unwrap();
+        store.close().unwrap();
+        let (arrival, started) = smol::channel::bounded(1);
+        let (observed, left) = smol::channel::bounded(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let mut relay = spawn_relay(RelayMode::Stall { request_seen: arrival, release: released, observed });
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = if mode == "local" {
+            NavigationService::start_with_profile_and_download_directory(address, relay.address(), Arc::clone(relay.counter()),
+                fixture_tls, profile.clone(), share)
+        } else {
+            NavigationService::start_process_with_profile(address, network_witness_role(relay.address()),
+                NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None }, share)
+        }.unwrap();
+        let reached = |signal: smol::channel::Receiver<()>| smol::block_on(smol::future::or(
+            async { signal.recv().await.is_ok() }, async { smol::Timer::after(Duration::from_secs(5)).await; false },
+        ));
+        let mut resume = Box::pin(service.resume_download(guid));
+        assert!(smol::block_on(smol::future::poll_once(resume.as_mut())).is_none());
+        assert!(reached(started), "{mode} reached the held origin");
+        drop(resume);
+        release.send(()).unwrap();
+        assert!(reached(left), "{mode} released the held origin");
+        assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::Acquire), "{mode} stopped the abandoned transfer");
+        drop(service);
+        relay.stop_and_join();
+        let mut store = DownloadStore::open(&profile).unwrap();
+        assert!(store.get(guid).unwrap().is_some(), "{mode} can still resume the download");
+        store.close().unwrap();
     }
     std::fs::remove_dir_all(root).unwrap();
 }

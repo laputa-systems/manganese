@@ -1,19 +1,24 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufReader, Seek, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, DownloadCancellation, EventPublisher};
 use devtools_endpoint::registry::{IdSource, RandomIds};
+use graviola::hashing::{Hash, HashContext, Sha256};
 use percent_encoding::percent_decode;
-use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, statat, unlinkat};
 use smol::channel::Sender;
 
 use crate::cdp::string;
 use crate::content_decoding::{self, Coding};
 use crate::download_checkpoints::DownloadCheckpoints;
+use crate::download_resume::ResumePlan;
+use crate::DownloadResumeError;
 
 pub(crate) fn is_download(status: i32, fields: &[(&[u8], &[u8])], mime: &str) -> bool {
     let disposition = field(fields, b"content-disposition").unwrap_or_default();
@@ -92,6 +97,8 @@ pub(crate) struct DownloadRequest {
 }
 
 impl DownloadRequest {
+    pub(crate) fn full() -> Self { Self { range: None } }
+
     pub(crate) fn apply(&self, request: &mut http1::request::RequestInfo) {
         let headers = &mut request.caller_headers;
         headers.clear();
@@ -111,23 +118,28 @@ struct Staging {
     directory: File,
     name: String,
     file: File,
+    retain: bool,
 }
 
 impl Staging {
     fn create(root: &Path, guid: &str) -> io::Result<Self> {
-        let directory = File::from(open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())?);
+        let directory = open_share(root)?;
         let name = format!(".{guid}.crdownload");
         Self::in_directory(directory, name)
+    }
+
+    fn resumed(directory: File, guid: &str) -> io::Result<Self> {
+        let generation = RandomIds.browser_id();
+        Self::in_directory(directory, format!(".{guid}.{generation}.crdownload"))
     }
 
     fn in_directory(directory: File, name: String) -> io::Result<Self> {
         let file = File::from(openat(&directory, name.as_str(), OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR)?);
-        Ok(Self { directory, name, file })
+        Ok(Self { directory, name, file, retain: false })
     }
 
     fn publish(&mut self, name: &str) -> io::Result<()> {
-        self.file.flush()?;
         renameat(&self.directory, self.name.as_str(), &self.directory, name)?;
         self.name.clear();
         Ok(())
@@ -136,9 +148,125 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.name.is_empty() && let Err(error) = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty()) {
+        if !self.retain && !self.name.is_empty() && let Err(error) = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty()) {
             eprintln!("removing an interrupted download: {error}");
         }
+    }
+}
+
+fn open_share(root: &Path) -> io::Result<File> {
+    Ok(File::from(open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())?))
+}
+
+fn file_digest(file: &mut File, cancellation: &DownloadCancellation) -> io::Result<[u8; 32]> {
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    let mut block = [0; 64 * 1024];
+    loop {
+        if cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
+        let count = file.read(&mut block)?;
+        if count == 0 { break; }
+        hash.update(&block[..count]);
+    }
+    Ok(hash.finish().as_ref().try_into().expect("SHA-256 has a 32-byte digest"))
+}
+
+fn open_partial(directory: &File, name: &str) -> io::Result<File> {
+    let file = File::from(openat(directory, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the saved download is not a singly linked regular file"));
+    }
+    Ok(file)
+}
+
+fn copy_prefix(source: File, output: &mut File, bytes: u64, cancellation: &DownloadCancellation) -> io::Result<Option<<Sha256 as Hash>::Context>> {
+    let mut reader = source.take(bytes);
+    let mut digest = Sha256::new();
+    let mut block = [0; 64 * 1024];
+    while reader.limit() != 0 {
+        if cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
+        let count = reader.read(&mut block)?;
+        if count == 0 { return Ok(None); }
+        output.write_all(&block[..count])?;
+        digest.update(&block[..count]);
+    }
+    Ok(Some(digest))
+}
+
+fn reconcile_publication(root: &Path, guid: &str, source: &str, target: &str, bytes: u64, digest: [u8; 32], cancellation: &DownloadCancellation)
+    -> io::Result<Option<RetainedPartial>> {
+    let directory = open_share(root)?;
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "the complete download no longer matches its saved digest");
+    let previous = match open_partial(&directory, source) {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            if metadata.len() != bytes { return Err(mismatch()); }
+            let mut staged = Staging::resumed(directory.try_clone()?, guid)?;
+            let copied = copy_prefix(file, &mut staged.file, bytes, cancellation)?.ok_or_else(mismatch)?.finish();
+            if copied.as_ref() != digest { return Err(mismatch()); }
+            staged.file.sync_data()?;
+            cancellation.publish(|| staged.publish(target))?;
+            let verified = staged.file.metadata()?;
+            let path = statat(&directory, target, AtFlags::SYMLINK_NOFOLLOW)?;
+            if (path.st_dev, path.st_ino) != (verified.dev(), verified.ino()) { return Err(mismatch()); }
+            Some(RetainedPartial { directory: directory.try_clone()?, name: source.to_owned(), device: metadata.dev(), inode: metadata.ino() })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut file = open_partial(&directory, target)?;
+            if file.metadata()?.len() != bytes || file_digest(&mut file, cancellation)? != digest { return Err(mismatch()); }
+            cancellation.publish(|| Ok(()))?;
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    directory.sync_all()?;
+    Ok(previous)
+}
+
+struct RetainedPartial {
+    directory: File,
+    name: String,
+    device: u64,
+    inode: u64,
+}
+
+impl RetainedPartial {
+    fn remove(self) {
+        if let Ok(path) = statat(&self.directory, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            && (path.st_dev, path.st_ino) == (self.device, self.inode)
+            && let Err(error) = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty()) {
+            eprintln!("removing the replaced partial download: {error}");
+        }
+    }
+}
+
+struct PreparedPartial {
+    previous: Option<RetainedPartial>,
+    working: Option<Staging>,
+    short: bool,
+    digest: <Sha256 as Hash>::Context,
+}
+
+impl PreparedPartial {
+    fn open(root: &Path, guid: &str, source: Option<String>, copy: u64, cancellation: &DownloadCancellation) -> io::Result<Self> {
+        let Some(name) = source else { return Ok(Self { previous: None, working: None, short: false, digest: Sha256::new() }); };
+        let directory = open_share(root)?;
+        let source = match open_partial(&directory, &name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && copy == 0 => return Ok(Self { previous: None, working: None, short: false, digest: Sha256::new() }),
+            Err(error) => return Err(error),
+        };
+        let metadata = source.metadata()?;
+        let previous = Some(RetainedPartial { directory: directory.try_clone()?, name, device: metadata.dev(), inode: metadata.ino() });
+        if copy == 0 || metadata.len() < copy { return Ok(Self { previous, working: None, short: metadata.len() < copy, digest: Sha256::new() }); }
+        let mut working = Staging::resumed(directory, guid)?;
+        let Some(digest) = copy_prefix(source, &mut working.file, copy, cancellation)? else {
+            return Ok(Self { previous, working: None, short: true, digest: Sha256::new() });
+        };
+        working.file.sync_data()?;
+        working.directory.sync_all()?;
+        Ok(Self { previous, working: Some(working), short: false, digest })
     }
 }
 
@@ -167,6 +295,18 @@ struct Receipt {
     interruption: profile_history::DownloadInterruption,
 }
 
+impl Receipt {
+    fn record_completion(&self, guid: &str, path: &str, bytes: u64) -> Result<(), profile_history::Error> {
+        let bytes = i64::try_from(bytes).map_err(|_| profile_history::Error::InvalidDownload)?;
+        let row = profile_history::CompletedDownload {
+            guid, path, urls: &self.urls, tab_url: &self.tab_url, mime: &self.mime, etag: &self.etag,
+            last_modified: &self.last_modified, bytes, start_micros: self.start, end_micros: now_micros().max(self.start),
+            interruption: self.interruption,
+        };
+        self.store.lock().expect("the download history is not poisoned").record_download(&row)
+    }
+}
+
 fn now_micros() -> i64 { profile_cookies::ChromeTime::from_system_time(std::time::SystemTime::now()).windows_epoch_micros() }
 
 struct Transfer {
@@ -183,9 +323,12 @@ struct Transfer {
     staging: Option<Staging>,
     codings: Vec<Coding>,
     receipt: Option<Receipt>,
+    digest: Option<<Sha256 as Hash>::Context>,
     completed: bool,
+    restored: bool,
     last_progress: Option<std::time::Instant>,
     _lifetime: Sender<()>,
+    _resume_claim: Option<ResumeClaim>,
 }
 
 fn checkpoint_validators(validator: Option<&[u8]>, receipt: &Receipt) -> (String, String) {
@@ -195,8 +338,15 @@ fn checkpoint_validators(validator: Option<&[u8]>, receipt: &Receipt) -> (String
     (etag, last_modified)
 }
 
+struct PreparedPublication {
+    staging: PathBuf,
+    bytes: u64,
+    digest: [u8; 32],
+}
+
 impl Transfer {
     fn progress(&self, state: &str, path: Option<String>) {
+        if self.restored { return; }
         let path = path.map_or_else(String::new, |p| format!(",\"filePath\":{}", string(&p)));
         self.publisher.publish_download(&format!(
             "{{\"method\":\"Browser.downloadProgress\",\"params\":{{\"guid\":{},\"totalBytes\":{},\"receivedBytes\":{},\"state\":{}{path}}}}}",
@@ -204,13 +354,22 @@ impl Transfer {
     }
 
     fn file(&mut self) -> io::Result<&mut Staging> {
-        if self.staging.is_none() { self.staging = Some(Staging::create(&self.root, &self.guid)?); }
+        if self.staging.is_none() {
+            self.staging = Some(if self.restored {
+                let staged = Staging::resumed(open_share(&self.root)?, &self.guid)?;
+                staged.directory.sync_all()?;
+                staged
+            } else { Staging::create(&self.root, &self.guid)? });
+        }
         Ok(self.staging.as_mut().expect("the staging file opened"))
     }
 
     fn append(mut self, chunk: Vec<u8>) -> io::Result<Self> {
         if self.cancellation.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
-        if self.destination.is_some() { self.file()?.file.write_all(&chunk)?; }
+        if self.destination.is_some() {
+            self.file()?.file.write_all(&chunk)?;
+            if let Some(digest) = &mut self.digest { digest.update(&chunk); }
+        }
         self.written += chunk.len() as u64;
         if !self.codings.is_empty() { return Ok(self); }
         self.received += chunk.len() as u64;
@@ -221,12 +380,9 @@ impl Transfer {
         Ok(self)
     }
 
-    fn finish(mut self) -> io::Result<()> {
+    fn prepare_publication(&mut self, record_checkpoint: bool) -> io::Result<Option<PreparedPublication>> {
         if self.wire_length.is_some_and(|length| self.written != length) { return Err(io::ErrorKind::UnexpectedEof.into()); }
-        let Some(name) = self.destination.clone() else {
-            self.received = 0;
-            return Ok(());
-        };
+        if self.destination.is_none() { return Ok(None); }
         let cancellation = Arc::clone(&self.cancellation);
         while let Some(coding) = self.codings.pop() {
             let next = format!(".{}.{}.crdownload", self.guid, self.codings.len());
@@ -241,23 +397,34 @@ impl Transfer {
                 self.progress("inProgress", None);
             }
         }
+        let bytes = self.received;
+        let digest = self.digest.take();
+        let staged = self.file()?;
+        if staged.file.metadata()?.len() != bytes { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        staged.file.sync_data()?;
+        if !record_checkpoint { return Ok(None); }
+        staged.directory.sync_all()?;
+        let digest = digest.expect("a retained unencoded download calculates a digest").finish();
+        let digest = digest.as_ref().try_into().expect("SHA-256 has a 32-byte digest");
+        Ok(Some(PreparedPublication { staging: Path::new(DOWNLOAD_DIRECTORY).join(&staged.name), bytes, digest }))
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let Some(name) = self.destination.clone() else {
+            self.received = 0;
+            return Ok(());
+        };
+        let cancellation = Arc::clone(&self.cancellation);
         let staged = self.file()?;
         cancellation.publish(|| staged.publish(&name))?;
+        let directory_synced = staged.directory.sync_all();
         self.completed = true;
         if self.total == 0 { self.total = self.received; }
         let path = format!("{DOWNLOAD_DIRECTORY}/{name}");
-        let stored = self.receipt.as_ref().map(|receipt| {
-            let bytes = i64::try_from(self.received).map_err(|_| profile_history::Error::InvalidDownload)?;
-            let row = profile_history::CompletedDownload {
-                guid: &self.guid, path: &path, urls: &receipt.urls, tab_url: &receipt.tab_url, mime: &receipt.mime,
-                etag: &receipt.etag, last_modified: &receipt.last_modified, bytes, start_micros: receipt.start,
-                end_micros: now_micros().max(receipt.start), interruption: receipt.interruption,
-            };
-            receipt.store.lock().expect("the download history is not poisoned").record_download(&row)
-        }).transpose();
+        let stored = self.receipt.as_ref().map(|receipt| receipt.record_completion(&self.guid, &path, self.received)).transpose();
         if matches!(stored, Ok(Some(()))) { self.publisher.restore_downloads([self.guid.clone()]); }
         self.progress("completed", Some(path));
-        stored.map(|_| ()).map_err(io::Error::other)
+        stored.map(|_| ()).map_err(io::Error::other).and(directory_synced)
     }
 }
 
@@ -265,8 +432,12 @@ impl Drop for Transfer {
     fn drop(&mut self) {
         self.publisher.end_download(&self.guid);
         if !self.completed {
-            if self.cancellation.is_canceled() { self.received = 0; }
-            self.cancellation.cancel();
+            if self.cancellation.is_canceled() {
+                self.received = 0;
+                if self.cancellation.discards_partial() && let Some(staging) = &mut self.staging { staging.retain = false; }
+            }
+            let retained = self.staging.as_ref().is_some_and(|staged| staged.retain);
+            if !self.restored && !retained { self.cancellation.cancel(); }
             drop(self.staging.take());
             if self.cancellation.was_canceled_on_shutdown() && let Err(error) = self.record_shutdown_cancellation() {
                 eprintln!("recording download canceled during shutdown: {error}");
@@ -297,6 +468,128 @@ pub(crate) enum Delivery {
     Denied,
 }
 
+pub(crate) struct DownloadContext {
+    root: PathBuf,
+    publisher: EventPublisher,
+    history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+    checkpoints: Option<Rc<DownloadCheckpoints>>,
+    transfer_lifetime: Sender<()>,
+    resuming: Arc<Mutex<HashSet<String>>>,
+}
+
+pub(crate) enum PreparedResume {
+    Published,
+    Fetch { url: String, request: DownloadRequest, download: Rc<DownloadStream> },
+}
+
+struct CancelPreparation(Option<Arc<DownloadCancellation>>);
+
+impl Drop for CancelPreparation {
+    fn drop(&mut self) {
+        if let Some(cancellation) = self.0.take() { cancellation.cancel(); }
+    }
+}
+
+struct ResumeClaim {
+    active: Arc<Mutex<HashSet<String>>>,
+    guid: String,
+}
+
+impl ResumeClaim {
+    fn acquire(active: &Arc<Mutex<HashSet<String>>>, guid: &str) -> Result<Self, DownloadResumeError> {
+        if !active.lock().expect("the download recovery registry is not poisoned").insert(guid.to_owned()) {
+            return Err(DownloadResumeError::AlreadyActive);
+        }
+        Ok(Self { active: Arc::clone(active), guid: guid.to_owned() })
+    }
+}
+
+impl Drop for ResumeClaim {
+    fn drop(&mut self) {
+        self.active.lock().expect("the download recovery registry is not poisoned").remove(&self.guid);
+    }
+}
+
+impl DownloadContext {
+    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+        checkpoints: Option<Rc<DownloadCheckpoints>>, transfer_lifetime: Sender<()>) -> Self {
+        Self { root, publisher, history, checkpoints, transfer_lifetime, resuming: Arc::default() }
+    }
+
+    pub(crate) async fn prepare_resume(&self, guid: &str) -> Result<PreparedResume, DownloadResumeError> {
+        let (Some(checkpoints), Some(history)) = (&self.checkpoints, &self.history) else { return Err(DownloadResumeError::NoProfile); };
+        let claim = ResumeClaim::acquire(&self.resuming, guid)?;
+        let record = checkpoints.retained(guid)?;
+        if history.lock().expect("the download history is not poisoned").download_guids()
+            .map_err(|error| DownloadResumeError::Checkpoint(io::Error::other(error)))?.iter().any(|saved| saved == guid) {
+            checkpoints.remove_retained(guid).map_err(DownloadResumeError::Checkpoint)?;
+            return Err(DownloadResumeError::NotFound);
+        }
+        let ResumePlan { record, url, target, source, offset, total, validator, publication_digest } = ResumePlan::from_checkpoint(record)?;
+        let retained = &record.checkpoint;
+        let receipt = record.receipt_context();
+        let receipt = Receipt {
+            store: Arc::clone(history), urls: retained.url_chain.clone(), tab_url: receipt.tab_url.clone(), mime: receipt.mime_type.clone(),
+            start: receipt.start_micros, etag: retained.etag.as_bytes().to_vec(), last_modified: retained.last_modified.as_bytes().to_vec(),
+            interruption: profile_history::DownloadInterruption::Crash,
+        };
+        let root = self.root.clone();
+        let open_lifetime = self.transfer_lifetime.clone();
+        let cancellation = Arc::new(DownloadCancellation::default());
+        let mut prepare = CancelPreparation(Some(Arc::clone(&cancellation)));
+        let worker_cancel = Arc::clone(&cancellation);
+        if let Some(digest) = publication_digest {
+            let source = source.expect("a prepared publication has a staging path");
+            let completed = guid.to_owned();
+            smol::unblock(move || {
+                let _open_lifetime = open_lifetime;
+                let _claim = claim;
+                let previous = reconcile_publication(&root, &completed, &source, &target, offset, digest, &worker_cancel)
+                    .map_err(DownloadResumeError::PartialFile)?;
+                receipt.record_completion(&completed, &format!("{DOWNLOAD_DIRECTORY}/{target}"), offset)
+                    .map_err(|error| DownloadResumeError::Checkpoint(io::Error::other(error)))?;
+                if let Some(previous) = previous { previous.remove(); }
+                Ok::<_, DownloadResumeError>(())
+            }).await?;
+            self.publisher.restore_downloads([guid.to_owned()]);
+            checkpoints.remove_retained(guid).map_err(DownloadResumeError::Checkpoint)?;
+            return Ok(PreparedResume::Published);
+        }
+        let copy = if validator.is_some() { offset } else { 0 };
+        let guid = guid.to_owned();
+        let prepare_guid = guid.clone();
+        let (partial, claim, _open_lifetime) = smol::unblock(move || {
+            (PreparedPartial::open(&root, &prepare_guid, source, copy, &worker_cancel), claim, open_lifetime)
+        }).await;
+        let PreparedPartial { previous, working, short, digest } = partial.map_err(DownloadResumeError::PartialFile)?;
+        drop(prepare.0.take());
+        let mut download = DownloadStream::new(self, String::new(), Rc::new(Cell::new(Delivery::Download)), Arc::clone(&cancellation), String::new());
+        download.restored = Some(RestoredDownload {
+            previous: RefCell::new(previous), short: Cell::new(if short { ShortResume::Probe } else { ShortResume::No }), completed: Cell::new(false),
+            redirect: RefCell::default(),
+        });
+        let request = DownloadRequest { range: validator.clone().map(|value| (offset, value)) };
+        let transfer = Transfer { publisher: self.publisher.clone(), cancellation, guid: guid.clone(), root: self.root.clone(), destination: Some(target),
+            total: total.unwrap_or(0), wire_length: total, written: copy, validator, received: copy, staging: working, codings: Vec::new(), receipt: Some(receipt),
+            digest: Some(digest), completed: false, restored: true, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: Some(claim) };
+        checkpoints.track(record);
+        self.publisher.start_download(&guid, Arc::clone(&transfer.cancellation));
+        download.checkpoint_guid.replace(Some(guid));
+        download.transfer.replace(Some(transfer));
+        Ok(PreparedResume::Fetch { url, request, download: Rc::new(download) })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortResume { No, Probe, NeedsFull }
+
+struct RestoredDownload {
+    previous: RefCell<Option<RetainedPartial>>,
+    short: Cell<ShortResume>,
+    completed: Cell<bool>,
+    redirect: RefCell<Option<Vec<u8>>>,
+}
+
 pub(crate) struct DownloadStream {
     root: PathBuf,
     publisher: EventPublisher,
@@ -310,6 +603,8 @@ pub(crate) struct DownloadStream {
     urls: RefCell<Vec<String>>,
     tab_url: String,
     transfer_lifetime: Sender<()>,
+    restored: Option<RestoredDownload>,
+    publication_prepared: Cell<bool>,
 }
 
 impl std::fmt::Debug for DownloadStream {
@@ -319,10 +614,10 @@ impl std::fmt::Debug for DownloadStream {
 }
 
 impl DownloadStream {
-    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>,
-        history: Option<Arc<Mutex<profile_history::HistoryStore>>>, checkpoints: Option<Rc<DownloadCheckpoints>>, tab_url: String, transfer_lifetime: Sender<()>) -> Self {
-        Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default(), history, checkpoints,
-            checkpoint_guid: RefCell::default(), urls: RefCell::default(), tab_url, transfer_lifetime }
+    pub(crate) fn new(context: &DownloadContext, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>, tab_url: String) -> Self {
+        Self { root: context.root.clone(), publisher: context.publisher.clone(), frame, delivery, cancellation, transfer: RefCell::default(),
+            history: context.history.clone(), checkpoints: context.checkpoints.clone(), checkpoint_guid: RefCell::default(), urls: RefCell::default(),
+            tab_url, transfer_lifetime: context.transfer_lifetime.clone(), restored: None, publication_prepared: Cell::new(false) }
     }
 
     pub(crate) fn follow(&self, url: &str) {
@@ -351,19 +646,19 @@ impl DownloadStream {
             etag: field(fields, b"etag").unwrap_or_default().to_vec(), last_modified: field(fields, b"last-modified").unwrap_or_default().to_vec(),
             interruption: profile_history::DownloadInterruption::None,
         });
-        let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
-            staging: None, codings, receipt, completed: false, last_progress: None, _lifetime: self.transfer_lifetime.clone() };
+        let mut transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
+            staging: None, codings, receipt, digest: None, completed: false, restored: false, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: None };
         transfer.progress("inProgress", None);
         if policy == DownloadBehavior::Deny {
             self.delivery.set(Delivery::Denied);
         } else {
             self.delivery.set(Delivery::Download);
-            self.start_checkpoint(&transfer);
+            self.start_checkpoint(&mut transfer);
             self.transfer.replace(Some(transfer));
         }
     }
 
-    fn start_checkpoint(&self, transfer: &Transfer) {
+    fn start_checkpoint(&self, transfer: &mut Transfer) {
         let (Some(owner), Some(name), Some(receipt)) = (&self.checkpoints, &transfer.destination, &transfer.receipt) else { return; };
         if !transfer.codings.is_empty() { return; }
         let Ok(total_bytes) = i64::try_from(transfer.total) else { return; };
@@ -372,25 +667,40 @@ impl DownloadStream {
             guid: transfer.guid.clone(), url_chain: receipt.urls.clone(), etag, last_modified, total_bytes, received_bytes: 0,
             state: 0, interrupt_reason: 0, current_path: PathBuf::new(), target_path: Path::new(DOWNLOAD_DIRECTORY).join(name),
         };
-        match owner.start(record) {
-            Ok(()) => { self.checkpoint_guid.replace(Some(transfer.guid.clone())); }
+        let context = profile_downloads::ReceiptContext { start_micros: receipt.start, tab_url: receipt.tab_url.clone(),
+            mime_type: receipt.mime.clone(), original_mime_type: receipt.mime.clone() };
+        match owner.start(record, context) {
+            Ok(()) => {
+                self.checkpoint_guid.replace(Some(transfer.guid.clone()));
+                transfer.digest = Some(Sha256::new());
+            }
             Err(error) => eprintln!("starting download checkpoint: {error}"),
         }
     }
 
-    fn update_checkpoint(&self, transfer: &Transfer) {
-        let (Some(owner), Some(stage), Some(guid)) = (&self.checkpoints, &transfer.staging, self.checkpoint_guid.borrow().clone()) else { return; };
+    fn update_checkpoint(&self, transfer: &mut Transfer) {
+        let (Some(owner), Some(stage), Some(guid)) = (&self.checkpoints, &mut transfer.staging, self.checkpoint_guid.borrow().clone()) else { return; };
         let path = Path::new(DOWNLOAD_DIRECTORY).join(&stage.name);
-        if let Err(error) = owner.progress(&guid, &path, &stage.file, &stage.directory, transfer.written, std::time::Instant::now()) {
-            eprintln!("updating download checkpoint: {error}");
+        match owner.progress(&guid, &path, &stage.file, &stage.directory, transfer.written, std::time::Instant::now()) {
+            Ok(()) if self.restored.is_some() => {
+                stage.retain = true;
+                self.remove_previous_partial();
+            }
+            Ok(()) => {}
+            Err(error) => eprintln!("updating download checkpoint: {error}"),
         }
     }
 
-    fn reset_checkpoint(&self, transfer: &Transfer) {
+    fn reset_checkpoint(&self, transfer: &mut Transfer) {
         let guid = self.checkpoint_guid.borrow().clone();
         let (Some(owner), Some(receipt), Some(guid)) = (&self.checkpoints, &transfer.receipt, guid) else { return; };
         let Ok(total) = i64::try_from(transfer.total) else { self.end_checkpoint(); return; };
-        if !transfer.codings.is_empty() { self.end_checkpoint(); return; }
+        if !transfer.codings.is_empty() {
+            transfer.digest = None;
+            self.end_checkpoint();
+            return;
+        }
+        transfer.digest = Some(Sha256::new());
         let (etag, last_modified) = checkpoint_validators(transfer.validator.as_deref(), receipt);
         if let Err(error) = owner.restart_body(&guid, total, etag, last_modified) { eprintln!("resetting download checkpoint: {error}"); }
     }
@@ -419,9 +729,18 @@ impl DownloadStream {
 
     pub(crate) fn recovery_head(&self, status: i32, protocol: &str, fields: &[(&[u8], &[u8])]) {
         let Some(mut transfer) = self.transfer.take() else { return; };
+        if let Some(restored) = &self.restored && http1::redirect::is_redirect_status(status)
+            && transfer.written == 0 && let Some(location) = field(fields, b"location").filter(|value| !value.is_empty()) {
+            restored.redirect.replace(Some(location.to_vec()));
+            self.transfer.replace(Some(transfer));
+            return;
+        }
         if let Some(receipt) = &mut transfer.receipt && status == 200 {
             receipt.etag = field(fields, b"etag").unwrap_or_default().to_vec();
             receipt.last_modified = field(fields, b"last-modified").unwrap_or_default().to_vec();
+            receipt.mime = crate::cdp::media_type(field(fields, b"content-type").unwrap_or_default());
+        }
+        if let Some(receipt) = &mut transfer.receipt && status == 206 && receipt.mime.is_empty() {
             receipt.mime = crate::cdp::media_type(field(fields, b"content-type").unwrap_or_default());
         }
         match status {
@@ -432,7 +751,8 @@ impl DownloadStream {
                 transfer.wire_length = length(fields);
                 transfer.total = if transfer.codings.is_empty() { transfer.wire_length.unwrap_or(0) } else { 0 };
                 transfer.validator = range_validator(protocol, fields);
-                self.reset_checkpoint(&transfer);
+                self.reset_checkpoint(&mut transfer);
+                if let Some(staged) = &mut transfer.staging { staged.retain = false; }
                 drop(transfer.staging.take());
                 transfer.progress("inProgress", None);
             }
@@ -442,6 +762,9 @@ impl DownloadStream {
                 if field(fields, name).is_some_and(|value| value != validator) { return; }
                 if !transfer.codings.is_empty() || !content_decoding::codings(fields).is_empty() { return; }
                 let Some(size) = resumed_size(fields, transfer.written, transfer.wire_length) else { return; };
+                if let Some(restored) = &self.restored && restored.short.get() == ShortResume::Probe {
+                    restored.short.set(ShortResume::NeedsFull);
+                }
                 transfer.wire_length = Some(size);
                 transfer.total = size;
             }
@@ -452,12 +775,50 @@ impl DownloadStream {
 
     pub(crate) fn consumes_response(&self) -> bool { self.delivery.get() != Delivery::Document }
 
+    pub(crate) fn finish_at_recovery_head(&self) -> bool {
+        self.restored.as_ref().is_some_and(|restored| restored.short.get() == ShortResume::NeedsFull
+            || restored.redirect.borrow().is_some() || self.transfer.borrow().is_none())
+    }
+
+    pub(crate) fn take_resume_redirect(&self) -> Option<Vec<u8>> { self.restored.as_ref()?.redirect.take() }
+
+    pub(crate) fn follow_resume_redirect(&self, url: &str) -> Result<(), DownloadResumeError> {
+        if let (Some(owner), Some(guid)) = (&self.checkpoints, self.checkpoint_guid.borrow().as_ref()) {
+            owner.append_redirect(guid, url).map_err(DownloadResumeError::Checkpoint)?;
+        }
+        if let Some(transfer) = self.transfer.borrow_mut().as_mut() && let Some(receipt) = &mut transfer.receipt {
+            receipt.urls.push(url.to_owned());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retry_short_resume(&self) -> Option<DownloadRequest> {
+        let restored = self.restored.as_ref()?;
+        if restored.short.get() != ShortResume::NeedsFull { return None; }
+        restored.short.set(ShortResume::No);
+        let mut slot = self.transfer.borrow_mut();
+        let transfer = slot.as_mut()?;
+        transfer.receipt.as_mut()?.interruption = profile_history::DownloadInterruption::FileTooShort;
+        transfer.validator = None;
+        transfer.written = 0;
+        transfer.received = 0;
+        Some(DownloadRequest::full())
+    }
+
+    pub(crate) async fn wait_canceled(&self) { self.cancellation.wait_canceled().await; }
+
+    pub(crate) fn resume_completed(&self) -> bool { self.restored.as_ref().is_some_and(|restored| restored.completed.get()) }
+
+    fn remove_previous_partial(&self) {
+        if let Some(restored) = &self.restored && let Some(previous) = restored.previous.take() { previous.remove(); }
+    }
+
     pub(crate) async fn append(&self, chunk: &[u8]) {
         let Some(transfer) = self.transfer.take() else { return; };
         let bytes = chunk.to_vec();
         match smol::unblock(move || transfer.append(bytes)).await {
-            Ok(transfer) => {
-                self.update_checkpoint(&transfer);
+            Ok(mut transfer) => {
+                self.update_checkpoint(&mut transfer);
                 self.transfer.replace(Some(transfer));
             }
             Err(error) => eprintln!("writing download data: {error}"),
@@ -465,16 +826,49 @@ impl DownloadStream {
     }
 
     pub(crate) async fn finish(&self) {
-        if let Some(transfer) = self.transfer.take() && let Err(error) = smol::unblock(move || transfer.finish()).await {
-            eprintln!("publishing download: {error}");
+        if self.finish_at_recovery_head() { return; }
+        let Some(mut transfer) = self.transfer.take() else { return; };
+        let guid = self.checkpoint_guid.borrow().clone();
+        let checkpoint = guid.as_ref().zip(self.checkpoints.as_ref());
+        let record = checkpoint.is_some();
+        let prepared = smol::unblock(move || {
+            let publication = transfer.prepare_publication(record)?;
+            Ok::<_, io::Error>((transfer, publication))
+        }).await;
+        let (mut transfer, publication) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => { eprintln!("preparing download publication: {error}"); return; }
+        };
+        if self.cancellation.is_canceled() { return; }
+        if let (Some((guid, owner)), Some(publication)) = (checkpoint, publication) {
+            if let Err(error) = owner.prepare_publication(guid, publication.staging, publication.bytes, publication.digest) {
+                eprintln!("recording download publication: {error}");
+                return;
+            }
+            transfer.staging.as_mut().expect("a prepared publication owns its file").retain = true;
+            self.publication_prepared.set(true);
+            self.remove_previous_partial();
         }
-        self.end_checkpoint();
+        match smol::unblock(move || transfer.finish()).await {
+            Ok(()) => {
+                if let Some(restored) = &self.restored { restored.completed.set(true); }
+                self.end_checkpoint();
+            }
+            Err(error) => eprintln!("publishing download: {error}"),
+        }
     }
 }
 
 impl Drop for DownloadStream {
     fn drop(&mut self) {
+        if self.restored.is_some() { self.cancellation.abandon(); }
+        let discard = self.cancellation.discards_partial();
         drop(self.transfer.get_mut().take());
-        self.end_checkpoint();
+        if (self.restored.is_none() && !self.publication_prepared.get()) || discard {
+            self.remove_previous_partial();
+            self.end_checkpoint();
+        } else if let (Some(owner), Some(guid)) = (&self.checkpoints, self.checkpoint_guid.take()) {
+            owner.release(&guid);
+        }
     }
 }

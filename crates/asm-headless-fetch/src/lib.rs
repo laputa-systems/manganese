@@ -45,7 +45,10 @@ mod document_cache;
 mod http_allowance;
 mod download;
 mod download_checkpoints;
+mod download_resume;
 mod download_type;
+#[doc(inline)]
+pub use download_resume::DownloadResumeError;
 mod local_storage;
 
 mod netlog;

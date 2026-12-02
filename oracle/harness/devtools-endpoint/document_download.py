@@ -53,7 +53,7 @@ def compare(endpoint: str, url: str, directory: Path, suggested: str, payloads: 
                 if mode in ('deny', 'default') or index in (5, 6):
                     preserved = payloads[1 if mode == 'deny' else 4]
                     if (progress['state'], previous) != ('canceled', 0) or (directory / suggested).read_bytes() != preserved:
-                        raise ValueError('an interrupted or denied download changed the accepted file')
+                        raise ValueError(f'{index}/{mode}: interrupted or denied download did not preserve the previous file and zero-byte cancellation: {progress}')
                     if index == 6:
                         if not requested_cancel:
                             raise ValueError('canceled before the debugger requested it')

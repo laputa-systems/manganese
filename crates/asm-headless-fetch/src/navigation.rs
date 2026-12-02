@@ -45,10 +45,7 @@ struct PageNetwork {
     preflights: BrowserPreflights,
     transport_security: TransportSecurity,
     https_upgrades: HttpAllowance,
-    downloads: PathBuf,
-    history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
-    download_checkpoints: Option<Rc<crate::download_checkpoints::DownloadCheckpoints>>,
-    transfer_lifetime: Sender<()>,
+    downloads: crate::download::DownloadContext,
 }
 
 struct LocalTransport {
@@ -75,6 +72,46 @@ impl TransportConfig {
 }
 
 impl PageNetwork {
+    async fn resume_download(&self, guid: &str) -> Result<(), crate::DownloadResumeError> {
+        let prepared = self.downloads.prepare_resume(guid).await?;
+        let crate::download::PreparedResume::Fetch { url, request, download } = prepared else { return Ok(()); };
+        let url = url::Url::parse(&url).ok().and_then(|parsed| self.transport_security.upgrade(&parsed)).map_or(url, String::from);
+        self.send_download_resume(&url, request, &download).await?;
+        if let Some(request) = download.retry_short_resume() {
+            self.send_download_resume(&url, request, &download).await?;
+        }
+        if download.resume_completed() { Ok(()) } else { Err(crate::DownloadResumeError::Incomplete) }
+    }
+
+    async fn send_download_resume(&self, url: &str, mut request: crate::download::DownloadRequest,
+        download: &Rc<crate::download::DownloadStream>) -> Result<(), crate::DownloadResumeError> {
+        use crate::DownloadResumeError::Network;
+        let mut url = url.to_owned();
+        let log = NetLog::disabled();
+        for attempt in 0..MAX_DOCUMENT_REQUESTS {
+            let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
+                download: Some(request), cookie_line: self.cookies.borrow_mut().navigation_header(&url).into_bytes(),
+                referrer: None, authorization: None, extra_headers: Vec::new() };
+            let mut cdp = Cdp::disabled();
+            cdp.receive_downloads(Rc::clone(download));
+            let response = smol::future::or(async { download.wait_canceled().await; Err(FetchError::Cancelled) },
+                self.request(&url, headers, &log, &cdp)).await.map_err(Network)?;
+            self.save_cookies(&url, response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
+                .map(|(_, value)| value.as_slice()));
+            let Some(location) = download.take_resume_redirect() else { return Ok(()); };
+            if attempt + 1 == MAX_DOCUMENT_REQUESTS { return Err(Network(FetchError::Redirect(RedirectFailure::TooMany))); }
+            let next = http1::redirect::resolve(&url, &location).map_err(|_| Network(FetchError::Redirect(RedirectFailure::Invalid)))?;
+            if !crate::canonical_http_target(&next) && !crate::https::canonical_https_target(&next)
+                || !crate::download_resume::same_origin(&url, &next) {
+                return Err(Network(FetchError::Redirect(RedirectFailure::Unsafe)));
+            }
+            download.follow_resume_redirect(&next)?;
+            url = next;
+            request = crate::download::DownloadRequest::full();
+        }
+        unreachable!("the final resume request returns a response or redirect-limit failure")
+    }
+
     async fn request(&self, url: &str, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         let decision = self.filters.as_ref().and_then(|filters| filters.document(url));
         let url = match decision.as_ref() {
@@ -168,7 +205,7 @@ impl PageNetwork {
             let action = cdp.authenticate_response(head.status, &fields).await;
             if matches!(action, HeadAction::Finish) { return Ok(action); }
             cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
-            Ok(HeadAction::Read)
+            Ok(if cdp.finish_at_download_recovery_head() { HeadAction::Finish } else { HeadAction::Read })
         }, |chunk| async move { cdp.receive_download_chunk(&chunk).await }).await;
         match reply {
             Ok(reply) if cdp.has_auth_retry() => {
@@ -225,6 +262,7 @@ enum Next {
     Completed,
     TargetClosed,
     Command(Option<NavigationCommand>),
+    Resume(ResumeJob),
 }
 
 struct CompletedNavigation {
@@ -313,11 +351,17 @@ struct ResourceJob {
     reply: Sender<Result<ResourceResponse, DocumentResourceError>>,
 }
 
+struct ResumeJob {
+    guid: String,
+    reply: Sender<Result<(), crate::DownloadResumeError>>,
+}
+
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     resources: Sender<ResourceJob>,
+    resumes: Sender<ResumeJob>,
     network_diagnostics: Option<Arc<OnceLock<diagnostics::Collector>>>,
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<io::Result<()>>>,
@@ -412,6 +456,7 @@ impl NavigationService {
         let publisher = endpoint.event_publisher();
         let (stop, stopped) = smol::channel::bounded(1);
         let (resources, resource_jobs) = smol::channel::bounded(MAX_ACTIVE_RESOURCES);
+        let (resumes, resume_jobs) = smol::channel::bounded(MAX_ACTIVE_NAVIGATIONS);
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
@@ -477,8 +522,9 @@ impl NavigationService {
                 }
             };
             let (transfer_lifetime, transfers_closed) = smol::channel::bounded(1);
+            let downloads = crate::download::DownloadContext::new(downloads, publisher.clone(), history, download_checkpoints, transfer_lifetime);
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
-                downloads, history, download_checkpoints, transfer_lifetime, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
+                downloads, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default() });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
@@ -491,7 +537,7 @@ impl NavigationService {
             });
             let _ = ready.send(Ok(()));
             let stopped = smol::block_on(executor.run(async {
-                consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
+                consume(receiver, resume_jobs, stopped, Rc::clone(&network), results, &executor).await;
                 storage_stop.close();
                 resource_worker.cancel().await;
                 if let Some(worker) = checkpoint_worker { worker.cancel().await; }
@@ -513,7 +559,7 @@ impl NavigationService {
             let _ = worker.join();
             return Err(error);
         }
-        Ok(Self { endpoint, completed, resources, network_diagnostics, stop: Some(stop), worker: Some(worker) })
+        Ok(Self { endpoint, completed, resources, resumes, network_diagnostics, stop: Some(stop), worker: Some(worker) })
     }
 
     /// Collects future requests in a bounded local trace shared by the browser and network processes.
@@ -537,6 +583,21 @@ impl NavigationService {
             if error.is_full() { DocumentResourceError::QueueFull } else { DocumentResourceError::ServiceClosed }
         })?;
         outcome.recv().await.map_err(|_| DocumentResourceError::ServiceClosed)?
+    }
+
+    /// Explicitly resumes a crash-interrupted download and waits for file publication.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable or inactive profile, an invalid GUID or checkpoint,
+    /// an already active download, a full queue, or failure to complete the transfer.
+    pub async fn resume_download(&self, guid: &str) -> Result<(), crate::DownloadResumeError> {
+        use crate::DownloadResumeError;
+        if !crate::download_resume::valid_guid(guid) { return Err(DownloadResumeError::NotFound); }
+        let (reply, outcome) = smol::channel::bounded(1);
+        self.resumes.try_send(ResumeJob { guid: guid.to_owned(), reply }).map_err(|error| {
+            if error.is_full() { DownloadResumeError::QueueFull } else { DownloadResumeError::ServiceClosed }
+        })?;
+        outcome.recv().await.map_err(|_| DownloadResumeError::ServiceClosed)?
     }
 
     /// Waits for browser shutdown and queued TransportSecurity writes, joins the document worker and releases the listener and sockets.
@@ -684,13 +745,14 @@ impl PageNetwork {
 }
 
 async fn consume(
-    receiver: NavigationReceiver, stop: Receiver<()>, network: Rc<PageNetwork>,
+    receiver: NavigationReceiver, resume_jobs: Receiver<ResumeJob>, stop: Receiver<()>, network: Rc<PageNetwork>,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     executor: &smol::LocalExecutor<'_>,
 ) {
     let mut ids = RandomIds;
     let mut active: HashMap<String, ActiveNavigation> = HashMap::new();
     let mut downloads: Vec<ActiveNavigation> = Vec::new();
+    let mut resumes: HashMap<String, smol::Task<()>> = HashMap::new();
     let mut pending: VecDeque<NavigationCommand> = VecDeque::new();
     let (wake, finished) = smol::channel::bounded::<()>(1);
     loop {
@@ -703,7 +765,8 @@ async fn consume(
         for index in (0..downloads.len()).rev() {
             if downloads[index].task.is_finished() { downloads.swap_remove(index).task.await; }
         }
-        while active.len() + downloads.len() < MAX_ACTIVE_NAVIGATIONS {
+        resumes.retain(|_, task| !task.is_finished());
+        while active.len() + downloads.len() + resumes.len() < MAX_ACTIVE_NAVIGATIONS {
             let Some(mut command) = pending.pop_front() else { break; };
             command.start();
             let frame_id = command.target_id().to_owned();
@@ -730,8 +793,13 @@ async fn consume(
             }).await;
             Next::TargetClosed
         };
+        let resume = async {
+            if active.len() + downloads.len() + resumes.len() < MAX_ACTIVE_NAVIGATIONS
+                && let Ok(job) = resume_jobs.recv().await { return Next::Resume(job); }
+            std::future::pending().await
+        };
         let next = smol::future::or(stopping, smol::future::or(target_closed,
-            smol::future::or(completed_task, async { Next::Command(receiver.recv().await) }))).await;
+            smol::future::or(completed_task, smol::future::or(resume, async { Next::Command(receiver.recv().await) })))).await;
         let command = match next {
             Next::Stopped | Next::Command(None) => {
                 network.publisher.cancel_downloads_for_shutdown();
@@ -744,6 +812,24 @@ async fn consume(
                 continue;
             }
             Next::Command(Some(command)) => command,
+            Next::Resume(ResumeJob { guid, reply }) => {
+                if reply.is_closed() { continue; }
+                if resumes.contains_key(&guid) {
+                    let _ = reply.try_send(Err(crate::DownloadResumeError::AlreadyActive));
+                    continue;
+                }
+                let network = Rc::clone(&network);
+                let wake = wake.clone();
+                let requested = guid.clone();
+                let task = executor.spawn(async move {
+                    let outcome = smol::future::or(async { reply.closed().await; None },
+                        async { Some(network.resume_download(&requested).await) }).await;
+                    if let Some(outcome) = outcome { let _ = reply.try_send(outcome); }
+                    let _ = wake.try_send(());
+                });
+                resumes.insert(guid, task);
+                continue;
+            }
         };
         let frame_id = command.target_id().to_owned();
         if let Some(index) = pending.iter().position(|previous| previous.target_id() == frame_id) {
@@ -786,9 +872,8 @@ async fn navigate(
     let log = NetLog::disabled();
     let mut cancellation = Box::pin(deadline.wait());
     let download_cancel = Arc::new(devtools_endpoint::endpoint::DownloadCancellation::default());
-    let download = Rc::new(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
-        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), network.download_checkpoints.clone(), tab_url,
-        network.transfer_lifetime.clone()));
+    let download = Rc::new(crate::download::DownloadStream::new(&network.downloads, frame_id.clone(), Rc::clone(&delivery),
+        Arc::clone(&download_cancel), tab_url));
     let mut redirect_response = None;
     let mut hops = 0;
     let mut upgraded_urls = Vec::new();

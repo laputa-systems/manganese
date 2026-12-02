@@ -43,6 +43,7 @@ pub struct Visit {
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadInterruption {
     None = 0,
+    FileTooShort = 13,
     NetworkFailed = 20,
     ContentLengthMismatch = 38,
     Crash = 50,

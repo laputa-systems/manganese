@@ -536,7 +536,7 @@ checkpoint without changing the other shared clients, and let Hydrogen reopen it
 Hydrogen also opens a fresh database created by the Rust owner. The host-run tests
 use `--no-sandbox` with isolated profiles and shares.
 
-The `held_download_checkpoint_survives_sigkill_but_not_browser_close` assembly test
+The `downloads_reopen_after_sigkill_and_cancel_on_browser_close` assembly test
 runs the browser owner with each transport. The peer holds the HTTP/1 response after
 131,072 bytes. The test waits for the durable checkpoint, checks the file and
 checkpoint after SIGKILL, then reopens the database using the Rust owner. A separate
@@ -544,9 +544,36 @@ checkpoint after SIGKILL, then reopens the database using the Rust owner. A sepa
 History row before exit, even though the origin is still waiting. It checks state
 2, interruption reason 41, the retained total and validators, zero received bytes,
 and the original URL chain. Hydrogen reopens the Rust-written row as Canceled with
-Retry enabled. The checkpoint producer covers unencoded downloads with a retained
-profile. Candidate manual Resume, the Retry action and abrupt shutdown in the
-appliance container still need qualification.
+Retry enabled.
+
+The browser owner exposes `NavigationService::resume_download` for explicit Resume.
+Both transports preserve the original GUID and issue the expected requests for a
+durable strong validator, a zero offset, a weak validator and the three partial-file
+mutations. A range request stops at a redirect. A full request follows a same-origin
+redirect and records the resulting URL chain. Failed range and unsafe staging-file
+attempts leave the checkpoint available. Dropping the waiting call closes the origin
+connection and preserves the checkpoint.
+[Native redirect witness](../oracle/harness/download-restart/redirect_resume_linux.py)
+
+Before publishing a completed file, the owner synchronizes the staged contents and
+stores the final byte count and SHA-256 in the native checkpoint. Retrying after an
+interrupted publication checks the saved staging or final file against that digest.
+The `a_published_download_is_reconciled_after_the_history_write_fails` test prevents
+the History insert after rename, kills the browser, and checks recovery without a
+second origin request. It tests both saved filenames and a changed-file control.
+
+`appliance_abrupt_linux.py BROWSER_ROOT --capture` kills the frozen Chromium process
+with its verified executable and isolated network and mount namespaces. It copies the
+crashed profile and actual `/home/browser/Downloads` share before restarting. Set
+`MANGANESE_NATIVE_DOWNLOAD_CAPTURE` to the copied `capture` directory and run
+`both_transports_resume_a_frozen_hydrogen_download_in_its_profile` with `--ignored` to
+replay it through the candidate. The witness's `--resume-capture` mode reopens a
+process-backed Rust capture in sandboxed Hydrogen and resumes its original GUID.
+The repeatable Rust capture command is `candidate_checkpoint.py NETWORK_ROLE_WITNESS
+process OUTPUT_DIRECTORY --capture`. These interop runs cover an unencoded HTTP/1.1
+attachment with a strong ETag. Candidate HTTPS/H2 restart, the Downloads UI actions,
+uploads and candidate operation in the final appliance remain open.
+[Appliance crash witness](../oracle/harness/download-restart/appliance_abrupt_linux.py)
 
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,
@@ -971,6 +998,14 @@ of usages, lengths, extractability and the `getRandomValues` byte quota. The Rus
 byte-storage API relies on the binding to validate the JavaScript array type.
 Another 32 observations match HMAC raw and JWK import with a bit length, including
 masking unused bits, exported keys and signatures.
+AES-CBC uses the pinned Graviola provider and PKCS#7 padding. The native fixture
+matches 25 observations of 128-bit and 256-bit keys, raw and JWK input, key generation,
+usage checks, ciphertext, and rejected IVs, lengths and padding. AES-192 import and
+generation return the same `OperationError` as the frozen browser.
+Raw PBKDF2 keys derive bits through Graviola HMAC with SHA-256, SHA-384 or SHA-512.
+Twenty observations match Hydrogen, including empty inputs, multiple output blocks
+and rejection rules for lengths, iterations and key usage. Hydrogen also accepts
+SHA-1, which the current provider reports as unsupported.
 Blink and V8 bindings, additional algorithms and formats, origin isolation and the
 full qualification corpus remain open.
 

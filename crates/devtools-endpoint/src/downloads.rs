@@ -17,6 +17,7 @@ enum Publication {
     Published,
     Canceled,
     CanceledOnShutdown,
+    Abandoned,
 }
 
 impl Default for DownloadCancellation {
@@ -34,6 +35,16 @@ impl DownloadCancellation {
 
     pub(crate) fn cancel_for_shutdown(&self) {
         self.cancel_before_publication(Publication::CanceledOnShutdown);
+    }
+
+    /// Stops a caller-abandoned recovery while leaving the partial and checkpoint available.
+    pub fn abandon(&self) {
+        self.cancel_before_publication(Publication::Abandoned);
+    }
+
+    /// Whether an explicit cancellation ends the retained download.
+    pub fn discards_partial(&self) -> bool {
+        matches!(*self.publication.lock().expect("download publication is not poisoned"), Publication::Canceled | Publication::CanceledOnShutdown)
     }
 
     fn cancel_before_publication(&self, outcome: Publication) {

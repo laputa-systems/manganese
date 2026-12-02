@@ -450,6 +450,7 @@ impl Cdp {
         let auth = self.authenticate_response(status, fields).await;
         if matches!(auth, HeadAction::Finish) { return auth; }
         if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }
+        if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
         self.await_transport_head_decision().await
     }
 
@@ -610,6 +611,10 @@ impl Cdp {
 
     pub(crate) fn receive_downloads(&mut self, download: std::rc::Rc<crate::download::DownloadStream>) {
         self.download = Some(download);
+    }
+
+    pub(crate) fn finish_at_download_recovery_head(&self) -> bool {
+        self.download.as_ref().is_some_and(|download| download.finish_at_recovery_head())
     }
 
     pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) -> Result<(), http1::client::SendError> {
