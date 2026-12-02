@@ -32,21 +32,26 @@ impl<'a> RequestObjects<'a> {
 
     fn headers(&mut self, field: usize) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut objects = self.at(field)?;
-        let map = objects.structure(field, 16)?;
-        let (entries, count) = objects.array(map + 8, 8)?;
-        let mut fields = http1::request_headers::HttpRequestHeaders::default();
-        for i in 0..count {
-            let pair = objects.structure(entries + i * 8, 24)?;
-            let (name, length) = objects.array(pair + 8, 1)?;
-            let name = &self.payload[name..name + length];
-            let wrapper = objects.structure(pair + 16, 16)?;
-            let (value, length) = objects.array(wrapper + 8, 1)?;
-            let value = &self.payload[value..value + length];
-            fields.set(name, value).map_err(|_| invalid())?;
-        }
+        let fields = header_table(&mut objects, field)?;
         self.end = objects.next;
         Ok(fields.into_fields())
     }
+}
+
+pub(super) fn header_table(objects: &mut Objects<'_>, field: usize) -> io::Result<http1::request_headers::HttpRequestHeaders> {
+    let map = objects.structure(field, 16)?;
+    let (entries, count) = objects.array(map + 8, 8)?;
+    let mut fields = http1::request_headers::HttpRequestHeaders::default();
+    for i in 0..count {
+        let pair = objects.structure(entries + i * 8, 24)?;
+        let (name, length) = objects.array(pair + 8, 1)?;
+        let name = &objects.bytes[name..name + length];
+        let wrapper = objects.structure(pair + 16, 16)?;
+        let (value, length) = objects.array(wrapper + 8, 1)?;
+        let value = &objects.bytes[value..value + length];
+        fields.set(name, value).map_err(|_| invalid())?;
+    }
+    Ok(fields)
 }
 
 /// Reconstructs the HTTP fields of a browser-initiated top-level document GET from a native

@@ -27,7 +27,7 @@ fn site_for_cookies(bytes: &mut Vec<u8>, pointer: usize, site: &SchemefulSite) {
     origin(bytes, schemeful_site + 8, site.scheme(), site.host(), default_port(site.scheme()));
 }
 
-fn headers(bytes: &mut Vec<u8>, pointer: usize, fields: &[(Vec<u8>, Vec<u8>)]) {
+pub(super) fn headers(bytes: &mut Vec<u8>, pointer: usize, fields: &[(Vec<u8>, Vec<u8>)]) {
     let address = object(bytes, pointer, 16);
     let entries = array(bytes, address + 8, fields.len(), 8);
     for (index, (name, value)) in fields.iter().enumerate() {

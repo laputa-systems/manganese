@@ -1411,7 +1411,7 @@ and `cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_
 For gzip, the child inflates incrementally into the same ring and reports separate
 encoded and decoded body sizes in OnComplete. The execed tests cover decoded
 output larger than the pipe and a malformed gzip prefix on a held connection.
-Other content codings, redirect callbacks and serialization of individual signed
+Other content codings and serialization of individual signed
 certificate timestamps remain open. Those response
 heads return ERR_NOT_IMPLEMENTED. Detailed transport timing, sniffing and
 parsed policy headers remain outside this comparison. Ordinary launcher
@@ -1452,8 +1452,23 @@ client and loader from CreateLoaderAndStart, matches each parcel to its
 Mojo dispatch, and checks that the browser's FollowRedirect header updates
 appear on the redirected request. The network process also dispatches a
 local FollowRedirect with a separate trace nonce. The run directory holds
-`receive-redirect.bin` and `follow-redirect.bin` for native implementation
-comparisons. Candidate redirect delivery remains open.
+`receive-redirect.bin`, its serialized `redirect-info.bin` and the browser’s
+`follow-redirect.bin`. The Rust codec regression uses the latter two as
+`hydrogen-document-redirect-info.bin` and `hydrogen-document-follow-redirect.bin`. Add `--network-witness` to repeat both GETs against the same
+origin with the same diagnostic User-Agent. The comparison checks their paths
+and browser-supplied headers, the redirect destination, raw response headers,
+content lengths, ALPN, peer certificates, and the final response and body.
+
+For these browser-initiated GETs the native child sends OnReceiveRedirect on
+the client endpoint and abandons the old transfer. The browser's
+`NativeDocumentLoad::receive_with_redirects` callback may cancel and reap
+the child or send FollowRedirect on the loader endpoint. The child removes
+the listed headers before applying the modified User-Agent and client hints.
+The current decision supports the browser's ordinary navigation headers.
+URL overrides and CORS-exempt updates remain open. The execed tests exercise
+multiple held redirects, cancellation, the 20-request limit and a verified H2
+redirect whose stream closes before its body completes. Frozen redirect parcel
+comparison currently covers HTTP/1.1.
 
 For the paired comparison, build `network-role-witness` with
 `cargo build --locked -p asm-headless-fetch --target x86_64-unknown-linux-musl --bin network-role-witness`

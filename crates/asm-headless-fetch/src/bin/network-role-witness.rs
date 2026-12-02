@@ -20,9 +20,11 @@ fn main() -> io::Result<()> {
     let relay = address.parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     match mode.as_str() {
         "--native-document" => {
-            let [anchor, url]: [String; 2] = args.collect::<Vec<_>>().try_into()
+            let [anchor, url]: [String; 2] = args.by_ref().take(2).collect::<Vec<_>>().try_into()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "expected trust anchor and document URL"))?;
-            native_document(relay, &anchor, &url)
+            let user_agent = args.next();
+            if args.next().is_some() { return Err(io::Error::other("unexpected native document argument")); }
+            native_document(relay, &anchor, &url, user_agent)
         }
         "--network-role" => match args.next().as_deref() {
             None => network_role::serve(relay, fixture_tls()),
@@ -85,19 +87,32 @@ fn main() -> io::Result<()> {
     }
 }
 
-fn native_document(relay: SocketAddr, anchor: &str, url: &str) -> io::Result<()> {
+fn native_document(relay: SocketAddr, anchor: &str, url: &str, user_agent: Option<String>) -> io::Result<()> {
     let mut child = Command::new(std::env::current_exe()?);
     child.arg("--network-role").arg(relay.to_string()).arg("--bootstrap-anchor");
-    let role = NetworkRole::spawn_with_trust_anchor(child, &std::fs::read(anchor)?)?;
+    let der = std::fs::read(anchor)?;
+    let role = if let Some(user_agent) = user_agent {
+        let context = network_role::NetworkContextHeaders { user_agent, ..Default::default() };
+        NetworkRole::spawn_with_context(child, &der, "basic,digest,ntlm,negotiate", &context)?
+    } else { NetworkRole::spawn_with_trust_anchor(child, &der)? };
+    let hex = |data: &[u8]| data.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let mut redirects = Vec::new();
     let (head, body) = smol::block_on(async {
         let document = role.start_native_document(-1, url).await?;
-        document.receive(|_| {}).await.map_err(io::Error::other)
+        document.receive_with_redirects(|hop| {
+            redirects.push(serde_json_lenient::json!({
+                "url": hop.destination, "headers": hex(&hop.response.headers.serialize_for_mojo()),
+                "length": hop.response.content_length, "encoded": hop.response.encoded_data_length,
+                "alpn": hop.response.alpn_negotiated_protocol,
+                "peer": hop.response.tls.as_ref().and_then(|tls| tls.peer_chain.as_ref()).map(|chain| chain.iter().map(|der| hex(der)).collect::<Vec<_>>()),
+            }));
+            std::ops::ControlFlow::Continue(())
+        }, |_| {}).await.map_err(io::Error::other)
     })?;
     let tls = head.tls.ok_or_else(|| io::Error::other("missing document SSLInfo"))?;
-    let hex = |data: &[u8]| data.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let chain = |certs: Option<Vec<Vec<u8>>>| certs.map(|certs| certs.iter().map(|cert| hex(cert)).collect::<Vec<_>>());
     println!("{}", serde_json_lenient::json!({
-        "headers": hex(&head.headers.serialize_for_mojo()), "length": head.content_length,
+        "redirects": redirects, "headers": hex(&head.headers.serialize_for_mojo()), "length": head.content_length,
         "encoded": head.encoded_data_length, "alpn": head.alpn_negotiated_protocol, "body": hex(&body),
         "peer": chain(tls.peer_chain), "verified": chain(tls.verified_chain),
         "hashes": tls.public_key_hashes.iter().map(|hash| hex(hash)).collect::<Vec<_>>(),

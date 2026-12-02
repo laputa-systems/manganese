@@ -1,3 +1,4 @@
+pub(super) mod document_redirect;
 pub(super) mod document_completion;
 pub(super) mod document_loader;
 mod document_start;

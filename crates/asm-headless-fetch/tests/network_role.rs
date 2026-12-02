@@ -218,6 +218,90 @@ fn cloned_document_factory_delivers_a_certificate_failure_before_any_response() 
 }
 
 #[test]
+fn cloned_document_factory_follows_or_cancels_before_redirect_body_release() {
+    use std::ops::ControlFlow;
+
+    for decision in [ControlFlow::Continue(()), ControlFlow::Break(())] {
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+            RelayMode::Replay { response: b"HTTP/1.1 302 Found\r\nLocation: http://localhost/second\r\nContent-Length: 100\r\n\r\n".to_vec(), hold_open: true },
+            RelayMode::Replay { response: b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /last\r\nContent-Length: 100\r\n\r\npartial".to_vec(), hold_open: true },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone".to_vec() },
+        ]));
+        let role = spawn(relay.address());
+        let mut statuses = Vec::new();
+        let result = smol::block_on(async {
+            let load = role.start_native_document(-7, "http://forms.test/first").await.unwrap();
+            smol::future::or(load.receive_with_redirects(|redirect| {
+                statuses.push(redirect.response.headers.response_code());
+                assert_eq!(redirect.response.content_length, None);
+                decision
+            }, |_| {}), async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                Err(RequestError::Control(std::io::ErrorKind::TimedOut.into()))
+            }).await
+        });
+        let wire = relay.observations().request_bytes.lock().unwrap().clone();
+        if decision.is_break() {
+            assert!(matches!(result, Err(RequestError::Cancelled)), "{result:?}");
+            assert_eq!(statuses, [302]);
+            assert!(wire.starts_with(b"GET /first HTTP/1.1\r\n"));
+        } else {
+            let (_, body) = result.unwrap();
+            assert_eq!(body, b"done");
+            assert_eq!(statuses, [302, 307]);
+            let wire = std::str::from_utf8(&wire).unwrap();
+            assert!(wire.starts_with("GET /last HTTP/1.1\r\n"));
+            assert!(wire.lines().any(|line| line.starts_with("sec-ch-ua: ")), "{wire}");
+        }
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn cloned_document_factory_ends_a_redirect_loop_at_the_document_request_limit() {
+    let mut relay = spawn_relay(RelayMode::Replay {
+        response: b"HTTP/1.1 301 Moved Permanently\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        hold_open: false,
+    });
+    let role = spawn(relay.address());
+    let mut callbacks = 0;
+    let result = smol::block_on(async {
+        let load = role.start_native_document(-7, "http://forms.test/loop").await.unwrap();
+        load.receive_with_redirects(|_| { callbacks += 1; std::ops::ControlFlow::Continue(()) },
+            |_| panic!("redirect loop produced a final response")).await
+    });
+    assert!(matches!(result, Err(RequestError::Network(-310))), "{result:?}");
+    assert_eq!(callbacks, 19);
+    relay.stop_and_join();
+}
+
+#[test]
+fn cloned_document_factory_follows_a_truncated_verified_h2_redirect() {
+    let block = b"\x08\x03302\x0f\x1f\x05/next";
+    let mut frames = vec![0, 0, block.len() as u8, 1, 4, 0, 0, 0, 1];
+    frames.extend_from_slice(block);
+    let mut first = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    let mut next = HttpsOrigin::new(OriginScript::H2Respond { body: b"followed".to_vec(), closing: Closing::CloseNotify });
+    for origin in [&mut first, &mut next] { origin.alpn = vec![b"h2".to_vec()]; }
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![first, next]));
+    let role = spawn(relay.address());
+    let mut followed = false;
+    let (_, body) = smol::block_on(async {
+        let load = role.start_native_document(-7, "https://verified.https.test/redirect").await.unwrap();
+        load.receive_with_redirects(|hop| {
+            assert_eq!(hop.destination, "https://verified.https.test/next");
+            assert_eq!(hop.response.alpn_negotiated_protocol.as_deref(), Some("h2"));
+            assert!(hop.response.tls.is_some());
+            followed = true;
+            std::ops::ControlFlow::Continue(())
+        }, |_| {}).await
+    }).unwrap();
+    assert!(followed);
+    assert_eq!(body, b"followed");
+    relay.stop_and_join();
+}
+
+#[test]
 fn cloned_document_factory_delivers_gzip_larger_than_the_pipe() {
     use zlib_rs::{Deflate, DeflateFlush, Status};
 

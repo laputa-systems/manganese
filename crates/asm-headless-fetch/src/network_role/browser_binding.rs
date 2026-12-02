@@ -148,6 +148,7 @@ impl Socket {
 /// A single native document request on its own network role.
 #[derive(Debug)]
 pub struct NativeDocumentLoad {
+    target: String,
     role: super::NetworkRole,
     loader: u64,
     client: u64,
@@ -170,7 +171,7 @@ impl super::NetworkRole {
         let mut node = socket.sending.get_mut().node;
         socket.transfer_receivers(factory, 1, &mut node, &payload, &[loader, client]).await?;
         socket.sending.get_mut().node = node;
-        Ok(NativeDocumentLoad { role: self, loader, client })
+        Ok(NativeDocumentLoad { role: self, loader, client, target: target.to_owned() })
     }
 }
 
@@ -181,24 +182,54 @@ impl NativeDocumentLoad {
     /// Returns the same errors as [`super::NetworkRole::close`].
     pub fn close(self) -> io::Result<std::process::ExitStatus> { smol::block_on(self.shutdown()) }
 
-    /// Observes the native response head, drains its granted body pipe and waits for completion.
+    /// Follows document redirects, observes the final response head and drains its body pipe.
     ///
     /// # Errors
     /// Returns a network error from the child or an I/O error for an invalid response or pipe update.
-    pub async fn receive(mut self, observe: impl FnOnce(&super::DocumentResponseMetadata))
+    pub async fn receive(self, observe: impl FnOnce(&super::DocumentResponseMetadata))
+        -> Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError> {
+        self.receive_with_redirects(|_| std::ops::ControlFlow::Continue(()), observe).await
+    }
+
+    /// Observes each redirect before the next request. Break cancels the load and reaps the child.
+    ///
+    /// # Errors
+    /// Returns cancellation, the child's network error, or a control error for an invalid callback.
+    pub async fn receive_with_redirects(mut self, mut redirect: impl FnMut(&super::DocumentRedirect) -> std::ops::ControlFlow<()>,
+        observe: impl FnOnce(&super::DocumentResponseMetadata))
         -> Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError> {
         let socket = &mut self.role.socket;
         let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
-        let message = socket.receive_service_payload(link).await?;
-        let mut pipe = match message {
-            Some(super::InboundParcel::DocumentResponse(pipe)) if pipe.routing.sublink == self.client && pipe.routing.parcel_sequence == 0 => pipe,
-            Some(super::InboundParcel::ClientNotification(parcel, bytes)) if parcel.sublink == self.client && parcel.parcel_sequence == 0 => {
-                let error = super::native_service::document_completion::failure(&bytes)?;
-                self.finish_routes(1, None).await?;
-                self.reap().await?;
-                return Err(super::RequestError::Network(error));
+        let mut redirects = 0;
+        let mut policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
+        let mut pipe = loop {
+            match socket.receive_service_payload(link).await? {
+                Some(super::InboundParcel::DocumentResponse(pipe)) if pipe.routing.sublink == self.client && pipe.routing.parcel_sequence == redirects => break pipe,
+                Some(super::InboundParcel::ClientNotification(parcel, bytes)) if parcel.sublink == self.client && parcel.parcel_sequence == redirects => {
+                    use super::native_service::document_redirect::{ON_RECEIVE_REDIRECT, follow_message};
+                    if bytes.get(12..16) == Some(&ON_RECEIVE_REDIRECT.to_le_bytes()) {
+                        if redirects + 1 >= crate::navigation::MAX_DOCUMENT_REQUESTS as u64 { return Err(protocol("too many document redirect callbacks").into()); }
+                        let hop = super::DocumentRedirect::decode(&bytes, &self.target, policy)?;
+                        if redirect(&hop).is_break() {
+                            self.reap().await?;
+                            return Err(super::RequestError::Cancelled);
+                        }
+                        let context = socket.context_headers.get().ok_or_else(|| protocol("missing document context"))?;
+                        let decision = follow_message(&hop.destination, context.user_agent.as_bytes())?;
+                        let mut sending = socket.sending.lock().await;
+                        socket.write_native_parcel(self.loader, redirects, &mut sending.node, &decision).await?;
+                        redirects += 1;
+                        self.target = hop.destination;
+                        policy = hop.policy;
+                    } else {
+                        let error = super::native_service::document_completion::failure(&bytes)?;
+                        self.finish_routes(redirects + 1, None).await?;
+                        self.reap().await?;
+                        return Err(super::RequestError::Network(error));
+                    }
+                }
+                _ => return Err(protocol("missing native document response").into()),
             }
-            _ => return Err(protocol("missing native document response").into()),
         };
         let metadata = super::DocumentResponseMetadata::decode(&pipe.payload)?;
         let RouterTransfer::Bypassed { sublink, state_offset, decaying, decaying_length: 0, outgoing: 0 } = pipe.portal else {
@@ -219,7 +250,7 @@ impl NativeDocumentLoad {
             let Some(super::InboundParcel::ClientNotification(parcel, bytes)) = socket.receive_service_payload(link).await? else {
                 return Err(protocol("missing native document completion").into());
             };
-            if parcel.sublink == self.client && parcel.parcel_sequence == 1 {
+            if parcel.sublink == self.client && parcel.parcel_sequence == redirects + 1 {
                 break super::native_service::document_completion::status(&bytes, body.len() as u64, compressed)?;
             }
             if parcel.sublink != sublink || parcel.parcel_sequence != sequence { return Err(protocol("unexpected document pipe update").into()); }
@@ -234,7 +265,7 @@ impl NativeDocumentLoad {
             socket.write_native_parcel(sublink, sequence, &mut sending.node, &update).await?;
             advance(&mut sequence)?;
         };
-        self.finish_routes(2, Some((sublink, sequence))).await?;
+        self.finish_routes(redirects + 2, Some((sublink, sequence))).await?;
         self.reap().await?;
         if error != 0 { return Err(super::RequestError::Network(error)); }
         Ok((metadata, body))

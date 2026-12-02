@@ -173,8 +173,8 @@ def main() -> None:
     parser.add_argument('--network-witness', type=Path, help='compare the candidate network-role-witness against the same origin')
     parser.add_argument('--redirect', action='store_true', help='capture a frozen HTTP/1.1 redirect callback and browser follow decision')
     args = parser.parse_args()
-    if args.redirect and (args.http2 or args.network_witness):
-        parser.error('--redirect currently requires the frozen HTTP/1.1 fixture')
+    if args.redirect and args.http2:
+        parser.error('--redirect currently requires the HTTP/1.1 fixture')
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen HTTPS document comparison requires a native x86_64 host')
     root = launch.new_run_dir('network-https-document', 'x86_64')
@@ -220,13 +220,38 @@ def main() -> None:
     if observation['body'] != {'body': body.decode('ascii'), 'base64Encoded': False}:
         raise ValueError('frozen document body differs from origin bytes')
     expected = check_tls(payload, response['securityDetails'], peer, verified, args.http2, body, wire_body, args.gzip)
+    expected['redirects'] = []
+    if location:
+        callback = MojoPayload((root / 'receive-redirect.bin').read_bytes())
+        redirect_info = callback.octets(callback.structure(64, 24) + 8)
+        (root / 'redirect-info.bin').write_bytes(redirect_info)
+        head = callback.structure(72, 296)
+        encoded_length, = struct.unpack_from('<q', callback.payload, head + 64)
+        length, = struct.unpack_from('<q', callback.payload, head + 56)
+        ssl = callback.structure(head + 200, 64)
+        cert = callback.structure(ssl + 16, 24)
+        entries, count = callback.array(cert + 16, 8)
+        chain = [callback.octets(cert + 8), *(callback.octets(entries + i * 8) for i in range(count))]
+        expected['redirects'].append({
+            'url': 'https://' + case['host'] + location,
+            'headers': callback.octets(callback.structure(head + 32, 16) + 8).hex(),
+            'length': None if length == -1 else length, 'encoded': encoded_length,
+            'alpn': callback.octets(head + 104).decode('ascii'), 'peer': [der.hex() for der in chain],
+        })
     if args.network_witness:
         files = result['run_dir'] / 'fixture'
         (files / 'root.der').write_bytes(trust[0].der)
+        if location:
+            origin = 'https://' + case['host']
+            result['config']['native_redirect_requests'] = [
+                {'path': event['params']['request']['url'].removeprefix(origin), 'headers': event['params']['request']['headers']}
+                for event in raw['network'][case['name']]
+                if event['method'] == 'Network.requestWillBeSent' and event['params']['type'] == 'Document']
         candidate = subprocess.check_output(['docker', 'run', '--rm', '--network', 'none',
             '-v', f'{args.network_witness.resolve(strict=True)}:/network-witness:ro', '-v', f'{files}:/fixture:ro',
             '-v', f'{launch.ROOT}/oracle/launch:/launch:ro', '-v', f'{launch.ROOT}/oracle/harness/https:/https:ro',
-            launch.PROBE_IMAGE, 'python3', '-B', '/https/sidecar.py', json.dumps(result['config']), '--native-document'], timeout=60)
+            launch.PROBE_IMAGE, 'python3', '-B', '/https/sidecar.py', json.dumps(result['config']), '--native-document',
+            *([REDIRECT_AGENT] if location else [])], timeout=60)
         actual = json.loads(candidate)
         if actual != expected:
             fields = sorted(key for key in actual.keys() | expected.keys() if actual.get(key) != expected.get(key))

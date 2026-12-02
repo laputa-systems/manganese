@@ -29,6 +29,8 @@ pub struct DocumentGet {
 }
 
 impl DocumentGet {
+    pub(in crate::network_role) fn target(&self) -> &str { &self.target }
+
     pub(in crate::network_role) fn is_https(&self) -> bool { self.fields.url.is_cryptographic() }
 
     pub(in crate::network_role) fn new(target: &str, context: Option<&NetworkContextHeaders>) -> Result<Self, FetchError> {
@@ -39,16 +41,29 @@ impl DocumentGet {
         Ok(Self { target: target.to_owned(), fields: crate::navigation_info_with_defaults(target, agent.as_bytes(), language.as_bytes()) })
     }
 
+    pub(in crate::network_role) fn follow(&self, target: String, updates: super::document_redirect::HeaderUpdates) -> io::Result<Self> {
+        let url = http1::request_url::RequestUrl::parse(&target).map_err(|_| protocol("invalid redirected document"))?;
+        let mut fields = http1::request_headers::HttpRequestHeaders::default();
+        for (name, value) in &self.fields.caller_headers {
+            if name.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-fetch-")) { continue; }
+            fields.set(name, value).map_err(|_| protocol("invalid initial document header"))?;
+        }
+        updates.apply(&mut fields);
+        let info = crate::navigation_info_from_headers(url, &self.fields.user_agent, &self.fields.accept_language,
+            crate::UserActivation::Active, fields.into_fields());
+        Ok(Self { target, fields: info })
+    }
+
     /// Issues this GET through the configured SOCKS relay and verifies HTTPS using the supplied trust policy.
     ///
     /// # Errors
     /// Returns the HTTP, relay, TLS or cancellation failure reported by the document transport.
-    pub async fn fetch(self, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &tls_client::BrowserTls,
+    pub async fn fetch(&self, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &tls_client::BrowserTls,
         deadline: runtime::Deadline, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         if self.fields.url.is_cryptographic() {
             crate::https::https_context_navigation(relay, counter, &self.target, tls, deadline, &self.fields, log, cdp).await.outcome
         } else {
-            crate::http_request_through(relay, counter, &self.target, self.fields, None, Some(deadline), log, cdp,
+            crate::http_request_through(relay, counter, &self.target, self.fields.clone(), None, Some(deadline), log, cdp,
                 crate::content_decoding::BodyMode::Raw, None).await
         }
     }

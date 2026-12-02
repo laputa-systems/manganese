@@ -25,6 +25,7 @@ CLIENTHELLOS = {}
 H2FRAMES = {}
 FIRST_HEADERS = {}
 REQUEST_COOKIES = []
+NATIVE_REQUESTS = []
 H2SERVER = {}
 H1_FALLBACK = {}
 H1_ALPN = {}
@@ -551,6 +552,10 @@ class Socks(socketserver.BaseRequestHandler):
                 tls.recv(1)
             else:
                 path = request.partition(b'\r\n')[0].split(b' ')[1].decode('ascii')
+                if 'native_redirect_requests' in CONFIG:
+                    fields = [line.split(b':', 1) for line in request.split(b'\r\n\r\n', 1)[0].split(b'\r\n')[1:]]
+                    with LOCK:
+                        NATIVE_REQUESTS.append((path, [(name.lower().decode(), value.strip().decode()) for name, value in fields]))
                 if CONFIG.get('capture_request_cookies') and path != '/favicon.ico':
                     values = [line.partition(b':')[2].strip().decode('ascii')
                               for line in request.partition(b'\r\n\r\n')[0].split(b'\r\n')[1:]
@@ -680,17 +685,22 @@ def wait_event_any(self, session, deadline):
 
 
 Cdp.wait_event_any = wait_event_any
-if sys.argv[2:] == ['--native-document']:
+if sys.argv[2:3] == ['--native-document'] and len(sys.argv) in (3, 4):
     case, = CONFIG['cases']
     with Server((SOCKS['host'], SOCKS['port']), Socks) as peer:
         thread = threading.Thread(target=peer.serve_forever)
         thread.start()
         try:
             subprocess.run(['/network-witness', '--native-document', f"{SOCKS['host']}:{SOCKS['port']}", '/fixture/root.der',
-                            'https://' + case['host'] + case['path']], check=True, timeout=30)
+                            'https://' + case['host'] + case['path'], *sys.argv[3:]], check=True, timeout=30)
         finally:
             peer.shutdown()
             thread.join()
+    if 'native_redirect_requests' in CONFIG:
+        for (path, fields), expected in zip(NATIVE_REQUESTS, CONFIG['native_redirect_requests'], strict=True):
+            if path != expected['path'] or any([v for k, v in fields if k == name.lower()] != [value]
+                                               for name, value in expected['headers'].items()):
+                raise ValueError('candidate redirect request path or HTTP headers differ from Hydrogen')
     raise SystemExit(0)
 
 server = Server((SOCKS['host'], SOCKS['port']), Socks)

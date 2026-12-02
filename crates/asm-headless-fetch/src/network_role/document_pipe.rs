@@ -6,7 +6,7 @@ use std::sync::Arc;
 use services::parcel::{BodyPipeProducer, InlineParcel};
 use smol::io::AsyncWriteExt;
 
-use super::native_service::{BoundDocument, document_completion, document_response};
+use super::native_service::{BoundDocument, document_completion, document_redirect, document_response};
 use super::{ChildTransport, ERR_NOT_IMPLEMENTED, OutgoingChunk, Socket, advance, protocol};
 use crate::{Cdp, NetLog};
 use crate::cdp::NativeDocumentHead;
@@ -33,15 +33,21 @@ impl PipeReaderUpdates {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClientRoute {
+    sublink: u64,
+    sequence: u64,
+}
+
 impl Socket {
-    async fn publish_pipe(&self, client: u64, payload: &[u8]) -> io::Result<(BodyPipeProducer, u64, services::RouterState)> {
+    async fn publish_pipe(&self, client: ClientRoute, payload: &[u8]) -> io::Result<(BodyPipeProducer, u64, services::RouterState)> {
         let link = self.node_link.as_ref().ok_or_else(|| protocol("missing document node link"))?;
         let (producer, grant) = BodyPipeProducer::create()?;
         let route = link.allocate_sublinks(2)?;
         let state = link.allocate_router_state()?;
         state.mark_stable();
         let mut sending = self.sending.lock().await;
-        let parcel = InlineParcel { sublink: client, parcel_sequence: 0, node_sequence: sending.node, payload_len: payload.len() };
+        let parcel = InlineParcel { sublink: client.sublink, parcel_sequence: client.sequence, node_sequence: sending.node, payload_len: payload.len() };
         let fragment = link.allocate_data(payload)?;
         let endpoint = (route, route + 1, &state);
         let (frame, fd) = match &fragment {
@@ -61,6 +67,19 @@ impl Socket {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct RedirectDecision {
+    pub(super) loader: u64,
+    pub(super) sequence: u64,
+    follow: smol::channel::Sender<document_redirect::HeaderUpdates>,
+}
+
+impl RedirectDecision {
+    pub(super) fn apply(self, bytes: &[u8]) -> io::Result<()> {
+        self.follow.try_send(document_redirect::HeaderUpdates::decode(bytes)?).map_err(|_| protocol("redirect decision has no pending request"))
+    }
+}
+
 struct Published {
     encoded: u64,
     decoded: u64,
@@ -70,6 +89,7 @@ struct Published {
 
 enum DeliveryError {
     UnsupportedResponse,
+    Redirect(NativeDocumentHead),
     BodyFailure(i32, Published),
     Io(io::Error),
 }
@@ -115,15 +135,15 @@ impl DocumentPipe<'_> {
     }
 }
 
-async fn publish(socket: &Socket, client: u64, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
+async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
     heads: smol::channel::Receiver<NativeDocumentHead>,
     chunks: smol::channel::Receiver<OutgoingChunk>) -> Result<Published, DeliveryError> {
     let mut published = Published { encoded: 0, decoded: 0, header_bytes: 0, body_route: None };
     let Ok(head) = heads.recv().await else { return Ok(published); };
-    if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps)
-        || http1::redirect::is_redirect_status(head.headers.response_code()) {
+    if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps) {
         return Err(DeliveryError::UnsupportedResponse);
     }
+    if head.headers.is_redirect() { return Err(DeliveryError::Redirect(head)); }
     let mut gzip = match codings(&head.headers.header_lines()).as_slice() {
         [] if head.headers.enumerate_header(b"content-encoding").next().is_none() => None,
         [Coding::Gzip] => Some((GzipDecoder::new(), vec![0; 32768])),
@@ -165,32 +185,58 @@ async fn publish(socket: &Socket, client: u64, relay: std::net::SocketAddr, star
 
 pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, transport: Rc<ChildTransport>) -> io::Result<()> {
     let (loader, client) = document.endpoints();
-    let (_trigger, deadline) = runtime::Deadline::controlled();
-    let (head, heads) = smol::channel::bounded(1);
-    let (body, chunks) = smol::channel::bounded(1);
-    let start = document_response::ResponseTime::now();
-    let https = document.request.is_https();
-    let fetch = async {
-        let cdp = Cdp::native_document(head, body);
-        let result = document.request.fetch(transport.relay, Arc::clone(&transport.counter), &transport.tls,
-            deadline, &NetLog::disabled(), &cdp).await;
-        Ok((result, cdp.transport_length()))
-    };
-    let outcome = smol::future::try_zip(fetch, publish(&socket, client, transport.relay, start, https, heads, chunks)).await;
-    let (sequence, body_route, completion) = match outcome {
-        Ok(((result, length), published)) => {
-            let error = match result {
-                Err(e) => e.net_error().unwrap_or(crate::cdp::ERR_FAILED),
-                Ok(_) if published.body_route.is_some() => 0,
-                Ok(_) => return Err(protocol("document completed without a response head")),
-            };
-            let total = length.map_or(published.header_bytes + published.encoded, |n| n as u64);
-            (u64::from(published.body_route.is_some()), published.body_route, document_completion::finished(error, total, published.encoded, published.decoded))
-        }
-        Err(DeliveryError::UnsupportedResponse) => (0, None, document_completion::finished(ERR_NOT_IMPLEMENTED, 0, 0, 0)),
-        Err(DeliveryError::BodyFailure(error, published)) => (1, published.body_route,
-            document_completion::finished(error, published.header_bytes + published.encoded, published.encoded, published.decoded)),
-        Err(DeliveryError::Io(e)) => return Err(e),
+    let mut request = document.request;
+    let mut redirects = 0;
+    let mut policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
+    let (sequence, body_route, completion) = loop {
+        let (_trigger, deadline) = runtime::Deadline::controlled();
+        let (head, heads) = smol::channel::bounded(1);
+        let (body, chunks) = smol::channel::bounded(1);
+        let start = document_response::ResponseTime::now();
+        let https = request.is_https();
+        let fetch = async {
+            let cdp = Cdp::native_document(head, body);
+            let result = request.fetch(transport.relay, Arc::clone(&transport.counter), &transport.tls,
+                deadline, &NetLog::disabled(), &cdp).await;
+            Ok((result, cdp.transport_length()))
+        };
+        let route = ClientRoute { sublink: client, sequence: redirects };
+        let outcome = smol::future::try_zip(fetch, publish(&socket, route, transport.relay, start, https, heads, chunks)).await;
+        match outcome {
+            Ok(((result, length), published)) => {
+                let error = match result {
+                    Err(e) => e.net_error().unwrap_or(crate::cdp::ERR_FAILED),
+                    Ok(_) if published.body_route.is_some() => 0,
+                    Ok(_) => return Err(protocol("document completed without a response head")),
+                };
+                let total = length.map_or(published.header_bytes + published.encoded, |n| n as u64);
+                break (redirects + u64::from(published.body_route.is_some()), published.body_route, document_completion::finished(error, total, published.encoded, published.decoded));
+            }
+            Err(DeliveryError::Redirect(head)) => {
+                if redirects + 1 >= crate::navigation::MAX_DOCUMENT_REQUESTS as u64 {
+                    break (redirects, None, document_completion::finished(crate::RedirectFailure::TooMany.net_error(), 0, 0, 0));
+                }
+                let target = match document_redirect::destination(request.target(), &head.headers) {
+                    Ok(target) => target,
+                    Err(error) => break (redirects, None, document_completion::finished(error.net_error(), 0, 0, 0)),
+                };
+                policy = document_redirect::policy(&head.headers, policy);
+                let callback = document_redirect::callback(&target, policy, &head, transport.relay, start)?;
+                let (follow, decision) = smol::channel::bounded(1);
+                socket.redirect_decision.replace(Some(RedirectDecision { loader, sequence: redirects, follow }));
+                {
+                    let mut sending = socket.sending.lock().await;
+                    socket.write_native_parcel(client, redirects, &mut sending.node, &callback).await?;
+                }
+                let updates = decision.recv().await.map_err(|_| protocol("missing document follow decision"))?;
+                request = request.follow(target, updates)?;
+                redirects += 1;
+            }
+            Err(DeliveryError::UnsupportedResponse) => break (redirects, None, document_completion::finished(ERR_NOT_IMPLEMENTED, 0, 0, 0)),
+            Err(DeliveryError::BodyFailure(error, published)) => break (redirects + 1, published.body_route,
+                document_completion::finished(error, published.header_bytes + published.encoded, published.encoded, published.decoded)),
+            Err(DeliveryError::Io(e)) => return Err(e),
+        };
     };
     let mut sending = socket.sending.lock().await;
     socket.write_native_parcel(client, sequence, &mut sending.node, &completion).await?;

@@ -109,6 +109,13 @@ fn write_ssl_info(bytes: &mut Vec<u8>, pointer: usize, session: &tls_client::Ses
 
 pub(in crate::network_role) fn response_message(response: &NativeDocumentHead, relay: SocketAddr,
     start: ResponseTime, received: ResponseTime) -> io::Result<Vec<u8>> {
+    let mut bytes = notification(ON_RECEIVE_RESPONSE, 96);
+    field(&mut bytes, 56, 40);
+    with_head(bytes, 64, response, relay, start, received)
+}
+
+pub(super) fn with_head(mut bytes: Vec<u8>, pointer: usize, response: &NativeDocumentHead, relay: SocketAddr,
+    start: ResponseTime, received: ResponseTime) -> io::Result<Vec<u8>> {
     let headers = &response.headers;
     let raw = headers.serialize_for_mojo();
     let content_type = headers.normalized_header(b"content-type").unwrap_or_default();
@@ -117,9 +124,7 @@ pub(in crate::network_role) fn response_message(response: &NativeDocumentHead, r
     if raw.len() + mime.len() + charset.len() + 2048 > services::MAX_FRAME_SIZE {
         return Err(protocol("document head exceeds channel capacity"));
     }
-    let mut bytes = notification(ON_RECEIVE_RESPONSE, 96);
-    field(&mut bytes, 56, 40);
-    let head = object(&mut bytes, 64, 296);
+    let head = object(&mut bytes, pointer, 296);
     for (offset, time) in [(8, start.wall), (16, received.wall), (24, received.wall)] {
         scalar(&mut bytes, head + offset, time);
     }
@@ -127,7 +132,7 @@ pub(in crate::network_role) fn response_message(response: &NativeDocumentHead, r
     string(&mut bytes, wrapper + 8, &raw);
     string(&mut bytes, head + 40, mime.as_bytes());
     string(&mut bytes, head + 48, charset.as_bytes());
-    let decoded_length = headers.content_length().filter(|_| headers.enumerate_header(b"content-encoding").next().is_none());
+    let decoded_length = headers.content_length().filter(|_| !headers.is_redirect() && headers.enumerate_header(b"content-encoding").next().is_none());
     field(&mut bytes, head + 56, decoded_length.unwrap_or(-1) as u64);
     field(&mut bytes, head + 64, response.header_bytes);
     let version = headers.version();
@@ -235,8 +240,13 @@ impl DocumentResponseMetadata {
             || wide(payload, 72) != 0 || wide(payload, 80) != 0 || wide(payload, 88) != 0 {
             return Err(invalid());
         }
-        let mut objects = Objects { bytes: payload, next: 96 };
-        let head = objects.structure(64, 296)?;
+        Self::from_head(Objects { bytes: payload, next: 96 }, 64)
+    }
+
+    pub(super) fn from_head(mut objects: Objects<'_>, pointer: usize) -> io::Result<Self> {
+        let payload = objects.bytes;
+        let invalid = || protocol("invalid document response head");
+        let head = objects.structure(pointer, 296)?;
         for field in [8, 16, 24] { objects.structure(head + field, 16)?; }
         let wrapper = objects.structure(head + 32, 16)?;
         let (start, len) = objects.array(wrapper + 8, 1)?;

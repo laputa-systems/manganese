@@ -11,6 +11,8 @@ pub use native_service::document_loader::{DocumentGet, DocumentLoaderStart};
 #[doc(inline)]
 pub use native_service::document_request::document_get_http_fields;
 #[doc(inline)]
+pub use native_service::document_redirect::DocumentRedirect;
+#[doc(inline)]
 pub use native_service::document_response::{DocumentHandshake, DocumentResponseMetadata, DocumentTlsInfo};
 
 use std::collections::HashMap;
@@ -591,6 +593,7 @@ pub(crate) struct Socket {
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
+    redirect_decision: RefCell<Option<document_pipe::RedirectDecision>>,
     pipe_reader: RefCell<Option<document_pipe::PipeReaderUpdates>>,
     document_factory: Option<u64>,
     browser_routes: HashMap<u64, services::RouterState>,
@@ -606,7 +609,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), pipe_reader: Default::default(), document_factory: None, browser_routes: HashMap::new() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, browser_routes: HashMap::new() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -767,6 +770,14 @@ impl Socket {
                 let update = bytes.as_slice().try_into().map_err(|_| protocol("invalid document pipe read size"))?;
                 reader.ack(update)?;
                 advance(&mut reader.sequence)?;
+                continue;
+            }
+            if self.redirect_decision.borrow().as_ref().is_some_and(|pending| pending.loader == parcel.sublink) {
+                let pending = self.redirect_decision.take().expect("the document loader owns the pending decision");
+                if !routers.is_empty() || parcel.parcel_sequence != pending.sequence {
+                    return Err(protocol("unexpected redirect decision sequence"));
+                }
+                pending.apply(&bytes)?;
                 continue;
             }
             if self.document_factory.is_some() && self.browser_routes.contains_key(&parcel.sublink) && routers.is_empty() {
