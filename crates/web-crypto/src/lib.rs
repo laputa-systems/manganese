@@ -18,6 +18,7 @@ pub enum Error {
     Syntax,
     InvalidAccess,
     Operation,
+    QuotaExceeded,
     Unsupported,
 }
 
@@ -62,6 +63,29 @@ pub enum KeyUsage {
     DeriveKey,
 }
 
+/// Fills a Web Crypto integer array's byte storage after the caller checks its type.
+/// Returns `QuotaExceeded` above 65,536 bytes and `Operation` if the system RNG fails.
+pub fn get_random_values(bytes: &mut [u8]) -> Result<(), Error> {
+    if bytes.len() > 65536 { return Err(Error::QuotaExceeded); }
+    graviola::random::fill(bytes).map_err(|_| Error::Operation)
+}
+
+fn random_key_bytes(length_bits: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let length = (length_bits as usize).div_ceil(8);
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes.try_reserve_exact(length).map_err(|_| Error::Operation)?;
+    bytes.resize(length, 0);
+    graviola::random::fill(&mut bytes).map_err(|_| Error::Operation)?;
+    let remainder = length_bits % 8;
+    if remainder != 0 { bytes[length - 1] &= 0xff << (8 - remainder); }
+    Ok(bytes)
+}
+
+fn ordered_usages(usages: &[KeyUsage], allowed: &[KeyUsage]) -> Result<Vec<KeyUsage>, Error> {
+    if usages.iter().any(|usage| !allowed.contains(usage)) { return Err(Error::Syntax); }
+    Ok(allowed.iter().copied().filter(|usage| usages.contains(usage)).collect())
+}
+
 struct KeyMaterial {
     bytes: Zeroizing<Vec<u8>>,
     extractable: Extractability,
@@ -96,6 +120,18 @@ impl std::fmt::Debug for AesGcmKey {
 }
 
 impl AesGcmKey {
+    /// Generates a 128- or 256-bit key using the system RNG.
+    pub fn generate(length_bits: u16, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
+        if !matches!(length_bits, 128 | 256) { return Err(Error::Operation); }
+        if usages.is_empty() { return Err(Error::Syntax); }
+        let bytes = random_key_bytes(u32::from(length_bits))?;
+        Ok(Self(KeyMaterial { bytes, extractable, usages }))
+    }
+
+    pub fn length_bits(&self) -> usize { self.0.bytes.len() * 8 }
+    pub fn usages(&self) -> &[KeyUsage] { &self.0.usages }
+
     pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         if usages.iter().any(|u| !matches!(u, KeyUsage::Encrypt | KeyUsage::Decrypt | KeyUsage::WrapKey | KeyUsage::UnwrapKey)) {
             return Err(Error::Syntax);
@@ -157,6 +193,7 @@ fn parameters<'a>(iv: &'a [u8], aad: &[u8], tag_bits: u16, data_len: usize) -> R
 pub struct HmacKey {
     material: KeyMaterial,
     hash: HashAlgorithm,
+    length_bits: usize,
 }
 
 impl std::fmt::Debug for HmacKey {
@@ -164,10 +201,23 @@ impl std::fmt::Debug for HmacKey {
 }
 
 impl HmacKey {
+    /// Generates a key using the system RNG; omitted length selects the hash block size.
+    pub fn generate(hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let usages = ordered_usages(usages, &[KeyUsage::Sign, KeyUsage::Verify])?;
+        let length_bits = length_bits.unwrap_or(match hash { HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 });
+        if length_bits == 0 { return Err(Error::Operation); }
+        if usages.is_empty() { return Err(Error::Syntax); }
+        let bytes = random_key_bytes(length_bits)?;
+        Ok(Self { material: KeyMaterial { bytes, extractable, usages }, hash, length_bits: length_bits as usize })
+    }
+
+    pub fn length_bits(&self) -> usize { self.length_bits }
+    pub fn usages(&self) -> &[KeyUsage] { &self.material.usages }
+
     pub fn import_raw(bytes: &[u8], hash: HashAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         if usages.iter().any(|u| !matches!(u, KeyUsage::Sign | KeyUsage::Verify)) { return Err(Error::Syntax); }
         if bytes.is_empty() { return Err(Error::Data); }
-        Ok(Self { material: KeyMaterial::new(bytes, extractable, usages)?, hash })
+        Ok(Self { material: KeyMaterial::new(bytes, extractable, usages)?, hash, length_bits: bytes.len() * 8 })
     }
 
     /// Imports a symmetric JWK after Web IDL conversion.
