@@ -921,9 +921,9 @@ headless launch uses an in-process network service. The candidate uses the
 Linux out-of-process policy as its source reference. [Pinned Chromium socket
 policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/bpf_network_policy_linux.cc)
 
-The network worker receives no pathname grants. Trust material is loaded before
-filter installation, and the browser owns the profile, cache and download
-paths. The filter returns `EPERM` for direct opens and pathname mutations
+The network worker receives no pathname grants. The browser owns the trust
+anchor, profile, cache and download paths. The filter returns `EPERM` for
+direct opens and pathname mutations
 including creation, rename and unlink. It traps `openat2`, file-handle opens
 and `io_uring` entry points. Already-open descriptors remain usable. The
 kernel probes verify the original file stays intact, new paths stay absent,
@@ -931,6 +931,21 @@ and the preopened file can still be read. Chromium's out-of-process policy
 can delegate some pathname operations to a broker. Its allowlisted grants
 and metadata handling remain open. [Pinned Chromium network broker
 hook](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc)
+
+The document launcher reads the DER trust anchor in the browser and copies
+it into a fixed-size `MFD_NOEXEC_SEAL` memfd through a shared mapping. It unmaps
+the writer, closes the writable handle, and queues a read-only descriptor
+with `SCM_RIGHTS` before exec. The child installs its sandbox, then checks
+the one-byte bootstrap version, descriptor count, access mode, type and
+size. It receives the handle with close-on-exec set, snapshots it with a
+bounded positional read, and closes it before serving requests. The launch
+message uses the inherited socket and leaves subsequent request frames intact.
+The network-role test supplies an unrelated anchor and verifies that the
+worker rejects the origin. The ABI trace matches the census for the new
+descriptor receive. The connected socket supplies a null source address
+to `recvmsg`. [Rustix backlog RSTX-4](https://github.com/laputa-systems/rustix/blob/7646fd4b0a47b83a5282bc0f3f699f182b66f76d/TODO.md#rstx-4--p3--receive-ancillary-data-without-requesting-a-peer-address)
+
+General transferable mappings and Mojo handle ownership remain under M4.
 
 Run the kernel decision tests with:
 
@@ -1061,19 +1076,20 @@ The same trace matched epoll creation and registration, IPv4 relay socket
 setup, and inherited peer validation. Smol lets the network worker's executor
 drive the stream reactor directly. The process-host test checks that the
 worker serves a request with one thread. The separate Smol helper's timed
-`FUTEX_WAIT_BITSET_PRIVATE` entry disappears. The request trace found 10 of 85
+`FUTEX_WAIT_BITSET_PRIVATE` entry disappears. With the shared-memory bootstrap,
+the request trace found 10 of 90
 entries outside the census. Five `rt_sigaction` combinations occur during
 child launch before `execve`. The other four signal combinations and the
 main thread's alternate-stack `MAP_STACK` mapping occur in Rust startup
 after `execve`.
-To trace all ten network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run found the same 10 of 88 entries
+To trace all eleven network-role tests, replace the `--exact` argument and its
+test name with `--test-threads=1`. That run found the same 10 of 93 entries
 outside the census. For a focused trace of refused connects, select
 `the_network_role_reports_relay_refusal_without_contacting_the_origin`.
 Smol arms both directions for the connect waiter, then reads `SO_ERROR`.
 Five runs matched the censused `epoll_pwait` results and reported the
 expected relay error. The diagnostic clock uses Rustix's `use-libc-auxv`
-option to read the image's existing auxiliary vector. The ten-test trace
+option to read the image's existing auxiliary vector. The full network-role trace
 shows the request timestamps were collected with no `PR_GET_AUXV` or
 `CLOCK_MONOTONIC` syscall.
 

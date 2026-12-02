@@ -8,6 +8,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::net::{RecvFlags, recv};
 
+mod bootstrap;
+
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 
@@ -55,6 +57,18 @@ impl Channel {
         let fd = io::stdin().as_fd().try_clone_to_owned()?;
         validate_peer(fd.as_fd())?;
         Ok(Self(UnixStream::from(fd)))
+    }
+
+    /// Attach to the inherited socket and consume its queued launch payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the socket is invalid, the bootstrap is absent or
+    /// malformed, or the read-only descriptor cannot provide a bounded snapshot.
+    pub fn attach_stdin_with_bootstrap() -> io::Result<(Self, Vec<u8>)> {
+        let channel = Self::attach_stdin()?;
+        let bytes = bootstrap::receive(&channel.0)?;
+        Ok((channel, bytes))
     }
 
     /// Write a frame. A partial I/O failure leaves the channel unusable.
@@ -147,8 +161,26 @@ pub struct NetworkProcess {
 
 impl NetworkProcess {
     /// Start a role with its private socket installed as standard input.
-    pub fn spawn(mut command: Command) -> io::Result<Self> {
+    pub fn spawn(command: Command) -> io::Result<Self> {
         let (parent, child_socket) = UnixStream::pair()?;
+        Self::spawn_on_channel(command, parent, child_socket)
+    }
+
+    /// Queue a payload in shared memory and start the role with its socket on stdin.
+    ///
+    /// The child must consume the bootstrap before reading ordinary frames.
+    ///
+    /// # Errors
+    ///
+    /// Rejects payloads outside `1..=MAX_FRAME_SIZE` and reports any descriptor,
+    /// transfer or process-launch error.
+    pub fn spawn_with_bootstrap(command: Command, payload: &[u8]) -> io::Result<Self> {
+        let (parent, child_socket) = UnixStream::pair()?;
+        bootstrap::queue(&parent, payload)?;
+        Self::spawn_on_channel(command, parent, child_socket)
+    }
+
+    fn spawn_on_channel(mut command: Command, parent: UnixStream, child_socket: UnixStream) -> io::Result<Self> {
         let control = parent.try_clone()?;
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
         let child = command.spawn()?;

@@ -17,12 +17,12 @@ fn main() -> io::Result<()> {
     if mode == "--inspect-h2-request" && args.next().is_none() { return inspect_h2_request(&address); }
     let relay = address.parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     match mode.as_str() {
-        "--network-role" if args.next().is_none() => network_role::serve(relay, fixture_tls()),
+        "--network-role" => match args.next().as_deref() {
+            None => network_role::serve(relay, fixture_tls()),
+            Some("--bootstrap-anchor") if args.next().is_none() => network_role::serve_with_inherited_trust_anchor(relay),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected network role argument")),
+        },
         "--network-role-rsa" if args.next().is_none() => network_role::serve(relay, rsa_fixture_tls()),
-        "--network-role-root" => {
-            let root = args.next().filter(|_| args.next().is_none()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected one trust root"))?;
-            network_role::serve(relay, trusted_tls(std::fs::read(root)?))
-        }
         "--browser-local" | "--browser-process" | "--download-profile-local" | "--download-profile-process" => {
             let directory = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile path"))?);
             let location = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache or download path"))?);
@@ -39,13 +39,16 @@ fn main() -> io::Result<()> {
             }
             let endpoint = SocketAddr::from(([127, 0, 0, 1], 0));
             let local = || Arc::new(ConnectionCounter::default());
+            let local_trust = trust_root.as_ref().map(std::fs::read).transpose()?;
             let process = || -> io::Result<NetworkRole> {
                 let mut command = Command::new(std::env::current_exe()?);
-                if let Some(root) = &trust_root { command.arg("--network-role-root").arg(relay.to_string()).arg(root); }
-                else { command.arg("--network-role").arg(relay.to_string()); }
+                command.arg("--network-role").arg(relay.to_string());
+                if let Some(anchor) = &local_trust {
+                    command.arg("--bootstrap-anchor");
+                    return NetworkRole::spawn_with_trust_anchor(command, anchor);
+                }
                 NetworkRole::spawn(command)
             };
-            let local_trust = trust_root.as_ref().map(std::fs::read).transpose()?;
             let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
             let service = match mode.as_str() {
                 "--browser-local" => NavigationService::start_with_profile_storage(endpoint, relay, local(), fixture_tls,

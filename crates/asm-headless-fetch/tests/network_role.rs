@@ -6,13 +6,17 @@ use std::time::Duration;
 
 use asm_headless_fetch::network_role::{NetworkRole, RequestError};
 use asm_headless_fetch::{NavigationService};
-use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, RelayMode, spawn_relay};
+use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, ROOT, RelayMode, spawn_relay};
 use runtime::Deadline;
 
 fn spawn(relay: SocketAddr) -> NetworkRole {
+    spawn_with_anchor(relay, ROOT)
+}
+
+fn spawn_with_anchor(relay: SocketAddr, anchor: &[u8]) -> NetworkRole {
     let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
-    command.arg("--network-role").arg(relay.to_string());
-    let role = NetworkRole::spawn(command).unwrap();
+    command.arg("--network-role").arg(relay.to_string()).arg("--bootstrap-anchor");
+    let role = NetworkRole::spawn_with_trust_anchor(command, anchor).unwrap();
     assert_ne!(role.pid(), std::process::id());
     role
 }
@@ -120,6 +124,20 @@ fn the_network_role_propagates_certificate_rejection() {
 }
 
 #[test]
+fn the_execed_network_role_uses_the_anchor_sent_by_its_parent() {
+    let origin = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let mut worker = spawn_with_anchor(relay.address(), include_bytes!("../data/rsa-root.der"));
+    let result = smol::block_on(worker.fetch("https://verified.https.test/bootstrap", Deadline::after(Duration::from_secs(5)).unwrap()));
+    assert!(matches!(result, Err(RequestError::Network(-202))), "{result:?}");
+    assert!(worker.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
 fn network_worker_applies_process_host_policy_before_serving_requests() {
     let field = |status: &str, key: &str| {
         status.lines().find_map(|line| line.strip_prefix(key)).map(str::trim).map(str::to_owned)
@@ -142,6 +160,7 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
         let fd = fd.unwrap();
         let target = std::fs::read_link(fd.path()).unwrap();
         assert_ne!(target, Path::new("anon_inode:[timerfd]"));
+        assert_ne!(target, Path::new("/memfd:manganese-bootstrap (deleted)"));
         if target == Path::new("anon_inode:[eventpoll]") {
             let info = std::fs::read_to_string(child.join("fdinfo").join(fd.file_name())).unwrap();
             let flags = u32::from_str_radix(&field(&info, "flags:").unwrap(), 8).unwrap();

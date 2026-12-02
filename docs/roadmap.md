@@ -4,7 +4,7 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Active 2026-12-02.** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and filters socket creation, exec, and direct pathname opens and mutations before serving inherited IPC. One thread drives the network reactor using the censused epoll operations. [M4 process-host evidence](oracle.md#network-process-request-witness)
+- **Active 2026-12-02.** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and filters socket creation, exec, and direct pathname opens and mutations. The browser queues a read-only shared-memory trust anchor for the child before exec. One thread drives the network reactor using the censused epoll operations. [M4 process-host evidence](oracle.md#network-process-request-witness)
 - **Service handoff:** The bounded [M3 service checkpoint](#m3-service-checkpoint) passed. Both transports completed Resume and the held-body redirect checks. Remaining M3 service work stays with its existing owners.
 - **Next.** Resolve the stack mapping and signal ABI differences in process startup while preserving alternate-stack fault handling. Extend the network role's syscall and broker policy while preserving the verified request behavior. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
 - **Environment:** N5's eleven Shadowdriver categories passed on frozen Hydrogen. N6 is resolved for the current lock. Candidate client compatibility, the appliance relay, N4, N8, and the long soak remain open. [Environment gates](#needs-environment)
@@ -248,9 +248,10 @@ their existing service owners.
 The network service is the first process-host consumer. The real child sets
 Linux `NoNewPrivs` and installs a synchronized filter before serving its
 inherited IPC channel. Native Linux tests confirm socket, exec and pathname
-decisions and continued use of preopened descriptors. Profile, cache and
-download paths belong to the browser. The document service builds without
-assembly test support.
+decisions and continued use of preopened descriptors. The browser owns the
+trust anchor, profile, cache and download paths. It supplies the anchor over
+inherited IPC via a fixed-size shared-memory descriptor. The document service
+builds without assembly test support.
 The ABI diagnostic compares the network child's completed traces with the
 frozen census. The censused `fcntl` operation sets up the IPC socket.
 Smol's reactor sends the network child's observed deadlines to `epoll_pwait`.

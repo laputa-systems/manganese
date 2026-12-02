@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use smol::Async;
 use smol::io::{AsyncReadExt, AsyncWriteExt};
-use tls_client::BrowserTls;
+use tls_client::{BrowserTls, CertificatePolicy, TrustEntry, TrustKind};
 
 use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
 use crate::document_cache::MAX_ENTRY_BYTES;
@@ -346,7 +346,21 @@ impl NetworkRole {
     /// # Errors
     /// Returns an I/O error when the connection cannot be opened or the process cannot be started.
     pub fn spawn(command: Command) -> io::Result<Self> {
-        let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
+        Self::from_process(services::NetworkProcess::spawn(command)?)
+    }
+
+    /// Starts the supplied network role with a DER trust anchor on its private channel.
+    ///
+    /// The child receives the anchor through [`serve_with_inherited_trust_anchor`].
+    ///
+    /// # Errors
+    /// Returns an I/O error if the shared bootstrap, socket, or child cannot be created.
+    pub fn spawn_with_trust_anchor(command: Command, der: &[u8]) -> io::Result<Self> {
+        Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, der)?)
+    }
+
+    fn from_process(worker: services::NetworkProcess) -> io::Result<Self> {
+        let (channel, process) = worker.into_parts();
         let socket = Socket::new(channel.into_stream())?;
         Ok(Self { socket, process, sequence: 0 })
     }
@@ -485,9 +499,28 @@ impl Socket {
 /// Returns an error for failure to apply the child privilege policy, a malformed control
 /// session, or failure to establish its inherited socket.
 pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
+    serve_with_bootstrap(relay, || Ok((services::Channel::attach_stdin()?, tls)))
+}
+
+/// Runs the network role using the DER trust anchor queued by its launcher.
+///
+/// # Errors
+/// Returns an error for sandbox or socket initialization, invalid bootstrap,
+/// or a malformed control session.
+pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
+    serve_with_bootstrap(relay, || {
+        let (channel, der) = services::Channel::attach_stdin_with_bootstrap()?;
+        let anchor = TrustEntry { kind: TrustKind::Anchor, der, dns_names: Vec::new(), cidrs: Vec::new() };
+        Ok((channel, BrowserTls::new(CertificatePolicy::new(vec![anchor]))))
+    })
+}
+
+fn serve_with_bootstrap(relay: SocketAddr,
+    initialize: impl FnOnce() -> io::Result<(services::Channel, BrowserTls)>) -> io::Result<()> {
     let sandbox = crate::network_sandbox::install()?;
     smol::initialize_caller_driven_stream_reactor(sandbox.new_epoll()?)?;
-    let socket = Rc::new(Socket::new(services::Channel::attach_stdin()?.into_stream())?);
+    let (channel, tls) = initialize()?;
+    let socket = Rc::new(Socket::new(channel.into_stream())?);
     let executor = Rc::new(smol::LocalExecutor::new());
     let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,
         sessions: crate::https::DocumentSessions::new(&executor) });
