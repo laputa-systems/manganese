@@ -1659,11 +1659,11 @@ async fn https_request_through(
             tasks.borrow_mut().clear();
             retained.release();
         };
+        let _cdp_guard = CdpRequestGuard(cdp);
         match &kind {
             HttpsRequest::Streamed(streamed) => cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url),
-            _ => cdp.document_request(url, &info, &request),
+            _ => cdp.document_request(url, &info, &request).await,
         }
-        let _cdp_guard = CdpRequestGuard(cdp);
         let pending = match crate::document_cache::lookup(cache.as_ref(), url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,

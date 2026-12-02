@@ -129,6 +129,52 @@ pub(crate) enum SessionControl {
     LifecycleEnabled(bool),
 }
 
+pub(crate) enum FetchCommand {
+    Enable,
+    Disable,
+    Continue(String),
+}
+
+pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i32, FetchCommand), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if !attached && !command.session_id().is_empty() { return None; }
+    let id = command.call_id()?;
+    let fields = match command.method() {
+        b"Fetch.enable" => &[
+            Field { name: "patterns", kind: FieldKind::Array, optional: true },
+            Field { name: "handleAuthRequests", kind: FieldKind::Bool, optional: true },
+        ][..],
+        b"Fetch.disable" => &[],
+        b"Fetch.continueRequest" => &[
+            Field { name: "requestId", kind: FieldKind::String, optional: false },
+            Field { name: "url", kind: FieldKind::String, optional: true },
+            Field { name: "method", kind: FieldKind::String, optional: true },
+            Field { name: "postData", kind: FieldKind::String, optional: true },
+            Field { name: "headers", kind: FieldKind::Array, optional: true },
+            Field { name: "interceptResponse", kind: FieldKind::Bool, optional: true },
+        ][..],
+        _ => return None,
+    };
+    let values = match deserialize_params(command.params(), fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    let result = match command.method() {
+        b"Fetch.enable" if values[0].is_none() && values[1] != Some(FieldValue::Bool(true)) => Ok(FetchCommand::Enable),
+        b"Fetch.disable" => Ok(FetchCommand::Disable),
+        b"Fetch.continueRequest" if values[1..5].iter().all(Option::is_none) && values[5] != Some(FieldValue::Bool(true)) => {
+            Ok(FetchCommand::Continue(string_field(&values, 0).expect("the request ID is required").to_owned()))
+        }
+        _ => Err(Reply::error(Some(id), INVALID_PARAMS, "Unsupported request interception options").serialize()),
+    };
+    Some(result.map(|action| (id, action)))
+}
+
+pub(crate) fn unknown_interception(id: i32) -> Vec<u8> {
+    Reply::error(Some(id), INVALID_PARAMS, "Invalid InterceptionId.").serialize()
+}
+
 pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(i32, SessionControl), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;

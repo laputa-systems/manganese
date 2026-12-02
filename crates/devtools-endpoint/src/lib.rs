@@ -9,6 +9,7 @@ pub mod dispatchable;
 mod document_body;
 mod downloads;
 pub mod endpoint;
+mod fetch_interception;
 pub mod handler;
 pub mod json;
 pub mod json_parser;

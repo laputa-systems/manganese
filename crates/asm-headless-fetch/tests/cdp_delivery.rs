@@ -16,6 +16,65 @@ const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Leng
 const CLIENT_KEY: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
 const WITNESS_URL: &str = "https://verified.https.test/witness";
 
+#[test]
+fn fetch_pause_requires_the_owning_session_before_socks_egress() {
+    for process in [false, true] {
+        let mut relay = spawn_relay(RelayMode::Capture { response: PAGE.to_vec() });
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = if process {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.arg("--network-role").arg(relay.address().to_string());
+            NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
+        } else {
+            NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
+        };
+        let target = format!("/devtools/page/{}", launch::PAGE_ID);
+        let mut owner = Client::open(service.endpoint().local_addr(), &target);
+        let mut other = Client::open(service.endpoint().local_addr(), &target);
+        owner.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(owner.read_text(), r#"{"id":1,"result":{}}"#);
+        owner.send_text(br#"{"id":2,"method":"Fetch.enable"}"#);
+        assert_eq!(owner.read_text(), r#"{"id":2,"result":{}}"#);
+
+        other.send_text(br#"{"id":3,"method":"Page.navigate","params":{"url":"http://forms.test/continued"}}"#);
+        let network: serde_json_lenient::Value = serde_json_lenient::from_str(&owner.read_text()).unwrap();
+        assert_eq!(network["method"], "Network.requestWillBeSent");
+        let paused: serde_json_lenient::Value = serde_json_lenient::from_str(&owner.read_text()).unwrap();
+        assert_eq!(paused["method"], "Fetch.requestPaused");
+        assert_eq!(paused["params"]["networkId"], network["params"]["requestId"]);
+        assert_eq!(paused["params"]["request"]["url"], "http://forms.test/continued");
+        assert_eq!(paused["params"]["resourceType"], "Document");
+        assert!(!relay.observations().handshake.load(std::sync::atomic::Ordering::SeqCst));
+
+        let id = paused["params"]["requestId"].as_str().unwrap();
+        let resume = format!(r#"{{"id":4,"method":"Fetch.continueRequest","params":{{"requestId":"{id}"}}}}"#);
+        other.send_text(resume.as_bytes());
+        assert!(other.read_text().contains("Invalid InterceptionId"));
+        assert!(!relay.observations().handshake.load(std::sync::atomic::Ordering::SeqCst));
+        owner.send_text(resume.as_bytes());
+        assert!(other.read_text().contains(r#""id":3,"result""#));
+        assert_eq!(completion(&service).outcome.unwrap().status, 200);
+        assert!(relay.observations().request_bytes.lock().unwrap().starts_with(b"GET /continued "));
+
+        other.send_text(br#"{"id":5,"method":"Page.navigate","params":{"url":"http://forms.test/detached"}}"#);
+        loop {
+            let event: serde_json_lenient::Value = serde_json_lenient::from_str(&owner.read_text()).unwrap();
+            if event["method"] == "Fetch.requestPaused" {
+                assert_eq!(event["params"]["request"]["url"], "http://forms.test/detached");
+                break;
+            }
+        }
+        assert!(relay.observations().request_bytes.lock().unwrap().starts_with(b"GET /continued "));
+        owner.close_and_expect_shutdown();
+        assert!(other.read_text().contains(r#""id":5,"result""#));
+        assert_eq!(completion(&service).outcome.unwrap().status, 200);
+        assert!(relay.observations().request_bytes.lock().unwrap().starts_with(b"GET /detached "));
+        other.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

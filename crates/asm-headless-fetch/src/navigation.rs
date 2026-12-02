@@ -106,8 +106,8 @@ impl PageNetwork {
         let mut expected = crate::navigation_request_info(url);
         headers.apply(&mut expected);
         let mut request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
-        cdp.document_request(url, &expected, &request);
         let _guard = crate::https::CdpRequestGuard(cdp);
+        cdp.document_request(url, &expected, &request).await;
         let pending = match crate::document_cache::lookup(headers.cache.as_ref(), url, &mut expected, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
@@ -909,7 +909,9 @@ fn watch_navigation(publisher: &EventPublisher, frame_id: &str, loader_id: &str)
     let (head, incoming) = smol::channel::bounded(1);
     let publisher = publisher.clone();
     let page = Session::Page(frame_id.to_owned());
-    let cdp = Cdp::with_navigation(head, frame_id.to_owned(), loader_id.to_owned(), move |event| { publisher.publish(&page, event); });
+    let events = publisher.clone();
+    let mut cdp = Cdp::with_navigation(head, frame_id.to_owned(), loader_id.to_owned(), move |event| { events.publish(&page, event); });
+    cdp.connect_fetch(publisher);
     (cdp, incoming)
 }
 

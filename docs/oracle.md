@@ -709,6 +709,26 @@ identity and the payload shape. A separate integration test correlates canceled
 and completed requests with the actual relay and browser outcomes. Renderer and
 GPU instrumentation remains open. [Chrome JSON trace format](https://perfetto.dev/docs/getting-started/other-formats#chrome-json-format)
 
+### Document request interception
+
+The live DevTools service supports pausing a top-level document with plain
+`Fetch.enable` and continuing it unchanged with `Fetch.continueRequest`. The
+`Fetch.requestPaused` event follows `Network.requestWillBeSent` and carries its
+Network ID when the session enabled Network. An attached session owns its
+pause. Disabling Fetch or detaching that session lets the request continue. The
+native test checks that SOCKS stays untouched until continuation and confirms
+the continued URL on the wire using both transports.
+
+The separate pinned Basic authentication witness under `oracle/harness/http-auth/`
+records a server challenge, credential retry, default and cancel actions, and a
+fresh challenge at a different origin. Live browser integration of the
+credential response remains open.
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test cdp_delivery fetch_pause_requires_the_owning_session_before_socks_egress
+```
+
 ### Symmetric Web Crypto
 
 The backend uses the pinned Graviola provider for SHA-2, HMAC and AES-GCM. It routes

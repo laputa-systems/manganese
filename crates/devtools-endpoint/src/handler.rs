@@ -69,6 +69,7 @@ const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
 /// the connection, which drains the queue in publication order.
 pub(crate) struct SessionSink {
     pub(crate) network: Mutex<Option<crate::document_body::NetworkSession>>,
+    pub(crate) fetch: Mutex<crate::fetch_interception::FetchSession>,
     page_enabled: AtomicBool,
     download_events: AtomicBool,
     cache_disabled: AtomicBool,
@@ -117,6 +118,7 @@ impl SessionSink {
             let changed = active && self.attachment_count.as_ref().is_some_and(|count| count.fetch_sub(1, Ordering::SeqCst) == 1);
             (active, changed)
         };
+        self.fetch.lock().expect("fetch session state is not poisoned").disable();
         if changed && let Some((target, registry)) = &self.attachment_target && let Some(registry) = registry.upgrade() {
             registry.lock().expect("no code panics while holding the registry").publish_changed(target);
         }
@@ -179,6 +181,7 @@ pub struct Handler {
     address: SocketAddr,
     sessions: Mutex<Vec<(Session, Weak<SessionSink>)>>,
     navigation: Option<NavigationSender>,
+    pub(crate) fetch_id: std::sync::atomic::AtomicU64,
     download: Mutex<crate::endpoint::DownloadBehavior>,
     download_items: Mutex<crate::downloads::DownloadItems>,
     pub(crate) cache_clear: std::sync::OnceLock<Sender<crate::endpoint::CacheClear>>,
@@ -209,7 +212,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), cache_clear: Default::default(), navigation, auto: Mutex::new(Vec::new()) }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), cache_clear: Default::default(), navigation, fetch_id: std::sync::atomic::AtomicU64::new(1), auto: Mutex::new(Vec::new()) }
     }
 
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -222,6 +225,7 @@ impl Handler {
         let (wake, waking) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network: Mutex::new(None),
+            fetch: Mutex::default(),
             page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             active: AtomicBool::new(true),
@@ -254,7 +258,7 @@ impl Handler {
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let sink = Arc::new(SessionSink {
-            network: Mutex::new(None), page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
+            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),
@@ -656,6 +660,25 @@ impl Handler {
         }
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
+        if self.navigation.is_some() && let Some(command) = crate::cdp::fetch_command(message, sink.session_id.is_some()) {
+            use crate::cdp::FetchCommand;
+            let reply = match command {
+                Ok((id, action)) => {
+                    let mut fetch = sink.fetch.lock().expect("fetch session state is not poisoned");
+                    match action {
+                        FetchCommand::Enable => fetch.enable(),
+                        FetchCommand::Disable => fetch.disable(),
+                        FetchCommand::Continue(request) if !fetch.resume(&request) => {
+                            return Some(Answer { reply: crate::cdp::unknown_interception(id), enabled_network: false });
+                        }
+                        FetchCommand::Continue(_) => ()
+                    }
+                    crate::cdp::discovery_reply(id)
+                }
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         use crate::cdp::SessionControl;
         let (id, action) = match crate::cdp::session_control(message, sink.session_id.is_some())? {
             Ok(action) => action,

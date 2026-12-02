@@ -842,8 +842,8 @@ async fn http_request_through(
         let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
         let handles = tasks.clone();
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
-        cdp.document_request(url, &info, &request);
         let _guard = https::CdpRequestGuard(cdp);
+        cdp.document_request(url, &info, &request).await;
         let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
+use devtools_endpoint::endpoint::{DocumentRequest, EventPublisher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
@@ -105,6 +106,7 @@ pub struct Cdp {
     transport_length: Cell<Option<usize>>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
+    fetch_publisher: Option<EventPublisher>,
     navigation: Option<NavigationEvents>,
     redirect_response: RefCell<Option<String>>,
     redirect_followed: std::cell::Cell<bool>,
@@ -132,7 +134,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: None, transport_head: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, download: None, response_head: None, transport_head: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -218,12 +220,14 @@ impl Cdp {
         self.request_started(method, url, "Fetch");
     }
 
-    pub(crate) fn document_request(&self, url: &str, info: &http1::request::RequestInfo, request: &http1::client::PreparedRequest) {
+    pub(crate) fn connect_fetch(&mut self, publisher: EventPublisher) { self.fetch_publisher = Some(publisher); }
+
+    pub(crate) async fn document_request(&self, url: &str, info: &http1::request::RequestInfo, request: &http1::client::PreparedRequest) {
         let method = std::str::from_utf8(&info.method).expect("a navigation method is ASCII");
-        if self.navigation.is_none() {
+        let Some(navigation) = &self.navigation else {
             self.request_will_be_sent(method, url);
             return;
-        }
+        };
         let mut names: Vec<&[u8]> = info.caller_headers.iter().map(|(name, _)| name.as_slice()).collect();
         for name in [b"Accept-Language".as_slice(), b"Referer".as_slice()] {
             if !names.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
@@ -233,6 +237,10 @@ impl Cdp {
         let headers: Vec<_> = names.into_iter().filter_map(|name| request.header(name).map(|value| (name, value))).collect();
         let body = match &info.upload { http1::request::UploadBody::Bytes(bytes) => Some(bytes.as_slice()), _ => None };
         self.navigation_request_will_be_sent(method, url, &headers, body);
+        if let Some(publisher) = &self.fetch_publisher {
+            publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
+                loader: &navigation.loader_id, url, headers: &headers }).await;
+        }
     }
 
     pub(crate) fn http1_response_received(&self, headers: &HttpResponseHeaders) -> bool {
