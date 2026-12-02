@@ -72,6 +72,9 @@ class Peer(socketserver.BaseRequestHandler):
             content_range = b''
         validators = (b'ETag: "download-restart"\r\nLast-Modified: Sat, 01 Nov 2025 00:00:00 GMT\r\n'
                       if VALIDATOR == 'strong' else b'ETag: W/"download-restart"\r\n' if VALIDATOR == 'weak' else b'')
+        with (FILES / 'served.jsonl').open('a') as log:
+            log.write(json.dumps({'status': status.decode('ascii'), 'declared': len(payload),
+                                  'sent': min(PREFIX, len(payload)) if count == 1 else len(payload)}) + '\n')
         self.request.sendall(b'HTTP/1.1 ' + status + b'\r\nContent-Type: application/octet-stream\r\n'
                              b'Content-Disposition: attachment; filename=restart.bin\r\n'
                              b'Accept-Ranges: bytes\r\n' + validators
@@ -114,7 +117,7 @@ def start(*, abrupt: bool = False, hold_seconds: float = 0) -> None:
         client.close()
 
 
-def restart(*, resume: bool = False) -> None:
+def restart(*, resume: bool = False, expected_body: bytes = BODY) -> None:
     client = Cdp.connect_when_ready(ENDPOINT)
     try:
         client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': DOWNLOAD_PATH, 'eventsEnabled': True})
@@ -138,7 +141,7 @@ def restart(*, resume: bool = False) -> None:
             path = DOWNLOADS / 'restart.bin'
             while monotonic() < deadline and not path.is_file():
                 sleep(0.05)
-            if not path.is_file() or path.read_bytes() != BODY:
+            if not path.is_file() or path.read_bytes() != expected_body:
                 raise ValueError('resumed file differs')
             client.send('Browser.getVersion')
             retry_events = [event for event in client.events if str(event.get('method', '')).startswith('Browser.download')]

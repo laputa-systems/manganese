@@ -83,7 +83,7 @@ def download_records(log: Path, guid: str) -> list[dict]:
                                    'urls': [value.decode('utf-8') for value in progress.get(1, [])],
                                    'etag': text(8), 'last_modified': text(9), 'total_bytes': get(10),
                                    'current_path': path(13), 'target_path': path(14), 'received_bytes': get(15),
-                                   'state': get(21), 'interrupt_reason': get(23)})
+                                   'hash_hex': get(19, b'').hex(), 'state': get(21), 'interrupt_reason': get(23)})
             elif operation != 0:
                 raise ValueError(f'unknown LevelDB operation {operation}')
         if cursor != len(batch):

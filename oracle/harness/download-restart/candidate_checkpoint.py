@@ -78,7 +78,7 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool) -> str:
                         'etag': '"download-restart"', 'last_modified': 'Sat, 01 Nov 2025 00:00:00 GMT',
                         'total_bytes': len(peer.BODY), 'current_path': f'{peer.DOWNLOAD_PATH}/{name}',
                         'target_path': f'{peer.DOWNLOAD_PATH}/restart.bin', 'received_bytes': peer.PREFIX,
-                        'state': 0, 'interrupt_reason': 0}
+                        'hash_hex': '', 'state': 0, 'interrupt_reason': 0}
             if latest(profile, guid) != expected or partial.read_bytes() != peer.BODY[:peer.PREFIX]:
                 raise ValueError(f'checkpoint after SIGKILL differs: {latest(profile, guid)}')
             if history(profile)['downloads']:

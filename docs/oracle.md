@@ -522,6 +522,13 @@ nonzero offset and strong ETag reached disk, Resume sent `Range` and `If-Range` 
 accepted the matching 206 suffix. It made no automatic request in the five-second
 observation window.
 
+Run `host_abrupt.py BROWSER_ROOT --hold 12 --mutation short`, `extra` or `alter`
+to compare the reopened partial. With a strong ETag and a saved 131,072-byte
+offset, a short file triggers a range request followed by a full GET and records
+reason 13. Extra bytes beyond the offset are discarded. A changed byte inside
+the retained prefix survives when the crash record has no hash. All three runs
+kept the original GUID.
+
 The [profile handoff capture](../oracle/harness/download-profile-handoff/capture.py)
 collects a native checkpoint from the verified browser extraction. The
 `profile-downloads` handoff tests reopen a copy of that database, update a
