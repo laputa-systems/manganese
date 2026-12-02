@@ -45,6 +45,7 @@ pub enum DownloadInterruption {
     None = 0,
     NetworkFailed = 20,
     ContentLengthMismatch = 38,
+    Crash = 50,
 }
 
 /// A terminal download whose file has been published in the appliance share.
@@ -64,6 +65,21 @@ pub struct CompletedDownload<'a> {
     /// Completion time in the same clock as the start time.
     pub end_micros: i64,
     pub interruption: DownloadInterruption,
+}
+
+/// A document download canceled as part of a clean browser shutdown.
+#[derive(Debug)]
+pub struct ShutdownCanceledDownload<'a> {
+    pub guid: &'a str,
+    pub target_path: &'a str,
+    pub urls: &'a [String],
+    pub tab_url: &'a str,
+    pub mime: &'a str,
+    pub etag: &'a [u8],
+    pub last_modified: &'a [u8],
+    pub total_bytes: i64,
+    /// Start time in microseconds since 1601-01-01 UTC.
+    pub start_micros: i64,
 }
 
 /// A failure opening or updating a retained Chromium History database.
@@ -214,12 +230,37 @@ impl HistoryStore {
         self.db.commit_transaction().then_some(()).ok_or(Error::Transaction)
     }
 
+    /// Stores a shutdown-canceled document download and its redirect chain atomically.
+    ///
+    /// # Errors
+    /// Returns an error for a missing GUID or URL chain, invalid bytes or time, or a database failure.
+    pub fn record_shutdown_cancellation(&mut self, item: &ShutdownCanceledDownload<'_>) -> Result<(), Error> {
+        if item.guid.is_empty() || item.urls.is_empty() || item.total_bytes < 0 || item.start_micros <= 0 { return Err(Error::InvalidDownload); }
+        if !self.db.begin_transaction() { return Err(Error::Transaction); }
+        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,2,4,41,X'',0,0,0,0,'','',?5,?6,'','','','','',?7,?8,?9,?9)",
+            &[text(item.guid), text(item.target_path), integer(item.start_micros), integer(item.total_bytes), SqlValue::Text(vec![10, 8, 10, 0, 18, 0, 24, 0, 32, 0]), text(item.tab_url), SqlValue::Text(item.etag.to_vec()), SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert shutdown-canceled download")
+            .and_then(|()| self.insert_download_urls(item.urls));
+        if let Err(error) = result {
+            self.db.rollback_transaction();
+            return Err(error);
+        }
+        if !self.db.commit_transaction() {
+            self.db.rollback_transaction();
+            return Err(Error::Transaction);
+        }
+        Ok(())
+    }
+
     fn insert_download(&mut self, item: &CompletedDownload<'_>) -> Result<(), Error> {
         self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,?2,?2,?3,?4,?4,1,4,?5,X'',?6,0,0,0,'','','',?7,'','','','','',?8,?9,?10,?10)",
             &[text(item.guid), text(item.path), integer(item.start_micros), integer(item.bytes), integer(item.interruption as i64),
               integer(item.end_micros), text(item.tab_url), SqlValue::Text(item.etag.to_vec()), SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert download")?;
+        self.insert_download_urls(item.urls)
+    }
+
+    fn insert_download_urls(&mut self, urls: &[String]) -> Result<(), Error> {
         let id = self.db.last_insert_row_id();
-        for (index, url) in item.urls.iter().enumerate() {
+        for (index, url) in urls.iter().enumerate() {
             self.execute("INSERT INTO downloads_url_chains(id,chain_index,url) VALUES(?,?,?)",
                 &[integer(id), integer(index as i64), text(url)], "insert download URL")?;
         }
