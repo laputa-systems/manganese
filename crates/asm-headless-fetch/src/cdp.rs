@@ -289,7 +289,8 @@ impl Cdp {
         if let Some(sender) = &self.transport_head {
             let _ = sender.try_send(crate::network_role::NetworkHead { status, status_text: status_text.into(), protocol: protocol.into(),
                 mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
-                verified_chain: self.verified_chain.borrow().clone() });
+                verified_chain: self.verified_chain.borrow().clone(),
+                tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) });
         }
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
             "text/plain"

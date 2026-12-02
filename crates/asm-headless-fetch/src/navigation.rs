@@ -121,6 +121,7 @@ impl PageNetwork {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "the document process witness does not stream downloads"));
             }
             cdp.set_verified_chain(head.verified_chain.as_deref());
+            if let Some(tls) = head.tls { cdp.set_tls_parameters(Some(tls.version), Some(tls.suite)); }
             cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
             Ok(HeadAction::Read)
         }).await;

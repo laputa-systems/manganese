@@ -5,6 +5,7 @@ use std::net::{Shutdown, SocketAddr};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::process::{Command, ExitStatus};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -115,6 +116,15 @@ pub struct NetworkHead {
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// The chain accepted by the network role's TLS verifier.
     pub verified_chain: Option<Vec<Vec<u8>>>,
+    /// TLS parameters from the connection that carried this response.
+    pub tls: Option<TlsParameters>,
+}
+
+/// TLS wire version and cipher suite retained across a pooled connection.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct TlsParameters {
+    pub version: u16,
+    pub suite: u16,
 }
 
 impl fmt::Debug for NetworkHead {
@@ -342,14 +352,23 @@ impl Socket {
 /// # Errors
 /// Returns an error for a malformed control session or a failure to establish its inherited socket.
 pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
-    let socket = Socket::new(services::Channel::attach_stdin()?.into_stream())?;
-    let counter = Arc::new(ConnectionCounter::default());
-    let executor = smol::LocalExecutor::new();
+    let socket = Rc::new(Socket::new(services::Channel::attach_stdin()?.into_stream())?);
+    let executor = Rc::new(smol::LocalExecutor::new());
+    let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,
+        sessions: crate::https::DocumentSessions::new(&executor) });
     let (tx, rx) = smol::channel::bounded(1);
-    let receive = executor.spawn(socket.forward(tx));
-    let outcome = smol::block_on(executor.run(serve_requests(&executor, &socket, rx, relay, &counter, &tls)));
+    let reader = Rc::clone(&socket);
+    let receive = executor.spawn(async move { reader.forward(tx).await });
+    let outcome = smol::block_on(executor.run(serve_requests(&executor, &socket, rx, transport)));
     drop(receive);
     outcome
+}
+
+struct ChildTransport {
+    relay: SocketAddr,
+    counter: Arc<ConnectionCounter>,
+    tls: BrowserTls,
+    sessions: crate::https::DocumentSessions,
 }
 
 struct ActiveRequest {
@@ -358,8 +377,8 @@ struct ActiveRequest {
     task: smol::Task<io::Result<()>>,
 }
 
-async fn serve_requests<'a>(executor: &smol::LocalExecutor<'a>, socket: &'a Socket, input: smol::channel::Receiver<io::Result<Option<ClientMessage>>>,
-    relay: SocketAddr, counter: &'a Arc<ConnectionCounter>, tls: &'a BrowserTls) -> io::Result<()> {
+async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Socket>,
+    input: smol::channel::Receiver<io::Result<Option<ClientMessage>>>, transport: Rc<ChildTransport>) -> io::Result<()> {
     let (completed, finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     let mut last = 0;
@@ -395,8 +414,10 @@ async fn serve_requests<'a>(executor: &smol::LocalExecutor<'a>, socket: &'a Sock
                         (Some(decision), Some(answer))
                     } else { (None, None) };
                     let completed = completed.clone();
+                    let socket = Rc::clone(socket);
+                    let transport = Rc::clone(&transport);
                     let task = executor.spawn(async move {
-                        let result = run_request(socket, id, &url, parameters, relay, counter, tls, &cancelled, answer).await;
+                        let result = run_request(&socket, id, &url, parameters, &transport, &cancelled, answer).await;
                         let _ = completed.try_send(id);
                         result
                     });
@@ -408,9 +429,9 @@ async fn serve_requests<'a>(executor: &smol::LocalExecutor<'a>, socket: &'a Sock
     }
 }
 
-async fn run_request(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, relay: SocketAddr,
-    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>) -> io::Result<()> {
-    let result = match execute(socket, id, url, parameters, relay, counter, tls, cancelled, answer).await? {
+async fn run_request(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, transport: &ChildTransport,
+    cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>) -> io::Result<()> {
+    let result = match execute(socket, id, url, parameters, transport, cancelled, answer).await? {
         Some(response) => response,
         None => return socket.send(&ServerMessage::Cancelled { id }).await,
     };
@@ -434,12 +455,12 @@ enum Exchange {
     Finished(Result<ProcessResponse, FetchError>),
 }
 
-async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, relay: SocketAddr,
-    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>)
+async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, transport: &ChildTransport,
+    cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
-    let mut request = pin!(document(relay, Arc::clone(counter), url, parameters, tls, deadline, observe, answer));
+    let mut request = pin!(document(transport, url, parameters, deadline, observe, answer));
     let mut reported = false;
     loop {
         let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
@@ -466,15 +487,18 @@ async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParamet
     }
 }
 
-async fn document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, parameters: RequestParameters,
-    tls: &BrowserTls, deadline: runtime::Deadline, observe: smol::channel::Sender<NetworkHead>,
+async fn document(transport: &ChildTransport, url: &str, parameters: RequestParameters,
+    deadline: runtime::Deadline, observe: smol::channel::Sender<NetworkHead>,
     answer: Option<smol::channel::Receiver<HeadAction>>) -> Result<ProcessResponse, FetchError> {
     let log = NetLog::disabled();
+    let relay = transport.relay;
+    let counter = Arc::clone(&transport.counter);
+    let tls = &transport.tls;
     if let RequestParameters::Resource(parameters) = parameters {
         let answer = answer.expect("resource requests have a response policy channel");
         let gate = |status, fields: &[(&[u8], &[u8])]| {
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
-                mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None };
+                mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
             if observe.try_send(head).is_err() { HeadAction::Reject.into() } else { HeadDecision::Await(answer.clone()) }
         };
         let info = parameters.into_info(url)?;
@@ -490,7 +514,7 @@ async fn document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     let response = match (parameters, url.starts_with("https://")) {
         (RequestParameters::Document(parameters), true) => {
             let info = parameters.into_info(url)?;
-            crate::https::https_isolated_document(relay, counter, url, tls, &info, &log, &cdp).await.outcome
+            crate::https::https_isolated_document(relay, counter, url, tls, &transport.sessions, &info, &log, &cdp).await.outcome
         }
         (RequestParameters::Document(parameters), false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, parameters.into_info(url)?, None, None,
             &log, &cdp, crate::content_decoding::BodyMode::Document, None).await,

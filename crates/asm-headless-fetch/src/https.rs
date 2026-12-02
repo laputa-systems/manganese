@@ -1531,18 +1531,18 @@ pub(crate) async fn https_resource(
 }
 
 pub(crate) async fn https_isolated_document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
-    tls: &BrowserTls, info: &http1::request::RequestInfo, log: &NetLog, cdp: &Cdp) -> HttpsResponseFetch {
+    tls: &BrowserTls, sessions: &DocumentSessions, info: &http1::request::RequestInfo, log: &NetLog, cdp: &Cdp) -> HttpsResponseFetch {
     if !canonical_https_target(url) {
         return HttpsResponseFetch { outcome: Err(FetchError::InvalidTarget), negotiated: None };
     }
-    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::IsolatedDocument(info), None).await
+    https_request_through(relay, counter, url, tls, log, cdp, HttpsRequest::IsolatedDocument(info, sessions), None).await
 }
 
 enum HttpsRequest<'a> {
     Transaction,
     Navigation,
     Document(crate::DocumentHeaders, &'a DocumentSessions, &'a crate::resource_fetch::ResponseHeadGate<'a>),
-    IsolatedDocument(&'a http1::request::RequestInfo),
+    IsolatedDocument(&'a http1::request::RequestInfo, &'a DocumentSessions),
     Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a> },
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
@@ -1567,10 +1567,10 @@ async fn https_request_through(
     deadline: Option<Deadline>,
 ) -> HttpsResponseFetch {
     let executor = smol::LocalExecutor::new();
-    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(_) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
+    let body_mode = if matches!(kind, HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) | HttpsRequest::Resource { .. }) { crate::content_decoding::BodyMode::Document } else { crate::content_decoding::BodyMode::Raw };
     let (mut info, head_gate) = match &kind {
         HttpsRequest::Resource { info, head_gate } => ((*info).clone(), Some(*head_gate)),
-        HttpsRequest::IsolatedDocument(info) => ((*info).clone(), None),
+        HttpsRequest::IsolatedDocument(info, _) => ((*info).clone(), None),
         HttpsRequest::Document(_, _, head_gate) => (crate::navigation_request_info(url), Some(*head_gate)),
         _ => (crate::navigation_request_info(url), None),
     };
@@ -1580,6 +1580,7 @@ async fn https_request_through(
     };
     let sessions = match &mut kind {
         HttpsRequest::Document(headers, sessions, _) => { headers.apply(&mut info); Some(*sessions) }
+        HttpsRequest::IsolatedDocument(_, sessions) => Some(*sessions),
         _ => None,
     };
     if let HttpsRequest::Post(post) = &kind {
@@ -1785,7 +1786,7 @@ async fn https_request_through(
                         }
                         let (request, priority) = match &kind {
                             HttpsRequest::Transaction => (h2_request(url).map(|()| Default::default()), h2_client::RequestPriority::DEFAULT),
-                            HttpsRequest::Navigation | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(_) => (
+                            HttpsRequest::Navigation | HttpsRequest::Document(..) | HttpsRequest::IsolatedDocument(..) => (
                                 h2_navigation_builder(&info, &request, url).body(Default::default()).expect("a valid HTTP/2 navigation"),
                                 h2_client::RequestPriority::Highest,
                             ),

@@ -646,7 +646,9 @@ stores as the in-process browser. The browser resolves document cache hits,
 readers and validators before sending the request to its child. Both browsers
 reopen each other's complete plain-HTTP cache entries, including through the
 process-backed candidate. The local fixture also covers revalidation, concurrent
-readers and clearing the cache during a transfer. Connection pooling, downloads,
+readers and clearing the cache during a transfer. Two HTTPS documents reuse one
+authenticated HTTP/2 connection inside the child, on streams 1 and 3. The browser
+gets the retained TLS parameters and the connection closes on shutdown. Downloads,
 renderer binding, the GPU worker and the production sandbox remain open.
 
 ```sh

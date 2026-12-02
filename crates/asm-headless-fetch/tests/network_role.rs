@@ -47,10 +47,10 @@ fn wait_signal(receiver: smol::channel::Receiver<()>) -> bool {
         async { smol::Timer::after(Duration::from_secs(5)).await; false }))
 }
 
-fn check_navigation(endpoint: &str, url: &str) {
+fn check_navigation(endpoint: &str, url: &str, protocol: &str) {
     let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_navigation.py");
     let output = Command::new("python3").arg("-B").arg(harness)
-        .args([endpoint, url, "200", "http/1.1", url]).output().unwrap();
+        .args([endpoint, url, "200", protocol, url]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
@@ -115,6 +115,7 @@ fn the_browser_receives_the_network_heads_before_the_body_can_finish() {
         assert_eq!(head.protocol, "http/1.1");
         assert_eq!(head.mime_type, "text/plain");
         assert!(head.verified_chain.as_ref().is_some_and(|chain| !chain.is_empty()));
+        assert!(head.tls.is_some_and(|tls| tls.version == 0x0304));
         release.send(()).unwrap();
     })).unwrap();
     assert_eq!(response.body, b"ok");
@@ -170,7 +171,7 @@ fn closing_a_cdp_target_cancels_the_childs_document_and_reuses_the_role() {
     assert!(wait_signal(seen));
     close_target(probe);
     assert!(wait_signal(closed));
-    check_navigation(&endpoint, "https://verified.https.test/after-close");
+    check_navigation(&endpoint, "https://verified.https.test/after-close", "http/1.1");
     drop(service);
     relay.stop_and_join();
 }
@@ -189,13 +190,28 @@ fn a_stalled_cdp_target_does_not_block_another_document_in_the_same_role() {
     let endpoint = format!("http://{}", service.endpoint().local_addr());
     let probe = held_target(&endpoint, "https://verified.https.test/stalled");
     assert!(wait_signal(seen));
-    check_navigation(&endpoint, "https://verified.https.test/concurrent");
+    check_navigation(&endpoint, "https://verified.https.test/concurrent", "http/1.1");
     assert!(matches!(closed.try_recv(), Err(smol::channel::TryRecvError::Empty)));
     close_target(probe);
     assert!(wait_signal(closed));
-    check_navigation(&endpoint, "https://verified.https.test/after-close");
+    check_navigation(&endpoint, "https://verified.https.test/after-close", "http/1.1");
     drop(service);
     relay.stop_and_join();
+}
+
+#[test]
+fn process_backed_h2_documents_reuse_the_verified_session_and_close_it() {
+    let mut origin = HttpsOrigin::new(OriginScript::H2Idle(b"shared".to_vec()));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), spawn(relay.address())).unwrap();
+    let endpoint = format!("http://{}", service.endpoint().local_addr());
+    check_navigation(&endpoint, "https://verified.https.test/first", "h2");
+    check_navigation(&endpoint, "https://verified.https.test/second", "h2");
+    assert_eq!(*relay.observations().h2.request_streams.lock().unwrap(), [1, 3]);
+    drop(service);
+    relay.stop_and_join();
+    assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]
