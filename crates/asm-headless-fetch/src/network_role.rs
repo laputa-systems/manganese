@@ -480,8 +480,10 @@ impl Socket {
 /// Runs the execed network role using a relay and trust configuration chosen at launch.
 ///
 /// # Errors
-/// Returns an error for a malformed control session or a failure to establish its inherited socket.
+/// Returns an error for failure to apply the child privilege policy, a malformed control
+/// session, or failure to establish its inherited socket.
 pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
+    rustix::thread::set_no_new_privs(true)?;
     let socket = Rc::new(Socket::new(services::Channel::attach_stdin()?.into_stream())?);
     let executor = Rc::new(smol::LocalExecutor::new());
     let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,

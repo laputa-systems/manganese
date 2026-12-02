@@ -1,7 +1,5 @@
-use asm_headless_fetch::{
-    Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, RelayMode, fetch_prepared_cancelled, fetch_prepared_logged, fetch_through_traced, fixture_tls,
-    https_fetch_through_logged, https_fetch_through_traced, spawn_relay,
-};
+use asm_headless_fetch::{Cdp, NetLog, fetch_prepared_cancelled, fetch_prepared_logged, fetch_through_traced, https_fetch_through_logged, https_fetch_through_traced};
+use asm_headless_fetch::test_support::{Closing, HTTPS_URL, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;

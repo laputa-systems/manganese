@@ -1,7 +1,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use asm_headless_fetch::{Cdp, FetchError, NetLog, RelayMode, http_navigate_cancellable, spawn_relay};
+use asm_headless_fetch::{Cdp, FetchError, NetLog, http_navigate_cancellable};
+use asm_headless_fetch::test_support::{RelayMode, spawn_relay};
 use runtime::Deadline;
 
 const URL: &str = "http://forms.test/workload";

@@ -928,7 +928,8 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
         use std::sync::Arc;
-        use crate::{Closing, HttpsOrigin, NetLog, OriginScript, Presented, RelayMode, fixture_tls, https_navigate_through_traced, spawn_relay};
+        use crate::{NetLog, https_navigate_through_traced};
+        use crate::test_support::{Closing, HttpsOrigin, OriginScript, Presented, RelayMode, fixture_tls, spawn_relay};
         for expired in [false, true] {
             let events = Rc::new(RefCell::new(Vec::<String>::new()));
             let sink = Rc::clone(&events);
@@ -966,7 +967,8 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
         use std::sync::Arc;
-        use crate::{Closing, FormSource, HttpsOrigin, HttpsPost, NetLog, OriginScript, RelayMode, fixture_tls, https_navigate_through_traced, https_post_through_traced, spawn_relay};
+        use crate::{FormSource, HttpsPost, NetLog, https_navigate_through_traced, https_post_through_traced};
+        use crate::test_support::{Closing, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
         let encoded = include_str!("../data/cdp/browser-h2-transfer.txt").lines().next().unwrap().split('|').nth(2).unwrap();
         let frames = (0..encoded.len()).step_by(2).map(|index| u8::from_str_radix(&encoded[index..index + 2], 16).unwrap()).collect();
         let mut h2 = HttpsOrigin::new(OriginScript::H2WireResponse(frames));

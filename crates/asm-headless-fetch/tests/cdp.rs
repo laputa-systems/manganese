@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
-use asm_headless_fetch::{
-    Cdp, Closing, HTTPS_URL, HttpsOrigin, NetLog, OriginScript, Phase, Presented, RelayMode, cancel_https_traced, fetch_through_traced, fixture_tls,
-    https_fetch_through_traced, https_navigate_through_traced, spawn_relay,
-};
+use asm_headless_fetch::{Cdp, NetLog, fetch_through_traced, https_fetch_through_traced, https_navigate_through_traced};
+use asm_headless_fetch::test_support::{Closing, HTTPS_URL, HttpsOrigin, OriginScript, Phase, Presented, RelayMode, cancel_https_traced, fixture_tls, spawn_relay};
 
 const CAPTURE: &str = include_str!("../data/cdp/browser-https.json");
 const PAGE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<!doctype html>ok!!!";

@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
-use asm_headless_fetch::{Cdp, Closing, FetchError, HTTPS_URL, HttpsOrigin, HttpsStreamedRequest, NetLog, OriginScript,
-    RelayMode, StreamingUploadFailure, fixture_tls, https_streamed_request_through_traced, spawn_relay};
+use asm_headless_fetch::{Cdp, FetchError, HttpsStreamedRequest, NetLog, StreamingUploadFailure, https_streamed_request_through_traced};
+use asm_headless_fetch::test_support::{Closing, HTTPS_URL, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
 use tls_client::NextProto;
 
 #[test]

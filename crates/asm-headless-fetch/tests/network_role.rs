@@ -5,7 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use asm_headless_fetch::network_role::{NetworkRole, RequestError};
-use asm_headless_fetch::{Closing, HttpsOrigin, NavigationService, OriginScript, RelayMode, spawn_relay};
+use asm_headless_fetch::{NavigationService};
+use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, RelayMode, spawn_relay};
 use runtime::Deadline;
 
 fn spawn(relay: SocketAddr) -> NetworkRole {
@@ -95,6 +96,24 @@ fn the_network_role_propagates_certificate_rejection() {
     let mut worker = spawn(relay.address());
     let result = smol::block_on(worker.fetch("https://wrong-host.test/certificate", Deadline::after(Duration::from_secs(5)).unwrap()));
     assert!(matches!(result, Err(RequestError::Network(-200))), "{result:?}");
+    assert!(worker.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
+fn network_worker_sets_no_new_privileges_before_serving_requests() {
+    let privilege_flag = |status: &str| {
+        status.lines().find_map(|line| line.strip_prefix("NoNewPrivs:")).map(str::trim).map(str::to_owned)
+    };
+    let parent_before = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mut relay = spawn_relay(RelayMode::Complete(b"platform witness".to_vec()));
+    let mut worker = spawn(relay.address());
+    let response = smol::block_on(worker.fetch("http://forms.test/platform", Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+    assert_eq!(response.body, b"platform witness");
+    let child = format!("/proc/{}/status", worker.pid());
+    assert_eq!(privilege_flag(&std::fs::read_to_string(child).unwrap()).as_deref(), Some("1"));
+    let parent_after = std::fs::read_to_string("/proc/self/status").unwrap();
+    assert_eq!(privilege_flag(&parent_before), privilege_flag(&parent_after));
     assert!(worker.close().unwrap().success());
     relay.stop_and_join();
 }

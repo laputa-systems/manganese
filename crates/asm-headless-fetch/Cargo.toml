@@ -4,6 +4,14 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 
+[features]
+default = ["test-support"]
+test-support = []
+
+[[bin]]
+name = "network-role-witness"
+required-features = ["test-support"]
+
 [dependencies]
 graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
 percent-encoding = "2.3.2"

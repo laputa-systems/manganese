@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use asm_headless_fetch::{
-    CancellationWiring, ConnectionCounter, Relay, RelayMode, cancel_during_handshake, endpoint, fetch, fetch_through,
-    http_get, run_cancellation, spawn_relay,
-};
+use asm_headless_fetch::{ConnectionCounter, fetch_through};
+use asm_headless_fetch::test_support::{CancellationWiring, Relay, RelayMode, cancel_during_handshake, endpoint, fetch, http_get, run_cancellation, spawn_relay};
 use http1::client::SendError;
 use socks_egress::NetError;
 
