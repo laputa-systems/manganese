@@ -79,21 +79,33 @@ class DocumentRoute(NamedTuple):
     start_frame: bytes
 
 
-def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_ids: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> DocumentRoute:
-    def target(payload: bytes) -> bytes:
-        def dereference(at: int) -> int:
-            return at + struct.unpack_from('<Q', payload, at)[0]
-        request = dereference(80)
-        method = dereference(request + 8)
-        if payload[method:method + 11] != struct.pack('<II', 11, 3) + b'GET':
-            raise ValueError('unexpected managed request method')
-        address = dereference(request + 16)
-        text = dereference(address + 8)
-        extent, length = struct.unpack_from('<II', payload, text)
-        if extent != 8 + length or text + extent > len(payload):
-            raise ValueError('invalid managed request URL extent')
-        return payload[text + 8:text + extent]
+def document_url(payload: bytes) -> bytes:
+    def dereference(at: int) -> int:
+        return at + struct.unpack_from('<Q', payload, at)[0]
+    request = dereference(80)
+    method = dereference(request + 8)
+    if payload[method:method + 11] != struct.pack('<II', 11, 3) + b'GET':
+        raise ValueError('unexpected managed request method')
+    address = dereference(request + 16)
+    text = dereference(address + 8)
+    extent, length = struct.unpack_from('<II', payload, text)
+    if extent != 8 + length or text + extent > len(payload):
+        raise ValueError('invalid managed request URL extent')
+    return payload[text + 8:text + extent]
 
+
+def document_client(frame: bytes, payload: bytes, routers: int) -> int:
+    client_index, version = struct.unpack_from('<II', payload, 88)
+    if version != 0 or not routers:
+        raise ValueError('missing document URLLoaderClient remote')
+    extent, count = struct.unpack_from('<II', frame, routers + 16)
+    if extent != 8 + 96 * count or client_index >= count or routers + 16 + extent > len(frame):
+        raise ValueError('invalid document client descriptor index')
+    client, = struct.unpack_from('<Q', frame, routers + 32 + client_index * 96)
+    return client
+
+
+def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_ids: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> DocumentRoute:
     transfers: dict[int, bytes] = {}
     context_routes: dict[int, bytes] = {}
     factories = []
@@ -109,18 +121,12 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
         if (identity in factory_ids and len(payload) == 528 and browser_factory is None
                 and struct.unpack_from('<II', payload, 88) == (16, 0)):
             browser_factory = payload
-        if identity in requests and len(payload) == size and target(payload) == url.encode():
+        if identity in requests and len(payload) == size and document_url(payload) == url.encode():
             clone = transfers.get(route)
             factory = None if clone is None else transfers.get(struct.unpack_from('<Q', clone, 48)[0])
             if factory is None or struct.unpack_from('<Q', factory, 48)[0] not in context_routes:
                 raise ValueError('document factory receiver did not originate on a captured NetworkContext')
-            client_index, version = struct.unpack_from('<II', payload, 88)
-            if version != 0 or not routers:
-                raise ValueError('missing document URLLoaderClient remote')
-            extent, count = struct.unpack_from('<II', frame, routers + 16)
-            if extent != 8 + 96 * count or client_index >= count or routers + 16 + extent > len(frame):
-                raise ValueError('invalid document client descriptor index')
-            client, = struct.unpack_from('<Q', frame, routers + 32 + client_index * 96)
+            client = document_client(frame, payload, routers)
             factories.append((factory, context_routes[struct.unpack_from('<Q', factory, 48)[0]], client, frame))
         if not routers:
             continue

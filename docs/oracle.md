@@ -1414,6 +1414,20 @@ heads return ERR_NOT_IMPLEMENTED. Detailed transport timing, sniffing and
 parsed policy headers remain outside this comparison. Ordinary launcher
 navigation still uses the assembly protocol.
 
+Run `python3 -B oracle/probes/abi/network_https_document.py` on native
+x86-64 with the frozen launch inputs, and repeat with `--http2`. This
+headless diagnostic disables `NetworkServiceInProcess2` to observe the
+real browser/network channel.
+The probe traces the document URL to its URLLoaderClient and matches its
+response parcel to the Mojo dispatch in the browser. It compares the peer
+chain with the certificates sent by the origin and the verified chain with
+the CDP result, including the configured enterprise root. The native response
+carries SHA-256 public key hashes in verified-chain order, the TLS connection
+parameters, handshake type, CT policy result and negotiated ALPN. The H2
+header block produces the status line `HTTP/1.1 200` in the native response
+alongside the H2 connection identifier. These are reference inputs for the
+candidate's native TLS response.
+
 The captured start transfers nine endpoints. The loader and client start at
 outgoing sequence zero. The other seven resume at one. The services router
 decoder preserves that outgoing number, and the child uses it on its first
