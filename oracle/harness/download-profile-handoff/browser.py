@@ -13,7 +13,7 @@ from cdp import Cdp
 
 
 def main() -> None:
-    chrome, profile = sys.argv[1:]
+    chrome, profile, *started = sys.argv[1:]
     active = Path(profile) / 'DevToolsActivePort'
     active.unlink(missing_ok=True)
     browser = subprocess.Popen([chrome, '--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server',
@@ -56,6 +56,8 @@ def main() -> None:
             print(json.dumps(item, ensure_ascii=True), flush=True)
             expected = {'fileName': 'restart.bin', 'filePath': str(Path(profile) / 'downloads/restart.bin'),
                         'url': 'http://forms.test/attachment', 'percent': 6, 'state': 5}
+            if started:
+                expected['started'] = int(started[0])
             for key, value in expected.items():
                 if item.get(key) != value:
                     raise AssertionError((key, item.get(key), value))

@@ -1,3 +1,20 @@
+//! Retained Chromium navigation downloads in an existing or fresh Linux browser profile.
+//!
+//! A record keeps unknown native fields when its checkpoint changes. Callers can inspect receipt
+//! context and unsupported resume features before scheduling a transfer.
+//!
+//! ```no_run
+//! use profile_downloads::{Checkpoint, DownloadRecord, ReceiptContext};
+//! # fn example(checkpoint: Checkpoint) -> Result<(), Box<dyn std::error::Error>> {
+//! let context = ReceiptContext { start_micros: 13_440_000_000_123_456,
+//!     tab_url: "about:blank".into(), mime_type: "application/octet-stream".into(),
+//!     original_mime_type: "application/octet-stream".into() };
+//! let record = DownloadRecord::new_with_context(checkpoint, context)?;
+//! assert_eq!(record.receipt_context().start_micros, 13_440_000_000_123_000);
+//! # Ok(())
+//! # }
+//! ```
+
 use std::fmt;
 use std::io::Read;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -14,6 +31,7 @@ pub enum Error {
     Malformed,
     Unsupported,
     InvalidGuid,
+    InvalidReceiptContext,
     Conflict,
     BootstrapNeedsMigration,
     MetadataInconsistent,
@@ -53,6 +71,16 @@ pub struct Checkpoint {
     pub target_path: PathBuf,
 }
 
+/// Receipt data retained with a download. Start time is Windows-epoch microseconds, or zero for a
+/// native null time; persisted timestamps have millisecond precision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReceiptContext {
+    pub start_micros: i64,
+    pub tab_url: String,
+    pub mime_type: String,
+    pub original_mime_type: String,
+}
+
 /// A checkpoint with the native fields that this owner does not interpret retained intact.
 #[derive(Debug)]
 pub struct DownloadRecord {
@@ -60,23 +88,69 @@ pub struct DownloadRecord {
     original: Option<Vec<u8>>,
     navigation_ukm_id: Option<u64>,
     navigation_started_ms: Option<u64>,
+    receipt: ReceiptContext,
+    write_receipt_context: bool,
+    partial_hash: Vec<u8>,
+    has_received_slices: bool,
+    has_request_headers: bool,
+    has_arbitrary_range: bool,
 }
 
 impl DownloadRecord {
     /// Creates a navigation checkpoint with a fresh nonzero Chromium UKM identifier.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid checkpoint, unavailable clock, or random-source failure.
     pub fn new(checkpoint: Checkpoint) -> Result<Self> {
-        validate_checkpoint(&checkpoint)?;
         let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| Error::Clock)?;
         let started = u64::try_from(elapsed.as_millis()).map_err(|_| Error::Clock)?.checked_add(11_644_473_600_000).ok_or(Error::Clock)?;
+        let start_micros = i64::try_from(started.checked_mul(1000).ok_or(Error::Clock)?).map_err(|_| Error::Clock)?;
+        let receipt = ReceiptContext { start_micros, tab_url: String::new(), mime_type: String::new(), original_mime_type: String::new() };
+        Self::navigation(checkpoint, receipt, false)
+    }
+
+    /// Creates a navigation checkpoint with caller-supplied History receipt data.
+    /// The start time is rounded down to Chromium's stored millisecond precision.
+    ///
+    /// # Errors
+    /// Returns an error for a start time below one millisecond, an invalid checkpoint, or a
+    /// random-source failure.
+    pub fn new_with_context(checkpoint: Checkpoint, mut receipt: ReceiptContext) -> Result<Self> {
+        if receipt.start_micros < 1000 { return Err(Error::InvalidReceiptContext); }
+        receipt.start_micros = receipt.start_micros / 1000 * 1000;
+        Self::navigation(checkpoint, receipt, true)
+    }
+
+    fn navigation(checkpoint: Checkpoint, receipt: ReceiptContext, write_receipt_context: bool) -> Result<Self> {
+        validate_checkpoint(&checkpoint)?;
+        let started = u64::try_from(receipt.start_micros / 1000).map_err(|_| Error::InvalidReceiptContext)?;
         let mut random = std::fs::File::open("/dev/urandom")?;
         let mut bytes = [0; 8];
         for _ in 0..4 {
             random.read_exact(&mut bytes)?;
             let id = u64::from_ne_bytes(bytes);
-            if id != 0 { return Ok(Self { checkpoint, original: None, navigation_ukm_id: Some(id), navigation_started_ms: Some(started) }); }
+            if id != 0 { return Ok(Self { checkpoint, original: None, navigation_ukm_id: Some(id), navigation_started_ms: Some(started),
+                receipt, write_receipt_context, partial_hash: Vec::new(), has_received_slices: false,
+                has_request_headers: false, has_arbitrary_range: false }); }
         }
         Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "random source returned zero UKM identifiers")))
     }
+
+    /// The persisted receipt fields, with a zero start time for a native null or missing time.
+    pub fn receipt_context(&self) -> &ReceiptContext { &self.receipt }
+
+    /// The opaque native hash bytes; Chromium clears these when recovering an in-progress crash.
+    pub fn partial_hash(&self) -> &[u8] { &self.partial_hash }
+
+    /// Whether native received slices are present; their parallel-resume semantics are not modeled.
+    pub fn has_received_slices(&self) -> bool { self.has_received_slices }
+
+    /// Whether native custom request headers are present. Header absence does not establish a GET:
+    /// the native record does not store the HTTP method.
+    pub fn has_request_headers(&self) -> bool { self.has_request_headers }
+
+    /// Whether either native arbitrary-range bound differs from its -1 sentinel.
+    pub fn has_arbitrary_range(&self) -> bool { self.has_arbitrary_range }
 
     fn decode(key_guid: &str, bytes: &[u8]) -> Result<Self> {
         let root = Message::parse(bytes)?;
@@ -98,7 +172,21 @@ impl DownloadRecord {
             interrupt_reason: progress.one_int(23)?.unwrap_or_default() as i32,
         };
         validate_checkpoint(&checkpoint)?;
-        Ok(Self { checkpoint, original: Some(bytes.to_vec()), navigation_ukm_id: None, navigation_started_ms: None })
+        let start_ms = progress.one_int(16)?.map(|value| value as i64).unwrap_or(-1);
+        let start_micros = match start_ms {
+            -1 => 0,
+            value => value.checked_mul(1000).ok_or(Error::Malformed)?,
+        };
+        let receipt = ReceiptContext { start_micros, tab_url: text(progress.one_bytes(4)?.unwrap_or_default())?,
+            mime_type: text(progress.one_bytes(11)?.unwrap_or_default())?, original_mime_type: text(progress.one_bytes(12)?.unwrap_or_default())? };
+        let partial_hash = progress.one_bytes(19)?.unwrap_or_default().to_vec();
+        let has_received_slices = !progress.bytes(18)?.is_empty();
+        let has_request_headers = !progress.bytes(7)?.is_empty();
+        let range_from = progress.one_int(31)?.unwrap_or(u64::MAX) as i64;
+        let range_to = progress.one_int(32)?.unwrap_or(u64::MAX) as i64;
+        let has_arbitrary_range = range_from != -1 || range_to != -1;
+        Ok(Self { checkpoint, original: Some(bytes.to_vec()), navigation_ukm_id: None, navigation_started_ms: None,
+            receipt, write_receipt_context: false, partial_hash, has_received_slices, has_request_headers, has_arbitrary_range })
     }
 
     fn encode(&self) -> Result<Vec<u8>> {
@@ -124,6 +212,11 @@ impl DownloadRecord {
         if before.as_ref().is_none_or(|old| old.state != c.state) { progress.replace(21, vec![field_int(21, c.state as i64 as u64)]); }
         if before.as_ref().is_none_or(|old| old.interrupt_reason != c.interrupt_reason) { progress.replace(23, vec![field_int(23, c.interrupt_reason as i64 as u64)]); }
         if before.is_none() {
+            if self.write_receipt_context {
+                progress.replace(4, vec![field_bytes(4, self.receipt.tab_url.as_bytes())]);
+                progress.replace(11, vec![field_bytes(11, self.receipt.mime_type.as_bytes())]);
+                progress.replace(12, vec![field_bytes(12, self.receipt.original_mime_type.as_bytes())]);
+            }
             progress.replace(16, vec![field_int(16, self.navigation_started_ms.ok_or(Error::Malformed)?)]);
             progress.replace(17, vec![field_int(17, u64::MAX)]);
             info.replace(1, vec![field_bytes(1, c.guid.as_bytes())]);
@@ -146,14 +239,54 @@ impl fmt::Debug for DownloadStore {
 }
 
 impl DownloadStore {
+    /// Opens an existing shared ProtoDB without migrating it.
+    ///
+    /// # Errors
+    /// Returns an error for an inaccessible database, invalid metadata, or pending migration.
     pub fn open(profile: &Path) -> Result<Self> {
         validate_bootstrap(profile)?;
         let options = ChromiumOptions { reuse_logs: false, write_buffer_size: 64 << 10, ..ChromiumOptions::default() };
         Ok(Self { db: leveldb::open_db(&profile.join("Default/shared_proto_db"), &options)? })
     }
 
+    /// Opens a shared database if present without initializing a profile or database.
+    ///
+    /// # Errors
+    /// Returns an error for an inaccessible or invalid database, or pending legacy migration.
+    pub fn open_if_exists(profile: &Path) -> Result<Option<Self>> {
+        let directory = profile.join("Default");
+        let database = directory.join("shared_proto_db");
+        match std::fs::symlink_metadata(&database) {
+            Ok(_) => {
+                match std::fs::symlink_metadata(database.join("CURRENT")) {
+                    Ok(_) => return Self::open(profile).map(Some),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Error::Malformed),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match std::fs::symlink_metadata(leveldb::rebuild_path(&database)) {
+            Ok(_) => return Err(Error::MetadataInconsistent),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match std::fs::symlink_metadata(&directory) {
+            Ok(_) => {
+                if has_legacy_database(&directory)? { return Err(Error::BootstrapNeedsMigration); }
+                Ok(None)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Opens the shared database or creates it if no legacy unique LevelDB needs migration.
     /// A later Chromium startup initializes the shared ProtoDB metadata database.
+    ///
+    /// # Errors
+    /// Returns an error on I/O or database failure, conflicting creation, or pending migration.
     pub fn open_or_create(profile: &Path) -> Result<Self> {
         let directory = profile.join("Default");
         let database = directory.join("shared_proto_db");
@@ -169,11 +302,19 @@ impl DownloadStore {
         Ok(Self { db: leveldb::open_db(&database, &options)? })
     }
 
+    /// Reads one retained record, if it exists.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid GUID, malformed or unsupported record, or database failure.
     pub fn get(&mut self, guid: &str) -> Result<Option<DownloadRecord>> {
         let key = db_key(guid)?;
         self.db.get_with_options(&key, read_options())?.map(|value| DownloadRecord::decode(guid, &value)).transpose()
     }
 
+    /// Reads all retained records in the browser download namespace.
+    ///
+    /// # Errors
+    /// Returns an error if any entry is malformed or unsupported, or the database read fails.
     pub fn records(&mut self) -> Result<Vec<DownloadRecord>> {
         let mut iter = self.db.new_iter_with_options(read_options())?;
         let mut records = Vec::new();
@@ -190,6 +331,9 @@ impl DownloadStore {
     }
 
     /// Synchronously writes one checkpoint, rejecting stale snapshots and existing new GUIDs.
+    ///
+    /// # Errors
+    /// Returns an error for invalid data, a conflicting snapshot, or database failure.
     pub fn put(&mut self, record: &mut DownloadRecord) -> Result<()> {
         let key = db_key(&record.checkpoint.guid)?;
         let current = self.db.get_with_options(&key, read_options())?;
@@ -203,6 +347,9 @@ impl DownloadStore {
     }
 
     /// Synchronously deletes a valid entry; malformed entries are never removed.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid GUID, malformed or unsupported record, or database failure.
     pub fn remove(&mut self, guid: &str) -> Result<()> {
         let key = db_key(guid)?;
         let Some(value) = self.db.get_with_options(&key, read_options())? else { return Ok(()) };
@@ -213,6 +360,10 @@ impl DownloadStore {
         Ok(())
     }
 
+    /// Closes the database and releases its exclusive lock.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot close cleanly.
     pub fn close(mut self) -> Result<()> { self.db.close()?; Ok(()) }
 }
 
@@ -401,6 +552,91 @@ mod tests {
     }
 
     #[test]
+    fn receipt_context_roundtrips_with_native_millisecond_precision() {
+        let profile = fixture("receipt");
+        let receipt = ReceiptContext { start_micros: 13_440_000_000_123_456, tab_url: "https://source.test/page".into(),
+            mime_type: "text/plain".into(), original_mime_type: "application/octet-stream".into() };
+        let mut record = DownloadRecord::new_with_context(checkpoint(), receipt.clone()).unwrap();
+        assert_eq!(record.receipt_context().start_micros, 13_440_000_000_123_000);
+        let mut store = DownloadStore::open(&profile).unwrap();
+        store.put(&mut record).unwrap();
+        store.close().unwrap();
+        let mut store = DownloadStore::open(&profile).unwrap();
+        let mut loaded = store.get(&record.checkpoint.guid).unwrap().unwrap();
+        let mut expected = receipt;
+        expected.start_micros = 13_440_000_000_123_000;
+        assert_eq!(loaded.receipt_context(), &expected);
+        assert!(loaded.partial_hash().is_empty());
+        assert!(!loaded.has_received_slices() && !loaded.has_request_headers() && !loaded.has_arbitrary_range());
+        loaded.checkpoint.received_bytes = 750;
+        store.put(&mut loaded).unwrap();
+        assert_eq!(store.get(&loaded.checkpoint.guid).unwrap().unwrap().receipt_context(), &expected);
+        store.close().unwrap();
+        assert!(matches!(DownloadRecord::new_with_context(checkpoint(), ReceiptContext { start_micros: 999, ..expected }), Err(Error::InvalidReceiptContext)));
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn recovery_evidence_preserves_opaque_hash_and_marks_nontrivial_layouts() {
+        let record = DownloadRecord::new(checkpoint()).unwrap();
+        let mut root = Message::parse(&record.encode().unwrap()).unwrap();
+        let mut info = Message::parse(root.one_bytes(1).unwrap().unwrap()).unwrap();
+        let mut progress = Message::parse(info.one_bytes(4).unwrap().unwrap()).unwrap();
+        progress.replace(16, vec![field_int(16, u64::MAX)]);
+        progress.replace(19, vec![field_bytes(19, &[0, 255, 42])]);
+        progress.0.push(field_bytes(18, &[8, 0, 16, 5]));
+        progress.0.push(field_bytes(7, &[10, 1, b'x']));
+        progress.0.push(field_int(31, 0));
+        info.replace(4, vec![field_bytes(4, &progress.encode())]);
+        root.replace(1, vec![field_bytes(1, &info.encode())]);
+        let bytes = root.encode();
+        let mut parsed = DownloadRecord::decode(&record.checkpoint.guid, &bytes).unwrap();
+        assert_eq!(parsed.receipt_context().start_micros, 0);
+        assert_eq!(parsed.partial_hash(), &[0, 255, 42]);
+        assert!(parsed.has_received_slices() && parsed.has_request_headers() && parsed.has_arbitrary_range());
+        parsed.checkpoint.received_bytes = 1;
+        let changed = DownloadRecord::decode(&record.checkpoint.guid, &parsed.encode().unwrap()).unwrap();
+        assert_eq!(changed.partial_hash(), &[0, 255, 42]);
+        assert!(changed.has_received_slices() && changed.has_request_headers() && changed.has_arbitrary_range());
+        progress.replace(16, vec![field_int(16, i64::MAX as u64)]);
+        info.replace(4, vec![field_bytes(4, &progress.encode())]);
+        root.replace(1, vec![field_bytes(1, &info.encode())]);
+        assert!(matches!(DownloadRecord::decode(&record.checkpoint.guid, &root.encode()), Err(Error::Malformed)));
+    }
+
+    #[test]
+    fn optional_open_never_creates_and_rejects_legacy_or_invalid_stores() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("download-profile-optional-{}", std::process::id()));
+        assert!(DownloadStore::open_if_exists(&root).unwrap().is_none());
+        assert!(!root.exists());
+        fs::create_dir_all(root.join("Default")).unwrap();
+        assert!(DownloadStore::open_if_exists(&root).unwrap().is_none());
+        assert!(!root.join("Default/shared_proto_db").exists());
+        let rebuild = leveldb::rebuild_path(&root.join("Default/shared_proto_db"));
+        fs::create_dir(&rebuild).unwrap();
+        assert!(matches!(DownloadStore::open_if_exists(&root), Err(Error::MetadataInconsistent)));
+        fs::remove_dir(rebuild).unwrap();
+        fs::write(root.join("Default/CURRENT"), b"MANIFEST-000001\n").unwrap();
+        assert!(matches!(DownloadStore::open_if_exists(&root), Err(Error::BootstrapNeedsMigration)));
+        fs::remove_file(root.join("Default/CURRENT")).unwrap();
+        let mut store = DownloadStore::open_or_create(&root).unwrap();
+        let mut record = DownloadRecord::new(checkpoint()).unwrap();
+        store.put(&mut record).unwrap();
+        store.close().unwrap();
+        let mut store = DownloadStore::open_if_exists(&root).unwrap().unwrap();
+        assert_eq!(store.records().unwrap().len(), 1);
+        store.close().unwrap();
+        fs::remove_dir_all(root.join("Default/shared_proto_db")).unwrap();
+        fs::create_dir(root.join("Default/shared_proto_db")).unwrap();
+        assert!(DownloadStore::open_if_exists(&root).is_err());
+        assert!(fs::read_dir(root.join("Default/shared_proto_db")).unwrap().next().is_none());
+        fs::remove_dir(root.join("Default/shared_proto_db")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("Default/shared_proto_db")).unwrap();
+        assert!(DownloadStore::open_if_exists(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn fresh_open_and_existing_legacy_detection_are_fail_closed() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("download-profile-bootstrap-{}", std::process::id()));
         fs::create_dir_all(root.join("Default")).unwrap();
@@ -511,6 +747,16 @@ mod tests {
         assert_eq!(records.len(), 1);
         let mut record = records.remove(0);
         let before = record.original.clone().unwrap();
+        let native_root = Message::parse(&before).unwrap();
+        let native_info = Message::parse(native_root.one_bytes(1).unwrap().unwrap()).unwrap();
+        let native_progress = Message::parse(native_info.one_bytes(4).unwrap().unwrap()).unwrap();
+        let start_ms = native_progress.one_int(16).unwrap().unwrap() as i64;
+        assert_eq!(record.receipt_context().start_micros, start_ms.checked_mul(1000).unwrap());
+        assert_eq!(record.receipt_context().tab_url.as_bytes(), native_progress.one_bytes(4).unwrap().unwrap());
+        assert_eq!(record.receipt_context().mime_type.as_bytes(), native_progress.one_bytes(11).unwrap().unwrap());
+        assert_eq!(record.receipt_context().original_mime_type.as_bytes(), native_progress.one_bytes(12).unwrap().unwrap());
+        assert_eq!(native_progress.one_int(31).unwrap(), Some(u64::MAX));
+        assert_eq!(native_progress.one_int(32).unwrap(), Some(u64::MAX));
         record.checkpoint.etag = "\"rust-checkpoint\"".into();
         store.put(&mut record).unwrap();
         let after = record.original.clone().unwrap();
