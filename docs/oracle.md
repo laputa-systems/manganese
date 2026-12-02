@@ -510,14 +510,31 @@ reads and writes.
 loader. It derives the top-level cookie partition and SameSite decision from that document and
 shares its browser profile jar. Replacing the document invalidates the old loader. Closing the
 page cancels a pending resource and releases its socket. A cross-origin `NoCors` response is
-opaque, and `SameOrigin` rejects a cross-origin URL before connecting. The service uses default
-cookie settings. Loading profile content settings, renderer integration, redirect handling,
-response header exposure and preflight caching remain open.
+opaque, and `SameOrigin` rejects a cross-origin URL before connecting. Basic and CORS responses
+expose the permitted ordered fields and never expose cookie-setting fields. The service uses
+default cookie settings. Loading profile content settings, renderer integration and preflight
+caching remain open.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test resource_fetch
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document document_resource -- --include-ignored
+```
+
+### Resource redirects
+
+The resource service follows redirects on the original document lifetime and deadline. The
+loopback trace compares a 302 that turns POST into GET with a 307 that preserves its upload.
+Crossing an origin removes `Authorization`. A second origin change taints the request's
+origin and sends `Origin: null`. A cross-origin no-cors chain stays opaque when it returns
+to the initiator. `SameOrigin` and the error redirect mode prevent the second request.
+Manual mode returns an opaque redirect without exposing its location.
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document document_resource_redirects_match_the_frozen_fetch_trace
+python3 -B oracle/harness/devtools-endpoint/document_resource_redirect.py \
+  /absolute/path/to/browser/chrome .work/tmp
 ```
 
 ## Bidirectional storage witness: `profile-handoff`

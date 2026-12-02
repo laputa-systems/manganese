@@ -41,11 +41,20 @@ pub enum ResourceMode {
     NoCors,
 }
 
+/// The Fetch redirect mode for a request from a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceRedirectMode {
+    Follow,
+    Error,
+    Manual,
+}
+
 /// The resource result exposed to a browser consumer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResourceResponse {
     Readable(CorsResponse),
     Opaque,
+    OpaqueRedirect,
 }
 
 impl std::fmt::Debug for CorsRequest<'_> {
@@ -65,12 +74,15 @@ impl std::fmt::Debug for ResourceCookieAccess<'_> {
 #[derive(PartialEq, Eq)]
 pub struct CorsResponse {
     pub status: i32,
+    /// The ordered response fields the listener may expose to the document.
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub body: Vec<u8>,
 }
 
 impl std::fmt::Debug for CorsResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CorsResponse").field("status", &self.status).field("body_len", &self.body.len()).finish()
+        f.debug_struct("CorsResponse").field("status", &self.status).field("header_count", &self.headers.len())
+            .field("body_len", &self.body.len()).finish()
     }
 }
 
@@ -80,6 +92,7 @@ pub enum CorsResourceError {
     InvalidRequest,
     CrossOriginDenied,
     MixedContent,
+    RedirectDisallowed,
     InvalidResponseFields,
     Preflight(CorsError),
     Access(CorsError),
@@ -92,6 +105,7 @@ impl std::fmt::Display for CorsResourceError {
             Self::InvalidRequest => f.write_str("invalid resource request"),
             Self::CrossOriginDenied => f.write_str("the request requires a same-origin destination"),
             Self::MixedContent => f.write_str("an active resource is insecure in a secure document"),
+            Self::RedirectDisallowed => f.write_str("the request's redirect mode forbids redirects"),
             Self::InvalidResponseFields => f.write_str("invalid CORS response fields"),
             Self::Preflight(error) => write!(f, "CORS preflight rejected: {error}"),
             Self::Access(error) => write!(f, "CORS access rejected: {error}"),
@@ -105,7 +119,7 @@ impl std::error::Error for CorsResourceError {
         match self {
             Self::Preflight(error) | Self::Access(error) => Some(error),
             Self::Network(error) => Some(error),
-            Self::InvalidRequest | Self::CrossOriginDenied | Self::MixedContent | Self::InvalidResponseFields => None,
+            Self::InvalidRequest | Self::CrossOriginDenied | Self::MixedContent | Self::RedirectDisallowed | Self::InvalidResponseFields => None,
         }
     }
 }
@@ -119,21 +133,53 @@ impl std::error::Error for CorsResourceError {
 pub async fn fetch_cors_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, deadline: Deadline,
 ) -> Result<CorsResponse, CorsResourceError> {
-    match fetch_resource(relay, counter, tls, request, ResourceMode::Cors, deadline).await? {
+    let policy = ResourceHopPolicy { mode: ResourceMode::Cors, origin: HopOrigin::Unchanged,
+        referrer: request.document_url, referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN };
+    let cancel = async {
+        Err(cancelled(deadline).await)
+    };
+    let hop = smol::future::or(cancel, fetch_hop(relay, counter, tls, request, policy)).await?;
+    match hop.response {
         ResourceResponse::Readable(response) => Ok(response),
-        ResourceResponse::Opaque => unreachable!("CORS returns a readable response or an error"),
+        ResourceResponse::Opaque | ResourceResponse::OpaqueRedirect => unreachable!("CORS returns a readable response or an error"),
     }
 }
 
-pub(crate) async fn fetch_resource(
-    relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, mode: ResourceMode, deadline: Deadline,
-) -> Result<ResourceResponse, CorsResourceError> {
-    let transport = ResourceTransport { relay, counter, tls };
-    let cancel = async {
-        let error = if deadline.wait().await.is_ok() { FetchError::Cancelled } else { FetchError::CancellationSourceClosed };
-        Err(CorsResourceError::Network(error))
-    };
-    smol::future::or(cancel, transport.fetch(request, mode)).await
+pub(crate) async fn cancelled(deadline: Deadline) -> CorsResourceError {
+    let error = if deadline.wait().await.is_ok() { FetchError::Cancelled } else { FetchError::CancellationSourceClosed };
+    CorsResourceError::Network(error)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HopOrigin {
+    Unchanged,
+    CrossOrigin,
+    Tainted,
+}
+
+pub(crate) struct ResourceHopPolicy<'a> {
+    pub(crate) mode: ResourceMode,
+    pub(crate) origin: HopOrigin,
+    pub(crate) referrer: &'a str,
+    pub(crate) referrer_policy: u8,
+}
+
+pub(crate) struct ResourceHop {
+    pub(crate) response: ResourceResponse,
+    pub(crate) redirect: Option<RedirectHead>,
+    pub(crate) sent_referrer: String,
+}
+
+pub(crate) struct RedirectHead {
+    pub(crate) status: i32,
+    pub(crate) location: Vec<u8>,
+    pub(crate) referrer_policy: Option<u8>,
+}
+
+pub(crate) async fn fetch_hop(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, policy: ResourceHopPolicy<'_>,
+) -> Result<ResourceHop, CorsResourceError> {
+    ResourceTransport { relay, counter, tls }.fetch(request, policy).await
 }
 
 struct ResourceTransport<'a> {
@@ -143,36 +189,38 @@ struct ResourceTransport<'a> {
 }
 
 impl ResourceTransport<'_> {
-    async fn fetch(&self, mut request: CorsRequest<'_>, mode: ResourceMode) -> Result<ResourceResponse, CorsResourceError> {
+    async fn fetch(&self, mut request: CorsRequest<'_>, policy: ResourceHopPolicy<'_>) -> Result<ResourceHop, CorsResourceError> {
+        let mode = policy.mode;
         let document = Url::parse(request.document_url).map_err(|_| CorsResourceError::InvalidRequest)?;
         let mut destination = Url::parse(request.url).map_err(|_| CorsResourceError::InvalidRequest)?;
         destination.set_fragment(None);
         let url = destination.as_str();
         let target = RequestUrl::parse(url).map_err(|_| CorsResourceError::InvalidRequest)?;
-        if let Some(method) = [Method::DELETE, Method::GET, Method::HEAD, Method::OPTIONS, Method::POST, Method::PUT]
-            .into_iter().find(|method| method.as_str().eq_ignore_ascii_case(request.method.as_str())) {
-            request.method = method;
-        }
+        request.method = normalized_method(request.method);
         if !matches!(document.scheme(), "http" | "https") || !destination.username().is_empty() || destination.password().is_some()
             || forbidden_method(request.method.as_str().as_bytes())
             || (matches!(request.method, Method::GET | Method::HEAD) && !request.body.is_empty())
             || request.headers.iter().any(|(name, value)| forbidden_header(name.as_str(), value.as_bytes())) {
             return Err(CorsResourceError::InvalidRequest);
         }
-        let cross_origin = document.origin() != destination.origin();
+        let cross_origin = policy.origin != HopOrigin::Unchanged || document.origin() != destination.origin();
         if cross_origin && mode == ResourceMode::SameOrigin { return Err(CorsResourceError::CrossOriginDenied); }
         if document.scheme() == "https" && target.scheme() == Scheme::Http && !target.is_localhost() {
             return Err(CorsResourceError::MixedContent);
         }
-        let origin = InitiatorOrigin::from_url(&document);
-        let origin_header = (b"Origin".to_vec(), document.origin().ascii_serialization().into_bytes());
+        let (origin, serialized) = if policy.origin == HopOrigin::Tainted {
+            (InitiatorOrigin::Url(url::Origin::new_opaque()), "null".to_owned())
+        } else {
+            (InitiatorOrigin::from_url(&document), document.origin().ascii_serialization())
+        };
+        let origin_header = (b"Origin".to_vec(), serialized.into_bytes());
         let combined = combined_headers(request.headers);
         let names = unsafe_header_names(&combined);
         let safe_method = matches!(request.method, Method::GET | Method::HEAD | Method::POST);
         if mode == ResourceMode::NoCors && (!safe_method || !names.is_empty() || request.headers.contains_key(http::header::RANGE)) {
             return Err(CorsResourceError::InvalidRequest);
         }
-        let referrer = fetch::referrer::compute(fetch::referrer::REDUCE_ON_CROSS_ORIGIN, document.as_str(), url);
+        let referrer = fetch::referrer::compute(policy.referrer_policy, policy.referrer, url);
         let request_info = |method: &Method, caller_headers, upload| RequestInfo {
             url: target.clone(), method: method.as_str().as_bytes().to_vec(), cache_load: CacheLoad::Normal,
             upload, caller_headers, referrer: (!referrer.is_empty()).then(|| referrer.clone()),
@@ -209,11 +257,20 @@ impl ResourceTransport<'_> {
                 }
             }
         }
-        if cross_origin {
-            if mode == ResourceMode::NoCors { return Ok(ResourceResponse::Opaque); }
+        if cross_origin && mode == ResourceMode::Cors {
             cors::check_response(&origin, request.credentials, &access_headers(&response, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
         }
-        Ok(ResourceResponse::Readable(CorsResponse { status: response.status, body: response.body }))
+        let redirect = redirect_head(&response)?;
+        let response = if cross_origin && mode == ResourceMode::NoCors {
+            ResourceResponse::Opaque
+        } else {
+            let lines: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+            let tainting = if cross_origin { cors::ResponseTainting::Cors(request.credentials) } else { cors::ResponseTainting::Basic };
+            let headers = cors::filter_response_headers(tainting, &lines).into_iter()
+                .map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+            ResourceResponse::Readable(CorsResponse { status: response.status, headers, body: response.body })
+        };
+        Ok(ResourceHop { response, redirect, sent_referrer: referrer })
     }
 
     async fn hop(&self, url: &str, info: RequestInfo) -> Result<NetworkResponse, CorsResourceError> {
@@ -225,6 +282,23 @@ impl ResourceTransport<'_> {
         };
         result.map_err(CorsResourceError::Network)
     }
+}
+
+pub(crate) fn normalized_method(method: Method) -> Method {
+    [Method::DELETE, Method::GET, Method::HEAD, Method::OPTIONS, Method::POST, Method::PUT].into_iter()
+        .find(|known| known.as_str().eq_ignore_ascii_case(method.as_str())).unwrap_or(method)
+}
+
+fn redirect_head(response: &NetworkResponse) -> Result<Option<RedirectHead>, CorsResourceError> {
+    if !http1::redirect::is_redirect_status(response.status) { return Ok(None); }
+    let mut locations = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"location"));
+    let Some((_, location)) = locations.next() else { return Ok(None); };
+    if locations.next().is_some() {
+        return Err(CorsResourceError::Network(FetchError::Redirect(crate::RedirectFailure::Invalid)));
+    }
+    let referrer_policy = response.headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
+        .find_map(|(_, value)| fetch::referrer::from_header(value));
+    Ok(Some(RedirectHead { status: response.status, location: location.clone(), referrer_policy }))
 }
 
 #[derive(Clone, Copy)]

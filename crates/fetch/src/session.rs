@@ -605,11 +605,7 @@ impl<'a> Run<'a> {
         if self.redirects_left <= 0 {
             return Err(ERR_TOO_MANY_REDIRECTS);
         }
-        let new_method = match hop.status {
-            303 if self.method != "HEAD" => "GET".to_owned(),
-            301 | 302 if self.method == "POST" => "GET".to_owned(),
-            _ => self.method.clone(),
-        };
+        let new_method = http1::redirect::redirected_method(hop.status, &self.method).to_owned();
         if let Some(value) = hop
             .headers
             .iter()

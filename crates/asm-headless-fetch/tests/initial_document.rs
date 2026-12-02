@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asm_headless_fetch::{Closing, CorsResourceError, DocumentResourceError, DocumentResourceRequest, FetchError, HTTPS_URL,
-    HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, ResourceMode, ResourceResponse, fixture_tls, spawn_relay};
+    HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, ResourceMode, ResourceRedirectMode, ResourceResponse, fixture_tls, spawn_relay};
 use net_policy::cors::CredentialsMode;
 use runtime::Deadline;
 
@@ -57,12 +57,12 @@ fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
 
 fn resource_request(frame: &str, loader: &str, url: &str, mode: ResourceMode) -> DocumentResourceRequest {
     DocumentResourceRequest { frame_id: frame.into(), loader_id: loader.into(), url: url.into(), method: http::Method::GET,
-        headers: http::HeaderMap::new(), body: Vec::new(), credentials: CredentialsMode::SameOrigin, mode }
+        headers: http::HeaderMap::new(), body: Vec::new(), credentials: CredentialsMode::SameOrigin, mode, redirect: ResourceRedirectMode::Follow }
 }
 
 #[test]
 fn document_resource_uses_the_committed_origin_and_jar() {
-    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://forms.test\r\nSet-Cookie: document=one; Path=/; HttpOnly\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nread";
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://forms.test\r\nAccess-Control-Expose-Headers: X-Visible, Set-Cookie\r\nX-Visible: one\r\nX-Visible: two\r\nX-Hidden: private\r\nSet-Cookie: document=one; Path=/; HttpOnly\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nread";
     let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
     let (mut probe, frame) = page(&service, "http://forms.test/document");
@@ -72,8 +72,14 @@ fn document_resource_uses_the_committed_origin_and_jar() {
         let request = resource_request(&frame, &document.loader_id, url, mode);
         smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap()))
     };
-    let read = fetch("http://frame.test/cors", ResourceMode::Cors).unwrap();
-    assert!(matches!(read, ResourceResponse::Readable(response) if response.body == b"read"));
+    let ResourceResponse::Readable(read) = fetch("http://frame.test/cors", ResourceMode::Cors).unwrap() else {
+        panic!("the CORS response must be readable");
+    };
+    assert_eq!(read.body, b"read");
+    let values: Vec<_> = read.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"x-visible"))
+        .map(|(_, value)| value.as_slice()).collect();
+    assert_eq!(values, [b"one", b"two"]);
+    assert!(!read.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"x-hidden") || name.eq_ignore_ascii_case(b"set-cookie")));
     let cors_wire = relay.observations().request_bytes.lock().unwrap().clone();
     assert!(cors_wire.windows(b"\r\nOrigin: http://forms.test\r\n".len()).any(|part| part == b"\r\nOrigin: http://forms.test\r\n"));
     assert!(!cors_wire.windows(b"\r\nCookie:".len()).any(|part| part == b"\r\nCookie:"));
@@ -119,6 +125,44 @@ fn closing_the_page_cancels_a_pending_document_resource() {
     assert_eq!(relay.counter().active(), 0);
     drop(service);
     relay.stop_and_join();
+}
+
+#[test]
+fn document_resource_redirects_match_the_frozen_fetch_trace() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_resource_redirect.py");
+    let mut fixture = Probe(Command::new("python3").arg("-B").arg(script).arg("--candidate").arg(&root)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut address = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap()).read_line(&mut address).unwrap();
+    let relay = address.trim().parse().unwrap();
+    let counter = Arc::new(asm_headless_fetch::ConnectionCounter::default());
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay, Arc::clone(&counter), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, "http://forms.test/document?source=1");
+    let document = completion(&service, &frame);
+    assert!(document.outcome.is_ok());
+    let fetch = |path: &str, mode: ResourceMode, redirect: ResourceRedirectMode, method, body: &[u8], authorization: Option<&'static str>| {
+        let mut request = resource_request(&frame, &document.loader_id, &format!("http://forms.test/redirect/{path}"), mode);
+        request.redirect = redirect;
+        request.method = method;
+        request.body = body.to_vec();
+        if !body.is_empty() { request.headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/plain")); }
+        if let Some(value) = authorization { request.headers.insert(http::header::AUTHORIZATION, http::HeaderValue::from_static(value)); }
+        smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap()))
+    };
+    let follow = fetch("follow", ResourceMode::Cors, ResourceRedirectMode::Follow, http::Method::POST, b"discarded", Some("Bearer fixture")).unwrap();
+    assert!(matches!(follow, ResourceResponse::Readable(response) if response.status == 200 && response.body == b"resource"));
+    assert_eq!(fetch("manual", ResourceMode::Cors, ResourceRedirectMode::Manual, http::Method::GET, b"", None).unwrap(), ResourceResponse::OpaqueRedirect);
+    assert!(matches!(fetch("error", ResourceMode::Cors, ResourceRedirectMode::Error, http::Method::GET, b"", None),
+        Err(DocumentResourceError::Fetch(CorsResourceError::RedirectDisallowed))));
+    assert!(matches!(fetch("same-origin", ResourceMode::SameOrigin, ResourceRedirectMode::Follow, http::Method::GET, b"", None),
+        Err(DocumentResourceError::Fetch(CorsResourceError::CrossOriginDenied))));
+    assert_eq!(fetch("no-cors", ResourceMode::NoCors, ResourceRedirectMode::Follow, http::Method::GET, b"", None).unwrap(), ResourceResponse::Opaque);
+    let preserved = fetch("preserve", ResourceMode::Cors, ResourceRedirectMode::Follow, http::Method::POST, b"kept", None).unwrap();
+    assert!(matches!(preserved, ResourceResponse::Readable(response) if response.status == 200 && response.body == b"resource"));
+    finish(&mut probe, "detach");
+    finish(&mut fixture, "done");
+    assert_eq!(counter.active(), 0);
 }
 
 #[test]

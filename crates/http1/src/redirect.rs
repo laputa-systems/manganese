@@ -3,6 +3,15 @@ use url_parser::Url;
 /// Whether a response status may redirect a request.
 pub fn is_redirect_status(status: i32) -> bool { matches!(status, 301 | 302 | 303 | 307 | 308) }
 
+/// The method Chromium sends after an HTTP redirect.
+pub fn redirected_method(status: i32, method: &str) -> &str {
+    match status {
+        303 if method != "HEAD" => "GET",
+        301 | 302 if method == "POST" => "GET",
+        _ => method,
+    }
+}
+
 /// A redirect URL could not be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectError {

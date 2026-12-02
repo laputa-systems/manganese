@@ -17,7 +17,7 @@ use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
-use crate::resource_fetch::{CorsRequest, CorsResourceError, ResourceCookieAccess, ResourceMode, ResourceResponse};
+use crate::resource_fetch::{CorsRequest, CorsResourceError, HopOrigin, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
 
 enum FirstNavigationResult {
     TargetClosed,
@@ -72,6 +72,7 @@ impl PageNetwork {
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
 const MAX_ACTIVE_RESOURCES: usize = 32;
+const MAX_RESOURCE_REDIRECTS: usize = 20;
 const MAX_DOCUMENT_REQUESTS: usize = 20;
 const MAX_DOWNLOAD_RETRIES: usize = 5;
 
@@ -125,6 +126,7 @@ pub struct DocumentResourceRequest {
     pub body: Vec<u8>,
     pub credentials: net_policy::cors::CredentialsMode,
     pub mode: ResourceMode,
+    pub redirect: ResourceRedirectMode,
 }
 
 impl std::fmt::Debug for DocumentResourceRequest {
@@ -346,7 +348,9 @@ async fn serve_resources(jobs: Receiver<ResourceJob>, network: Rc<PageNetwork>) 
             let ResourceJob { document, request, deadline, reply } = job;
             let gone = async { document.wait_closed().await; Err(DocumentResourceError::DocumentClosed) };
             let abandoned = async { reply.closed().await; Err(DocumentResourceError::ServiceClosed) };
-            let result = smol::future::or(smol::future::or(gone, abandoned), network.resource(&document, request, deadline)).await;
+            let timed = async { Err(DocumentResourceError::Fetch(crate::resource_fetch::cancelled(deadline).await)) };
+            let stop = smol::future::or(smol::future::or(gone, abandoned), timed);
+            let result = smol::future::or(stop, network.resource(&document, request)).await;
             let _ = reply.try_send(result);
             let _ = wake.try_send(());
         }));
@@ -354,36 +358,76 @@ async fn serve_resources(jobs: Receiver<ResourceJob>, network: Rc<PageNetwork>) 
 }
 
 impl PageNetwork {
-    async fn resource(&self, document: &CommittedDocument, request: DocumentResourceRequest, deadline: Deadline) -> Result<ResourceResponse, DocumentResourceError> {
+    async fn resource(&self, document: &CommittedDocument, mut request: DocumentResourceRequest) -> Result<ResourceResponse, DocumentResourceError> {
         use net_policy::site::SiteForCookies;
         use cookies::{ResourceCookieContext, ResourceSameSite};
 
         let invalid = |_| DocumentResourceError::Fetch(CorsResourceError::InvalidRequest);
         let document_url = url::Url::parse(document.url()).map_err(invalid)?;
         let mut destination = url::Url::parse(&request.url).map_err(invalid)?;
-        if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
-            && !decision.exception {
-            if decision.blocked { return Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::BlockedByClient))); }
-            if let Some(rewritten) = decision.rewritten_url.as_deref().and_then(|url| url::Url::parse(url).ok())
-                && rewritten.origin() == destination.origin() {
-                destination = rewritten;
-            }
-        }
+        request.method = crate::resource_fetch::normalized_method(request.method);
+        let initiator = document_url.origin();
+        let mut origin = HopOrigin::Unchanged;
+        let mut referrer = document.url().to_owned();
+        let mut referrer_policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
+        let mut same_site_chain = true;
         let cookies_site = SiteForCookies::from_url(&document_url);
-        let same_site = cookies_site.is_first_party(&destination);
-        let partition = cookies_site.representative_url().map(|url| profile_cookies::PartitionKey {
-            top_level_site: url.origin().ascii_serialization(), has_cross_site_ancestor: !same_site,
-        });
-        let (content, _) = self.cookie_settings.get_cookie_setting(&destination, &cookies_site, Some(&document_url), Default::default());
-        let cookies = content.is_allowed().then_some(ResourceCookieAccess {
-            jar: &self.cookies, context: ResourceCookieContext {
-                same_site: if same_site { ResourceSameSite::SameSite } else { ResourceSameSite::CrossSite }, partition,
-            },
-        });
-        let fetch = CorsRequest { document_url: document.url(), url: destination.as_str(), method: request.method, headers: &request.headers,
-            body: request.body, credentials: request.credentials, cookies };
-        crate::resource_fetch::fetch_resource(self.relay, Arc::clone(&self.counter), &self.tls, fetch, request.mode, deadline).await
-            .map_err(DocumentResourceError::Fetch)
+        let redirect_error = |reason| DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::Redirect(reason)));
+        for redirects in 0..=MAX_RESOURCE_REDIRECTS {
+            if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
+                && !decision.exception {
+                if decision.blocked { return Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::BlockedByClient))); }
+                if let Some(rewritten) = decision.rewritten_url.as_deref().and_then(|url| url::Url::parse(url).ok())
+                    && rewritten.origin() == destination.origin() {
+                    destination = rewritten;
+                }
+            }
+            let same_site = cookies_site.is_first_party(&destination);
+            same_site_chain &= same_site;
+            let partition = cookies_site.representative_url().map(|url| profile_cookies::PartitionKey {
+                top_level_site: url.origin().ascii_serialization(), has_cross_site_ancestor: !same_site,
+            });
+            let (content, _) = self.cookie_settings.get_cookie_setting(&destination, &cookies_site, Some(&document_url), Default::default());
+            let cookies = content.is_allowed().then_some(ResourceCookieAccess {
+                jar: &self.cookies, context: ResourceCookieContext {
+                    same_site: if same_site_chain { ResourceSameSite::SameSite } else { ResourceSameSite::CrossSite }, partition,
+                },
+            });
+            let fetch = CorsRequest { document_url: document.url(), url: destination.as_str(), method: request.method.clone(), headers: &request.headers,
+                body: request.body.clone(), credentials: request.credentials, cookies };
+            let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy };
+            let hop = crate::resource_fetch::fetch_hop(self.relay, Arc::clone(&self.counter), &self.tls, fetch, policy).await
+                .map_err(DocumentResourceError::Fetch)?;
+            let Some(redirect) = hop.redirect else { return Ok(hop.response); };
+            match request.redirect {
+                ResourceRedirectMode::Manual => return Ok(ResourceResponse::OpaqueRedirect),
+                ResourceRedirectMode::Error => return Err(DocumentResourceError::Fetch(CorsResourceError::RedirectDisallowed)),
+                ResourceRedirectMode::Follow => {}
+            }
+            if redirects == MAX_RESOURCE_REDIRECTS { return Err(redirect_error(RedirectFailure::TooMany)); }
+
+            let next = http1::redirect::resolve(destination.as_str(), &redirect.location).map_err(|_| redirect_error(RedirectFailure::Invalid))?;
+            let next = url::Url::parse(&next).map_err(|_| redirect_error(RedirectFailure::Invalid))?;
+            if !matches!(next.scheme(), "http" | "https") { return Err(redirect_error(RedirectFailure::Unsafe)); }
+            let current_origin = destination.origin();
+            if current_origin != initiator && origin == HopOrigin::Unchanged { origin = HopOrigin::CrossOrigin; }
+            if current_origin != next.origin() {
+                if current_origin != initiator { origin = HopOrigin::Tainted; }
+                request.headers.remove(http::header::AUTHORIZATION);
+            }
+            let method = http1::redirect::redirected_method(redirect.status, request.method.as_str());
+            if method != request.method.as_str() {
+                request.method = http::Method::GET;
+                request.body.clear();
+                for name in [http::header::CONTENT_TYPE, http::header::CONTENT_ENCODING, http::header::CONTENT_LANGUAGE, http::header::CONTENT_LOCATION] {
+                    request.headers.remove(name);
+                }
+            }
+            if let Some(policy) = redirect.referrer_policy { referrer_policy = policy; }
+            referrer = hop.sent_referrer;
+            destination = next;
+        }
+        unreachable!("the final resource hop returns a response or a redirect-limit error")
     }
 }
 

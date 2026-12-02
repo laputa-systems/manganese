@@ -49,7 +49,7 @@ pub use netlog::{NetLog, Param, SourceType};
 
 mod navigation;
 mod resource_fetch;
-pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, ResourceMode, ResourceResponse, fetch_cors_resource};
+pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource};
 pub use navigation::{DocumentResourceError, DocumentResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";
