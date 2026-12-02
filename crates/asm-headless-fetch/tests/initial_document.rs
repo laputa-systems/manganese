@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use asm_headless_fetch::{Closing, CorsResourceError, DocumentResourceError, DocumentResourceRequest, FetchError, HTTPS_URL,
     HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, ResourceMode, ResourceRedirectMode, ResourceResponse, fixture_tls, spawn_relay};
-use net_policy::cors::CredentialsMode;
+use asm_headless_fetch::network_role::NetworkRole;
+use net_policy::cors::{CorsError, CredentialsMode};
 use runtime::Deadline;
 
 struct Probe(Child);
@@ -123,6 +124,60 @@ fn closing_the_page_cancels_a_pending_document_resource() {
     assert!(matches!(outcome, Err(DocumentResourceError::DocumentClosed)));
     assert!(wait_signal(&closed));
     assert_eq!(relay.counter().active(), 0);
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn the_network_child_waits_for_cors_before_reading_resource_bodies() {
+    let initial = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let stalled = |partial: &[u8]| {
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let (request_seen, seen) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
+        (HttpsOrigin::new(OriginScript::StallBody { partial: partial.to_vec(), request_seen, release: held, observed }),
+            release, seen, closed)
+    };
+    let (preflight, release_preflight, preflight_seen, preflight_closed) = stalled(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://verified.https.test\r\nAccess-Control-Allow-Methods: PUT\r\nContent-Length: 8\r\nConnection: close\r\n\r\n");
+    let actual = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: https://verified.https.test\r\nAccess-Control-Expose-Headers: X-Visible\r\nX-Visible: yes\r\nX-Hidden: no\r\nContent-Length: 4\r\nConnection: close\r\n\r\nokay".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let (blocked, release_blocked, blocked_seen, blocked_closed) = stalled(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n");
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![initial, preflight, actual, blocked]));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+    command.arg("--network-role").arg(relay.address().to_string());
+    let role = NetworkRole::spawn(command).unwrap();
+    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), role).unwrap();
+    let (mut probe, frame) = page(&service, "https://verified.https.test/process-document");
+    let document = completion(&service, &frame);
+    assert!(document.outcome.is_ok());
+
+    let mut allowed = resource_request(&frame, &document.loader_id, "https://verified.https.test:444/allowed", ResourceMode::Cors);
+    allowed.method = http::Method::PUT;
+    allowed.body = b"upload".to_vec();
+    let response = smol::block_on(service.fetch_document_resource(allowed, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+    let ResourceResponse::Readable(response) = response else { panic!("the permitted CORS response must be readable") };
+    assert_eq!(response.body, b"okay");
+    assert!(response.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"x-visible") && value == b"yes"));
+    assert!(!response.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"x-hidden")));
+    assert!(wait_signal(&preflight_seen));
+    let request = relay.observations().request.lock().unwrap().clone();
+    assert!(request.starts_with("PUT /allowed "));
+    assert!(request.contains("\r\nOrigin: https://verified.https.test\r\n"));
+    release_preflight.send(()).unwrap();
+    assert!(wait_signal(&preflight_closed));
+
+    let denied = resource_request(&frame, &document.loader_id, "https://verified.https.test:444/blocked", ResourceMode::Cors);
+    let response = smol::block_on(service.fetch_document_resource(denied, Deadline::after(Duration::from_secs(5)).unwrap()));
+    assert!(matches!(response, Err(DocumentResourceError::Fetch(CorsResourceError::Access(CorsError::MissingOrigin)))), "{response:?}");
+    assert!(wait_signal(&blocked_seen));
+    release_blocked.send(()).unwrap();
+    assert!(wait_signal(&blocked_closed));
+    finish(&mut probe, "close");
     drop(service);
     relay.stop_and_join();
 }

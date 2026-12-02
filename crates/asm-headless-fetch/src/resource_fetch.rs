@@ -13,12 +13,32 @@ use tls_client::BrowserTls;
 use url::Url;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+use crate::network_role::{RequestParameters, ResourceParameters};
+use crate::process_documents::ProcessDocuments;
 use crate::transport_security::TransportSecurity;
 
-pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])]) -> HeadAction + 'a;
+pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])]) -> HeadDecision + 'a;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum HeadAction { Read, Finish, Reject }
+
+pub(crate) enum HeadDecision {
+    Immediate(HeadAction),
+    Await(smol::channel::Receiver<HeadAction>),
+}
+
+impl HeadDecision {
+    pub(crate) async fn resolve(self) -> HeadAction {
+        match self {
+            Self::Immediate(action) => action,
+            Self::Await(action) => action.recv().await.unwrap_or(HeadAction::Reject),
+        }
+    }
+}
+
+impl From<HeadAction> for HeadDecision {
+    fn from(action: HeadAction) -> Self { Self::Immediate(action) }
+}
 
 pub(crate) struct BrowserPreflights {
     cache: RefCell<cors::PreflightCache<String>>,
@@ -160,7 +180,8 @@ pub async fn fetch_cors_resource(
     let cancel = async {
         Err(cancelled(deadline).await)
     };
-    let hop = smol::future::or(cancel, fetch_hop(relay, counter, tls, request, policy)).await?;
+    let transport = ResourceTransport::Local { relay, counter, tls };
+    let hop = smol::future::or(cancel, transport.fetch(request, policy)).await?;
     match hop.response {
         ResourceResponse::Readable(response) => Ok(response),
         ResourceResponse::Opaque | ResourceResponse::OpaqueRedirect => unreachable!("CORS returns a readable response or an error"),
@@ -200,20 +221,13 @@ pub(crate) struct RedirectHead {
     pub(crate) referrer_policy: Option<u8>,
 }
 
-pub(crate) async fn fetch_hop(
-    relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, policy: ResourceHopPolicy<'_>,
-) -> Result<ResourceHop, CorsResourceError> {
-    ResourceTransport { relay, counter, tls }.fetch(request, policy).await
-}
-
-struct ResourceTransport<'a> {
-    relay: SocketAddr,
-    counter: Arc<ConnectionCounter>,
-    tls: &'a BrowserTls,
+pub(crate) enum ResourceTransport<'a> {
+    Local { relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &'a BrowserTls },
+    Process(&'a ProcessDocuments),
 }
 
 impl ResourceTransport<'_> {
-    async fn fetch(&self, mut request: CorsRequest<'_>, policy: ResourceHopPolicy<'_>) -> Result<ResourceHop, CorsResourceError> {
+    pub(crate) async fn fetch(&self, mut request: CorsRequest<'_>, policy: ResourceHopPolicy<'_>) -> Result<ResourceHop, CorsResourceError> {
         let mode = policy.mode;
         let document = Url::parse(request.document_url).map_err(|_| CorsResourceError::InvalidRequest)?;
         let mut destination = Url::parse(request.url).map_err(|_| CorsResourceError::InvalidRequest)?;
@@ -316,7 +330,6 @@ impl ResourceTransport<'_> {
         transport_security: Option<&TransportSecurity>,
         check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<(), CorsResourceError>,
     ) -> Result<NetworkResponse, CorsResourceError> {
-        let counter = Arc::clone(&self.counter);
         let rejection = RefCell::new(None);
         let gate = |status, headers: &[(&[u8], &[u8])]| {
             if let Some(state) = transport_security { state.authenticated_head(url, headers); }
@@ -325,10 +338,23 @@ impl ResourceTransport<'_> {
                 Err(error) => { *rejection.borrow_mut() = Some(error); HeadAction::Reject }
             }
         };
-        let result = match info.url.scheme() {
-            Scheme::Http => crate::http_request_through(self.relay, counter, url, info, None, None, &NetLog::disabled(),
-                &Cdp::disabled(), crate::content_decoding::BodyMode::Document, Some(&gate)).await,
-            Scheme::Https => crate::https::https_resource(self.relay, counter, url, &info, self.tls, &gate).await,
+        let result = match self {
+            Self::Local { relay, counter, tls } => {
+                let counter = Arc::clone(counter);
+                let decide = |status, fields: &[(&[u8], &[u8])]| gate(status, fields).into();
+                match info.url.scheme() {
+                    Scheme::Http => crate::http_request_through(*relay, counter, url, info, None, None, &NetLog::disabled(),
+                        &Cdp::disabled(), crate::content_decoding::BodyMode::Document, Some(&decide)).await,
+                    Scheme::Https => crate::https::https_resource(*relay, counter, url, &info, tls, &decide).await,
+                }
+            }
+            Self::Process(process) => {
+                let parameters = RequestParameters::Resource(ResourceParameters::from_info(info));
+                Box::pin(process.request(url, parameters, |head| {
+                    let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+                    Ok(gate(head.status, &fields))
+                })).await.map(|completed| completed.response).map_err(FetchError::NetworkRole)
+            }
         };
         match rejection.into_inner() {
             Some(error) => Err(error),

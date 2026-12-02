@@ -636,13 +636,18 @@ closes the control connection and reaps the child. A stalled target can share
 the child with another document. The child handles up to 32 active requests and
 labels each head, body and terminal response with its request identity.
 
-Process-backed cache, connection pooling, subresources, downloads, persistence
-and the production sandbox remain
-open, along with the GPU worker and appliance role checks.
+The committed-document resource API uses the same child. The browser receives a
+head and sends its policy decision before the child consumes the body. A held
+preflight body does not delay an allowed resource. A held body with a rejected
+CORS head returns the policy error and closes its connection. The renderer binding,
+process-backed cache, connection pooling, downloads, persistence, GPU worker and
+production sandbox remain open.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document the_network_child_waits_for_cors
 ```
 
 ### Symmetric Web Crypto

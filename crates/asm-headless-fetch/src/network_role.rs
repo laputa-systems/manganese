@@ -13,7 +13,9 @@ use smol::io::{AsyncReadExt, AsyncWriteExt};
 use tls_client::BrowserTls;
 
 use crate::{CancellableHttpsRequest, Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
-use http1::request::CacheLoad;
+use http1::request::{CacheLoad, RequestInfo, UploadBody};
+use http1::request_url::RequestUrl;
+use crate::resource_fetch::{HeadAction, HeadDecision};
 
 const BODY_FRAME: usize = 64 * 1024;
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
@@ -21,8 +23,9 @@ pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClientMessage {
-    Fetch { id: u64, url: String, parameters: Option<DocumentParameters> },
+    Fetch { id: u64, url: String, parameters: RequestParameters },
     Cancel { id: u64 },
+    Decide { id: u64, action: HeadAction },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,25 +45,70 @@ pub(crate) struct DocumentParameters {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(crate) enum RequestParameters {
+    Raw,
+    Document(DocumentParameters),
+    Resource(ResourceParameters),
+}
+
+impl RequestParameters {
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource(_)) }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ResourceParameters {
+    method: Vec<u8>,
+    cache_load: RequestCacheLoad,
+    upload: RequestBody,
+    caller_headers: Vec<(Vec<u8>, Vec<u8>)>,
+    referrer: Option<String>,
+    user_agent: Vec<u8>,
+    accept_language: Vec<u8>,
+    cookie_line: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum RequestBody { None, Bytes(Vec<u8>), Chunked(Vec<Vec<u8>>) }
+
+#[derive(Serialize, Deserialize)]
 enum RequestCacheLoad { Normal, Bypass, Validate }
+
+impl From<CacheLoad> for RequestCacheLoad {
+    fn from(load: CacheLoad) -> Self {
+        match load { CacheLoad::Normal => Self::Normal, CacheLoad::BypassCache => Self::Bypass, CacheLoad::ValidateCache => Self::Validate }
+    }
+}
+
+impl From<RequestCacheLoad> for CacheLoad {
+    fn from(load: RequestCacheLoad) -> Self {
+        match load { RequestCacheLoad::Normal => Self::Normal, RequestCacheLoad::Bypass => Self::BypassCache, RequestCacheLoad::Validate => Self::ValidateCache }
+    }
+}
 
 impl DocumentParameters {
     pub(crate) fn new(cache_load: CacheLoad, cookie_line: Vec<u8>, referrer: Option<String>) -> Self {
-        let cache_load = match cache_load {
-            CacheLoad::Normal => RequestCacheLoad::Normal,
-            CacheLoad::BypassCache => RequestCacheLoad::Bypass,
-            CacheLoad::ValidateCache => RequestCacheLoad::Validate,
-        };
-        Self { cache_load, cookie_line, referrer }
+        Self { cache_load: cache_load.into(), cookie_line, referrer }
     }
 
     fn headers(self) -> crate::DocumentHeaders {
-        let cache_load = match self.cache_load {
-            RequestCacheLoad::Normal => CacheLoad::Normal,
-            RequestCacheLoad::Bypass => CacheLoad::BypassCache,
-            RequestCacheLoad::Validate => CacheLoad::ValidateCache,
-        };
-        crate::DocumentHeaders { download: None, cache: None, cache_load, cookie_line: self.cookie_line, referrer: self.referrer }
+        crate::DocumentHeaders { download: None, cache: None, cache_load: self.cache_load.into(), cookie_line: self.cookie_line, referrer: self.referrer }
+    }
+}
+
+impl ResourceParameters {
+    pub(crate) fn from_info(info: RequestInfo) -> Self {
+        let RequestInfo { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, .. } = info;
+        let upload = match upload { UploadBody::None => RequestBody::None, UploadBody::Bytes(bytes) => RequestBody::Bytes(bytes),
+            UploadBody::Chunked(chunks) => RequestBody::Chunked(chunks) };
+        Self { method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line }
+    }
+
+    fn into_info(self, url: &str) -> Result<RequestInfo, FetchError> {
+        let url = RequestUrl::parse(url).map_err(|_| FetchError::InvalidTarget)?;
+        let Self { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line } = self;
+        let upload = match upload { RequestBody::None => UploadBody::None, RequestBody::Bytes(bytes) => UploadBody::Bytes(bytes),
+            RequestBody::Chunked(chunks) => UploadBody::Chunked(chunks) };
+        Ok(RequestInfo { url, method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line })
     }
 }
 
@@ -203,17 +251,17 @@ impl NetworkRole {
     /// # Errors
     /// Returns the same errors as [`Self::fetch`], including failures after the response head.
     pub async fn fetch_with_head(&mut self, url: &str, deadline: runtime::Deadline, observe: impl FnMut(&NetworkHead)) -> Result<NetworkResponse, RequestError> {
-        self.fetch_configured(url, None, deadline, observe).await.map(|reply| reply.response)
+        self.fetch_configured(url, deadline, observe).await.map(|reply| reply.response)
     }
 
-    pub(crate) async fn fetch_configured(&mut self, url: &str, parameters: Option<DocumentParameters>, deadline: runtime::Deadline,
+    async fn fetch_configured(&mut self, url: &str, deadline: runtime::Deadline,
         mut observe: impl FnMut(&NetworkHead)) -> Result<ProcessResponse, RequestError> {
         let mut deadline = pin!(deadline.wait());
         if smol::future::poll_once(deadline.as_mut()).await.is_some() { return Err(RequestError::Cancelled); }
         self.sequence = self.sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
         let id = self.sequence;
         let mut pending = PendingRequest { socket: &self.socket, completed: false };
-        self.socket.send(&ClientMessage::Fetch { id, url: url.to_owned(), parameters }).await?;
+        self.socket.send(&ClientMessage::Fetch { id, url: url.to_owned(), parameters: RequestParameters::Raw }).await?;
         let mut cancelled = false;
         let mut response = InboundResponse::default();
         let result = loop {
@@ -323,6 +371,7 @@ pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
 
 struct ActiveRequest {
     cancel: smol::channel::Sender<()>,
+    decision: Option<smol::channel::Sender<HeadAction>>,
     task: smol::Task<io::Result<()>>,
 }
 
@@ -346,19 +395,29 @@ async fn serve_requests<'a>(executor: &smol::LocalExecutor<'a>, socket: &'a Sock
             Some(ClientMessage::Cancel { id }) if id <= last => {
                 if let Some(request) = active.get(&id) { let _ = request.cancel.try_send(()); }
             }
+            Some(ClientMessage::Decide { id, action }) if id <= last => {
+                if let Some(request) = active.get_mut(&id) {
+                    let decision = request.decision.take().ok_or_else(|| protocol("unexpected response head decision"))?;
+                    let _ = decision.try_send(action);
+                }
+            }
             Some(ClientMessage::Fetch { id, url, parameters }) if id > last => {
                 last = id;
                 if active.len() == MAX_ACTIVE_REQUESTS {
                     socket.send(&ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
                 } else {
                     let (cancel, cancelled) = smol::channel::bounded(1);
+                    let (decision, answer) = if parameters.waits_for_head_decision() {
+                        let (decision, answer) = smol::channel::bounded(1);
+                        (Some(decision), Some(answer))
+                    } else { (None, None) };
                     let completed = completed.clone();
                     let task = executor.spawn(async move {
-                        let result = run_request(socket, id, &url, parameters, relay, counter, tls, &cancelled).await;
+                        let result = run_request(socket, id, &url, parameters, relay, counter, tls, &cancelled, answer).await;
                         let _ = completed.try_send(id);
                         result
                     });
-                    active.insert(id, ActiveRequest { cancel, task });
+                    active.insert(id, ActiveRequest { cancel, decision, task });
                 }
             }
             Some(_) => return Err(protocol("unexpected network command")),
@@ -366,9 +425,9 @@ async fn serve_requests<'a>(executor: &smol::LocalExecutor<'a>, socket: &'a Sock
     }
 }
 
-async fn run_request(socket: &Socket, id: u64, url: &str, parameters: Option<DocumentParameters>, relay: SocketAddr,
-    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>) -> io::Result<()> {
-    let result = match execute(socket, id, url, parameters, relay, counter, tls, cancelled).await? {
+async fn run_request(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, relay: SocketAddr,
+    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>) -> io::Result<()> {
+    let result = match execute(socket, id, url, parameters, relay, counter, tls, cancelled, answer).await? {
         Some(response) => response,
         None => return socket.send(&ServerMessage::Cancelled { id }).await,
     };
@@ -392,12 +451,12 @@ enum Exchange {
     Finished(Result<ProcessResponse, FetchError>),
 }
 
-async fn execute(socket: &Socket, id: u64, url: &str, parameters: Option<DocumentParameters>, relay: SocketAddr,
-    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>)
+async fn execute(socket: &Socket, id: u64, url: &str, parameters: RequestParameters, relay: SocketAddr,
+    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
-    let mut request = pin!(document(relay, Arc::clone(counter), url, parameters, tls, deadline, observe));
+    let mut request = pin!(document(relay, Arc::clone(counter), url, parameters, tls, deadline, observe, answer));
     let mut reported = false;
     loop {
         let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
@@ -424,15 +483,33 @@ async fn execute(socket: &Socket, id: u64, url: &str, parameters: Option<Documen
     }
 }
 
-async fn document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, parameters: Option<DocumentParameters>,
-    tls: &BrowserTls, deadline: runtime::Deadline, observe: smol::channel::Sender<NetworkHead>) -> Result<ProcessResponse, FetchError> {
+async fn document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, parameters: RequestParameters,
+    tls: &BrowserTls, deadline: runtime::Deadline, observe: smol::channel::Sender<NetworkHead>,
+    answer: Option<smol::channel::Receiver<HeadAction>>) -> Result<ProcessResponse, FetchError> {
     let log = NetLog::disabled();
+    if let RequestParameters::Resource(parameters) = parameters {
+        let answer = answer.expect("resource requests have a response policy channel");
+        let gate = |status, fields: &[(&[u8], &[u8])]| {
+            let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
+                mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None };
+            if observe.try_send(head).is_err() { HeadAction::Reject.into() } else { HeadDecision::Await(answer.clone()) }
+        };
+        let info = parameters.into_info(url)?;
+        let response = if url.starts_with("https://") {
+            crate::https::https_resource(relay, counter, url, &info, tls, &gate).await
+        } else {
+            crate::http_request_through(relay, counter, url, info, None, None, &log, &Cdp::disabled(),
+                crate::content_decoding::BodyMode::Document, Some(&gate)).await
+        }?;
+        return Ok(ProcessResponse { encoded_length: response.body.len(), response });
+    }
     let cdp = Cdp::with_transport_head(observe);
     let response = match (parameters, url.starts_with("https://")) {
-        (Some(parameters), true) => crate::https::https_isolated_document(relay, counter, url, tls, parameters.headers(), &log, &cdp).await.outcome,
-        (Some(parameters), false) => crate::http_navigate(relay, counter, url, parameters.headers(), None, &log, &cdp, crate::content_decoding::BodyMode::Document).await,
-        (None, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
-        (None, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
+        (RequestParameters::Document(parameters), true) => crate::https::https_isolated_document(relay, counter, url, tls, parameters.headers(), &log, &cdp).await.outcome,
+        (RequestParameters::Document(parameters), false) => crate::http_navigate(relay, counter, url, parameters.headers(), None, &log, &cdp, crate::content_decoding::BodyMode::Document).await,
+        (RequestParameters::Raw, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
+        (RequestParameters::Raw, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
+        (RequestParameters::Resource(_), _) => unreachable!("resource requests use their policy gate"),
     }?;
     let encoded_length = cdp.transport_length().unwrap_or(response.body.len());
     Ok(ProcessResponse { response, encoded_length })

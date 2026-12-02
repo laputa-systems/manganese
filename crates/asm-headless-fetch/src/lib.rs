@@ -1078,7 +1078,7 @@ async fn fetch_prepared_events(
     let status = response.headers.response_code();
     if let Some(gate) = head_gate {
         let headers = response.headers.header_lines();
-        match gate(status, &headers) {
+        match gate(status, &headers).resolve().await {
             resource_fetch::HeadAction::Read => {}
             resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
             resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),

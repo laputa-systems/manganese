@@ -20,9 +20,9 @@ use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
 use crate::http_allowance::HttpAllowance;
-use crate::network_role::{DocumentParameters, NetworkRole, RequestError};
+use crate::network_role::{DocumentParameters, NetworkRole, RequestError, RequestParameters};
 use crate::process_documents::ProcessDocuments;
-use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse};
+use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HeadAction, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse, ResourceTransport};
 use crate::transport_security::TransportSecurity;
 
 enum FirstNavigationResult {
@@ -93,7 +93,7 @@ impl PageNetwork {
         } else {
             let head = |_, fields: &[(&[u8], &[u8])]| {
                 self.transport_security.authenticated_head(url, fields);
-                crate::resource_fetch::HeadAction::Read
+                crate::resource_fetch::HeadAction::Read.into()
             };
             crate::https::https_navigation(local.relay, counter, url, &local.tls, &local.sessions, headers, log, cdp, &head).await.outcome
         }
@@ -108,7 +108,7 @@ impl PageNetwork {
         expected.referrer.clone_from(&headers.referrer);
         let request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
         cdp.document_request(url, &expected, &request);
-        let parameters = DocumentParameters::new(headers.cache_load, headers.cookie_line, headers.referrer);
+        let parameters = RequestParameters::Document(DocumentParameters::new(headers.cache_load, headers.cookie_line, headers.referrer));
         let reply = process.request(url, parameters, |head| {
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
             if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
@@ -117,7 +117,7 @@ impl PageNetwork {
             }
             cdp.set_verified_chain(head.verified_chain.as_deref());
             cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
-            Ok(())
+            Ok(HeadAction::Read)
         }).await;
         match reply {
             Ok(reply) => {
@@ -495,7 +495,10 @@ impl PageNetwork {
         use net_policy::site::SiteForCookies;
         use cookies::{ResourceCookieContext, ResourceSameSite};
 
-        let Transport::Local(local) = &self.transport else { return Err(DocumentResourceError::ServiceClosed); };
+        let transport = match &self.transport {
+            Transport::Local(local) => ResourceTransport::Local { relay: local.relay, counter: Arc::clone(&local.counter), tls: &local.tls },
+            Transport::Process(process) => ResourceTransport::Process(process),
+        };
         let invalid = |_| DocumentResourceError::Fetch(CorsResourceError::InvalidRequest);
         let document_url = url::Url::parse(document.url()).map_err(invalid)?;
         let mut destination = url::Url::parse(&request.url).map_err(invalid)?;
@@ -535,7 +538,7 @@ impl PageNetwork {
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
                 transport_security: Some(&self.transport_security) };
-            let hop = crate::resource_fetch::fetch_hop(local.relay, Arc::clone(&local.counter), &local.tls, fetch, policy).await
+            let hop = transport.fetch(fetch, policy).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else { return Ok(hop.response); };
             match request.redirect {

@@ -1727,7 +1727,7 @@ async fn https_request_through(
                         if let Some(gate) = head_gate {
                             let status = response.headers.response_code();
                             let headers = response.headers.header_lines();
-                            match gate(status, &headers) {
+                            match gate(status, &headers).resolve().await {
                                 crate::resource_fetch::HeadAction::Read => {}
                                 crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
                                 crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
@@ -1889,7 +1889,7 @@ async fn complete_h2_response(
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
     if let Some(gate) = head_gate {
         let status = i32::from(response.status());
-        match gate(status, &headers) {
+        match gate(status, &headers).resolve().await {
             crate::resource_fetch::HeadAction::Read => {}
             crate::resource_fetch::HeadAction::Finish => {
                 crate::netlog::h2_session_close(log, h2_session_id);
