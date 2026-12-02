@@ -42,13 +42,13 @@ Owner steering given 2026-11-28, applied as the first work after the kache detou
 
 **R2 — consume the storage work.** Use the accepted SQLite and LevelDB for real retained stores, extending `crates/asm-profile-handoff/`. Pick the next concrete consumer from the requirements (for example cookies/profile state) and implement its schema, serialization, transactions and lifecycle, proving: Hydrogen writes, Rust reads and changes, Rust flushes and reopens, Hydrogen reopens and observes, recovery preserves committed state. IndexedDB comparator and consumer encoding stay explicit work. A new exact internal-representation comparison needs a named consumer that requires it.
 
-**Keep the campaign moving.** After R1 keep WebSocket client, cookies/cache, Fetch and security policy, storage/profile, downloads, WebCrypto, adblock, relay, diagnostics and service-boundary work visible with dependencies and acceptance. The in-process service witness may precede process-host integration; final network-process isolation still needs IPC, sandbox and platform proof. After each accepted slice pick the next dependency-ready retained requirement; park a blocked slice with its evidence and retry condition and continue; an exhausted local queue is never a reason to stop or jump to closure. One coordinator owns shared manifests, lockfiles, `goldens.lock`, `Makefile`, roadmap state and integration; maximize useful disjoint lanes only; integrate accepted lanes promptly and rerun affected checks and witnesses before unblocking successors; preserve unfinished worktrees. Generic fixes go to the owned project or fork, Chromium policy to thin Manganese adapters, consumed by pinned revision or vendor snapshot. No broad formatting, mass dependency refreshes, toolchain upgrades, performance campaigns or requalification of unchanged components; publishing permissions and the no-push rule are unchanged. Each milestone handoff reports usable behavior, integrated revision and evidence, limitations, next action, and external blockers with the work continuing meanwhile.
+**Keep the campaign moving.** After R1 keep WebSocket client, cookies/cache, Fetch and security policy, storage/profile, downloads, WebCrypto, adblock, relay, diagnostics and service-boundary work visible with dependencies and acceptance. The in-process service witness may precede process-host integration; final network-process isolation still needs IPC, sandbox and platform proof. After each accepted slice pick the next dependency-ready retained requirement; park a blocked slice with its evidence and retry condition and continue; an exhausted local queue is never a reason to stop or jump to closure. One coordinator owns shared manifests, lockfiles, `goldens.lock`, `Makefile`, roadmap state and integration. Integrate accepted lanes promptly, rerun affected checks and witnesses, and push verified changes to `origin/main` (owner, 2026-12-02). Preserve unfinished worktrees. Generic fixes go to the owned project or fork, Chromium policy to thin Manganese adapters, consumed by pinned revision or vendor snapshot. Avoid broad formatting, mass dependency refreshes, toolchain upgrades, performance campaigns and requalification of unchanged components. Each milestone handoff reports usable behavior, integrated revision and evidence, limitations, next action, and external blockers with the work continuing meanwhile.
 
 ## Charter
 
 - Decide and keep going. Record a decision only when a later slice depends on it.
 - Within the owner's execution grant (Execution boundary), proceed without waiting for approval. A plan does not provide missing permission. Park an item that needs authority outside the grant.
-- Hard stops are few, and each one parks the item: an irreversible or outside-the-repo action the grant does not name, a boundary this roadmap forbids, or a loop that cannot check anything. Pushing this repository is forbidden; owned-project fixes are pushed (Execution boundary).
+- Park an item when it needs an ungranted irreversible or outside-the-repo action, crosses a roadmap boundary, or has no runnable verification. Publish verified repository changes under the execution boundary.
 - Fix egregious problems met on the way, in their own commit: a test that fails once in 20 reruns, and a kache hit rate under 90% on an unchanged rebuild. Record anything else and leave it.
 - Parity before optimization.
 - Parallel lanes for the disjoint sets named in **Sequence**, serial otherwise, each in a worktree at `.work/wt/<lane>`, following the orchestrate worktree lifecycle.
@@ -375,7 +375,7 @@ N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 
 **Authorized.**
 
-- Edit this repository and commit.
+- Edit and commit changes in this repository. Push verified integrated changes to `origin/main` after `make check lint` and the applicable focused qualification. The coordinator handles campaign publication.
 - Create worktrees under `.work/wt/` and scratch under `.work/tmp/`.
 - Fetch pinned inputs by digest or revision: the oracle's source inputs from `oracle/build` locks, crates through `Cargo.lock`, the pinned clients (contract 7.5), the owned projects, and frozen artifacts.
 - Run Docker builds and privileged containers on the campaign host.
@@ -384,10 +384,9 @@ N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 
 **Forbidden.**
 
-- Pushing this repository's branches.
 - Opening issues, pull requests, comments or reviews in repositories outside the `joshuarli` and `laputa-systems` namespaces.
-- Publishing anywhere other than `manganese/*`.
-- Signing in to real accounts or contacting live services beyond fetching pinned inputs.
+- Publishing artifacts outside the `manganese/*` OCI repositories.
+- Signing in to real accounts or contacting live services outside the pinned-input fetch and publication grants above.
 - Changing `docs/requirements.md` or `docs/appliance-contract.md`, apart from Status lines the owner asks for and an amendment an owner decision authorizes with a new manifest version and a regenerated `docs/FROZEN.sha256` (version 2, decision 17).
 - Editing `oracle/build/`, `oracle/frozen/` or `oracle/workloads/` except where an M0 item says so.
 - Patching Chromium to call Manganese code.

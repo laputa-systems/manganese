@@ -15,3 +15,4 @@ Manganese is a Rust reimplementation of a reduced Chromium browser that drops in
 - Large files never enter git; they live in the artifact store (`scripts/artifact`).
 - Scratch and worktrees go under `.work/`, which is disposable. Durable records go in the roadmap, commit messages or `docs/`.
 - Run `make check lint` before committing. Do not run formatters.
+- Commit verified changes and push them to `origin`. The campaign coordinator publishes integrated changes to `main` after the applicable checks pass.
