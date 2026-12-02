@@ -1085,6 +1085,43 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   --test browser_session process_backed -- --test-threads=1
 ```
 
+#### Frozen network invitation
+
+The headed appliance launch puts the network service in a utility process. To
+record both ipcz greetings, run the existing ABI tracer against the frozen
+archive and extract the messages from that launch's trace directory.
+
+```sh
+trace_root="$PWD/.work/tmp/network-invitation"
+mkdir -p "$trace_root"
+MANGANESE_ABI_TRACE="$trace_root" make oracle-launch ARCH=x86_64 MODE=headed
+# Pass the directory containing status and trace.<pid> for this launch.
+python3 -B oracle/probes/abi/network_invitation.py "$trace_root"/manganese-launch-* "$trace_root/messages"
+```
+
+Use a fresh trace root for each run and require a passing launch report.
+The extractor attributes the utility threads using the ABI census classifier.
+It matches the browser's outgoing bytes to the network child's received bytes,
+checks the received descriptor backs a successful writable shared mapping,
+and pairs the child's greeting with the same socket. It writes the complete
+frames, including each run's timestamps and node identifiers.
+
+| Direction | Captured message | Attached handles |
+|---|---|---|
+| Browser to network | 184 bytes, ipcz message 0, protocol version 0, 3 initial portals | One shared-memory descriptor. The child maps 131072 bytes with `PROT_READ\|PROT_WRITE` and `MAP_SHARED`. |
+| Network to browser | 80 bytes, ipcz message 1, protocol version 0, 8 initial portals | None |
+
+Both frames have a 16-byte Mojo channel header and a 24-byte ipcz message
+header. The frozen definitions specify how the peers handle different initial
+portal counts. [Channel framing](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/core/channel.h#153)
+and [ipcz greetings](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/node_messages_generator.h#12).
+
+The candidate trace shows its child receiving a one-byte marker and one
+read-only trust-anchor descriptor, then reading DER bytes with `pread64`.
+The frozen shared buffer carries node-link state. The candidate still needs
+the greeting exchange, shared node-link memory and portal ownership before
+the two bootstrap protocols can be qualified together.
+
 #### Network-role ABI diagnostic
 
 Build `--test network_role` with `cargo test --no-run` for
