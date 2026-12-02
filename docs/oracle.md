@@ -863,6 +863,19 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 The musl assembly execs a separate network role with a private inherited Unix socket.
 The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
 and receives the response head, then the body over the bounded control channel.
+The role applies Linux `PR_SET_NO_NEW_PRIVS` before accepting control traffic.
+The process-host test transfers a real HTTP response, reads `NoNewPrivs: 1`
+from the child, compares the parent's before and after state, and reaps the
+child. Run it with:
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test network_role network_worker_sets_no_new_privileges_before_serving_requests
+```
+
+An x86-64 Linux syscall trace observed one successful `PR_SET_NO_NEW_PRIVS`
+call for the child. The frozen ABI census includes this operation. Seccomp,
+broker tests and a complete process-host ABI trace remain under M4.
 The child preserves the HTTP/1 reason phrase, ordered duplicate fields, negotiated
 protocol and verified certificate chain in the head. Fixtures exercise HTTP/1,
 verified TLS over HTTP/1 and HTTP/2, and hostname rejection.
@@ -899,6 +912,10 @@ fixtures save the same binary attachment over HTTP/1.1 and HTTP/2. Renderer
 binding, the GPU worker and production sandbox qualification remain open.
 
 The regular `document_service` launcher re-executes its own ELF in network mode.
+The frozen comparison builds this launcher with `--no-default-features`.
+The assembly's `test-support` feature provides scripted SOCKS and TLS peers,
+certificate fixtures, and the fixture-only `network-role-witness` executable.
+Both builds use the same `NavigationService` and `NetworkRole` entry points.
 The Linux comparison checks the child executable before making a request and
 checks that the child exits on shutdown. `make https-document-service` matches
 all 12 frozen navigation cases, including Certificate Transparency, verified

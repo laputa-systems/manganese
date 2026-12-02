@@ -4,10 +4,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{
-    Closing, Credential, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Relay, RelayMode, Versions, fixture_tls, https_fetch,
-    rsa_fixture_tls, spawn_relay,
-};
+use asm_headless_fetch::{FetchError, HttpsDialError, HttpsFetch};
+use asm_headless_fetch::test_support::{Closing, Credential, HttpsOrigin, OriginScript, Relay, RelayMode, Versions, fixture_tls, https_fetch, rsa_fixture_tls, spawn_relay};
 use http1::client::SendError;
 use rustls::error::{AlertDescription, PeerMisbehaved};
 use tls_client::{BrowserTls, NetError, TlsFailure};

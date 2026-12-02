@@ -5,8 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{CorsRequest, CorsResourceError, DocumentResourceError, DocumentResourceRequest, NavigationService,
-    Closing, FetchError, HttpsOrigin, OriginScript, RelayMode, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource, fixture_tls, spawn_relay};
+use asm_headless_fetch::{CorsRequest, CorsResourceError, DocumentResourceError, DocumentResourceRequest, NavigationService, FetchError, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource};
+use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use net_policy::cors::CredentialsMode;
 use runtime::Deadline;

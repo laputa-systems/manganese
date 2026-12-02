@@ -137,7 +137,8 @@ def main() -> None:
     target = Path(os.environ.get('CARGO_TARGET_DIR', root / '.work/tmp/target')).resolve()
     env = {**os.environ, 'CARGO_TARGET_DIR': str(target), 'TMPDIR': str(root / '.work/tmp'), 'RUSTC_WRAPPER': 'kache'}
     subprocess.run(['cargo', 'build', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
-                    '-p', 'asm-headless-fetch', '--example', 'document_service'], cwd=root, env=env, check=True)
+                    '-p', 'asm-headless-fetch', '--no-default-features', '--example', 'document_service'],
+                   cwd=root, env=env, check=True)
     binary = target / 'x86_64-unknown-linux-musl/debug/examples/document_service'
     from page_navigate import document_cases
     idle = sys.argv[1:] == ['--idle']

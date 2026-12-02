@@ -1,9 +1,7 @@
 use std::sync::atomic::Ordering;
 
-use asm_headless_fetch::{
-    Closing, FetchError, HttpsDialError, HttpsFetch, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls,
-    CancellableHttpsRequest, Cdp, FormSource, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_request_cancellable, https_streamed_request_through_traced, spawn_relay, Versions,
-};
+use asm_headless_fetch::{FetchError, HttpsDialError, HttpsFetch, CancellableHttpsRequest, Cdp, FormSource, HttpsPost, HttpsStreamedRequest, NetLog, https_fetch_through, https_navigate_through_traced, https_post_through_traced, https_request_cancellable, https_streamed_request_through_traced};
+use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, Phase, Presented, Relay, RelayMode, cancel_h2, cancel_https, fixture_tls, https_fetch, spawn_relay, Versions};
 use h2::decode_headers;
 use http1::client::SendError;
 use rustls::error::AlertDescription;
@@ -88,7 +86,7 @@ fn cancellable_requests_return_received_status_headers_and_body_on_both_protocol
         let mut relay = spawn_relay(RelayMode::Https(origin));
         let (_trigger, deadline) = runtime::Deadline::controlled();
         let response = smol::block_on(https_request_cancellable(
-            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::HTTPS_URL),
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::test_support::HTTPS_URL),
             &fixture_tls(), deadline, &NetLog::disabled(), &Cdp::disabled(),
         ));
         relay.stop_and_join();
@@ -113,7 +111,7 @@ fn cancellable_form_uses_the_existing_buffered_upload_path() {
     let response = smol::block_on(https_request_cancellable(
         relay.address(), relay.counter().clone(),
         CancellableHttpsRequest::Form(HttpsPost {
-            url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque,
+            url: asm_headless_fetch::test_support::HTTPS_URL, source: FormSource::Opaque,
             content_type: "application/x-www-form-urlencoded", body: b"note=sent",
         }),
         &fixture_tls(), deadline, &NetLog::disabled(), &Cdp::disabled(),
@@ -155,7 +153,7 @@ fn caller_deadline_cancels_the_normal_response_path_and_closes_the_tunnel() {
             });
             let cdp = Cdp::enabled();
             let result = smol::block_on(https_request_cancellable(
-                relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL),
+                relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::test_support::HTTPS_URL),
                 &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
             ));
             assert!(arm.join().expect("the deadline trigger finished"), "the origin received the request and sent a partial response");
@@ -185,7 +183,7 @@ fn fired_and_closed_deadlines_finish_before_opening_a_tunnel() {
         if fire { trigger.fire(std::time::Duration::ZERO).expect("the deadline is live"); } else { drop(trigger); }
         let cdp = Cdp::enabled();
         let result = smol::block_on(https_request_cancellable(
-            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::HTTPS_URL),
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::test_support::HTTPS_URL),
             &fixture_tls(), deadline, &NetLog::disabled(), &cdp,
         ));
         relay.stop_and_join();
@@ -222,7 +220,7 @@ fn caller_deadline_interrupts_a_stalled_streamed_upload() {
             was_polled
         });
         let cdp = Cdp::enabled();
-        let head = http::Request::builder().method("POST").uri(asm_headless_fetch::HTTPS_URL)
+        let head = http::Request::builder().method("POST").uri(asm_headless_fetch::test_support::HTTPS_URL)
             .body(()).expect("a valid streamed request");
         let result = smol::block_on(https_request_cancellable(
             relay.address(), relay.counter().clone(), CancellableHttpsRequest::Streamed(HttpsStreamedRequest { head, body: &mut reader }),
@@ -258,7 +256,7 @@ fn caller_deadline_interrupts_the_verified_tls_handshake() {
         });
         let cdp = Cdp::enabled();
         let result = smol::block_on(https_request_cancellable(
-            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL),
+            relay.address(), relay.counter().clone(), CancellableHttpsRequest::Navigation(asm_headless_fetch::test_support::HTTPS_URL),
             &fixture_tls(), deadline, &log, &cdp,
         ));
         assert!(arm.join().expect("the deadline trigger finished"), "the origin saw the TLS ClientHello");
@@ -292,7 +290,7 @@ fn dropping_during_tls_handshake_ends_the_connect_job() {
     let reached = smol::block_on(smol::future::or(
         async {
             let _ = https_request_cancellable(relay.address(), relay.counter().clone(),
-                CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL), &tls, deadline, &log, &cdp).await;
+                CancellableHttpsRequest::Navigation(asm_headless_fetch::test_support::HTTPS_URL), &tls, deadline, &log, &cdp).await;
             false
         },
         async { smol::future::or(async { seen.recv().await.is_ok() }, async {
@@ -325,7 +323,7 @@ fn dropping_during_socks_handshake_ends_the_nested_connect_jobs() {
     let reached = smol::block_on(smol::future::or(
         async {
             let _ = https_request_cancellable(relay.address(), relay.counter().clone(),
-                CancellableHttpsRequest::Navigation(asm_headless_fetch::HTTPS_URL), &tls, deadline, &log, &cdp).await;
+                CancellableHttpsRequest::Navigation(asm_headless_fetch::test_support::HTTPS_URL), &tls, deadline, &log, &cdp).await;
             false
         },
         async { smol::future::or(async { seen.recv().await.is_ok() }, async {
@@ -365,7 +363,7 @@ fn dropping_the_async_request_cancels_its_cdp_lifecycle_and_tunnel() {
     let reached = smol::block_on(smol::future::or(
         async {
             let _ = https_request_cancellable(
-                relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::HTTPS_URL),
+                relay.address(), relay.counter().clone(), CancellableHttpsRequest::Transaction(asm_headless_fetch::test_support::HTTPS_URL),
                 &tls, deadline, &log, &cdp,
             ).await;
             false
@@ -496,7 +494,7 @@ fn a_verified_h2_post_sends_the_frozen_browser_upload() {
     let fetched = https_post_through_traced(
         relay.address(),
         relay.counter().clone(),
-        HttpsPost { url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
+        HttpsPost { url: asm_headless_fetch::test_support::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
         &fixture_tls(),
         &log,
         &cdp,
@@ -541,7 +539,7 @@ fn a_verified_http1_post_sends_the_same_fixed_length_body() {
         let fetched = https_post_through_traced(
             relay.address(),
             relay.counter().clone(),
-            HttpsPost { url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
+            HttpsPost { url: asm_headless_fetch::test_support::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
             &fixture_tls(),
             &NetLog::disabled(),
             &Cdp::disabled(),
@@ -580,7 +578,7 @@ fn a_user_activated_same_origin_form_sends_the_browser_headers() {
         let fetched = https_post_through_traced(
             relay.address(), relay.counter().clone(),
             HttpsPost {
-                url: asm_headless_fetch::HTTPS_URL,
+                url: asm_headless_fetch::test_support::HTTPS_URL,
                 source: FormSource::SameOriginActivated { document_url: "https://verified.https.test/witness?bootstrap#fragment" },
                 content_type: "application/x-www-form-urlencoded", body,
             },
@@ -616,7 +614,7 @@ fn a_same_origin_form_rejects_a_different_source_origin() {
     let result = https_post_through_traced(
         relay.address(), relay.counter().clone(),
         HttpsPost {
-            url: asm_headless_fetch::HTTPS_URL,
+            url: asm_headless_fetch::test_support::HTTPS_URL,
             source: FormSource::SameOriginActivated { document_url: "https://other.https.test/witness" },
             content_type: "application/x-www-form-urlencoded", body: b"note=x",
         },
@@ -659,7 +657,7 @@ fn a_verified_buffered_post_replays_only_after_the_pinned_h2_signals() {
         let cdp = Cdp::enabled();
         let fetched = https_post_through_traced(
             relay.address(), relay.counter().clone(),
-            HttpsPost { url: asm_headless_fetch::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
+            HttpsPost { url: asm_headless_fetch::test_support::HTTPS_URL, source: FormSource::Opaque, content_type: "application/x-www-form-urlencoded", body },
             &fixture_tls(), &NetLog::disabled(), &cdp,
         );
         relay.stop_and_join();
@@ -690,7 +688,7 @@ fn a_verified_buffered_post_replays_only_after_the_pinned_h2_signals() {
 }
 
 fn streamed_post_head() -> http::Request<()> {
-    http::Request::post(asm_headless_fetch::HTTPS_URL)
+    http::Request::post(asm_headless_fetch::test_support::HTTPS_URL)
         .version(http::Version::HTTP_2)
         .header("content-type", "application/octet-stream")
         .body(())
@@ -926,7 +924,7 @@ fn an_http1_misdirected_https_navigation_retries_over_negotiated_h2() {
     let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, retry]));
 
     let fetched = https_navigate_through_traced(
-        relay.address(), relay.counter().clone(), asm_headless_fetch::HTTPS_URL, &fixture_tls(),
+        relay.address(), relay.counter().clone(), asm_headless_fetch::test_support::HTTPS_URL, &fixture_tls(),
         &NetLog::disabled(), &Cdp::disabled(),
     );
     relay.stop_and_join();

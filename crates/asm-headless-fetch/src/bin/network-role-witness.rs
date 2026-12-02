@@ -5,7 +5,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService, fixture_tls, rsa_fixture_tls};
+use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService};
+use asm_headless_fetch::test_support::{fixture_tls, rsa_fixture_tls};
 use asm_headless_fetch::network_role::{self, NetworkRole};
 use tls_client::{BrowserTls, CertificatePolicy, TrustEntry, TrustKind};
 

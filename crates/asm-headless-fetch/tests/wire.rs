@@ -1,4 +1,5 @@
-use asm_headless_fetch::{fetch_prepared, spawn_relay, RelayMode};
+use asm_headless_fetch::{fetch_prepared};
+use asm_headless_fetch::test_support::{spawn_relay, RelayMode};
 use http1::client::PreparedRequest;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;

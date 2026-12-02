@@ -4,9 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::process::{Child, Command, Stdio};
 
-use asm_headless_fetch::{
-    Cdp, Closing, Credential, FetchError, HttpsOrigin, NavigationProfile, NavigationService, NetLog, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, https_navigate_through_traced, rsa_fixture_tls, spawn_relay,
-};
+use asm_headless_fetch::{Cdp, FetchError, NavigationProfile, NavigationService, NetLog, https_navigate_through_traced};
+use asm_headless_fetch::test_support::{Closing, Credential, HttpsOrigin, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, rsa_fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -291,7 +290,7 @@ fn resumed_document_uses_the_authenticated_session_identity() {
     }
 }
 
-fn check_document_resumption(version: &str, version_label: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::Relay) -> NavigationService) {
+fn check_document_resumption(version: &str, version_label: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::test_support::Relay) -> NavigationService) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
@@ -1593,7 +1592,7 @@ fn h2_download_origin() -> HttpsOrigin {
 }
 
 fn run_https_download_probe(name: &str, origin: HttpsOrigin,
-    start: impl FnOnce(SocketAddr, &asm_headless_fetch::Relay, std::path::PathBuf) -> NavigationService) {
+    start: impl FnOnce(SocketAddr, &asm_headless_fetch::test_support::Relay, std::path::PathBuf) -> NavigationService) {
     let share = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("https-download-{name}-{}", std::process::id()));
     std::fs::create_dir(&share).unwrap();

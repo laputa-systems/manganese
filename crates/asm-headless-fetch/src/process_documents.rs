@@ -282,7 +282,8 @@ fn service_closed() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "th
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cdp, RelayMode, fixture_tls, navigation_request_info, spawn_relay};
+    use crate::{Cdp, navigation_request_info};
+    use crate::test_support::{RelayMode, fixture_tls, spawn_relay};
     use crate::network_role::{NetworkRole, RequestFields, RequestParameters};
     use std::process::Command;
     use std::time::Duration;
@@ -411,7 +412,7 @@ mod tests {
     fn child_streams_verified_https_before_origin_finishes() {
         let (head_sent, _head) = smol::channel::bounded(1);
         let (release, blocked) = std::sync::mpsc::sync_channel(1);
-        let origin = crate::HttpsOrigin::new(crate::OriginScript::DeferredBody {
+        let origin = crate::test_support::HttpsOrigin::new(crate::test_support::OriginScript::DeferredBody {
             partial: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhi".to_vec(),
             rest: b"bye".to_vec(), head_sent, release: blocked,
         });

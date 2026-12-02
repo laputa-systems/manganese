@@ -5,9 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, CorsResourceError, DocumentResourceError, DocumentResourceRequest, EventSourceClose,
-    EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream, FetchError, HTTPS_URL,
-    HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, ResourceMode, ResourceRedirectMode, ResourceResponse, fixture_tls, spawn_relay};
+use asm_headless_fetch::{CorsResourceError, DocumentResourceError, DocumentResourceRequest, EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream, FetchError, NavigationProfile, NavigationService, ResourceMode, ResourceRedirectMode, ResourceResponse};
+use asm_headless_fetch::test_support::{Closing, HTTPS_URL, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use net_policy::cors::{CorsError, CredentialsMode};
 use runtime::Deadline;
@@ -74,7 +73,7 @@ fn next_event(stream: &EventSourceStream) -> Option<EventSourceEvent> {
     }))
 }
 
-fn event_source_service(relay: &asm_headless_fetch::Relay, process: bool) -> NavigationService {
+fn event_source_service(relay: &asm_headless_fetch::test_support::Relay, process: bool) -> NavigationService {
     let address = SocketAddr::from(([127, 0, 0, 1], 0));
     if process {
         let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
@@ -398,7 +397,7 @@ fn tls_tickets_are_only_offered_within_the_resource_connection_partition() {
 }
 
 fn observe_resource_partitions<T>(process: bool, resources: impl IntoIterator<Item = RelayMode>,
-    mut observe: impl FnMut(&asm_headless_fetch::RelayObservations) -> T) -> Vec<T> {
+    mut observe: impl FnMut(&asm_headless_fetch::test_support::RelayObservations) -> T) -> Vec<T> {
     let document = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
     let secure_document = || RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
         response: document.to_vec(), closing: Closing::CloseNotify,

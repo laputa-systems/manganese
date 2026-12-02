@@ -5,7 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationProfile, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService, NetworkResponse};
+use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use net_policy::hsts::HstsPreloads;
 
@@ -529,7 +530,7 @@ fn the_network_process_streams_downloads_and_recovers_interrupted_responses() {
     });
 }
 
-fn run_document_download_probe(name: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::Relay, std::path::PathBuf) -> NavigationService) {
+fn run_document_download_probe(name: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::test_support::Relay, std::path::PathBuf) -> NavigationService) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("document-downloads-{name}-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();

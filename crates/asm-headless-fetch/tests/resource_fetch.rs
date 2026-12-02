@@ -5,8 +5,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use asm_headless_fetch::{Closing, ConnectionCounter, CorsRequest, CorsResourceError, HTTPS_URL, HttpsOrigin,
-    OriginScript, RelayMode, ResourceCookieAccess, fetch_cors_resource, fixture_tls, spawn_relay};
+use asm_headless_fetch::{ConnectionCounter, CorsRequest, CorsResourceError, ResourceCookieAccess, fetch_cors_resource};
+use asm_headless_fetch::test_support::{Closing, HTTPS_URL, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
 use cookies::{CookieJar, ResourceCookieContext, ResourceSameSite};
 use http::{HeaderMap, HeaderValue, Method};
 use net_policy::cors::{CorsError, CredentialsMode};
