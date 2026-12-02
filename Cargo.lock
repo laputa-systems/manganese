@@ -226,6 +226,7 @@ dependencies = [
  "profile-cookies",
  "profile-history",
  "profile-indexeddb",
+ "profile-local-storage",
  "profile-preferences",
  "serde_json_lenient",
  "sqlite",
@@ -2437,6 +2438,14 @@ name = "profile-indexeddb"
 version = "0.1.0"
 dependencies = [
  "leveldb",
+]
+
+[[package]]
+name = "profile-local-storage"
+version = "0.1.0"
+dependencies = [
+ "leveldb",
+ "url",
 ]
 
 [[package]]

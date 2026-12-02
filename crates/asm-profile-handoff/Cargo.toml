@@ -10,6 +10,7 @@ manganese-url = { path = "../url" }
 profile-cookies = { path = "../profile-cookies" }
 profile-history = { path = "../profile-history" }
 profile-indexeddb = { path = "../profile-indexeddb" }
+profile-local-storage = { path = "../profile-local-storage" }
 profile-preferences = { path = "../profile-preferences" }
 sqlite = { path = "../sqlite" }
 
