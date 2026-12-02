@@ -1,0 +1,120 @@
+"""Compare automatic HTTPS navigation and fallback over a refusing SOCKS peer."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import socket
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+from document_cache_restart import Cdp, browser_session, fixture
+
+
+class ProbeSocks(fixture.Socks):
+    closed_tls_peers = 0
+
+    def handle(self) -> None:
+        try:
+            self.request.settimeout(8)
+            version, count = self.exact(2)
+            if version != 5 or 0 not in self.exact(count):
+                return
+            self.request.sendall(b'\x05\x00')
+            version, command, _, kind = self.exact(4)
+            if (version, command) != (5, 1):
+                return
+            if kind == 3:
+                host = self.exact(self.exact(1)[0]).decode('ascii')
+            elif kind == 1:
+                host = socket.inet_ntop(socket.AF_INET, self.exact(4))
+            else:
+                host = socket.inet_ntop(socket.AF_INET6, self.exact(16))
+            port = int.from_bytes(self.exact(2), 'big')
+            with fixture.LOG.open('a') as log:
+                log.write(json.dumps({'host': host, 'port': port}) + '\n')
+            if (host, port) == ('example.edu', 443):
+                self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
+                while self.request.recv(8192):
+                    pass
+                type(self).closed_tls_peers += 1
+            else:
+                self.request.sendall(b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00')
+        except (OSError, ValueError):
+            return
+
+
+def navigation(client: Cdp, urls: tuple[str, ...]) -> None:
+    page = client.page()
+    client.send('Network.enable', session=page, timeout=5)
+    result = client.send('Page.navigate', {'url': urls[0]}, session=page, timeout=8)
+    terminal = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+    events = [event['params'] for event in client.events
+              if event.get('method') == 'Network.requestWillBeSent' and event.get('sessionId') == page]
+    actual = tuple(event['request']['url'] for event in events)
+    if actual != urls:
+        raise ValueError(f'expected {urls}, got {actual}')
+    if result.get('errorText') != 'net::ERR_SOCKS_CONNECTION_FAILED' or terminal.get('errorText') != result['errorText']:
+        raise ValueError(f'unexpected final network failure: {result}, {terminal}')
+    loader = result['loaderId']
+    if any(event['loaderId'] != loader for event in events) or terminal.get('requestId') != loader:
+        raise ValueError('the upgrade and fallback must retain the document loader')
+    for index, event in enumerate(events[1:], start=1):
+        head = event.get('redirectResponse', {})
+        expected = {'Location': urls[index], 'Non-Authoritative-Reason': 'HttpsUpgrades'}
+        if head.get('status') != 307 or head.get('statusText') != 'Temporary Redirect' or head.get('headers') != expected:
+            raise ValueError(f'wrong HTTPS navigation redirect: {head}')
+
+
+def probe(chrome: Path, root: Path, *, compare: bool) -> None:
+    cases = (
+        ('http://example.com/first', 'https://example.com/first', 'http://example.com/first'),
+        ('http://example.com/repeat',),
+        ('http://example.org:8080/non-default-port',),
+        ('https://example.net/explicit-https',),
+        ('http://update.test/non-unique',),
+        ('http://intranet/single-label',),
+        ('http://127.0.0.1/loopback',),
+        ('http://198.51.100.44/reserved',),
+        ('http://192.31.196.44/public', 'https://192.31.196.44/public', 'http://192.31.196.44/public'),
+        ('http://example.edu/stalled', 'https://example.edu/stalled', 'http://example.edu/stalled'),
+    )
+    transports = (('example.com', 443), ('example.com', 80), ('example.com', 80),
+                  ('example.org', 8080), ('example.net', 443), ('update.test', 80), ('intranet', 80),
+                  ('127.0.0.1', 80), ('198.51.100.44', 80), ('192.31.196.44', 443), ('192.31.196.44', 80),
+                  ('example.edu', 443), ('example.edu', 80))
+    fixture.LOG = root / 'relay.jsonl'
+    fixture.READY = root / 'unused-readiness'
+    with fixture.Server(('127.0.0.1', 0), ProbeSocks) as relay:
+        address = f'127.0.0.1:{relay.server_address[1]}'
+        if compare:
+            print(address, flush=True)
+        worker = Thread(target=relay.serve_forever)
+        worker.start()
+        try:
+            browsers = (chrome, None) if compare else (chrome,)
+            for browser in browsers:
+                profile = root / ('native' if browser is not None else 'candidate')
+                with browser_session(browser, profile, root / 'disk', address) as client:
+                    for urls in cases:
+                        navigation(client, urls)
+        finally:
+            relay.shutdown()
+            worker.join()
+    actual = tuple((row['host'], row['port']) for row in map(json.loads, fixture.LOG.read_text().splitlines()))
+    expected = transports * len(browsers)
+    if actual != expected:
+        raise ValueError(f'expected relay targets {expected}, got {actual}')
+    if ProbeSocks.closed_tls_peers != len(browsers):
+        raise ValueError('the stalled HTTPS sockets must close on automatic fallback')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('scratch', type=Path)
+    parser.add_argument('--frozen-browser', type=Path, required=True)
+    parser.add_argument('--compare', action='store_true')
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix='https-upgrades-', dir=args.scratch.resolve(strict=True)) as scratch:
+        probe(args.frozen_browser.resolve(strict=True), Path(scratch), compare=args.compare)

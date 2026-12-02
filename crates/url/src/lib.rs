@@ -35,6 +35,14 @@ fn suffix_lists() -> &'static SuffixLists {
     })
 }
 
+/// Whether a DNS hostname has a suffix known to the ICANN registry list.
+///
+/// # Panics
+/// Panics if the embedded public suffix list does not parse.
+pub fn has_icann_registry(host: &str) -> bool {
+    suffix_lists().icann.suffix(host.as_bytes()).is_some_and(|suffix| suffix.is_known())
+}
+
 /// The registrable domain of `host` under `policy`, or `None` when `host` is an IP literal, empty, or a public suffix.
 ///
 /// # Panics

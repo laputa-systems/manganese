@@ -29,3 +29,4 @@ mod tests;
 pub use settings::CookieSettings;
 
 pub mod hsts;
+pub mod https_upgrades;

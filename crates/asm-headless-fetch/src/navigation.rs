@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::{CachePolicy, CommittedDocument, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, TargetLifetime};
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use net_policy::hsts::HstsPreloads;
+use net_policy::https_upgrades::HttpsUpgrades;
 use runtime::{Deadline, DeadlineTrigger};
 use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
@@ -24,6 +26,7 @@ use crate::transport_security::TransportSecurity;
 enum FirstNavigationResult {
     TargetClosed,
     Cancelled,
+    UpgradeTimedOut,
     Head(crate::cdp::ResponseHead),
     Finished(Result<NetworkResponse, FetchError>),
 }
@@ -40,6 +43,7 @@ struct PageNetwork {
     cookie_settings: net_policy::CookieSettings,
     preflights: BrowserPreflights,
     transport_security: TransportSecurity,
+    https_upgrades: RefCell<HttpsUpgrades>,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -83,6 +87,12 @@ const MAX_ACTIVE_RESOURCES: usize = 32;
 const MAX_RESOURCE_REDIRECTS: usize = 20;
 const MAX_DOCUMENT_REQUESTS: usize = 20;
 const MAX_DOWNLOAD_RETRIES: usize = 5;
+const HTTPS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct UpgradeAttempt {
+    original: url::Url,
+    expires_at: Instant,
+}
 
 struct ActiveNavigation {
     delivery: Rc<Cell<crate::download::Delivery>>,
@@ -288,7 +298,7 @@ impl NavigationService {
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
                 downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
-                preflights: BrowserPreflights::new(), transport_security });
+                preflights: BrowserPreflights::new(), transport_security, https_upgrades: RefCell::default() });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
                 let network = Rc::clone(&network);
@@ -568,22 +578,36 @@ async fn navigate(
         frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), tab_url));
     let mut redirect_response = None;
     let mut hops = 0;
+    let mut upgraded_urls = Vec::new();
+    let mut fallback: Option<UpgradeAttempt> = None;
     let result = loop {
-        let upgraded = url::Url::parse(&url).ok().and_then(|url| network.transport_security.upgrade(&url));
-        if let Some(upgraded) = upgraded {
-            let (cdp, head) = watch_navigation(&network.publisher, &frame_id, &loader_id);
-            cdp.set_redirect_response(redirect_response.take());
-            cdp.navigation_request_will_be_sent("GET", &url, &[], None);
-            let fields = [
-                (b"Cross-Origin-Resource-Policy".as_slice(), b"Cross-Origin".as_slice()),
-                (b"Location".as_slice(), upgraded.as_str().as_bytes()),
-                (b"Non-Authoritative-Reason".as_slice(), b"HSTS".as_slice()),
-            ];
-            cdp.response_received_head(307, "", "http/1.1", false, "Internal Redirect", &fields);
-            let (_, response) = head.try_recv().expect("an HSTS upgrade publishes its head").redirect.expect("an HSTS upgrade has a Location");
-            redirect_response = Some(response);
-            url = upgraded.into();
-            hops += 1;
+        if let Ok(parsed) = url::Url::parse(&url) {
+            let redirect = if let Some(upgraded) = network.transport_security.upgrade(&parsed) {
+                fallback = None;
+                Some((upgraded, NavigationRedirect::Hsts))
+            } else if let Some(upgraded) = {
+                let mut policy = network.https_upgrades.borrow_mut();
+                policy.destination(&parsed, Instant::now())
+            } {
+                if upgraded_urls.contains(&parsed) && let Some(UpgradeAttempt { original, .. }) = fallback.take() {
+                    network.https_upgrades.borrow_mut().allow_fallback(&original, Instant::now());
+                    Some((original, NavigationRedirect::HttpsUpgrades))
+                } else {
+                    upgraded_urls.push(parsed.clone());
+                    let expires_at = fallback.as_ref().map_or_else(|| Instant::now() + HTTPS_UPGRADE_TIMEOUT, |attempt| attempt.expires_at);
+                    fallback = Some(UpgradeAttempt { original: parsed, expires_at });
+                    Some((upgraded, NavigationRedirect::HttpsUpgrades))
+                }
+            } else { None };
+            if let Some((destination, reason)) = redirect {
+                let (cdp, head) = watch_navigation(&network.publisher, &frame_id, &loader_id);
+                cdp.set_redirect_response(redirect_response.take());
+                cdp.navigation_request_will_be_sent("GET", &url, &[], None);
+                redirect_response = Some(synthetic_redirect(&cdp, &head, &destination, reason));
+                url = destination.into();
+                hops += 1;
+                continue;
+            }
         }
         hops += 1;
         download.follow(&url);
@@ -597,6 +621,7 @@ async fn navigate(
         cdp.capture_document(capture.clone());
         cdp.receive_downloads(Rc::clone(&download));
         cdp.set_redirect_response(redirect_response.take());
+        if fallback.is_some() { cdp.defer_navigation_failure(); }
         let flight = Rc::clone(cdp.cache_flight());
         let cdp = Rc::new(cdp);
         let transport = Rc::clone(&network);
@@ -615,10 +640,17 @@ async fn navigate(
             target_closed.wait_closed().await;
             if delivery.get() == crate::download::Delivery::Download { std::future::pending::<()>().await; }
         };
+        let upgrade_timeout = async {
+            match fallback.as_ref() {
+                Some(attempt) if hops < MAX_DOCUMENT_REQUESTS => { smol::Timer::at(attempt.expires_at).await; }
+                _ => std::future::pending::<()>().await,
+            }
+            FirstNavigationResult::UpgradeTimedOut
+        };
         let first = smol::future::or(async { closed().await; FirstNavigationResult::TargetClosed },
             smol::future::or(async { let _ = cancellation.as_mut().await; FirstNavigationResult::Cancelled },
             smol::future::or(async { FirstNavigationResult::Head(head_rx.recv().await.expect("the request owns the head sender")) },
-                async { FirstNavigationResult::Finished(request.as_mut().await) }))).await;
+                smol::future::or(async { FirstNavigationResult::Finished(request.as_mut().await) }, upgrade_timeout)))).await;
         if let FirstNavigationResult::Head(head) = &first {
             network.receive_cookies(&url, head);
         }
@@ -628,6 +660,17 @@ async fn navigate(
                 drop(request);
                 command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
                 break Err(FetchError::Cancelled);
+            }
+            FirstNavigationResult::UpgradeTimedOut => {
+                let attempt = fallback.take().expect("the upgrade timeout belongs to a provisional HTTPS request");
+                network.https_upgrades.borrow_mut().allow_fallback(&attempt.original, Instant::now());
+                cdp.ensure_navigation_request(&url);
+                redirect_response = Some(synthetic_redirect(&cdp, &head_rx, &attempt.original, NavigationRedirect::HttpsUpgrades));
+                cdp.follow_redirect();
+                drop(request);
+                drop(task);
+                url = attempt.original.into();
+                continue;
             }
             FirstNavigationResult::Head(mut head) if head.redirect.is_some() => {
                 let (location, response) = head.redirect.take().expect("a redirect has a location");
@@ -640,6 +683,7 @@ async fn navigate(
                     }
                     Err(reason) => {
                         let error_text = crate::cdp::error_text(reason.net_error());
+                        cdp.publish_deferred_failure();
                         cdp.loading_failed(&error_text, false);
                         cdp.follow_redirect();
                         drop(request);
@@ -649,6 +693,7 @@ async fn navigate(
                 }
             }
             FirstNavigationResult::Head(head) => {
+                cdp.publish_deferred_failure();
                 if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
                 let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, download_cancel.wait_canceled());
                 let result = smol::future::or(async { closed().await; None },
@@ -659,9 +704,20 @@ async fn navigate(
             }
             FirstNavigationResult::Finished(result) => {
                 if let Ok(head) = head_rx.try_recv() {
+                    cdp.publish_deferred_failure();
                     network.receive_cookies(&url, &head);
                     if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
                 } else {
+                    if hops < MAX_DOCUMENT_REQUESTS
+                        && matches!(result, Err(FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)))
+                        && let Some(UpgradeAttempt { original, .. }) = fallback.take() {
+                        network.https_upgrades.borrow_mut().allow_fallback(&original, Instant::now());
+                        redirect_response = Some(synthetic_redirect(&cdp, &head_rx, &original, NavigationRedirect::HttpsUpgrades));
+                        cdp.follow_redirect();
+                        url = original.into();
+                        continue;
+                    }
+                    cdp.publish_deferred_failure();
                     let error_text = result.as_ref().err().map(|error| crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)));
                     command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text, is_download: false });
                 }
@@ -697,6 +753,30 @@ async fn navigate(
         });
     }
     let _ = wake.try_send(());
+}
+
+enum NavigationRedirect {
+    Hsts,
+    HttpsUpgrades,
+}
+
+fn synthetic_redirect(cdp: &Cdp, head: &Receiver<crate::cdp::ResponseHead>, url: &url::Url, reason: NavigationRedirect) -> String {
+    let location = (b"Location".as_slice(), url.as_str().as_bytes());
+    let reason_field = b"Non-Authoritative-Reason".as_slice();
+    match reason {
+        NavigationRedirect::Hsts => {
+            let fields = [(b"Cross-Origin-Resource-Policy".as_slice(), b"Cross-Origin".as_slice()),
+                location, (reason_field, b"HSTS")];
+            cdp.response_received_head(307, "", "http/1.1", false, "Internal Redirect", &fields);
+        }
+        NavigationRedirect::HttpsUpgrades => {
+            let fields = [location, (reason_field, b"HttpsUpgrades")];
+            cdp.response_received_head(307, "", "http/1.1", false, "Temporary Redirect", &fields);
+        }
+    }
+    let (_, response) = head.try_recv().expect("the internal redirect publishes its head")
+        .redirect.expect("the internal redirect has a Location");
+    response
 }
 
 fn watch_navigation(publisher: &EventPublisher, frame_id: &str, loader_id: &str) -> (Cdp, Receiver<crate::cdp::ResponseHead>) {

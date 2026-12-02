@@ -589,6 +589,27 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   --test browser_session hsts_static_preloads -- --ignored --test-threads=1
 ```
 
+### Automatic HTTPS navigation upgrades
+
+The document service attempts HTTPS for public HTTP destinations on the default
+port. It keeps the loader across the two `HttpsUpgrades` redirects and makes a
+failed attempt provisional until a response or fallback is chosen. If its TLS
+peer stalls, the three-second navigation timer closes that connection and
+permits the original HTTP URL. A failed attempt grants the exact host a
+seven-day allowance and later use renews it. HSTS remains mandatory even when
+an allowance exists. The fallback allowance currently lives in browser memory.
+
+The frozen comparison covers initial and repeated navigation after a failed
+upgrade, a stalled TLS peer, explicit HTTPS, non-default ports, unknown registry
+suffixes, a single-label address, loopback and public and reserved addresses.
+Both browsers use one loopback relay and send identical address sequences.
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session automatic_https_upgrade -- --ignored --test-threads=1
+```
+
 ## Bidirectional storage witness: `profile-handoff`
 
 `make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against

@@ -43,6 +43,8 @@ struct NavigationEvents {
     detached: Cell<bool>,
     flight: std::rc::Rc<crate::document_cache::Flight>,
     validation: RefCell<Validation>,
+    failure_deferred: Cell<bool>,
+    deferred_failure: RefCell<Option<(String, bool)>>,
 }
 
 impl std::fmt::Debug for NavigationEvents {
@@ -126,7 +128,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: true, state: RefCell::new(State::default()), document_capture: None, download: None, response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
@@ -156,6 +158,24 @@ impl Cdp {
 
     pub(crate) fn set_redirect_response(&self, response: Option<String>) { *self.redirect_response.borrow_mut() = response; }
     pub(crate) fn follow_redirect(&self) { self.redirect_followed.set(true); }
+
+    pub(crate) fn defer_navigation_failure(&self) {
+        self.navigation.as_ref().expect("a provisional request has a navigation").failure_deferred.set(true);
+    }
+
+    pub(crate) fn ensure_navigation_request(&self, url: &str) {
+        if self.state.borrow().request.is_none() {
+            self.navigation_request_will_be_sent("GET", url, &[], None);
+        }
+    }
+
+    pub(crate) fn publish_deferred_failure(&self) {
+        let Some(navigation) = &self.navigation else { return; };
+        navigation.failure_deferred.set(false);
+        if let Some((text, canceled)) = navigation.deferred_failure.take() {
+            self.publish_loading_failed(&text, canceled);
+        }
+    }
 
     pub fn render(&self) -> Vec<String> {
         self.state.borrow().events.clone()
@@ -369,6 +389,14 @@ impl Cdp {
     pub fn loading_failed(&self, error_text: &str, canceled: bool) {
         if self.navigation.as_ref().is_some_and(|nav| nav.detached.get()) { return; }
         self.terminal("Network.loadingFailed", &format!(",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
+        if let Some(navigation) = &self.navigation && navigation.failure_deferred.get() {
+            navigation.deferred_failure.replace(Some((error_text.into(), canceled)));
+            return;
+        }
+        self.publish_loading_failed(error_text, canceled);
+    }
+
+    fn publish_loading_failed(&self, error_text: &str, canceled: bool) {
         self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
     }
 
