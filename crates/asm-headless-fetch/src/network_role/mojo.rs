@@ -28,12 +28,20 @@ pub(super) fn binds(bytes: &[u8], method: u32, interface: &[u8]) -> bool {
 
 impl Reply {
     pub(super) fn new(route: u64, sequence: u64, request: &[u8], size: usize) -> Self {
+        let mut reply = Self::notification(route, sequence, word(request, 12), size);
+        reply.payload[16..20].copy_from_slice(&2u32.to_le_bytes());
+        reply.payload[24..32].copy_from_slice(&request[24..32]);
+        reply
+    }
+
+    pub(super) fn notification(route: u64, sequence: u64, method: u32, size: usize) -> Self {
         static TRACE_NONCE: AtomicU32 = AtomicU32::new(1);
         let mut payload = vec![0; size];
-        payload[..16].copy_from_slice(&request[..16]);
-        payload[16..20].copy_from_slice(&2u32.to_le_bytes());
+        payload[..4].copy_from_slice(&56u32.to_le_bytes());
+        payload[4..8].copy_from_slice(&3u32.to_le_bytes());
+        payload[12..16].copy_from_slice(&method.to_le_bytes());
         payload[20..24].copy_from_slice(&TRACE_NONCE.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-        payload[24..40].copy_from_slice(&request[24..40]);
+        payload[32..40].copy_from_slice(&24u64.to_le_bytes());
         Self { route, sequence, payload }
     }
 }

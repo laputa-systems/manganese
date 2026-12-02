@@ -114,10 +114,9 @@ def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes], bytes]
     return bind, parcels, manager
 
 
-def main() -> None:
+def capture_startup(root: Path, *extra: str) -> Path:
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen NetworkService comparison requires a native x86_64 host')
-    root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
     trace = root / 'trace'
     trace.mkdir()
     os.environ['MANGANESE_ABI_TRACE'] = str(trace)
@@ -125,8 +124,8 @@ def main() -> None:
     session = launch.open_session(root, launch.resolve_archive(root, 'x86_64', None, None))
     try:
         _, browser = session.start_browser('headed', extra=(
-            '--trace-startup=mojom,mojom.flow,toplevel,toplevel.flow,ipc', '--trace-startup-format=json',
-            '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json'))
+            '--trace-startup=mojom,mojom.flow,toplevel,toplevel.flow,ipc,disabled-by-default-mojom', '--trace-startup-format=json',
+            '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json', *extra))
         try:
             observed = session.probe('--close')
             if not observed['readiness']['ok'] or not observed['shutdown']['ok'] or browser.wait(timeout=15):
@@ -138,7 +137,13 @@ def main() -> None:
     finally:
         session.close()
     directory, = session.trace_dirs
-    bind, parcels, manager = compare(directory, session.profile / 'network-methods.json')
+    return directory
+
+
+def main() -> None:
+    root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
+    directory = capture_startup(root)
+    bind, parcels, manager = compare(directory, root / 'profile/network-methods.json')
     (root / 'bind-network-service.bin').write_bytes(bind)
     (root / 'queued-manager.bin').write_bytes(manager)
     for sequence, (method, parcel) in enumerate(zip(METHODS, parcels, strict=True)):

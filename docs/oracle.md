@@ -1214,7 +1214,7 @@ manager call for candidate replay. The two interfaces dispatch independently.
 | 12–14 | SetIPv6ReachabilityOverride, SetTLS13EarlyDataEnabled, GetNetworkQualityEstimatorManager |
 
 The execed candidate worker accepts the NetworkService receiver on initial
-sublink 1 and consumes its first three calls on sublink 16. SetParams
+sublink 1 and consumes its first four calls on sublink 16. SetParams
 installs the frozen initial connection type, subtype, Linux interface address
 map and online links. It adopts both the default URL loader observer and the
 system DNS resolver. The witness exercises the captured empty environment.
@@ -1225,13 +1225,31 @@ changes the request ID and checks the encoded response, the independently
 stable remotes, and the still-decaying NetworkService link.
 
 Live address-change notifications and calls on the observer and DNS resolver
-remain open. The next queued NetworkService call is AttachNetLogProxy.
+remain open.
 The dynamic HTTP auth preferences list Basic, Digest, NTLM and Negotiate.
 The candidate’s browser-owned challenge selector already handles Basic and
 Digest. Applying preferences across that process boundary remains open.
 UpdateCtLogList configures SCT auditing. The frozen verifier’s static trust
-data is a distinct consumer. Candidate dispatch for NetworkService parcel sequences 3–14 remains open.
+data is a distinct consumer. Candidate dispatch for NetworkService parcel sequences 4–14 remains open.
 [NetworkService interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/public/mojom/network_service.mojom)
+
+#### Frozen NetLog proxy
+
+Run `python3 -B oracle/probes/abi/network_netlog_proxy.py` with the same
+headed Hydrogen archive and tracer inputs. It enables file logging, follows
+Mojo trace flows from message construction to dispatch in each process, and
+matches a browser-originated certificate verifier begin/end pair to the
+network service's JSON export by source ID, event type, phase, source start
+time and event time. The network child sends UpdateCaptureModes to the
+browser on the source endpoint. The browser sends AddEntry to the child on
+the sink endpoint.
+
+The execed worker adopts both transferred routes and advertises disabled
+capture. Its integration test replays two in-flight verifier entries followed
+by QueryVersion to check continued dispatch. The service observer test also
+exercises enabled capture of these events. Native StartNetLog, delivery to a
+broker-granted file, and other event shapes remain open.
+
 and [Mojo trace method names](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/public/tools/bindings/generators/cpp_templates/interface_definition.tmpl).
 
 #### Network-role ABI diagnostic

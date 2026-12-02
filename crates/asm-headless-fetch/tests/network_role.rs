@@ -566,6 +566,44 @@ fn native_network_service_replies_after_binding_its_initial_remotes() {
     assert_eq!(payload[88..96], [0; 8]);
     assert!(observer.both_sides_stable() && resolver.both_sides_stable() && manager.both_sides_stable());
     assert!(!state.both_sides_stable());
+    let source = link.allocate_router_state().unwrap();
+    let sink = link.allocate_router_state().unwrap();
+    source.mark_stable();
+    sink.mark_stable();
+    let source_transfer = source.reserve_transfer().unwrap();
+    let sink_transfer = sink.reserve_transfer().unwrap();
+    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-attach-netlog-proxy.bin")).unwrap();
+    source_transfer.sent();
+    sink_transfer.sent();
+    socket.read_exact(&mut header).unwrap();
+    let update = services::parcel::InlineParcel::decode(&header).unwrap();
+    assert_eq!((update.sublink, update.node_sequence, update.parcel_sequence, update.payload_len), (23, 2, 0, 72));
+    let mut modes = [0; 72];
+    socket.read_exact(&mut modes).unwrap();
+    assert_eq!(modes[12..16], 0x71a32b0fu32.to_le_bytes());
+    assert_eq!(modes[16..20], [0; 4]);
+    assert_eq!(modes[24..32], [0; 8]);
+    assert_eq!(modes[56..64], 16u64.to_le_bytes());
+    assert_eq!(modes[64..72], [0; 8]);
+    assert!(source.both_sides_stable() && sink.both_sides_stable());
+    for (sequence, captured) in [
+        (9u64, include_bytes!("../../services/tests/data/hydrogen-netlog-entry-begin.bin")),
+        (10, include_bytes!("../../services/tests/data/hydrogen-netlog-entry-end.bin")),
+    ] {
+        let mut entry = *captured;
+        entry[24..32].copy_from_slice(&sequence.to_le_bytes());
+        entry[48..56].copy_from_slice(&25u64.to_le_bytes());
+        socket.write_all(&entry).unwrap();
+    }
+    query[24..32].copy_from_slice(&11u64.to_le_bytes());
+    query[56..64].copy_from_slice(&4u64.to_le_bytes());
+    query[144..152].copy_from_slice(&457u64.to_le_bytes());
+    socket.write_all(&query).unwrap();
+    socket.read_exact(&mut header).unwrap();
+    let reply = services::parcel::InlineParcel::decode(&header).unwrap();
+    assert_eq!((reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len), (15, 3, 1, 96));
+    socket.read_exact(&mut payload).unwrap();
+    assert_eq!(payload[24..32], 457u64.to_le_bytes());
     socket.shutdown(std::net::Shutdown::Write).unwrap();
     assert!(guard.finish().unwrap().success());
 }

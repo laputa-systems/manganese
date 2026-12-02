@@ -9,6 +9,9 @@ use super::{mojo::{Reply, binds, message, wide, word}, protocol};
 const BIND_SERVICE: u32 = 0x486a8d0b;
 const SET_PARAMS: u32 = 0x55a4cbf2;
 const GET_MANAGER: u32 = 0x4ee5ac24;
+const ATTACH_NETLOG_PROXY: u32 = 0x4d76356f;
+const UPDATE_CAPTURE_MODES: u32 = 0x71a32b0f;
+const ADD_ENTRY: u32 = 0x56425a87;
 const BIND_LISTENER: u32 = 0x73294012;
 
 #[derive(Debug)]
@@ -142,17 +145,45 @@ struct Parameters {
     _resolver: Route,
 }
 
+#[derive(Debug)]
+struct NetLogProxy {
+    _source: Route,
+    sink: Route,
+}
+
+fn add_entry(log: &crate::NetLog, bytes: &[u8]) -> io::Result<()> {
+    if !message(bytes, ADD_ENTRY, 0, 208) || wide(bytes, 56) != 40 || word(bytes, 64) != 497
+        || wide(bytes, 72) != 24 || wide(bytes, 80) != 56 || wide(bytes, 88) != 64
+        || wide(bytes, 96) != 24 || word(bytes, 104) != 25 || word(bytes, 108) == 0 || wide(bytes, 112) != 8
+        || wide(bytes, 120) != 16 || wide(bytes, 136) != 16 || wide(bytes, 152) != 16 || wide(bytes, 160) != 8
+        || wide(bytes, 168) != 24 || wide(bytes, 176) != 16 || wide(bytes, 184) != 16
+        || wide(bytes, 192) != 8 || wide(bytes, 200) != 8 {
+        return Err(protocol("unsupported proxied NetLog event"));
+    }
+    let source = crate::SourceType::CertVerifyProcCreated;
+    let id = word(bytes, 108) as usize;
+    match word(bytes, 68) {
+        0 => log.begin(source, id, "CERT_VERIFY_PROC_CREATED"),
+        1 => log.end(source, id, "CERT_VERIFY_PROC_CREATED"),
+        _ => return Err(protocol("unexpected certificate verifier event phase")),
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct NetworkBinding {
     service: Option<Route>,
     params: Option<Parameters>,
     manager: Option<Route>,
     listener: Option<u32>,
+    proxy: Option<NetLogProxy>,
+    log: crate::NetLog,
 }
 
 impl NetworkBinding {
     pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
+            || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
             || self.service.iter().chain(&self.manager).any(|route| route.matches(sublink))
     }
 
@@ -164,6 +195,15 @@ impl NetworkBinding {
             }
             self.service = Some(Route::adopt(link, descriptor)?);
             return Ok(None);
+        }
+        if let Some(proxy) = &mut self.proxy {
+            if proxy.sink.matches(parcel.sublink) {
+                proxy.sink.check(parcel)?;
+                if !routers.is_empty() { return Err(protocol("unexpected handles on NetLog entry")); }
+                add_entry(&self.log, bytes)?;
+                proxy.sink.delivered()?;
+                return Ok(None);
+            }
         }
         if let Some(manager) = &mut self.manager {
             if manager.matches(parcel.sublink) {
@@ -187,6 +227,19 @@ impl NetworkBinding {
                 let observer = Route::adopt(link, observer)?;
                 let resolver = Route::adopt(link, resolver)?;
                 self.params = Some(Parameters { _network: initial_network(bytes)?, _observer: observer, _resolver: resolver });
+            }
+            [source, sink] if self.proxy.is_none() && message(bytes, ATTACH_NETLOG_PROXY, 0, 80) => {
+                if wide(bytes, 56) != 24 || wide(bytes, 64) != 0 || wide(bytes, 72) != 1 {
+                    return Err(protocol("invalid NetLog proxy remote indices"));
+                }
+                let mut source = Route::adopt(link, source)?;
+                let sink = Route::adopt(link, sink)?;
+                let mut update = Reply::notification(source.central, source.outgoing, UPDATE_CAPTURE_MODES, 72);
+                update.payload[56..60].copy_from_slice(&16u32.to_le_bytes());
+                update.payload[64] = self.log.capture_modes();
+                super::advance(&mut source.outgoing)?;
+                self.proxy = Some(NetLogProxy { _source: source, sink });
+                reply = Some(update);
             }
             [manager] if self.params.is_some() && self.manager.is_none() => {
                 if !message(bytes, GET_MANAGER, 0, 72) || wide(bytes, 56) != 16 || wide(bytes, 64) != 0 {
@@ -212,6 +265,25 @@ impl NetworkBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxied_verifier_events_use_the_same_netlog_observer() {
+        let begin = include_bytes!("../../../services/tests/data/hydrogen-netlog-entry-begin.bin");
+        let end = include_bytes!("../../../services/tests/data/hydrogen-netlog-entry-end.bin");
+        let log = crate::NetLog::enabled();
+        let disabled = crate::NetLog::disabled();
+        for entry in [begin, end] {
+            add_entry(&log, &entry[120..]).unwrap();
+            add_entry(&disabled, &entry[120..]).unwrap();
+        }
+        assert_eq!(log.render(), ["CERT_VERIFY_PROC_CREATED|PHASE_BEGIN|CERT_VERIFY_PROC_CREATED|1|",
+            "CERT_VERIFY_PROC_CREATED|PHASE_END|CERT_VERIFY_PROC_CREATED|1|"]);
+        assert!(disabled.render().is_empty());
+        let mut invalid = begin[120..].to_vec();
+        invalid[108..112].fill(0);
+        assert!(add_entry(&log, &invalid).is_err());
+        assert_eq!(log.render().len(), 2);
+    }
 
     #[test]
     fn set_params_loads_the_frozen_interface_map_and_rejects_invalid_references() {

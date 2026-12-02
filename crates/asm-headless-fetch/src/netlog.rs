@@ -8,6 +8,7 @@ use socks_egress::ConnectError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceType {
+    CertVerifyProcCreated,
     UrlRequest,
     HttpStreamJobController,
     SocksConnectJob,
@@ -19,6 +20,7 @@ pub enum SourceType {
 impl SourceType {
     fn name(self) -> &'static str {
         match self {
+            SourceType::CertVerifyProcCreated => "CERT_VERIFY_PROC_CREATED",
             SourceType::UrlRequest => "URL_REQUEST",
             SourceType::HttpStreamJobController => "HTTP_STREAM_JOB_CONTROLLER",
             SourceType::SocksConnectJob => "SOCKS_CONNECT_JOB",
@@ -101,6 +103,8 @@ impl NetLog {
     pub fn event(&self, source: SourceType, id: usize, kind: &str, params: &[(&str, Param<'_>)]) {
         self.emit(source, id, kind, Phase::None, params);
     }
+
+    pub(crate) fn capture_modes(&self) -> u8 { if self.enabled { 1 << 1 } else { 0 } }
 
     pub fn render(&self) -> Vec<String> {
         self.state.borrow().lines.clone()
