@@ -645,6 +645,26 @@ cargo test --locked --target x86_64-unknown-linux-musl -p services --test channe
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
 ```
 
+### Symmetric Web Crypto
+
+The backend uses the pinned Graviola provider for SHA-2, HMAC and AES-GCM. It routes
+HKDF-SHA256 and HKDF-SHA384 through the pinned Rustls provider. Keys retain their
+usage and extractability settings. AES-GCM supports AES-128 and AES-256 with a
+96-bit IV and a 128-bit tag. Other standard-permitted parameters have an explicit
+unsupported result.
+
+The native Hydrogen fixture runs Web Crypto on a secure loopback origin and
+compares 15 observations with the Rust backend, including a rejected authentication
+tag. The Rust tests also use standard known-answer vectors. Blink and V8 bindings,
+additional algorithms and formats, origin isolation and the full qualification
+corpus remain open.
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  python3 -B oracle/harness/web-crypto/compare.py
+cargo test --locked --target x86_64-unknown-linux-musl -p web-crypto
+```
+
 ## Bidirectional storage witness: `profile-handoff`
 
 `make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against
