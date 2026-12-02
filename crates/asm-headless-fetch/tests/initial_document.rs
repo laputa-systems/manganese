@@ -5,7 +5,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, FetchError, HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::{Closing, CorsResourceError, DocumentResourceError, DocumentResourceRequest, FetchError, HTTPS_URL,
+    HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, ResourceMode, ResourceResponse, fixture_tls, spawn_relay};
+use net_policy::cors::CredentialsMode;
+use runtime::Deadline;
 
 struct Probe(Child);
 
@@ -52,6 +55,72 @@ fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
     }))
 }
 
+fn resource_request(frame: &str, loader: &str, url: &str, mode: ResourceMode) -> DocumentResourceRequest {
+    DocumentResourceRequest { frame_id: frame.into(), loader_id: loader.into(), url: url.into(), method: http::Method::GET,
+        headers: http::HeaderMap::new(), body: Vec::new(), credentials: CredentialsMode::SameOrigin, mode }
+}
+
+#[test]
+fn document_resource_uses_the_committed_origin_and_jar() {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://forms.test\r\nSet-Cookie: document=one; Path=/; HttpOnly\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nread";
+    let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, "http://forms.test/document");
+    let document = completion(&service, &frame);
+    assert!(document.outcome.is_ok());
+    let fetch = |url: &str, mode| {
+        let request = resource_request(&frame, &document.loader_id, url, mode);
+        smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap()))
+    };
+    let read = fetch("http://frame.test/cors", ResourceMode::Cors).unwrap();
+    assert!(matches!(read, ResourceResponse::Readable(response) if response.body == b"read"));
+    let cors_wire = relay.observations().request_bytes.lock().unwrap().clone();
+    assert!(cors_wire.windows(b"\r\nOrigin: http://forms.test\r\n".len()).any(|part| part == b"\r\nOrigin: http://forms.test\r\n"));
+    assert!(!cors_wire.windows(b"\r\nCookie:".len()).any(|part| part == b"\r\nCookie:"));
+    assert_eq!(fetch("http://frame.test/opaque", ResourceMode::NoCors).unwrap(), ResourceResponse::Opaque);
+    let mut range = resource_request(&frame, &document.loader_id, "http://frame.test/private", ResourceMode::NoCors);
+    range.headers.insert(http::header::RANGE, http::HeaderValue::from_static("bytes=1-2"));
+    assert!(matches!(smol::block_on(service.fetch_document_resource(range, Deadline::after(Duration::from_secs(5)).unwrap())),
+        Err(DocumentResourceError::Fetch(CorsResourceError::InvalidRequest))));
+    assert!(matches!(fetch("http://frame.test/deny", ResourceMode::SameOrigin), Err(DocumentResourceError::Fetch(CorsResourceError::CrossOriginDenied))));
+    assert!(matches!(fetch("http://forms.test/same", ResourceMode::SameOrigin).unwrap(), ResourceResponse::Readable(_)));
+    let same_wire = relay.observations().request_bytes.lock().unwrap().clone();
+    assert!(same_wire.windows(b"\r\nCookie: document=one\r\n".len()).any(|part| part == b"\r\nCookie: document=one\r\n"));
+
+    finish(&mut probe, "navigate");
+    assert!(completion(&service, &frame).outcome.is_ok());
+    assert!(matches!(fetch("http://forms.test/stale", ResourceMode::Cors), Err(DocumentResourceError::DocumentClosed)));
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn closing_the_page_cancels_a_pending_document_resource() {
+    let (request_seen, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let initial = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(), closing: Closing::CloseNotify,
+    });
+    let stalled = HttpsOrigin::new(OriginScript::StallResponse { request_seen, observed });
+    let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![initial, stalled]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, HTTPS_URL);
+    let document = completion(&service, &frame);
+    assert!(document.outcome.is_ok());
+    let request = resource_request(&frame, &document.loader_id, "https://verified.https.test/resource", ResourceMode::Cors);
+    let fetch = service.fetch_document_resource(request, Deadline::after(Duration::from_secs(10)).unwrap());
+    let close_page = async {
+        assert!(wait_signal(&seen));
+        finish(&mut probe, "close");
+    };
+    let (outcome, ()) = smol::block_on(smol::future::zip(fetch, close_page));
+    assert!(matches!(outcome, Err(DocumentResourceError::DocumentClosed)));
+    assert!(wait_signal(&closed));
+    assert_eq!(relay.counter().active(), 0);
+    drop(service);
+    relay.stop_and_join();
+}
+
 #[test]
 fn profile_adblock_toggle_controls_the_connection_for_a_document() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("document-filters-{}", std::process::id()));
@@ -74,6 +143,44 @@ fn hydrogen_seed_controls_live_document_egress() {
     std::fs::create_dir_all(profile.join("Default")).unwrap();
     check_profile_adblock(&profile, Path::new(&seed), "/page/bouncy.php?ad=1");
     std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+#[ignore = "requires the extracted, verified Hydrogen filter bundle in MANGANESE_ADBLOCK_SEED"]
+fn hydrogen_seed_controls_document_resource_egress_in_no_cors_mode() {
+    let seed = std::env::var_os("MANGANESE_ADBLOCK_SEED").expect("set the verified filter bundle directory");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_adblock_frozen.py");
+    let mut fixture = Probe(Command::new("python3").arg("-B").arg(script).arg("--candidate").arg(&root)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut endpoint = String::new();
+    BufReader::new(fixture.0.stdout.take().unwrap()).read_line(&mut endpoint).unwrap();
+    let relay = endpoint.trim().parse().unwrap();
+    for enabled in [true, false] {
+        let profile = root.join(format!("document-resource-adblock-{}-{enabled}", std::process::id()));
+        std::fs::create_dir_all(profile.join("Default")).unwrap();
+        let mut preferences = profile_preferences::Preferences::load(&profile).unwrap();
+        preferences.set_adblock(enabled).unwrap();
+        preferences.save().unwrap();
+        let counter = Arc::new(asm_headless_fetch::ConnectionCounter::default());
+        let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay, Arc::clone(&counter),
+            fixture_tls, NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: Some(seed.clone().into()) }).unwrap();
+        let (mut probe, frame) = page(&service, "http://forms.test/");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let request = resource_request(&frame, &document.loader_id, "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js", ResourceMode::NoCors);
+        let result = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap()));
+        if enabled {
+            assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::BlockedByClient)))), "{result:?}");
+        } else {
+            assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::Http1(_))))), "the SOCKS fixture refuses the ad connection: {result:?}");
+        }
+        finish(&mut probe, "detach");
+        assert_eq!(counter.active(), 0);
+        drop(service);
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+    finish(&mut fixture, "done");
 }
 
 fn check_profile_adblock(profile: &Path, seed: &Path, path: &str) {

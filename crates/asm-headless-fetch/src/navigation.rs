@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use devtools_endpoint::endpoint::{CachePolicy, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, TargetLifetime};
+use devtools_endpoint::endpoint::{CachePolicy, CommittedDocument, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, TargetLifetime};
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
@@ -17,6 +17,7 @@ use smol::channel::{Receiver, Sender};
 use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
+use crate::resource_fetch::{CorsRequest, CorsResourceError, ResourceCookieAccess, ResourceMode, ResourceResponse};
 
 enum FirstNavigationResult {
     TargetClosed,
@@ -34,6 +35,7 @@ struct PageNetwork {
     cookies: RefCell<cookies::CookieJar>,
     cache: Rc<crate::document_cache::DocumentCache>,
     filters: Option<crate::adblock_seed::ProfileFilters>,
+    cookie_settings: net_policy::CookieSettings,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -69,6 +71,7 @@ impl PageNetwork {
 }
 
 const MAX_ACTIVE_NAVIGATIONS: usize = 32;
+const MAX_ACTIVE_RESOURCES: usize = 32;
 const MAX_DOCUMENT_REQUESTS: usize = 20;
 const MAX_DOWNLOAD_RETRIES: usize = 5;
 
@@ -112,10 +115,67 @@ pub struct NavigationCompletion {
     pub outcome: Result<NetworkResponse, FetchError>,
 }
 
+/// A resource request from the currently committed top-level document of a page.
+pub struct DocumentResourceRequest {
+    pub frame_id: String,
+    pub loader_id: String,
+    pub url: String,
+    pub method: http::Method,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
+    pub credentials: net_policy::cors::CredentialsMode,
+    pub mode: ResourceMode,
+}
+
+impl std::fmt::Debug for DocumentResourceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentResourceRequest").field("frame_id", &self.frame_id).field("loader_id", &self.loader_id)
+            .field("method", &self.method).field("header_count", &self.headers.len()).field("body_len", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Admission, lifetime and network errors for a document resource.
+#[derive(Debug)]
+pub enum DocumentResourceError {
+    DocumentClosed,
+    QueueFull,
+    ServiceClosed,
+    Fetch(CorsResourceError),
+}
+
+impl std::fmt::Display for DocumentResourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DocumentClosed => f.write_str("the specified document is no longer committed"),
+            Self::QueueFull => f.write_str("the document resource queue is full"),
+            Self::ServiceClosed => f.write_str("the document resource service closed"),
+            Self::Fetch(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for DocumentResourceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Fetch(error) => Some(error),
+            Self::DocumentClosed | Self::QueueFull | Self::ServiceClosed => None,
+        }
+    }
+}
+
+struct ResourceJob {
+    document: CommittedDocument,
+    request: DocumentResourceRequest,
+    deadline: Deadline,
+    reply: Sender<Result<ResourceResponse, DocumentResourceError>>,
+}
+
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
+    resources: Sender<ResourceJob>,
     stop: Option<Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -172,6 +232,7 @@ impl NavigationService {
         let results = Arc::clone(&completed);
         let publisher = endpoint.event_publisher();
         let (stop, stopped) = smol::channel::bounded(1);
+        let (resources, resource_jobs) = smol::channel::bounded(MAX_ACTIVE_RESOURCES);
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
@@ -206,7 +267,9 @@ impl NavigationService {
             let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
-            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, filters, cookies: RefCell::new(cookies) });
+            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions,
+                downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new() });
+            let _resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;
@@ -214,11 +277,25 @@ impl NavigationService {
             let _ = worker.join();
             return Err(error);
         }
-        Ok(Self { endpoint, completed, stop: Some(stop), worker: Some(worker) })
+        Ok(Self { endpoint, completed, resources, stop: Some(stop), worker: Some(worker) })
     }
 
     /// Returns the endpoint serving HTTP discovery and WebSocket sessions.
     pub fn endpoint(&self) -> &Endpoint { &self.endpoint }
+
+    /// Runs a resource hop using the committed document's origin and browser cookie jar.
+    /// Closing or replacing the document cancels the hop, including a pending preflight.
+    ///
+    /// # Errors
+    /// Rejects invalid or closed document identifiers and returns admission and network errors.
+    pub async fn fetch_document_resource(&self, request: DocumentResourceRequest, deadline: Deadline) -> Result<ResourceResponse, DocumentResourceError> {
+        let document = self.endpoint.committed_document(&request.frame_id, &request.loader_id).ok_or(DocumentResourceError::DocumentClosed)?;
+        let (reply, outcome) = smol::channel::bounded(1);
+        self.resources.try_send(ResourceJob { document, request, deadline, reply }).map_err(|error| {
+            if error.is_full() { DocumentResourceError::QueueFull } else { DocumentResourceError::ServiceClosed }
+        })?;
+        outcome.recv().await.map_err(|_| DocumentResourceError::ServiceClosed)?
+    }
 
     /// Waits for browser shutdown, joins the document worker and releases the listener and sockets.
     pub fn wait_for_shutdown(mut self) -> io::Result<()> {
@@ -243,6 +320,70 @@ impl Drop for NavigationService {
                 eprintln!("navigation worker failed: {error:?}");
             }
         }
+    }
+}
+
+async fn serve_resources(jobs: Receiver<ResourceJob>, network: Rc<PageNetwork>) {
+    let (wake, finished) = smol::channel::bounded(1);
+    let mut active = Vec::<smol::Task<()>>::new();
+    loop {
+        while let Some(index) = active.iter().position(smol::Task::is_finished) {
+            active.swap_remove(index).await;
+        }
+        if active.len() == MAX_ACTIVE_RESOURCES {
+            let _ = finished.recv().await;
+            continue;
+        }
+        let job = match smol::future::or(async { Some(jobs.recv().await) }, async { let _ = finished.recv().await; None }).await {
+            Some(Ok(job)) => job,
+            Some(Err(_)) => return,
+            None => continue,
+        };
+        let Some(executor) = network.executor.upgrade() else { return; };
+        let network = Rc::clone(&network);
+        let wake = wake.clone();
+        active.push(executor.spawn(async move {
+            let ResourceJob { document, request, deadline, reply } = job;
+            let gone = async { document.wait_closed().await; Err(DocumentResourceError::DocumentClosed) };
+            let abandoned = async { reply.closed().await; Err(DocumentResourceError::ServiceClosed) };
+            let result = smol::future::or(smol::future::or(gone, abandoned), network.resource(&document, request, deadline)).await;
+            let _ = reply.try_send(result);
+            let _ = wake.try_send(());
+        }));
+    }
+}
+
+impl PageNetwork {
+    async fn resource(&self, document: &CommittedDocument, request: DocumentResourceRequest, deadline: Deadline) -> Result<ResourceResponse, DocumentResourceError> {
+        use net_policy::site::SiteForCookies;
+        use cookies::{ResourceCookieContext, ResourceSameSite};
+
+        let invalid = |_| DocumentResourceError::Fetch(CorsResourceError::InvalidRequest);
+        let document_url = url::Url::parse(document.url()).map_err(invalid)?;
+        let mut destination = url::Url::parse(&request.url).map_err(invalid)?;
+        if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
+            && !decision.exception {
+            if decision.blocked { return Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::BlockedByClient))); }
+            if let Some(rewritten) = decision.rewritten_url.as_deref().and_then(|url| url::Url::parse(url).ok())
+                && rewritten.origin() == destination.origin() {
+                destination = rewritten;
+            }
+        }
+        let cookies_site = SiteForCookies::from_url(&document_url);
+        let same_site = cookies_site.is_first_party(&destination);
+        let partition = cookies_site.representative_url().map(|url| profile_cookies::PartitionKey {
+            top_level_site: url.origin().ascii_serialization(), has_cross_site_ancestor: !same_site,
+        });
+        let (content, _) = self.cookie_settings.get_cookie_setting(&destination, &cookies_site, Some(&document_url), Default::default());
+        let cookies = content.is_allowed().then_some(ResourceCookieAccess {
+            jar: &self.cookies, context: ResourceCookieContext {
+                same_site: if same_site { ResourceSameSite::SameSite } else { ResourceSameSite::CrossSite }, partition,
+            },
+        });
+        let fetch = CorsRequest { document_url: document.url(), url: destination.as_str(), method: request.method, headers: &request.headers,
+            body: request.body, credentials: request.credentials, cookies };
+        crate::resource_fetch::fetch_resource(self.relay, Arc::clone(&self.counter), &self.tls, fetch, request.mode, deadline).await
+            .map_err(DocumentResourceError::Fetch)
     }
 }
 

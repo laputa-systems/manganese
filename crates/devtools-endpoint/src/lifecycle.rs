@@ -11,13 +11,33 @@ pub fn timestamp() -> f64 {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Lifecycle {
-    document: Option<(String, f64)>,
+    document: Option<Document>,
     subscribers: Vec<Weak<SessionSink>>,
+}
+
+#[derive(Clone, Debug)]
+struct Document {
+    loader: String,
+    committed_at: f64,
+    end: smol::channel::Sender<()>,
+    replaced: smol::channel::Receiver<()>,
+}
+
+impl Document {
+    fn new(loader: String) -> Self {
+        let (end, replaced) = smol::channel::bounded(1);
+        Self { loader, committed_at: timestamp(), end, replaced }
+    }
 }
 
 impl Lifecycle {
     pub(crate) fn new(loader: Option<String>) -> Self {
-        Self { document: loader.map(|id| (id, timestamp())), subscribers: Vec::new() }
+        Self { document: loader.map(Document::new), subscribers: Vec::new() }
+    }
+
+    pub(crate) fn document_lifetime(&self, loader: &str) -> Option<smol::channel::Receiver<()>> {
+        let document = self.document.as_ref().filter(|document| document.loader == loader)?;
+        Some(document.replaced.clone())
     }
 
     pub(crate) fn subscribe(&mut self, frame: &str, sink: &Arc<SessionSink>, enabled: bool) {
@@ -25,15 +45,16 @@ impl Lifecycle {
         self.subscribers.retain(|entry| entry.strong_count() > 0 && !entry.ptr_eq(&subscriber));
         if enabled {
             self.subscribers.push(subscriber);
-            if let Some((loader, time)) = &self.document {
-                sink.push(event(frame, loader, "commit", *time).as_bytes());
+            if let Some(document) = &self.document {
+                sink.push(event(frame, &document.loader, "commit", document.committed_at).as_bytes());
             }
         }
     }
 
     pub(crate) fn replace(&mut self, frame: &str, loader: &str) -> Vec<Arc<SessionSink>> {
-        let time = timestamp();
-        self.document = Some((loader.to_owned(), time));
+        let document = Document::new(loader.to_owned());
+        let time = document.committed_at;
+        if let Some(previous) = self.document.replace(document) { previous.end.close(); }
         if self.subscribers.is_empty() { return Vec::new(); }
         self.subscribers.retain(|sink| sink.strong_count() > 0);
         let sinks: Vec<_> = self.subscribers.iter().filter_map(Weak::upgrade).collect();

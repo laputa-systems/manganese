@@ -463,9 +463,11 @@ python3 -B oracle/harness/devtools-endpoint/document_adblock_frozen.py \
 
 The native Hydrogen r2 witness waits for its first filter generation to be installed.
 It verifies the same document decision and checks the appliance no-cors URL against a
-loopback SOCKS recorder. The candidate matcher recognizes that URL as a Fetch request.
-Renderer requests, resource redirects, regional selection, CNAME, scriptlets, cosmetic
-filtering and embedding the bundle into the final binary remain open.
+loopback SOCKS recorder. The candidate test requests that URL in `NoCors` mode from a
+committed document. Both paths send zero ad connections with filtering on and one with
+it off. The candidate uses its browser resource service. Contract 6.4 still needs the
+renderer Fetch binding. Resource redirects, regional selection, CNAME, scriptlets,
+cosmetic filtering and embedding the bundle into the final binary remain open.
 
 ### Navigation referrers
 
@@ -502,12 +504,20 @@ The frozen witness runs the renderer Fetch API against loopback origins. The Rus
 tests drive the same fixture through `fetch_cors_resource`. A denied preflight sends no actual
 request, and the resource caller receives bytes only after the access check. Separate tests cover
 negotiated H2, cancellation during preflight, and credentials that control the real cookie jar's
-reads and writes. The browser caller supplies the document URL and the cookie context, including
-the top-level partition and SameSite decision. Renderer integration, redirect handling, response
-header exposure, preflight caching and opaque responses remain open.
+reads and writes.
+
+`NavigationService::fetch_document_resource` identifies the initiator by committed frame and
+loader. It derives the top-level cookie partition and SameSite decision from that document and
+shares its browser profile jar. Replacing the document invalidates the old loader. Closing the
+page cancels a pending resource and releases its socket. A cross-origin `NoCors` response is
+opaque, and `SameOrigin` rejects a cross-origin URL before connecting. The service uses default
+cookie settings. Loading profile content settings, renderer integration, redirect handling,
+response header exposure and preflight caching remain open.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test resource_fetch
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document document_resource -- --include-ignored
 ```
 
 ## Bidirectional storage witness: `profile-handoff`

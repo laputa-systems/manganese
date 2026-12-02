@@ -33,6 +33,21 @@ pub struct ResourceCookieAccess<'a> {
     pub context: ResourceCookieContext,
 }
 
+/// The Fetch mode for a resource requested by a committed document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceMode {
+    SameOrigin,
+    Cors,
+    NoCors,
+}
+
+/// The resource result exposed to a browser consumer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResourceResponse {
+    Readable(CorsResponse),
+    Opaque,
+}
+
 impl std::fmt::Debug for CorsRequest<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CorsRequest").field("method", &self.method).field("header_count", &self.headers.len())
@@ -63,6 +78,8 @@ impl std::fmt::Debug for CorsResponse {
 #[derive(Debug)]
 pub enum CorsResourceError {
     InvalidRequest,
+    CrossOriginDenied,
+    MixedContent,
     InvalidResponseFields,
     Preflight(CorsError),
     Access(CorsError),
@@ -73,6 +90,8 @@ impl std::fmt::Display for CorsResourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidRequest => f.write_str("invalid resource request"),
+            Self::CrossOriginDenied => f.write_str("the request requires a same-origin destination"),
+            Self::MixedContent => f.write_str("an active resource is insecure in a secure document"),
             Self::InvalidResponseFields => f.write_str("invalid CORS response fields"),
             Self::Preflight(error) => write!(f, "CORS preflight rejected: {error}"),
             Self::Access(error) => write!(f, "CORS access rejected: {error}"),
@@ -86,7 +105,7 @@ impl std::error::Error for CorsResourceError {
         match self {
             Self::Preflight(error) | Self::Access(error) => Some(error),
             Self::Network(error) => Some(error),
-            Self::InvalidRequest | Self::InvalidResponseFields => None,
+            Self::InvalidRequest | Self::CrossOriginDenied | Self::MixedContent | Self::InvalidResponseFields => None,
         }
     }
 }
@@ -100,12 +119,21 @@ impl std::error::Error for CorsResourceError {
 pub async fn fetch_cors_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, deadline: Deadline,
 ) -> Result<CorsResponse, CorsResourceError> {
+    match fetch_resource(relay, counter, tls, request, ResourceMode::Cors, deadline).await? {
+        ResourceResponse::Readable(response) => Ok(response),
+        ResourceResponse::Opaque => unreachable!("CORS returns a readable response or an error"),
+    }
+}
+
+pub(crate) async fn fetch_resource(
+    relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: &BrowserTls, request: CorsRequest<'_>, mode: ResourceMode, deadline: Deadline,
+) -> Result<ResourceResponse, CorsResourceError> {
     let transport = ResourceTransport { relay, counter, tls };
     let cancel = async {
         let error = if deadline.wait().await.is_ok() { FetchError::Cancelled } else { FetchError::CancellationSourceClosed };
         Err(CorsResourceError::Network(error))
     };
-    smol::future::or(cancel, transport.fetch(request)).await
+    smol::future::or(cancel, transport.fetch(request, mode)).await
 }
 
 struct ResourceTransport<'a> {
@@ -115,7 +143,7 @@ struct ResourceTransport<'a> {
 }
 
 impl ResourceTransport<'_> {
-    async fn fetch(&self, mut request: CorsRequest<'_>) -> Result<CorsResponse, CorsResourceError> {
+    async fn fetch(&self, mut request: CorsRequest<'_>, mode: ResourceMode) -> Result<ResourceResponse, CorsResourceError> {
         let document = Url::parse(request.document_url).map_err(|_| CorsResourceError::InvalidRequest)?;
         let mut destination = Url::parse(request.url).map_err(|_| CorsResourceError::InvalidRequest)?;
         destination.set_fragment(None);
@@ -132,18 +160,25 @@ impl ResourceTransport<'_> {
             return Err(CorsResourceError::InvalidRequest);
         }
         let cross_origin = document.origin() != destination.origin();
+        if cross_origin && mode == ResourceMode::SameOrigin { return Err(CorsResourceError::CrossOriginDenied); }
+        if document.scheme() == "https" && target.scheme() == Scheme::Http && !target.is_localhost() {
+            return Err(CorsResourceError::MixedContent);
+        }
         let origin = InitiatorOrigin::from_url(&document);
         let origin_header = (b"Origin".to_vec(), document.origin().ascii_serialization().into_bytes());
         let combined = combined_headers(request.headers);
         let names = unsafe_header_names(&combined);
         let safe_method = matches!(request.method, Method::GET | Method::HEAD | Method::POST);
+        if mode == ResourceMode::NoCors && (!safe_method || !names.is_empty() || request.headers.contains_key(http::header::RANGE)) {
+            return Err(CorsResourceError::InvalidRequest);
+        }
         let referrer = fetch::referrer::compute(fetch::referrer::REDUCE_ON_CROSS_ORIGIN, document.as_str(), url);
         let request_info = |method: &Method, caller_headers, upload| RequestInfo {
             url: target.clone(), method: method.as_str().as_bytes().to_vec(), cache_load: CacheLoad::Normal,
             upload, caller_headers, referrer: (!referrer.is_empty()).then(|| referrer.clone()),
             user_agent: devtools_endpoint::launch::HEADLESS_USER_AGENT.as_bytes().to_vec(), accept_language: b"en-US,en;q=0.9".to_vec(), cookie_line: Vec::new(),
         };
-        if cross_origin && (!safe_method || !names.is_empty()) {
+        if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty()) {
             let mut preflight = vec![origin_header.clone(), (b"Accept".to_vec(), b"*/*".to_vec()),
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
@@ -157,7 +192,7 @@ impl ResourceTransport<'_> {
         if !request.headers.contains_key(http::header::ACCEPT) {
             headers.push((b"Accept".to_vec(), b"*/*".to_vec()));
         }
-        if cross_origin || !matches!(request.method, Method::GET | Method::HEAD) { headers.push(origin_header); }
+        if (cross_origin && mode == ResourceMode::Cors) || !matches!(request.method, Method::GET | Method::HEAD) { headers.push(origin_header); }
         let upload = if request.body.is_empty() { UploadBody::None } else { UploadBody::Bytes(request.body) };
         let mut actual = request_info(&request.method, headers, upload);
         let include_cookies = request.credentials == CredentialsMode::Include
@@ -175,9 +210,10 @@ impl ResourceTransport<'_> {
             }
         }
         if cross_origin {
+            if mode == ResourceMode::NoCors { return Ok(ResourceResponse::Opaque); }
             cors::check_response(&origin, request.credentials, &access_headers(&response, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
         }
-        Ok(CorsResponse { status: response.status, body: response.body })
+        Ok(ResourceResponse::Readable(CorsResponse { status: response.status, body: response.body }))
     }
 
     async fn hop(&self, url: &str, info: RequestInfo) -> Result<NetworkResponse, CorsResourceError> {

@@ -26,14 +26,22 @@ impl ProfileFilters {
     }
 
     pub(crate) fn document(&self, url: &str) -> Option<Match> {
-        let request = http1::request_url::RequestUrl::parse(url).ok()?;
-        let destination = request.destination();
-        let host = destination.host();
+        self.check(url, url, ResourceType::MainFrame, "GET")
+    }
+
+    pub(crate) fn resource(&self, url: &str, document: &str, method: &str) -> Option<Match> {
+        self.check(url, document, ResourceType::XmlHttpRequest, method)
+    }
+
+    fn check(&self, url: &str, document: &str, resource_type: ResourceType, method: &str) -> Option<Match> {
+        let destination = http1::request_url::RequestUrl::parse(url).ok()?.destination();
+        let source = http1::request_url::RequestUrl::parse(document).ok()?.destination();
+        let host = source.host();
         let site = manganese_url::registrable_domain(host, manganese_url::RegistryPolicy::IncludePrivate).unwrap_or(host);
         if self.exceptions.iter().any(|exception| exception == site) { return None; }
         let url = http_cache::key::spec_for_request(url)?;
-        Some(self.engine.matches(RequestContext { url: &url, hostname: host, document_hostname: host,
-            resource_type: ResourceType::MainFrame, method: "GET" }))
+        Some(self.engine.matches(RequestContext { url: &url, hostname: destination.host(), document_hostname: host,
+            resource_type, method }))
     }
 }
 

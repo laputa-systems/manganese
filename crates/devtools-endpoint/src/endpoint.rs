@@ -174,6 +174,32 @@ impl TargetLifetime {
     pub fn is_closed(&self) -> bool { self.0.is_closed() }
 }
 
+/// A committed document and the lifetime of its loader within the page.
+pub struct CommittedDocument {
+    url: String,
+    replaced: Receiver<()>,
+    target: TargetLifetime,
+}
+
+impl std::fmt::Debug for CommittedDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommittedDocument").field("closed", &self.is_closed()).finish_non_exhaustive()
+    }
+}
+
+impl CommittedDocument {
+    /// The final network URL installed at commit.
+    pub fn url(&self) -> &str { &self.url }
+
+    /// Whether another loader replaced this document or the page was closed.
+    pub fn is_closed(&self) -> bool { self.replaced.is_closed() || self.target.is_closed() }
+
+    /// Waits until another loader replaces this document or the page closes.
+    pub async fn wait_closed(&self) {
+        smol::future::or(async { let _ = self.replaced.recv().await; }, self.target.wait_closed()).await;
+    }
+}
+
 impl std::fmt::Debug for NavigationCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("NavigationCommand").field("target_id", &self.target_id).field("url", &self.url).finish_non_exhaustive()
@@ -498,6 +524,16 @@ impl Endpoint {
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Resolves the current committed document for this page and loader.
+    pub fn committed_document(&self, frame_id: &str, loader_id: &str) -> Option<CommittedDocument> {
+        let registry = self.handler.registry();
+        let page = registry.get(frame_id)?;
+        let target = TargetLifetime(page.closed());
+        if target.is_closed() { return None; }
+        let replaced = page.lifecycle.document_lifetime(loader_id)?;
+        Some(CommittedDocument { url: page.url.clone(), replaced, target })
     }
 
     /// Connects the browser's cache owner to page-session eviction requests.

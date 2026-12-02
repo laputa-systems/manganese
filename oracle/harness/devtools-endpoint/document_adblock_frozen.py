@@ -16,7 +16,7 @@ AD = 'pagead2.googlesyndication.com'
 AD_SCRIPT = f'https://{AD}/pagead/js/adsbygoogle.js'
 
 
-def probe(browser: Path, scratch: Path) -> None:
+def probe(browser: Path | None, scratch: Path) -> None:
     with TemporaryDirectory(prefix='adblock-frozen-', dir=scratch) as directory:
         root = Path(directory)
         fixture.LOG = root / 'relay.jsonl'
@@ -29,7 +29,13 @@ def probe(browser: Path, scratch: Path) -> None:
             try:
                 relay.start()
                 try:
-                    compare(browser, root, f'127.0.0.1:{socks.server_address[1]}')
+                    address = f'127.0.0.1:{socks.server_address[1]}'
+                    if browser is None:
+                        print(address, flush=True)
+                        if input() != 'done' or count_ad_connections() != 1:
+                            raise ValueError('only the resource with filtering disabled may reach the ad relay')
+                    else:
+                        compare(browser, root, address)
                 finally:
                     socks.shutdown()
                     relay.join()
@@ -58,7 +64,7 @@ def compare(browser: Path, root: Path, relay: str) -> None:
                     sleep(0.05)
             client.evaluate(page, f'fetch({json.dumps(AD_SCRIPT)}, {{mode:"no-cors"}}).catch(() => {{}})', timeout=5)
             document = client.send('Page.navigate', {'url': DOCUMENT}, session=page, timeout=5)
-        ad_connections = sum(json.loads(row)['host'] == AD for row in fixture.LOG.read_text().splitlines())
+        ad_connections = count_ad_connections()
         outcome = (document.get('errorText'), ad_connections)
         expected = ('net::ERR_BLOCKED_BY_CLIENT', 0) if enabled else (None, 1)
         if outcome != expected:
@@ -66,7 +72,12 @@ def compare(browser: Path, root: Path, relay: str) -> None:
         print(f'adblock.enabled={enabled}: {outcome}', flush=True)
 
 
+def count_ad_connections() -> int:
+    return sum(json.loads(row)['host'] == AD for row in fixture.LOG.read_text().splitlines())
+
+
 if __name__ == '__main__':
     if len(sys.argv) != 3:
-        raise SystemExit('usage: document_adblock_frozen.py HYDROGEN_CHROME SCRATCH_DIRECTORY')
-    probe(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]).resolve(strict=True))
+        raise SystemExit('usage: document_adblock_frozen.py HYDROGEN_CHROME|--candidate SCRATCH_DIRECTORY')
+    browser = None if sys.argv[1] == '--candidate' else Path(sys.argv[1]).resolve(strict=True)
+    probe(browser, Path(sys.argv[2]).resolve(strict=True))

@@ -212,7 +212,7 @@ impl Handler {
         Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Mutex::new(Vec::new()), download: Mutex::default(), download_items: Mutex::default(), cache_clear: Default::default(), navigation, auto: Mutex::new(Vec::new()) }
     }
 
-    fn registry(&self) -> MutexGuard<'_, Registry> {
+    pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().expect("no code panics while holding the registry")
     }
 
