@@ -7,7 +7,7 @@ use std::task::Poll;
 use diagnostics::Collector;
 use smol::channel::{Receiver, Sender};
 
-use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkHead, NetworkRole,
+use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkRole,
     ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
@@ -62,9 +62,9 @@ impl ProcessDocuments {
         (Self { requests: send, controls }, executor.spawn(serve(requests, receive, role, diagnostics)))
     }
 
-    pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
+    pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
-        self.request_with_download(url, parameters, |response| std::future::ready(observe(response.head)), |_| async { Err(protocol("unexpected download data")) })
+        self.request_with_download(url, parameters, |response| std::future::ready(observe(response)), |_| async { Err(protocol("unexpected download data")) })
             .await.map_err(|failure| failure.error)
     }
 

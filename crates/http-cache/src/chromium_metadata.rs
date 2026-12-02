@@ -85,6 +85,11 @@ pub fn encode_sparse_https(cached: &Cached, connection: HttpsConnection, verifie
     encode_entry(cached, Some((connection, verified_chain)), StoredBody::Sparse)
 }
 
+/// Encodes a verified HTTPS response whose body stream contains a prefix.
+pub fn encode_truncated_https(cached: &Cached, connection: HttpsConnection, verified_chain: &[Vec<u8>]) -> Option<Vec<u8>> {
+    encode_entry(cached, Some((connection, verified_chain)), StoredBody::Truncated)
+}
+
 fn encode_entry(cached: &Cached, https: Option<(HttpsConnection, &[Vec<u8>])>, body: StoredBody) -> Option<Vec<u8>> {
     let (headers, request_time, response_time, vary) = cached.chromium_parts()?;
     let scheme = if https.is_some() { Scheme::Https } else { Scheme::Http };
@@ -187,6 +192,12 @@ pub fn decode_https(data: &[u8]) -> Option<(Cached, HttpsMetadata)> {
 /// Reads the sparse HTTPS response and negotiation from the browser's own profile.
 pub fn decode_sparse_https(data: &[u8]) -> Option<(Cached, HttpsMetadata)> {
     let (policy, https) = decode_entry(data, Scheme::Https, StoredBody::Sparse)?;
+    Some((policy, https?))
+}
+
+/// Reads the truncated HTTPS response and negotiation from the browser's own profile.
+pub fn decode_truncated_https(data: &[u8]) -> Option<(Cached, HttpsMetadata)> {
+    let (policy, https) = decode_entry(data, Scheme::Https, StoredBody::Truncated)?;
     Some((policy, https?))
 }
 

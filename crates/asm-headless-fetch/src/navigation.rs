@@ -136,13 +136,15 @@ impl PageNetwork {
                     let parameters = RequestParameters::Document { fields: RequestFields::from_info(request),
                         transfer: DocumentTransfer::Navigation, intercept_head: false, capture_cache_body: false };
                     let identity = RefCell::new(None);
-                    let reply = process.request(url, parameters, |head| {
+                    let reply = process.request(url, parameters, |response| {
+                        let head = response.head;
                         if head.verified_chain.is_some() {
                             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                             self.transport_security.authenticated_head(url, &fields);
                         }
                         identity.replace(Some(crate::cdp::ResponseIdentity { protocol: head.protocol, status_text: head.status_text,
-                            chain: head.verified_chain, tls: head.tls.map(|tls| (tls.version, tls.suite)) }));
+                            chain: head.verified_chain, ct: response.certificate_transparency.map(|ct| ct.0),
+                            tls: head.tls.map(|tls| (tls.version, tls.suite)) }));
                         Ok(HeadAction::Read)
                     }).await.map_err(FetchError::NetworkRole)?;
                     let identity = identity.into_inner().ok_or(FetchError::InvalidTarget)?;

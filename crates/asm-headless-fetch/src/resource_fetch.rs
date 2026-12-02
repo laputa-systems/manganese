@@ -365,7 +365,8 @@ impl ResourceTransport<'_> {
             }
             Self::Process(process) => {
                 let parameters = RequestParameters::Resource { fields: RequestFields::from_info(info), pool_key };
-                Box::pin(process.request(url, parameters, |head| {
+                Box::pin(process.request(url, parameters, |response| {
+                    let head = response.head;
                     let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                     Ok(gate(head.status, &fields))
                 })).await.map(|completed| completed.response).map_err(FetchError::NetworkRole)

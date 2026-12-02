@@ -213,12 +213,13 @@ def observe(*, block_favicon: bool = True, requested_range: str | None = None) -
         client.close()
 
 
-def observe_truncated() -> None:
+def observe_truncated(*, block_favicon: bool = True) -> None:
     client = Cdp.connect_when_ready()
     try:
         page = client.page()
         client.send('Network.enable', session=page)
-        client.send('Network.setBlockedURLs', {'urls': ['*favicon.ico']}, session=page)
+        if block_favicon:
+            client.send('Network.setBlockedURLs', {'urls': ['*favicon.ico']}, session=page)
         navigation = client.send('Page.navigate', {'url': f'https://{HOST}/document'}, session=page)
         response = client.wait_event('Network.responseReceived', session=page)
         failed = client.wait_event('Network.loadingFailed', session=page)
@@ -230,11 +231,14 @@ def observe_truncated() -> None:
         client.close()
 
 
-def candidate(*, requested_range: str | None = None) -> None:
+def candidate(*, requested_range: str | None = None, truncated: bool = False) -> None:
     with subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=subprocess.DEVNULL,
                           user=1000, group=27, extra_groups=[]) as service:
         try:
-            observe(block_favicon=False, requested_range=requested_range)
+            if truncated:
+                observe_truncated(block_favicon=False)
+            else:
+                observe(block_favicon=False, requested_range=requested_range)
             if service.wait(timeout=15) != 0:
                 raise RuntimeError('candidate did not exit cleanly')
         finally:
@@ -247,4 +251,5 @@ if __name__ == '__main__':
     requested_range = sys.argv[2] if len(sys.argv) > 2 else None
     {'serve-truncated': lambda: serve(truncated=True), 'observe-truncated': observe_truncated, 'serve': serve, 'serve-h2': lambda: serve(http2=True), 'serve-sparse': lambda: serve(sparse=True),
      'observe': lambda: observe(requested_range=requested_range),
-     'candidate': lambda: candidate(requested_range=requested_range)}[sys.argv[1]]()
+     'candidate': lambda: candidate(requested_range=requested_range),
+     'candidate-truncated': lambda: candidate(truncated=True)}[sys.argv[1]]()

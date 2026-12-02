@@ -61,6 +61,7 @@ pub(crate) struct ResponseIdentity {
     pub(crate) protocol: String,
     pub(crate) status_text: String,
     pub(crate) chain: Option<Vec<Vec<u8>>>,
+    pub(crate) ct: Option<tls_client::CtCompliance>,
     pub(crate) tls: Option<(u16, u16)>,
 }
 
@@ -515,7 +516,7 @@ impl Cdp {
     pub(crate) fn publish_response_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
         if self.record_response_identity || (status == 206 && !from_disk_cache && self.navigation.is_some()) {
             self.response_identity.replace(Some(ResponseIdentity { protocol: protocol.to_owned(), status_text: status_text.to_owned(),
-                chain: self.verified_chain.borrow().clone(), tls: self.tls_parameters.get() }));
+                chain: self.verified_chain.borrow().clone(), ct: self.certificate_transparency.get(), tls: self.tls_parameters.get() }));
         }
         let is_download = crate::download::is_download(status, headers, mime_type);
         let starts_download = is_download && (200..300).contains(&status) && !matches!(status, 204 | 205);

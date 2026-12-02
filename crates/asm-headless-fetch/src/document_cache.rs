@@ -288,8 +288,8 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
             disk_document = Document::from_disk(disk, &key, scheme).await.map(Rc::new);
             if normal && !cache.wait_for_headers(&key).await { return Lookup::Fetch(None); }
             if normal && disk_document.is_none() && generation == cache.disk_generation.get() {
-                let truncated = (scheme == Scheme::Http).then(|| truncated::lookup(cache, &key, request)).flatten();
-                if let Some(lookup) = truncated.or_else(|| sparse::lookup_complete(cache, &key, scheme, request, cdp)) { return lookup; }
+                if let Some(lookup) = truncated::lookup(cache, &key, scheme, request)
+                    .or_else(|| sparse::lookup_complete(cache, &key, scheme, request, cdp)) { return lookup; }
             }
         }
     }
@@ -359,11 +359,15 @@ impl Pending {
     pub(crate) fn store_truncated(self, body: Vec<u8>) {
         let PendingWrite::Complete(write) = self.0 else { return; };
         let PendingDocument { cache, slot, flight, scheme } = write;
-        if scheme != Scheme::Http { return; }
         let (Some(disk), Some(head)) = (cache.disk.as_ref(), flight.head.borrow().clone()) else { return; };
         let Some(length) = truncated::entity_length(&head.policy) else { return; };
         if body.len() as u64 >= length || !cache.entries.borrow().iter().any(|entry| Rc::ptr_eq(entry, &slot)) { return; }
-        if let Some(metadata) = chromium_metadata::encode_truncated(&head.policy) {
+        let metadata = match scheme {
+            Scheme::Http => chromium_metadata::encode_truncated(&head.policy),
+            Scheme::Https => head.info.tls.and_then(|tls| https_connection(&head.info.protocol, tls)).zip(head.info.chain.as_deref())
+                .and_then(|(connection, chain)| chromium_metadata::encode_truncated_https(&head.policy, connection, chain)),
+        };
+        if let Some(metadata) = metadata {
             let mut entry = slot.borrow_mut();
             cache.disk_changed();
             if disk.write(&entry.key, &metadata, &body).is_ok() { entry.document = None; }

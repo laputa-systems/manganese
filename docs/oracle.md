@@ -433,14 +433,23 @@ on the probe. The next restart serves the complete response from disk without an
 origin request. Both Manganese transports pass with either writer order and in
 candidate-only runs. The execed child sends the prefix over the bounded cache
 channel only for an eligible request ending in a content-length mismatch. The
-live recovery path covers unencoded plain HTTP responses with `Accept-Ranges: bytes`
-and a strong ETag. HTTPS recovery remains open.
+live recovery path covers unencoded responses with `Accept-Ranges: bytes` and
+a strong ETag. The trusted HTTPS HTTP/1.1 witness passes both writer orders with
+unchanged and changed ETags. Recovery returns the verified chain and the live TLS
+details. The final disk hit preserves the chain and reports certificate transparency
+as `unknown`. The in-process HTTPS test exercises the same recovery path.
 
 ```sh
 MANGANESE_FROZEN_BROWSER="$BROWSER/chrome" \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session disk_cache_recovers_truncated_documents_in_both_transports
+python3 -B oracle/harness/http-cache-tls/truncated_witness.py "$BROWSER_ROOT" --candidate "$DOCUMENT_SERVICE"
+python3 -B oracle/harness/http-cache-tls/truncated_witness.py "$BROWSER_ROOT" --candidate "$DOCUMENT_SERVICE" --candidate-first
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test cdp_delivery a_truncated_https_document_resumes_with_a_verified_connection_after_restart
 ```
+
+Add `--changed` to either HTTPS command to replace the ETag and entity on the probe.
 
 The [abrupt browser death witness](../oracle/harness/http-cache-crash/README.md) tests
 two kill points on plain HTTP. Both Manganese transports and Hydrogen re-fetch after
@@ -867,9 +876,11 @@ unsupported result.
 
 The native Hydrogen fixture runs Web Crypto on a secure loopback origin and
 compares 15 observations with the Rust backend, including a rejected authentication
-tag. The Rust tests also use standard known-answer vectors. Blink and V8 bindings,
-additional algorithms and formats, origin isolation and the full qualification
-corpus remain open.
+tag. Another 19 observations exercise symmetric AES-GCM and HMAC JWK import and
+export, including algorithm mismatches, key operations, and extractability checks.
+The Rust API takes dictionary fields after Web IDL conversion. The Rust tests also
+use standard known-answer vectors. Blink and V8 bindings, additional algorithms
+and formats, origin isolation and the full qualification corpus remain open.
 
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \

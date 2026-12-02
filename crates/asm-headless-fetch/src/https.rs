@@ -1703,7 +1703,14 @@ async fn https_request_through(
             fetch.await
         };
         if outcome.is_ok() && cdp.has_auth_retry() { cdp_guard.disarm(); }
-        outcome.map(|response| match pending { Some(write) => write.finish(response, cdp.take_encoded_body(), cdp), None => response })
+        match (outcome, pending) {
+            (Ok(response), Some(write)) => Ok(write.finish(response, cdp.take_encoded_body(), cdp)),
+            (Err(error), Some(write)) => {
+                if let Some(body) = cdp.take_truncated_body() { write.store_truncated(body); }
+                Err(error)
+            }
+            (outcome, None) => outcome,
+        }
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
 }
@@ -1845,6 +1852,10 @@ impl HttpsExchange<'_, '_> {
                                 cdp.receive_chunk(&chunk, &mut body).await;
                             }
                             Some(Err(error)) => {
+                                if matches!(error, SendError::Net(http1::net_error::NetError::ContentLengthMismatch))
+                                    && !response.headers.has_header(b"content-encoding") {
+                                    cdp.preserve_truncated_body(response.headers.response_code(), body);
+                                }
                                 let error = body_error(error);
                                 cdp.loading_failed(&fetch_error_text(&error), false);
                                 return Err(error);
