@@ -357,6 +357,11 @@ impl EventPublisher {
         if let Some(handler) = self.0.upgrade() { handler.end_download(guid); }
     }
 
+    /// Cancels all outstanding downloads as part of the browser's orderly shutdown.
+    pub fn cancel_downloads_for_shutdown(&self) {
+        if let Some(handler) = self.0.upgrade() { handler.cancel_downloads_for_shutdown(); }
+    }
+
     /// Delivers download notifications to debugger sessions that requested them.
     pub fn publish_download(&self, event: &str) {
         if let Some(handler) = self.0.upgrade() { handler.publish_download(event); }

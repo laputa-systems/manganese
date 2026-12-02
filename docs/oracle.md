@@ -533,10 +533,13 @@ The `held_download_checkpoint_survives_sigkill_but_not_browser_close` assembly t
 runs the browser owner with each transport. The peer holds the HTTP/1 response after
 131,072 bytes. The test waits for the durable checkpoint, checks the file and
 checkpoint after SIGKILL, then reopens the database using the Rust owner. A separate
-`Browser.close` run removes the partial and checkpoint and exits successfully even
-though the origin is still waiting. The checkpoint producer covers unencoded
-downloads with a retained profile. Candidate manual Resume, canceled History rows
-and abrupt shutdown in the appliance container still need qualification.
+`Browser.close` run removes the partial and checkpoint and writes the canceled
+History row before exit, even though the origin is still waiting. It checks state
+2, interruption reason 41, the retained total and validators, zero received bytes,
+and the original URL chain. Hydrogen reopens the Rust-written row as Canceled with
+Retry enabled. The checkpoint producer covers unencoded downloads with a retained
+profile. Candidate manual Resume, the Retry action and abrupt shutdown in the
+appliance container still need qualification.
 
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,

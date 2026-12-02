@@ -9,6 +9,7 @@ use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, Download
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use percent_encoding::percent_decode;
 use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+use smol::channel::Sender;
 
 use crate::cdp::string;
 use crate::content_decoding::{self, Coding};
@@ -184,6 +185,7 @@ struct Transfer {
     receipt: Option<Receipt>,
     completed: bool,
     last_progress: Option<std::time::Instant>,
+    _lifetime: Sender<()>,
 }
 
 fn checkpoint_validators(validator: Option<&[u8]>, receipt: &Receipt) -> (String, String) {
@@ -221,7 +223,7 @@ impl Transfer {
 
     fn finish(mut self) -> io::Result<()> {
         if self.wire_length.is_some_and(|length| self.written != length) { return Err(io::ErrorKind::UnexpectedEof.into()); }
-        let Some(name) = self.destination.take() else {
+        let Some(name) = self.destination.clone() else {
             self.received = 0;
             return Ok(());
         };
@@ -266,8 +268,24 @@ impl Drop for Transfer {
             if self.cancellation.is_canceled() { self.received = 0; }
             self.cancellation.cancel();
             drop(self.staging.take());
+            if self.cancellation.was_canceled_on_shutdown() && let Err(error) = self.record_shutdown_cancellation() {
+                eprintln!("recording download canceled during shutdown: {error}");
+            }
             self.progress("canceled", None);
         }
+    }
+}
+
+impl Transfer {
+    fn record_shutdown_cancellation(&self) -> Result<(), profile_history::Error> {
+        let Some(receipt) = &self.receipt else { return Ok(()); };
+        let target_path = self.destination.as_ref().map_or_else(String::new, |name| format!("{DOWNLOAD_DIRECTORY}/{name}"));
+        let row = profile_history::ShutdownCanceledDownload {
+            guid: &self.guid, target_path: &target_path, urls: &receipt.urls, tab_url: &receipt.tab_url, mime: &receipt.mime,
+            etag: &receipt.etag, last_modified: &receipt.last_modified, total_bytes: i64::try_from(self.total).map_err(|_| profile_history::Error::InvalidDownload)?,
+            start_micros: receipt.start,
+        };
+        receipt.store.lock().expect("the download history is not poisoned").record_shutdown_cancellation(&row)
     }
 }
 
@@ -291,6 +309,7 @@ pub(crate) struct DownloadStream {
     checkpoint_guid: RefCell<Option<String>>,
     urls: RefCell<Vec<String>>,
     tab_url: String,
+    transfer_lifetime: Sender<()>,
 }
 
 impl std::fmt::Debug for DownloadStream {
@@ -301,9 +320,9 @@ impl std::fmt::Debug for DownloadStream {
 
 impl DownloadStream {
     pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>,
-        history: Option<Arc<Mutex<profile_history::HistoryStore>>>, checkpoints: Option<Rc<DownloadCheckpoints>>, tab_url: String) -> Self {
+        history: Option<Arc<Mutex<profile_history::HistoryStore>>>, checkpoints: Option<Rc<DownloadCheckpoints>>, tab_url: String, transfer_lifetime: Sender<()>) -> Self {
         Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default(), history, checkpoints,
-            checkpoint_guid: RefCell::default(), urls: RefCell::default(), tab_url }
+            checkpoint_guid: RefCell::default(), urls: RefCell::default(), tab_url, transfer_lifetime }
     }
 
     pub(crate) fn follow(&self, url: &str) {
@@ -333,7 +352,7 @@ impl DownloadStream {
             interruption: profile_history::DownloadInterruption::None,
         });
         let transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
-            staging: None, codings, receipt, completed: false, last_progress: None };
+            staging: None, codings, receipt, completed: false, last_progress: None, _lifetime: self.transfer_lifetime.clone() };
         transfer.progress("inProgress", None);
         if policy == DownloadBehavior::Deny {
             self.delivery.set(Delivery::Denied);
@@ -454,5 +473,8 @@ impl DownloadStream {
 }
 
 impl Drop for DownloadStream {
-    fn drop(&mut self) { self.end_checkpoint(); }
+    fn drop(&mut self) {
+        drop(self.transfer.get_mut().take());
+        self.end_checkpoint();
+    }
 }

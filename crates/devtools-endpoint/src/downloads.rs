@@ -6,23 +6,47 @@ use smol::channel::{Receiver, Sender};
 
 /// Coordinates cancellation from a debugger with publication by the download manager.
 pub struct DownloadCancellation {
-    committed: Mutex<bool>,
+    publication: Mutex<Publication>,
     sender: Sender<()>,
     receiver: Receiver<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Pending,
+    Published,
+    Canceled,
+    CanceledOnShutdown,
 }
 
 impl Default for DownloadCancellation {
     fn default() -> Self {
         let (sender, receiver) = smol::channel::bounded(1);
-        Self { committed: Mutex::new(false), sender, receiver }
+        Self { publication: Mutex::new(Publication::Pending), sender, receiver }
     }
 }
 
 impl DownloadCancellation {
     /// Stops pending network and file work unless the final rename already committed.
     pub fn cancel(&self) {
-        let committed = self.committed.lock().expect("download publication is not poisoned");
-        if !*committed { self.sender.close(); }
+        self.cancel_before_publication(Publication::Canceled);
+    }
+
+    pub(crate) fn cancel_for_shutdown(&self) {
+        self.cancel_before_publication(Publication::CanceledOnShutdown);
+    }
+
+    fn cancel_before_publication(&self, outcome: Publication) {
+        let mut publication = self.publication.lock().expect("download publication is not poisoned");
+        if *publication == Publication::Pending {
+            *publication = outcome;
+            self.sender.close();
+        }
+    }
+
+    /// Whether browser shutdown canceled the download before its final rename.
+    pub fn was_canceled_on_shutdown(&self) -> bool {
+        *self.publication.lock().expect("download publication is not poisoned") == Publication::CanceledOnShutdown
     }
 
     /// Wakes a pending network read when a debugger cancels this item.
@@ -33,10 +57,10 @@ impl DownloadCancellation {
 
     /// Atomically orders the final filesystem rename against debugger cancellation.
     pub fn publish(&self, rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-        let mut committed = self.committed.lock().expect("download publication is not poisoned");
+        let mut publication = self.publication.lock().expect("download publication is not poisoned");
         if self.is_canceled() { return Err(io::ErrorKind::Interrupted.into()); }
         rename()?;
-        *committed = true;
+        *publication = Publication::Published;
         Ok(())
     }
 }
@@ -55,6 +79,8 @@ pub(crate) struct DownloadItems {
 
 impl DownloadItems {
     pub(crate) fn restore(&mut self, guids: impl IntoIterator<Item = String>) { self.saved.extend(guids); }
+
+    pub(crate) fn active(&self) -> Vec<Arc<DownloadCancellation>> { self.active.values().cloned().collect() }
 
     pub(crate) fn start(&mut self, guid: &str, cancellation: Arc<DownloadCancellation>) {
         self.active.insert(guid.to_owned(), cancellation);

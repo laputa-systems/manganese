@@ -48,6 +48,7 @@ struct PageNetwork {
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
     download_checkpoints: Option<Rc<crate::download_checkpoints::DownloadCheckpoints>>,
+    transfer_lifetime: Sender<()>,
 }
 
 struct LocalTransport {
@@ -475,8 +476,9 @@ impl NavigationService {
                     (Transport::Process(process), Some(worker))
                 }
             };
+            let (transfer_lifetime, transfers_closed) = smol::channel::bounded(1);
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
-                downloads, history, download_checkpoints, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
+                downloads, history, download_checkpoints, transfer_lifetime, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default() });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
@@ -488,7 +490,7 @@ impl NavigationService {
                 executor.spawn(async move { writer.run(&network.https_upgrades).await })
             });
             let _ = ready.send(Ok(()));
-            smol::block_on(executor.run(async {
+            let stopped = smol::block_on(executor.run(async {
                 consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
                 storage_stop.close();
                 resource_worker.cancel().await;
@@ -501,7 +503,11 @@ impl NavigationService {
                 let process = match process_worker { Some(worker) => worker.await, None => Ok(()) };
                 let storage = storage_worker.await;
                 hsts.and(allowance).and(process).and(storage)
-            }))
+            }));
+            drop(network);
+            drop(executor);
+            let _ = transfers_closed.recv_blocking();
+            stopped
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
             let _ = worker.join();
@@ -727,7 +733,10 @@ async fn consume(
         let next = smol::future::or(stopping, smol::future::or(target_closed,
             smol::future::or(completed_task, async { Next::Command(receiver.recv().await) }))).await;
         let command = match next {
-            Next::Stopped | Next::Command(None) => return,
+            Next::Stopped | Next::Command(None) => {
+                network.publisher.cancel_downloads_for_shutdown();
+                return;
+            }
             Next::Completed => continue,
             Next::TargetClosed => {
                 completed.lock().expect("navigation completions are not poisoned")
@@ -778,7 +787,8 @@ async fn navigate(
     let mut cancellation = Box::pin(deadline.wait());
     let download_cancel = Arc::new(devtools_endpoint::endpoint::DownloadCancellation::default());
     let download = Rc::new(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
-        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), network.download_checkpoints.clone(), tab_url));
+        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), network.download_checkpoints.clone(), tab_url,
+        network.transfer_lifetime.clone()));
     let mut redirect_response = None;
     let mut hops = 0;
     let mut upgraded_urls = Vec::new();

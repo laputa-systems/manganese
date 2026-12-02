@@ -375,6 +375,11 @@ impl Handler {
         self.download_items.lock().expect("the download registry is not poisoned").finish(guid);
     }
 
+    pub(crate) fn cancel_downloads_for_shutdown(&self) {
+        let active = self.download_items.lock().expect("the download registry is not poisoned").active();
+        for cancellation in active { cancellation.cancel_for_shutdown(); }
+    }
+
     pub(crate) fn publish_download(&self, event: &str) {
         let recipients: Vec<_> = self.sessions.lock().expect("the session registry is not poisoned").iter()
             .filter_map(|(_, sink)| sink.upgrade()).collect();

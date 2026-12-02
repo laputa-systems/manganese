@@ -14,6 +14,7 @@ from time import monotonic, sleep
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 import peer
 from records import download_records
+from witness import history
 from witness_signals import run_interruptible
 
 
@@ -80,9 +81,28 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool) -> str:
                         'state': 0, 'interrupt_reason': 0}
             if latest(profile, guid) != expected or partial.read_bytes() != peer.BODY[:peer.PREFIX]:
                 raise ValueError(f'checkpoint after SIGKILL differs: {latest(profile, guid)}')
-        elif list(downloads.iterdir()):
-            raise ValueError('orderly shutdown left a partial download')
+            if history(profile)['downloads']:
+                raise ValueError('SIGKILL left a terminal History entry')
+        else:
+            if list(downloads.iterdir()):
+                raise ValueError('orderly shutdown left a partial download')
+            check_canceled_history(profile, guid)
     return guid
+
+
+def check_canceled_history(profile: Path, guid: str) -> None:
+    stored = history(profile)
+    expected = {'guid': guid, 'current_path': '', 'target_path': f'{peer.DOWNLOAD_PATH}/restart.bin',
+                'end_time': 0, 'received_bytes': 0, 'total_bytes': len(peer.BODY),
+                'state': 2, 'danger_type': 4, 'interrupt_reason': 41, 'tab_url': 'about:blank',
+                'etag': '"download-restart"', 'last_modified': 'Sat, 01 Nov 2025 00:00:00 GMT',
+                'mime_type': 'application/octet-stream', 'original_mime_type': 'application/octet-stream'}
+    rows = stored['downloads']
+    if len(rows) != 1 or rows[0]['start_time'] <= 0:
+        raise ValueError(f'orderly shutdown did not record one download: {stored}')
+    urls = [{'id': rows[0]['id'], 'chain_index': 0, 'url': 'http://forms.test/attachment'}]
+    if {key: rows[0][key] for key in expected} != expected or stored['downloads_url_chains'] != urls:
+        raise ValueError(f'shutdown History differs: {stored}')
 
 
 def wait_for_checkpoint(profile: Path, guid: str) -> None:
