@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+import gzip
 from pathlib import Path
 import os
 import subprocess
@@ -66,7 +67,7 @@ def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str,
         print('closed', flush=True)
 
 
-def check(client: Cdp, path: str, from_cache: bool, body: str) -> None:
+def check(client: Cdp, path: str, from_cache: bool, body: str, *, encoded_length: int | None = None) -> None:
     page = client.page()
     client.send('Network.enable', session=page, timeout=5)
     navigate = client.send('Page.navigate', {'url': f'http://forms.test/{path}'}, session=page, timeout=5)
@@ -82,13 +83,26 @@ def check(client: Cdp, path: str, from_cache: bool, body: str) -> None:
     expected = (loader, loader, 200, 'Fine', from_cache, {'body': body, 'base64Encoded': False})
     if actual != expected:
         raise ValueError(f'{path}: expected {expected}, got {actual}')
+    if encoded_length is not None:
+        response_headers = headers.get('headers')
+        if not isinstance(response_headers, dict):
+            raise ValueError(f'{path}: missing response headers')
+        normalized = {name.lower(): value for name, value in response_headers.items()}
+        actual_encoding = (normalized.get('content-encoding'), normalized.get('content-length'))
+        expected_encoding = ('gzip', str(encoded_length))
+        if actual_encoding != expected_encoding:
+            raise ValueError(f'{path}: expected encoding {expected_encoding}, got {actual_encoding}')
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
     parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
+    parser.add_argument('--all-frozen', action='store_true', help='use frozen Chromium for every session')
+    parser.add_argument('--gzip', action='store_true', help='serve gzip-encoded documents')
     args = parser.parse_args()
+    if args.all_frozen and args.frozen_browser is None:
+        parser.error('--all-frozen requires --frozen-browser')
     root = args.root.resolve(strict=True)
     profile, disk = root / 'profile', root / 'disk'
     fixture.LOG = root / 'relays.jsonl'
@@ -103,9 +117,13 @@ def main() -> None:
                 return
             requests.append(self.path)
             body = f'{self.path[1:]}-{len(requests)}'.encode('ascii')
+            if args.gzip:
+                body = gzip.compress(body, mtime=0)
             self.send_response(200, 'Fine')
             self.send_header('Cache-Control', 'max-age=3600')
             self.send_header('Content-Type', 'text/plain')
+            if args.gzip:
+                self.send_header('Content-Encoding', 'gzip')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Connection', 'close')
             self.end_headers()
@@ -125,16 +143,31 @@ def main() -> None:
             cleanup.callback(stop_server, server, worker)
         relay = f'127.0.0.1:{socks.server_address[1]}'
         print(relay, flush=True)
+        def check_request(client: Cdp, path: str, from_cache: bool, body: str, expected_requests: list[str]) -> None:
+            encoded = gzip.compress(body.encode('ascii'), mtime=0) if args.gzip else None
+            check(client, path, from_cache, body, encoded_length=len(encoded) if encoded is not None else None)
+            if requests != expected_requests:
+                raise ValueError(f'expected origin requests {expected_requests}, got {requests}')
+
+        def check_stored_encoding(body: bytes) -> None:
+            encoded = gzip.compress(body, mtime=0)
+            if not any(encoded in path.read_bytes() for path in disk.rglob('*') if path.is_file()):
+                raise ValueError(f'{body!r}: gzip response is missing from the disk cache')
+
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
-            check(client, 'first', False, 'first-1')
-        with browser_session(None, profile, disk, relay) as client:
-            check(client, 'first', True, 'first-1')
+            check_request(client, 'first', False, 'first-1', ['/first'])
+        if args.gzip:
+            check_stored_encoding(b'first-1')
+        with browser_session(args.frozen_browser if args.all_frozen else None, profile, disk, relay) as client:
+            check_request(client, 'first', True, 'first-1', ['/first'])
             page = client.page()
             client.send('Network.clearBrowserCache', session=page, timeout=5)
-            check(client, 'second', False, 'second-2')
+            check_request(client, 'second', False, 'second-2', ['/first', '/second'])
+        if args.gzip:
+            check_stored_encoding(b'second-2')
         with browser_session(args.frozen_browser, profile, disk, relay) as client:
-            check(client, 'second', True, 'second-2')
-            check(client, 'first', False, 'first-3')
+            check_request(client, 'second', True, 'second-2', ['/first', '/second'])
+            check_request(client, 'first', False, 'first-3', ['/first', '/second', '/first'])
         expected = ['/first', '/second', '/first']
         if requests != expected:
             raise ValueError(f'expected origin requests {expected}, got {requests}')
