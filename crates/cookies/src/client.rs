@@ -15,6 +15,33 @@ pub struct CookieJar {
     jar: Jar,
 }
 
+/// The schemeful SameSite context of a resource request and response.
+/// Same-site requires the request URL, site for cookies, initiator and considered
+/// redirect URLs to be same-site; otherwise use cross-site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceSameSite {
+    SameSite,
+    CrossSite,
+}
+
+/// Cookie context computed by the browser for a resource request and its response.
+/// The partition key identifies the top-level site and the cross-site ancestor bit.
+#[derive(Clone, Debug)]
+pub struct ResourceCookieContext {
+    pub same_site: ResourceSameSite,
+    pub partition: Option<PartitionKey>,
+}
+
+impl ResourceCookieContext {
+    fn options(&self, same_site_context: ContextType) -> CookieOptions {
+        let context = match self.same_site {
+            ResourceSameSite::SameSite => same_site_context,
+            ResourceSameSite::CrossSite => ContextType::CrossSite,
+        };
+        CookieOptions { exclude_httponly: false, return_excluded_cookies: false, update_access_time: false, context }
+    }
+}
+
 impl CookieJar {
     /// Opens the profile directory that holds `Cookies`, using the current wall clock.
     /// Returns `None` when the store cannot be created.
@@ -78,6 +105,22 @@ impl CookieJar {
         self.set(url, value, SourceType::Http, Some(key))
     }
 
+    /// Selects cookies for a resource request when credentials and cookie settings permit access.
+    /// An invalid URL produces an empty header.
+    pub fn resource_header(&mut self, url: &str, context: &ResourceCookieContext) -> String {
+        self.refresh_time();
+        self.header_with_options(url, &context.options(ContextType::SameSiteStrict), context.partition.as_ref())
+    }
+
+    /// Applies a resource response's Set-Cookie field when the caller permits cookie access.
+    /// Returns `None` if the URL or cookie cannot be parsed.
+    pub fn set_from_resource(&mut self, url: &str, value: &str, context: &ResourceCookieContext) -> Option<AccessResult> {
+        self.refresh_time();
+        let url = Url::parse(url).ok()?;
+        let cookie = create(&url, value, self.jar.now(), context.partition.clone(), SourceType::Http).cookie?;
+        Some(self.jar.set(cookie, &url, &context.options(ContextType::SameSiteLax)))
+    }
+
     fn refresh_time(&mut self) {
         let now = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros();
         self.jar.advance(now.saturating_sub(self.jar.now()));
@@ -99,15 +142,19 @@ impl CookieJar {
     }
 
     fn header(&mut self, url: &str, exclude_httponly: bool, partition: Option<&PartitionKey>) -> String {
-        let Ok(url) = Url::parse(url) else { return String::new() };
         let options = CookieOptions {
             exclude_httponly,
             return_excluded_cookies: false,
             update_access_time: false,
             context: ContextType::SameSiteStrict,
         };
+        self.header_with_options(url, &options, partition)
+    }
+
+    fn header_with_options(&mut self, url: &str, options: &CookieOptions, partition: Option<&PartitionKey>) -> String {
+        let Ok(url) = Url::parse(url) else { return String::new() };
         let collection = partition.map_or(PartitionCollection::Empty, |key| PartitionCollection::One(Some(key.clone())));
-        let (included, _) = self.jar.get(&url, &options, collection);
+        let (included, _) = self.jar.get(&url, options, collection);
         self.jar.line(&included)
     }
 }
@@ -118,5 +165,55 @@ fn first_party() -> CookieOptions {
         return_excluded_cookies: false,
         update_access_time: false,
         context: ContextType::SameSiteStrict,
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use profile_cookies::PartitionKey;
+
+    use super::{CookieJar, ResourceCookieContext, ResourceSameSite};
+
+    fn context(same_site: ResourceSameSite, site: &str, ancestor: bool) -> ResourceCookieContext {
+        ResourceCookieContext {
+            same_site,
+            partition: Some(PartitionKey { top_level_site: site.to_string(), has_cross_site_ancestor: ancestor }),
+        }
+    }
+
+    #[test]
+    fn resource_same_site_controls_http_only_reads_and_writes() {
+        let mut jar = CookieJar::in_memory();
+        let url = "https://cdn.example.test/resource";
+        let same = context(ResourceSameSite::SameSite, "https://example.test", false);
+        let cross = context(ResourceSameSite::CrossSite, "https://other.test", true);
+        for line in ["strict=1; Secure; HttpOnly; SameSite=Strict", "lax=1; Secure; HttpOnly; SameSite=Lax", "none=1; Secure; HttpOnly; SameSite=None"] {
+            assert!(jar.set_from_resource(url, line, &same).unwrap().status.is_include());
+        }
+        assert_eq!(jar.resource_header(url, &same), "strict=1; lax=1; none=1");
+        assert_eq!(jar.resource_header(url, &cross), "none=1");
+        for line in ["cross_strict=1; Secure; SameSite=Strict", "cross_lax=1; Secure; SameSite=Lax", "cross_default=1; Secure"] {
+            assert!(!jar.set_from_resource(url, line, &cross).unwrap().status.is_include());
+        }
+        assert!(jar.set_from_resource(url, "cross_none=1; Secure; HttpOnly; SameSite=None", &cross).unwrap().status.is_include());
+        assert_eq!(jar.resource_header(url, &cross), "none=1; cross_none=1");
+    }
+
+    #[test]
+    fn resource_partition_isolated_by_top_level_site_and_ancestor() {
+        let mut jar = CookieJar::in_memory();
+        let url = "https://cdn.example.test/";
+        let first = context(ResourceSameSite::CrossSite, "https://one.test", true);
+        let second = context(ResourceSameSite::CrossSite, "https://two.test", true);
+        let ancestor = context(ResourceSameSite::CrossSite, "https://one.test", false);
+        for (ctx, value) in [(&first, "one"), (&second, "two"), (&ancestor, "ancestor")] {
+            assert!(jar.set_from_resource(url, &format!("p={value}; Secure; HttpOnly; SameSite=None; Partitioned"), ctx).unwrap().status.is_include());
+        }
+        assert!(jar.set_from_resource(url, "shared=1; Secure; SameSite=None", &first).unwrap().status.is_include());
+        assert_eq!(jar.resource_header(url, &first), "p=one; shared=1");
+        assert_eq!(jar.resource_header(url, &second), "p=two; shared=1");
+        assert_eq!(jar.resource_header(url, &ancestor), "p=ancestor; shared=1");
+        let no_partition = ResourceCookieContext { same_site: ResourceSameSite::CrossSite, partition: None };
+        assert_eq!(jar.resource_header(url, &no_partition), "shared=1");
     }
 }
