@@ -75,6 +75,112 @@ fn fetch_pause_requires_the_owning_session_before_socks_egress() {
     }
 }
 
+#[test]
+fn basic_authentication_retries_without_consuming_the_challenge_body() {
+    const CHALLENGE: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: bAsIc realm=\"witness realm\"\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    for process in [false, true] {
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let (request_seen, _seen) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
+        let held_challenge = HttpsOrigin::new(OriginScript::StallBody {
+            partial: b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: bAsIc realm=\"witness realm\"\r\nSet-Cookie: auth-stage=one; Secure; Path=/\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".to_vec(),
+            request_seen, release: held, observed,
+        });
+        let respond = |response: &[u8]| HttpsOrigin::new(OriginScript::Respond { response: response.to_vec(), closing: Closing::CloseNotify });
+        let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![held_challenge, respond(PAGE), respond(CHALLENGE), respond(CHALLENGE)]));
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = if process {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.arg("--network-role").arg(relay.address().to_string());
+            NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
+        } else {
+            NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
+        };
+        let target = format!("/devtools/page/{}", launch::PAGE_ID);
+        let mut debugger = Client::open(service.endpoint().local_addr(), &target);
+        debugger.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(debugger.read_text(), r#"{"id":1,"result":{}}"#);
+        debugger.send_text(br#"{"id":2,"method":"Fetch.enable","params":{"handleAuthRequests":true}}"#);
+        assert_eq!(debugger.read_text(), r#"{"id":2,"result":{}}"#);
+        for (port, credentials, expected_status) in [
+            (443, serde_json_lenient::json!({"response":"ProvideCredentials","username":"user","password":"pass"}), 200),
+            (444, serde_json_lenient::json!({"response":"CancelAuth"}), 401),
+            (445, serde_json_lenient::json!({"response":"Default"}), 401),
+        ] {
+            let origin = if port == 443 { "https://verified.https.test".to_owned() } else { format!("https://verified.https.test:{port}") };
+            let url = format!("{origin}/protected");
+            let navigate = serde_json_lenient::json!({"id":3,"method":"Page.navigate","params":{"url":url}});
+            debugger.send_text(navigate.to_string().as_bytes());
+            let read = |debugger: &mut Client| serde_json_lenient::from_str::<serde_json_lenient::Value>(&debugger.read_text()).unwrap();
+            let network = read(&mut debugger);
+            assert_eq!(network["method"], "Network.requestWillBeSent");
+            let paused = read(&mut debugger);
+            assert_eq!(paused["method"], "Fetch.requestPaused");
+            assert_eq!(paused["params"]["networkId"], network["params"]["requestId"]);
+            let request_id = paused["params"]["requestId"].as_str().unwrap();
+            if expected_status == 200 {
+                let premature = serde_json_lenient::json!({"id":6,"method":"Fetch.continueWithAuth","params":{
+                    "requestId":request_id,"authChallengeResponse":{"response":"Default"},
+                }});
+                debugger.send_text(premature.to_string().as_bytes());
+                assert!(read(&mut debugger)["error"]["message"].as_str().unwrap().contains("Invalid InterceptionId"));
+            }
+            let resume = serde_json_lenient::json!({"id":4,"method":"Fetch.continueRequest","params":{"requestId":request_id}});
+            debugger.send_text(resume.to_string().as_bytes());
+            assert_eq!(read(&mut debugger)["id"], 4);
+            let challenge = read(&mut debugger);
+            assert_eq!(challenge["method"], "Fetch.authRequired");
+            assert_eq!(challenge["params"]["requestId"], request_id);
+            assert_eq!(challenge["params"]["frameId"], paused["params"]["frameId"]);
+            assert_eq!(challenge["params"]["request"], paused["params"]["request"]);
+            assert!(challenge["params"].get("networkId").is_none());
+            assert_eq!(challenge["params"]["authChallenge"], serde_json_lenient::json!({
+                "source":"Server","scheme":"basic","realm":"witness realm","origin":origin,
+            }));
+            assert!(!relay.observations().request.lock().unwrap().to_ascii_lowercase().contains("\r\nauthorization:"));
+            if expected_status == 200 {
+                debugger.send_text(resume.to_string().as_bytes());
+                assert!(read(&mut debugger)["error"]["message"].as_str().unwrap().contains("Invalid InterceptionId"));
+            }
+            let answer = serde_json_lenient::json!({"id":5,"method":"Fetch.continueWithAuth","params":{
+                "requestId":request_id,"authChallengeResponse":credentials,
+            }});
+            debugger.send_text(answer.to_string().as_bytes());
+            let mut completed = false;
+            let mut continued = false;
+            let mut responded = false;
+            let mut statuses = Vec::new();
+            while !(completed && continued && responded) {
+                let response = read(&mut debugger);
+                assert!(!response.to_string().contains("dXNlcjpwYXNz"));
+                if response["id"] == 3 { responded = response.get("result").is_some(); }
+                if response["id"] == 5 { continued = response.get("result").is_some(); }
+                match response["method"].as_str() {
+                    Some("Network.responseReceived") => statuses.push(response["params"]["response"]["status"].as_i64().unwrap()),
+                    Some("Network.loadingFinished") => completed = true,
+                    Some("Network.requestWillBeSent" | "Fetch.requestPaused" | "Fetch.authRequired") => panic!("the retry created another interception"),
+                    _ => {}
+                }
+            }
+            assert_eq!(statuses, [expected_status]);
+            assert_eq!(i64::from(completion(&service).outcome.unwrap().status), expected_status);
+            let request = relay.observations().request.lock().unwrap().clone();
+            assert_eq!(request.contains("\r\nAuthorization: Basic dXNlcjpwYXNz\r\n"), expected_status == 200);
+            if expected_status == 200 {
+                assert!(request.contains("\r\nCookie: auth-stage=one\r\n"));
+                release.send(()).unwrap();
+                assert!(smol::block_on(smol::future::or(async { closed.recv().await.is_ok() }, async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    false
+                })));
+            }
+        }
+        debugger.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();

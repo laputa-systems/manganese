@@ -1573,11 +1573,16 @@ enum HttpsRequest<'a> {
     Streamed(HttpsStreamedRequest<'a>),
 }
 
-pub(crate) struct CdpRequestGuard<'a>(pub(crate) &'a Cdp);
+pub(crate) struct CdpRequestGuard<'a>(Option<&'a Cdp>);
+
+impl<'a> CdpRequestGuard<'a> {
+    pub(crate) fn new(cdp: &'a Cdp) -> Self { Self(Some(cdp)) }
+    pub(crate) fn disarm(&mut self) { self.0.take(); }
+}
 
 impl Drop for CdpRequestGuard<'_> {
     fn drop(&mut self) {
-        self.0.cancel_if_pending();
+        if let Some(cdp) = self.0 { cdp.cancel_if_pending(); }
     }
 }
 
@@ -1659,12 +1664,13 @@ async fn https_request_through(
             tasks.borrow_mut().clear();
             retained.release();
         };
-        let _cdp_guard = CdpRequestGuard(cdp);
+        let mut cdp_guard = CdpRequestGuard::new(cdp);
         match &kind {
             HttpsRequest::Streamed(streamed) => cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url),
             _ => cdp.document_request(url, &info, &request).await,
         }
-        let pending = match crate::document_cache::lookup(cache.as_ref(), url, &mut info, &mut request, cdp).await {
+        let cache = cache.as_ref().filter(|_| !cdp.intercepts_authentication());
+        let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
@@ -1765,7 +1771,11 @@ async fn https_request_through(
                                 crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
                             }
                         }
-                        if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
+                        match cdp.http1_head_decision(&response.headers).await {
+                            crate::resource_fetch::HeadAction::Read => {}
+                            crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
+                            crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
+                        }
                         let mut body = Vec::new();
                         let mut transferred = 0;
                         loop {
@@ -1902,6 +1912,7 @@ async fn https_request_through(
             fetch.await
         };
         close_attempt();
+        if outcome.is_ok() && cdp.has_auth_retry() { cdp_guard.disarm(); }
         outcome.map(|response| match pending { Some(write) => write.finish(response, cdp), None => response })
     }).await;
     HttpsResponseFetch { outcome, negotiated: negotiated.get() }
@@ -1919,21 +1930,26 @@ async fn complete_h2_response(
     crate::netlog::h2_response(log, h2_session_id, response.status(), stream_id);
     let mime_type = crate::cdp::media_type(response.headers().get(http::header::CONTENT_TYPE).map(|value| value.as_bytes()).unwrap_or_default());
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
-    if let Some(gate) = head_gate {
-        let status = i32::from(response.status());
-        match gate(status, &headers).resolve().await {
-            crate::resource_fetch::HeadAction::Read => {}
-            crate::resource_fetch::HeadAction::Finish => {
-                crate::netlog::h2_session_close(log, h2_session_id);
-                return Ok(NetworkResponse::head_only(status, &headers));
-            }
-            crate::resource_fetch::HeadAction::Reject => {
-                crate::netlog::h2_session_close(log, h2_session_id);
-                return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed)));
-            }
+    let status = i32::from(response.status());
+    let action = match head_gate {
+        Some(gate) => gate(status, &headers).resolve().await,
+        None => crate::resource_fetch::HeadAction::Read,
+    };
+    let action = match action {
+        crate::resource_fetch::HeadAction::Read => cdp.response_head_decision(status, &mime_type, "h2", "", &headers).await,
+        action => action,
+    };
+    match action {
+        crate::resource_fetch::HeadAction::Read => {}
+        crate::resource_fetch::HeadAction::Finish => {
+            crate::netlog::h2_session_close(log, h2_session_id);
+            return Ok(NetworkResponse::head_only(status, &headers));
+        }
+        crate::resource_fetch::HeadAction::Reject => {
+            crate::netlog::h2_session_close(log, h2_session_id);
+            return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed)));
         }
     }
-    if cdp.response_received_head(i32::from(response.status()), &mime_type, "h2", false, "", &headers) { std::future::pending::<()>().await; }
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {
         match chunk {

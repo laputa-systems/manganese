@@ -1,13 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
-use devtools_endpoint::endpoint::{DocumentRequest, EventPublisher};
+use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentInterception, DocumentRequest, EventPublisher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
 
 use crate::content_decoding::BodyMode;
 use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
+use crate::resource_fetch::HeadAction;
 
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
@@ -102,17 +103,39 @@ pub struct Cdp {
     state: RefCell<State>,
     response_head: Option<smol::channel::Sender<ResponseHead>>,
     transport_head: Option<smol::channel::Sender<TransportHead>>,
+    transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
     transport_download: Option<TransportDownload>,
     transport_length: Cell<Option<usize>>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
     fetch_publisher: Option<EventPublisher>,
+    authentication: RefCell<Authentication>,
     navigation: Option<NavigationEvents>,
     redirect_response: RefCell<Option<String>>,
     redirect_followed: std::cell::Cell<bool>,
     verified_chain: RefCell<Option<Vec<Vec<u8>>>>,
     certificate_transparency: Cell<Option<tls_client::CtCompliance>>,
     tls_parameters: Cell<Option<(u16, u16)>>,
+}
+
+#[derive(Default)]
+enum Authentication {
+    #[default]
+    Unintercepted,
+    Intercepted(DocumentInterception),
+    Retry(net_policy::http_auth::BasicCredentials),
+    Retried,
+}
+
+impl std::fmt::Debug for Authentication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unintercepted => "Unintercepted",
+            Self::Intercepted(_) => "Intercepted",
+            Self::Retry(_) => "Retry",
+            Self::Retried => "Retried",
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -134,7 +157,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, download: None, response_head: None, transport_head: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -151,8 +174,9 @@ impl Cdp {
     }
 
     pub(crate) fn with_transport_download(transport_head: smol::channel::Sender<TransportHead>, transfer: DocumentTransfer,
-        outgoing: smol::channel::Sender<OutgoingChunk>) -> Self {
+        outgoing: smol::channel::Sender<OutgoingChunk>, transport_head_decision: Option<smol::channel::Receiver<HeadAction>>) -> Self {
         Self { transport_download: Some(TransportDownload { transfer, outgoing, active: Cell::default() }),
+            transport_head_decision,
             ..Self::with_transport_head(transport_head) }
     }
 
@@ -223,6 +247,7 @@ impl Cdp {
     pub(crate) fn connect_fetch(&mut self, publisher: EventPublisher) { self.fetch_publisher = Some(publisher); }
 
     pub(crate) async fn document_request(&self, url: &str, info: &http1::request::RequestInfo, request: &http1::client::PreparedRequest) {
+        if matches!(*self.authentication.borrow(), Authentication::Retried) { return; }
         let method = std::str::from_utf8(&info.method).expect("a navigation method is ASCII");
         let Some(navigation) = &self.navigation else {
             self.request_will_be_sent(method, url);
@@ -237,19 +262,62 @@ impl Cdp {
         let headers: Vec<_> = names.into_iter().filter_map(|name| request.header(name).map(|value| (name, value))).collect();
         let body = match &info.upload { http1::request::UploadBody::Bytes(bytes) => Some(bytes.as_slice()), _ => None };
         self.navigation_request_will_be_sent(method, url, &headers, body);
-        if let Some(publisher) = &self.fetch_publisher {
-            publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
-                loader: &navigation.loader_id, url, headers: &headers }).await;
+        if let Some(publisher) = &self.fetch_publisher
+            && let Some(interception) = publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
+                loader: &navigation.loader_id, url, headers: &headers }).await {
+            self.authentication.replace(Authentication::Intercepted(interception));
         }
     }
 
-    pub(crate) fn http1_response_received(&self, headers: &HttpResponseHeaders) -> bool {
+    pub(crate) fn intercepts_authentication(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Intercepted(_)) }
+
+    pub(crate) fn has_auth_retry(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Retry(_)) }
+
+    pub(crate) fn take_authorization(&self) -> Option<String> {
+        if !self.has_auth_retry() { return None; }
+        let Authentication::Retry(credentials) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
+        Some(credentials.authorization())
+    }
+
+    pub(crate) async fn authenticate_response(&self, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
+        if status != 401 || !self.intercepts_authentication() { return HeadAction::Read; }
+        let headers: Vec<_> = fields.iter().filter_map(|(name, value)| {
+            Some((std::str::from_utf8(name).ok()?, std::str::from_utf8(value).ok()?))
+        }).collect();
+        let Some(challenge) = net_policy::http_auth::basic_server_challenge(401, &headers) else { return HeadAction::Read; };
+        let Some(origin) = self.state.borrow().request.as_ref().and_then(|request| url::Url::parse(&request.url).ok())
+            .map(|url| url.origin().ascii_serialization()) else { return HeadAction::Read; };
+        let Authentication::Intercepted(interception) = self.authentication.take() else { unreachable!() };
+        if let AuthenticationResponse::Credentials { username, password } = interception.authenticate_basic(&origin, &challenge.realm).await
+            && let Some(credentials) = net_policy::http_auth::BasicCredentials::new(&username, &password) {
+            self.authentication.replace(Authentication::Retry(credentials));
+            return HeadAction::Finish;
+        }
+        HeadAction::Read
+    }
+
+    pub(crate) async fn await_transport_head_decision(&self) -> HeadAction {
+        match &self.transport_head_decision {
+            Some(answer) => answer.recv().await.unwrap_or(HeadAction::Reject),
+            None => HeadAction::Read,
+        }
+    }
+
+    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders) -> HeadAction {
         let mime_type = media_type(&headers.normalized_header(b"content-type").unwrap_or_default());
         let status_text = headers.status_line().splitn(3, |byte| *byte == b' ').nth(2).unwrap_or_default();
         let version = headers.version();
         let protocol = format!("http/{}.{}", version.major, version.minor);
-        self.response_received_head(headers.response_code(), &mime_type, &protocol, false,
-            &String::from_utf8_lossy(status_text), &headers.header_lines())
+        self.response_head_decision(headers.response_code(), &mime_type, &protocol,
+            &String::from_utf8_lossy(status_text), &headers.header_lines()).await
+    }
+
+    pub(crate) async fn response_head_decision(&self, status: i32, mime: &str, protocol: &str, reason: &str,
+        fields: &[(&[u8], &[u8])]) -> HeadAction {
+        let auth = self.authenticate_response(status, fields).await;
+        if matches!(auth, HeadAction::Finish) { return auth; }
+        if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }
+        self.await_transport_head_decision().await
     }
 
     pub(crate) fn navigation_request_will_be_sent(&self, method: &str, url: &str, headers: &[(&[u8], &[u8])], body: Option<&[u8]>) {

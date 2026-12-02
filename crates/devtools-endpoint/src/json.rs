@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[derive(Clone)]
 pub enum Json {
     Bool(bool),
     Str(String),

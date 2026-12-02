@@ -15,7 +15,7 @@ use smol::net::TcpStream;
 use smol::prelude::*;
 
 pub use crate::downloads::DownloadCancellation;
-pub use crate::fetch_interception::DocumentRequest;
+pub use crate::fetch_interception::{AuthenticationResponse, DocumentInterception, DocumentRequest};
 use crate::connection::Connection;
 use crate::connection::BrowserClose;
 use crate::handler::Config;
@@ -324,13 +324,13 @@ impl std::fmt::Debug for EventPublisher {
 impl EventPublisher {
     /// Waits for the first Fetch-enabled session on the target to continue this request.
     /// Disabling Fetch, detaching the session or closing the endpoint releases the pause.
-    pub async fn pause_document_request(&self, request: DocumentRequest<'_>) {
+    pub async fn pause_document_request(&self, request: DocumentRequest<'_>) -> Option<DocumentInterception> {
         let paused = self.0.upgrade().and_then(|handler| {
             handler.subscribers(&Session::Page(request.frame.to_owned())).iter().find_map(|sink| {
                 crate::fetch_interception::PausedRequest::begin(sink, &handler.fetch_id, &request)
             })
         });
-        if let Some(paused) = paused { paused.wait().await; }
+        paused?.wait().await
     }
 
     /// The download override in effect for new attachments.

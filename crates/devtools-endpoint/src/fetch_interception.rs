@@ -8,31 +8,44 @@ use crate::json::{Json, pretty};
 
 #[derive(Default)]
 pub(crate) struct FetchSession {
-    enabled: bool,
+    settings: Option<Arc<FetchSettings>>,
     pending: Option<PendingRequest>,
+}
+
+struct FetchSettings {
+    handle_auth: bool,
 }
 
 struct PendingRequest {
     id: String,
-    resume: Sender<()>,
+    phase: InterceptionPhase,
+}
+
+enum InterceptionPhase {
+    BeforeRequest(Sender<()>),
+    Authentication(Sender<AuthenticationResponse>),
 }
 
 impl FetchSession {
-    pub(crate) fn enable(&mut self) { self.enabled = true; }
+    pub(crate) fn enable(&mut self, handle_auth: bool) {
+        self.settings = Some(Arc::new(FetchSettings { handle_auth }));
+    }
 
     pub(crate) fn disable(&mut self) {
-        self.enabled = false;
+        self.settings.take();
         self.pending.take();
     }
 
     pub(crate) fn resume(&mut self, id: &str) -> bool {
-        let Some(request) = self.take(id) else { return false; };
-        request.resume.try_send(()).is_ok()
+        let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::BeforeRequest(_)));
+        let Some(PendingRequest { phase: InterceptionPhase::BeforeRequest(resume), .. }) = pending else { return false; };
+        resume.try_send(()).is_ok()
     }
 
-    fn take(&mut self, id: &str) -> Option<PendingRequest> {
-        if self.pending.as_ref().is_some_and(|pending| pending.id == id) { self.pending.take() }
-        else { None }
+    pub(crate) fn respond_to_auth(&mut self, id: &str, response: AuthenticationResponse) -> bool {
+        let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::Authentication(_)));
+        let Some(PendingRequest { phase: InterceptionPhase::Authentication(resume), .. }) = pending else { return false; };
+        resume.try_send(response).is_ok()
     }
 }
 
@@ -48,50 +61,112 @@ pub struct DocumentRequest<'a> {
     pub headers: &'a [(&'a [u8], &'a [u8])],
 }
 
+/// A debugger's answer to a server authentication challenge.
+pub enum AuthenticationResponse {
+    Default,
+    Cancel,
+    Credentials { username: String, password: String },
+}
+
+/// The debugger session authorized to answer this document request's challenge.
+pub struct DocumentInterception {
+    sink: Weak<SessionSink>,
+    settings: Weak<FetchSettings>,
+    id: String,
+    frame: String,
+    request: Json,
+}
+
 pub(crate) struct PausedRequest {
+    interception: DocumentInterception,
+    continuation: Receiver<()>,
+    _pending: PendingPause,
+}
+
+struct PendingPause {
     sink: Weak<SessionSink>,
     id: String,
-    continuation: Receiver<()>,
 }
 
 impl PausedRequest {
     pub(crate) fn begin(sink: &Arc<SessionSink>, identities: &AtomicU64, document: &DocumentRequest<'_>) -> Option<Self> {
-        let paused = {
+        let (id, settings, continuation) = {
             let mut state = sink.fetch.lock().expect("fetch session state is not poisoned");
-            if !state.enabled || state.pending.is_some() || !sink.is_active() { return None; }
+            if state.pending.is_some() || !sink.is_active() { return None; }
+            let settings = Arc::downgrade(state.settings.as_ref()?);
             let sequence = identities.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
             let id = format!("interception-job-{sequence}.0");
             let (resume, continuation) = smol::channel::bounded(1);
-            state.pending = Some(PendingRequest { id: id.clone(), resume });
-            Self { sink: Arc::downgrade(sink), id, continuation }
+            state.pending = Some(PendingRequest { id: id.clone(), phase: InterceptionPhase::BeforeRequest(resume) });
+            (id, settings, continuation)
         };
-        let network = sink.network.lock().expect("network state is not poisoned").is_some();
-        let event = paused.event(document, network);
-        sink.push(event.as_bytes()).then_some(paused)
-    }
-
-    fn event(&self, document: &DocumentRequest<'_>, network: bool) -> String {
         let headers = document.headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"cookie"))
             .map(|(name, value)| (String::from_utf8_lossy(name).into_owned(), Json::str(String::from_utf8_lossy(value))))
             .collect();
         let request = Json::dict([("url", Json::str(document.url)), ("method", Json::str("GET")),
             ("headers", Json::Dict(headers)), ("initialPriority", Json::str("VeryHigh")),
             ("referrerPolicy", Json::str("strict-origin-when-cross-origin"))]);
-        let mut params = [
-            ("requestId".to_owned(), Json::str(&self.id)), ("request".to_owned(), request),
-            ("frameId".to_owned(), Json::str(document.frame)), ("resourceType".to_owned(), Json::str("Document")),
-        ].into_iter().collect::<std::collections::BTreeMap<_, _>>();
-        if network { params.insert("networkId".into(), Json::str(document.loader)); }
-        pretty(&Json::dict([("method", Json::str("Fetch.requestPaused")), ("params", Json::Dict(params))]))
+        let interception = DocumentInterception { sink: Arc::downgrade(sink), settings, id: id.clone(), frame: document.frame.into(), request };
+        let paused = Self { interception, continuation, _pending: PendingPause { sink: Arc::downgrade(sink), id } };
+        let mut params = paused.interception.event_params();
+        if sink.network.lock().expect("network state is not poisoned").is_some() { params.insert("networkId".into(), Json::str(document.loader)); }
+        let event = event("Fetch.requestPaused", params);
+        paused._pending.publish(sink, &event).then_some(paused)
     }
 
-    pub(crate) async fn wait(self) { let _ = self.continuation.recv().await; }
+    pub(crate) async fn wait(self) -> Option<DocumentInterception> {
+        self.continuation.recv().await.ok()?;
+        if self.interception.settings.upgrade()?.handle_auth { Some(self.interception) } else { None }
+    }
 }
 
-impl Drop for PausedRequest {
+impl DocumentInterception {
+    /// Pauses at a Basic server challenge until the same debugger answers or releases it.
+    pub async fn authenticate_basic(&self, origin: &str, realm: &str) -> AuthenticationResponse {
+        let Some((continuation, _pending)) = self.authentication_pause(origin, realm) else { return AuthenticationResponse::Default; };
+        continuation.recv().await.unwrap_or(AuthenticationResponse::Default)
+    }
+
+    fn authentication_pause(&self, origin: &str, realm: &str) -> Option<(Receiver<AuthenticationResponse>, PendingPause)> {
+        let sink = self.sink.upgrade()?;
+        let (resume, continuation) = smol::channel::bounded(1);
+        {
+            let mut state = sink.fetch.lock().expect("fetch session state is not poisoned");
+            let settings = state.settings.as_ref()?;
+            if !Weak::ptr_eq(&self.settings, &Arc::downgrade(settings)) || state.pending.is_some() || !sink.is_active() { return None; }
+            state.pending = Some(PendingRequest { id: self.id.clone(), phase: InterceptionPhase::Authentication(resume) });
+        }
+        let pending = PendingPause { sink: self.sink.clone(), id: self.id.clone() };
+        let mut params = self.event_params();
+        params.insert("authChallenge".into(), Json::dict([("source", Json::str("Server")), ("origin", Json::str(origin)),
+            ("scheme", Json::str("basic")), ("realm", Json::str(realm))]));
+        if !pending.publish(&sink, &event("Fetch.authRequired", params)) { return None; }
+        Some((continuation, pending))
+    }
+
+    fn event_params(&self) -> std::collections::BTreeMap<String, Json> {
+        [
+            ("requestId".to_owned(), Json::str(&self.id)), ("request".to_owned(), self.request.clone()),
+            ("frameId".to_owned(), Json::str(&self.frame)), ("resourceType".to_owned(), Json::str("Document")),
+        ].into_iter().collect()
+    }
+}
+
+fn event(method: &str, params: std::collections::BTreeMap<String, Json>) -> String {
+    pretty(&Json::dict([("method", Json::str(method)), ("params", Json::Dict(params))]))
+}
+
+impl PendingPause {
+    fn publish(&self, sink: &SessionSink, event: &str) -> bool {
+        let state = sink.fetch.lock().expect("fetch session state is not poisoned");
+        state.pending.as_ref().is_some_and(|pending| pending.id == self.id) && sink.push(event.as_bytes())
+    }
+}
+
+impl Drop for PendingPause {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.upgrade() {
-            sink.fetch.lock().expect("fetch session state is not poisoned").take(&self.id);
+            sink.fetch.lock().expect("fetch session state is not poisoned").pending.take_if(|request| request.id == self.id);
         }
     }
 }

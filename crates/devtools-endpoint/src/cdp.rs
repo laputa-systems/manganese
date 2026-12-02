@@ -130,9 +130,10 @@ pub(crate) enum SessionControl {
 }
 
 pub(crate) enum FetchCommand {
-    Enable,
+    Enable { handle_auth: bool },
     Disable,
     Continue(String),
+    ContinueWithAuth { request: String, response: crate::endpoint::AuthenticationResponse },
 }
 
 pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i32, FetchCommand), Vec<u8>>> {
@@ -154,6 +155,10 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
             Field { name: "headers", kind: FieldKind::Array, optional: true },
             Field { name: "interceptResponse", kind: FieldKind::Bool, optional: true },
         ][..],
+        b"Fetch.continueWithAuth" => &[
+            Field { name: "requestId", kind: FieldKind::String, optional: false },
+            Field { name: "authChallengeResponse", kind: FieldKind::Object, optional: false },
+        ][..],
         _ => return None,
     };
     let values = match deserialize_params(command.params(), fields) {
@@ -161,14 +166,39 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
         Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
     };
     let result = match command.method() {
-        b"Fetch.enable" if values[0].is_none() && values[1] != Some(FieldValue::Bool(true)) => Ok(FetchCommand::Enable),
+        b"Fetch.enable" if values[0].is_none() => Ok(FetchCommand::Enable { handle_auth: values[1] == Some(FieldValue::Bool(true)) }),
         b"Fetch.disable" => Ok(FetchCommand::Disable),
         b"Fetch.continueRequest" if values[1..5].iter().all(Option::is_none) && values[5] != Some(FieldValue::Bool(true)) => {
             Ok(FetchCommand::Continue(string_field(&values, 0).expect("the request ID is required").to_owned()))
         }
+        b"Fetch.continueWithAuth" => {
+            let request = string_field(&values, 0).expect("the request ID is required").to_owned();
+            let Some(FieldValue::Object(ref auth)) = values[1] else { unreachable!("the response object is required"); };
+            auth_response(auth).map(|response| FetchCommand::ContinueWithAuth { request, response })
+                .map_err(|data| Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())
+        }
         _ => Err(Reply::error(Some(id), INVALID_PARAMS, "Unsupported request interception options").serialize()),
     };
     Some(result.map(|action| (id, action)))
+}
+
+fn auth_response(auth: &[u8]) -> Result<crate::endpoint::AuthenticationResponse, String> {
+    use crate::endpoint::AuthenticationResponse;
+    let fields = [
+        Field { name: "response", kind: FieldKind::String, optional: false },
+        Field { name: "username", kind: FieldKind::String, optional: true },
+        Field { name: "password", kind: FieldKind::String, optional: true },
+    ];
+    let values = deserialize_params(Some(auth), &fields)?;
+    match string_field(&values, 0) {
+        Some("Default") => Ok(AuthenticationResponse::Default),
+        Some("CancelAuth") => Ok(AuthenticationResponse::Cancel),
+        Some("ProvideCredentials") => match (string_field(&values, 1), string_field(&values, 2)) {
+            (Some(username), Some(password)) => Ok(AuthenticationResponse::Credentials { username: username.into(), password: password.into() }),
+            _ => Err("ProvideCredentials requires username and password".into()),
+        },
+        _ => Err("Unsupported AuthChallengeResponse response".into()),
+    }
 }
 
 pub(crate) fn unknown_interception(id: i32) -> Vec<u8> {

@@ -110,6 +110,7 @@ pub enum FieldKind {
     Bool,
     Int,
     Array,
+    Object,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +126,7 @@ pub enum FieldValue {
     Bool(bool),
     Int(i32),
     Array(Vec<u8>),
+    Object(Vec<u8>),
 }
 
 fn failure(path: &[&str], status: Status) -> String {
@@ -140,8 +142,7 @@ fn skip_value(tokenizer: &mut Tokenizer<'_>) {
     tokenizer.next();
 }
 
-/// Port of crdtp's DeserializerDescriptor for flat parameter objects, which are all the browser
-/// endpoint's commands take; sorted lookup and unknown-field skipping behave as they do there.
+/// Port of crdtp's DeserializerDescriptor. Unrecognized fields are skipped.
 /// The error is the `data` string of the -32602 reply.
 pub fn deserialize_params(params: Option<&[u8]>, fields: &[Field]) -> Result<Vec<Option<FieldValue>>, String> {
     let mut values: Vec<Option<FieldValue>> = vec![None; fields.len()];
@@ -187,6 +188,16 @@ pub fn deserialize_params(params: Option<&[u8]>, fields: &[Field]) -> Result<Vec
                         FieldValue::Array(bytes.to_vec())
                     }
                     (FieldKind::Array, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsArrayValueExpected))),
+                    (FieldKind::Object, Token::Envelope) => {
+                        let bytes = tokenizer.envelope();
+                        let mut object = Tokenizer::new(bytes);
+                        object.enter_envelope();
+                        if object.token() != Token::MapStart {
+                            return Err(failure(&[field.name], tokenizer.status(Error::CborMapStartExpected)));
+                        }
+                        FieldValue::Object(bytes.to_vec())
+                    }
+                    (FieldKind::Object, _) => return Err(failure(&[field.name], tokenizer.status(Error::CborMapStartExpected))),
                 };
                 values[index] = Some(value);
                 tokenizer.next();

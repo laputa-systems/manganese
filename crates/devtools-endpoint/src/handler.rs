@@ -666,12 +666,17 @@ impl Handler {
                 Ok((id, action)) => {
                     let mut fetch = sink.fetch.lock().expect("fetch session state is not poisoned");
                     match action {
-                        FetchCommand::Enable => fetch.enable(),
+                        FetchCommand::Enable { handle_auth } => fetch.enable(handle_auth),
                         FetchCommand::Disable => fetch.disable(),
                         FetchCommand::Continue(request) if !fetch.resume(&request) => {
                             return Some(Answer { reply: crate::cdp::unknown_interception(id), enabled_network: false });
                         }
-                        FetchCommand::Continue(_) => ()
+                        FetchCommand::Continue(_) => (),
+                        FetchCommand::ContinueWithAuth { request, response } => {
+                            if !fetch.respond_to_auth(&request, response) {
+                                return Some(Answer { reply: crate::cdp::unknown_interception(id), enabled_network: false });
+                            }
+                        }
                     }
                     crate::cdp::discovery_reply(id)
                 }

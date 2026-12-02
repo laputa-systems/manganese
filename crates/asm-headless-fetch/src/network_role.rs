@@ -45,12 +45,12 @@ pub(crate) enum ServerMessage {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum RequestParameters {
     Raw,
-    Document { fields: RequestFields, transfer: DocumentTransfer },
+    Document { fields: RequestFields, transfer: DocumentTransfer, intercept_head: bool },
     Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
 }
 
 impl RequestParameters {
-    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. }) }
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::Document { intercept_head: true, .. }) }
     pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. }) }
 }
 
@@ -614,7 +614,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         return Ok(ProcessResponse { encoded_length: response.body.len(), response });
     }
     let cdp = match &parameters {
-        RequestParameters::Document { transfer, .. } => Cdp::with_transport_download(observe, *transfer, body),
+        RequestParameters::Document { transfer, .. } => Cdp::with_transport_download(observe, *transfer, body, answer),
         _ => Cdp::with_transport_head(observe),
     };
     let response = match (parameters, url.starts_with("https://")) {

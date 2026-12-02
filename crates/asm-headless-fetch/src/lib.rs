@@ -716,6 +716,7 @@ struct DocumentHeaders {
     cache_load: CacheLoad,
     cookie_line: Vec<u8>,
     referrer: Option<String>,
+    authorization: Option<String>,
 }
 
 impl DocumentHeaders {
@@ -724,6 +725,9 @@ impl DocumentHeaders {
         request.cache_load = self.cache_load;
         request.cookie_line = std::mem::take(&mut self.cookie_line);
         request.referrer = self.referrer.take();
+        if let Some(authorization) = self.authorization.take() {
+            request.caller_headers.push((b"Authorization".to_vec(), authorization.into_bytes()));
+        }
     }
 }
 
@@ -808,7 +812,7 @@ pub async fn http_navigate_cancellable(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     deadline: Deadline, log: &NetLog, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
-    http_navigate(relay, counter, url, DocumentHeaders { download: None, cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new(), referrer: None }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
+    http_navigate(relay, counter, url, DocumentHeaders { download: None, cache: None, cache_load: CacheLoad::Normal, cookie_line: Vec::new(), referrer: None, authorization: None }, Some(deadline), log, cdp, content_decoding::BodyMode::Raw).await
 }
 
 async fn http_navigate(
@@ -842,8 +846,9 @@ async fn http_request_through(
         let tasks: Rc<RefCell<Vec<Task<()>>>> = Rc::new(RefCell::new(Vec::new()));
         let handles = tasks.clone();
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
-        let _guard = https::CdpRequestGuard(cdp);
+        let mut guard = https::CdpRequestGuard::new(cdp);
         cdp.document_request(url, &info, &request).await;
+        let cache = cache.filter(|_| !cdp.intercepts_authentication());
         let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
@@ -871,6 +876,7 @@ async fn http_request_through(
         }
         tasks.borrow_mut().clear();
         retained.release();
+        if result.is_ok() && cdp.has_auth_retry() { guard.disarm(); }
         result.map(|response| match pending { Some(write) => write.finish(response, cdp), None => response })
     }).await
 }
@@ -1095,7 +1101,11 @@ async fn fetch_prepared_events(
             resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),
         }
     }
-    if cdp.http1_response_received(&response.headers) { std::future::pending::<()>().await; }
+    match cdp.http1_head_decision(&response.headers).await {
+        resource_fetch::HeadAction::Read => {}
+        resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &response.headers.header_lines())),
+        resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),
+    }
     let mut body = Vec::new();
     let mut transferred = 0;
     let mut signalled = false;

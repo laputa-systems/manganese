@@ -719,14 +719,23 @@ pause. Disabling Fetch or detaching that session lets the request continue. The
 native test checks that SOCKS stays untouched until continuation and confirms
 the continued URL on the wire using both transports.
 
-The separate pinned Basic authentication witness under `oracle/harness/http-auth/`
-records a server challenge, credential retry, default and cancel actions, and a
-fresh challenge at a different origin. Live browser integration of the
-credential response remains open.
+With `handleAuthRequests` enabled, a Basic 401 pauses before the body is read.
+`Fetch.authRequired` reuses the interception ID and request metadata from the
+first pause. The same session can provide credentials for one retry to the
+challenged URL. Cancel and default deliver the original 401. The TLS fixture
+holds the 401 body open during the authorized retry and checks the exact
+Authorization field at the origin, the challenge cookie carried on the retry,
+and the absence of Authorization at another origin. Both transports pass.
+
+The pinned Hydrogen witness under `oracle/harness/http-auth/` verifies these
+Fetch decisions independently. Digest, preemptive credential reuse, additional
+retries and the full Network extra-info event sequence remain open.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery fetch_pause_requires_the_owning_session_before_socks_egress
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test cdp_delivery basic_authentication_retries_without_consuming_the_challenge_body
 ```
 
 ### Symmetric Web Crypto

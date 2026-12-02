@@ -64,13 +64,13 @@ impl ProcessDocuments {
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(NetworkHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
-        self.request_with_download(url, parameters, |response| observe(response.head), |_| async { Err(protocol("unexpected download data")) }).await
+        self.request_with_download(url, parameters, |response| std::future::ready(observe(response.head)), |_| async { Err(protocol("unexpected download data")) }).await
     }
 
-    pub(crate) async fn request_with_download<F>(&self, url: &str, parameters: RequestParameters,
-        mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>, mut consume: impl FnMut(Vec<u8>) -> F)
+    pub(crate) async fn request_with_download<H, B>(&self, url: &str, parameters: RequestParameters,
+        mut observe: impl FnMut(TransportHead) -> H, mut consume: impl FnMut(Vec<u8>) -> B)
         -> Result<ProcessResponse, RequestError>
-    where F: Future<Output = io::Result<()>> {
+    where H: Future<Output = io::Result<HeadAction>>, B: Future<Output = io::Result<()>> {
         let (send, notices) = smol::channel::bounded(2);
         let (result, completed) = smol::channel::bounded(1);
         self.requests.send(Request { url: url.into(), parameters, notices: send, result }).await.map_err(|_| service_closed())?;
@@ -80,13 +80,13 @@ impl ProcessDocuments {
                 Ok(Ok(notice)) => notice,
                 Ok(Err(_)) => return completed.recv().await.map_err(|_| service_closed())?,
                 Err(result) => {
-                    if let Ok(Notice::Head { response, .. }) = notices.try_recv() { observe(response)?; }
+                    if let Ok(Notice::Head { response, .. }) = notices.try_recv() { observe(response).await?; }
                     return result.map_err(|_| service_closed())?;
                 }
             };
             let control = match notice {
                 Notice::Head { response, decision_id } => {
-                    let action = observe(response)?;
+                    let action = observe(response).await?;
                     decision_id.map(|id| Control::Decide { id, action })
                 }
                 Notice::DownloadData { id, bytes } => {
