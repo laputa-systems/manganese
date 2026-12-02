@@ -20,9 +20,9 @@ from witness import history
 from witness_signals import run_interruptible
 
 
-def latest(profile: Path, guid: str) -> dict:
+def latest(profile: Path, guid: str, *, include_receipt: bool = False) -> dict:
     log = next((profile / 'Default/shared_proto_db').glob('*.log'))
-    return download_records(log, guid)[-1]
+    return download_records(log, guid, include_receipt=include_receipt)[-1]
 
 
 def observe(binary: str, mode: str, root: Path, abrupt: bool, *, durable: bool = True, validator: str = 'strong') -> str:
@@ -85,6 +85,11 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool, *, durable: bool =
                         'hash_hex': '', 'state': 0, 'interrupt_reason': 0}
             if latest(profile, guid) != expected or partial.read_bytes() != peer.BODY[:peer.PREFIX]:
                 raise ValueError(f'checkpoint after SIGKILL differs: {latest(profile, guid)}')
+            receipt = latest(profile, guid, include_receipt=True)['receipt']
+            if (receipt['start_time'] <= 0 or receipt['tab_url'] != 'about:blank'
+                    or receipt['mime_type'] != 'application/octet-stream'
+                    or receipt['original_mime_type'] != 'application/octet-stream'):
+                raise ValueError(f'checkpoint did not retain the original receipt: {receipt}')
             if history(profile)['downloads']:
                 raise ValueError('SIGKILL left a terminal History entry')
         else:
@@ -135,7 +140,14 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
     shutil.copytree(source / 'profile', profile, symlinks=True)
     shutil.copytree(source / 'downloads', downloads, symlinks=True)
     files.mkdir()
-    partial, = downloads.glob('*.crdownload')
+    partial = None
+    canceled = None
+    if case == 'clean':
+        if list(downloads.iterdir()):
+            raise ValueError('the orderly shutdown capture contains staging data')
+        canceled, = history(profile)['downloads']
+    else:
+        partial, = downloads.glob('*.crdownload')
     expected = peer.BODY
     if case == 'short':
         with partial.open('r+b') as file:
@@ -154,6 +166,7 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
     peer.FILES, peer.HOLD_PREFIX = files, False
     peer.VALIDATOR = 'weak' if case in ('weak', 'validator-mismatch') else 'strong'
     peer.RESTART_LOCATION = b'/asset' if case in ('redirect-range', 'redirect-full') else None
+    retry_guid = None
     with ExitStack() as cleanup:
         server = cleanup.enter_context(socketserver.ThreadingTCPServer(('127.0.0.1', 0), peer.Peer))
         server.daemon_threads = True
@@ -174,7 +187,9 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
                     process.stdin.write(guid + '\n')
                     process.stdin.flush()
                     result = witness_line(process)
-                    if case == 'symlink':
+                    if case == 'clean':
+                        retry_guid = retry_canceled_download(client, guid, result, files)
+                    elif case == 'symlink':
                         if not result.startswith('resume rejected: opening the partial download:'):
                             raise ValueError(f'the browser accepted a symlink as a staged download: {result}')
                     elif case in ('validator-mismatch', 'redirect-range'):
@@ -183,7 +198,7 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
                     elif result != 'resumed':
                         raise ValueError(f'browser did not complete {case} Resume: {result}')
                     client.send('Browser.getVersion')
-                    if any(str(event.get('method', '')).startswith('Browser.download') for event in client.events):
+                    if case != 'clean' and any(str(event.get('method', '')).startswith('Browser.download') for event in client.events):
                         raise ValueError('Resume issued unexpected DevTools download events')
                     client.send('Browser.close', timeout=10)
                     if process.wait(timeout=15) != 0:
@@ -196,6 +211,10 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
     log = files / 'requests.jsonl'
     requests = [json.loads(line).lower() for line in log.read_text().splitlines()] if log.exists() else []
     rows = history(profile)['downloads']
+    if case == 'clean':
+        assert canceled is not None and retry_guid is not None
+        verify_retry(downloads, canceled, retry_guid, requests, rows)
+        return
     if case == 'symlink':
         if requests or rows or outside.read_bytes() != peer.BODY[:peer.PREFIX] or not partial.is_symlink():
             raise ValueError('rejecting the symlink changed the file or issued a request')
@@ -229,12 +248,53 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         guid, 1, 13 if case == 'short' else 50, len(expected), len(expected), f'{peer.DOWNLOAD_PATH}/restart.bin', f'{peer.DOWNLOAD_PATH}/restart.bin'
     ):
         raise ValueError(f'completed Resume History differs: {rows}')
+    receipt = latest(source / 'profile', guid, include_receipt=True)['receipt']
+    if not receipt['start_time'] or {key: rows[0][key] for key in receipt} != receipt:
+        raise ValueError(f'Resume did not preserve the checkpoint receipt: {receipt}, {rows[0]}')
     urls = [item['url'] for item in history(profile)['downloads_url_chains']]
     expected_urls = ['http://forms.test/attachment']
     if case == 'redirect-full':
         expected_urls.append('http://forms.test/asset')
     if urls != expected_urls:
         raise ValueError(f'completed Resume URL chain differs: {urls}')
+
+
+def retry_canceled_download(client: peer.Cdp, old_guid: str, resume_result: str, fixture: Path) -> str:
+    if resume_result != 'resume rejected: there is no interrupted download with this GUID':
+        raise ValueError(f'orderly shutdown was treated as resumable: {resume_result}')
+    if (fixture / 'requests.jsonl').exists():
+        raise ValueError('the rejected Resume contacted the origin')
+    url = 'http://forms.test/attachment'
+    navigation = client.send('Page.navigate', {'url': url}, session=client.page())
+    if (navigation.get('errorText'), navigation.get('isDownload')) != ('net::ERR_ABORTED', True):
+        raise ValueError(f'new download navigation differs: {navigation}')
+    begin = client.wait_event('Browser.downloadWillBegin', timeout=15)
+    guid = begin['guid']
+    if not isinstance(guid, str) or guid == old_guid:
+        raise ValueError(f'new download reused the canceled GUID: {begin}')
+    while True:
+        event = client.wait_event('Browser.downloadProgress', timeout=15)
+        if event['guid'] != guid:
+            raise ValueError(f'new download progress has the wrong GUID: {event}')
+        if event['state'] != 'inProgress':
+            if (event['state'], event['receivedBytes']) != ('completed', len(peer.BODY)):
+                raise ValueError(f'new download did not complete: {event}')
+            return guid
+
+
+def verify_retry(downloads: Path, canceled: dict, guid: str, requests: list[str], rows: list[dict]) -> None:
+    if (len(requests) != 1 or not requests[0].startswith('get /attachment http/1.1\r\n')
+            or '\r\nrange:' in requests[0] or '\r\nif-range:' in requests[0]):
+        raise ValueError(f'new download did not use a full GET: {requests}')
+    published = downloads / 'restart.bin'
+    if list(downloads.iterdir()) != [published] or published.read_bytes() != peer.BODY:
+        raise ValueError('new download did not publish the exact file')
+    recorded = {row['guid']: row for row in rows}
+    if len(recorded) != 2 or recorded.get(canceled['guid']) != canceled or guid not in recorded:
+        raise ValueError(f'new download changed the canceled History record: {rows}')
+    complete = recorded[guid]
+    if (complete['state'], complete['received_bytes'], complete['total_bytes']) != (1, len(peer.BODY), len(peer.BODY)):
+        raise ValueError(f'new download History differs: {complete}')
 
 
 def witness_line(process: subprocess.Popen[str]) -> str:
@@ -257,6 +317,7 @@ def main() -> None:
         resume(binary, mode, source, root, identity['guid'], 'native')
         return
     clean = observe(binary, mode, root / 'clean', False)
+    resume(binary, mode, root / 'clean', root / 'retry-clean', clean, 'clean')
     abrupt = observe(binary, mode, root / 'abrupt', True)
     early = observe(binary, mode, root / 'early', True, durable=False)
     weak = observe(binary, mode, root / 'weak', True, validator='weak')

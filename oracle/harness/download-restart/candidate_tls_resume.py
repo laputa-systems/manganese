@@ -111,6 +111,9 @@ def run(binary: str, mode: str, source: Path, root: Path, *, trusted: bool) -> N
         guid, 1, 50, len(peer.BODY)
     ):
         raise ValueError(f'trusted TLS Resume History differs: {rows}')
+    receipt = checkpoint.latest(source / 'profile', guid, include_receipt=True)['receipt']
+    if not receipt['start_time'] or {key: rows[0][key] for key in receipt} != receipt:
+        raise ValueError(f'trusted TLS Resume did not preserve the checkpoint receipt: {receipt}, {rows[0]}')
 
 
 def main() -> None:

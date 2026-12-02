@@ -546,7 +546,17 @@ History row before exit, even though the origin is still waiting. It checks stat
 and the original URL chain. Hydrogen reopens the Rust-written row as Canceled with
 Retry enabled.
 
+Both candidate transports reopen the canceled profile, reject that GUID through
+`NavigationService::resume_download` and send no request. Starting a new
+download of the original URL produces a full GET, a new GUID, the exact file
+and a completed History row alongside the original canceled row. This uses the
+existing service navigation action. The renderer's Retry button remains an M6
+binding.
+
 The browser owner exposes `NavigationService::resume_download` for explicit Resume.
+The restarted browser copies the checkpoint's original start time, tab URL,
+MIME type and original MIME type into History. The witnesses compare these
+fields directly with the saved native record.
 Both transports preserve the original GUID and issue the expected requests for a
 durable strong validator, a zero offset, a weak validator and the three partial-file
 mutations. A range request stops at a redirect. A full request follows a same-origin

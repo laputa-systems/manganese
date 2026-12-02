@@ -41,7 +41,7 @@ def fields(data: bytes) -> dict[int, list]:
     return result
 
 
-def download_records(log: Path, guid: str) -> list[dict]:
+def download_records(log: Path, guid: str, *, include_receipt: bool = False) -> list[dict]:
     data = log.read_bytes()
     key = b'21_download,' + guid.encode('ascii')
     position = 0
@@ -79,11 +79,18 @@ def download_records(log: Path, guid: str) -> list[dict]:
                             raise ValueError('invalid serialized file path')
                         length = struct.unpack_from('<I', raw, 4)[0]
                         return raw[8:8 + length].decode('utf-8')
-                    result.append({'key': entry_key.decode('ascii'), 'guid': info[1][0].decode('ascii'),
-                                   'urls': [value.decode('utf-8') for value in progress.get(1, [])],
-                                   'etag': text(8), 'last_modified': text(9), 'total_bytes': get(10),
-                                   'current_path': path(13), 'target_path': path(14), 'received_bytes': get(15),
-                                   'hash_hex': get(19, b'').hex(), 'state': get(21), 'interrupt_reason': get(23)})
+                    record = {'key': entry_key.decode('ascii'), 'guid': info[1][0].decode('ascii'),
+                              'urls': [value.decode('utf-8') for value in progress.get(1, [])],
+                              'etag': text(8), 'last_modified': text(9), 'total_bytes': get(10),
+                              'current_path': path(13), 'target_path': path(14), 'received_bytes': get(15),
+                              'hash_hex': get(19, b'').hex(), 'state': get(21), 'interrupt_reason': get(23)}
+                    if include_receipt:
+                        start_ms = get(16, (1 << 64) - 1)
+                        if not isinstance(start_ms, int):
+                            raise ValueError('checkpoint start time is not a protobuf integer')
+                        record['receipt'] = {'start_time': 0 if start_ms == (1 << 64) - 1 else start_ms * 1000,
+                                             'tab_url': text(4), 'mime_type': text(11), 'original_mime_type': text(12)}
+                    result.append(record)
             elif operation != 0:
                 raise ValueError(f'unknown LevelDB operation {operation}')
         if cursor != len(batch):
