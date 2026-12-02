@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import socket
 import socketserver
 import ssl
 import struct
@@ -14,6 +15,53 @@ from cdp import Cdp
 HOST = 'verified.https.test'
 BODY = 'cached TLS document'
 EVIDENCE = Path('/fixture')
+
+
+def frame(kind: int, flags: int, stream: int, payload: bytes) -> bytes:
+    return len(payload).to_bytes(3, 'big') + bytes([kind, flags]) + struct.pack('>I', stream) + payload
+
+
+def h2_exchange(stream: ssl.SSLSocket) -> None:
+    def exact(length: int) -> bytes:
+        result = b''
+        while len(result) < length:
+            part = stream.recv(length - len(result))
+            if not part:
+                raise ConnectionError('HTTP/2 stream ended')
+            result += part
+        return result
+
+    if exact(24) != b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n':
+        raise ValueError('invalid HTTP/2 preface')
+    stream.sendall(frame(4, 0, 0, b''))
+    stream.settimeout(30)
+    served = False
+    while True:
+        try:
+            header = exact(9)
+        except (ConnectionError, socket.timeout):
+            if served:
+                return
+            raise
+        length = int.from_bytes(header[:3], 'big')
+        kind, flags = header[3:5]
+        stream_id = int.from_bytes(header[5:9], 'big') & 0x7fffffff
+        payload = exact(length)
+        if kind == 4 and not flags & 1:
+            stream.sendall(frame(4, 1, 0, b''))
+        if kind == 1:
+            if stream_id == 0 or flags & 5 != 5:
+                raise ValueError('unexpected HTTP/2 request headers')
+            with (EVIDENCE / 'requests.jsonl').open('a') as log:
+                log.write(json.dumps({'stream': stream_id, 'hpack': payload.hex()}) + '\n')
+            if served:
+                raise ValueError('unexpected second HTTP/2 request')
+            data = BODY.encode('ascii')
+            block = (b'\x88\x00\x0ccontent-type\x0atext/plain'
+                     b'\x00\x0dcache-control\x0cmax-age=3600'
+                     + b'\x00\x0econtent-length' + bytes([len(str(len(data)))]) + str(len(data)).encode('ascii'))
+            stream.sendall(frame(1, 4, stream_id, block) + frame(0, 1, stream_id, data))
+            served = True
 
 
 class Peer(socketserver.BaseRequestHandler):
@@ -47,6 +95,9 @@ class Peer(socketserver.BaseRequestHandler):
         if not isinstance(server, Server):
             raise TypeError('the TLS peer requires a server with a certificate context')
         with server.context.wrap_socket(self.request, server_side=True) as stream:
+            if stream.selected_alpn_protocol() == 'h2':
+                h2_exchange(stream)
+                return
             request = b''
             while b'\r\n\r\n' not in request:
                 part = stream.recv(4096)
@@ -68,10 +119,10 @@ class Server(socketserver.ThreadingTCPServer):
     context: ssl.SSLContext
 
 
-def serve() -> None:
+def serve(*, http2: bool = False) -> None:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain('/fixture/chain.pem', '/fixture/key.pem')
-    context.set_alpn_protocols(['http/1.1'])
+    context.set_alpn_protocols(['h2'] if http2 else ['http/1.1'])
     with Server(('127.0.0.1', 1080), Peer) as server:
         server.context = context
         (EVIDENCE / 'ready').write_text('ready')
@@ -90,7 +141,7 @@ def observe(*, block_favicon: bool = True) -> None:
         finished = client.wait_event('Network.loadingFinished', session=page)
         loader = navigation['loaderId']
         if response['requestId'] != loader or finished['requestId'] != loader:
-            raise ValueError('navigation and response request IDs differ')
+            raise ValueError(f'navigation and response request IDs differ: {navigation}, {response.get("requestId")}, {finished.get("requestId")}')
         body = client.send('Network.getResponseBody', {'requestId': loader}, session=page)
         certificates = client.send('Network.getCertificate', {'origin': f'https://{HOST}'}, session=page)
         print(json.dumps({'response': response['response'], 'body': body, 'certificates': certificates}), flush=True)
@@ -113,4 +164,4 @@ def candidate() -> None:
 
 
 if __name__ == '__main__':
-    {'serve': serve, 'observe': observe, 'candidate': candidate}[sys.argv[1]]()
+    {'serve': serve, 'serve-h2': lambda: serve(http2=True), 'observe': observe, 'candidate': candidate}[sys.argv[1]]()
