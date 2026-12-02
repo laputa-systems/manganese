@@ -740,6 +740,11 @@ impl Cached {
 
     pub fn headers(&self) -> &HttpResponseHeaders { &self.headers }
 
+    pub(crate) fn chromium_parts(&self) -> Option<(&HttpResponseHeaders, i64, i64)> {
+        if self.vary.is_some() || self.headers.response_code() != 200 { return None; }
+        Some((&self.headers, self.request_time, self.response_time))
+    }
+
     pub fn metadata_length(&self) -> usize { serialize(self).len() }
 }
 
