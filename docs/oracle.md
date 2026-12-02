@@ -1324,8 +1324,18 @@ existing trust anchor and AuthSchemes. The standard launcher supplies its headle
 persona. Trust verification and SOCKS egress still use the launch configuration.
 The browser continues to own profile storage, cookies and cache. The worker rejects
 unsupported context options, including profile paths and additional interface
-handles. Multiple contexts, context updates, the loader factory and its native
-request and response traffic remain open.
+handles. The launcher creates one trusted browser URLLoaderFactory on the context
+and sends Clone on that factory. The original and cloned receivers answer
+QueryVersion with independent parcel sequences and share the same factory and
+opaque site. The worker accepts the automatic-isolation browser configuration.
+It rejects other process types and settings, including disabled web security.
+The candidate omits the optional network observer and network restrictions ID.
+The wire comparison uses an inline browser-owned factory in the frozen Digest
+capture. The managed document's own factory transfer uses shared memory.
+
+Document requests and responses still use the assembly transport. Native
+CreateLoaderAndStart, client callbacks, multiple contexts and context updates
+remain open.
 
 Run the focused test with the adapted worker standard library on Linux x86-64.
 It navigates through CDP with a custom user agent, checks the HTTP/1 request at

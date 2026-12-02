@@ -1,4 +1,5 @@
 pub(super) mod context;
+pub(super) mod factory;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -273,6 +274,7 @@ pub(super) struct NetworkBinding {
     service: Option<Route>,
     params: Option<Parameters>,
     context: Option<Route>,
+    factory: Option<factory::BrowserFactory>,
     manager: Option<Route>,
     listener: Option<u32>,
     auth_initialized: bool,
@@ -312,6 +314,7 @@ impl NetworkBinding {
     pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
             || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
+            || self.factory.iter().flat_map(|factory| &factory.receivers).any(|route| route.matches(sublink))
             || self.service.iter().chain(&self.context).chain(&self.manager).any(|route| route.matches(sublink))
     }
 
@@ -350,10 +353,34 @@ impl NetworkBinding {
         }
         if let Some(context) = &mut self.context && context.matches(parcel.sublink) {
             context.check(parcel)?;
-            if !routers.is_empty() { return Err(protocol("unexpected NetworkContext handles")); }
-            let reply = context.version_reply(bytes)?;
+            let reply = match routers {
+                [] => Some(context.version_reply(bytes)?),
+                [receiver] if self.factory.is_none() => {
+                    self.factory = Some(factory::BrowserFactory::bind(bytes, Route::adopt(link, receiver)?)?);
+                    None
+                }
+                _ => return Err(protocol("unsupported document factory bind")),
+            };
             context.delivered()?;
-            return Ok(Some(reply));
+            return Ok(reply);
+        }
+        if let Some(factory) = &mut self.factory
+            && let Some(route) = factory.receivers.iter_mut().find(|route| route.matches(parcel.sublink)) {
+            route.check(parcel)?;
+            match routers {
+                [] => {
+                    let reply = route.version_reply(bytes)?;
+                    route.delivered()?;
+                    return Ok(Some(reply));
+                }
+                [receiver] if factory::clones(bytes) => {
+                    let clone = Route::adopt(link, receiver)?;
+                    route.delivered()?;
+                    factory.receivers.push(clone);
+                    return Ok(None);
+                }
+                _ => return Err(protocol("unsupported document factory method")),
+            }
         }
         let route = self.service.as_mut().ok_or_else(|| protocol("missing network service"))?;
         route.check(parcel)?;

@@ -73,6 +73,8 @@ impl Socket {
         let observer = link.allocate_sublinks(2)?;
         let resolver = link.allocate_sublinks(2)?;
         let context = link.allocate_sublinks(2)?;
+        let factory = link.allocate_sublinks(2)?;
+        let clone = link.allocate_sublinks(2)?;
         let interface = b"network.mojom.NetworkService";
         let mut bind = notification(BIND_SERVICE, (104 + interface.len()).next_multiple_of(8));
         for (at, value) in [(56, 16), (64, 8), (72, 24), (80, 16), (96, (interface.len() as u64) << 32 | (8 + interface.len()) as u64)] {
@@ -99,9 +101,15 @@ impl Socket {
         self.transfer_receivers(service, 4, &mut node, &create_context, &[context]).await?;
         self.write_parcel(context, 0, &mut node, &query).await?;
 
+        let parameters = super::native_service::factory::create_message()?;
+        self.transfer_receivers(context, 1, &mut node, &parameters, &[factory]).await?;
+        self.transfer_receivers(factory, 0, &mut node, &super::native_service::factory::clone_message(), &[clone]).await?;
+        self.write_parcel(clone, 0, &mut node, &query).await?;
+        self.write_parcel(factory, 1, &mut node, &query).await?;
+
         let mut reader = crate::socket_io::ParcelReader(&self.stream);
         let mut received = 0;
-        for route in [service, context] {
+        for route in [service, context, clone, factory] {
             let mut header = [0; HEADER_BYTES];
             reader.read_exact(&mut header).await?;
             let reply = InlineParcel::decode(&header)?;

@@ -9,11 +9,14 @@ import network_invitation as wire
 from network_mojo_flow import method_names, unique
 
 
-def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tuple[int, int]], set[tuple[int, int]], int, int]:
+def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tuple[int, int]], set[tuple[int, int]], set[tuple[int, int]], int, int]:
     browser = unique([e['pid'] for e in events if e['name'] == 'process_name' and
                       e['args']['name'] == 'Browser'], 'browser process')
     contexts_sent = method_names(events, 'NetworkService', 'CreateNetworkContext', browser, network)
-    method_names(events, 'NetworkContext', 'CreateURLLoaderFactory', browser, network)
+    factories_sent = method_names(events, 'NetworkContext', 'CreateURLLoaderFactory', browser, network)
+    clones = method_names(events, 'URLLoaderFactory', 'Clone', browser, network)
+    if {method for method, _ in clones} != {0x73a2c0de}:
+        raise ValueError('unexpected frozen URLLoaderFactory.Clone ordinal')
     received = [e for e in events if e['pid'] == network]
     slices = [e for e in received if e['ph'] == 'X']
     flows = [e for e in received if e['cat'] == 'loading' and e['ph'] in ('s', 'f')]
@@ -64,10 +67,10 @@ def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tup
     for context in contexts:
         dispatch(context, 'NetworkService', 'CreateNetworkContext')
     requests_sent = method_names(events, 'URLLoaderFactory', 'CreateLoaderAndStart', browser, network, request)
-    return contexts_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes'], request['tid']
+    return contexts_sent, factories_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes'], request['tid']
 
 
-def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> tuple[bytes, bytes]:
+def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_ids: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> tuple[bytes, bytes, bytes]:
     def target(payload: bytes) -> bytes:
         def dereference(at: int) -> int:
             return at + struct.unpack_from('<Q', payload, at)[0]
@@ -85,6 +88,7 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
     transfers: dict[int, bytes] = {}
     context_routes: dict[int, bytes] = {}
     factories = []
+    browser_factory = None
     for frame in frames:
         route, = struct.unpack_from('<Q', frame, 48)
         data, _, routers = struct.unpack_from('<III', frame, 88)
@@ -93,6 +97,9 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
             length, = struct.unpack_from('<I', frame, data + 20)
             payload = frame[data + 24:data + 24 + length]
         identity = struct.unpack_from('<I4xI', payload, 12) if len(payload) >= 56 else None
+        if (identity in factory_ids and len(payload) == 528 and browser_factory is None
+                and struct.unpack_from('<II', payload, 88) == (16, 0)):
+            browser_factory = payload
         if identity in requests and len(payload) == size and target(payload) == url.encode():
             clone = transfers.get(route)
             factory = None if clone is None else transfers.get(struct.unpack_from('<Q', clone, 48)[0])
@@ -112,7 +119,10 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests
             if struct.unpack_from('<III', payload, 56) != (24, 0, 0):
                 raise ValueError('unexpected NetworkContext receiver index')
             context_routes[central] = payload
-    return unique(factories, 'factory for the inline managed document request')
+    if browser_factory is None:
+        raise ValueError('missing inline browser-owned factory parameters')
+    factory, context = unique(factories, 'factory for the inline managed document request')
+    return factory, context, browser_factory
 
 
 def check_context_headers(context: bytes, trace: Path, path: str) -> None:
