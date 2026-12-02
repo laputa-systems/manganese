@@ -50,8 +50,19 @@ fn verify_signature(input: &SignatureVerificationInput<'_>, version: Version) ->
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct HandshakeVerifier;
+#[derive(Debug, Default)]
+pub(crate) struct HandshakeVerifier {
+    pub(crate) signature: std::sync::OnceLock<u16>,
+}
+
+impl HandshakeVerifier {
+    fn verify(&self, input: &SignatureVerificationInput<'_>, version: Version) -> Result<HandshakeSignatureValid, Error> {
+        let valid = verify_signature(input, version)?;
+        self.signature.set(u16::from(input.signature.scheme))
+            .map_err(|_| Error::General("duplicate server handshake signature".into()))?;
+        Ok(valid)
+    }
+}
 
 impl ServerVerifier for HandshakeVerifier {
     fn verify_identity<'a>(&self, _identity: &ServerIdentity<'a, '_>) -> Result<VerifiedIdentity<'a>, Error> {
@@ -59,11 +70,11 @@ impl ServerVerifier for HandshakeVerifier {
     }
 
     fn verify_tls12_signature(&self, input: &SignatureVerificationInput<'_>) -> Result<HandshakeSignatureValid, Error> {
-        verify_signature(input, Version::Tls12)
+        self.verify(input, Version::Tls12)
     }
 
     fn verify_tls13_signature(&self, input: &SignatureVerificationInput<'_>) -> Result<HandshakeSignatureValid, Error> {
-        verify_signature(input, Version::Tls13)
+        self.verify(input, Version::Tls13)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

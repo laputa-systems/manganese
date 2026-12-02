@@ -1408,8 +1408,8 @@ header and compare a 2.2 MB body that wraps the 2 MiB ring. The network-role
 ABI diagnostic below also accepts the native transfer and held-load shutdown.
 Trace `cloned_document_factory_delivers_filtered_http_head_and_a_body_larger_than_the_pipe`
 and `cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_load`.
-Native TLS
-metadata, encoded bodies and redirect callbacks remain open. Those response
+Encoded bodies, redirect callbacks and serialization of individual signed
+certificate timestamps remain open. Those response
 heads return ERR_NOT_IMPLEMENTED. Detailed transport timing, sniffing and
 parsed policy headers remain outside this comparison. Ordinary launcher
 navigation still uses the assembly protocol.
@@ -1430,8 +1430,24 @@ candidate's native TLS response. The browser-side
 `DocumentResponseMetadata::decode` reads ALPN and the optional SSLInfo,
 including both certificate paths, the verified public key hashes, the
 connection and signature parameters, handshake type and CT policy result.
-Its musl regression reads the H2 payload captured by this probe. The native
-child still needs to produce SSLInfo from its own connections.
+The musl regression also compares the entire serialized SSLInfo with the
+frozen H2 parcel. The execed child builds SSLInfo from the verifier's path and
+public key hashes, the authenticated peer identity, and the handshake on that
+connection. It reports a certificate failure before sending a response head.
+
+For the paired comparison, build `network-role-witness` with
+`cargo build --locked -p asm-headless-fetch --target x86_64-unknown-linux-musl --bin network-role-witness`
+in the adapted build environment. Pass
+`--network-witness "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/network-role-witness"`
+to both probe invocations. The candidate receives the same trust root and
+repeats the document GET through its execed child against the same origin
+configuration. The comparison checks the full body, serialized headers, head
+byte count, ALPN, both certificate paths, public key hashes, handshake type,
+TLS version and suite, key exchange group, signature algorithm and CT result.
+The execed musl test also exercises TLS 1.2. Trace
+`cloned_document_factory_streams_verified_https_with_the_negotiated_session`
+for the native network ABI comparison. TLS resumption on the native document
+client remains unqualified.
 
 The captured start transfers nine endpoints. The loader and client start at
 outgoing sequence zero. The other seven resume at one. The services router

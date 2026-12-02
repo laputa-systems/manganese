@@ -72,7 +72,7 @@ fn profile() -> ClientHelloProfile {
 pub(crate) fn client_config() -> ClientConfig {
     let mut config = ClientConfig::builder(Arc::new(provider()))
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(HandshakeVerifier))
+        .with_custom_certificate_verifier(Arc::new(HandshakeVerifier::default()))
         .with_no_client_auth()
         .expect("the browser profile is a valid client configuration");
     config.resumption = Resumption::default();

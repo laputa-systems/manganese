@@ -163,6 +163,61 @@ fn cloned_document_factory_delivers_filtered_http_head_and_a_body_larger_than_th
 }
 
 #[test]
+fn cloned_document_factory_streams_verified_https_with_the_negotiated_session() {
+    use asm_headless_fetch::network_role::DocumentHandshake;
+    use asm_headless_fetch::test_support::Versions;
+
+    let mut h1 = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none".to_vec(), closing: Closing::CloseNotify,
+    });
+    h1.versions = Versions::Tls12Only;
+    h1.forced_suite = Some(0xc02b);
+    let mut h2 = HttpsOrigin::new(OriginScript::H2Respond { body: b"two".to_vec(), closing: Closing::CloseNotify });
+    h2.alpn = vec![b"h2".to_vec()];
+    h2.forced_suite = Some(0x1301);
+    let leaf = include_bytes!("../data/leaf.der").as_slice();
+    for (origin, alpn, status_line, connection, expected) in [
+        (h1, "http/1.1", b"HTTP/1.1 200 OK".as_slice(), 0x50c02b, b"one"),
+        (h2, "h2", b"HTTP/1.1 200".as_slice(), 0x601301, b"two"),
+    ] {
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let worker = spawn(relay.address());
+        let (_, body) = smol::block_on(async {
+            worker.start_native_document(-12, "https://verified.https.test/page").await.unwrap().receive(|head| {
+                assert_eq!(head.headers.status_line(), status_line);
+                assert_eq!(head.alpn_negotiated_protocol.as_deref(), Some(alpn));
+                let tls = head.tls.as_ref().unwrap();
+                assert_eq!(tls.peer_chain.as_ref().unwrap().as_slice(), [leaf]);
+                assert_eq!(tls.verified_chain.as_ref().unwrap().as_slice(), [leaf, ROOT]);
+                let hashes: Vec<String> = tls.public_key_hashes.iter().map(|hash| hash.iter().map(|b| format!("{b:02x}")).collect()).collect();
+                assert_eq!(hashes, ["fdea8fde58e873e6644d28d061936685eb166fcaa983c724f26cd09e971fddd2",
+                    "a2587b16d3b502481c3d073cb18c52a98c724688a4929bec85784a84ae1cd7b0"]);
+                assert_eq!((tls.cert_status, tls.connection_status, tls.peer_signature_algorithm), (0, connection, 0x0403));
+                assert_ne!(tls.key_exchange_group, 0);
+                assert_eq!(tls.handshake, DocumentHandshake::Full);
+            }).await
+        }).unwrap();
+        assert_eq!(body, expected);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn cloned_document_factory_delivers_a_certificate_failure_before_any_response() {
+    use asm_headless_fetch::test_support::Presented;
+
+    let mut origin = HttpsOrigin::new(OriginScript::Respond { response: Vec::new(), closing: Closing::CloseNotify });
+    origin.presented = Presented::Untrusted;
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let worker = spawn(relay.address());
+    let error = smol::block_on(async {
+        worker.start_native_document(-13, "https://verified.https.test/page").await.unwrap().failure().await
+    }).unwrap();
+    assert_eq!(error, -202);
+    relay.stop_and_join();
+}
+
+#[test]
 fn cloned_document_factory_rejects_an_unhandled_encoding_before_body_release() {
     let mut relay = spawn_relay(RelayMode::Replay {
         response: b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 100\r\n\r\n".to_vec(),

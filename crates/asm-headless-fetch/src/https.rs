@@ -288,6 +288,7 @@ enum Dialed<H2 = HttpsStream> {
 }
 
 struct SessionSecurity {
+    native: Option<Rc<tls_client::SessionInfo>>,
     chain: Option<Vec<Vec<u8>>>,
     ct: Option<tls_client::CtCompliance>,
     version: Option<u16>,
@@ -295,12 +296,14 @@ struct SessionSecurity {
 }
 
 impl SessionSecurity {
-    fn from_stream(stream: &HttpsStream) -> Self {
-        Self { chain: stream.verified_chain().map(<[Vec<u8>]>::to_vec), ct: stream.certificate_transparency(),
+    fn from_stream(stream: &HttpsStream, cdp: &Cdp) -> Self {
+        Self { native: if cdp.observes_native_document() { stream.session_info().map(Rc::new) } else { None },
+            chain: stream.verified_chain().map(<[Vec<u8>]>::to_vec), ct: stream.certificate_transparency(),
             version: stream.tls_version(), suite: stream.cipher_suite() }
     }
 
     fn report(&self, cdp: &Cdp) {
+        cdp.native_session.replace(self.native.clone());
         cdp.set_verified_chain(self.chain.as_deref());
         cdp.set_certificate_transparency(self.ct);
         cdp.set_tls_parameters(self.version, self.suite);
@@ -1016,11 +1019,11 @@ impl HttpsExchange<'_, '_> {
                 let connection_tls = pool.as_ref().map_or(tls, |(_, origin)| &origin.tls);
                 match dial_https(&egress, &retained, relay, connection_tls, &destination, protocols, negotiated, log).await {
                     Ok(Dialed::Http1(connected)) => {
-                        SessionSecurity::from_stream(&connected.stream).report(cdp);
+                        SessionSecurity::from_stream(&connected.stream, cdp).report(cdp);
                         Dialed::Http1(connected)
                     }
                     Ok(Dialed::Http2(stream)) => {
-                        let security = SessionSecurity::from_stream(&stream);
+                        let security = SessionSecurity::from_stream(&stream, cdp);
                         let (client, connection) = match h2_client::connect(stream).await {
                             Ok(connected) => connected,
                             Err(error) => {
@@ -1243,6 +1246,8 @@ async fn complete_h2_response(
         None => crate::resource_fetch::HeadAction::Read,
     };
     let action = match action {
+        crate::resource_fetch::HeadAction::Read if !cdp.h2_native_head(status, &headers, response.encoded_header_length()).await =>
+            crate::resource_fetch::HeadAction::Reject,
         crate::resource_fetch::HeadAction::Read => cdp.response_head_decision(status, &mime_type, "h2", "", &headers).await,
         action => action,
     };

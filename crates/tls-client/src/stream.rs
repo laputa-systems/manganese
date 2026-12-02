@@ -242,6 +242,24 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Authenticated certificate and negotiated handshake information for one TLS connection.
+#[derive(Debug)]
+pub struct SessionInfo {
+    pub verified_chain: Vec<Vec<u8>>,
+    pub peer_chain: Vec<Vec<u8>>,
+    pub public_key_hashes: Vec<[u8; 32]>,
+    pub cert_status: u32,
+    pub is_issued_by_known_root: bool,
+    pub has_signed_timestamps: bool,
+    pub certificate_transparency: cert_verify::CtCompliance,
+    pub version: u16,
+    pub cipher_suite: u16,
+    pub key_exchange_group: Option<u16>,
+    pub peer_signature_algorithm: Option<u16>,
+    pub resumed: bool,
+    pub alpn: Option<NextProto>,
+}
+
 /// An established TLS connection over a futures-io transport.
 pub struct TlsStream<T> {
     io: T,
@@ -253,6 +271,7 @@ pub struct TlsStream<T> {
     consumed: usize,
     scratch: Box<[u8]>,
     peer_closed: bool,
+    pub(crate) peer_signature_algorithm: Option<u16>,
     verification: Option<cert_verify::Outcome>,
     certificate_transparency: Option<cert_verify::CtCompliance>,
 }
@@ -270,9 +289,27 @@ impl<T> TlsStream<T> {
             consumed: 0,
             scratch: vec![0u8; READ_SIZE].into_boxed_slice(),
             peer_closed: false,
+            peer_signature_algorithm: None,
             verification,
             certificate_transparency,
         }
+    }
+
+    /// Snapshots both certificate paths and the parameters of the completed handshake.
+    pub fn session_info(&self) -> Option<SessionInfo> {
+        let verified = self.verification.as_ref()?;
+        let rustls::crypto::Identity::X509(peer) = self.conn.peer_identity()?.identity() else { return None; };
+        Some(SessionInfo {
+            verified_chain: verified.chain.clone(), peer_chain: std::iter::once(&peer.end_entity)
+                .chain(&peer.intermediates).map(|cert| cert.to_vec()).collect(),
+            public_key_hashes: verified.public_key_hashes.clone(), cert_status: verified.status,
+            is_issued_by_known_root: verified.is_issued_by_known_root, has_signed_timestamps: verified.has_signed_timestamps,
+            certificate_transparency: self.certificate_transparency.unwrap_or(cert_verify::CtCompliance::DetailsNotAvailable),
+            version: self.tls_version()?, cipher_suite: self.cipher_suite()?,
+            key_exchange_group: self.conn.negotiated_key_exchange_group().map(|group| u16::from(group.name())),
+            peer_signature_algorithm: self.peer_signature_algorithm, alpn: self.negotiated_protocol(),
+            resumed: matches!(self.conn.handshake_kind()?, rustls::HandshakeKind::Resumed | rustls::HandshakeKind::ResumedWithHelloRetryRequest),
+        })
     }
 
     /// The protocol the server selected with ALPN, if it selected one Chromium offers.

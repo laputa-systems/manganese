@@ -353,6 +353,9 @@ impl Response {
         &self.headers
     }
 
+    /// Encoded bytes attributed to the response header blocks received on this stream.
+    pub fn encoded_header_length(&self) -> u64 { self.body.received_frame_bytes().header_block_ends }
+
     /// The H2 response byte count Chromium uses for CDP transfer size.
     ///
     /// Read until end of stream before calling this to include the complete response.

@@ -80,15 +80,12 @@ async fn publish(socket: &Socket, client: u64, relay: std::net::SocketAddr, star
     chunks: smol::channel::Receiver<OutgoingChunk>) -> Result<Published, DeliveryError> {
     let mut published = Published { bytes: 0, header_bytes: 0, body_route: None };
     let Ok(head) = heads.recv().await else { return Ok(published); };
-    let head = match head {
-        NativeDocumentHead::Http1(head) if !https => head,
-        _ => return Err(DeliveryError::UnsupportedResponse),
-    };
-    if head.enumerate_header(b"content-encoding").next().is_some() || http1::redirect::is_redirect_status(head.response_code()) {
+    if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps)
+        || head.headers.enumerate_header(b"content-encoding").next().is_some() || http1::redirect::is_redirect_status(head.headers.response_code()) {
         return Err(DeliveryError::UnsupportedResponse);
     }
-    published.header_bytes = crate::cdp::encoded_data_length(&head, 0) as u64;
-    let payload = document_response::http1_message(&head, relay, start, document_response::ResponseTime::now())?;
+    published.header_bytes = head.header_bytes;
+    let payload = document_response::response_message(&head, relay, start, document_response::ResponseTime::now())?;
     let (mut producer, route, state) = socket.publish_pipe(client, &payload).await?;
     let (space, freed) = smol::channel::bounded(1);
     socket.pipe_reader.replace(Some(PipeReaderUpdates { route, sequence: 0, outstanding: 0, freed: 0, space, _state: state }));

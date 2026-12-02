@@ -23,7 +23,7 @@ use rustls::ClientConfig;
 
 pub use cert_verify::{CtCompliance, TrustEntry, TrustKind};
 pub use net_error::NetError;
-pub use stream::{NextProto, TlsFailure, TlsStream};
+pub use stream::{NextProto, SessionInfo, TlsFailure, TlsStream};
 pub use verifier::{CertificateFailure, CertificatePolicy};
 
 const UNREPRESENTABLE_HOST: &str = "invalid";
@@ -73,13 +73,18 @@ impl BrowserTls {
     /// the certificate verification result.
     pub async fn connect<T: AsyncRead + AsyncWrite + Unpin>(&self, transport: T, host: &str, protocols: &[NextProto]) -> Result<TlsStream<T>, TlsFailure> {
         let (name, sni) = server_name(host);
-        let mut builder = self.config.connect(name).with_alpn(protocols.iter().map(|protocol| protocol.alpn()).collect());
+        let verifier = Arc::new(verifier::HandshakeVerifier::default());
+        let mut config = (*self.config).clone();
+        config.dangerous().set_certificate_verifier(verifier.clone());
+        let mut builder = Arc::new(config).connect(name).with_alpn(protocols.iter().map(|protocol| protocol.alpn()).collect());
         if let Some(sni) = sni {
             builder = builder.with_server_name_indication(sni);
         }
         let mut tls = Vec::new();
         let start = builder.start_handshake(&mut tls).map_err(|error| TlsFailure::Handshake { net_error: NetError::SslProtocolError, source: error })?;
-        stream::handshake(transport, start, tls, host, &self.certificates).await
+        let mut stream = stream::handshake(transport, start, tls, host, &self.certificates).await?;
+        stream.peer_signature_algorithm = verifier.signature.get().copied();
+        Ok(stream)
     }
 }
 

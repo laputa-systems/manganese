@@ -680,6 +680,19 @@ def wait_event_any(self, session, deadline):
 
 
 Cdp.wait_event_any = wait_event_any
+if sys.argv[2:] == ['--native-document']:
+    case, = CONFIG['cases']
+    with Server((SOCKS['host'], SOCKS['port']), Socks) as peer:
+        thread = threading.Thread(target=peer.serve_forever)
+        thread.start()
+        try:
+            subprocess.run(['/network-witness', '--native-document', f"{SOCKS['host']}:{SOCKS['port']}", '/fixture/root.der',
+                            'https://' + case['host'] + case['path']], check=True, timeout=30)
+        finally:
+            peer.shutdown()
+            thread.join()
+    raise SystemExit(0)
+
 server = Server((SOCKS['host'], SOCKS['port']), Socks)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 client = Cdp.connect_when_ready()

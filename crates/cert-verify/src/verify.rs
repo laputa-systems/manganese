@@ -100,6 +100,9 @@ pub struct Outcome {
     pub status: u32,
     pub ct: CtCompliance,
     pub chain: Vec<Vec<u8>>,
+    pub public_key_hashes: Vec<[u8; 32]>,
+    pub is_issued_by_known_root: bool,
+    pub has_signed_timestamps: bool,
 }
 
 fn is_error(status: u32) -> bool {
@@ -246,7 +249,8 @@ impl Verifier {
     pub fn verify(&self, time: i64, hostname: &[u8], chain: &[Vec<u8>], trust: &[TrustEntry], scts: &[u8], ocsp: &[u8]) -> Outcome {
         let host = std::str::from_utf8(hostname).ok();
         let Some(target_fields) = x509_fields(&chain[0]) else {
-            return Outcome { error: ERR_SSL_SERVER_CERT_BAD_FORMAT, status: 0, ct: CtCompliance::DetailsNotAvailable, chain: Vec::new() };
+            return Outcome { error: ERR_SSL_SERVER_CERT_BAD_FORMAT, status: 0, ct: CtCompliance::DetailsNotAvailable, chain: Vec::new(),
+                public_key_hashes: Vec::new(), is_issued_by_known_root: false, has_signed_timestamps: false };
         };
         let context = Context::new(self, trust, time, scts, ocsp);
         let mut status = 0u32;
@@ -321,7 +325,8 @@ impl Verifier {
                 error = map_status(status);
             }
         }
-        Outcome { error, status, ct, chain: verified }
+        Outcome { error, status, ct, chain: verified, public_key_hashes, is_issued_by_known_root: known_root,
+            has_signed_timestamps: ct::has_signed_timestamps(&chain[0], scts, ocsp) }
     }
 }
 

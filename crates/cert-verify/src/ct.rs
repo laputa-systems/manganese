@@ -78,6 +78,11 @@ fn parse_list(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
+pub(crate) fn has_signed_timestamps(leaf: &[u8], tls: &[u8], ocsp: &[u8]) -> bool {
+    !tls.is_empty() || embedded_list(leaf).is_some_and(|list| !list.is_empty())
+        || ocsp_list(ocsp).is_some_and(|list| !list.is_empty())
+}
+
 fn embedded_list(leaf_der: &[u8]) -> Option<Vec<Vec<u8>>> {
     let extensions = cert::parse_extensions(cert::parse_tbs(cert::parse_outer(leaf_der)?.tbs_tlv)?.extensions_tlv?)?;
     let value = extensions.get(OID_EMBEDDED_SCT)?;

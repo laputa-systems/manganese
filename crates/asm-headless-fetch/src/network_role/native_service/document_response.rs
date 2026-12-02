@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use crate::network_role::mojo::{array, field, notification, object, string};
 
+use crate::cdp::NativeDocumentHead;
 use http1::response_headers::HttpResponseHeaders;
 
 use super::{Objects, message, protocol, wide, word};
@@ -28,6 +29,7 @@ pub struct DocumentTlsInfo {
     pub peer_chain: Option<Vec<Vec<u8>>>,
     pub public_key_hashes: Vec<[u8; 32]>,
     pub cert_status: u32,
+    pub is_issued_by_known_root: bool,
     pub key_exchange_group: u16,
     pub peer_signature_algorithm: u16,
     /// Chromium's SSL connection status containing the negotiated protocol version and cipher suite.
@@ -73,8 +75,41 @@ fn charset(value: &[u8]) -> String {
     }).unwrap_or_default()
 }
 
-pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, relay: SocketAddr,
+fn write_chain(bytes: &mut Vec<u8>, pointer: usize, chain: &[Vec<u8>]) -> io::Result<()> {
+    let (leaf, intermediates) = chain.split_first().ok_or_else(|| protocol("missing TLS certificate"))?;
+    let cert = object(bytes, pointer, 24);
+    string(bytes, cert + 8, leaf);
+    let entries = array(bytes, cert + 16, intermediates.len(), 8);
+    for (i, der) in intermediates.iter().enumerate() { string(bytes, entries + 8 * i, der); }
+    Ok(())
+}
+
+fn write_ssl_info(bytes: &mut Vec<u8>, pointer: usize, session: &tls_client::SessionInfo) -> io::Result<()> {
+    let ssl = object(bytes, pointer, 64);
+    write_chain(bytes, ssl + 8, &session.verified_chain)?;
+    write_chain(bytes, ssl + 16, &session.peer_chain)?;
+    field(bytes, ssl + 24, u64::from(session.cert_status) | (u64::from(session.key_exchange_group.unwrap_or(0)) << 32)
+        | (u64::from(session.peer_signature_algorithm.unwrap_or(0)) << 48));
+    let version = match session.version { 0x0303 => 5, 0x0304 => 6, _ => return Err(protocol("unsupported document TLS version")) };
+    field(bytes, ssl + 32, u64::from(session.cipher_suite) | (version << 20) | (u64::from(session.is_issued_by_known_root) << 32));
+    use tls_client::CtCompliance;
+    let ct = match session.certificate_transparency {
+        CtCompliance::Complies => 0, CtCompliance::NotEnoughScts => 1, CtCompliance::NotDiverseScts => 2,
+        CtCompliance::BuildNotTimely => 3, CtCompliance::DetailsNotAvailable => 4,
+    };
+    field(bytes, ssl + 40, (ct << 32) | if session.resumed { 1 } else { 2 });
+    let entries = array(bytes, ssl + 48, session.public_key_hashes.len(), 8);
+    for (i, digest) in session.public_key_hashes.iter().enumerate() {
+        let hash = object(bytes, entries + i * 8, 16);
+        string(bytes, hash + 8, digest);
+    }
+    array(bytes, ssl + 56, 0, 8);
+    Ok(())
+}
+
+pub(in crate::network_role) fn response_message(response: &NativeDocumentHead, relay: SocketAddr,
     start: ResponseTime, received: ResponseTime) -> io::Result<Vec<u8>> {
+    let headers = &response.headers;
     let raw = headers.serialize_for_mojo();
     let content_type = headers.normalized_header(b"content-type").unwrap_or_default();
     let mime = crate::cdp::media_type(&content_type);
@@ -93,11 +128,13 @@ pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, rela
     string(&mut bytes, head + 40, mime.as_bytes());
     string(&mut bytes, head + 48, charset.as_bytes());
     field(&mut bytes, head + 56, headers.content_length().unwrap_or(-1) as u64);
-    field(&mut bytes, head + 64, crate::cdp::encoded_data_length(headers, 0) as u64);
+    field(&mut bytes, head + 64, response.header_bytes);
     let version = headers.version();
-    let connection = match (version.major, version.minor) { (1, 1) => 1, (1, 0) => 9, (0, 9) => 8, _ => 0 };
+    let alpn = response.session.as_ref().and_then(|s| s.alpn);
+    let h2 = alpn == Some(tls_client::NextProto::Http2);
+    let connection = if h2 { 4 } else { match (version.major, version.minor) { (1, 1) => 1, (1, 0) => 9, (0, 9) => 8, _ => 0 } };
     // Network accessed, timing allowed for an initial browser navigation, credentials included.
-    field(&mut bytes, head + 80, (connection << 32) | 0x0028_0001);
+    field(&mut bytes, head + 80, (connection << 32) | (u64::from(h2) << 2) | (u64::from(alpn.is_some()) << 3) | 0x0028_0001);
     let timing = object(&mut bytes, head + 88, 168);
     for (offset, value) in [(16, start.wall), (24, start.ticks), (32, 0), (40, 0)] {
         scalar(&mut bytes, timing + offset, value);
@@ -107,7 +144,8 @@ pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, rela
     for offset in (56..168).step_by(8) {
         scalar(&mut bytes, timing + offset, if offset == 80 { received.ticks } else { 0 });
     }
-    string(&mut bytes, head + 104, b"unknown");
+    string(&mut bytes, head + 104, match alpn { Some(tls_client::NextProto::Http2) => b"h2",
+        Some(tls_client::NextProto::Http11) => b"http/1.1", None => b"unknown" });
     field(&mut bytes, head + 112, 7 | (3 << 32));
     let endpoint = object(&mut bytes, head + 120, 24);
     let address = object(&mut bytes, endpoint + 8, 16);
@@ -125,11 +163,17 @@ pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, rela
     let pair = object(&mut bytes, proxy + 16, 24);
     string(&mut bytes, pair + 8, relay.ip().to_string().as_bytes());
     field(&mut bytes, pair + 16, u64::from(relay.port()));
-    for offset in [152, 184, 208, 216] { array(&mut bytes, head + offset, 0, 8); }
+    for offset in [152, 184] { array(&mut bytes, head + offset, 0, 8); }
     field(&mut bytes, head + 192, u64::from(u32::MAX));
+    if let Some(session) = &response.session {
+        bytes[head + 196..head + 200].copy_from_slice(&session.cert_status.to_le_bytes());
+        write_ssl_info(&mut bytes, head + 200, session)?;
+    }
+    for offset in [208, 216] { array(&mut bytes, head + offset, 0, 8); }
     scalar(&mut bytes, head + 232, start.ticks);
     scalar(&mut bytes, head + 240, received.ticks);
     for offset in [264, 272] { array(&mut bytes, head + offset, 0, 8); }
+    if bytes.len() > services::MAX_FRAME_SIZE { return Err(protocol("document head exceeds channel capacity")); }
     Ok(bytes)
 }
 
@@ -171,6 +215,7 @@ impl DocumentTlsInfo {
         };
         let algorithms = word(objects.bytes, ssl + 28);
         Ok(Self { verified_chain, peer_chain, public_key_hashes, cert_status: word(objects.bytes, ssl + 24),
+            is_issued_by_known_root: objects.bytes[ssl + 36] & 1 != 0,
             key_exchange_group: algorithms as u16, peer_signature_algorithm: (algorithms >> 16) as u16,
             connection_status: word(objects.bytes, ssl + 32), handshake, certificate_transparency })
     }
@@ -245,6 +290,14 @@ mod tests {
         ]);
         let head = 64 + wide(payload, 64) as usize;
         let ssl = head + 200 + wide(payload, head + 200) as usize;
+        let session = tls_client::SessionInfo { verified_chain: verified, peer_chain: peer, public_key_hashes: tls.public_key_hashes,
+            cert_status: 0, is_issued_by_known_root: false, has_signed_timestamps: false,
+            certificate_transparency: tls.certificate_transparency, version: 0x0304, cipher_suite: 0x1302,
+            key_exchange_group: Some(4588), peer_signature_algorithm: Some(2052), resumed: false, alpn: Some(tls_client::NextProto::Http2) };
+        let mut encoded = vec![0; 8];
+        write_ssl_info(&mut encoded, 0, &session).unwrap();
+        let after_ssl = head + 208 + wide(payload, head + 208) as usize;
+        assert_eq!(&encoded[8..], &payload[ssl..after_ssl]);
         for pos in [head + 104, head + 200, ssl + 8, ssl + 16, ssl + 40, ssl + 44, ssl + 48] {
             let mut corrupt = payload.to_vec();
             corrupt[pos..pos + 8].fill(0xff);
@@ -265,7 +318,8 @@ mod tests {
         assert_eq!(metadata.mime_type, "text/html");
         assert_eq!(metadata.charset, "utf-8");
         let time = ResponseTime { wall: 1, ticks: 2 };
-        let encoded = http1_message(&metadata.headers, "127.0.0.1:1080".parse().unwrap(), time, time).unwrap();
+        let head = NativeDocumentHead { headers: metadata.headers.clone(), header_bytes: crate::cdp::encoded_data_length(&metadata.headers, 0) as u64, session: None };
+        let encoded = response_message(&head, "127.0.0.1:1080".parse().unwrap(), time, time).unwrap();
         let decoded = DocumentResponseMetadata::decode(&encoded).unwrap();
         assert_eq!(decoded.headers.serialize_for_mojo(), metadata.headers.serialize_for_mojo());
         assert_eq!((decoded.mime_type, decoded.charset, decoded.content_length), ("text/html".into(), "utf-8".into(), Some(8199)));

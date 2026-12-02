@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import subprocess
 import sys
 
 from network_mojo_flow import method_names
@@ -42,7 +43,7 @@ def capture(root: Path, run_dir: Path, host: str, path: str) -> bytes:
     return payload
 
 
-def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[bytes], http2: bool, body_length: int) -> None:
+def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[bytes], http2: bool, body: bytes) -> dict:
     def target(at: int) -> int:
         offset, = struct.unpack_from('<Q', payload, at)
         if not offset or offset % 8 or at + offset + 8 > len(payload):
@@ -75,7 +76,7 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
     status = octets(target(head + 32) + 8).split(b'\0', 1)[0]
     if (octets(head + 104) != alpn or connection != (4 if http2 else 1) or flags & 12 != (12 if http2 else 8)
             or status != (b'HTTP/1.1 200' if http2 else b'HTTP/1.1 200 OK')
-            or struct.unpack_from('<q', payload, head + 56)[0] != body_length):
+            or struct.unpack_from('<q', payload, head + 56)[0] != len(body)):
         raise ValueError('connection metadata differs from the negotiated protocol or origin response')
     ssl = target(head + 200)
     if struct.unpack_from('<II', payload, ssl) != (64, 0):
@@ -95,11 +96,16 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
             or (observed['keyExchangeGroup'], observed['protocol'], observed['cipher']) != ('X25519MLKEM768', 'TLS 1.3', 'AES_256_GCM')
             or signature != observed['serverSignatureAlgorithm']):
         raise ValueError('unexpected negotiated certificate or connection parameters')
+    return {'headers': octets(target(head + 32) + 8).hex(), 'length': len(body), 'encoded': struct.unpack_from('<q', payload, head + 64)[0],
+            'alpn': alpn.decode('ascii'), 'body': body.hex(), 'peer': [cert.hex() for cert in peer],
+            'verified': [cert.hex() for cert in verified], 'hashes': [key.hex() for key in keys], 'group': group,
+            'signature': signature, 'connection': connection_status, 'certStatus': cert_status, 'knownRoot': bool(payload[ssl + 36] & 1), 'handshake': 'Full', 'ct': 'NotEnoughScts'}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/probes/abi/network_https_document.py --http2')
     parser.add_argument('--http2', action='store_true', help='negotiate HTTP/2 instead of HTTP/1.1')
+    parser.add_argument('--network-witness', type=Path, help='compare the candidate network-role-witness against the same origin')
     args = parser.parse_args()
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen HTTPS document comparison requires a native x86_64 host')
@@ -120,7 +126,7 @@ def main() -> None:
     categories = 'mojom,mojom.flow,disabled-by-default-mojom,loading'
     disabled, = (flag for flag in launch.appliance.HEADLESS_SWITCHES if flag.startswith('--disable-features='))
     result = fixture.run(cases, policy, trust, label='https-document-response', pinned_time=moment,
-                         http2_cases=(case['name'],) if args.http2 else (), capture_network=True,
+                         http2_cases=(case['name'],) if args.http2 else (), capture_network=True, capture_response_body=True,
                          extra=(disabled + ',NetworkServiceInProcess2', f'--trace-startup={categories}', '--trace-startup-format=json',
                          '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json'))
     payload = capture(root, result['run_dir'], case['host'], path)
@@ -132,7 +138,21 @@ def main() -> None:
     verified = [base64.b64decode(cert, validate=True) for cert in observation['chain']]
     if observation['error'] != 'OK' or verified != [*peer, trust[0].der]:
         raise ValueError('frozen document did not verify to the configured trust anchor')
-    check_tls(payload, response['securityDetails'], peer, verified, args.http2, len(body))
+    if observation['body'] != {'body': body.decode('ascii'), 'base64Encoded': False}:
+        raise ValueError('frozen document body differs from origin bytes')
+    expected = check_tls(payload, response['securityDetails'], peer, verified, args.http2, body)
+    if args.network_witness:
+        files = result['run_dir'] / 'fixture'
+        (files / 'root.der').write_bytes(trust[0].der)
+        candidate = subprocess.check_output(['docker', 'run', '--rm', '--network', 'none',
+            '-v', f'{args.network_witness.resolve(strict=True)}:/network-witness:ro', '-v', f'{files}:/fixture:ro',
+            '-v', f'{launch.ROOT}/oracle/launch:/launch:ro', '-v', f'{launch.ROOT}/oracle/harness/https:/https:ro',
+            launch.PROBE_IMAGE, 'python3', '-B', '/https/sidecar.py', json.dumps(result['config']), '--native-document'], timeout=60)
+        actual = json.loads(candidate)
+        if actual != expected:
+            fields = sorted(key for key in actual.keys() | expected.keys() if actual.get(key) != expected.get(key))
+            raise ValueError(f'native document differs from Hydrogen in {fields}')
+        print('Candidate and Hydrogen match on the native response metadata and document bytes.')
     (root / 'secure-response.bin').write_bytes(payload)
     print(root, flush=True)
 
