@@ -45,7 +45,7 @@ def origin() -> Iterator[str]:
         server.server_close()
 
 
-def frozen(browser: Path, profile: Path, url: str) -> object:
+def frozen(browser: Path, profile: Path, url: str, fixture: str = "fixture.js") -> object:
     args = [str(browser), '--headless=new', '--disable-gpu', '--in-process-gpu', '--no-sandbox',
             '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
             '--disable-component-update', '--disable-sync', '--disable-default-apps', '--disable-extensions',
@@ -74,7 +74,7 @@ def frozen(browser: Path, profile: Path, url: str) -> object:
             if 'errorText' in nav:
                 raise RuntimeError(f'loopback navigation failed: {nav}')
             client.wait_event('Page.loadEventFired', session=session, timeout=10)
-            return client.evaluate(session, (Path(__file__).parent / 'fixture.js').read_text(), timeout=10)
+            return client.evaluate(session, (Path(__file__).parent / fixture).read_text(), timeout=10)
         finally:
             try:
                 if client is not None:
@@ -105,6 +105,15 @@ def main() -> None:
     if actual != expected:
         raise AssertionError(f'Hydrogen: {actual!r}\nRust: {expected!r}')
     print(f'matched {len(expected)} Web Crypto observations on Hydrogen and Rust')
+    rust = subprocess.run(['cargo', 'run', '--quiet', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
+                           '-p', 'web-crypto', '--example', 'jwk_parity'], cwd=ROOT, env=env, check=True,
+                          capture_output=True, text=True)
+    expected = dict(line.split('=', 1) for line in rust.stdout.splitlines())
+    with tempfile.TemporaryDirectory(prefix='web-crypto-jwk-', dir=scratch) as profile, origin() as url:
+        actual = frozen(browser, Path(profile), url, 'jwk.js')
+    if actual != expected:
+        raise AssertionError(f'Hydrogen: {actual!r}\nRust: {expected!r}')
+    print(f'matched {len(expected)} symmetric JWK observations on Hydrogen and Rust')
 
 
 if __name__ == '__main__':
