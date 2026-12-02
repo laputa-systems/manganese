@@ -45,7 +45,7 @@ def method_names(events, interface: str, method: str, sender: int, receiver: int
     return results
 
 
-def browser_entries(directory: Path):
+def browser_entries(directory: Path) -> tuple[list[bytes], bytes]:
     invite, _ = wire.capture(directory)
     files = list(directory.glob('trace.[0-9]*'))
     roles = wire.census.trace_roles(files)
@@ -58,13 +58,20 @@ def browser_entries(directory: Path):
                     sockets.add(wire.SOCKET.match(line)[1])
     socket = unique(list(sockets), 'network invitation socket')
     packets = []
+    grants = []
     for path in traces:
         with path.open() as lines:
             for line in lines:
-                if line.startswith('sendto(') and (endpoint := wire.SOCKET.match(line)) and endpoint[1] == socket:
+                endpoint = wire.SOCKET.match(line)
+                if not endpoint or endpoint[1] != socket:
+                    continue
+                if line.startswith('sendmsg(') and 'cmsg_type=SCM_RIGHTS' in line and '</profile/events.json>]' in line:
+                    if packet := wire.frame(line.rstrip(), 20, 1):
+                        grants.append(packet)
+                if line.startswith('sendto('):
                     if packet := wire.frame(line.rstrip(), 20, 0):
                         packets.append(packet)
-    return packets
+    return packets, unique(grants, 'NetLog output file grant')
 
 
 def compare(root: Path, trace: Path) -> tuple[bytes, bytes, int]:
@@ -78,12 +85,19 @@ def compare(root: Path, trace: Path) -> tuple[bytes, bytes, int]:
     entries = method_names(events, 'NetLogProxySink', 'AddEntry', browser, network)
     attach = method_names(events, 'NetworkService', 'AttachNetLogProxy', browser, network)
 
-    packets = browser_entries(trace)
+    start = method_names(events, 'NetworkService', 'StartNetLog', browser, network)
+    packets, grant = browser_entries(trace)
     def identity(packet):
         if len(packet) >= 144 and struct.unpack_from('<I', packet, 88) == (96,):
             return struct.unpack_from('<I4xI', packet, 132)
         return None
     registration = unique([p for p in packets if identity(p) in attach], 'NetLog proxy attachment')
+    if identity(grant) not in start or struct.unpack_from('<QQ', grant, 48) != (16, 3):
+        raise ValueError('file grant did not reach the network service in StartNetLog')
+    if struct.unpack_from('<QQ', registration, 48) != (16, 4):
+        raise ValueError('NetLog proxy attachment did not follow the output file grant')
+    if struct.unpack_from('<QII', grant, 192) != (2**64 - 1, 1, 0):
+        raise ValueError('expected unbounded default-mode JSON logging')
     routers = struct.unpack_from('<I', registration, 96)[0] + 16
     if struct.unpack_from('<II', registration, routers) != (200, 2):
         raise ValueError('proxy attachment did not transfer two routers')
@@ -112,7 +126,7 @@ def compare(root: Path, trace: Path) -> tuple[bytes, bytes, int]:
     raise ValueError('missing inline browser begin/end pair matched to dispatch and exported NetLog')
 
 
-def main():
+def main() -> None:
     root = launch.new_run_dir('network-netlog-proxy', 'x86_64-headed')
     trace = capture_startup(root, '--log-net-log=/profile/events.json')
     begin, end, mode = compare(root, trace)

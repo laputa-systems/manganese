@@ -1236,7 +1236,10 @@ data is a distinct consumer. Candidate dispatch for NetworkService parcel sequen
 #### Frozen NetLog proxy
 
 Run `python3 -B oracle/probes/abi/network_netlog_proxy.py` with the same
-headed Hydrogen archive and tracer inputs. It enables file logging, follows
+headed Hydrogen archive and tracer inputs. It verifies the browser passes
+its open `/profile/events.json` descriptor in StartNetLog immediately before
+AttachNetLogProxy, with unbounded size, default capture mode and JSON
+format. It follows
 Mojo trace flows from message construction to dispatch in each process, and
 matches a browser-originated certificate verifier begin/end pair to the
 network service's JSON export by source ID, event type, phase, source start
