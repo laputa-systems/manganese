@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument('browser_root', type=Path, help='verified extracted Hydrogen browser root')
     parser.add_argument('--candidate', type=Path, help='document-service executable for one session')
     parser.add_argument('--candidate-first', action='store_true', help='use the candidate as the writer')
+    parser.add_argument('--http2', action='store_true', help='use an HTTP/2 origin')
     args = parser.parse_args()
     if args.candidate_first and args.candidate is None:
         parser.error('--candidate-first requires --candidate')
@@ -47,7 +48,7 @@ def main() -> None:
             cache = session.profile / 'cache'
             cache.mkdir()
             mounts.update({args.candidate.resolve(strict=True): '/document-service:ro', session.profile: '/profile', cache: '/tmp/cache'})
-        session.sidecar(['python3', '-B', '/witness/peer.py', 'serve'], mounts, detach=True)
+        session.sidecar(['python3', '-B', '/witness/peer.py', 'serve-h2' if args.http2 else 'serve'], mounts, detach=True)
         deadline = monotonic() + 15
         while not (files / 'ready').exists():
             if monotonic() >= deadline:
@@ -72,7 +73,8 @@ def main() -> None:
             requests = (files / 'requests.jsonl').read_text().splitlines()
             response = observation['response']
             if (response['status'], response['statusText'], response['fromDiskCache'], response['protocol'], observation['body']) != (
-                200, 'Fine', bool(index), 'http/1.1', {'body': 'cached TLS document', 'base64Encoded': False}
+                200, '' if args.http2 else 'Fine', bool(index), 'h2' if args.http2 else 'http/1.1',
+                {'body': 'cached TLS document', 'base64Encoded': False}
             ):
                 raise ValueError(f'unexpected response: {observation}')
             if index == 0:
