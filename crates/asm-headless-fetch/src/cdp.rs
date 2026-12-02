@@ -401,7 +401,7 @@ impl Cdp {
         Ok(true)
     }
 
-    pub(crate) async fn authenticate_response(&self, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
+    pub(crate) async fn authenticate_response(&self, prefs: crate::http_auth::AuthPreferences, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
         if status != 401 { return HeadAction::Read; }
         let (cache, url, used) = {
             let mut credentials = self.credentials.borrow_mut();
@@ -409,7 +409,7 @@ impl Cdp {
             if binding.used.is_none() && !self.intercepts_authentication() { return HeadAction::Read; }
             (Rc::clone(&binding.cache), binding.url.clone(), binding.used.take())
         };
-        let mut offered = Challenge::offered_by_preference(fields).into_iter().flatten();
+        let mut offered = Challenge::offered_by_preference(prefs, &url, fields);
         let Some(challenge) = offered.next() else { return HeadAction::Read; };
         if let Some(used) = used {
             if !matches!(*self.authentication.borrow(), Authentication::Retried)
@@ -456,7 +456,7 @@ impl Cdp {
 
     pub(crate) async fn response_head_decision(&self, status: i32, mime: &str, protocol: &str, reason: &str,
         fields: &[(&[u8], &[u8])]) -> HeadAction {
-        let auth = self.authenticate_response(status, fields).await;
+        let auth = self.authenticate_response(Default::default(), status, fields).await;
         if matches!(auth, HeadAction::Finish) { return auth; }
         if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }
         if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
@@ -551,7 +551,7 @@ impl Cdp {
                 mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 verified_chain: self.verified_chain.borrow().clone(),
                 tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) };
-            let _ = sender.try_send(TransportHead { head, delivery,
+            let _ = sender.try_send(TransportHead { head, delivery, auth_preferences: None,
                 certificate_transparency: self.certificate_transparency.get().map(ReportedCt) });
         }
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {

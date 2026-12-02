@@ -1214,7 +1214,7 @@ manager call for candidate replay. The two interfaces dispatch independently.
 | 12–14 | SetIPv6ReachabilityOverride, SetTLS13EarlyDataEnabled, GetNetworkQualityEstimatorManager |
 
 The execed candidate worker accepts the NetworkService receiver on initial
-sublink 1 and consumes its first four calls on sublink 16. SetParams
+sublink 1 and consumes its first six calls on the transferred sublink. SetParams
 installs the frozen initial connection type, subtype, Linux interface address
 map and online links. It adopts both the default URL loader observer and the
 system DNS resolver. The witness exercises the captured empty environment.
@@ -1226,12 +1226,48 @@ stable remotes, and the still-decaying NetworkService link.
 
 Live address-change notifications and calls on the observer and DNS resolver
 remain open.
-The dynamic HTTP auth preferences list Basic, Digest, NTLM and Negotiate.
-The candidate’s browser-owned challenge selector already handles Basic and
-Digest. Applying preferences across that process boundary remains open.
+The default dynamic HTTP auth preferences list Basic, Digest, NTLM and Negotiate.
+The retained challenge handlers implement Basic and Digest.
 UpdateCtLogList configures SCT auditing. The frozen verifier’s static trust
-data is a distinct consumer. Candidate dispatch for NetworkService parcel sequences 4–14 remains open.
+data is a distinct consumer. Candidate dispatch for NetworkService parcel sequences 6–14 remains open.
 [NetworkService interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/public/mojom/network_service.mojom)
+
+#### Native HTTP auth preferences
+
+Run both commands on native Linux x86-64 with the headed Hydrogen launch inputs.
+
+```sh
+python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes basic
+python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes digest
+```
+
+Each run installs the managed AuthSchemes policy. A loopback origin serves
+the same two separate Basic and Digest challenges. The comparison checks
+the CDP challenge, the authorized retry at the origin and the allowed scheme
+in the ConfigureHttpAuthPrefs parcel delivered to the network child.
+
+The candidate worker accepts SetUpHttpAuth with the frozen empty external
+library name and applies subsequent ConfigureHttpAuthPrefs updates. Each
+401 response carries the current preferences to the browser. Its document
+challenge selector intersects the offered challenges with the scheme list
+and checks whether Basic is enabled for plain HTTP. A null list selects the
+default handlers. An empty list disables both. The worker rejects origin
+pattern exceptions and nonempty enterprise allowlists.
+
+With the adapted worker standard library, run the following checks.
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --lib managed_http_auth
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role native_auth_updates
+```
+
+The first check exercises the document selector with captured default and
+managed parcels. The second changes the policy between two real 401
+responses on the same execed worker and checks the preferences delivered
+with each head. Default-policy browser-session tests cover CDP and the
+origin retry on local and process transports. A managed candidate launch
+through CDP, preemptive credential reuse across a policy change, and origin
+exceptions remain open. Kerberos/GSSAPI is excluded by the appliance contract.
 
 #### Frozen NetLog proxy
 

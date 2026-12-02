@@ -8,6 +8,8 @@ use services::parcel::{InlineParcel, RouterTransfer};
 use super::{mojo::{Reply, binds, message, wide, word}, protocol};
 
 const BIND_SERVICE: u32 = 0x486a8d0b;
+const SET_UP_HTTP_AUTH: u32 = 0x5897af6f;
+const CONFIGURE_HTTP_AUTH_PREFS: u32 = 0x4e3f3e6d;
 const START_NET_LOG: u32 = 0x68bf0b64;
 const SET_PARAMS: u32 = 0x55a4cbf2;
 const GET_MANAGER: u32 = 0x4ee5ac24;
@@ -162,8 +164,36 @@ struct FileLog {
 impl Objects<'_> {
     fn string(&mut self, pointer: usize) -> io::Result<String> {
         let (at, len) = self.array(pointer, 1)?;
-        std::str::from_utf8(&self.bytes[at..at + len]).map(str::to_owned).map_err(|_| protocol("invalid NetLog string"))
+        std::str::from_utf8(&self.bytes[at..at + len]).map(str::to_owned).map_err(|_| protocol("invalid network parameter string"))
     }
+}
+
+fn auth_preferences(bytes: &[u8]) -> io::Result<super::AuthPreferences> {
+    if bytes.len() < 72 || !message(bytes, CONFIGURE_HTTP_AUTH_PREFS, 0, bytes.len()) || wide(bytes, 56) != 16 {
+        return Err(protocol("invalid dynamic HTTP auth configuration"));
+    }
+    let mut objects = Objects { bytes, next: 72 };
+    let params = objects.structure(64, 56)?;
+    let mut prefs = super::AuthPreferences::default();
+    if wide(bytes, params + 8) != 0 {
+        prefs.basic = false;
+        prefs.digest = false;
+        let (schemes, count) = objects.array(params + 8, 8)?;
+        for i in 0..count {
+            match objects.string(schemes + i * 8)?.as_str() {
+                "basic" => prefs.basic = true,
+                "digest" => prefs.digest = true,
+                _ => (),
+            }
+        }
+    }
+    if objects.array(params + 16, 8)?.1 != 0 || !objects.string(params + 24)?.is_empty()
+        || !objects.string(params + 32)?.is_empty() || !objects.string(params + 48)?.is_empty()
+        || objects.next != bytes.len() || wide(bytes, params + 40) & !0x3f != 0 {
+        return Err(protocol("unsupported HTTP auth preferences"));
+    }
+    prefs.basic_over_http = bytes[params + 40] & 0x20 != 0;
+    Ok(prefs)
 }
 
 fn client_info(bytes: &[u8]) -> io::Result<BTreeMap<String, String>> {
@@ -233,6 +263,7 @@ pub(super) struct NetworkBinding {
     params: Option<Parameters>,
     manager: Option<Route>,
     listener: Option<u32>,
+    auth_initialized: bool,
     proxy: Option<NetLogProxy>,
     log: crate::NetLog,
     output: Option<FileLog>,
@@ -272,7 +303,8 @@ impl NetworkBinding {
             || self.service.iter().chain(&self.manager).any(|route| route.matches(sublink))
     }
 
-    pub(super) fn dispatch(&mut self, link: &NodeLinkMemory, parcel: InlineParcel, bytes: &[u8], routers: &[RouterTransfer]) -> io::Result<Option<Reply>> {
+    pub(super) fn dispatch(&mut self, link: &NodeLinkMemory, parcel: InlineParcel, bytes: &[u8], routers: &[RouterTransfer],
+        preferences: &std::sync::Mutex<super::AuthPreferences>) -> io::Result<Option<Reply>> {
         if parcel.sublink == 1 {
             let [descriptor] = routers else { return Err(protocol("expected one network service receiver")); };
             if self.service.is_some() || !binds(bytes, BIND_SERVICE, b"network.mojom.NetworkService") {
@@ -332,6 +364,17 @@ impl NetworkBinding {
                 }
                 self.manager = Some(Route::adopt(link, manager)?);
             }
+            [] if self.params.is_some() && !self.auth_initialized && message(bytes, SET_UP_HTTP_AUTH, 0, 96) => {
+                if wide(bytes, 56) != 16 || wide(bytes, 64) != 8 || wide(bytes, 72) != 16
+                    || wide(bytes, 80) != 8 || wide(bytes, 88) != 8 {
+                    return Err(protocol("unsupported HTTP auth library configuration"));
+                }
+                self.auth_initialized = true;
+            }
+            [] if self.auth_initialized && bytes.len() >= 16 && word(bytes, 12) == CONFIGURE_HTTP_AUTH_PREFS => {
+                let prefs = auth_preferences(bytes)?;
+                *preferences.lock().expect("auth preferences mutex poisoned") = prefs;
+            }
             [] if message(bytes, u32::MAX, 1, 88)
                 && wide(bytes, 56) == 24 && wide(bytes, 64) == 16 && wide(bytes, 72) == 8 && wide(bytes, 80) == 8 => {
                 let mut result = Reply::new(route.central, route.outgoing, bytes, 96);
@@ -350,6 +393,28 @@ impl NetworkBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_http_auth_preferences_select_the_allowed_server_challenge() {
+        use crate::http_auth::Challenge;
+        let both = include_bytes!("../../../services/tests/data/hydrogen-configure-http-auth.bin").as_slice();
+        let basic = include_bytes!("../../../services/tests/data/hydrogen-configure-http-auth-basic.bin").as_slice();
+        let digest = include_bytes!("../../../services/tests/data/hydrogen-configure-http-auth-digest.bin").as_slice();
+        let fields = [(b"WWW-Authenticate".as_slice(), b"Basic realm=basic".as_slice()),
+            (b"WWW-Authenticate".as_slice(), b"Digest realm=digest, nonce=nonce".as_slice())];
+        let http = url::Url::parse("http://auth.test").unwrap();
+        let https = url::Url::parse("https://auth.test").unwrap();
+        let realms = |prefs, url: &url::Url| Challenge::offered_by_preference(prefs, url, &fields)
+            .map(|challenge| challenge.scope().0.to_owned()).collect::<Vec<_>>();
+        for (packet, expected) in [(both, vec!["digest", "basic"]), (basic, vec!["basic"]), (digest, vec!["digest"])] {
+            assert_eq!(realms(auth_preferences(&packet[120..]).unwrap(), &http), expected);
+        }
+        let mut restricted = basic[120..].to_vec();
+        restricted[112] &= !0x20;
+        let prefs = auth_preferences(&restricted).unwrap();
+        assert!(realms(prefs, &http).is_empty());
+        assert_eq!(realms(prefs, &https), ["basic"]);
+    }
 
     #[test]
     fn file_logging_decodes_the_browser_constants_and_rejects_other_configurations() {

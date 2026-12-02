@@ -9,6 +9,26 @@ use url::{Origin, Url};
 const MAX_REALMS: usize = 20;
 const MAX_PATHS: usize = 10;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct AuthPreferences {
+    pub basic: bool,
+    pub digest: bool,
+    pub basic_over_http: bool,
+}
+
+impl Default for AuthPreferences {
+    fn default() -> Self { Self { basic: true, digest: true, basic_over_http: true } }
+}
+
+impl AuthPreferences {
+    pub(crate) fn allows(self, scheme: AuthenticationScheme, url: &Url) -> bool {
+        match scheme {
+            AuthenticationScheme::Basic => self.basic && (url.scheme() == "https" || self.basic_over_http),
+            AuthenticationScheme::Digest => self.digest,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Challenge {
     Basic(BasicChallenge),
@@ -16,12 +36,13 @@ pub(crate) enum Challenge {
 }
 
 impl Challenge {
-    pub(crate) fn offered_by_preference(fields: &[(&[u8], &[u8])]) -> [Option<Self>; 2] {
+    pub(crate) fn offered_by_preference(prefs: AuthPreferences, url: &Url, fields: &[(&[u8], &[u8])]) -> impl Iterator<Item = Self> {
         let headers: Vec<_> = fields.iter().filter_map(|(name, value)| {
             Some((std::str::from_utf8(name).ok()?, std::str::from_utf8(value).ok()?))
         }).collect();
         [digest_server_challenge(401, &headers).map(|challenge| Self::Digest { challenge, count: Cell::default() }),
-            basic_server_challenge(401, &headers).map(Self::Basic)]
+            basic_server_challenge(401, &headers).map(Self::Basic)].into_iter().flatten()
+            .filter(move |challenge| prefs.allows(challenge.scope().1, url))
     }
 
     pub(crate) fn scope(&self) -> (&str, AuthenticationScheme) {

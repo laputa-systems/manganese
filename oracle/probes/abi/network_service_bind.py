@@ -1,6 +1,8 @@
 """Compare the frozen NetworkService startup parcels with Mojo dispatch on the receiving thread."""
 
+import argparse
 import ast
+import base64
 import hashlib
 import json
 import os
@@ -13,6 +15,7 @@ import network_invitation as wire
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 import launch
+from witness_signals import run_interruptible
 
 INTERFACE = 'network.mojom.NetworkService'
 METHODS = (
@@ -36,6 +39,7 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
             pending = bytearray()
             bind = None
             manager = None
+            service_route = manager_route = None
             parcels = []
             for line in lines:
                 if not line.startswith('recvmsg(') or not (endpoint := wire.SOCKET.match(line)):
@@ -66,14 +70,17 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
                                 or frame[224:252] != INTERFACE.encode()):
                             raise ValueError('missing NetworkService receiver')
                         _, central, buffer, _, state_size, decaying, outgoing, incoming, count, flags = wire.transferred_router(frame)
-                        if (central, buffer, state_size, decaying, outgoing, incoming, count, flags) != (15, 0, 64, 16, 0, 0, len(METHODS), 2):
+                        if central == decaying or (buffer, state_size, outgoing, incoming, count, flags) != (0, 64, 0, 0, len(METHODS), 2):
                             raise ValueError('unexpected NetworkService transfer descriptor')
                         bind = frame
-                    if sublink == 22 and sequence == 0 and bind is not None and len(parcels) == 2:
+                        service_route = decaying
+                    if sublink == manager_route and sequence == 0 and bind is not None and len(parcels) == 2:
                         manager = frame
-                    if bind is not None and sublink == 16:
+                    if bind is not None and sublink == service_route:
                         if sequence != len(parcels) or frame[88:92] != (96).to_bytes(4, 'little'):
                             raise ValueError('unexpected queued NetworkService parcel')
+                        if sequence == 1:
+                            manager_route = wire.transferred_router(frame)[5]
                         parcels.append(frame)
                         if len(parcels) == len(METHODS):
                             if manager is None:
@@ -114,7 +121,7 @@ def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes], bytes]
     return bind, parcels, manager
 
 
-def capture_startup(root: Path, *extra: str) -> Path:
+def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) -> Path:
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen NetworkService comparison requires a native x86_64 host')
     trace = root / 'trace'
@@ -123,10 +130,17 @@ def capture_startup(root: Path, *extra: str) -> Path:
     os.environ['MANGANESE_ABI_TRACE_STRING_BYTES'] = '32768'
     session = launch.open_session(root, launch.resolve_archive(root, 'x86_64', None, None))
     try:
+        if auth_schemes is not None:
+            policy = base64.b64encode(json.dumps({"AuthSchemes": auth_schemes}).encode()).decode("ascii")
+            session.root(f'mkdir -p /etc/chromium/policies/managed && echo {policy} | base64 -d > /etc/chromium/policies/managed/auth.json')
         _, browser = session.start_browser('headed', extra=(
             '--trace-startup=mojom,mojom.flow,toplevel,toplevel.flow,ipc,disabled-by-default-mojom', '--trace-startup-format=json',
             '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json', *extra))
         try:
+            if auth_schemes is not None:
+                script = '/repo/oracle/harness/http-auth-combined/witness.py'
+                print(session.sidecar(['python3', '-B', script, '--managed', auth_schemes],
+                                      {launch.ROOT / 'oracle': '/repo/oracle:ro'}, timeout=60), flush=True)
             observed = session.probe('--close')
             if not observed['readiness']['ok'] or not observed['shutdown']['ok'] or browser.wait(timeout=15):
                 raise ValueError('frozen NetworkService launch or shutdown failed')
@@ -141,9 +155,23 @@ def capture_startup(root: Path, *extra: str) -> Path:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--auth-schemes', choices=('basic', 'digest'))
+    args = parser.parse_args()
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
-    directory = capture_startup(root)
+    switches = ('--no-proxy-server',) if args.auth_schemes else ()
+    directory = capture_startup(root, *switches, auth_schemes=args.auth_schemes)
     bind, parcels, manager = compare(directory, root / 'profile/network-methods.json')
+    if args.auth_schemes:
+        packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
+        params = 64 + struct.unpack_from('<Q', packet, 64)[0]
+        schemes = params + 8 + struct.unpack_from('<Q', packet, params + 8)[0]
+        if struct.unpack_from('<II', packet, schemes) != (16, 1):
+            raise ValueError('managed auth preference did not carry a single allowed scheme')
+        string = schemes + 8 + struct.unpack_from('<Q', packet, schemes + 8)[0]
+        size, length = struct.unpack_from('<II', packet, string)
+        if size != 8 + length or packet[string + 8:string + size] != args.auth_schemes.encode():
+            raise ValueError('managed auth preference differs from the configured scheme')
     (root / 'bind-network-service.bin').write_bytes(bind)
     (root / 'queued-manager.bin').write_bytes(manager)
     for sequence, (method, parcel) in enumerate(zip(METHODS, parcels, strict=True)):
@@ -153,4 +181,4 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    run_interruptible(main)

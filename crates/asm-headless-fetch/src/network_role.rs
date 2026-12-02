@@ -24,6 +24,7 @@ use crate::document_cache::MAX_ENTRY_BYTES;
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::RequestUrl;
 use crate::resource_fetch::{HeadAction, HeadDecision, ResourcePoolKey};
+use crate::http_auth::AuthPreferences;
 use crate::network_trace::{Stamp, WorkerPhase};
 
 /// Make closed pipes report I/O errors in this assembly executable.
@@ -103,6 +104,8 @@ pub(crate) enum BodyDelivery {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct TransportHead {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) auth_preferences: Option<AuthPreferences>,
     pub(crate) head: NetworkHead,
     pub(crate) delivery: BodyDelivery,
     pub(crate) certificate_transparency: Option<ReportedCt>,
@@ -513,6 +516,7 @@ pub(crate) struct Socket {
     node_link: Option<services::NodeLinkMemory>,
     receiving: smol::lock::Mutex<InboundPortals>,
     sending: smol::lock::Mutex<Sequences>,
+    auth_preferences: std::sync::Mutex<AuthPreferences>,
 }
 
 fn advance(sequence: &mut u64) -> io::Result<()> {
@@ -525,7 +529,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -622,7 +626,7 @@ impl Socket {
                 if !inbound.native_routes.insert(sublink) { return Err(protocol("duplicate transferred sublink")); }
             }
             let reply = if inbound.network.accepts(parcel.sublink, &bytes) && inbound.histogram.is_some() {
-                inbound.network.dispatch(link, parcel, &bytes, &routers)?
+                inbound.network.dispatch(link, parcel, &bytes, &routers, &self.auth_preferences)?
             } else {
                 let binding = inbound.histogram.as_mut().ok_or_else(|| protocol("unexpected network parcel route"))?;
                 binding.dispatch(link, parcel, &bytes, &routers)?
@@ -801,7 +805,10 @@ impl ExchangePeer<'_> {
         Ok(())
     }
 
-    async fn head(&self, response: TransportHead) -> io::Result<()> {
+    async fn head(&self, mut response: TransportHead) -> io::Result<()> {
+        if response.head.status == 401 {
+            response.auth_preferences = Some(*self.socket.auth_preferences.lock().expect("auth preferences mutex poisoned"));
+        }
         self.mark(WorkerPhase::ResponseHead).await?;
         self.socket.send(&ServerMessage::Head { id: self.id, response }).await
     }
@@ -937,7 +944,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
             let delivery = if streaming { BodyDelivery::Resource } else { BodyDelivery::Buffered };
-            if observe.try_send(TransportHead { head, delivery, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
+            if observe.try_send(TransportHead { head, delivery, auth_preferences: None, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
         let info = fields.into_info(url)?;

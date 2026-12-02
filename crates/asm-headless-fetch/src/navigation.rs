@@ -203,7 +203,7 @@ impl PageNetwork {
             cdp.set_verified_chain(head.verified_chain.as_deref());
             cdp.set_certificate_transparency(response.certificate_transparency.map(|ct| ct.0));
             if let Some(tls) = head.tls { cdp.set_tls_parameters(Some(tls.version), Some(tls.suite)); }
-            let action = cdp.authenticate_response(head.status, &fields).await;
+            let action = cdp.authenticate_response(response.auth_preferences.unwrap_or_default(), head.status, &fields).await;
             if matches!(action, HeadAction::Finish) { return Ok(action); }
             cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
             Ok(if cdp.finish_at_download_recovery_head() { HeadAction::Finish } else { HeadAction::Read })

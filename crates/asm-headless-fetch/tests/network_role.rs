@@ -433,9 +433,9 @@ fn a_cancellation_reaches_the_tls_socket_and_the_process_can_fetch_again() {
     relay.stop_and_join();
 }
 
-fn start_transferred_fetcher() -> (UnixStream, services::ProcessGuard, services::NodeLinkMemory, services::RouterState) {
+fn start_transferred_fetcher(relay: SocketAddr) -> (UnixStream, services::ProcessGuard, services::NodeLinkMemory, services::RouterState) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
-    command.args(["--network-role", "127.0.0.1:1", "--bootstrap-anchor"]);
+    command.args(["--network-role", &relay.to_string(), "--bootstrap-anchor"]);
     let (channel, guard) = services::NetworkProcess::spawn_with_bootstrap(command, ROOT).unwrap().into_parts();
     let (mut socket, link) = channel.into_linked_stream();
     let link = link.unwrap();
@@ -453,7 +453,7 @@ fn start_transferred_fetcher() -> (UnixStream, services::ProcessGuard, services:
 
 #[test]
 fn transferred_fetcher_answers_queued_and_central_pings() {
-    let (mut socket, guard, link, state) = start_transferred_fetcher();
+    let (mut socket, guard, link, state) = start_transferred_fetcher("127.0.0.1:1".parse().unwrap());
     let mut ping = *include_bytes!("../../services/tests/data/hydrogen-fetcher-first-request.bin");
     for sequence in 0u64..2 {
         if sequence == 1 {
@@ -509,7 +509,7 @@ fn fetch_on_initial_portal(socket: &mut UnixStream, request_node: u64, response_
 
 #[test]
 fn a_pending_fetcher_releases_its_unstable_block_on_worker_close() {
-    let (mut socket, guard, link, state) = start_transferred_fetcher();
+    let (mut socket, guard, link, state) = start_transferred_fetcher("127.0.0.1:1".parse().unwrap());
     fetch_on_initial_portal(&mut socket, 2, 0);
     assert!(!state.both_sides_stable());
     drop(state);
@@ -525,7 +525,9 @@ fn a_pending_fetcher_releases_its_unstable_block_on_worker_close() {
 
 #[test]
 fn native_network_service_replies_after_binding_its_initial_remotes() {
-    replay_network_startup(None, None);
+    let (socket, guard) = replay_network_startup(None, None, "127.0.0.1:1".parse().unwrap());
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(guard.finish().unwrap().success());
 }
 
 #[test]
@@ -533,7 +535,9 @@ fn native_network_service_writes_proxied_events_to_the_granted_file() {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::from(rustix::fs::memfd_create("netlog", rustix::fs::MemfdFlags::CLOEXEC).unwrap());
     let capture = std::env::var_os("MANGANESE_NETLOG_CAPTURE").map(std::path::PathBuf::from);
-    replay_network_startup(Some(&file), capture.as_deref());
+    let (socket, guard) = replay_network_startup(Some(&file), capture.as_deref(), "127.0.0.1:1".parse().unwrap());
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(guard.finish().unwrap().success());
     file.seek(SeekFrom::Start(0)).unwrap();
     let log: serde_json_lenient::Value = serde_json_lenient::from_reader(file).unwrap();
     let events: serde_json_lenient::Value = serde_json_lenient::from_slice(include_bytes!("../../services/tests/data/hydrogen-netlog-verifier-events.json")).unwrap();
@@ -552,8 +556,8 @@ fn native_network_service_writes_proxied_events_to_the_granted_file() {
     assert_eq!(log["constants"]["logCaptureMode"], "Default");
 }
 
-fn replay_network_startup(output: Option<&std::fs::File>, capture: Option<&Path>) {
-    let (mut socket, guard, link, histogram) = start_transferred_fetcher();
+fn replay_network_startup(output: Option<&std::fs::File>, capture: Option<&Path>, relay: SocketAddr) -> (UnixStream, services::ProcessGuard) {
+    let (mut socket, guard, link, histogram) = start_transferred_fetcher(relay);
     socket.write_all(include_bytes!("../../services/tests/data/hydrogen-fetcher-first-request.bin")).unwrap();
     let mut pong = [0; services::parcel::HEADER_BYTES + 64];
     socket.read_exact(&mut pong).unwrap();
@@ -658,6 +662,54 @@ fn replay_network_startup(output: Option<&std::fs::File>, capture: Option<&Path>
     assert_eq!((reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len), (15, 3, 1, 96));
     socket.read_exact(&mut payload).unwrap();
     assert_eq!(payload[24..32], 457u64.to_le_bytes());
+    (socket, guard)
+}
+
+#[test]
+fn native_auth_updates_reach_subsequent_unauthorized_response_heads() {
+    let serve = || RelayMode::Replay { response: b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=basic\r\nWWW-Authenticate: Digest realm=digest, nonce=nonce\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(), hold_open: false };
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![serve(), serve()]));
+    let (mut socket, guard) = replay_network_startup(None, None, relay.address());
+    let mut node = 12u64;
+    let mut service_sequence = 5u64;
+    let mut send_config = |socket: &mut UnixStream, node: &mut u64, packet: &[u8]| {
+        let mut packet = packet.to_vec();
+        packet[24..32].copy_from_slice(&node.to_le_bytes());
+        packet[48..56].copy_from_slice(&16u64.to_le_bytes());
+        packet[56..64].copy_from_slice(&service_sequence.to_le_bytes());
+        socket.write_all(&packet).unwrap();
+        *node += 1;
+        service_sequence += 1;
+    };
+    send_config(&mut socket, &mut node, include_bytes!("../../services/tests/data/hydrogen-set-up-http-auth.bin"));
+    for (i, (prefs, basic, digest)) in [
+        (include_bytes!("../../services/tests/data/hydrogen-configure-http-auth-basic.bin"), true, false),
+        (include_bytes!("../../services/tests/data/hydrogen-configure-http-auth-digest.bin"), false, true),
+    ].into_iter().enumerate() {
+        send_config(&mut socket, &mut node, prefs);
+        let id = i + 1;
+        let fetch = serde_json_lenient::json!({"Fetch":{"id":id, "url":"http://forms.test/auth", "parameters":"Raw", "trace":false}}).to_string();
+        let parcel = services::parcel::InlineParcel { sublink: 1, node_sequence: node, parcel_sequence: 2 + i as u64, payload_len: fetch.len() };
+        socket.write_all(&parcel.header().unwrap()).unwrap();
+        socket.write_all(fetch.as_bytes()).unwrap();
+        socket.write_all(&[0; 7][..parcel.padding()]).unwrap();
+        node += 1;
+        for method in ["Head", "Finished"] {
+            let mut header = [0; services::parcel::HEADER_BYTES];
+            socket.read_exact(&mut header).unwrap();
+            let reply = services::parcel::InlineParcel::decode(&header).unwrap();
+            let mut bytes = vec![0; reply.payload_len + reply.padding()];
+            socket.read_exact(&mut bytes).unwrap();
+            let value: serde_json_lenient::Value = serde_json_lenient::from_slice(&bytes[..reply.payload_len]).unwrap();
+            assert_eq!(value[method]["id"], id, "{value}");
+            if method == "Head" {
+                let head = &value["Head"]["response"];
+                assert_eq!(head["head"]["status"], 401);
+                assert_eq!(head["auth_preferences"], serde_json_lenient::json!({"basic":basic, "digest":digest, "basic_over_http":true}));
+            }
+        }
+    }
     socket.shutdown(std::net::Shutdown::Write).unwrap();
     assert!(guard.finish().unwrap().success());
+    relay.stop_and_join();
 }

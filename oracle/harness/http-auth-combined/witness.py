@@ -84,12 +84,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/http-auth-combined/witness.py "$BROWSER/chrome"')
     parser.add_argument('chrome', nargs='?', type=chrome_path, help='path to the pinned browser executable')
     parser.add_argument('--candidate', action='store_true', help='read the candidate CDP endpoint from stdin')
+    parser.add_argument('--managed', choices=('basic', 'digest'), help='exercise the running managed Hydrogen session')
     args = parser.parse_args()
-    if args.candidate == (args.chrome is not None):
-        parser.error('supply either a Hydrogen browser or --candidate')
+    if sum((args.candidate, args.chrome is not None, args.managed is not None)) != 1:
+        parser.error('choose a Hydrogen executable, --candidate, or --managed')
     with contextlib.ExitStack() as cleanup:
         origins = []
-        for case in CASES:
+        cases = CASES
+        if args.managed:
+            cases = [Case('managed-schemes', ('Basic realm="basic"', 'Digest realm="witness", nonce="testnonce", qop="auth", algorithm=MD5'),
+                          args.managed, 'witness' if args.managed == 'digest' else 'basic')]
+        for case in cases:
             origin = Origin(case)
             cleanup.callback(origin.server_close)
             thread = threading.Thread(target=origin.serve_forever)
@@ -97,6 +102,11 @@ def main() -> None:
             cleanup.callback(thread.join)
             cleanup.callback(origin.shutdown)
             origins.append(origin)
+        if args.managed:
+            client = Cdp.connect_when_ready()
+            cleanup.callback(client.close)
+            exercise(client, origins)
+            return
         if args.candidate:
             print(*(origin.server_port for origin in origins), flush=True)
             client = Cdp.connect(sys.stdin.readline().strip())
