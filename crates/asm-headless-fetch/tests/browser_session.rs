@@ -221,25 +221,30 @@ fn network_witness_role(relay: SocketAddr) -> NetworkRole {
 
 #[test]
 fn basic_credentials_stay_in_their_protection_space() {
-    run_auth_fixture("http-auth/witness.py", &["--protection-space"], &[0, 0, 0, 0, 0, 0, 1, 0, 0], 8);
+    run_origin_fixture("http-auth/witness.py", &["--protection-space"], &[0, 0, 0, 0, 0, 0, 1, 0, 0], 8);
 }
 
 #[test]
 fn digest_credentials_match_the_frozen_browser_at_the_origin() {
-    run_auth_fixture("http-auth-digest/witness.py", &[], &[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8], 9);
+    run_origin_fixture("http-auth-digest/witness.py", &[], &[0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8], 9);
 }
 
 #[test]
 fn digest_reuse_renews_a_stale_nonce_before_reading_its_body() {
-    run_auth_fixture("http-auth-digest/witness.py", &["--reuse"], &[0; 7], 5);
+    run_origin_fixture("http-auth-digest/witness.py", &["--reuse"], &[0; 7], 5);
 }
 
 #[test]
 fn combined_authentication_fields_offer_only_their_first_challenge() {
-    run_auth_fixture("http-auth-combined/witness.py", &[], &[0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6], 12);
+    run_origin_fixture("http-auth-combined/witness.py", &[], &[0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 5, 6], 12);
 }
 
-fn run_auth_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
+#[test]
+fn document_content_streams_while_the_origin_connection_is_open() {
+    run_origin_fixture("network-stream-content/witness.py", &[], &[0; 4], 4);
+}
+
+fn run_origin_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
         let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);
         let mut child = FixtureProbe(Command::new("python3").arg("-B").arg(probe).arg("--candidate").args(arguments)

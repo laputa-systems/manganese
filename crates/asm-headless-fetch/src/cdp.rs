@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
-use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentInterception, DocumentRequest, EventPublisher};
+use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentCapture, DocumentInterception, DocumentRequest, EventPublisher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
@@ -11,7 +11,7 @@ use net_policy::http_auth::BasicCredentials;
 use crate::content_decoding::{self, BodyMode};
 use crate::document_cache::{MAX_ENTRY_BYTES, Validated};
 use crate::http_auth::{Challenge, CredentialCache, Identity};
-use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
+use crate::network_role::{BodyDelivery, DocumentTransfer, MAX_DOCUMENT_BYTES, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
 
 pub const ERR_FAILED: i32 = -2;
@@ -117,13 +117,14 @@ pub struct Cdp {
     response_head: Option<smol::channel::Sender<ResponseHead>>,
     transport_head: Option<smol::channel::Sender<TransportHead>>,
     transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
-    transport_download: Option<TransportDownload>,
+    transport_body: Option<TransportBody>,
     transport_length: Cell<Option<usize>>,
     record_response_identity: bool,
     response_identity: RefCell<Option<ResponseIdentity>>,
     cache_body_capture: RefCell<CacheBodyCapture>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
-    document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
+    document_capture: Option<DocumentCapture>,
+    live_document: Cell<bool>,
     fetch_publisher: Option<EventPublisher>,
     authentication: RefCell<Authentication>,
     credentials: RefCell<Option<CredentialBinding>>,
@@ -188,10 +189,11 @@ impl std::fmt::Debug for Authentication {
 }
 
 #[derive(Debug)]
-struct TransportDownload {
+struct TransportBody {
     transfer: DocumentTransfer,
     outgoing: smol::channel::Sender<OutgoingChunk>,
-    active: Cell<bool>,
+    delivery: Cell<BodyDelivery>,
+    transferred: Cell<usize>,
 }
 
 impl Default for Cdp {
@@ -206,7 +208,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_body: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -222,15 +224,15 @@ impl Cdp {
         Self { transport_head: Some(transport_head), ..Self::disabled() }
     }
 
-    pub(crate) fn with_transport_download(transport_head: smol::channel::Sender<TransportHead>, transfer: DocumentTransfer,
+    pub(crate) fn with_transport_body(transport_head: smol::channel::Sender<TransportHead>, transfer: DocumentTransfer,
         outgoing: smol::channel::Sender<OutgoingChunk>, transport_head_decision: Option<smol::channel::Receiver<HeadAction>>) -> Self {
-        Self { transport_download: Some(TransportDownload { transfer, outgoing, active: Cell::default() }),
+        Self { transport_body: Some(TransportBody { transfer, outgoing, delivery: Cell::default(), transferred: Cell::default() }),
             transport_head_decision,
             ..Self::with_transport_head(transport_head) }
     }
 
     fn decoding_mode(&self, mode: BodyMode) -> BodyMode {
-        if self.transport_download.as_ref().is_some_and(|download| download.active.get()) { BodyMode::Raw } else { mode }
+        if self.transport_body.as_ref().is_some_and(|body| body.delivery.get() == BodyDelivery::Download) { BodyMode::Raw } else { mode }
     }
 
     pub(crate) fn capture_cache_body(&self) { self.cache_body_capture.replace(CacheBodyCapture::Capture); }
@@ -520,20 +522,25 @@ impl Cdp {
         }
         let is_download = crate::download::is_download(status, headers, mime_type);
         let starts_download = is_download && (200..300).contains(&status) && !matches!(status, 204 | 205);
+        let live_document = matches!(status, 200 | 206) && !starts_download && !from_disk_cache
+            && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding"));
+        self.live_document.set(live_document);
         if let Some(sender) = &self.transport_head {
-            let streams_download = self.transport_download.as_ref().is_some_and(|download| {
-                let active = match download.transfer {
-                    DocumentTransfer::Navigation => starts_download,
-                    DocumentTransfer::DownloadRecovery => matches!(status, 200 | 206),
+            let delivery = self.transport_body.as_ref().map_or(BodyDelivery::Buffered, |body| {
+                let delivery = match body.transfer {
+                    DocumentTransfer::Navigation if starts_download => BodyDelivery::Download,
+                    DocumentTransfer::Navigation if live_document => BodyDelivery::Document,
+                    DocumentTransfer::DownloadRecovery if matches!(status, 200 | 206) => BodyDelivery::Download,
+                    _ => BodyDelivery::Buffered,
                 };
-                download.active.set(active);
-                active
+                body.delivery.set(delivery);
+                delivery
             });
             let head = NetworkHead { status, status_text: status_text.into(), protocol: protocol.into(),
                 mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 verified_chain: self.verified_chain.borrow().clone(),
                 tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) };
-            let _ = sender.try_send(TransportHead { head, streams_download,
+            let _ = sender.try_send(TransportHead { head, delivery,
                 certificate_transparency: self.certificate_transparency.get().map(ReportedCt) });
         }
         let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
@@ -605,18 +612,31 @@ impl Cdp {
         self.download = Some(download);
     }
 
-    pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) {
-        if let Some(download) = &self.transport_download && download.active.get() {
-            if chunk.is_empty() { return; }
+    pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) -> Result<(), http1::client::SendError> {
+        if let Some(transport) = &self.transport_body && transport.delivery.get() != BodyDelivery::Buffered {
+            if chunk.is_empty() { return Ok(()); }
+            let delivery = transport.delivery.get();
+            if delivery == BodyDelivery::Document {
+                let transferred = transport.transferred.get();
+                if chunk.len() > MAX_DOCUMENT_BYTES - transferred {
+                    self.loading_failed(&error_text(ERR_FAILED), false);
+                    return Err(http1::client::SendError::Net(http1::net_error::NetError::Failed));
+                }
+                transport.transferred.set(transferred + chunk.len());
+            }
             let (sent, ack) = smol::channel::bounded(1);
-            if download.outgoing.send(OutgoingChunk { bytes: chunk.to_vec(), sent }).await.is_ok() {
+            if transport.outgoing.send(OutgoingChunk { bytes: chunk.to_vec(), delivery, sent }).await.is_ok() {
                 let _ = ack.recv().await;
             }
         } else if let Some(download) = &self.download && download.consumes_response() {
             download.append(chunk).await;
         } else {
             body.extend_from_slice(chunk);
+            if self.live_document.get() && let Some(capture) = &self.document_capture {
+                capture.receive_chunk(chunk, timestamp());
+            }
         }
+        Ok(())
     }
 
     pub(crate) async fn receive_download_chunk(&self, chunk: &[u8]) -> std::io::Result<()> {
@@ -630,9 +650,11 @@ impl Cdp {
         if let Some(download) = &self.download { download.finish().await; }
     }
 
-    pub(crate) fn capture_document(&mut self, capture: devtools_endpoint::endpoint::DocumentCapture) {
+    pub(crate) fn capture_document(&mut self, capture: DocumentCapture) {
         self.document_capture = Some(capture);
     }
+
+    pub(crate) fn document_capture(&self) -> Option<DocumentCapture> { self.document_capture.clone() }
 
     pub(crate) fn body_finished(&self, encoded_length: usize, fields: &[(&[u8], &[u8])], body: &[u8]) {
         self.transport_length.set(Some(encoded_length));
@@ -692,6 +714,7 @@ impl Cdp {
     fn publish_terminal(&self, method: &str, extra: &str) {
         if let Some(navigation) = &self.navigation {
             if navigation.terminal.replace(true) { return; }
+            if method == "Network.loadingFailed" && let Some(capture) = &self.document_capture { capture.fail(); }
             let timestamp = timestamp();
             (navigation.publish)(&format!("{{\"method\":{},\"params\":{{\"requestId\":{},\"timestamp\":{timestamp}{extra}}}}}", string(method), string(&navigation.loader_id)));
         }

@@ -1849,7 +1849,7 @@ impl HttpsExchange<'_, '_> {
                         match next {
                             Some(Ok(chunk)) => {
                                 transferred += chunk.len();
-                                cdp.receive_chunk(&chunk, &mut body).await;
+                                cdp.receive_chunk(&chunk, &mut body).await.map_err(body_error)?;
                             }
                             Some(Err(error)) => {
                                 if matches!(error, SendError::Net(http1::net_error::NetError::ContentLengthMismatch))
@@ -2013,7 +2013,7 @@ async fn complete_h2_response(
     let mut body = Vec::new();
     while let Some(chunk) = response.next_chunk().await {
         match chunk {
-            Ok(chunk) => cdp.receive_chunk(&chunk, &mut body).await,
+            Ok(chunk) => cdp.receive_chunk(&chunk, &mut body).await.map_err(body_error)?,
             Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
                 && error.reason() == Some(H2_NO_ERROR) => break,
             Err(error) => {

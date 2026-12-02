@@ -1146,7 +1146,7 @@ async fn fetch_prepared_events(
         match next {
             Some(Ok(chunk)) => {
                 transferred += chunk.len();
-                cdp.receive_chunk(&chunk, &mut body).await;
+                cdp.receive_chunk(&chunk, &mut body).await?;
                 if let Some(ChunkSignal { first, progress }) = signal {
                     progress.store(body.len(), Ordering::SeqCst);
                     if !signalled {

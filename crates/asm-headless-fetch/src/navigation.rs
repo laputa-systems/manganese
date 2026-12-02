@@ -134,7 +134,7 @@ impl PageNetwork {
             crate::document_cache::Lookup::Repair(repair) => {
                 let result = repair.deliver(&expected, cdp, |request| async {
                     let parameters = RequestParameters::Document { fields: RequestFields::from_info(request),
-                        transfer: DocumentTransfer::Navigation, intercept_head: false, capture_cache_body: false };
+                        transfer: DocumentTransfer::Navigation, capture_cache_body: false };
                     let identity = RefCell::new(None);
                     let reply = process.request(url, parameters, |response| {
                         let head = response.head;
@@ -155,8 +155,8 @@ impl PageNetwork {
             }
         };
         let capture_cache_body = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
-        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, intercept_head, capture_cache_body };
-        let reply = process.request_with_download(url, parameters, |response| async move {
+        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected), transfer, capture_cache_body };
+        let reply = process.request_with_download(url, parameters, cdp.document_capture(), |response| async move {
             let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
             if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }

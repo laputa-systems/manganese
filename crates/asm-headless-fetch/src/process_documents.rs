@@ -4,10 +4,11 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
+use devtools_endpoint::endpoint::{DocumentCapture, monotonic_timestamp};
 use diagnostics::Collector;
 use smol::channel::{Receiver, Sender};
 
-use crate::network_role::{BODY_FRAME, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkRole,
+use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundResponse, MAX_ACTIVE_REQUESTS, NetworkRole,
     ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, ServerMessage, Socket, TransportHead};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
@@ -24,6 +25,7 @@ struct Request {
     parameters: RequestParameters,
     notices: Sender<Notice>,
     result: Sender<Result<ProcessResponse, ProcessFailure>>,
+    document_capture: Option<DocumentCapture>,
 }
 
 struct ActiveRequest<'a> {
@@ -33,6 +35,7 @@ struct ActiveRequest<'a> {
     cancelled: bool,
     waits_for_decision: bool,
     download: DownloadState,
+    document_capture: Option<DocumentCapture>,
     trace: Option<&'a Collector>,
 }
 
@@ -64,17 +67,17 @@ impl ProcessDocuments {
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
-        self.request_with_download(url, parameters, |response| std::future::ready(observe(response)), |_| async { Err(protocol("unexpected download data")) })
+        self.request_with_download(url, parameters, None, |response| std::future::ready(observe(response)), |_| async { Err(protocol("unexpected download data")) })
             .await.map_err(|failure| failure.error)
     }
 
-    pub(crate) async fn request_with_download<H, B>(&self, url: &str, parameters: RequestParameters,
+    pub(crate) async fn request_with_download<H, B>(&self, url: &str, parameters: RequestParameters, document_capture: Option<DocumentCapture>,
         mut observe: impl FnMut(TransportHead) -> H, mut consume: impl FnMut(Vec<u8>) -> B)
         -> Result<ProcessResponse, ProcessFailure>
     where H: Future<Output = io::Result<HeadAction>>, B: Future<Output = io::Result<()>> {
         let (send, notices) = smol::channel::bounded(2);
         let (result, completed) = smol::channel::bounded(1);
-        self.requests.send(Request { url: url.into(), parameters, notices: send, result }).await.map_err(|_| service_closed())?;
+        self.requests.send(Request { url: url.into(), parameters, notices: send, result, document_capture }).await.map_err(|_| service_closed())?;
         loop {
             let incoming = smol::future::or(async { Ok(notices.recv().await) }, async { Err(completed.recv().await) }).await;
             let notice = match incoming {
@@ -154,7 +157,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
         };
         match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
             Event::Requested(Err(_)) => return Ok(()),
-            Event::Requested(Ok(Request { url, parameters, notices, result })) => {
+            Event::Requested(Ok(Request { url, parameters, notices, result, document_capture })) => {
                 if result.is_closed() { continue; }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
@@ -164,7 +167,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
                 socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
-                    waits_for_decision, download, trace });
+                    waits_for_decision, download, document_capture, trace });
             }
             Event::Cancel(id) => {
                 let request = active.get_mut(&id).expect("only active requests can be cancelled");
@@ -216,7 +219,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 }
                 match request.response.accept(message)? {
                     Progress::Head(response) => {
-                        if response.streams_download {
+                        if response.delivery == BodyDelivery::Download {
                             if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
                             request.download = DownloadState::Streaming;
                         }
@@ -224,6 +227,12 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                         request.notify(Notice::Head { response, decision_id: request.waits_for_decision.then_some(id) })?;
                     }
                     Progress::Body => (),
+                    Progress::DocumentData(length) => {
+                        if request.waits_for_decision { return Err(protocol("document data precedes its head decision")); }
+                        if let Some(capture) = &request.document_capture {
+                            capture.receive_chunk(request.response.document_tail(length), monotonic_timestamp());
+                        }
+                    }
                     Progress::Complete(Err(ProcessFailure { error: RequestError::Cancelled, .. })) => {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "the network role cancelled without a request"));
                     }

@@ -103,7 +103,6 @@ def main() -> None:
     fixture.LOG = root / 'relays.jsonl'
     requests = []
     release = Event()
-    prefix_sent = Event()
 
     class Origin(fixture.HTTP):
         protocol_version = 'HTTP/1.1'
@@ -126,7 +125,6 @@ def main() -> None:
             if len(requests) == 1 and not args.complete:
                 self.wfile.write(ENTITY[:PREFIX])
                 self.wfile.flush()
-                prefix_sent.set()
                 release.wait(30)
             else:
                 self.wfile.write(ENTITY)
@@ -168,10 +166,6 @@ def main() -> None:
                 if ended['requestId'] != loader or body != {'body': ENTITY.decode('ascii'), 'base64Encoded': False}:
                     raise ValueError('completed transfer differed')
                 received = len(ENTITY)
-            elif args.candidate:
-                if not prefix_sent.wait(5):
-                    raise TimeoutError('origin did not send its held prefix')
-                received = None
             else:
                 stream = client.send('Network.streamResourceContent', {'requestId': loader}, session=page)
                 data = base64.b64decode(stream['bufferedData'])
@@ -184,8 +178,7 @@ def main() -> None:
                 if data != ENTITY[:PREFIX]:
                     raise ValueError(f'initial prefix differed: {len(data)} bytes')
                 received = len(data)
-            observed = f'confirmed {received} received bytes' if received is not None else f'origin sent {PREFIX} bytes and held the response open'
-            print(f'{observed}; killing browser', file=sys.stderr, flush=True)
+            print(f'confirmed {received} received bytes; killing browser', file=sys.stderr, flush=True)
         release.set()
         files = []
         for path in sorted(disk.rglob('*')):

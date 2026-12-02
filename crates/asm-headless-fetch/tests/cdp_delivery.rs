@@ -260,7 +260,7 @@ fn document_security_details_match_the_negotiated_suite() {
         page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
         assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
         page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
-        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
         let response = messages.iter().find(|message| message.contains("Network.responseReceived")).expect("a document response");
         assert!(response.contains(&format!("\"protocol\":\"{protocol}\",\"cipher\":\"{cipher}\",\"keyExchange\":\"{exchange}\"")), "suite {suite:04x}: {response}");
         assert!(response.contains("\"certificateTransparencyCompliance\":\"not-compliant\""));
@@ -300,7 +300,7 @@ fn resumed_document_uses_the_authenticated_session_identity() {
     let root = base64(include_bytes!("../data/rsa-root.der"));
     for (id, expected) in [(1, "New,"), (2, "Reused,")] {
         page.send_text(format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"https://verified.https.test/{id}"}}}}"#).as_bytes());
-        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
         let reply = messages.iter().find(|message| message.contains(&format!("\"id\":{id},"))).expect("the navigation reply");
         let response = messages.iter().find(|message| message.contains("Network.responseReceived")).expect("the network response");
         assert_eq!(response.contains("certificateTransparencyCompliance"), id == 1);
@@ -468,6 +468,13 @@ impl Client {
         let (opcode, payload) = self.read_frame();
         assert_eq!(opcode, 0x81, "the endpoint writes text frames");
         String::from_utf8(payload).expect("a UTF-8 CDP message")
+    }
+
+    fn read_control_text(&mut self) -> String {
+        loop {
+            let message = self.read_text();
+            if !message.contains(r#""method":"Network.dataReceived""#) { return message; }
+        }
     }
 
     fn assert_idle(&mut self) {
@@ -1833,7 +1840,7 @@ fn a_cookie_vary_miss_replaces_an_h1_document_with_a_reusable_h2_document() {
         page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
         assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
         page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/vary"}}"#);
-        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
         let response = messages.iter().find(|s| s.contains("Network.responseReceived")).unwrap();
         assert!(response.contains(&format!(r#""fromDiskCache":{cached}"#)) && response.contains(&format!(r#""protocol":"{protocol}""#)), "{response}");
         assert_eq!(completion_for(&service, &target).outcome.unwrap().body, body);
@@ -1924,7 +1931,7 @@ fn a_sparse_https_document_fetches_only_the_missing_interval_after_restart() {
         page.send_text(format!(r#"{{"id":2,"method":"Network.setExtraHTTPHeaders","params":{{"headers":{{"Range":"bytes={range}"}}}}}}"#).as_bytes());
         assert_eq!(page.read_text(), r#"{"id":2,"result":{}}"#);
         page.send_text(br#"{"id":3,"method":"Page.navigate","params":{"url":"https://verified.https.test/sparse"}}"#);
-        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
         let response = messages.iter().find(|message| message.contains("Network.responseReceived")).unwrap();
         assert!(response.contains(r#""protocol":"http/1.1""#));
         assert!(response.contains(r#""securityState":"secure""#));
@@ -1969,7 +1976,7 @@ fn a_truncated_https_document_resumes_with_a_verified_connection_after_restart()
         page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
         assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
         page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/truncated"}}"#);
-        let messages: Vec<_> = (0..4).map(|_| page.read_text()).collect();
+        let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
         let response = messages.iter().find(|message| message.contains("Network.responseReceived")).unwrap();
         assert!(response.contains(r#""securityState":"secure""#));
         assert!(response.contains(&format!(r#""fromDiskCache":{hit}"#)), "{response}");

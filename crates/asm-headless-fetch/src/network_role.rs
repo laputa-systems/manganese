@@ -22,7 +22,7 @@ use crate::resource_fetch::{HeadAction, HeadDecision, ResourcePoolKey};
 use crate::network_trace::{Stamp, WorkerPhase};
 
 pub(crate) const BODY_FRAME: usize = 64 * 1024;
-const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
@@ -48,12 +48,12 @@ pub(crate) enum ServerMessage {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum RequestParameters {
     Raw,
-    Document { fields: RequestFields, transfer: DocumentTransfer, intercept_head: bool, capture_cache_body: bool },
+    Document { fields: RequestFields, transfer: DocumentTransfer, capture_cache_body: bool },
     Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
 }
 
 impl RequestParameters {
-    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::Document { intercept_head: true, .. }) }
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::Document { .. }) }
     pub(crate) fn can_stream_download(&self) -> bool { matches!(self, Self::Document { .. }) }
     pub(crate) fn captures_cache_body(&self) -> bool { matches!(self, Self::Document { capture_cache_body: true, .. }) }
 }
@@ -64,13 +64,22 @@ pub(crate) enum DocumentTransfer { Navigation, DownloadRecovery }
 #[derive(Debug)]
 pub(crate) struct OutgoingChunk {
     pub(crate) bytes: Vec<u8>,
+    pub(crate) delivery: BodyDelivery,
     pub(crate) sent: smol::channel::Sender<()>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum BodyDelivery {
+    #[default]
+    Buffered,
+    Document,
+    Download,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct TransportHead {
     pub(crate) head: NetworkHead,
-    pub(crate) streams_download: bool,
+    pub(crate) delivery: BodyDelivery,
     pub(crate) certificate_transparency: Option<ReportedCt>,
 }
 
@@ -200,23 +209,38 @@ impl ServerMessage {
 pub(crate) struct InboundResponse {
     response: Option<NetworkResponse>,
     cache_body: Option<Vec<u8>>,
+    delivery: BodyDelivery,
+    can_stream_document: bool,
 }
 
 pub(crate) enum Progress {
     Head(TransportHead),
     Body,
+    DocumentData(usize),
     Complete(Result<ProcessResponse, ProcessFailure>),
 }
 
 impl InboundResponse {
     pub(crate) fn for_request(parameters: &RequestParameters) -> Self {
-        Self { response: None, cache_body: parameters.captures_cache_body().then(Vec::new) }
+        Self { cache_body: parameters.captures_cache_body().then(Vec::new),
+            can_stream_document: matches!(parameters, RequestParameters::Document { transfer: DocumentTransfer::Navigation, .. }), ..Self::default() }
+    }
+
+    pub(crate) fn document_tail(&self, length: usize) -> &[u8] {
+        let body = &self.response.as_ref().expect("document data has a response head").body;
+        &body[body.len() - length..]
     }
 
     pub(crate) fn accept(&mut self, message: ServerMessage) -> io::Result<Progress> {
         match message {
             ServerMessage::Head { response, .. } if self.response.is_none() => {
-                if response.streams_download || response.head.status != 200 { self.cache_body = None; }
+                if response.delivery == BodyDelivery::Document && (!self.can_stream_document
+                    || !matches!(response.head.status, 200 | 206)
+                    || response.head.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding"))) {
+                    return Err(protocol("unexpected streaming document response head"));
+                }
+                if response.delivery == BodyDelivery::Download || response.head.status != 200 { self.cache_body = None; }
+                self.delivery = response.delivery;
                 self.response = Some(NetworkResponse { status: response.head.status, headers: response.head.headers.clone(), body: Vec::new() });
                 Ok(Progress::Head(response))
             }
@@ -225,13 +249,15 @@ impl InboundResponse {
                 if self.cache_body.as_ref().is_some_and(|body| !body.is_empty()) {
                     return Err(protocol("response data follows cache data"));
                 }
-                if bytes.len() > BODY_FRAME || bytes.len() > MAX_DOCUMENT_BYTES - current.body.len() {
+                if bytes.is_empty() || bytes.len() > BODY_FRAME || bytes.len() > MAX_DOCUMENT_BYTES - current.body.len() {
                     return Err(protocol("network document exceeds its body limit"));
                 }
+                let length = bytes.len();
                 current.body.extend(bytes);
-                Ok(Progress::Body)
+                Ok(if self.delivery == BodyDelivery::Document { Progress::DocumentData(length) } else { Progress::Body })
             }
             ServerMessage::CacheBodyData { bytes, .. } => {
+                if self.delivery == BodyDelivery::Document { return Err(protocol("a live document has no separate cache body")); }
                 let current = self.response.as_ref().ok_or_else(|| protocol("cache data precedes its head"))?;
                 let cache_body = self.cache_body.as_mut().ok_or_else(|| protocol("unexpected cache data"))?;
                 if bytes.is_empty() || bytes.len() > BODY_FRAME || bytes.len() > MAX_ENTRY_BYTES.saturating_sub(current.body.len() + cache_body.len()) {
@@ -250,12 +276,19 @@ impl InboundResponse {
                 Ok(Progress::Complete(Ok(ProcessResponse { response, encoded_length, encoded_body })))
             }
             ServerMessage::Failed { code, .. } => {
-                let truncated_body = self.cache_body.take().filter(|body| !body.is_empty());
-                if truncated_body.is_some() && (code != http1::net_error::NetError::ContentLengthMismatch.code() as i32
-                    || !self.response.as_ref().is_some_and(|response| response.body.is_empty()
+                let incomplete = code == http1::net_error::NetError::ContentLengthMismatch.code() as i32;
+                let truncated_body = if self.delivery == BodyDelivery::Document {
+                    if self.cache_body.take().is_some() && incomplete {
+                        self.response.take().map(|response| response.body).filter(|body| !body.is_empty() && body.len() <= MAX_ENTRY_BYTES)
+                    } else { None }
+                } else {
+                    let truncated = self.cache_body.take().filter(|body| !body.is_empty());
+                    if truncated.is_some() && (!incomplete || !self.response.as_ref().is_some_and(|response| response.body.is_empty()
                         && !response.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding")))) {
-                    return Err(protocol("unexpected truncated cache data"));
-                }
+                        return Err(protocol("unexpected truncated cache data"));
+                    }
+                    truncated
+                };
                 Ok(Progress::Complete(Err(ProcessFailure { error: RequestError::Network(code), truncated_body })))
             }
             ServerMessage::Cancelled { .. } => Ok(Progress::Complete(Err(RequestError::Cancelled.into()))),
@@ -360,10 +393,11 @@ impl NetworkRole {
             if next.id() != id { return Err(protocol("wrong network request ID").into()); }
             match response.accept(next)? {
                 Progress::Head(response) => {
-                    if response.streams_download { return Err(protocol("raw requests cannot stream downloads").into()); }
+                    if response.delivery != BodyDelivery::Buffered { return Err(protocol("raw requests cannot stream").into()); }
                     if !cancelled { observe(&response.head); }
                 }
                 Progress::Body => (),
+                Progress::DocumentData(_) => return Err(protocol("unexpected streaming document data").into()),
                 Progress::Complete(Err(ProcessFailure { error: RequestError::Cancelled, .. })) if !cancelled => {
                     return Err(protocol("the network role cancelled without a request").into());
                 }
@@ -603,7 +637,7 @@ async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestPara
 enum Exchange {
     Cancelled,
     Head(TransportHead),
-    DownloadData(OutgoingChunk),
+    BodyData(OutgoingChunk),
     Finished(Result<ProcessResponse, FetchError>),
 }
 
@@ -624,7 +658,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
         };
         let finished = async { Exchange::Finished(request.as_mut().await) };
         let chunk = async {
-            if let Ok(chunk) = chunks.recv().await { return Exchange::DownloadData(chunk); }
+            if let Ok(chunk) = chunks.recv().await { return Exchange::BodyData(chunk); }
             std::future::pending().await
         };
         match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
@@ -633,13 +667,19 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
                 peer.head(response).await?;
                 reported = true;
             }
-            Exchange::DownloadData(chunk) => {
-                let credits = downloads.as_ref().expect("a streaming document receives download credits");
-                for bytes in chunk.bytes.chunks(BODY_FRAME) {
-                    peer.socket.send(&ServerMessage::DownloadData { id: peer.id, bytes: bytes.to_vec() }).await?;
-                    let granted = smol::future::or(async { let _ = cancelled.recv().await; false },
-                        async { credits.recv().await.is_ok() }).await;
-                    if !granted { return Ok(None); }
+            Exchange::BodyData(chunk) => {
+                    for bytes in chunk.bytes.chunks(BODY_FRAME) {
+                        match chunk.delivery {
+                            BodyDelivery::Document => peer.socket.send(&ServerMessage::Data { id: peer.id, bytes: bytes.to_vec() }).await?,
+                            BodyDelivery::Download => {
+                                peer.socket.send(&ServerMessage::DownloadData { id: peer.id, bytes: bytes.to_vec() }).await?;
+                                let credits = downloads.as_ref().expect("a download consumes credits");
+                                let granted = smol::future::or(async { let _ = cancelled.recv().await; false },
+                                    async { credits.recv().await.is_ok() }).await;
+                                if !granted { return Ok(None); }
+                            }
+                            BodyDelivery::Buffered => unreachable!("buffered bodies are returned at completion"),
+                        }
                 }
                 let _ = chunk.sent.try_send(());
             }
@@ -668,7 +708,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         let gate = |status, fields: &[(&[u8], &[u8])]| {
             let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
-            if observe.try_send(TransportHead { head, streams_download: false, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
+            if observe.try_send(TransportHead { head, delivery: BodyDelivery::Buffered, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
         let info = fields.into_info(url)?;
@@ -682,7 +722,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         return Ok(ProcessResponse { encoded_length: response.body.len(), response, encoded_body: None });
     }
     let cdp = match &parameters {
-        RequestParameters::Document { transfer, .. } => Cdp::with_transport_download(observe, *transfer, body, answer),
+        RequestParameters::Document { transfer, .. } => Cdp::with_transport_body(observe, *transfer, body, answer),
         _ => Cdp::with_transport_head(observe),
     };
     if parameters.captures_cache_body() { cdp.capture_cache_body(); }

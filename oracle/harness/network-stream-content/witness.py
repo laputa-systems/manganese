@@ -123,9 +123,11 @@ def expect_end(client: Cdp, session: str, request: str, failed: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/network-stream-content/witness.py /path/to/browser/chrome. Ctrl-C releases peers and exits by SIGINT.')
-    parser.add_argument('chrome', type=Path, help='pinned Hydrogen browser executable')
+    parser.add_argument('chrome', type=Path, nargs='?', help='pinned Hydrogen browser executable')
+    parser.add_argument('--candidate', action='store_true', help='read the candidate DevTools address from stdin')
     args = parser.parse_args()
-    browser = args.chrome.resolve(strict=True)
+    if args.candidate == (args.chrome is not None):
+        parser.error('supply a Hydrogen browser or --candidate')
     with ExitStack() as cleanup:
         origin = Origin()
         cleanup.callback(origin.server_close)
@@ -133,6 +135,13 @@ def main() -> None:
         worker.start()
         cleanup.callback(worker.join)
         cleanup.callback(origin.shutdown)
+        if args.candidate:
+            print(origin.server_port, flush=True)
+            client = Cdp.connect(sys.stdin.readline().strip())
+            cleanup.callback(client.close)
+            exercise(client, origin, cleanup)
+            return
+        browser = args.chrome.resolve(strict=True)
         profile = cleanup.enter_context(tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp'))
         process = subprocess.Popen([browser, '--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server',
                                     '--remote-debugging-port=0', f'--user-data-dir={profile}', 'about:blank'],
@@ -152,52 +161,56 @@ def main() -> None:
         port, path = active.read_text().splitlines()[:2]
         client = Cdp(f'ws://127.0.0.1:{port}{path}')
         cleanup.callback(client.close)
-        page = client.page()
-        client.send('Network.enable', session=page)
-        missing = {'error': {'code': -32602, 'message': 'Request with the provided ID does not exists'}}
-        finished = {'error': {'code': -32602, 'message': 'Request with the provided ID has already finished loading'}}
-        expect_call(client, page, 'unknown', missing)
-        target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
-        second = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
-        client.send('Network.enable', session=second)
-        for name in ['early', 'buffered', 'failure', 'multi']:
-            stream = Streaming(truncated=name == 'failure')
-            cleanup.callback(stream.prefix.set)
-            cleanup.callback(stream.suffix.set)
-            cleanup.callback(stream.finish.set)
-            origin.streams['/' + name] = stream
-            navigation = client.send('Page.navigate', {'url': f'http://127.0.0.1:{origin.server_port}/{name}'}, page, timeout=5)
-            request = navigation['loaderId']
-            while True:
-                response = client.wait_event('Network.responseReceived', page, timeout=5)
-                if response['requestId'] == request:
-                    break
-            if name == 'early':
-                expect_call(client, page, request, buffered(b''))
-                expect_call(client, page, request, buffered(b''))
-                stream.prefix.set()
-                data_phase(client, page, request, PREFIX, True)
-            else:
-                stream.prefix.set()
-                data_phase(client, page, request, PREFIX, False)
-                if name == 'multi':
-                    data_phase(client, second, request, PREFIX, False)
-                expect_call(client, page, request, buffered(PREFIX))
-                expect_call(client, page, request, buffered(PREFIX))
-            stream.suffix.set()
-            data_phase(client, page, request, SUFFIX, True)
+        exercise(client, origin, cleanup)
+
+
+def exercise(client: Cdp, origin: Origin, cleanup: ExitStack) -> None:
+    page = client.page()
+    client.send('Network.enable', session=page)
+    missing = {'error': {'code': -32602, 'message': 'Request with the provided ID does not exists'}}
+    finished = {'error': {'code': -32602, 'message': 'Request with the provided ID has already finished loading'}}
+    expect_call(client, page, 'unknown', missing)
+    target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
+    second = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+    client.send('Network.enable', session=second)
+    for name in ['early', 'buffered', 'failure', 'multi']:
+        stream = Streaming(truncated=name == 'failure')
+        cleanup.callback(stream.prefix.set)
+        cleanup.callback(stream.suffix.set)
+        cleanup.callback(stream.finish.set)
+        origin.streams['/' + name] = stream
+        navigation = client.send('Page.navigate', {'url': f'http://127.0.0.1:{origin.server_port}/{name}'}, page, timeout=5)
+        request = navigation['loaderId']
+        while True:
+            response = client.wait_event('Network.responseReceived', page, timeout=5)
+            if response['requestId'] == request:
+                break
+        if name == 'early':
+            expect_call(client, page, request, buffered(b''))
+            expect_call(client, page, request, buffered(b''))
+            stream.prefix.set()
+            data_phase(client, page, request, PREFIX, True)
+        else:
+            stream.prefix.set()
+            data_phase(client, page, request, PREFIX, False)
             if name == 'multi':
-                data_phase(client, second, request, SUFFIX, False)
-                expect_call(client, second, request, buffered(PREFIX + SUFFIX))
-            expect_call(client, page, request, buffered(PREFIX + SUFFIX))
-            stream.finish.set()
-            data_phase(client, page, request, TAIL, True)
-            if name == 'multi':
-                data_phase(client, second, request, TAIL, True)
-            expect_end(client, page, request, stream.truncated)
-            expect_call(client, page, request, buffered(PREFIX + SUFFIX + TAIL) if stream.truncated else finished)
-            print(json.dumps({'case': name, 'result': 'matched'}), flush=True)
-        client.send('Browser.close', timeout=5)
+                data_phase(client, second, request, PREFIX, False)
+            expect_call(client, page, request, buffered(PREFIX))
+            expect_call(client, page, request, buffered(PREFIX))
+        stream.suffix.set()
+        data_phase(client, page, request, SUFFIX, True)
+        if name == 'multi':
+            data_phase(client, second, request, SUFFIX, False)
+            expect_call(client, second, request, buffered(PREFIX + SUFFIX))
+        expect_call(client, page, request, buffered(PREFIX + SUFFIX))
+        stream.finish.set()
+        data_phase(client, page, request, TAIL, True)
+        if name == 'multi':
+            data_phase(client, second, request, TAIL, True)
+        expect_end(client, page, request, stream.truncated)
+        expect_call(client, page, request, buffered(PREFIX + SUFFIX + TAIL) if stream.truncated else finished)
+        print(json.dumps({'case': name, 'result': 'matched'}), flush=True)
+    client.send('Browser.close', timeout=5)
 
 
 if __name__ == '__main__':

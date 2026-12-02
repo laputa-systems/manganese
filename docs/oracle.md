@@ -455,9 +455,8 @@ The [abrupt browser death witness](../oracle/harness/http-cache-crash/README.md)
 two kill points on plain HTTP. Both Manganese transports and Hydrogen re-fetch after
 the browser dies with the origin held open mid-body. A kill after CDP completes the
 response and returns its body leaves an entry that all three paths reopen without
-an origin request. The Hydrogen run confirms the mid-body bytes through CDP streaming.
-The Manganese runs use the response head and the origin's flushed prefix as the
-kill condition.
+an origin request. Both browsers confirm the same 65,536-byte mid-body prefix
+through CDP streaming before the interrupted kill.
 
 The [encoded partial-response witness](../oracle/harness/http-cache-encoded-partial/witness.py)
 checks plain HTTP range and restart behavior. A Range request advertises `identity`.
@@ -468,6 +467,26 @@ A truncated gzip 200 reports `ERR_CONTENT_LENGTH_MISMATCH` and leaves no entry.
 The next launch sends an unconditional GET, saves the full encoded stream, and
 serves the exact decoded entity. Both browsers can read the resulting disk entry.
 [Chromium response coding check](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_network_transaction.cc)
+
+### Live document content
+
+For an unencoded network document, `Network.dataReceived` reports bytes as the
+transport receives them. `Network.streamResourceContent` returns all bytes received
+so far and adds base64 data to later notifications for that DevTools session. The
+reply and data notifications follow the order in which the session observes them.
+After a truncated transfer, the retained prefix is still readable. A successful
+transfer uses `Network.getResponseBody` for completed capture.
+
+Four synchronized cases compare Hydrogen with the in-process and execed network
+transports. The execed role waits for the browser to handle the response head,
+then sends bounded data frames using the same body it hands to the document
+consumer. Compressed, cached and non-document streaming remain open.
+[Stream witness](../oracle/harness/network-stream-content/README.md)
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session document_content_streams_while_the_origin_connection_is_open
+```
 
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
@@ -857,7 +876,7 @@ untouched. The origin holds a stale 401 body open until the browser retries
 with the replacement nonce and count 1. The following request uses count 2.
 Requests outside the protection space carry no Digest header. Both transports
 match the pinned browser. The live service allows one automatic nonce renewal
-per navigation. Combined challenges in one field and authentication beyond
+per navigation. Authentication beyond
 top-level server requests remain open.
 [Chromium Digest handler](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_handler_digest.cc)
 
