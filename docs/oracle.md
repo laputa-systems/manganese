@@ -1257,9 +1257,14 @@ The protected URL identifies the document loader. Its constructor runs inside
 the network child's typed CreateLoaderAndStart dispatch. The factory's loading
 flow leads back to its constructor inside CreateURLLoaderFactory. The loader's
 own flow leads forward to SendResponseToClient for the same URL. The origin
-independently checks the authenticated request. Multiple network contexts are
-created during startup. The trace identifies their typed dispatches but does
-not identify which transferred context receiver owns this factory.
+independently checks the authenticated request. The Digest case uses an 8192-byte query value so Hydrogen sends the document
+request inline. Its method and trace nonce match the dispatch for this specific
+document. The captured ResourceRequest contains the expected GET and URL. On
+the browser-to-child channel, the request arrives on a receiver transferred
+by the factory route. That factory route was transferred on the first receiver
+of a typed CreateNetworkContext message. These checks derive each central
+sublink from the capture. The two intermediate transfers carry shared payloads
+whose bytes are absent from the syscall trace.
 
 The candidate browser allocates service, observer and resolver routes from the
 shared ipcz link, binds NetworkService on the initial portal, sends SetParams,

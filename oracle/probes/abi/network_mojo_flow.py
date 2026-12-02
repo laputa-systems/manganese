@@ -13,7 +13,8 @@ def unique(entries: list[T], description: str) -> T:
     return entries[0]
 
 
-def method_names(events: list[dict], interface: str, method: str, sender: int, receiver: int) -> set[tuple[int, int]]:
+def method_names(events: list[dict], interface: str, method: str, sender: int, receiver: int,
+                 dispatch: dict | None = None) -> set[tuple[int, int]]:
     stable = int.from_bytes(hashlib.sha256(f'network::mojom::{interface}::{method}'.encode()).digest()[:4], 'big')
     flows = defaultdict(list)
     local = defaultdict(list)
@@ -27,16 +28,22 @@ def method_names(events: list[dict], interface: str, method: str, sender: int, r
         info = event.get('args', {}).get('chrome_mojo_event_info', {})
         if (event['pid'] == receiver and name == 'Receive mojo message' and info.get('ipc_hash') == stable
                 and info.get('mojo_interface_tag') == f'network.mojom.{interface}'):
-            dispatches.append(key)
+            dispatches.append((key, event is dispatch))
     results = set()
-    for key in dispatches:
+    selected = set()
+    for key, matches in dispatches:
         for name in ('Connector::DispatchMessage', 'Send mojo message', 'mojo::Message::Message'):
             end = unique(local[key, name, 'f'], f'{name} flow end')
             key = unique(flows[name, 's', end['id']], f'{name} flow start')
         if key[0] != sender:
             raise ValueError(f'{method} originated in an unexpected process')
         args = unique(local[key, 'mojo::Message::Message', 'X'], 'Mojo construction')['args']
-        results.add((args['name'], args['trace_nonce']))
+        identity = (args['name'], args['trace_nonce'])
+        results.add(identity)
+        if matches:
+            selected.add(identity)
     if not dispatches or len(results) != len(dispatches):
         raise ValueError(f'missing distinct {method} dispatches')
-    return results
+    if dispatch is not None and not selected:
+        raise ValueError(f'missing selected {method} dispatch')
+    return results if dispatch is None else selected

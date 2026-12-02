@@ -3,6 +3,8 @@
 import argparse
 import ast
 import base64
+from collections.abc import Iterable, Iterator
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -12,7 +14,7 @@ import struct
 import subprocess
 import sys
 
-from network_document_loader import document_loader
+from network_document_loader import document_loader, document_route
 import network_invitation as wire
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
@@ -29,7 +31,7 @@ METHODS = (
 )
 
 
-def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
+def channel_parcels(trace: Path) -> Iterator[bytes]:
     invitation, _ = wire.capture(trace)
     files = list(trace.glob('trace.[0-9]*'))
     roles = wire.census.trace_roles(files)
@@ -39,10 +41,6 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
         with path.open() as lines:
             socket = None
             pending = bytearray()
-            bind = None
-            manager = None
-            service_route = manager_route = None
-            parcels = []
             for line in lines:
                 if not line.startswith('recvmsg(') or not (endpoint := wire.SOCKET.match(line)):
                     continue
@@ -66,39 +64,61 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
                     del pending[:size]
                     if frame[18] != 20:
                         continue
-                    sublink, sequence = struct.unpack_from('<QQ', frame, 48)
-                    if sublink == 1 and sequence == 1:
-                        if (len(frame) != 376 or struct.unpack_from('<II', frame, 216) != (36, 28)
-                                or frame[224:252] != INTERFACE.encode()):
-                            raise ValueError('missing NetworkService receiver')
-                        _, central, buffer, _, state_size, decaying, outgoing, incoming, count, flags = wire.transferred_router(frame)
-                        if central == decaying or (buffer, state_size, outgoing, incoming, count, flags) != (0, 64, 0, 0, len(METHODS), 2):
-                            raise ValueError('unexpected NetworkService transfer descriptor')
-                        bind = frame
-                        service_route = decaying
-                    if sublink == manager_route and sequence == 0 and bind is not None and len(parcels) == 2:
-                        manager = frame
-                    if bind is not None and sublink == service_route:
-                        if sequence != len(parcels) or frame[88:92] != (96).to_bytes(4, 'little'):
-                            raise ValueError('unexpected queued NetworkService parcel')
-                        if sequence == 1:
-                            manager_route = wire.transferred_router(frame)[5]
-                        parcels.append(frame)
-                        if len(parcels) == len(METHODS):
-                            if manager is None:
-                                raise ValueError('missing interleaved network change manager dispatch')
-                            return bind, parcels, manager
+                    yield frame
+            if socket is not None:
+                if pending:
+                    raise ValueError('incomplete frame on network invitation socket')
+                return
+    raise ValueError('missing network invitation socket')
+
+
+def received_parcels(frames: Iterable[bytes]) -> tuple[bytes, list[bytes], bytes]:
+    bind = manager = None
+    service_route = manager_route = None
+    parcels = []
+    for frame in frames:
+        sublink, sequence = struct.unpack_from('<QQ', frame, 48)
+        if sublink == 1 and sequence == 1:
+            if (len(frame) != 376 or struct.unpack_from('<II', frame, 216) != (36, 28)
+                    or frame[224:252] != INTERFACE.encode()):
+                raise ValueError('missing NetworkService receiver')
+            _, central, buffer, _, state_size, decaying, outgoing, incoming, count, flags = wire.transferred_router(frame)
+            if central == decaying or (buffer, state_size, outgoing, incoming, count, flags) != (0, 64, 0, 0, len(METHODS), 2):
+                raise ValueError('unexpected NetworkService transfer descriptor')
+            bind = frame
+            service_route = decaying
+        if sublink == manager_route and sequence == 0 and bind is not None and len(parcels) == 2:
+            manager = frame
+        if bind is not None and sublink == service_route:
+            if sequence != len(parcels) or frame[88:92] != (96).to_bytes(4, 'little'):
+                raise ValueError('unexpected queued NetworkService parcel')
+            if sequence == 1:
+                manager_route = wire.transferred_router(frame)[5]
+            parcels.append(frame)
+            if len(parcels) == len(METHODS):
+                if manager is None:
+                    raise ValueError('missing interleaved network change manager dispatch')
+                return bind, parcels, manager
     raise ValueError('missing complete queued NetworkService transfer')
 
 
-def compare(trace: Path, method_trace: Path, managed: bool = False) -> tuple[bytes, list[bytes], bytes]:
-    bind, parcels, manager = received_parcels(trace)
+def managed_path(scheme: str) -> str:
+    return '/protected?x=' + ('1' if scheme == 'basic' else '1' * 8192)
+
+
+def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tuple[bytes, list[bytes], bytes]:
+    with closing(channel_parcels(trace)) as frames:
+        document_frames = list(frames) if managed == 'digest' else []
+        bind, parcels, manager = received_parcels(document_frames if managed == 'digest' else frames)
     recorded = json.loads(method_trace.read_bytes())['traceEvents']
     processes = {e['pid'] for e in recorded if e['name'] == 'process_name' and e['args']['name'] == f'Service: {INTERFACE}'}
     if len(processes) != 1:
         raise ValueError('missing unique network process in Mojo dispatch trace')
     if managed:
-        document_loader(recorded, next(iter(processes)), 'http://localhost/protected?x=1')
+        url = 'http://localhost' + managed_path(managed)
+        context_ids, request_ids, size = document_loader(recorded, next(iter(processes)), url)
+        if managed == 'digest':
+            document_route(document_frames, context_ids, request_ids, size, url)
     events = sorted((e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == INTERFACE),
                     key=lambda e: e['ts'])
@@ -153,7 +173,7 @@ def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) ->
         try:
             if auth_schemes is not None:
                 script = '/repo/oracle/harness/http-auth-combined/witness.py'
-                print(session.sidecar(['python3', '-B', script, '--managed', auth_schemes],
+                print(session.sidecar(['python3', '-B', script, '--managed', auth_schemes, '--document-path', managed_path(auth_schemes)],
                                       {launch.ROOT / 'oracle': '/repo/oracle:ro'}, timeout=60), flush=True)
             observed = session.probe('--close')
             if not observed['readiness']['ok'] or not observed['shutdown']['ok'] or browser.wait(timeout=15):
@@ -177,7 +197,7 @@ def main() -> None:
         parser.error('--document-service requires --auth-schemes')
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
     directory = capture_startup(root, auth_schemes=args.auth_schemes)
-    bind, parcels, manager = compare(directory, root / 'profile/network-methods.json', args.auth_schemes is not None)
+    bind, parcels, manager = compare(directory, root / 'profile/network-methods.json', args.auth_schemes)
     if args.auth_schemes:
         packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
         params = 64 + struct.unpack_from('<Q', packet, 64)[0]
@@ -204,7 +224,7 @@ def main() -> None:
                         '-v', f'{args.document_service.resolve(strict=True)}:/document-service:ro',
                         '-v', f'{launch.ROOT}/crates/asm-headless-fetch/data/root.der:/root.der:ro',
                         launch.PROBE_IMAGE, 'python3', '-B', '/repo/oracle/harness/http-auth-combined/witness.py',
-                        '--managed', args.auth_schemes, '--document-service', '/document-service'], check=True, timeout=90)
+                        '--managed', args.auth_schemes, '--document-path', managed_path(args.auth_schemes), '--document-service', '/document-service'], check=True, timeout=90)
     print(root)
 
 

@@ -44,12 +44,12 @@ CASES = [
 ]
 
 
-def exercise(client: Cdp, origins: list[Origin], address_override: str | None = None) -> None:
+def exercise(client: Cdp, origins: list[Origin], address_override: str | None = None, path: str = '/protected?x=1') -> None:
     session = auth_page(client)
     for origin in origins:
         case = origin.case
         address = address_override or f'http://127.0.0.1:{origin.server_port}'
-        request, network = navigate(client, session, address + '/protected?x=1')
+        request, network = navigate(client, session, address + path)
         if not case.scheme:
             finish(client, session, network)
             if any(event.get('method') == 'Fetch.authRequired' and event.get('sessionId') == session for event in client.events):
@@ -76,7 +76,7 @@ def exercise(client: Cdp, origins: list[Origin], address_override: str | None = 
             if value != 'Basic dXNlcjpwYXNz':
                 raise ValueError(f'{case.name}: unexpected authorization: {value}')
         else:
-            verify(value, case)
+            verify(value, case, path)
         print(json.dumps({'case': case.name, 'authorization': case.scheme}), flush=True)
 
 
@@ -86,6 +86,7 @@ def main() -> None:
     parser.add_argument('--candidate', action='store_true', help='read the candidate CDP endpoint from stdin')
     parser.add_argument('--managed', choices=('basic', 'digest'), help='exercise the running managed Hydrogen session')
     parser.add_argument('--document-service', type=pathlib.Path, help='launch the candidate for the managed policy comparison')
+    parser.add_argument('--document-path', default='/protected?x=1', help='request target for the managed navigation')
     args = parser.parse_args()
     if args.document_service and not args.managed:
         parser.error('--document-service requires --managed')
@@ -132,7 +133,7 @@ def main() -> None:
                 child = pathlib.Path('/proc') / child_pid
                 if not os.path.samefile(owner / 'exe', child / 'exe'):
                     raise ValueError('document launcher did not exec its own network role')
-            exercise(client, origins, 'http://localhost')
+            exercise(client, origins, 'http://localhost', args.document_path)
             tunnels = [json.loads(line) for line in fixture.LOG.read_text().splitlines()]
             if sum(row['host'] == 'localhost' and row['port'] == 80 for row in tunnels) < 2:
                 raise ValueError('expected separate SOCKS tunnels for the challenge and retry')

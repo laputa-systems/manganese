@@ -1,19 +1,19 @@
 """Identify the managed document's factory, loader and response in Hydrogen's trace."""
 
 import hashlib
+import struct
 
 from network_mojo_flow import method_names, unique
 
 
-def document_loader(events: list[dict], network: int, url: str) -> None:
+def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tuple[int, int]], set[tuple[int, int]], int]:
     browser = unique([e['pid'] for e in events if e['name'] == 'process_name' and
                       e['args']['name'] == 'Browser'], 'browser process')
-    for interface, method in [('NetworkService', 'CreateNetworkContext'), ('NetworkContext', 'CreateURLLoaderFactory'),
-                              ('URLLoaderFactory', 'CreateLoaderAndStart')]:
-        method_names(events, interface, method, browser, network)
-    events = [e for e in events if e['pid'] == network]
-    slices = [e for e in events if e['ph'] == 'X']
-    flows = [e for e in events if e['cat'] == 'loading' and e['ph'] in ('s', 'f')]
+    contexts_sent = method_names(events, 'NetworkService', 'CreateNetworkContext', browser, network)
+    method_names(events, 'NetworkContext', 'CreateURLLoaderFactory', browser, network)
+    received = [e for e in events if e['pid'] == network]
+    slices = [e for e in received if e['ph'] == 'X']
+    flows = [e for e in received if e['cat'] == 'loading' and e['ph'] in ('s', 'f')]
 
     def at_start(flow: dict) -> dict:
         matches = [e for e in slices if e['name'] == flow['name'] and
@@ -60,3 +60,52 @@ def document_loader(events: list[dict], network: int, url: str) -> None:
         raise ValueError('missing preceding network context creation')
     for context in contexts:
         dispatch(context, 'NetworkService', 'CreateNetworkContext')
+    requests_sent = method_names(events, 'URLLoaderFactory', 'CreateLoaderAndStart', browser, network, request)
+    return contexts_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes']
+
+
+def document_route(frames: list[bytes], contexts: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> None:
+    def target(payload: bytes) -> bytes:
+        def dereference(at: int) -> int:
+            return at + struct.unpack_from('<Q', payload, at)[0]
+        request = dereference(80)
+        method = dereference(request + 8)
+        if payload[method:method + 11] != struct.pack('<II', 11, 3) + b'GET':
+            raise ValueError('unexpected managed request method')
+        address = dereference(request + 16)
+        text = dereference(address + 8)
+        extent, length = struct.unpack_from('<II', payload, text)
+        if extent != 8 + length or text + extent > len(payload):
+            raise ValueError('invalid managed request URL extent')
+        return payload[text + 8:text + extent]
+
+    parents: dict[int, int] = {}
+    context_routes = set()
+    document_routes = []
+    for frame in frames:
+        route, = struct.unpack_from('<Q', frame, 48)
+        data, _, routers = struct.unpack_from('<III', frame, 88)
+        payload = b''
+        if data:
+            length, = struct.unpack_from('<I', frame, data + 20)
+            payload = frame[data + 24:data + 24 + length]
+        identity = struct.unpack_from('<I4xI', payload, 12) if len(payload) >= 56 else None
+        if identity in requests and len(payload) == size and target(payload) == url.encode():
+            factory = parents.get(route)
+            if factory is None or parents.get(factory) not in context_routes:
+                raise ValueError('document factory receiver did not originate on a captured NetworkContext')
+            document_routes.append(route)
+        if not routers:
+            continue
+        extent, count = struct.unpack_from('<II', frame, routers + 16)
+        if extent != 8 + 96 * count or routers + 16 + extent > len(frame):
+            raise ValueError('invalid captured router table')
+        central, = struct.unpack_from('<Q', frame, routers + 32)
+        if central in parents:
+            raise ValueError('duplicate transferred receiver')
+        parents[central] = route
+        if identity in contexts:
+            if struct.unpack_from('<III', payload, 56) != (24, 0, 0):
+                raise ValueError('unexpected NetworkContext receiver index')
+            context_routes.add(central)
+    unique(document_routes, 'inline managed document request')
