@@ -1,5 +1,9 @@
 //! The ipcz AcceptParcel encoding for inline payloads, shared blocks and transferred handles.
 
+mod route_closed;
+#[doc(inline)]
+pub use route_closed::RouteClosed;
+
 mod body_pipe;
 #[doc(inline)]
 pub use body_pipe::{BodyPipe, BodyPipeGrant, BodyPipeParcel, BodyPipeProducer};

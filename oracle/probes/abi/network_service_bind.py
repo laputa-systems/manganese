@@ -31,7 +31,7 @@ METHODS = (
 )
 
 
-def channel_parcels(trace: Path) -> Iterator[bytes]:
+def channel_parcels(trace: Path, message_id: int = 20) -> Iterator[bytes]:
     invitation, _ = wire.capture(trace)
     files = list(trace.glob('trace.[0-9]*'))
     roles = wire.census.trace_roles(files)
@@ -62,7 +62,7 @@ def channel_parcels(trace: Path) -> Iterator[bytes]:
                         break
                     frame = bytes(pending[:size])
                     del pending[:size]
-                    if frame[18] != 20:
+                    if frame[18] != message_id:
                         continue
                     yield frame
             if socket is not None:
@@ -70,6 +70,18 @@ def channel_parcels(trace: Path) -> Iterator[bytes]:
                     raise ValueError('incomplete frame on network invitation socket')
                 return
     raise ValueError('missing network invitation socket')
+
+
+def document_factory_close(directory: Path, start: bytes) -> bytes:
+    factory, sequence = struct.unpack_from('<QQ', start, 48)
+    closures = [packet for packet in channel_parcels(directory, 22)
+                if struct.unpack_from('<Q', packet, 48)[0] == factory]
+    close, = closures
+    if (len(close) != 64 or struct.unpack_from('<Q', close, 40)[0] != 24
+            or struct.unpack_from('<Q', close, 56)[0] != sequence + 1
+            or struct.unpack_from('<Q', close, 24)[0] <= struct.unpack_from('<Q', start, 24)[0]):
+        raise ValueError('factory closure does not follow the final document request')
+    return close
 
 
 def received_parcels(frames: Iterable[bytes]) -> tuple[bytes, list[bytes], bytes]:
@@ -215,6 +227,7 @@ def main() -> None:
     if route is not None:
         (root / 'browser-factory.bin').write_bytes(route.browser_factory)
         (root / 'document-start.bin').write_bytes(route.start_frame)
+        (root / 'document-factory-close.bin').write_bytes(document_factory_close(directory, route.start_frame))
         (root / 'document-factory-transfer.bin').write_bytes(route.factory)
         head, end = document_client_frames(directory, route.client)
         (root / 'document-client-head.bin').write_bytes(head)

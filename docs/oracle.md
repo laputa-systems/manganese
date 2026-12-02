@@ -1279,6 +1279,11 @@ whose bytes are absent from the syscall trace. For the owning context, the
 comparison decodes the configured user agent and language and checks both
 headers on the initial origin connection and its authenticated retry. The run directory contains
 `document-factory-transfer.bin`, the frame that transferred the factory receiver.
+The Digest run also saves `document-factory-close.bin`. Its RouteClosed frame
+names the document factory and gives the sequence length through its last GET.
+During candidate startup the browser closes its original factory receiver after
+Clone and QueryVersion. The child releases that receiver's shared state and
+answers QueryVersion on the surviving clone before serving requests.
 
 The candidate browser allocates service, observer and resolver routes from the
 shared ipcz link, binds NetworkService on the initial portal, sends SetParams,

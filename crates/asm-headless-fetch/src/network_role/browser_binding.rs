@@ -61,7 +61,7 @@ impl Socket {
         (&self.stream).write_all(&frame).await?;
         if let Some(data) = fragment { data.sent(); }
         for transfer in reservations { transfer.sent(); }
-        self.browser_routes.extend(states);
+        self.browser_routes.extend(links.iter().copied().zip(states));
         advance(node)
     }
 
@@ -104,12 +104,15 @@ impl Socket {
         let parameters = super::native_service::factory::create_message()?;
         self.transfer_receivers(context, 1, &mut node, &parameters, &[factory]).await?;
         self.transfer_receivers(factory, 0, &mut node, &super::native_service::factory::clone_message(), &[clone]).await?;
-        self.write_native_parcel(clone, 0, &mut node, &query).await?;
         self.write_parcel(factory, 1, &mut node, &query).await?;
+        let closed = services::parcel::RouteClosed { node_sequence: node, sublink: factory, sequence_length: 2 };
+        (&self.stream).write_all(&closed.frame()).await?;
+        advance(&mut node)?;
+        self.write_native_parcel(clone, 0, &mut node, &query).await?;
 
         let mut reader = crate::socket_io::ParcelReader(&self.stream);
         let mut received = 0;
-        for route in [service, context, clone, factory] {
+        for route in [service, context, factory, clone] {
             let mut header = [0; HEADER_BYTES];
             reader.read_exact(&mut header[..8]).await?;
             services::parcel::validate_channel_prefix(header[..8].try_into().unwrap())?;
@@ -134,9 +137,10 @@ impl Socket {
             }
             advance(&mut received)?;
         }
-        if self.browser_routes.iter().any(|state| !state.both_sides_stable()) {
+        if self.browser_routes.values().any(|state| !state.both_sides_stable()) {
             return Err(protocol("native receiver did not stabilize"));
         }
+        self.browser_routes.remove(&factory);
         self.sending.get_mut().node = node;
         self.sending.get_mut().initial = 1;
         self.receiving.get_mut().sequences.node = received;

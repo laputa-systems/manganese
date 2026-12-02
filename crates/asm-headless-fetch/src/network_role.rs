@@ -554,7 +554,7 @@ pub(crate) struct Socket {
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
-    browser_routes: Vec<services::RouterState>,
+    browser_routes: HashMap<u64, services::RouterState>,
 }
 
 fn advance(sequence: &mut u64) -> io::Result<()> {
@@ -567,7 +567,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), browser_routes: Vec::new() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), browser_routes: HashMap::new() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -629,6 +629,17 @@ impl Socket {
             if descriptor.is_some() {
                 if prefix[2..4] != 1u16.to_le_bytes() { return Err(protocol("undeclared network parcel descriptor")); }
                 prefix[2..4].fill(0);
+            }
+            if prefix[4..8] == 64u32.to_le_bytes() {
+                stream.read_exact(&mut header[8..64]).await?;
+                let close = services::parcel::RouteClosed::decode(header[..64].try_into().unwrap())?;
+                if descriptor.is_some() || close.node_sequence != inbound.sequences.node {
+                    return Err(protocol("unexpected route closure descriptor or sequence"));
+                }
+                let offset = inbound.network.close_factory_receiver(close)?;
+                if !inbound.native_blocks.remove(&offset) { return Err(protocol("missing factory router block")); }
+                advance(&mut inbound.sequences.node)?;
+                continue;
             }
             validate_channel_prefix(&prefix)?;
             let header_len = (u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize).min(HEADER_BYTES);

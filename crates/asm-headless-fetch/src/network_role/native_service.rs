@@ -312,6 +312,19 @@ impl NetworkBinding {
         Ok(())
     }
 
+    pub(super) fn close_factory_receiver(&mut self, close: services::parcel::RouteClosed) -> io::Result<u32> {
+        let factory = self.factory.as_mut().ok_or_else(|| protocol("closure without a document factory"))?;
+        let index = factory.receivers.iter().position(|route| route.central == close.sublink)
+            .ok_or_else(|| protocol("closure for unknown document factory receiver"))?;
+        let route = &factory.receivers[index];
+        if route.remaining != 0 || route.incoming != close.sequence_length {
+            return Err(protocol("document factory closed before its final parcel"));
+        }
+        let offset = factory.receivers.swap_remove(index).state.offset();
+        if factory.receivers.is_empty() { self.factory = None; }
+        Ok(offset)
+    }
+
     pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
             || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
