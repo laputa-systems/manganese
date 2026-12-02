@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asm_headless_fetch::{Closing, ConnectionCounter, HttpsOrigin, NavigationProfile, NavigationService, NetworkResponse, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::network_role::NetworkRole;
 use net_policy::hsts::HstsPreloads;
 
 struct FixtureProbe(Child);
@@ -95,23 +96,31 @@ fn completed_document(service: &NavigationService, frame: &str) -> NetworkRespon
 
 #[test]
 fn the_appliance_client_observes_fresh_and_bypassed_document_gets() {
-    run_document_cache_probe(&[]);
+    run_document_cache_probe(&[], CacheProbeTransport::Local);
 }
 
 #[test]
 fn a_document_bypasses_the_cache_after_the_entry_lock_times_out() {
-    run_document_cache_probe(&["--lock-timeout"]);
+    run_document_cache_probe(&["--lock-timeout"], CacheProbeTransport::Local);
 }
 
-fn run_document_cache_probe(args: &[&str]) {
+#[test]
+fn process_backed_document_cache_revalidates_and_shares_concurrent_reads() {
+    run_document_cache_probe(&[], CacheProbeTransport::Process);
+}
+
+fn run_document_cache_probe(args: &[&str], transport: CacheProbeTransport) {
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cache.py");
     let mut peer = Command::new("python3").arg("-B").arg(probe).args(args)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     let mut origin = String::new();
     BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
     let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
-    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
-        Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let service = match transport {
+        CacheProbeTransport::Local => NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls),
+        CacheProbeTransport::Process => NavigationService::start_with_network_role(address, cache_witness_role(relay.address())),
+    }.unwrap();
     writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
     assert!(peer.wait().unwrap().success(), "the cache decisions and byte counts match at the origin and the client");
     drop(service);
@@ -121,19 +130,36 @@ fn run_document_cache_probe(args: &[&str]) {
 
 #[test]
 fn disk_cache_reopens_and_clears_across_browser_restarts() {
-    run_disk_cache_probe(None);
+    run_disk_cache_probe(None, CacheProbeTransport::Local);
 }
 
 #[test]
 #[ignore = "requires the extracted frozen x86-64 Hydrogen archive in MANGANESE_FROZEN_BROWSER"]
 fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("set the extracted Hydrogen chrome path");
-    run_disk_cache_probe(Some(Path::new(&browser)));
+    run_disk_cache_probe(Some(Path::new(&browser)), CacheProbeTransport::Local);
 }
 
-fn run_disk_cache_probe(browser: Option<&Path>) {
+#[test]
+fn process_backed_disk_cache_reopens_and_clears_across_restarts() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
+    run_disk_cache_probe(browser.as_deref().map(Path::new), CacheProbeTransport::Process);
+}
+
+#[derive(Clone, Copy)]
+enum CacheProbeTransport { Local, Process }
+
+fn cache_witness_role(relay: SocketAddr) -> NetworkRole {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+    command.arg("--network-role").arg(relay.to_string());
+    NetworkRole::spawn(command).unwrap()
+}
+
+fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport) {
+    let mode = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
+    let reference = if browser.is_some() { "frozen" } else { "internal" };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("disk-cache-restart-{}-{}", std::process::id(), if browser.is_some() { "frozen" } else { "local" }));
+        .join(format!("disk-cache-restart-{}-{mode}-{reference}", std::process::id()));
     std::fs::create_dir_all(root.join("profile/Default")).unwrap();
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_cache_restart.py");
     let mut process = Command::new("python3");
@@ -142,13 +168,16 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
     let mut peer = FixtureProbe(process.spawn().expect("the cache restart probe starts"));
     let mut input = peer.0.stdin.take().expect("the cache restart probe accepts commands");
     let mut responses = BufReader::new(peer.0.stdout.take().expect("the cache restart probe reports its state")).lines();
-    let relay = responses.next().expect("the probe publishes its SOCKS address").unwrap().parse().unwrap();
+    let relay: SocketAddr = responses.next().expect("the probe publishes its SOCKS address").unwrap().parse().unwrap();
     while let Some(start) = responses.next() {
         assert_eq!(start.unwrap(), "start");
         let counter = Arc::new(ConnectionCounter::default());
         let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")), adblock_seed: None, hsts_preloads: None };
-        let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
-            Arc::clone(&counter), fixture_tls, storage).unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = match transport {
+            CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay, Arc::clone(&counter), fixture_tls, storage),
+            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, cache_witness_role(relay)),
+        }.unwrap();
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
         assert_eq!(responses.next().expect("the probe confirms browser shutdown").unwrap(), "closed");
         service.wait_for_shutdown().unwrap();

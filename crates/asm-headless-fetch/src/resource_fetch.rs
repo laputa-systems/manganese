@@ -13,7 +13,7 @@ use tls_client::BrowserTls;
 use url::Url;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
-use crate::network_role::{RequestParameters, ResourceParameters};
+use crate::network_role::{RequestFields, RequestParameters};
 use crate::process_documents::ProcessDocuments;
 use crate::transport_security::TransportSecurity;
 
@@ -349,7 +349,7 @@ impl ResourceTransport<'_> {
                 }
             }
             Self::Process(process) => {
-                let parameters = RequestParameters::Resource(ResourceParameters::from_info(info));
+                let parameters = RequestParameters::Resource(RequestFields::from_info(info));
                 Box::pin(process.request(url, parameters, |head| {
                     let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                     Ok(gate(head.status, &fields))

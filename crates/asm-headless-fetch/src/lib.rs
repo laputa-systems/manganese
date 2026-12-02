@@ -807,15 +807,18 @@ async fn http_navigate(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     mut headers: DocumentHeaders, deadline: Option<Deadline>, log: &NetLog, cdp: &Cdp, mode: content_decoding::BodyMode,
 ) -> Result<NetworkResponse, FetchError> {
-    let valid = url.parse::<http::Uri>().is_ok_and(|uri| {
-        uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
-    }) && RequestUrl::parse(url).is_ok();
-    if !valid {
+    if !canonical_http_target(url) {
         return Err(FetchError::InvalidTarget);
     }
     let mut info = navigation_request_info(url);
     headers.apply(&mut info);
     http_request_through(relay, counter, url, info, headers.cache.as_ref(), deadline, log, cdp, mode, None).await
+}
+
+fn canonical_http_target(url: &str) -> bool {
+    url.parse::<http::Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("http") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
+    }) && RequestUrl::parse(url).is_ok()
 }
 
 async fn http_request_through(

@@ -20,7 +20,7 @@ use tls_client::BrowserTls;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, RedirectFailure, http_navigate};
 use crate::http_allowance::HttpAllowance;
-use crate::network_role::{DocumentParameters, NetworkRole, RequestError, RequestParameters};
+use crate::network_role::{NetworkRole, RequestError, RequestFields, RequestParameters};
 use crate::process_documents::ProcessDocuments;
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HeadAction, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse, ResourceTransport};
 use crate::transport_security::TransportSecurity;
@@ -99,16 +99,21 @@ impl PageNetwork {
         }
     }
 
-    async fn process_request(&self, url: &str, headers: crate::DocumentHeaders, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+    async fn process_request(&self, url: &str, mut headers: crate::DocumentHeaders, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         let Transport::Process(process) = &self.transport else { unreachable!("process requests use the process transport"); };
         if headers.download.is_some() { return Err(FetchError::BlockedByClient); }
+        if !crate::canonical_http_target(url) && !crate::https::canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
         let mut expected = crate::navigation_request_info(url);
-        expected.cache_load = headers.cache_load;
-        expected.cookie_line = headers.cookie_line.clone();
-        expected.referrer.clone_from(&headers.referrer);
-        let request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
+        headers.apply(&mut expected);
+        let mut request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
         cdp.document_request(url, &expected, &request);
-        let parameters = RequestParameters::Document(DocumentParameters::new(headers.cache_load, headers.cookie_line, headers.referrer));
+        let _guard = crate::https::CdpRequestGuard(cdp);
+        let pending = match crate::document_cache::lookup(headers.cache.as_ref(), url, &mut expected, &mut request, cdp).await {
+            crate::document_cache::Lookup::Hit(response) => return Ok(response),
+            crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
+            crate::document_cache::Lookup::Fetch(pending) => pending,
+        };
+        let parameters = RequestParameters::Document(RequestFields::from_info(expected));
         let reply = process.request(url, parameters, |head| {
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
             if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
@@ -123,7 +128,7 @@ impl PageNetwork {
             Ok(reply) => {
                 let fields: Vec<_> = reply.response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                 cdp.body_finished(reply.encoded_length, &fields, &reply.response.body);
-                Ok(reply.response)
+                Ok(match pending { Some(write) => write.finish(reply.response, cdp), None => reply.response })
             }
             Err(error) => {
                 let error = match error {
@@ -286,6 +291,14 @@ impl NavigationService {
     /// Returns an error if the CDP listener or its document service cannot start.
     pub fn start_with_network_role(address: SocketAddr, role: NetworkRole) -> io::Result<Self> {
         Self::start_for_profile(address, TransportConfig::Process(role), None, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+    }
+
+    /// Starts the process-backed document service with exclusive Chromium profile stores.
+    ///
+    /// # Errors
+    /// Returns an error if the listener, profile stores, or document service cannot start.
+    pub fn start_with_profile_and_network_role(address: SocketAddr, profile: NavigationProfile, role: NetworkRole) -> io::Result<Self> {
+        Self::start_for_profile(address, TransportConfig::Process(role), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
     /// Starts with the Cookies, History, TransportSecurity and HTTP cache stores in the profile's Default directory.

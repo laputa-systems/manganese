@@ -639,15 +639,24 @@ labels each head, body and terminal response with its request identity.
 The committed-document resource API uses the same child. The browser receives a
 head and sends its policy decision before the child consumes the body. A held
 preflight body does not delay an allowed resource. A held body with a rejected
-CORS head returns the policy error and closes its connection. The renderer binding,
-process-backed cache, connection pooling, downloads, persistence, GPU worker and
-production sandbox remain open.
+CORS head returns the policy error and closes its connection.
+
+`NavigationService::start_with_profile_and_network_role` opens the same profile
+stores as the in-process browser. The browser resolves document cache hits,
+readers and validators before sending the request to its child. Both browsers
+reopen each other's complete plain-HTTP cache entries, including through the
+process-backed candidate. The local fixture also covers revalidation, concurrent
+readers and clearing the cache during a transfer. Connection pooling, downloads,
+renderer binding, the GPU worker and the production sandbox remain open.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document the_network_child_waits_for_cors
+MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session process_backed -- --test-threads=1
 ```
 
 ### Symmetric Web Crypto

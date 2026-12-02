@@ -38,17 +38,10 @@ pub(crate) enum ServerMessage {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct DocumentParameters {
-    cache_load: RequestCacheLoad,
-    pub(crate) cookie_line: Vec<u8>,
-    pub(crate) referrer: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
 pub(crate) enum RequestParameters {
     Raw,
-    Document(DocumentParameters),
-    Resource(ResourceParameters),
+    Document(RequestFields),
+    Resource(RequestFields),
 }
 
 impl RequestParameters {
@@ -56,7 +49,7 @@ impl RequestParameters {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ResourceParameters {
+pub(crate) struct RequestFields {
     method: Vec<u8>,
     cache_load: RequestCacheLoad,
     upload: RequestBody,
@@ -85,17 +78,7 @@ impl From<RequestCacheLoad> for CacheLoad {
     }
 }
 
-impl DocumentParameters {
-    pub(crate) fn new(cache_load: CacheLoad, cookie_line: Vec<u8>, referrer: Option<String>) -> Self {
-        Self { cache_load: cache_load.into(), cookie_line, referrer }
-    }
-
-    fn headers(self) -> crate::DocumentHeaders {
-        crate::DocumentHeaders { download: None, cache: None, cache_load: self.cache_load.into(), cookie_line: self.cookie_line, referrer: self.referrer }
-    }
-}
-
-impl ResourceParameters {
+impl RequestFields {
     pub(crate) fn from_info(info: RequestInfo) -> Self {
         let RequestInfo { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, .. } = info;
         let upload = match upload { UploadBody::None => RequestBody::None, UploadBody::Bytes(bytes) => RequestBody::Bytes(bytes),
@@ -505,8 +488,13 @@ async fn document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,
     }
     let cdp = Cdp::with_transport_head(observe);
     let response = match (parameters, url.starts_with("https://")) {
-        (RequestParameters::Document(parameters), true) => crate::https::https_isolated_document(relay, counter, url, tls, parameters.headers(), &log, &cdp).await.outcome,
-        (RequestParameters::Document(parameters), false) => crate::http_navigate(relay, counter, url, parameters.headers(), None, &log, &cdp, crate::content_decoding::BodyMode::Document).await,
+        (RequestParameters::Document(parameters), true) => {
+            let info = parameters.into_info(url)?;
+            crate::https::https_isolated_document(relay, counter, url, tls, &info, &log, &cdp).await.outcome
+        }
+        (RequestParameters::Document(parameters), false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, parameters.into_info(url)?, None, None,
+            &log, &cdp, crate::content_decoding::BodyMode::Document, None).await,
+        (RequestParameters::Document(_), false) => Err(FetchError::InvalidTarget),
         (RequestParameters::Raw, true) => crate::https_request_cancellable(relay, counter, CancellableHttpsRequest::Navigation(url), tls, deadline, &log, &cdp).await.outcome,
         (RequestParameters::Raw, false) => crate::http_navigate_cancellable(relay, counter, url, deadline, &log, &cdp).await,
         (RequestParameters::Resource(_), _) => unreachable!("resource requests use their policy gate"),
