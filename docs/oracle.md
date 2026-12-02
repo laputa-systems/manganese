@@ -1443,6 +1443,18 @@ frozen H2 parcel. The execed child builds SSLInfo from the verifier's path and
 public key hashes, the authenticated peer identity, and the handshake on that
 connection. It reports a certificate failure before sending a response head.
 
+Run the same probe with `--redirect` for the frozen HTTP/1.1 navigation
+exchange. The first response advertises 100 bytes and closes after seven.
+Hydrogen follows the 302 on the same CDP request and receives the final
+document. A long Location and a diagnostic User-Agent place both redirect
+messages inline on the browser/network socket. The probe identifies the
+client and loader from CreateLoaderAndStart, matches each parcel to its
+Mojo dispatch, and checks that the browser's FollowRedirect header updates
+appear on the redirected request. The network process also dispatches a
+local FollowRedirect with a separate trace nonce. The run directory holds
+`receive-redirect.bin` and `follow-redirect.bin` for native implementation
+comparisons. Candidate redirect delivery remains open.
+
 For the paired comparison, build `network-role-witness` with
 `cargo build --locked -p asm-headless-fetch --target x86_64-unknown-linux-musl --bin network-role-witness`
 in the adapted build environment. Pass

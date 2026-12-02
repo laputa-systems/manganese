@@ -10,7 +10,7 @@ import network_invitation as wire
 from network_mojo_flow import method_names, unique
 
 
-def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tuple[int, int]], set[tuple[int, int]], set[tuple[int, int]], int, int]:
+def document_loader(events: list[dict], network: int, url: str, *, response_url: str | None = None) -> tuple[set[tuple[int, int]], set[tuple[int, int]], set[tuple[int, int]], int, int]:
     browser = unique([e['pid'] for e in events if e['name'] == 'process_name' and
                       e['args']['name'] == 'Browser'], 'browser process')
     contexts_sent = method_names(events, 'NetworkService', 'CreateNetworkContext', browser, network)
@@ -46,7 +46,7 @@ def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tup
                     return parent
         raise ValueError(f'{method} did not dispatch {event["name"]}')
 
-    response, = [e for e in slices if e['name'] == 'network::URLLoader::SendResponseToClient' and e['args'].get('url') == url]
+    response, = [e for e in slices if e['name'] == 'network::URLLoader::SendResponseToClient' and e['args'].get('url') == (response_url or url)]
     loader = response
     while loader['name'] != 'CorsURLLoader::CorsURLLoader':
         previous = predecessor(loader)
@@ -148,6 +148,11 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
 
 
 def document_client_frames(trace: Path, client: int, *, inline_response_head: bool = False) -> tuple[bytes, bytes]:
+    _, head, end = document_client_exchange(trace, client, inline_response_head=inline_response_head)
+    return head, end
+
+
+def document_client_exchange(trace: Path, client: int, *, inline_response_head: bool, redirects: int = 0) -> tuple[list[bytes], bytes, bytes]:
     invitation, _ = wire.capture(trace)
     paths = list(trace.glob('trace.[0-9]*'))
     roles = wire.census.trace_roles(paths)
@@ -181,10 +186,10 @@ def document_client_frames(trace: Path, client: int, *, inline_response_head: bo
                     if sequence in packets:
                         raise ValueError('duplicate document client parcel')
                     packets[sequence] = packet
-    if len(packets) < 2 or packets.keys() != set(range(len(packets))):
+    if len(packets) < redirects + 2 or packets.keys() != set(range(len(packets))):
         raise ValueError('missing document client parcel or sequence')
-    head, end = packets[0], packets[len(packets) - 1]
-    if any(len(packets[i]) != 112 or packets[i][88:] != bytes(24) for i in range(1, len(packets))):
+    head, end = packets[redirects], packets[len(packets) - 1]
+    if any(len(packets[i]) != 112 or packets[i][88:] != bytes(24) for i in range(redirects + 1, len(packets))):
         raise ValueError('unexpected handles or inline data after document response')
     handles = struct.unpack_from('<I', head, 92)[0] + 16
     if inline_response_head:
@@ -208,7 +213,49 @@ def document_client_frames(trace: Path, client: int, *, inline_response_head: bo
         length, node_sequence = closures[route]
         if length != count or node_sequence <= struct.unpack_from('<Q', last, 24)[0]:
             raise ValueError('document client or body portal closed at an unexpected sequence')
-    return head, end
+    return [packets[i] for i in range(redirects)], head, end
+
+
+class MojoPayload:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+
+    def object_at(self, pointer: int) -> tuple[int, int, int]:
+        distance, = struct.unpack_from('<Q', self.payload, pointer)
+        at = pointer + distance
+        if distance < 8 or at % 8 or at + 8 > len(self.payload):
+            raise ValueError('invalid Mojo object pointer')
+        extent, count = struct.unpack_from('<II', self.payload, at)
+        if extent < 8 or at + extent > len(self.payload):
+            raise ValueError('invalid Mojo object extent')
+        return at, extent, count
+
+    def structure(self, pointer: int, size: int) -> int:
+        at, extent, version = self.object_at(pointer)
+        if (extent, version) != (size, 0):
+            raise ValueError('unexpected Mojo structure')
+        return at
+
+    def array(self, pointer: int, stride: int) -> tuple[int, int]:
+        at, extent, count = self.object_at(pointer)
+        if extent != 8 + stride * count:
+            raise ValueError('unexpected Mojo array')
+        return at + 8, count
+
+    def octets(self, pointer: int) -> bytes:
+        at, count = self.array(pointer, 1)
+        return self.payload[at:at + count]
+
+    def headers(self, pointer: int) -> list[tuple[bytes, bytes]]:
+        table = self.structure(pointer, 16)
+        pointers, count = self.array(table + 8, 8)
+        fields = []
+        for i in range(count):
+            pair = self.structure(pointers + 8 * i, 24)
+            key = self.octets(pair + 8)
+            value = self.structure(pair + 16, 16)
+            fields.append((key.lower(), self.octets(value + 8)))
+        return fields
 
 
 def document_request_headers(frame: bytes) -> tuple[list[tuple[bytes, bytes]], bool]:
@@ -216,46 +263,13 @@ def document_request_headers(frame: bytes) -> tuple[list[tuple[bytes, bytes]], b
     length, = struct.unpack_from('<I', frame, data + 20)
     payload = frame[data + 24:data + 24 + length]
 
-    def object_at(pointer: int) -> tuple[int, int, int]:
-        distance, = struct.unpack_from('<Q', payload, pointer)
-        at = pointer + distance
-        if distance < 8 or at % 8 or at + 8 > len(payload):
-            raise ValueError('invalid URLRequest object pointer')
-        extent, count = struct.unpack_from('<II', payload, at)
-        if extent < 8 or at + extent > len(payload):
-            raise ValueError('invalid URLRequest object extent')
-        return at, extent, count
-
-    def structure(pointer: int, size: int) -> int:
-        at, extent, version = object_at(pointer)
-        if (extent, version) != (size, 0):
-            raise ValueError('unexpected URLRequest structure')
-        return at
-
-    def array(pointer: int, stride: int) -> tuple[int, int]:
-        at, extent, count = object_at(pointer)
-        if extent != 8 + stride * count:
-            raise ValueError('unexpected URLRequest array')
-        return at + 8, count
-
-    def octets(pointer: int) -> bytes:
-        at, count = array(pointer, 1)
-        return payload[at:at + count]
-
-    request = structure(80, 304)
-    fields = []
-    for field in (72, 80):
-        table = structure(request + field, 16)
-        pointers, count = array(table + 8, 8)
-        for i in range(count):
-            pair = structure(pointers + 8 * i, 24)
-            key = octets(pair + 8)
-            value = structure(pair + 16, 16)
-            fields.append((key.lower(), octets(value + 8)))
+    view = MojoPayload(payload)
+    request = view.structure(80, 304)
+    fields = view.headers(request + 72) + view.headers(request + 80)
     if not fields:
         raise ValueError('expected browser headers on the managed document request')
     trusted = request + 208
-    activated = bool(struct.unpack_from('<Q', payload, trusted)[0] and payload[structure(trusted, 104) + 16] & 2)
+    activated = bool(struct.unpack_from('<Q', payload, trusted)[0] and payload[view.structure(trusted, 104) + 16] & 2)
     return fields, activated
 
 

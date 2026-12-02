@@ -12,8 +12,8 @@ import subprocess
 import sys
 
 from network_mojo_flow import method_names
-from network_document_loader import document_client, document_url
-from network_service_bind import INTERFACE, channel_parcels, document_client_frames, document_loader, launch
+from network_document_loader import MojoPayload, document_client, document_client_exchange, document_url
+from network_service_bind import INTERFACE, channel_parcels, document_loader, launch
 from witness_signals import run_interruptible
 
 sys.path.insert(0, str(launch.ROOT / 'oracle/harness/https'))
@@ -21,47 +21,102 @@ import fixture
 from page_navigate import http1
 
 
-def capture(root: Path, run_dir: Path, host: str, path: str) -> bytes:
+REDIRECT_AGENT = 'document-redirect-' + 'a' * 8192
+
+
+def redirect_payload(frame: bytes) -> bytes:
+    if struct.unpack_from('<III', frame, 88) != (96, 0, 0):
+        raise ValueError('expected an inline redirect parcel without handles')
+    size, length = struct.unpack_from('<II', frame, 112)
+    if size != length + 8 or len(frame) != 112 + (size + 7) // 8 * 8:
+        raise ValueError('invalid inline redirect extent')
+    return frame[120:120 + length]
+
+
+def check_redirect(events: list[dict], network: int, browser: int, redirect: bytes, follow: bytes, url: str, request_headers: dict[str, str]) -> None:
+    for interface, method, sender, receiver, payload in [
+        ('URLLoaderClient', 'OnReceiveRedirect', network, browser, redirect),
+        ('URLLoader', 'FollowRedirect', browser, network, follow),
+    ]:
+        method_names(events, interface, method, sender, receiver, payload_size=len(payload),
+                     wire_identity=struct.unpack_from('<I4xI', payload, 12))
+
+    callback = MojoPayload(redirect)
+    redirect_info = callback.structure(64, 24)
+    info = callback.octets(redirect_info + 8)
+    target_url = url.encode()
+    if (struct.unpack_from('<III4sI', info) != (0, 302, 3, b'GET\0', len(target_url))
+            or info[20:20 + len(target_url)] != target_url):
+        raise ValueError('native redirect method, status or destination differs from the origin')
+    head = callback.structure(72, 296)
+    raw = callback.octets(callback.structure(head + 32, 16) + 8)
+    status, *fields = raw.split(b'\0')
+    expected_location = ('Location: /' + url.split('/', 3)[3]).encode()
+    if status != b'HTTP/1.1 302 Found' or expected_location not in fields:
+        raise ValueError('native redirect response headers differ from the origin')
+    decision = MojoPayload(follow)
+    if struct.unpack_from('<II', follow, 56) != (24, 0) or struct.unpack_from('<Q', follow, 72)[0] != 0:
+        raise ValueError('unexpected FollowRedirect parameters or URL override')
+    updates = decision.structure(64, 32)
+    removed, count = decision.array(updates + 8, 8)
+    removed_names = [decision.octets(removed + i * 8).lower() for i in range(count)]
+    if b'sec-ch-ua' not in removed_names or decision.headers(updates + 24):
+        raise ValueError('unexpected removed or CORS-exempt follow headers')
+    modified = decision.headers(updates + 16)
+    delivered = {name.lower().encode(): value.encode() for name, value in request_headers.items()}
+    if any(delivered.get(name) != value for name, value in modified):
+        raise ValueError('redirect header updates differ from the redirected document request')
+    if (b'user-agent', REDIRECT_AGENT.encode()) not in modified:
+        raise ValueError('browser follow decision lost its User-Agent header')
+
+
+def capture(root: Path, run_dir: Path, host: str, path: str, location: str | None, requests_cdp: list[dict]) -> bytes:
     trace, = root.glob('manganese-*')
     events = json.loads((run_dir / 'profile/network-methods.json').read_bytes())['traceEvents']
     pid, = {e['pid'] for e in events if e['name'] == 'process_name' and e['args']['name'] == 'Service: ' + INTERFACE}
     url = 'https://' + host + path
-    _, _, requests, size, _ = document_loader(events, pid, url)
+    final_url = ('https://' + host + location) if location else url
+    _, _, requests, size, _ = document_loader(events, pid, url, response_url=final_url)
     clients = []
-    for frame in channel_parcels(trace):
+    frames = list(channel_parcels(trace))
+    for frame in frames:
         data, _, routers = struct.unpack_from('<III', frame, 88)
         if data and struct.unpack_from('<I', frame, data + 20)[0] == size:
             payload = frame[data + 24:data + 24 + size]
             if struct.unpack_from('<I4xI', payload, 12) in requests and document_url(payload) == url.encode():
-                clients.append(document_client(frame, payload, routers))
-    client, = clients
-    head, _ = document_client_frames(trace, client, inline_response_head=True)
+                if struct.unpack_from('<I', payload, 64)[0] != 0:
+                    raise ValueError('expected document loader as the first endpoint')
+                loader, = struct.unpack_from('<Q', frame, routers + 32)
+                clients.append((loader, document_client(frame, payload, routers)))
+    (loader, client), = clients
+    redirects, head, _ = document_client_exchange(trace, client, inline_response_head=True, redirects=int(location is not None))
     length, = struct.unpack_from('<I', head, 116)
     payload = head[120:120 + length]
     browser, = {e['pid'] for e in events if e['name'] == 'process_name' and e['args']['name'] == 'Browser'}
     method_names(events, 'URLLoaderClient', 'OnReceiveResponse', pid, browser, payload_size=length,
                  wire_identity=struct.unpack_from('<I4xI', payload, 12))
+    if location:
+        follow, = [frame for frame in frames if struct.unpack_from('<QQ', frame, 48) == (loader, 0)]
+        redirect = redirect_payload(redirects[0])
+        decision = redirect_payload(follow)
+        first, next_hop = [event['params'] for event in requests_cdp if event['method'] == 'Network.requestWillBeSent'
+                           and event['params']['type'] == 'Document']
+        if (first['request']['url'], next_hop['request']['url'], next_hop['redirectResponse']['status']) != (url, final_url, 302) or first['requestId'] != next_hop['requestId']:
+            raise ValueError('CDP did not follow this document redirect on the same request')
+        check_redirect(events, pid, browser, redirect, decision, final_url, next_hop['request']['headers'])
+        (root / 'receive-redirect.bin').write_bytes(redirect)
+        (root / 'follow-redirect.bin').write_bytes(decision)
     return payload
 
 
 def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[bytes], http2: bool,
               body: bytes, wire_body: bytes, compressed: bool) -> dict:
+    view = MojoPayload(payload)
     def target(at: int) -> int:
-        offset, = struct.unpack_from('<Q', payload, at)
-        if not offset or offset % 8 or at + offset + 8 > len(payload):
-            raise ValueError('invalid response pointer')
-        return at + offset
+        return view.object_at(at)[0]
 
-    def array(at: int, stride: int) -> tuple[int, int]:
-        at = target(at)
-        size, count = struct.unpack_from('<II', payload, at)
-        if size != 8 + stride * count or at + size > len(payload):
-            raise ValueError('invalid response array')
-        return at + 8, count
-
-    def octets(pointer: int) -> bytes:
-        at, size = array(pointer, 1)
-        return payload[at:at + size]
+    array = view.array
+    octets = view.octets
 
     def certificate(pointer: int) -> list[bytes]:
         cert = target(pointer)
@@ -116,7 +171,10 @@ def main() -> None:
     parser.add_argument('--http2', action='store_true', help='negotiate HTTP/2 instead of HTTP/1.1')
     parser.add_argument('--gzip', action='store_true', help='send a gzip-encoded document from the origin')
     parser.add_argument('--network-witness', type=Path, help='compare the candidate network-role-witness against the same origin')
+    parser.add_argument('--redirect', action='store_true', help='capture a frozen HTTP/1.1 redirect callback and browser follow decision')
     args = parser.parse_args()
+    if args.redirect and (args.http2 or args.network_witness):
+        parser.error('--redirect currently requires the frozen HTTP/1.1 fixture')
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen HTTPS document comparison requires a native x86_64 host')
     root = launch.new_run_dir('network-https-document', 'x86_64')
@@ -138,17 +196,23 @@ def main() -> None:
         if args.gzip:
             block += b'\x00\x10content-encoding\x04gzip'
         case['h2_response'] = [(1, 4, block.hex()), (0, 1, wire_body.hex())]
+    location = '/after?x=' + 'y' * 8192 if args.redirect else None
+    agent = ()
+    if location:
+        case['http1_routes'] = {path: b'HTTP/1.1 302 Found\r\nLocation: ' + location.encode()
+                               + b'\r\nConnection: close\r\nContent-Length: 100\r\n\r\npartial'}
+        agent = ('--user-agent=' + REDIRECT_AGENT,)
     categories = 'mojom,mojom.flow,disabled-by-default-mojom,loading'
     disabled, = (flag for flag in launch.appliance.HEADLESS_SWITCHES if flag.startswith('--disable-features='))
     result = fixture.run(cases, policy, trust, label='https-document-response', pinned_time=moment,
                          http2_cases=(case['name'],) if args.http2 else (), capture_network=True, capture_response_body=True,
-                         extra=(disabled + ',NetworkServiceInProcess2', f'--trace-startup={categories}', '--trace-startup-format=json',
+                         extra=(*agent, disabled + ',NetworkServiceInProcess2', f'--trace-startup={categories}', '--trace-startup-format=json',
                          '--trace-startup-duration=0', '--trace-startup-file=/profile/network-methods.json'))
-    payload = capture(root, result['run_dir'], case['host'], path)
     raw = json.loads(result['output'])
+    payload = capture(root, result['run_dir'], case['host'], path, location, raw['network'][case['name']])
     observation = raw['observed'][case['name']]
     response, = [event['params']['response'] for event in raw['network'][case['name']]
-                 if event['method'] == 'Network.responseReceived' and event['params']['response']['url'] == 'https://' + case['host'] + path]
+                 if event['method'] == 'Network.responseReceived' and event['params']['response']['url'] == 'https://' + case['host'] + (location or path)]
     peer = [cert.der for cert in case['chain']]
     verified = [base64.b64decode(cert, validate=True) for cert in observation['chain']]
     if observation['error'] != 'OK' or verified != [*peer, trust[0].der]:
