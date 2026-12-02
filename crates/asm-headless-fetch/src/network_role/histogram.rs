@@ -14,7 +14,7 @@ pub(super) enum Binding {
     #[default]
     Unbound,
     Factory { route: u64 },
-    Fetcher { route: u64, queued: Option<u64>, sequence: u64 },
+    Fetcher { route: u64, state: services::RouterState, queued: Option<u64>, sequence: u64 },
 }
 
 pub(super) struct Reply {
@@ -37,7 +37,7 @@ fn message(data: &[u8], method: u32, flags: u32, length: usize) -> bool {
 }
 
 impl Binding {
-    pub(super) fn dispatch(&mut self, parcel: InlineParcel, bytes: &[u8], trailer: Option<&[u8; 120]>) -> io::Result<Option<Reply>> {
+    pub(super) fn dispatch(&mut self, link: &services::NodeLinkMemory, parcel: InlineParcel, bytes: &[u8], trailer: Option<&[u8; 120]>) -> io::Result<Option<Reply>> {
         match self {
             Self::Unbound if parcel.sublink == 1 => {
                 let descriptor = trailer.ok_or_else(|| protocol("missing transferred receiver"))?;
@@ -54,15 +54,16 @@ impl Binding {
             }
             Self::Factory { route } if parcel.sublink == *route && parcel.parcel_sequence == 0 => {
                 let descriptor = trailer.ok_or_else(|| protocol("missing transferred receiver"))?;
+                let RouterTransfer::Bypassed { sublink, decaying, decaying_length: 1, state_offset } = RouterTransfer::decode(descriptor, parcel.sublink)?
+                    else { return Err(protocol("unexpected fetcher transfer")); };
+                let state = link.adopt_router_state(state_offset)?;
                 if !message(bytes, CREATE_FETCHER, 0, 80) || wide(bytes, 56) != 24 || wide(bytes, 64) != 0 || wide(bytes, 72) != 0 {
                     return Err(protocol("unsupported fetcher creation"));
                 }
-                let RouterTransfer::Bypassed { sublink, decaying, decaying_length: 1, .. } = RouterTransfer::decode(descriptor, parcel.sublink)?
-                    else { return Err(protocol("unexpected fetcher transfer")); };
-                *self = Self::Fetcher { route: sublink, queued: Some(decaying), sequence: 0 };
+                *self = Self::Fetcher { route: sublink, state, queued: Some(decaying), sequence: 0 };
                 Ok(None)
             }
-            Self::Fetcher { route, queued, sequence } => {
+            Self::Fetcher { route, state, queued, sequence } => {
                 if trailer.is_some() || parcel.sublink != queued.unwrap_or(*route) || parcel.parcel_sequence != *sequence
                     || !message(bytes, PING, 1, 72) || wide(bytes, 56) != 16 || word(bytes, 64) > 1 {
                     return Err(protocol("unexpected histogram fetcher request"));
@@ -75,7 +76,7 @@ impl Binding {
                 reply.payload[16..20].copy_from_slice(&2u32.to_le_bytes());
                 reply.payload[56..60].copy_from_slice(&8u32.to_le_bytes());
                 *sequence = sequence.checked_add(1).ok_or_else(|| protocol("fetcher sequence exhausted"))?;
-                *queued = None;
+                if queued.take().is_some() { state.mark_stable(); }
                 Ok(Some(reply))
             }
             _ => Err(protocol("unexpected transferred portal route")),

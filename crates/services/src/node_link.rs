@@ -1,10 +1,13 @@
+mod router_state;
+pub use router_state::{RouterState, RouterTransferReservation};
+
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::Ordering;
 
 use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
@@ -31,7 +34,7 @@ pub(super) struct Mapping(NonNull<libc::c_void>);
 
 // SAFETY: ownership of the mapping can move between threads. No shared bytes are exposed as Rust references.
 unsafe impl Send for Mapping {}
-// SAFETY: shared references cannot modify or unmap the region.
+// SAFETY: shared references access the published mapping through aligned atomic words. Only its final owner unmaps it.
 unsafe impl Sync for Mapping {}
 
 impl Drop for Mapping {
@@ -53,7 +56,7 @@ impl Mapping {
 /// Negotiated initial portal ownership and its shared router states.
 #[derive(Debug)]
 pub struct NodeLinkMemory {
-    _mapping: Mapping,
+    mapping: Arc<Mapping>,
     local_portals: u32,
     paired_portals: u32,
 }
@@ -75,12 +78,9 @@ impl Mapping {
         let paired_portals = local_portals.min(remote_portals);
         for index in 0..paired_portals {
             let offset = INITIAL_STATES_OFFSET + index as usize * ROUTER_STATE_BYTES + STATUS_OFFSET;
-            // SAFETY: the bounded local offer fits the twelve reserved 64-byte states. Each
-            // status is an aligned atomic word, shared with the other end of this link.
-            let status = unsafe { AtomicU32::from_ptr(self.0.as_ptr().cast::<u8>().add(offset).cast()) };
-            status.fetch_or(stable_bit, Ordering::Relaxed);
+            self.word(offset).fetch_or(stable_bit, Ordering::Relaxed);
         }
-        NodeLinkMemory { _mapping: self, local_portals, paired_portals }
+        NodeLinkMemory { mapping: Arc::new(self), local_portals, paired_portals }
     }
 
     pub(super) fn connect_broker(self, remote_portals: u32) -> NodeLinkMemory {
@@ -238,11 +238,11 @@ mod tests {
         }
         drop(file);
         // SAFETY: both mappings contain the same aligned, initialized 64-bit sublink counter.
-        let next = unsafe { AtomicU64::from_ptr(peer._mapping.0.as_ptr().cast::<u64>().add(1)) };
+        let next = unsafe { AtomicU64::from_ptr(peer.mapping.0.as_ptr().cast::<u64>().add(1)) };
         assert_eq!(next.fetch_add(1, Ordering::Relaxed), 12);
         drop(peer);
         // SAFETY: the browser owns its independent mapping of the same counter.
-        assert_eq!(unsafe { AtomicU64::from_ptr(owner._mapping.0.as_ptr().cast::<u64>().add(1)) }.load(Ordering::Relaxed), 13);
+        assert_eq!(unsafe { AtomicU64::from_ptr(owner.mapping.0.as_ptr().cast::<u64>().add(1)) }.load(Ordering::Relaxed), 13);
         Ok(())
     }
 

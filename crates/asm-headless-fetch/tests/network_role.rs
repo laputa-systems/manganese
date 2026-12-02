@@ -433,15 +433,27 @@ fn a_cancellation_reaches_the_tls_socket_and_the_process_can_fetch_again() {
     relay.stop_and_join();
 }
 
-#[test]
-fn transferred_fetcher_answers_queued_and_central_pings() {
+fn start_transferred_fetcher() -> (UnixStream, services::ProcessGuard, services::NodeLinkMemory, services::RouterState) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
     command.args(["--network-role", "127.0.0.1:1", "--bootstrap-anchor"]);
     let (channel, guard) = services::NetworkProcess::spawn_with_bootstrap(command, ROOT).unwrap().into_parts();
-    let (mut socket, _link) = channel.into_linked_stream();
+    let (mut socket, link) = channel.into_linked_stream();
+    let link = link.unwrap();
+    let state = link.allocate_router_state().unwrap();
+    assert_eq!(state.offset(), 1088);
+    state.mark_stable();
+    assert!(!state.both_sides_stable());
     socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     socket.write_all(include_bytes!("../../services/tests/data/hydrogen-first-broker-parcel.bin")).unwrap();
+    let transfer = state.reserve_transfer().unwrap();
     socket.write_all(include_bytes!("../../services/tests/data/hydrogen-factory-create-fetcher.bin")).unwrap();
+    transfer.sent();
+    (socket, guard, link, state)
+}
+
+#[test]
+fn transferred_fetcher_answers_queued_and_central_pings() {
+    let (mut socket, guard, link, state) = start_transferred_fetcher();
     let mut ping = *include_bytes!("../../services/tests/data/hydrogen-fetcher-first-request.bin");
     for sequence in 0u64..2 {
         if sequence == 1 {
@@ -458,29 +470,55 @@ fn transferred_fetcher_answers_queued_and_central_pings() {
         assert_eq!((reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len), (13, sequence, sequence, 64));
         let mut payload = [0; 64];
         socket.read_exact(&mut payload).unwrap();
+        assert!(state.both_sides_stable());
         assert_eq!(payload[..16], ping[120..136]);
         assert_eq!(payload[16..20], 2u32.to_le_bytes());
         assert_eq!(payload[24..32], request_id.to_le_bytes());
         assert_eq!(payload[32..40], 24u64.to_le_bytes());
         assert_eq!(payload[56..], 8u64.to_le_bytes());
     }
+    fetch_on_initial_portal(&mut socket, 4, 2);
+    ping[24..32].copy_from_slice(&5u64.to_le_bytes());
+    ping[48..56].copy_from_slice(&14u64.to_le_bytes());
+    ping[56..64].copy_from_slice(&2u64.to_le_bytes());
+    socket.write_all(&ping).unwrap();
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    assert!(!guard.finish().unwrap().success());
+    drop(state);
+    let recycled = link.allocate_router_state().unwrap();
+    assert_eq!(recycled.offset(), 1088);
+    assert!(!recycled.both_sides_stable());
+}
+
+
+fn fetch_on_initial_portal(socket: &mut UnixStream, request_node: u64, response_node: u64) {
     let fetch = br#"{"Fetch":{"id":73,"url":"invalid","parameters":"Raw","trace":false}}"#;
-    let request = services::parcel::InlineParcel { sublink: 1, node_sequence: 4, parcel_sequence: 1, payload_len: fetch.len() };
+    let request = services::parcel::InlineParcel { sublink: 1, node_sequence: request_node, parcel_sequence: 1, payload_len: fetch.len() };
     socket.write_all(&request.header().unwrap()).unwrap();
     socket.write_all(fetch).unwrap();
     socket.write_all(&[0; 7][..request.padding()]).unwrap();
     let mut header = [0; services::parcel::HEADER_BYTES];
     socket.read_exact(&mut header).unwrap();
     let reply = services::parcel::InlineParcel::decode(&header).unwrap();
-    assert_eq!((reply.sublink, reply.node_sequence, reply.parcel_sequence), (1, 2, 0));
+    assert_eq!((reply.sublink, reply.node_sequence, reply.parcel_sequence), (1, response_node, 0));
     let mut bytes = vec![0; reply.payload_len + reply.padding()];
     socket.read_exact(&mut bytes).unwrap();
     let failure: serde_json_lenient::Value = serde_json_lenient::from_slice(&bytes[..reply.payload_len]).unwrap();
     assert_eq!(failure["Failed"]["id"], 73);
-    ping[24..32].copy_from_slice(&5u64.to_le_bytes());
-    ping[48..56].copy_from_slice(&14u64.to_le_bytes());
-    ping[56..64].copy_from_slice(&2u64.to_le_bytes());
-    socket.write_all(&ping).unwrap();
-    assert_eq!(socket.read(&mut header).unwrap(), 0);
-    assert!(!guard.finish().unwrap().success());
+}
+
+#[test]
+fn a_pending_fetcher_releases_its_unstable_block_on_worker_close() {
+    let (mut socket, guard, link, state) = start_transferred_fetcher();
+    fetch_on_initial_portal(&mut socket, 2, 0);
+    assert!(!state.both_sides_stable());
+    drop(state);
+    let other = link.allocate_router_state().unwrap();
+    assert_ne!(other.offset(), 1088);
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(guard.finish().unwrap().success());
+    let recycled = link.allocate_router_state().unwrap();
+    assert_eq!(recycled.offset(), 1088);
+    recycled.mark_stable();
+    assert!(!recycled.both_sides_stable());
 }

@@ -15,7 +15,7 @@ mod network_greeting;
 mod node_link;
 pub mod parcel;
 
-pub use node_link::NodeLinkMemory;
+pub use node_link::{NodeLinkMemory, RouterState, RouterTransferReservation};
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;

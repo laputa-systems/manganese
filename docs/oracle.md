@@ -1174,10 +1174,22 @@ pings that central route again. An ordinary fetch on sublink 1 verifies its
 parcel sequence remains independent of the shared node sequence. Sending
 another ping on the retired sublink 14 terminates the malformed session.
 
-This witness uses inline replies. It validates the transferred router-state
-fragment’s location and size. Taking ownership of the shared block, updating
-its stable bits, releasing it, and exchanging native route-control messages
-remain open. The witness does not run Hydrogen as the candidate’s broker.
+The broker allocates the 64-byte central router state from the primary
+buffer, keeps one counted reference and transfers a second. The worker adopts
+the second reference. A request on sublink 1 confirms that the worker has
+processed the transfer while the ping remains queued. The broker still sees
+the child end unstable. After the queued ping, the broker sees both stable
+bits. Clean shutdown before the ping and a protocol error after it both
+release the child reference. The final owner returns the block to the shared
+pool. Concurrent pool tests hold all 1,483 usable blocks and recover them
+after release through the two mappings.
+
+The witness uses inline replies and replays captured messages into the
+candidate. A live Hydrogen broker, native route-control messages and
+recovery from abrupt child death while the link remains mapped are open.
+The next captured broker parcel (node sequence 3) binds
+`network.mojom.NetworkService`. It assigns central sublink 15 and forwards
+15 queued parcels on sublink 16 before that link can retire.
 [Chromium histogram interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/components/metrics/public/mojom/histogram_fetcher.mojom)
 and [router deserialization](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/router.cc#710).
 
@@ -1257,9 +1269,9 @@ stack witness separately requires the overflow diagnostic and SIGABRT.
 
 The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
 adapted probe issued zero, installed both alternate stacks, identified the
-overflowing thread on stderr and terminated with `SIGABRT`. The 14 network-role and two signal-mask
+overflowing thread on stderr and terminated with `SIGABRT`. The 15 network-role and two signal-mask
 tests passed. The real request trace matched all 100 observed entries in the
-frozen census. To trace the thirteen ordinary network-role cases, replace the
+frozen census. To trace the fourteen ordinary network-role cases, replace the
 `--exact` argument and test name with
 `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
 With the network SIGSYS handler, shared node-link mapping and transferred-portal traffic, all 107 observed entries matched, including worker startup and shutdown.

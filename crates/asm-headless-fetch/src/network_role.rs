@@ -579,7 +579,7 @@ impl Socket {
             let binding = inbound.histogram.as_mut().ok_or_else(|| protocol("unexpected network parcel route"))?;
             let mut router = [0; 120];
             if transferred { stream.read_exact(&mut router).await?; }
-            if let Some(reply) = binding.dispatch(parcel, &bytes, transferred.then_some(&router))? {
+            if let Some(reply) = binding.dispatch(link, parcel, &bytes, transferred.then_some(&router))? {
                 let mut sending = self.sending.lock().await;
                 self.write_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?;
             }
