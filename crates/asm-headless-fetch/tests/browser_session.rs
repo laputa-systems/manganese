@@ -155,6 +155,35 @@ fn network_witness_role(relay: SocketAddr) -> NetworkRole {
     NetworkRole::spawn(command).unwrap()
 }
 
+#[test]
+fn basic_credentials_stay_in_their_protection_space() {
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/http-auth/witness.py");
+        let mut child = FixtureProbe(Command::new("python3").arg("-B").arg(probe).args(["--protection-space", "--candidate"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut output = BufReader::new(child.0.stdout.take().unwrap());
+        let mut ports = String::new();
+        output.read_line(&mut ports).unwrap();
+        let ports: Vec<u16> = ports.split_whitespace().map(|port| port.parse().unwrap()).collect();
+        let [first, other] = ports.as_slice() else { panic!("the fixture must open two HTTP origins"); };
+        let origins = [first, first, first, first, first, first, other, first, first]
+            .map(|port| RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], *port))));
+        let mut relay = spawn_relay(RelayMode::Concurrent(origins.into()));
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = match transport {
+            CacheProbeTransport::Local => NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls),
+            CacheProbeTransport::Process => NavigationService::start_with_network_role(address, network_witness_role(relay.address())),
+        }.unwrap();
+        writeln!(child.0.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
+        let mut observations = String::new();
+        output.read_to_string(&mut observations).unwrap();
+        assert!(child.0.wait().unwrap().success(), "{observations}");
+        assert_eq!(observations.lines().count(), 8);
+        service.wait_for_shutdown().unwrap();
+        relay.stop_and_join();
+    }
+}
+
 fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport) {
     let mode = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
     let reference = if browser.is_some() { "frozen" } else { "internal" };

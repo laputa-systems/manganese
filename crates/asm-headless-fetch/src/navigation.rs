@@ -38,6 +38,7 @@ struct PageNetwork {
     transport: Transport,
     publisher: EventPublisher,
     cookies: RefCell<cookies::CookieJar>,
+    basic_auth: Rc<RefCell<crate::basic_auth::BasicAuthCache>>,
     cache: Rc<crate::document_cache::DocumentCache>,
     filters: Option<crate::adblock_seed::ProfileFilters>,
     cookie_settings: net_policy::CookieSettings,
@@ -72,7 +73,7 @@ impl TransportConfig {
 }
 
 impl PageNetwork {
-    async fn request(&self, url: &str, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+    async fn request(&self, url: &str, mut headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         let decision = self.filters.as_ref().and_then(|filters| filters.document(url));
         let url = match decision.as_ref() {
             Some(decision) if decision.blocked && !decision.exception => {
@@ -84,13 +85,21 @@ impl PageNetwork {
                 .filter(|rewritten| http1::request_url::RequestUrl::parse(rewritten).is_ok()).unwrap_or(url),
             _ => url,
         };
+        let auth_url = url::Url::parse(url).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+        if let Some(identity) = auth_url.as_ref().and_then(|url| self.basic_auth.borrow_mut().lookup_by_path(url)) {
+            headers.authorization = Some(cdp.prepare_basic_identity(&self.basic_auth, identity));
+            headers.cache = None;
+        }
         let referrer = headers.referrer.clone();
         let cache_load = headers.cache_load;
         let result = self.transport_request(url, headers, log, cdp).await;
-        let Some(authorization) = cdp.take_authorization() else { return result; };
+        let Some(auth_retry) = cdp.take_auth_retry() else { return result; };
         let original = result?;
         self.save_cookies(url, original.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
             .map(|(_, value)| value.as_slice()));
+        let auth_url = auth_url.as_ref().expect("an intercepted HTTP request has an absolute URL");
+        let identity = self.basic_auth.borrow_mut().remember(auth_url, auth_retry);
+        let authorization = cdp.prepare_basic_identity(&self.basic_auth, identity);
         let retry = crate::DocumentHeaders { download: None, cache: None, cache_load, referrer, authorization: Some(authorization),
             cookie_line: self.cookies.borrow_mut().navigation_header(url).into_bytes() };
         self.transport_request(url, retry, log, cdp).await
@@ -431,7 +440,7 @@ impl NavigationService {
             };
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
                 downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
-                preflights: BrowserPreflights::new(), transport_security, https_upgrades });
+                preflights: BrowserPreflights::new(), transport_security, https_upgrades, basic_auth: Rc::default() });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
                 let network = Rc::clone(&network);

@@ -39,6 +39,7 @@ mod cdp;
 pub use cdp::Cdp;
 
 mod adblock_seed;
+mod basic_auth;
 mod content_decoding;
 mod document_cache;
 mod http_allowance;

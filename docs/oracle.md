@@ -728,14 +728,22 @@ Authorization field at the origin, the challenge cookie carried on the retry,
 and the absence of Authorization at another origin. Both transports pass.
 
 The pinned Hydrogen witness under `oracle/harness/http-auth/` verifies these
-Fetch decisions independently. Digest, preemptive credential reuse, additional
-retries and the full Network extra-info event sequence remain open.
+Fetch decisions independently. The protection-space variant runs against both
+Hydrogen and the candidate. Basic credentials stay in browser memory and are
+reused within the challenged origin and directory. The fixture checks nested
+paths, similar prefixes, siblings, a different port, removal after rejection and
+the absence of the credentials from the request-pause event. The browser keeps
+at most 20 realms and 10 paths per realm. Digest, additional retries and the
+full Network extra-info event sequence remain open.
+[Chromium authentication cache](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_cache.h)
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery fetch_pause_requires_the_owning_session_before_socks_egress
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery basic_authentication_retries_without_consuming_the_challenge_body
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session basic_credentials_stay_in_their_protection_space
 ```
 
 ### Symmetric Web Crypto

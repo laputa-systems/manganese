@@ -1,11 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
+use std::rc::Rc;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
 use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentInterception, DocumentRequest, EventPublisher};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
 
+use crate::basic_auth::{BasicAuthCache, BasicRetry, Identity as BasicIdentity, basic_challenge};
 use crate::content_decoding::BodyMode;
 use crate::network_role::{DocumentTransfer, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
@@ -110,6 +112,7 @@ pub struct Cdp {
     document_capture: Option<devtools_endpoint::endpoint::DocumentCapture>,
     fetch_publisher: Option<EventPublisher>,
     authentication: RefCell<Authentication>,
+    used_identity: RefCell<Option<UsedBasicIdentity>>,
     navigation: Option<NavigationEvents>,
     redirect_response: RefCell<Option<String>>,
     redirect_followed: std::cell::Cell<bool>,
@@ -123,8 +126,19 @@ enum Authentication {
     #[default]
     Unintercepted,
     Intercepted(DocumentInterception),
-    Retry(net_policy::http_auth::BasicCredentials),
+    Retry(BasicRetry),
     Retried,
+}
+
+struct UsedBasicIdentity {
+    cache: Rc<RefCell<BasicAuthCache>>,
+    identity: Rc<BasicIdentity>,
+}
+
+impl std::fmt::Debug for UsedBasicIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("UsedBasicIdentity").finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for Authentication {
@@ -157,7 +171,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, fetch_publisher: None, authentication: RefCell::default(), used_identity: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_download: None, transport_length: Cell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -253,7 +267,8 @@ impl Cdp {
             self.request_will_be_sent(method, url);
             return;
         };
-        let mut names: Vec<&[u8]> = info.caller_headers.iter().map(|(name, _)| name.as_slice()).collect();
+        let mut names: Vec<&[u8]> = info.caller_headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"authorization"))
+            .map(|(name, _)| name.as_slice()).collect();
         for name in [b"Accept-Language".as_slice(), b"Referer".as_slice()] {
             if !names.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
                 names.push(name);
@@ -273,24 +288,31 @@ impl Cdp {
 
     pub(crate) fn has_auth_retry(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Retry(_)) }
 
-    pub(crate) fn take_authorization(&self) -> Option<String> {
+    pub(crate) fn take_auth_retry(&self) -> Option<BasicRetry> {
         if !self.has_auth_retry() { return None; }
-        let Authentication::Retry(credentials) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
-        Some(credentials.authorization())
+        let Authentication::Retry(retry) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
+        Some(retry)
+    }
+
+    pub(crate) fn prepare_basic_identity(&self, cache: &Rc<RefCell<BasicAuthCache>>, identity: Rc<BasicIdentity>) -> String {
+        let field = identity.authorization();
+        self.used_identity.replace(Some(UsedBasicIdentity { cache: Rc::clone(cache), identity }));
+        field
     }
 
     pub(crate) async fn authenticate_response(&self, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
-        if status != 401 || !self.intercepts_authentication() { return HeadAction::Read; }
-        let headers: Vec<_> = fields.iter().filter_map(|(name, value)| {
-            Some((std::str::from_utf8(name).ok()?, std::str::from_utf8(value).ok()?))
-        }).collect();
-        let Some(challenge) = net_policy::http_auth::basic_server_challenge(401, &headers) else { return HeadAction::Read; };
+        if !self.intercepts_authentication() && self.used_identity.borrow().is_none() { return HeadAction::Read; }
+        let Some(challenge) = basic_challenge(status, fields.iter().copied()) else { return HeadAction::Read; };
+        if let Some(used) = self.used_identity.take() && used.identity.matches_realm(&challenge.realm) {
+            used.cache.borrow_mut().forget(&used.identity);
+        }
+        if !self.intercepts_authentication() { return HeadAction::Read; }
         let Some(origin) = self.state.borrow().request.as_ref().and_then(|request| url::Url::parse(&request.url).ok())
             .map(|url| url.origin().ascii_serialization()) else { return HeadAction::Read; };
         let Authentication::Intercepted(interception) = self.authentication.take() else { unreachable!() };
         if let AuthenticationResponse::Credentials { username, password } = interception.authenticate_basic(&origin, &challenge.realm).await
             && let Some(credentials) = net_policy::http_auth::BasicCredentials::new(&username, &password) {
-            self.authentication.replace(Authentication::Retry(credentials));
+            self.authentication.replace(Authentication::Retry(BasicRetry { realm: challenge.realm, credentials }));
             return HeadAction::Finish;
         }
         HeadAction::Read

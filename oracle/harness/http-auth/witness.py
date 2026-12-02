@@ -25,12 +25,14 @@ class Origin(http.server.BaseHTTPRequestHandler):
             return
         authorization = self.headers.get('Authorization')
         requests.append((self.server.server_port, self.path, authorization))
-        if authorization == 'Basic dXNlcjpwYXNz':
+        public = self.path.startswith(('/outside/', '/private-suffix/'))
+        if public or (authorization == 'Basic dXNlcjpwYXNz' and self.path != '/private/revoke'):
             self.send_response(200)
         else:
             self.send_response(401)
             self.send_header('WWW-Authenticate', 'bAsIc realm="witness realm"')
         self.send_header('Content-Length', '0')
+        self.send_header('Cache-Control', 'no-store')
         self.end_headers()
 
     def log_message(self, *_args):
@@ -55,15 +57,71 @@ def chrome_path(value):
     return path.resolve()
 
 
+def protection_space(client: Cdp, session: str, port: int, other_port: int) -> None:
+    token = 'Basic dXNlcjpwYXNz'
+    cases = [
+        (port, '/private/first', 'ProvideCredentials', [None, token]),
+        (port, '/private/next', None, [token]),
+        (port, '/private/nested/child', None, [token]),
+        (port, '/private-suffix/child', None, [None]),
+        (port, '/outside/child', None, [None]),
+        (other_port, '/private/next', 'CancelAuth', [None]),
+        (port, '/private/revoke', 'CancelAuth', [token]),
+        (port, '/private/after-rejection', 'CancelAuth', [None]),
+    ]
+    for port, path, action, expected in cases:
+        start = len(requests)
+        url = f'http://127.0.0.1:{port}{path}'
+        client.next_id += 1
+        client.socket.send_text(json.dumps({'id': client.next_id, 'method': 'Page.navigate',
+                                            'params': {'url': url}, 'sessionId': session}))
+        while True:
+            paused = client.wait_event('Fetch.requestPaused', session)
+            client.send('Fetch.continueRequest', {'requestId': paused['requestId']}, session)
+            if paused['request']['url'] == url:
+                break
+        paused_authorization = any(name.lower() == 'authorization' for name in paused['request']['headers'])
+        if action is not None:
+            challenge = client.wait_event('Fetch.authRequired', session, timeout=5)
+            assert challenge['requestId'] == paused['requestId'], challenge
+            response = {'response': action}
+            if action == 'ProvideCredentials':
+                response.update(username='user', password='pass')
+            client.send('Fetch.continueWithAuth', {'requestId': paused['requestId'], 'authChallengeResponse': response}, session)
+        while True:
+            finished = client.wait_event('Network.loadingFinished', session, timeout=5)
+            if finished['requestId'] == paused['networkId']:
+                break
+        actual = [value for observed_port, observed_path, value in requests[start:] if observed_port == port and observed_path == path]
+        print(json.dumps({'path': path, 'authorization': [value is not None for value in actual],
+                          'visible_at_pause': paused_authorization}), flush=True)
+        if actual != expected or paused_authorization:
+            raise ValueError(f'unexpected Basic credential reuse for {path}')
+
+
+def auth_page(client: Cdp) -> str:
+    session = client.page()
+    client.send('Network.enable', {}, session)
+    client.send('Page.enable', {}, session)
+    client.send('Fetch.enable', {'handleAuthRequests': True}, session)
+    return session
+
+
 def main():
     parser = argparse.ArgumentParser(
         description='Compare HTTP Basic authentication with a pinned Hydrogen browser.',
         epilog='Example: LD_LIBRARY_PATH="$BROWSER/lib" python3 -B oracle/harness/http-auth/witness.py "$BROWSER/chrome"')
-    parser.add_argument('chrome', type=chrome_path, help='path to the executable Hydrogen browser')
+    parser.add_argument('chrome', nargs='?', type=chrome_path, help='path to the executable Hydrogen browser')
+    parser.add_argument('--protection-space', action='store_true', help='check credential reuse across paths and origins')
+    parser.add_argument('--candidate', action='store_true', help='read the candidate CDP endpoint from stdin')
     args = parser.parse_args()
+    if args.candidate and (args.chrome or not args.protection_space):
+        parser.error('--candidate requires --protection-space and no browser executable')
+    if not args.candidate and not args.chrome:
+        parser.error('supply an executable Hydrogen browser or --candidate')
     with contextlib.ExitStack() as cleanup:
         origins = []
-        for _ in range(4):
+        for _ in range(2 if args.protection_space else 4):
             origin = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Origin)
             cleanup.callback(origin.server_close)
             thread = threading.Thread(target=origin.serve_forever)
@@ -71,6 +129,13 @@ def main():
             cleanup.callback(thread.join)
             cleanup.callback(origin.shutdown)
             origins.append(origin)
+        if args.candidate:
+            print(*(origin.server_port for origin in origins), flush=True)
+            client = Cdp.connect(sys.stdin.readline().strip())
+            cleanup.callback(client.close)
+            protection_space(client, auth_page(client), origins[0].server_port, origins[1].server_port)
+            client.send('Browser.close')
+            return
         profile = cleanup.enter_context(tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp'))
         browser = subprocess.Popen([args.chrome, '--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server',
                                     '--remote-debugging-port=0', f'--user-data-dir={profile}', 'about:blank'],
@@ -84,7 +149,6 @@ def main():
                 time.sleep(.05)
             port, path = active.read_text().splitlines()[:2]
             client = Cdp(f'ws://127.0.0.1:{port}{path}')
-            session = client.page()
             observed = []
             receive = client._receive
             def record(deadline):
@@ -93,9 +157,12 @@ def main():
                     observed.append(message)
                 return message
             client._receive = record
-            client.send('Network.enable', {}, session)
-            client.send('Page.enable', {}, session)
-            client.send('Fetch.enable', {'handleAuthRequests': True}, session)
+            session = auth_page(client)
+            if args.protection_space:
+                protection_space(client, session, origins[0].server_port, origins[1].server_port)
+                client.send('Browser.close')
+                client.close()
+                return
             for index, origin in enumerate(origins):
                 url = f'http://127.0.0.1:{origin.server_port}/protected'
                 client.next_id += 1
