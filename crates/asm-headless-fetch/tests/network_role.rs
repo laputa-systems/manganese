@@ -238,7 +238,11 @@ fn cloned_document_factory_follows_or_cancels_before_redirect_body_release() {
         let role = spawn(relay.address());
         let mut statuses = Vec::new();
         let result = smol::block_on(async {
-            let load = role.start_native_document(-7, "http://forms.test/first").await.unwrap();
+            let mut headers = http1::request_headers::HttpRequestHeaders::default();
+            headers.set(b"Authorization", b"Basic first-origin").unwrap();
+            headers.set(b"Cookie", b"first=1").unwrap();
+            let load = role.start_native_document_with_fields(-7, "http://forms.test/first",
+                headers, asm_headless_fetch::UserActivation::Active).await.unwrap();
             smol::future::or(load.receive_with_redirects(|redirect| {
                 statuses.push(redirect.response.headers.response_code());
                 assert_eq!(redirect.response.content_length, None);
@@ -253,12 +257,17 @@ fn cloned_document_factory_follows_or_cancels_before_redirect_body_release() {
             assert!(matches!(result, Err(RequestError::Cancelled)), "{result:?}");
             assert_eq!(statuses, [302]);
             assert!(wire.starts_with(b"GET /first HTTP/1.1\r\n"));
+            let first = std::str::from_utf8(&wire).unwrap();
+            assert!(first.lines().any(|line| line == "Authorization: Basic first-origin"));
+            assert!(first.lines().any(|line| line == "Cookie: first=1"));
         } else {
             let (_, body) = result.unwrap();
             assert_eq!(body, b"done");
             assert_eq!(statuses, [302, 307]);
             let wire = std::str::from_utf8(&wire).unwrap();
             assert!(wire.starts_with("GET /last HTTP/1.1\r\n"));
+            assert!(!wire.to_ascii_lowercase().contains("\r\nauthorization:"));
+            assert!(!wire.to_ascii_lowercase().contains("\r\ncookie:"));
             assert!(wire.lines().any(|line| line.starts_with("sec-ch-ua: ")), "{wire}");
         }
         relay.stop_and_join();

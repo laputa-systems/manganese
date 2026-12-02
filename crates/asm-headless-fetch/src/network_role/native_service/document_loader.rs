@@ -49,6 +49,12 @@ impl DocumentGet {
             if name.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-fetch-")) { continue; }
             fields.set(name, value).map_err(|_| protocol("invalid initial document header"))?;
         }
+        fields.remove(b"Cookie");
+        fields.remove(b"Cookie2");
+        if !crate::download_resume::same_origin(&self.target, &target) {
+            fields.remove(b"Authorization");
+            fields.remove(b"Proxy-Authorization");
+        }
         updates.apply(&mut fields);
         let info = crate::navigation_info_from_headers(url, &self.fields.user_agent, &self.fields.accept_language,
             self.activation, fields.into_fields());
