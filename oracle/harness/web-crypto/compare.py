@@ -123,6 +123,15 @@ def main() -> None:
     if actual != expected:
         raise AssertionError(f'Hydrogen: {actual!r}\nRust: {expected!r}')
     print(f'matched {len(expected)} generation and random-value observations on Hydrogen and Rust')
+    rust = subprocess.run(['cargo', 'run', '--quiet', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
+                           '-p', 'web-crypto', '--example', 'hmac_import_length_parity'], cwd=ROOT, env=env, check=True,
+                          capture_output=True, text=True)
+    expected = dict(line.split('=', 1) for line in rust.stdout.splitlines())
+    with tempfile.TemporaryDirectory(prefix='web-crypto-hmac-length-', dir=scratch) as profile, origin() as url:
+        actual = frozen(browser, Path(profile), url, 'hmac-import-length.js')
+    if actual != expected:
+        raise AssertionError(f'Hydrogen: {actual!r}\nRust: {expected!r}')
+    print(f'matched {len(expected)} HMAC import-length observations on Hydrogen and Rust')
 
 
 if __name__ == '__main__':

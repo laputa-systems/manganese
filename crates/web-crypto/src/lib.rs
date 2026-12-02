@@ -76,9 +76,13 @@ fn random_key_bytes(length_bits: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
     bytes.try_reserve_exact(length).map_err(|_| Error::Operation)?;
     bytes.resize(length, 0);
     graviola::random::fill(&mut bytes).map_err(|_| Error::Operation)?;
-    let remainder = length_bits % 8;
-    if remainder != 0 { bytes[length - 1] &= 0xff << (8 - remainder); }
+    mask_partial_byte(&mut bytes, length_bits as usize);
     Ok(bytes)
+}
+
+fn mask_partial_byte(bytes: &mut [u8], length_bits: usize) {
+    let remainder = length_bits % 8;
+    if remainder != 0 { bytes[bytes.len() - 1] &= 0xff << (8 - remainder); }
 }
 
 fn ordered_usages(usages: &[KeyUsage], allowed: &[KeyUsage]) -> Result<Vec<KeyUsage>, Error> {
@@ -215,18 +219,37 @@ impl HmacKey {
     pub fn usages(&self) -> &[KeyUsage] { &self.material.usages }
 
     pub fn import_raw(bytes: &[u8], hash: HashAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        Self::import_raw_with_length(bytes, hash, None, extractable, usages)
+    }
+
+    /// Imports a raw HMAC key with an optional bit length, masking unused low bits.
+    /// A specified length must be nonzero and occupy the final input byte.
+    pub fn import_raw_with_length(bytes: &[u8], hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         if usages.iter().any(|u| !matches!(u, KeyUsage::Sign | KeyUsage::Verify)) { return Err(Error::Syntax); }
         if bytes.is_empty() { return Err(Error::Data); }
-        Ok(Self { material: KeyMaterial::new(bytes, extractable, usages)?, hash, length_bits: bytes.len() * 8 })
+        let length_bits = match length_bits {
+            Some(length) if length != 0 && (length as usize).div_ceil(8) == bytes.len() => length as usize,
+            Some(_) => return Err(Error::Data),
+            None => bytes.len().checked_mul(8).ok_or(Error::Data)?,
+        };
+        let mut material = KeyMaterial::new(bytes, extractable, usages)?;
+        mask_partial_byte(&mut material.bytes, length_bits);
+        Ok(Self { material, hash, length_bits })
     }
 
     /// Imports a symmetric JWK after Web IDL conversion.
     pub fn import_jwk(input: &JsonWebKey, hash: HashAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        Self::import_jwk_with_length(input, hash, None, extractable, usages)
+    }
+
+    /// Imports a symmetric JWK with an optional bit length after Web IDL conversion.
+    /// A specified length must be nonzero and occupy the final decoded byte.
+    pub fn import_jwk_with_length(input: &JsonWebKey, hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         if usages.iter().any(|u| !matches!(u, KeyUsage::Sign | KeyUsage::Verify)) { return Err(Error::Syntax); }
         let bytes = jwk::import(input, extractable, usages, "sig")?;
         if bytes.is_empty() { return Err(Error::Data); }
         if input.alg.as_deref().is_some_and(|value| value != hmac_alg(hash)) { return Err(Error::Data); }
-        Self::import_raw(&bytes, hash, extractable, usages)
+        Self::import_raw_with_length(&bytes, hash, length_bits, extractable, usages)
     }
 
     /// Exports the key as a symmetric JWK if it is extractable.
