@@ -1047,12 +1047,17 @@ from timerfd creation or arming. The IPC and SOCKS byte streams use
 `recvfrom` entry with flags zero and null address arguments. The
 stream reactor registers read and write interest as each waiter arrives.
 The same trace matched epoll creation and registration, IPv4 relay socket
-setup, and inherited peer validation. Of 94 observed network-role ABI
-entries, 11 remain outside the census. They concern thread synchronization,
-stack mappings, and runtime signal setup.
+setup, and inherited peer validation. Smol lets the network worker's executor
+drive the stream reactor directly. The process-host test checks that the
+worker serves a request with one thread. The separate Smol helper's timed
+`FUTEX_WAIT_BITSET_PRIVATE` entry disappears. The request trace found 10 of 85
+entries outside the census. Five `rt_sigaction` combinations occur during
+child launch before `execve`. The other four signal combinations and the
+main thread's alternate-stack `MAP_STACK` mapping occur in Rust startup
+after `execve`.
 To trace all ten network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run reported 11 of 97 entries outside
-the census. For a focused trace of refused connects, select
+test name with `--test-threads=1`. That run found the same 10 of 88 entries
+outside the census. For a focused trace of refused connects, select
 `the_network_role_reports_relay_refusal_without_contacting_the_origin`.
 Smol arms both directions for the connect waiter, then reads `SO_ERROR`.
 Five runs matched the censused `epoll_pwait` results and reported the

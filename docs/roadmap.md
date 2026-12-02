@@ -4,9 +4,9 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Active 2026-12-02.** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and its socket and exec filter before serving inherited IPC. The observed epoll creation, registration, and deadline waits use censused operations. [M4 process-host evidence](oracle.md#network-process-request-witness)
+- **Active 2026-12-02.** Advance M4 on native Linux x86-64 musl. The network child applies `NoNewPrivs` and its socket and exec filter before serving inherited IPC. One thread drives the network reactor using the censused epoll operations. [M4 process-host evidence](oracle.md#network-process-request-witness)
 - **Service handoff:** The bounded [M3 service checkpoint](#m3-service-checkpoint) passed. Both transports completed Resume and the held-body redirect checks. Remaining M3 service work stays with its existing owners.
-- **Next.** Resolve the thread, stack mapping, and signal startup ABI differences. Extend the network role's syscall and broker policy while preserving the verified request behavior. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
+- **Next.** Resolve the stack mapping and signal ABI differences in process startup while preserving alternate-stack fault handling. Extend the network role's syscall and broker policy while preserving the verified request behavior. Run the accepted process-host assembly under the appliance kernel for N8. [M4 platform work](#m4--platform-sandbox-and-ipc-box-unless-marked)
 - **Environment:** N5's eleven Shadowdriver categories passed on frozen Hydrogen. N6 is resolved for the current lock. Candidate client compatibility, the appliance relay, N4, N8, and the long soak remain open. [Environment gates](#needs-environment)
 
 ## Resume: owner reorientation (2026-11-28)
@@ -255,8 +255,9 @@ Smol's reactor sends the network child's observed deadlines to `epoll_pwait`.
 The IPC and SOCKS byte streams use the censused `read(2)` operation.
 The epoll creation and registration calls in the HTTP, verified HTTPS and H2
 trace match the census, as do IPv4 relay socket setup and inherited IPC peer
-validation. The request and full network-role traces each have 11
-out-of-census entries. The full trace includes a refused relay connection.
+validation. The worker's executor drives epoll on its own thread. The request
+and full network-role traces each have 10 out-of-census entries for stack
+mapping and signal setup. The full trace includes a refused relay connection.
 The complete process-host ABI and broker remain open. [Network process evidence](oracle.md#network-process-request-witness)
 
 | ID | TODOs | Note |

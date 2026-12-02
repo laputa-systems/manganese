@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{ready, Context, Poll, Waker};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use concurrent_queue::ConcurrentQueue;
@@ -66,6 +67,7 @@ pub(crate) struct Reactor {
     /// This is where I/O is polled, producing I/O events.
     pub(crate) poller: Poller,
     readiness: Readiness,
+    driving_thread: Option<ThreadId>,
 
     /// Ticker bumped before polling.
     ///
@@ -104,22 +106,27 @@ impl Reactor {
             Self::new(
                 Poller::new().expect("cannot initialize I/O event notification"),
                 Readiness::Oneshot,
+                None,
             )
         })
     }
 
     pub(crate) fn initialize_without_timerfd() -> io::Result<()> {
-        Self::initialize(Readiness::Oneshot, Poller::new_without_timerfd)
+        Self::initialize(Readiness::Oneshot, None, Poller::new_without_timerfd)
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn initialize_stream_reactor(create_poller: impl FnOnce() -> io::Result<Poller>) -> io::Result<()> {
+    pub(crate) fn initialize_stream_reactor(
+        driving_thread: Option<ThreadId>,
+        create_poller: impl FnOnce() -> io::Result<Poller>,
+    ) -> io::Result<()> {
         #[cfg(not(polling_test_poll_backend))]
         {
-            Self::initialize(Readiness::LevelStreams, create_poller)
+            Self::initialize(Readiness::LevelStreams, driving_thread, create_poller)
         }
         #[cfg(polling_test_poll_backend)]
         {
+            let _ = driving_thread;
             drop(create_poller);
             Err(io::ErrorKind::Unsupported.into())
         }
@@ -127,6 +134,7 @@ impl Reactor {
 
     fn initialize(
         readiness: Readiness,
+        driving_thread: Option<ThreadId>,
         create_poller: impl FnOnce() -> io::Result<Poller>,
     ) -> io::Result<()> {
         if REACTOR.get().is_some() {
@@ -134,21 +142,38 @@ impl Reactor {
         }
         let poller = create_poller()?;
         REACTOR
-            .set(Self::new(poller, readiness))
+            .set(Self::new(poller, readiness, driving_thread))
             .map_err(|_| io::ErrorKind::AlreadyExists)?;
-        crate::driver::init();
+        if driving_thread.is_none() {
+            crate::driver::init();
+        }
         Ok(())
     }
 
-    fn new(poller: Poller, readiness: Readiness) -> Self {
+    fn new(poller: Poller, readiness: Readiness, driving_thread: Option<ThreadId>) -> Self {
         Self {
             poller,
             readiness,
+            driving_thread,
             ticker: AtomicUsize::new(0),
             sources: Mutex::new(Slab::new()),
             events: Mutex::new(Events::new()),
             timers: Mutex::new(Timers::new()),
             timer_ops: ConcurrentQueue::bounded(TIMER_QUEUE_SIZE),
+        }
+    }
+
+    pub(crate) fn has_background_driver(&self) -> bool {
+        self.driving_thread.is_none()
+    }
+
+    pub(crate) fn background_driver_selected() -> bool {
+        REACTOR.get().is_some_and(Self::has_background_driver)
+    }
+
+    pub(crate) fn assert_driver_thread() {
+        if let Some(owner) = REACTOR.get().and_then(|reactor| reactor.driving_thread) {
+            assert_eq!(thread::current().id(), owner, "block_on must run on the reactor owner");
         }
     }
 

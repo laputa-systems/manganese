@@ -118,7 +118,7 @@ pub fn initialize_reactor_without_timerfd() -> io::Result<()> {
 /// or an I/O error if epoll initialization fails.
 #[cfg(target_os = "linux")]
 pub fn initialize_stream_reactor() -> io::Result<()> {
-    Reactor::initialize_stream_reactor(polling::Poller::new_without_timerfd)
+    Reactor::initialize_stream_reactor(None, polling::Poller::new_without_timerfd)
 }
 
 /// Initializes the Linux byte-stream reactor using an owned epoll descriptor.
@@ -132,7 +132,26 @@ pub fn initialize_stream_reactor() -> io::Result<()> {
 /// descriptor cannot initialize the reactor, or the test backend is selected.
 #[cfg(target_os = "linux")]
 pub fn initialize_stream_reactor_with_epoll(epoll: std::os::fd::OwnedFd) -> io::Result<()> {
-    Reactor::initialize_stream_reactor(|| polling::Poller::from_epoll(epoll))
+    Reactor::initialize_stream_reactor(None, || polling::Poller::from_epoll(epoll))
+}
+
+/// Initializes the Linux byte-stream reactor without a background driver.
+///
+/// Supply an empty, exclusively owned epoll instance with close-on-exec set.
+/// Call during single-threaded startup, before using [`block_on`], async I/O or
+/// timers. The calling thread owns the reactor for the process lifetime. Only
+/// that thread may call [`block_on`], and I/O and timers make progress while
+/// it drives a future. Other threads may wake its tasks.
+///
+/// # Errors
+///
+/// Returns an error if the reactor is already initialized, the supplied
+/// descriptor cannot initialize the reactor, or the test backend is selected.
+#[cfg(target_os = "linux")]
+pub fn initialize_caller_driven_stream_reactor(epoll: std::os::fd::OwnedFd) -> io::Result<()> {
+    Reactor::initialize_stream_reactor(Some(std::thread::current().id()), || {
+        polling::Poller::from_epoll(epoll)
+    })
 }
 
 /// A future or stream that emits timed events.

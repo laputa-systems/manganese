@@ -99,6 +99,11 @@ fn main_loop(parker: parking::Parker) {
 
 /// Blocks the current thread on a future, processing I/O events when idle.
 ///
+/// # Panics
+///
+/// Panics when called from another thread after initializing a caller-driven
+/// stream reactor.
+///
 /// # Examples
 ///
 /// ```
@@ -117,13 +122,17 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
     #[cfg(feature = "tracing")]
     let _enter = span.enter();
 
+    Reactor::assert_driver_thread();
+
     // Increment `BLOCK_ON_COUNT` so that the "async-io" thread becomes less aggressive.
     BLOCK_ON_COUNT.fetch_add(1, Ordering::SeqCst);
 
     // Make sure to decrement `BLOCK_ON_COUNT` at the end and wake the "async-io" thread.
     let _guard = CallOnDrop(|| {
         BLOCK_ON_COUNT.fetch_sub(1, Ordering::SeqCst);
-        unparker().unpark();
+        if Reactor::background_driver_selected() {
+            unparker().unpark();
+        }
     });
 
     // Creates a parker and an associated waker that unparks it.
@@ -230,9 +239,10 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
             }
 
             // Try grabbing a lock on the reactor to wait on I/O.
-            if let Some(mut reactor_lock) = Reactor::get().try_lock() {
+            let reactor = Reactor::get();
+            if let Some(mut reactor_lock) = reactor.try_lock() {
                 // Record the instant at which the lock was grabbed.
-                let start = Instant::now();
+                let start = reactor.has_background_driver().then(Instant::now);
 
                 loop {
                     // First let wakers know this parker is blocked on I/O.
@@ -264,7 +274,7 @@ pub fn block_on<T>(future: impl Future<Output = T>) -> T {
                     }
 
                     // Check if this thread been handling I/O events for a long time.
-                    if start.elapsed() > Duration::from_micros(500) {
+                    if start.is_some_and(|start| start.elapsed() > Duration::from_micros(500)) {
                         #[cfg(feature = "tracing")]
                         tracing::trace!("stops hogging the reactor");
 

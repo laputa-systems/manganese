@@ -134,6 +134,7 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
     let child_status = std::fs::read_to_string(child.join("status")).unwrap();
     assert_eq!(field(&child_status, "NoNewPrivs:").as_deref(), Some("1"));
     assert_eq!(field(&child_status, "Seccomp:").as_deref(), Some("2"));
+    assert_eq!(field(&child_status, "Threads:").as_deref(), Some("1"));
     let count = |status: &str| field(status, "Seccomp_filters:").unwrap().parse::<u32>().unwrap();
     assert_eq!(count(&child_status), count(&parent_before) + 1);
     let mut epoll_count = 0;

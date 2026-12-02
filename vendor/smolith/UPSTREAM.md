@@ -5,7 +5,7 @@ Base: 20cbbd098753faac48542ea346606fc0a8ccd87d
 Branch: main
 Pushed commits
 
-- `a6e308d447dfc0550c1e2df9ce2edd4317069bac` on `main` for laputa-async-io, laputa-polling and laputa-smol (2026-12-02).
+- `d350f86fc607caab8493b1a448112d25c037c28e` on `main` for laputa-async-io, laputa-polling and laputa-smol (2026-12-02).
 - `fa5abf200b282e6e99faf4002c5226058e672e9b` on `main` for laputa-h2-futures-lite (2026-12-01).
 - `d8d423717b49d2c1a213e5dc5d05028c204254b9` on `lane/manganese-websocket-raw` for h12tiny-web and laputa-fastwebsockets-futures-lite (2026-12-01).
 - `294d6c3ed53537aa50493c1a0bd20fc82fc37332` on `main` for the other crates (2026-11-26).
