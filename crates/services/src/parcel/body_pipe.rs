@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
-use super::{InlineParcel, RouterTransfer};
+use super::{HEADER_BYTES, InlineParcel, RouterTransfer};
 use crate::{DataFragment, NodeLinkMemory, RouterState};
 
 const CAPACITY: usize = 2 * 1024 * 1024;
@@ -159,20 +159,38 @@ impl BodyPipeGrant {
     pub fn into_frame(self, routing: InlineParcel, fragment: &DataFragment<'_>, portal: (u64, u64, &RouterState))
         -> io::Result<([u8; 320], OwnedFd)> {
         let transfer = RouterTransfer::shared_frame(routing, fragment, &[portal])?;
-        let mut frame = [0; 320];
-        frame[..transfer.len()].copy_from_slice(&transfer);
+        let (frame, descriptor) = self.attach(transfer)?;
+        Ok((frame.try_into().map_err(|_| invalid())?, descriptor))
+    }
+
+    /// Encodes a response whose Mojo payload travels inline with the consumer descriptor.
+    ///
+    /// # Errors
+    /// Rejects invalid routes, inconsistent payload lengths and frames above the channel bound.
+    pub fn into_inline_frame(self, routing: InlineParcel, payload: &[u8], portal: (u64, u64, &RouterState))
+        -> io::Result<(Vec<u8>, OwnedFd)> {
+        self.attach(RouterTransfer::frame(routing, payload, &[portal])?)
+    }
+
+    fn attach(self, mut frame: Vec<u8>) -> io::Result<(Vec<u8>, OwnedFd)> {
+        let driver = frame.len();
+        let length = driver + 88;
+        if length > HEADER_BYTES + crate::MAX_FRAME_SIZE { return Err(invalid()); }
+        let handles = driver - 120;
+        frame.resize(length, 0);
         frame[2] = 1;
-        for (at, value) in [(4, 320u32), (32, 216), (108, 1), (116, 2), (120, 1),
-            (232, 16), (236, 1), (240, 232), (244, 1 << 16), (248, 72), (252, 64),
-            (256, 8), (260, 5), (264, 24), (268, 1), (272, 1), (288, 32), (292, CAPACITY as u32), (296, 2)] {
+        for (at, value) in [(4, length as u32), (32, (driver - 16) as u32), (108, 1), (handles + 4, 2), (handles + 8, 1),
+            (driver, 16), (driver + 4, 1), (driver + 8, driver as u32), (driver + 12, 1 << 16), (driver + 16, 72), (driver + 20, 64),
+            (driver + 24, 8), (driver + 28, 5), (driver + 32, 24), (driver + 36, 1), (driver + 40, 1), (driver + 56, 32),
+            (driver + 60, CAPACITY as u32), (driver + 64, 2)] {
             frame[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        frame[304..].copy_from_slice(&self.guid);
+        frame[driver + 72..].copy_from_slice(&self.guid);
         Ok((frame, self.descriptor))
     }
 }
 
-/// The shared Mojo message, control portal and byte pipe delivered to a document client.
+/// The Mojo message, control portal and byte pipe delivered to a document client.
 #[derive(Debug)]
 pub struct BodyPipeParcel {
     pub routing: InlineParcel,
@@ -182,26 +200,42 @@ pub struct BodyPipeParcel {
 }
 
 impl BodyPipeParcel {
-    /// Adopts one network-to-browser shared parcel carrying a byte pipe and its portal.
+    /// Adopts a network-to-browser parcel carrying a byte pipe, its portal and an inline or shared payload.
     ///
     /// # Errors
     /// Rejects unrecognized handle tables, driver objects, mappings and fragment descriptors.
-    pub fn receive(frame: &[u8; 320], descriptor: OwnedFd, link: &NodeLinkMemory) -> io::Result<Self> {
+    pub fn receive(frame: &[u8], descriptor: OwnedFd, link: &NodeLinkMemory) -> io::Result<Self> {
+        if !(320..=HEADER_BYTES + crate::MAX_FRAME_SIZE).contains(&frame.len()) { return Err(invalid()); }
+        let handles = frame.len() - 208;
+        let driver = handles + 120;
         let word = |at| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
         let wide = |at| u64::from_le_bytes(frame[at..at + 8].try_into().unwrap());
-        let routing = InlineParcel { sublink: wide(48), node_sequence: wide(24), parcel_sequence: wide(56), payload_len: 0 };
-        let mut header = routing.channel_header(320, wide(8) as i64);
+        let shared = word(88) == 0;
+        let payload_len = if shared { 0 } else { word(116) as usize };
+        let routing = InlineParcel { sublink: wide(48), node_sequence: wide(24), parcel_sequence: wide(56), payload_len };
+        let (mut header, header_size) = if shared {
+            if handles != 112 { return Err(invalid()); }
+            let mut header = routing.channel_header(frame.len(), wide(8) as i64);
+            header[80..88].copy_from_slice(&frame[80..88]);
+            (header, 112)
+        } else {
+            if handles != HEADER_BYTES + payload_len + routing.padding() { return Err(invalid()); }
+            (routing.encode(wide(8) as i64).map_err(|_| invalid())?, HEADER_BYTES)
+        };
         header[2] = 1;
-        for (at, value) in [(32, 216u32), (80, word(80)), (84, word(84)), (92, 96), (96, 112), (108, 1)] {
+        for (at, value) in [(4, frame.len() as u32), (32, (driver - 16) as u32), (92, (handles - 16) as u32),
+            (96, handles as u32), (108, 1)] {
             header[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        if frame[..112] != header[..112] || !words(&frame[112..136], &[16, 2, 1, 0, 104, 1])
-            || !words(&frame[232..256], &[16, 1, 232, 1 << 16, 72, 64]) {
+        if frame[..header_size] != header[..header_size] || !words(&frame[handles..handles + 24], &[16, 2, 1, 0, 104, 1])
+            || !words(&frame[driver..driver + 24], &[16, 1, driver as u32, 1 << 16, 72, 64]) {
             return Err(invalid());
         }
-        let portal = RouterTransfer::descriptor(frame[136..232].try_into().unwrap(), routing.sublink)?;
-        let body = BodyPipe::from_driver(&frame[256..], descriptor)?;
-        let payload = link.take_data(word(80), word(84))?;
+        let portal = RouterTransfer::descriptor(frame[handles + 24..driver].try_into().unwrap(), routing.sublink)?;
+        let body = BodyPipe::from_driver(&frame[driver + 24..], descriptor)?;
+        let payload = if shared { link.take_data(word(80), word(84))? } else {
+            frame[HEADER_BYTES..HEADER_BYTES + payload_len].to_vec()
+        };
         Ok(Self { routing: InlineParcel { payload_len: payload.len(), ..routing }, payload, portal, body })
     }
 }
@@ -266,6 +300,52 @@ mod tests {
         assert_eq!(body.read(&mut result), CAPACITY);
         assert_eq!(result[..CAPACITY - 4], original[3..]);
         assert_eq!(&result[CAPACITY - 4..], b"xabc");
+        Ok(())
+    }
+
+    #[test]
+    fn inline_document_response_transfers_its_head_and_live_body_handle() -> io::Result<()> {
+        let frozen = include_bytes!("../../tests/data/hydrogen-document-client-inline-head.bin");
+        let wide = |at| u64::from_le_bytes(frozen[at..at + 8].try_into().unwrap());
+        let length = u32::from_le_bytes(frozen[116..120].try_into().unwrap()) as usize;
+        let payload = &frozen[HEADER_BYTES..HEADER_BYTES + length];
+        let (local, remote) = UnixStream::pair()?;
+        let browser = crate::node_link::offer(&local)?.connect_broker(8);
+        let worker = crate::node_link::accept(&remote)?;
+        assert!(worker.allocate_data(payload)?.is_none());
+        let state = worker.allocate_router_state()?;
+        let portal = worker.allocate_sublinks(2)?;
+        let routing = InlineParcel { sublink: wide(48), node_sequence: wide(24), parcel_sequence: wide(56), payload_len: length };
+        let (mut producer, grant) = BodyPipeProducer::create()?;
+        let (frame, fd) = grant.into_inline_frame(routing, payload, (portal, portal + 1, &state))?;
+        let handles = frozen.len() - 208;
+        let mut expected = frozen.to_vec();
+        for dynamic in [8..16, handles + 32..handles + 40, handles + 48..handles + 52,
+                        handles + 56..handles + 64, frozen.len() - 16..frozen.len()] {
+            expected[dynamic.clone()].copy_from_slice(&frame[dynamic]);
+        }
+        assert_eq!(frame, expected);
+        let reservation = state.reserve_transfer()?;
+        crate::bootstrap::send_descriptor(&remote, &frame, fd.as_fd())?;
+        reservation.sent();
+        let mut received = vec![0; frame.len()];
+        let received_fd = crate::bootstrap::receive_descriptor(&local, &mut received)?;
+        for field in [4, 32, 72, 80, 88, 92, 96, 112, 116, handles + 4, handles + 128] {
+            let mut corrupt = received.clone();
+            corrupt[field] ^= 1;
+            assert!(BodyPipeParcel::receive(&corrupt, received_fd.try_clone()?, &browser).is_err(), "field {field}");
+        }
+        let parcel = BodyPipeParcel::receive(&received, received_fd, &browser)?;
+        assert_eq!(parcel.payload, payload);
+        assert_eq!(parcel.routing, routing);
+        let RouterTransfer::Bypassed { state_offset, .. } = parcel.portal else { panic!("missing body portal") };
+        let _receiver = browser.adopt_router_state(state_offset)?;
+        let mut body = parcel.body;
+        let count = producer.write(b"document");
+        body.producer_update((count as u32).to_le_bytes())?;
+        let mut output = [0; 8];
+        assert_eq!(body.read(&mut output), 8);
+        assert_eq!(&output, b"document");
         Ok(())
     }
 

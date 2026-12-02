@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 
+from network_mojo_flow import method_names, unique
 from network_document_loader import DocumentRoute, check_document_headers, document_client_frames, document_loader, document_route
 import network_invitation as wire
 
@@ -70,6 +71,40 @@ def channel_parcels(trace: Path, message_id: int = 20) -> Iterator[bytes]:
                     raise ValueError('incomplete frame on network invitation socket')
                 return
     raise ValueError('missing network invitation socket')
+
+
+def check_inline_response(frame: bytes, method_trace: Path) -> None:
+    length = struct.unpack_from('<I', frame, 116)[0]
+    message = frame[120:120 + length]
+    events = json.loads(method_trace.read_bytes())['traceEvents']
+    processes = [(e['args']['name'], e['pid']) for e in events if e['name'] == 'process_name']
+    browser = unique([pid for role, pid in processes if role == 'Browser'], 'browser process')
+    network = unique([pid for role, pid in processes if role == f'Service: {INTERFACE}'], 'network process')
+    method_names(events, 'URLLoaderClient', 'OnReceiveResponse', network, browser, payload_size=length,
+                 wire_identity=struct.unpack_from('<I4xI', message, 12))
+
+    def target(at: int) -> int:
+        offset = struct.unpack_from('<Q', message, at)[0]
+        if not offset or offset % 8 or at + offset + 8 > length:
+            raise ValueError('invalid document response pointer')
+        return at + offset
+
+    def octets(at: int) -> bytes:
+        array = target(at)
+        size, count = struct.unpack_from('<II', message, array)
+        if size != 8 + count or array + size > length:
+            raise ValueError('invalid document response field extent')
+        return message[array + 8:array + size]
+
+    head = target(64)
+    headers = target(head + 32)
+    if (struct.unpack_from('<II', message, head) != (296, 0) or struct.unpack_from('<II', message, headers) != (16, 0)
+            or struct.unpack_from('<q', message, head + 56)[0] != 8199
+            or octets(head + 40) != b'text/html' or octets(head + 48) != b'utf-8'):
+        raise ValueError('document response metadata differs from the origin')
+    raw = octets(headers + 8).split(b'\0')
+    if raw[0] != b'HTTP/1.0 200 OK' or raw.count(b'X-Document-Head: ' + b'r' * 8192) != 1 or b'Content-Length: 8199' not in raw:
+        raise ValueError('inline URLResponseHead lost the origin status or headers')
 
 
 def document_factory_close(directory: Path, start: bytes) -> bytes:
@@ -166,7 +201,7 @@ def auth_policies(scheme: str) -> dict[str, str]:
     return {name: json.dumps({'AuthSchemes': value}) for name, value in [('10-default', other), ('20-selected', scheme)]}
 
 
-def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) -> Path:
+def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None, inline_response_head: bool = False) -> Path:
     if os.uname().machine != 'x86_64':
         raise ValueError('the frozen NetworkService comparison requires a native x86_64 host')
     trace = root / 'trace'
@@ -189,9 +224,15 @@ def capture_startup(root: Path, *extra: str, auth_schemes: str | None = None) ->
         try:
             if auth_schemes is not None:
                 script = '/repo/oracle/harness/http-auth-combined/witness.py'
-                print(session.sidecar(['python3', '-B', script, '--managed', auth_schemes, '--document-path', managed_path(auth_schemes)],
-                                      {launch.ROOT / 'oracle': '/repo/oracle:ro'}, timeout=60), flush=True)
-            observed = session.probe('--close')
+                output = session.sidecar(['python3', '-B', script, '--managed', auth_schemes, '--probe-and-close', '--document-path', managed_path(auth_schemes),
+                                       *(['--inline-response-head'] if inline_response_head else [])],
+                                      {launch.ROOT / 'oracle': '/repo/oracle:ro'}, timeout=80)
+                output, report = output.rstrip().rsplit('\n', 1)
+                observed = json.loads(report)
+                (root / 'abi-shutdown.json').write_text(report)
+                print(output, flush=True)
+            else:
+                observed = session.probe('--close')
             if not observed['readiness']['ok'] or not observed['shutdown']['ok'] or browser.wait(timeout=15):
                 raise ValueError('frozen NetworkService launch or shutdown failed')
         finally:
@@ -208,11 +249,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--auth-schemes', choices=('basic', 'digest'))
     parser.add_argument('--document-service', type=Path, help='also exercise this candidate executable under the same managed policy')
+    parser.add_argument('--inline-response-head', action='store_true', help='capture the full native response head for the managed Digest document')
     args = parser.parse_args()
+    if args.inline_response_head and args.auth_schemes != 'digest':
+        parser.error('--inline-response-head requires --auth-schemes digest')
     if args.document_service and not args.auth_schemes:
         parser.error('--document-service requires --auth-schemes')
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
-    directory = capture_startup(root, auth_schemes=args.auth_schemes)
+    directory = capture_startup(root, auth_schemes=args.auth_schemes, inline_response_head=args.inline_response_head)
     bind, parcels, manager, route = compare(directory, root / 'profile/network-methods.json', args.auth_schemes, root / 'document-get.http')
     if args.auth_schemes:
         packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
@@ -229,7 +273,9 @@ def main() -> None:
         (root / 'document-start.bin').write_bytes(route.start_frame)
         (root / 'document-factory-close.bin').write_bytes(document_factory_close(directory, route.start_frame))
         (root / 'document-factory-transfer.bin').write_bytes(route.factory)
-        head, end = document_client_frames(directory, route.client)
+        head, end = document_client_frames(directory, route.client, inline_response_head=args.inline_response_head)
+        if args.inline_response_head:
+            check_inline_response(head, root / 'profile/network-methods.json')
         (root / 'document-client-head.bin').write_bytes(head)
         (root / 'document-client-end.bin').write_bytes(end)
     (root / 'bind-network-service.bin').write_bytes(bind)
@@ -248,7 +294,8 @@ def main() -> None:
                         '-v', f'{args.document_service.resolve(strict=True)}:/document-service:ro',
                         '-v', f'{launch.ROOT}/crates/asm-headless-fetch/data/root.der:/root.der:ro',
                         launch.PROBE_IMAGE, 'python3', '-B', '/repo/oracle/harness/http-auth-combined/witness.py',
-                        '--managed', args.auth_schemes, '--document-path', managed_path(args.auth_schemes), '--document-service', '/document-service'], check=True, timeout=90)
+                        '--managed', args.auth_schemes, '--document-path', managed_path(args.auth_schemes), '--document-service', '/document-service',
+                        *(['--inline-response-head'] if args.inline_response_head else [])], check=True, timeout=90)
     print(root)
 
 

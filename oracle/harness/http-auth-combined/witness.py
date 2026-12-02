@@ -66,6 +66,13 @@ def exercise(client: Cdp, origins: list[Origin], address_override: str | None = 
             raise ValueError(f'{case.name}: unexpected challenge: {details}')
         client.send('Fetch.continueWithAuth', {'requestId': request,
             'authChallengeResponse': {'response': 'ProvideCredentials', 'username': 'user', 'password': 'pass'}}, session)
+        if origin.response_headers:
+            while (event := client.wait_event('Network.responseReceived', session, timeout=5))['requestId'] != network:
+                pass
+            response = event['response']
+            headers = {name.lower(): value for name, value in response['headers'].items()}
+            if response['status'] != 200 or any(headers.get(name.lower()) != value for name, value in origin.response_headers):
+                raise ValueError('document CDP response lost the authenticated origin header')
         finish(client, session, network)
         if origin.body:
             receipt = client.send('Network.getResponseBody', {'requestId': network}, session)
@@ -92,7 +99,13 @@ def main() -> None:
     parser.add_argument('--managed', choices=('basic', 'digest'), help='exercise the running managed Hydrogen session')
     parser.add_argument('--document-service', type=pathlib.Path, help='launch the candidate for the managed policy comparison')
     parser.add_argument('--document-path', default='/protected?x=1', help='request target for the managed navigation')
+    parser.add_argument('--inline-response-head', action='store_true', help='return a document header larger than the primary IPC block')
+    parser.add_argument('--probe-and-close', action='store_true', help='run the appliance shutdown probe after the managed Hydrogen comparison')
     args = parser.parse_args()
+    if args.probe_and_close and (not args.managed or args.document_service):
+        parser.error('--probe-and-close requires a running managed Hydrogen session')
+    if args.inline_response_head and args.managed != 'digest':
+        parser.error('--inline-response-head requires the managed Digest document')
     if args.document_service and not args.managed:
         parser.error('--document-service requires --managed')
     if sum((args.candidate, args.chrome is not None, args.managed is not None)) != 1:
@@ -103,8 +116,9 @@ def main() -> None:
         if args.managed:
             cases = [Case('managed-schemes', ('Basic realm="basic"', 'Digest realm="witness", nonce="testnonce", qop="auth", algorithm=MD5'),
                           args.managed, 'witness' if args.managed == 'digest' else 'basic')]
+        response_headers = (('X-Document-Head', 'r' * 8192),) if args.inline_response_head else ()
         for case in cases:
-            origin = Origin(case, b'<!--' + os.urandom(4096).hex().encode() + b'-->' if args.managed else b'')
+            origin = Origin(case, b'<!--' + os.urandom(4096).hex().encode() + b'-->' if args.managed else b'', response_headers)
             cleanup.callback(origin.server_close)
             thread = threading.Thread(target=origin.serve_forever)
             thread.start()
@@ -142,6 +156,8 @@ def main() -> None:
             tunnels = [json.loads(line) for line in fixture.LOG.read_text().splitlines()]
             if sum(row['host'] == 'localhost' and row['port'] == 80 for row in tunnels) < 2:
                 raise ValueError('expected separate SOCKS tunnels for the challenge and retry')
+            if args.probe_and_close:
+                subprocess.run([sys.executable, '-B', '/launch/probe.py', '--close'], check=True, timeout=70)
             if service:
                 client.send('Browser.close')
                 if service.wait(timeout=8) or child.exists():

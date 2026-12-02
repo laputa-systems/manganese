@@ -1244,6 +1244,16 @@ python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes basic --docu
 python3 -B oracle/probes/abi/network_service_bind.py --auth-schemes digest --document-service "$launcher"
 ```
 
+To capture the complete native response head, run the Digest comparison with
+`--inline-response-head`. Its authenticated origin returns an 8192-byte
+`X-Document-Head` field, so Hydrogen carries the Mojo payload inline alongside
+the body-pipe handle. The probe matches the ordinal and trace nonce to the
+browser's typed OnReceiveResponse dispatch, then checks the status, headers,
+MIME type, charset and content length. CDP must report the complete origin header
+and return the exact document body for each browser. The services test
+`inline_document_response_transfers_its_head_and_live_body_handle` compares the
+candidate's frame to this capture and reads from the transferred pipe.
+
 Both browsers read conflicting AuthSchemes settings in the managed policy directory.
 The last filename in lexicographic order determines the scheme. Each browser
 navigates through SOCKS to a loopback origin offering Basic and Digest in

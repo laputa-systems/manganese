@@ -53,9 +53,10 @@ CASES = [
 
 
 class Origin(http.server.ThreadingHTTPServer):
-    def __init__(self, case: Case, body: bytes = b'') -> None:
+    def __init__(self, case: Case, body: bytes = b'', response_headers: tuple[tuple[str, str], ...] = ()) -> None:
         super().__init__(('127.0.0.1', 0), Request)
         self.body = body
+        self.response_headers = response_headers
         self.authorizations: list[str | None] = []
         self.case = case
 
@@ -97,6 +98,8 @@ class Request(http.server.BaseHTTPRequestHandler):
         body = origin.body if status == 200 else b''
         if body:
             self.send_header('Content-Type', 'text/html; charset=utf-8')
+            for name, value in origin.response_headers:
+                self.send_header(name, value)
         self.send_header('Content-Length', '4096' if holding_stale else str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()

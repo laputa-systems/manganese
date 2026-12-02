@@ -14,7 +14,8 @@ def unique(entries: list[T], description: str) -> T:
 
 
 def method_names(events: list[dict], interface: str, method: str, sender: int, receiver: int,
-                 dispatch: dict | None = None) -> set[tuple[int, int]]:
+                 dispatch: dict | None = None, *,
+                 payload_size: int | None = None, wire_identity: tuple[int, int] | None = None) -> set[tuple[int, int]]:
     stable = int.from_bytes(hashlib.sha256(f'network::mojom::{interface}::{method}'.encode()).digest()[:4], 'big')
     flows = defaultdict(list)
     local = defaultdict(list)
@@ -27,7 +28,8 @@ def method_names(events: list[dict], interface: str, method: str, sender: int, r
         local[key, name, phase].append(event)
         info = event.get('args', {}).get('chrome_mojo_event_info', {})
         if (event['pid'] == receiver and name == 'Receive mojo message' and info.get('ipc_hash') == stable
-                and info.get('mojo_interface_tag') == f'network.mojom.{interface}'):
+                and info.get('mojo_interface_tag') == f'network.mojom.{interface}'
+                and (payload_size is None or info.get('data_num_bytes') == payload_size)):
             dispatches.append((key, event is dispatch))
     results = set()
     selected = set()
@@ -35,14 +37,18 @@ def method_names(events: list[dict], interface: str, method: str, sender: int, r
         for name in ('Connector::DispatchMessage', 'Send mojo message', 'mojo::Message::Message'):
             end = unique(local[key, name, 'f'], f'{name} flow end')
             key = unique(flows[name, 's', end['id']], f'{name} flow start')
-        if key[0] != sender:
-            raise ValueError(f'{method} originated in an unexpected process')
         args = unique(local[key, 'mojo::Message::Message', 'X'], 'Mojo construction')['args']
         identity = (args['name'], args['trace_nonce'])
+        if wire_identity is not None and identity != wire_identity:
+            continue
+        if key[0] != sender:
+            raise ValueError(f'{method} originated in an unexpected process')
+        if identity in results:
+            raise ValueError(f'duplicate {method} dispatch identity')
         results.add(identity)
         if matches:
             selected.add(identity)
-    if not dispatches or len(results) != len(dispatches):
+    if not results:
         raise ValueError(f'missing distinct {method} dispatches')
     if dispatch is not None and not selected:
         raise ValueError(f'missing selected {method} dispatch')

@@ -141,7 +141,7 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
     return DocumentRoute(factory, context, browser_factory, client, start_frame)
 
 
-def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
+def document_client_frames(trace: Path, client: int, *, inline_response_head: bool = False) -> tuple[bytes, bytes]:
     invitation, _ = wire.capture(trace)
     paths = list(trace.glob('trace.[0-9]*'))
     roles = wire.census.trace_roles(paths)
@@ -173,13 +173,20 @@ def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
     head, end = packets[0], packets[len(packets) - 1]
     if any(len(packets[i]) != 112 or packets[i][88:] != bytes(24) for i in range(1, len(packets))):
         raise ValueError('unexpected handles or inline data after document response')
-    if (len(head) != 320 or struct.unpack_from('<H', head, 2) != (1,)
-            or struct.unpack_from('<IIII', head, 112) != (16, 2, 1, 0)
-            or struct.unpack_from('<II', head, 256) != (8, 5)):
+    handles = struct.unpack_from('<I', head, 92)[0] + 16
+    if inline_response_head:
+        size = struct.unpack_from('<I', head, 116)[0]
+        if struct.unpack_from('<I', head, 88)[0] != 96 or handles != 120 + (size + 7) // 8 * 8:
+            raise ValueError('large document response head did not travel inline')
+    elif handles != 112:
+        raise ValueError('expected the document head in primary shared memory')
+    if (len(head) != handles + 208 or struct.unpack_from('<H', head, 2) != (1,)
+            or struct.unpack_from('<IIII', head, handles) != (16, 2, 1, 0)
+            or struct.unpack_from('<II', head, handles + 144) != (8, 5)):
         raise ValueError('document response did not transfer a data pipe and portal')
     if len(end) != 112 or struct.unpack_from('<Q', end, 72) != (0,) or end[88:] != bytes(24):
         raise ValueError('expected final document client parcel in primary shared memory')
-    body_route, = struct.unpack_from('<Q', head, 144)
+    body_route, = struct.unpack_from('<Q', head, handles + 32)
     updates = sorted(struct.unpack_from('<Q', packet, 56)[0] for packet in body_updates
                      if struct.unpack_from('<Q', packet, 48) == (body_route,))
     if not updates or updates != list(range(len(updates))):
