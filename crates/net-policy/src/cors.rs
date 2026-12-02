@@ -34,6 +34,56 @@ pub enum CredentialsMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseTainting {
+    Basic,
+    Cors(CredentialsMode),
+}
+
+/// Filters ordered HTTP header lines without combining or altering their bytes.
+///
+/// Names must be valid HTTP field names. Opaque responses are handled by the
+/// caller. A malformed exposure list grants no additional CORS headers.
+#[must_use]
+pub fn filter_response_headers<'a>(tainting: ResponseTainting, headers: &[(&'a [u8], &'a [u8])]) -> Vec<(&'a [u8], &'a [u8])> {
+    let exposed = match tainting {
+        ResponseTainting::Basic => Vec::new(),
+        ResponseTainting::Cors(_) => exposed_response_names(headers).unwrap_or_default(),
+    };
+    let wildcard = matches!(tainting, ResponseTainting::Cors(mode) if mode != CredentialsMode::Include)
+        && exposed.contains(&b"*".as_slice());
+    headers.iter().copied().filter(|(name, _)| {
+        if name.eq_ignore_ascii_case(b"set-cookie") || name.eq_ignore_ascii_case(b"set-cookie2") {
+            return false;
+        }
+        match tainting {
+            ResponseTainting::Basic => true,
+            ResponseTainting::Cors(_) => wildcard
+                || [b"cache-control".as_slice(), b"content-language", b"content-length", b"content-type", b"expires", b"last-modified", b"pragma"].iter().any(|safe| name.eq_ignore_ascii_case(safe))
+                || exposed.iter().any(|allowed| name.eq_ignore_ascii_case(allowed)),
+        }
+    }).collect()
+}
+
+fn exposed_response_names<'a>(headers: &[(&'a [u8], &'a [u8])]) -> Option<Vec<&'a [u8]>> {
+    let mut names = Vec::new();
+    for (_, value) in headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"access-control-expose-headers")) {
+        for item in value.split(|byte| *byte == b',') {
+            let start = item.iter().position(|byte| *byte != b' ' && *byte != b'\t').unwrap_or(item.len());
+            let end = item.iter().rposition(|byte| *byte != b' ' && *byte != b'\t').map_or(start, |index| index + 1);
+            let item = &item[start..end];
+            if item.is_empty() {
+                continue;
+            }
+            if !item.iter().copied().all(is_token_byte) {
+                return None;
+            }
+            names.push(item);
+        }
+    }
+    Some(names)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NonWildcardHeaders {
     ChromiumDefault,
     Enforced,
