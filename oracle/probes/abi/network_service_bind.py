@@ -14,7 +14,7 @@ import struct
 import subprocess
 import sys
 
-from network_document_loader import check_context_headers, document_loader, document_route
+from network_document_loader import DocumentRoute, check_context_headers, document_client_frames, document_loader, document_route
 import network_invitation as wire
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
@@ -106,7 +106,7 @@ def managed_path(scheme: str) -> str:
     return '/protected?x=' + ('1' if scheme == 'basic' else '1' * 8192)
 
 
-def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tuple[bytes, list[bytes], bytes, bytes | None, bytes | None]:
+def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tuple[bytes, list[bytes], bytes, DocumentRoute | None]:
     with closing(channel_parcels(trace)) as frames:
         document_frames = list(frames) if managed == 'digest' else []
         bind, parcels, manager = received_parcels(document_frames if managed == 'digest' else frames)
@@ -114,14 +114,13 @@ def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tupl
     processes = {e['pid'] for e in recorded if e['name'] == 'process_name' and e['args']['name'] == f'Service: {INTERFACE}'}
     if len(processes) != 1:
         raise ValueError('missing unique network process in Mojo dispatch trace')
-    factory = None
-    browser_factory = None
+    route = None
     if managed:
         url = 'http://localhost' + managed_path(managed)
         context_ids, factory_ids, request_ids, size, thread = document_loader(recorded, next(iter(processes)), url)
         if managed == 'digest':
-            factory, context, browser_factory = document_route(document_frames, context_ids, factory_ids, request_ids, size, url)
-            check_context_headers(context, trace / f'trace.{thread}', managed_path(managed))
+            route = document_route(document_frames, context_ids, factory_ids, request_ids, size, url)
+            check_context_headers(route.context, trace / f'trace.{thread}', managed_path(managed))
     events = sorted((e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == INTERFACE),
                     key=lambda e: e['ts'])
@@ -145,7 +144,7 @@ def compare(trace: Path, method_trace: Path, managed: str | None = None) -> tupl
     if not any(e['args']['chrome_mojo_event_info']['data_num_bytes'] == len(manager) - 120
                and events[1]['ts'] <= e['ts'] for e in manager_events):
         raise ValueError('interleaved manager request did not match dispatch')
-    return bind, parcels, manager, factory, browser_factory
+    return bind, parcels, manager, route
 
 
 def auth_policies(scheme: str) -> dict[str, str]:
@@ -200,7 +199,7 @@ def main() -> None:
         parser.error('--document-service requires --auth-schemes')
     root = launch.new_run_dir('network-service-bind', 'x86_64-headed')
     directory = capture_startup(root, auth_schemes=args.auth_schemes)
-    bind, parcels, manager, factory, browser_factory = compare(directory, root / 'profile/network-methods.json', args.auth_schemes)
+    bind, parcels, manager, route = compare(directory, root / 'profile/network-methods.json', args.auth_schemes)
     if args.auth_schemes:
         packet = parcels[METHODS.index('ConfigureHttpAuthPrefs')][120:]
         params = 64 + struct.unpack_from('<Q', packet, 64)[0]
@@ -211,10 +210,12 @@ def main() -> None:
         size, length = struct.unpack_from('<II', packet, string)
         if size != 8 + length or packet[string + 8:string + size] != args.auth_schemes.encode():
             raise ValueError('managed auth preference differs from the configured scheme')
-    if browser_factory is not None:
-        (root / 'browser-factory.bin').write_bytes(browser_factory)
-    if factory is not None:
-        (root / 'document-factory-transfer.bin').write_bytes(factory)
+    if route is not None:
+        (root / 'browser-factory.bin').write_bytes(route.browser_factory)
+        (root / 'document-factory-transfer.bin').write_bytes(route.factory)
+        head, end = document_client_frames(directory, route.client)
+        (root / 'document-client-head.bin').write_bytes(head)
+        (root / 'document-client-end.bin').write_bytes(end)
     (root / 'bind-network-service.bin').write_bytes(bind)
     (root / 'queued-manager.bin').write_bytes(manager)
     for sequence, (method, parcel) in enumerate(zip(METHODS, parcels, strict=True)):

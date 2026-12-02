@@ -4,6 +4,7 @@ import ast
 import hashlib
 from pathlib import Path
 import struct
+from typing import NamedTuple
 
 import network_invitation as wire
 from network_mojo_flow import method_names, unique
@@ -70,7 +71,14 @@ def document_loader(events: list[dict], network: int, url: str) -> tuple[set[tup
     return contexts_sent, factories_sent, requests_sent, request['args']['chrome_mojo_event_info']['data_num_bytes'], request['tid']
 
 
-def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_ids: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> tuple[bytes, bytes, bytes]:
+class DocumentRoute(NamedTuple):
+    factory: bytes
+    context: bytes
+    browser_factory: bytes
+    client: int
+
+
+def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_ids: set[tuple[int, int]], requests: set[tuple[int, int]], size: int, url: str) -> DocumentRoute:
     def target(payload: bytes) -> bytes:
         def dereference(at: int) -> int:
             return at + struct.unpack_from('<Q', payload, at)[0]
@@ -105,7 +113,14 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
             factory = None if clone is None else transfers.get(struct.unpack_from('<Q', clone, 48)[0])
             if factory is None or struct.unpack_from('<Q', factory, 48)[0] not in context_routes:
                 raise ValueError('document factory receiver did not originate on a captured NetworkContext')
-            factories.append((factory, context_routes[struct.unpack_from('<Q', factory, 48)[0]]))
+            client_index, version = struct.unpack_from('<II', payload, 88)
+            if version != 0 or not routers:
+                raise ValueError('missing document URLLoaderClient remote')
+            extent, count = struct.unpack_from('<II', frame, routers + 16)
+            if extent != 8 + 96 * count or client_index >= count or routers + 16 + extent > len(frame):
+                raise ValueError('invalid document client descriptor index')
+            client, = struct.unpack_from('<Q', frame, routers + 32 + client_index * 96)
+            factories.append((factory, context_routes[struct.unpack_from('<Q', factory, 48)[0]], client))
         if not routers:
             continue
         extent, count = struct.unpack_from('<II', frame, routers + 16)
@@ -121,8 +136,44 @@ def document_route(frames: list[bytes], contexts: set[tuple[int, int]], factory_
             context_routes[central] = payload
     if browser_factory is None:
         raise ValueError('missing inline browser-owned factory parameters')
-    factory, context = unique(factories, 'factory for the inline managed document request')
-    return factory, context, browser_factory
+    factory, context, client = unique(factories, 'factory for the inline managed document request')
+    return DocumentRoute(factory, context, browser_factory, client)
+
+
+def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
+    invitation, _ = wire.capture(trace)
+    paths = list(trace.glob('trace.[0-9]*'))
+    roles = wire.census.trace_roles(paths)
+    network = [p for p in paths if roles.get(int(p.suffix[1:])) == wire.NETWORK]
+    channels = []
+    for path in network:
+        with path.open() as lines:
+            for line in lines:
+                if line.startswith('recvmsg(') and wire.frame(line.rstrip(), 0, 1) == invitation:
+                    channels.append(wire.SOCKET.match(line)[1])
+    channel = unique(channels, 'network invitation channel')
+    packets = {}
+    for path in network:
+        with path.open() as lines:
+            for line in lines:
+                if not line.startswith(('sendmsg(', 'sendto(')) or not (socket := wire.SOCKET.match(line)) or socket[1] != channel:
+                    continue
+                packet = wire.frame(line.rstrip(), 20, int(line.startswith('sendmsg(')))
+                if packet and len(packet) >= 112 and struct.unpack_from('<Q', packet, 48) == (client,):
+                    sequence, = struct.unpack_from('<Q', packet, 56)
+                    if sequence in packets:
+                        raise ValueError('duplicate document client parcel')
+                    packets[sequence] = packet
+    if packets.keys() != {0, 1}:
+        raise ValueError('expected two document client parcels')
+    head, end = packets[0], packets[1]
+    if (len(head) != 320 or struct.unpack_from('<H', head, 2) != (1,)
+            or struct.unpack_from('<IIII', head, 112) != (16, 2, 1, 0)
+            or struct.unpack_from('<II', head, 256) != (8, 5)):
+        raise ValueError('document response did not transfer a data pipe and portal')
+    if len(end) != 112 or struct.unpack_from('<Q', end, 72) != (0,) or end[88:] != bytes(24):
+        raise ValueError('expected final document client parcel in primary shared memory')
+    return head, end
 
 
 def check_context_headers(context: bytes, trace: Path, path: str) -> None:

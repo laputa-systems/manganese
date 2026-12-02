@@ -108,6 +108,34 @@ mod tests {
     }
 
     #[test]
+    fn frozen_document_client_descriptor_consumes_one_complete_shared_payload() -> io::Result<()> {
+        use crate::parcel::InlineParcel;
+        let (local, remote) = UnixStream::pair()?;
+        let broker = offer(&local)?.connect_broker(8);
+        let worker = accept(&remote)?;
+        let mut frame = *include_bytes!("../../tests/data/hydrogen-document-client-end.bin");
+        let bytes = [27; 240];
+        let fragment = worker.allocate_data(&bytes)?.unwrap();
+        let (offset, size) = fragment.descriptor();
+        assert_eq!(size.to_le_bytes(), frame[84..88]);
+        frame[80..84].copy_from_slice(&offset.to_le_bytes());
+        let route = InlineParcel { node_sequence: u64::from_le_bytes(frame[24..32].try_into().unwrap()),
+            sublink: u64::from_le_bytes(frame[48..56].try_into().unwrap()), parcel_sequence: 1, payload_len: bytes.len() };
+        let encoded = route.shared_frame(&fragment)?;
+        assert_eq!(&encoded[..8], &frame[..8]);
+        assert_eq!(&encoded[16..], &frame[16..]);
+        fragment.sent();
+        for at in [2, 4, 18, 40, 68, 72, 80, 84, 88, 92, 96, 108] {
+            let mut invalid = frame;
+            invalid[at] ^= 1;
+            assert!(InlineParcel::receive_shared(&invalid, &broker).is_err(), "accepted invalid shared field {at}");
+        }
+        assert_eq!(InlineParcel::receive_shared(&frame, &broker)?, (route, bytes.to_vec()));
+        assert!(InlineParcel::receive_shared(&frame, &broker).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn frozen_factory_transfer_reads_and_recycles_the_published_block() -> io::Result<()> {
         let (local, remote) = UnixStream::pair()?;
         let broker = offer(&local)?.connect_broker(8);

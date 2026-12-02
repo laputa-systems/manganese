@@ -104,20 +104,30 @@ impl Socket {
         let parameters = super::native_service::factory::create_message()?;
         self.transfer_receivers(context, 1, &mut node, &parameters, &[factory]).await?;
         self.transfer_receivers(factory, 0, &mut node, &super::native_service::factory::clone_message(), &[clone]).await?;
-        self.write_parcel(clone, 0, &mut node, &query).await?;
+        self.write_native_parcel(clone, 0, &mut node, &query).await?;
         self.write_parcel(factory, 1, &mut node, &query).await?;
 
         let mut reader = crate::socket_io::ParcelReader(&self.stream);
         let mut received = 0;
         for route in [service, context, clone, factory] {
             let mut header = [0; HEADER_BYTES];
-            reader.read_exact(&mut header).await?;
-            let reply = InlineParcel::decode(&header)?;
+            reader.read_exact(&mut header[..8]).await?;
+            services::parcel::validate_channel_prefix(header[..8].try_into().unwrap())?;
+            let frame_len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let header_len = frame_len.min(HEADER_BYTES);
+            reader.read_exact(&mut header[8..header_len]).await?;
+            let (reply, bytes) = if header_len == services::parcel::SHARED_FRAME_BYTES {
+                InlineParcel::receive_shared(header[..header_len].try_into().unwrap(), self.node_link.as_ref().expect("native binding owns a node link"))?
+            } else {
+                let reply = InlineParcel::decode(&header)?;
+                if reply.payload_len != 96 { return Err(protocol("unexpected native interface version size")); }
+                let mut bytes = vec![0; 96];
+                reader.read_exact(&mut bytes).await?;
+                (reply, bytes)
+            };
             if (reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len) != (route, received, 0, 96) {
                 return Err(protocol("missing native interface version response"));
             }
-            let mut bytes = [0; 96];
-            reader.read_exact(&mut bytes).await?;
             if !message(&bytes, u32::MAX, 2, 96) || wide(&bytes, 24) != 1 || bytes[56..80] != query[56..80]
                 || wide(&bytes, 80) != 16 || wide(&bytes, 88) != 0 {
                 return Err(protocol("invalid native interface version response"));

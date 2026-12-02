@@ -1279,8 +1279,11 @@ observer and resolver descriptors on the socket. The browser keeps ownership
 until it writes the frame. The child claims the published length, copies the
 payload, and returns the block to its pool. An unavailable block selects the
 inline encoding. The worker accepts these shared payloads on router transfers
-in 256- through 4096-byte primary blocks. Secondary buffers and shared
-payloads without router transfers remain open. The services test reads the
+in 256- through 4096-byte primary blocks. The launcher sends the cloned factory's QueryVersion and receives the reply
+in handle-free primary blocks when available. The 112-byte descriptor is the
+entire channel frame. The receiver validates the descriptor, consumes the published
+payload and returns its block before reading the next frame. Secondary buffers
+remain open. The services test reads the
 captured Digest factory-transfer frame with a newly allocated payload. It
 checks the two router descriptors, exact bytes, invalid extents and block reuse.
 The observer and resolver have no active notifications in this slice.
@@ -1332,6 +1335,12 @@ It rejects other process types and settings, including disabled web security.
 The candidate omits the optional network observer and network restrictions ID.
 The wire comparison uses an inline browser-owned factory in the frozen Digest
 capture. The managed document's own factory transfer uses shared memory.
+The Digest probe reads the URLLoaderClient index from the inline document
+request and follows its router descriptor to the network child's sends.
+The first client parcel carries a data pipe and portal. The second carries only
+a primary-block descriptor. The probe saves both frames as
+`document-client-head.bin` and `document-client-end.bin`. Their Mojo payloads
+are in shared memory and do not appear in the socket capture.
 
 Document requests and responses still use the assembly transport. Native
 CreateLoaderAndStart, client callbacks, multiple contexts and context updates

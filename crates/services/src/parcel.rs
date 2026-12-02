@@ -5,13 +5,16 @@ use std::io;
 /// Bytes preceding the inline payload, including the array header.
 pub const HEADER_BYTES: usize = 120;
 
+/// Complete channel frame length for a shared payload without attached handles.
+pub const SHARED_FRAME_BYTES: usize = 112;
+
 /// Rejects incompatible or out-of-bounds channel frames before reading their node header.
 ///
 /// # Errors
 /// Returns `InvalidData` for an incompatible size or handle count.
 pub fn validate_channel_prefix(prefix: &[u8; 8]) -> io::Result<()> {
     let length = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize;
-    if prefix[..4] != [16, 0, 0, 0] || !(HEADER_BYTES + 8..=HEADER_BYTES + crate::MAX_FRAME_SIZE).contains(&length) || length % 8 != 0 {
+    if prefix[..4] != [16, 0, 0, 0] || (length != SHARED_FRAME_BYTES && !(HEADER_BYTES + 8..=HEADER_BYTES + crate::MAX_FRAME_SIZE).contains(&length)) || length % 8 != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid inline parcel extent or handle count"));
     }
     Ok(())
@@ -65,6 +68,39 @@ impl InlineParcel {
         params[16..24].copy_from_slice(&self.parcel_sequence.to_le_bytes());
         params[28..32].copy_from_slice(&1u32.to_le_bytes());
         data
+    }
+
+    fn shared_descriptor(self, fragment: (u32, u32), ticks: i64) -> [u8; SHARED_FRAME_BYTES] {
+        let mut data = self.channel_header(SHARED_FRAME_BYTES, ticks);
+        data[80..84].copy_from_slice(&fragment.0.to_le_bytes());
+        data[84..88].copy_from_slice(&fragment.1.to_le_bytes());
+        data[..SHARED_FRAME_BYTES].try_into().expect("the channel header contains the complete shared descriptor")
+    }
+
+    /// Publishes routing information for a payload in an allocated primary block.
+    /// The sender calls DataFragment::sent after writing the complete frame.
+    ///
+    /// # Errors
+    /// Rejects a fragment that does not hold the specified number of bytes.
+    pub fn shared_frame(self, fragment: &crate::DataFragment<'_>) -> io::Result<[u8; SHARED_FRAME_BYTES]> {
+        if fragment.payload_len != self.payload_len { return Err(io::ErrorKind::InvalidInput.into()); }
+        Ok(self.shared_descriptor(fragment.descriptor(), crate::network_greeting::ticks_us()))
+    }
+
+    /// Validates a handle-free shared descriptor and claims its published bytes.
+    ///
+    /// # Errors
+    /// Rejects unsupported headers, invalid blocks and unpublished payloads.
+    pub fn receive_shared(frame: &[u8; SHARED_FRAME_BYTES], link: &crate::NodeLinkMemory) -> io::Result<(Self, Vec<u8>)> {
+        let wide = |at: usize| u64::from_le_bytes(frame[at..at + 8].try_into().unwrap());
+        let word = |at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+        let parcel = Self { sublink: wide(48), node_sequence: wide(24), parcel_sequence: wide(56), payload_len: 0 };
+        let fragment = (word(80), word(84));
+        if parcel.shared_descriptor(fragment, wide(8) as i64) != *frame {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported shared parcel descriptor"));
+        }
+        let bytes = link.take_data(fragment.0, fragment.1)?;
+        Ok((Self { payload_len: bytes.len(), ..parcel }, bytes))
     }
 
     /// Decodes an inline payload followed by a handle-type array and one router descriptor.

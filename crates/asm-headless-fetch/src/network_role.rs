@@ -583,6 +583,19 @@ impl Socket {
         Ok(())
     }
 
+    async fn write_native_parcel(&self, sublink: u64, parcel_sequence: u64, node: &mut u64, payload: &[u8]) -> io::Result<()> {
+        let link = self.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
+        let Some(fragment) = link.allocate_data(payload)? else { return self.write_parcel(sublink, parcel_sequence, node, payload).await; };
+        let parcel = services::parcel::InlineParcel { sublink, parcel_sequence, node_sequence: *node, payload_len: payload.len() };
+        let frame = parcel.shared_frame(&fragment)?;
+        let mut pending = PendingRequest { socket: self, completed: false };
+        (&self.stream).write_all(&frame).await?;
+        fragment.sent();
+        advance(node)?;
+        pending.completed = true;
+        Ok(())
+    }
+
     pub(crate) async fn send(&self, message: &impl Serialize) -> io::Result<()> {
         let payload = serde_json_lenient::to_vec(message).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
         let mut sequences = self.sending.lock().await;
@@ -616,7 +629,8 @@ impl Socket {
                 prefix[2..4].fill(0);
             }
             validate_channel_prefix(&prefix)?;
-            stream.read_exact(&mut header[8..]).await?;
+            let header_len = (u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize).min(HEADER_BYTES);
+            stream.read_exact(&mut header[8..header_len]).await?;
             let transferred = header[92..96] != [0; 4] && inbound.histogram.is_some();
             let shared = transferred && header[88..92] == [0; 4];
             let mut shared_bytes = None;
@@ -624,6 +638,10 @@ impl Socket {
             let (parcel, table, file_transfer) = if let Some(descriptor) = descriptor {
                 let (parcel, file) = services::parcel::FileTransfer::from_header(&header)?;
                 (parcel, None, Some((file, descriptor)))
+            } else if header_len == services::parcel::SHARED_FRAME_BYTES {
+                let (parcel, bytes) = InlineParcel::receive_shared(header[..header_len].try_into().unwrap(), link)?;
+                shared_bytes = Some(bytes);
+                (parcel, None, None)
             } else if shared {
                 let message = services::parcel::SharedRouterParcel::from_header(&header)?;
                 let mut trailer = vec![0; message.trailer_len()];
@@ -684,7 +702,11 @@ impl Socket {
             };
             if let Some(reply) = reply {
                 let mut sending = self.sending.lock().await;
-                self.write_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?;
+                if header_len == services::parcel::SHARED_FRAME_BYTES {
+                    self.write_native_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?;
+                } else {
+                    self.write_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?;
+                }
             }
         }
     }
