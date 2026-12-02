@@ -571,9 +571,21 @@ replay it through the candidate. The witness's `--resume-capture` mode reopens a
 process-backed Rust capture in sandboxed Hydrogen and resumes its original GUID.
 The repeatable Rust capture command is `candidate_checkpoint.py NETWORK_ROLE_WITNESS
 process OUTPUT_DIRECTORY --capture`. These interop runs cover an unencoded HTTP/1.1
-attachment with a strong ETag. Candidate HTTPS/H2 restart, the Downloads UI actions,
-uploads and candidate operation in the final appliance remain open.
+attachment with a strong ETag. The Downloads UI actions, uploads and candidate
+operation in the final appliance remain open.
 [Appliance crash witness](../oracle/harness/download-restart/appliance_abrupt_linux.py)
+
+`tls_appliance_restart_linux.py BROWSER_ROOT --protocol h2 --capture` records a
+trusted H2 restart. Use `--protocol http/1.1` for the other TLS transport. The
+capture includes its test anchor, served chain and original profile. Set
+`MANGANESE_TLS_DOWNLOAD_CAPTURE` to that directory and run
+`both_transports_resume_a_verified_https_download` with `--ignored`. Both candidate
+transports recover the original GUID and exact file from each native capture. The
+origin checks ALPN, Range, If-Range and identity encoding on the resumed GET. The
+same peer with the candidate's test anchor omitted fails certificate verification
+before any HTTP request and leaves the partial intact. The native and candidate
+witnesses use the same controlled peer and its private CA.
+[Trusted restart witness](../oracle/harness/download-restart/tls_appliance_restart_linux.py)
 
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,

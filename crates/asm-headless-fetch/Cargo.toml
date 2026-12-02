@@ -26,6 +26,7 @@ services = { path = "../services" }
 devtools-endpoint = { path = "../devtools-endpoint" }
 diagnostics = { path = "../diagnostics" }
 runtime = { path = "../runtime" }
+h2 = { package = "laputa-h2-futures-lite", path = "../../vendor/smolith/crates/laputa-h2-futures-lite" }
 h2-client = { path = "../h2-client" }
 http = "1.5.0"
 http1 = { path = "../http1" }
@@ -39,6 +40,3 @@ ruzstd = { path = "../../vendor/ruzstd" }
 tls-client = { path = "../tls-client" }
 rustls.workspace = true
 rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
-
-[dev-dependencies]
-h2 = { package = "laputa-h2-futures-lite", path = "../../vendor/smolith/crates/laputa-h2-futures-lite" }

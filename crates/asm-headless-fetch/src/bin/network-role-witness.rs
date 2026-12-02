@@ -3,40 +3,56 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService, fixture_tls, rsa_fixture_tls};
 use asm_headless_fetch::network_role::{self, NetworkRole};
+use tls_client::{BrowserTls, CertificatePolicy, TrustEntry, TrustKind};
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing witness mode"))?;
-    let relay = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing relay address"))?
-        .parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let address = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing relay address or request frame"))?;
+    if mode == "--inspect-h2-request" && args.next().is_none() { return inspect_h2_request(&address); }
+    let relay = address.parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     match mode.as_str() {
         "--network-role" if args.next().is_none() => network_role::serve(relay, fixture_tls()),
         "--network-role-rsa" if args.next().is_none() => network_role::serve(relay, rsa_fixture_tls()),
+        "--network-role-root" => {
+            let root = args.next().filter(|_| args.next().is_none()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected one trust root"))?;
+            network_role::serve(relay, trusted_tls(std::fs::read(root)?))
+        }
         "--browser-local" | "--browser-process" | "--download-profile-local" | "--download-profile-process" => {
             let directory = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile path"))?);
             let location = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache or download path"))?);
-            let manual_resume = match args.next().as_deref() {
-                None => false,
-                Some("--manual-resume") if mode.starts_with("--download-profile-") && args.next().is_none() => true,
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected browser argument")),
-            };
+            let mut manual_resume = false;
+            let mut trust_root = None;
+            while let Some(argument) = args.next() {
+                match argument.as_str() {
+                    "--manual-resume" if mode.starts_with("--download-profile-") && !manual_resume => manual_resume = true,
+                    "--trust-root" if mode.starts_with("--download-profile-") && trust_root.is_none() => {
+                        trust_root = Some(PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing trust root"))?));
+                    }
+                    _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected browser argument")),
+                }
+            }
             let endpoint = SocketAddr::from(([127, 0, 0, 1], 0));
             let local = || Arc::new(ConnectionCounter::default());
             let process = || -> io::Result<NetworkRole> {
                 let mut command = Command::new(std::env::current_exe()?);
-                command.arg("--network-role").arg(relay.to_string());
+                if let Some(root) = &trust_root { command.arg("--network-role-root").arg(relay.to_string()).arg(root); }
+                else { command.arg("--network-role").arg(relay.to_string()); }
                 NetworkRole::spawn(command)
             };
+            let local_trust = trust_root.as_ref().map(std::fs::read).transpose()?;
             let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
             let service = match mode.as_str() {
                 "--browser-local" => NavigationService::start_with_profile_storage(endpoint, relay, local(), fixture_tls,
                     NavigationProfile { disk_cache_root: Some(location), ..profile }),
                 "--browser-process" => NavigationService::start_with_profile_and_network_role(endpoint,
                     NavigationProfile { disk_cache_root: Some(location), ..profile }, process()?),
-                "--download-profile-local" => NavigationService::start_with_profile_and_download_directory(endpoint, relay, local(), fixture_tls,
+                "--download-profile-local" => NavigationService::start_with_profile_and_download_directory(endpoint, relay, local(),
+                    move || local_trust.map_or_else(fixture_tls, trusted_tls),
                     profile.directory, location),
                 "--download-profile-process" => NavigationService::start_process_with_profile(endpoint, process()?, profile, location),
                 _ => unreachable!("the witness mode was matched"),
@@ -56,4 +72,40 @@ fn main() -> io::Result<()> {
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid witness invocation")),
     }
+}
+
+fn trusted_tls(der: Vec<u8>) -> BrowserTls {
+    let root = TrustEntry { der, kind: TrustKind::Anchor, dns_names: Vec::new(), cidrs: Vec::new() };
+    BrowserTls::new(CertificatePolicy::new(vec![root]))
+}
+
+fn inspect_h2_request(frame: &str) -> io::Result<()> {
+    if frame.len() % 2 != 0 || frame.len() > 2 * (16_384 + 9) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid size for an HTTP/2 request frame"));
+    }
+    let mut wire = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    for pair in frame.as_bytes().chunks_exact(2) {
+        let hex = std::str::from_utf8(pair).map_err(io::Error::other)?;
+        wire.push(u8::from_str_radix(hex, 16).map_err(io::Error::other)?);
+    }
+    let (peer, transport) = std::os::unix::net::UnixStream::pair()?;
+    let mut peer = smol::Async::new(peer)?;
+    let transport = smol::Async::new(transport)?;
+    smol::block_on(smol::future::or(async {
+        use smol::io::AsyncWriteExt;
+        peer.write_all(&wire).await?;
+        let mut server = h2::server::handshake(transport).await.map_err(io::Error::other)?;
+        let (request, _reply) = server.accept().await.ok_or(io::ErrorKind::UnexpectedEof)?.map_err(io::Error::other)?;
+        let mut headers = serde_json_lenient::Map::new();
+        for name in ["range", "if-range", "accept-encoding"] {
+            if let Some(value) = request.headers().get(name) {
+                headers.insert(name.to_owned(), serde_json_lenient::Value::String(value.to_str().map_err(io::Error::other)?.to_owned()));
+            }
+        }
+        println!("{}", serde_json_lenient::json!({"method": request.method().as_str(), "path": request.uri().path(), "headers": headers}));
+        Ok(())
+    }, async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP/2 request frame did not complete"))
+    }))
 }

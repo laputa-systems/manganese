@@ -650,6 +650,31 @@ fn both_transports_resume_a_frozen_hydrogen_download_in_its_profile() {
 }
 
 #[test]
+#[ignore = "requires a pinned Hydrogen capture from the trusted HTTPS download witness"]
+fn both_transports_resume_a_verified_https_download() {
+    let capture = std::env::var_os("MANGANESE_TLS_DOWNLOAD_CAPTURE").expect("native TLS download capture");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("resume-native-tls-download-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/download-restart/candidate_tls_resume.py");
+    for mode in ["local", "process"] {
+        let directory = root.join(mode);
+        let output = Command::new("python3").arg("-B").arg(&probe)
+            .args([env!("CARGO_BIN_EXE_network-role-witness"), mode]).arg(&capture).arg(&directory).output().unwrap();
+        assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        let mut verified = profile_downloads::DownloadStore::open(&directory.join("verified/profile")).unwrap();
+        assert!(verified.records().unwrap().is_empty(), "{mode} retained a completed TLS checkpoint");
+        verified.close().unwrap();
+        let mut untrusted = profile_downloads::DownloadStore::open(&directory.join("untrusted/profile")).unwrap();
+        let retained = untrusted.records().unwrap();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].checkpoint.received_bytes, 131072);
+        untrusted.close().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_published_download_is_reconciled_after_the_history_write_fails() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("download-publication-{}", std::process::id()));
