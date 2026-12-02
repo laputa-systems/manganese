@@ -30,12 +30,16 @@ pub struct BodyPipe {
 struct PipeMapping(NonNull<u8>);
 
 impl PipeMapping {
-    fn map(fd: BorrowedFd<'_>) -> io::Result<Self> {
+    fn from_grant(fd: BorrowedFd<'_>) -> io::Result<Self> {
         if !fcntl_get_seals(fd)?.contains(SealFlags::SHRINK | SealFlags::GROW) { return Err(invalid()); }
         let stat = rustix::fs::fstat(fd)?;
         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile || stat.st_size != CAPACITY as i64 {
             return Err(invalid());
         }
+        Self::map_fixed_region(fd)
+    }
+
+    fn map_fixed_region(fd: BorrowedFd<'_>) -> io::Result<Self> {
         // SAFETY: the descriptor has a fixed extent. This fresh shared mapping exposes no Rust slices.
         let address = unsafe { mmap(std::ptr::null_mut(), CAPACITY, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, fd, 0)? };
         Ok(Self(NonNull::new(address.cast()).expect("Linux selected a nonzero mapping address")))
@@ -66,7 +70,7 @@ impl BodyPipe {
             || capacity != CAPACITY || offset >= capacity || available > capacity {
             return Err(invalid());
         }
-        Ok(Self { mapping: PipeMapping::map(descriptor.as_fd())?, offset, available })
+        Ok(Self { mapping: PipeMapping::from_grant(descriptor.as_fd())?, offset, available })
     }
 
     /// Adds the byte count carried by a producer control parcel.
@@ -117,7 +121,7 @@ impl BodyPipeProducer {
     /// Returns an error if Linux cannot create or map the region or generate its identity.
     pub fn create() -> io::Result<(Self, BodyPipeGrant)> {
         let descriptor = crate::node_link::shared_region(CAPACITY)?;
-        let mapping = PipeMapping::map(descriptor.as_fd())?;
+        let mapping = PipeMapping::map_fixed_region(descriptor.as_fd())?;
         let guid = crate::node_link::random_name()?;
         if guid == [0; 16] { return Err(invalid()); }
         Ok((Self { mapping, next: 0, outstanding: 0 }, BodyPipeGrant { descriptor, guid }))

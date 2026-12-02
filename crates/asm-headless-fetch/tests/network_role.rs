@@ -106,6 +106,98 @@ fn cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_lo
 }
 
 #[test]
+fn cloned_document_factory_announces_the_inline_response_before_the_origin_releases_the_body() {
+    let origin = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut relay = spawn_relay(RelayMode::Forward(origin.local_addr().unwrap()));
+    let (release, gate) = std::sync::mpsc::sync_channel(1);
+    let serve = std::thread::spawn(move || {
+        let (mut stream, _) = origin.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" { break; }
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Large: {}\r\n\r\n", "x".repeat(8200)).unwrap();
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        stream.write_all(b"end").unwrap();
+    });
+    let role = spawn(relay.address());
+    let (_, body) = smol::block_on(async {
+        let load = role.start_native_document(-5, "http://forms.test/held-origin").await.unwrap();
+        load.receive(|head| {
+            assert_eq!(head.headers.enumerate_header(b"x-large").next().unwrap(), vec![b'x'; 8200]);
+            release.send(()).unwrap();
+        }).await
+    }).unwrap();
+    assert_eq!(body, b"end");
+    serve.join().unwrap();
+    relay.stop_and_join();
+}
+
+#[test]
+fn cloned_document_factory_delivers_filtered_http_head_and_a_body_larger_than_the_pipe() {
+    let body: Vec<u8> = (0..2_200_000).map(|offset| (offset % 251) as u8).collect();
+    let mut wire = format!("HTTP/1.1 201 Created\r\nContent-Type: Text/Plain; comment=\"one;two\"; charset=\"UTF-8\"\r\nContent-Length: {}\r\nSet-Cookie: hidden=1\r\nX-Native: first\r\nX-Native: second\r\n\r\n", body.len()).into_bytes();
+    wire.extend_from_slice(&body);
+    let mut relay = spawn_relay(RelayMode::Capture { response: wire });
+    let worker = spawn(relay.address());
+    let result = smol::block_on(async {
+        let load = worker.start_native_document(-9, "http://forms.test/native-response").await.unwrap();
+        smol::future::or(load.receive(|head| {
+            assert_eq!(head.headers.status_line(), b"HTTP/1.1 201 Created");
+            assert_eq!(head.mime_type, "text/plain");
+            assert_eq!(head.charset, "utf-8");
+            assert_eq!(head.headers.enumerate_header(b"x-native").collect::<Vec<_>>(), [b"first".as_slice(), b"second"]);
+            assert!(head.headers.enumerate_header(b"set-cookie").next().is_none());
+        }), async {
+            smol::Timer::after(Duration::from_secs(15)).await;
+            Err(RequestError::Control(std::io::ErrorKind::TimedOut.into()))
+        }).await
+    }).unwrap();
+    assert_eq!(result.0.content_length, Some(body.len() as u64));
+    assert_eq!(result.1, body);
+    relay.stop_and_join();
+}
+
+#[test]
+fn cloned_document_factory_rejects_an_unhandled_encoding_before_body_release() {
+    let mut relay = spawn_relay(RelayMode::Replay {
+        response: b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 100\r\n\r\n".to_vec(),
+        hold_open: true,
+    });
+    let worker = spawn(relay.address());
+    let completion = smol::block_on(async {
+        let load = worker.start_native_document(-7, "http://forms.test/encoded").await.unwrap();
+        smol::future::or(load.failure(), async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+            Err(std::io::ErrorKind::TimedOut.into())
+        }).await
+    }).unwrap();
+    assert_eq!(completion, -11);
+    relay.stop_and_join();
+}
+
+#[test]
+fn cloned_document_factory_reports_truncation_after_delivering_the_head() {
+    let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort".to_vec() });
+    let worker = spawn(relay.address());
+    let mut observed = false;
+    let result = smol::block_on(async {
+        let load = worker.start_native_document(-6, "http://forms.test/truncated").await.unwrap();
+        load.receive(|head| {
+            assert_eq!(head.content_length, Some(20));
+            observed = true;
+        }).await
+    });
+    assert!(observed);
+    assert!(matches!(result, Err(RequestError::Network(-354))), "{result:?}");
+    relay.stop_and_join();
+}
+
+#[test]
 fn cloned_document_factory_reports_the_failed_tunnel_on_its_client() {
     let mut relay = spawn_relay(RelayMode::RejectConnect);
     let worker = spawn(relay.address());

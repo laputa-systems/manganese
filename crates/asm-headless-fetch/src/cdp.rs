@@ -14,6 +14,11 @@ use crate::http_auth::{Challenge, CredentialCache, Identity};
 use crate::network_role::{BodyDelivery, DocumentTransfer, MAX_DOCUMENT_BYTES, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
 
+pub(crate) enum NativeDocumentHead {
+    Http1(HttpResponseHeaders),
+    Http2,
+}
+
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
 pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
@@ -115,6 +120,7 @@ pub struct Cdp {
     enabled: bool,
     state: RefCell<State>,
     response_head: Option<smol::channel::Sender<ResponseHead>>,
+    native_head: Option<smol::channel::Sender<NativeDocumentHead>>,
     transport_head: Option<smol::channel::Sender<TransportHead>>,
     transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
     transport_body: Option<TransportBody>,
@@ -209,7 +215,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -234,6 +240,11 @@ impl Cdp {
 
     pub(crate) fn stream_resource(sender: smol::channel::Sender<Vec<u8>>) -> Self {
         Self { resource_stream: Some(sender), ..Self::disabled() }
+    }
+
+    pub(crate) fn native_document(head: smol::channel::Sender<NativeDocumentHead>, body: smol::channel::Sender<OutgoingChunk>) -> Self {
+        Self { native_head: Some(head), transport_body: Some(TransportBody { transfer: None, outgoing: body,
+            delivery: Cell::new(BodyDelivery::Document), transferred: Cell::default() }), ..Self::disabled() }
     }
 
     pub(crate) fn with_resource_transport(outgoing: smol::channel::Sender<OutgoingChunk>) -> Self {
@@ -446,6 +457,7 @@ impl Cdp {
     }
 
     pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders) -> HeadAction {
+        if let Some(native) = &self.native_head && native.send(NativeDocumentHead::Http1(headers.clone())).await.is_err() { return HeadAction::Reject; }
         let mime_type = media_type(&headers.normalized_header(b"content-type").unwrap_or_default());
         let status_text = headers.status_line().splitn(3, |byte| *byte == b' ').nth(2).unwrap_or_default();
         let version = headers.version();
@@ -456,6 +468,7 @@ impl Cdp {
 
     pub(crate) async fn response_head_decision(&self, status: i32, mime: &str, protocol: &str, reason: &str,
         fields: &[(&[u8], &[u8])]) -> HeadAction {
+        if protocol == "h2" && let Some(native) = &self.native_head && native.send(NativeDocumentHead::Http2).await.is_err() { return HeadAction::Reject; }
         let auth = self.authenticate_response(Default::default(), status, fields).await;
         if matches!(auth, HeadAction::Finish) { return auth; }
         if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }

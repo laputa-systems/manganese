@@ -6,19 +6,7 @@ use net_policy::site::{Origin, SchemefulSite, default_port};
 use super::context::NetworkContextHeaders;
 use super::document_request::CREATE_LOADER_AND_START;
 use super::protocol;
-use crate::network_role::mojo::{field, notification, object};
-
-fn array(bytes: &mut Vec<u8>, pointer: usize, count: usize, width: usize) -> usize {
-    let size = 8 + count * width;
-    let start = object(bytes, pointer, size.next_multiple_of(8));
-    field(bytes, start, size as u64 | ((count as u64) << 32));
-    start + 8
-}
-
-fn string(bytes: &mut Vec<u8>, pointer: usize, value: &[u8]) {
-    let start = array(bytes, pointer, value.len(), 1);
-    bytes[start..start + value.len()].copy_from_slice(value);
-}
+use crate::network_role::mojo::{array, field, notification, object, string};
 
 fn url(bytes: &mut Vec<u8>, pointer: usize, value: &str) {
     let address = object(bytes, pointer, 16);

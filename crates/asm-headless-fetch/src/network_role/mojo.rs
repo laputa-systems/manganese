@@ -61,3 +61,15 @@ pub(super) fn object(bytes: &mut Vec<u8>, pointer: usize, size: usize) -> usize 
     field(bytes, start, size as u64);
     start
 }
+
+pub(super) fn array(bytes: &mut Vec<u8>, pointer: usize, count: usize, width: usize) -> usize {
+    let size = 8 + count * width;
+    let start = object(bytes, pointer, size.next_multiple_of(8));
+    field(bytes, start, size as u64 | ((count as u64) << 32));
+    start + 8
+}
+
+pub(super) fn string(bytes: &mut Vec<u8>, pointer: usize, value: &[u8]) {
+    let start = array(bytes, pointer, value.len(), 1);
+    bytes[start..start + value.len()].copy_from_slice(value);
+}

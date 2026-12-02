@@ -29,6 +29,8 @@ pub struct DocumentGet {
 }
 
 impl DocumentGet {
+    pub(in crate::network_role) fn is_https(&self) -> bool { self.fields.url.is_cryptographic() }
+
     pub(in crate::network_role) fn new(target: &str, context: Option<&NetworkContextHeaders>) -> Result<Self, FetchError> {
         if !crate::canonical_http_target(target) && !crate::https::canonical_https_target(target) {
             return Err(FetchError::InvalidTarget);

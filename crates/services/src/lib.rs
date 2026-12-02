@@ -16,7 +16,7 @@ mod node_link;
 pub mod parcel;
 
 #[doc(inline)]
-pub use bootstrap::receive_chunk as receive_with_descriptor;
+pub use bootstrap::{receive_chunk as receive_with_descriptor, send_chunk as send_with_descriptor};
 pub use node_link::{DataFragment, NodeLinkMemory, RouterState, RouterTransferReservation};
 
 /// Maximum payload length in bytes, excluding the four-byte header.

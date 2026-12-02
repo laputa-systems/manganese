@@ -45,6 +45,21 @@ pub(crate) fn queue(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub(super) fn send_descriptor(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<()> {
+    let sent = send_chunk(stream, bytes, fd)?;
+    let mut tail = &bytes[sent..];
+    while !tail.is_empty() {
+        let count = rustix::io::retry_on_intr(|| send(stream, tail, SendFlags::DONTWAIT | SendFlags::NOSIGNAL))?;
+        if count == 0 { return Err(io::ErrorKind::WriteZero.into()); }
+        tail = &tail[count..];
+    }
+    Ok(())
+}
+
+/// Sends the initial bytes of a frame together with one descriptor, without blocking.
+///
+/// # Errors
+/// A caller may retry WouldBlock. After a successful send, write the unsent suffix without a descriptor.
+pub fn send_chunk(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::Result<usize> {
     let handles = [fd];
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
@@ -58,13 +73,7 @@ pub(super) fn send_descriptor(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<
         }
     };
     if sent == 0 { return Err(io::ErrorKind::WriteZero.into()); }
-    let mut tail = &bytes[sent..];
-    while !tail.is_empty() {
-        let count = rustix::io::retry_on_intr(|| send(stream, tail, SendFlags::DONTWAIT | SendFlags::NOSIGNAL))?;
-        if count == 0 { return Err(io::ErrorKind::WriteZero.into()); }
-        tail = &tail[count..];
-    }
-    Ok(())
+    Ok(sent)
 }
 
 pub(crate) fn receive(stream: &UnixStream) -> io::Result<Vec<u8>> {

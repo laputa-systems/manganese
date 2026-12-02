@@ -1388,13 +1388,31 @@ HTTP/1 origin and a TLS-verified HTTP/2 origin behind SOCKS.
 single initial GET on its cloned factory. The child adopts both fresh endpoints,
 dispatches the GET through its configured SOCKS relay and reports network errors
 on the client route using OnComplete. Closing the dedicated role cancels a held
-load and reaps the child. Run the two execed checks with
+load and reaps the child. Run the execed checks with
 `cargo test --locked -p asm-headless-fetch --target x86_64-unknown-linux-musl --test network_role cloned_document_factory`
 in the adapted build environment. The managed Hydrogen method trace confirms the
 OnComplete ordinal and 240-byte payload size. Its shared completion block leaves
-the field values unobserved. Successful native response delivery is pending;
-this path currently returns ERR_NOT_IMPLEMENTED after a successful transfer.
-Ordinary launcher navigation still uses the assembly protocol.
+the field values unobserved.
+
+For an unencoded, nonredirect cleartext HTTP/1 response, the child sends
+OnReceiveResponse as soon as the head is available. The parcel grants the
+browser a sealed-size byte pipe and a control portal. The browser's
+`NativeDocumentLoad::receive` callback observes the filtered headers, MIME
+type, charset and declared length. The producer publishes byte counts and
+reuses ring space as reads are acknowledged. The browser checks the sequence
+and completion lengths, then checks the final sequence on the loader, client
+and pipe closures before returning the collected body. A truncated
+transfer reports its network error after the head callback.
+The execed tests hold the origin body until the browser observes an 8 KiB
+header and compare a 2.2 MB body that wraps the 2 MiB ring. The network-role
+ABI diagnostic below also accepts the native transfer and held-load shutdown.
+Trace `cloned_document_factory_delivers_filtered_http_head_and_a_body_larger_than_the_pipe`
+and `cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_load`.
+Native TLS
+metadata, encoded bodies and redirect callbacks remain open. Those response
+heads return ERR_NOT_IMPLEMENTED. Detailed transport timing, sniffing and
+parsed policy headers remain outside this comparison. Ordinary launcher
+navigation still uses the assembly protocol.
 
 The captured start transfers nine endpoints. The loader and client start at
 outgoing sequence zero. The other seven resume at one. The services router

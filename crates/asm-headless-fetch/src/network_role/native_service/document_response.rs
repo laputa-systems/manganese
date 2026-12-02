@@ -1,4 +1,7 @@
 use std::io;
+use std::net::{IpAddr, SocketAddr};
+
+use crate::network_role::mojo::{array, field, notification, object, string};
 
 use http1::response_headers::HttpResponseHeaders;
 
@@ -14,6 +17,99 @@ pub struct DocumentResponseMetadata {
     pub charset: String,
     pub content_length: Option<u64>,
     pub encoded_data_length: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::network_role) struct ResponseTime {
+    wall: u64,
+    ticks: u64,
+}
+
+impl ResponseTime {
+    pub(in crate::network_role) fn now() -> Self {
+        use rustix::time::{ClockId, clock_gettime};
+        let micros = |id| {
+            let time = clock_gettime(id);
+            (time.tv_sec * 1_000_000 + time.tv_nsec / 1000) as u64
+        };
+        Self { wall: micros(ClockId::Realtime) + 11_644_473_600_000_000, ticks: micros(ClockId::Monotonic) }
+    }
+}
+
+fn scalar(bytes: &mut Vec<u8>, pointer: usize, value: u64) {
+    let at = object(bytes, pointer, 16);
+    field(bytes, at + 8, value);
+}
+
+fn charset(value: &[u8]) -> String {
+    http1::http_util::quoted_values(value, b';').into_iter().skip(1).find_map(|(begin, end)| {
+        let parameter = &value[begin..end];
+        let equals = parameter.iter().position(|&c| c == b'=')?;
+        if !http1::http_util::trim_lws(&parameter[..equals]).eq_ignore_ascii_case(b"charset") { return None; }
+        let label = http1::http_util::trim_lws(&parameter[equals + 1..]);
+        let label = label.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or(label);
+        http1::http_util::is_token(label).then(|| String::from_utf8_lossy(label).to_ascii_lowercase())
+    }).unwrap_or_default()
+}
+
+pub(in crate::network_role) fn http1_message(headers: &HttpResponseHeaders, relay: SocketAddr,
+    start: ResponseTime, received: ResponseTime) -> io::Result<Vec<u8>> {
+    let raw = headers.serialize_for_mojo();
+    let content_type = headers.normalized_header(b"content-type").unwrap_or_default();
+    let mime = crate::cdp::media_type(&content_type);
+    let charset = charset(&content_type);
+    if raw.len() + mime.len() + charset.len() + 2048 > services::MAX_FRAME_SIZE {
+        return Err(protocol("document head exceeds channel capacity"));
+    }
+    let mut bytes = notification(ON_RECEIVE_RESPONSE, 96);
+    field(&mut bytes, 56, 40);
+    let head = object(&mut bytes, 64, 296);
+    for (offset, time) in [(8, start.wall), (16, received.wall), (24, received.wall)] {
+        scalar(&mut bytes, head + offset, time);
+    }
+    let wrapper = object(&mut bytes, head + 32, 16);
+    string(&mut bytes, wrapper + 8, &raw);
+    string(&mut bytes, head + 40, mime.as_bytes());
+    string(&mut bytes, head + 48, charset.as_bytes());
+    field(&mut bytes, head + 56, headers.content_length().unwrap_or(-1) as u64);
+    field(&mut bytes, head + 64, crate::cdp::encoded_data_length(headers, 0) as u64);
+    let version = headers.version();
+    let connection = match (version.major, version.minor) { (1, 1) => 1, (1, 0) => 9, (0, 9) => 8, _ => 0 };
+    // Network accessed, timing allowed for an initial browser navigation, credentials included.
+    field(&mut bytes, head + 80, (connection << 32) | 0x0028_0001);
+    let timing = object(&mut bytes, head + 88, 168);
+    for (offset, value) in [(16, start.wall), (24, start.ticks), (32, 0), (40, 0)] {
+        scalar(&mut bytes, timing + offset, value);
+    }
+    let connect = object(&mut bytes, timing + 48, 56);
+    for offset in (8..56).step_by(8) { scalar(&mut bytes, connect + offset, 0); }
+    for offset in (56..168).step_by(8) {
+        scalar(&mut bytes, timing + offset, if offset == 80 { received.ticks } else { 0 });
+    }
+    string(&mut bytes, head + 104, b"");
+    field(&mut bytes, head + 112, 7 | (3 << 32));
+    let endpoint = object(&mut bytes, head + 120, 24);
+    let address = object(&mut bytes, endpoint + 8, 16);
+    match relay.ip() {
+        IpAddr::V4(ip) => string(&mut bytes, address + 8, &ip.octets()),
+        IpAddr::V6(ip) => string(&mut bytes, address + 8, &ip.octets()),
+    }
+    field(&mut bytes, endpoint + 16, u64::from(relay.port()));
+    field(&mut bytes, head + 128, 3);
+    let chain = object(&mut bytes, head + 136, 24);
+    let proxies = array(&mut bytes, chain + 8, 1, 8);
+    field(&mut bytes, chain + 16, u64::from(u32::MAX));
+    let proxy = object(&mut bytes, proxies, 24);
+    field(&mut bytes, proxy + 8, 3);
+    let pair = object(&mut bytes, proxy + 16, 24);
+    string(&mut bytes, pair + 8, relay.ip().to_string().as_bytes());
+    field(&mut bytes, pair + 16, u64::from(relay.port()));
+    for offset in [152, 184, 208, 216] { array(&mut bytes, head + offset, 0, 8); }
+    field(&mut bytes, head + 192, u64::from(u32::MAX));
+    scalar(&mut bytes, head + 232, start.ticks);
+    scalar(&mut bytes, head + 240, received.ticks);
+    for offset in [264, 272] { array(&mut bytes, head + offset, 0, 8); }
+    Ok(bytes)
 }
 
 impl DocumentResponseMetadata {
@@ -59,6 +155,23 @@ mod tests {
         assert_eq!(metadata.content_length, Some(8199));
         assert_eq!(metadata.mime_type, "text/html");
         assert_eq!(metadata.charset, "utf-8");
+        let time = ResponseTime { wall: 1, ticks: 2 };
+        let encoded = http1_message(&metadata.headers, "127.0.0.1:1080".parse().unwrap(), time, time).unwrap();
+        let decoded = DocumentResponseMetadata::decode(&encoded).unwrap();
+        assert_eq!(decoded.headers.serialize_for_mojo(), metadata.headers.serialize_for_mojo());
+        assert_eq!((decoded.mime_type, decoded.charset, decoded.content_length), ("text/html".into(), "utf-8".into(), Some(8199)));
+        let pointed = |bytes: &[u8], field| field + wide(bytes, field) as usize;
+        for bytes in [payload, &encoded] {
+            let head = pointed(bytes, 64);
+            assert_eq!(super::super::word(bytes, head + 84), 9);
+        }
+        let relay_data = |bytes: &[u8]| {
+            let head = pointed(bytes, 64);
+            let begin = pointed(bytes, head + 120);
+            let end = pointed(bytes, head + 152);
+            begin..end
+        };
+        assert_eq!(encoded[relay_data(&encoded)], payload[relay_data(payload)]);
         let marker = metadata.headers.enumerate_header(b"x-document-head").next().unwrap();
         assert_eq!(marker, vec![b'r'; 8192]);
         let head = 64 + wide(payload, 64) as usize;

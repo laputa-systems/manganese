@@ -149,6 +149,7 @@ impl Socket {
 #[derive(Debug)]
 pub struct NativeDocumentLoad {
     role: super::NetworkRole,
+    loader: u64,
     client: u64,
 }
 
@@ -169,7 +170,7 @@ impl super::NetworkRole {
         let mut node = socket.sending.get_mut().node;
         socket.transfer_receivers(factory, 1, &mut node, &payload, &[loader, client]).await?;
         socket.sending.get_mut().node = node;
-        Ok(NativeDocumentLoad { role: self, client })
+        Ok(NativeDocumentLoad { role: self, loader, client })
     }
 }
 
@@ -178,7 +179,65 @@ impl NativeDocumentLoad {
     ///
     /// # Errors
     /// Returns the same errors as [`super::NetworkRole::close`].
-    pub fn close(self) -> io::Result<std::process::ExitStatus> { self.role.close() }
+    pub fn close(self) -> io::Result<std::process::ExitStatus> { smol::block_on(self.shutdown()) }
+
+    /// Observes the native response head, drains its granted body pipe and waits for completion.
+    ///
+    /// # Errors
+    /// Returns a network error from the child or an I/O error for an invalid response or pipe update.
+    pub async fn receive(mut self, observe: impl FnOnce(&super::DocumentResponseMetadata))
+        -> Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError> {
+        let socket = &mut self.role.socket;
+        let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
+        let message = socket.receive_service_payload(link).await?;
+        let mut pipe = match message {
+            Some(super::InboundParcel::DocumentResponse(pipe)) if pipe.routing.sublink == self.client && pipe.routing.parcel_sequence == 0 => pipe,
+            Some(super::InboundParcel::ClientNotification(parcel, bytes)) if parcel.sublink == self.client && parcel.parcel_sequence == 0 => {
+                let error = super::native_service::document_completion::failure(&bytes)?;
+                self.finish_routes(1, None).await?;
+                self.reap().await?;
+                return Err(super::RequestError::Network(error));
+            }
+            _ => return Err(protocol("missing native document response").into()),
+        };
+        let metadata = super::DocumentResponseMetadata::decode(&pipe.payload)?;
+        let RouterTransfer::Bypassed { sublink, state_offset, decaying, decaying_length: 0, outgoing: 0 } = pipe.portal else {
+            return Err(protocol("expected a fresh response pipe portal").into());
+        };
+        if [sublink, decaying].iter().any(|route| socket.browser_routes.contains_key(route))
+            || socket.browser_routes.values().any(|state| state.offset() == state_offset) {
+            return Err(protocol("duplicate response pipe portal").into());
+        }
+        let state = link.adopt_router_state(state_offset)?;
+        state.mark_stable();
+        socket.browser_routes.insert(sublink, state);
+        observe(&metadata);
+        let mut sequence = 0;
+        let mut body = Vec::new();
+        let error = loop {
+            let Some(super::InboundParcel::ClientNotification(parcel, bytes)) = socket.receive_service_payload(link).await? else {
+                return Err(protocol("missing native document completion").into());
+            };
+            if parcel.sublink == self.client && parcel.parcel_sequence == 1 {
+                break super::native_service::document_completion::status(&bytes, body.len() as u64)?;
+            }
+            if parcel.sublink != sublink || parcel.parcel_sequence != sequence { return Err(protocol("unexpected document pipe update").into()); }
+            let update = bytes.as_slice().try_into().map_err(|_| protocol("invalid document pipe write size"))?;
+            pipe.body.producer_update(update)?;
+            let count = u32::from_le_bytes(update) as usize;
+            if count > super::MAX_DOCUMENT_BYTES - body.len() { return Err(protocol("native document exceeds size limit").into()); }
+            let start = body.len();
+            body.resize(start + count, 0);
+            if pipe.body.read(&mut body[start..]) != count { return Err(protocol("incomplete document pipe write").into()); }
+            let mut sending = socket.sending.lock().await;
+            socket.write_native_parcel(sublink, sequence, &mut sending.node, &update).await?;
+            advance(&mut sequence)?;
+        };
+        self.finish_routes(2, Some((sublink, sequence))).await?;
+        self.reap().await?;
+        if error != 0 { return Err(super::RequestError::Network(error)); }
+        Ok((metadata, body))
+    }
 
     /// Receives a terminal network failure on this request's native client endpoint.
     ///
@@ -195,12 +254,37 @@ impl NativeDocumentLoad {
             return Err(protocol("unexpected document client route or sequence"));
         }
         let error = super::native_service::document_completion::failure(&bytes)?;
-        socket.close_writes()?;
+        self.finish_routes(1, None).await?;
+        self.reap().await?;
+        Ok(error)
+    }
+
+    async fn finish_routes(&self, client_length: u64, body: Option<(u64, u64)>) -> io::Result<()> {
+        let socket = &self.role.socket;
+        let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
+        let mut routes = vec![(self.loader, 0), (self.client, client_length)];
+        routes.extend(body);
+        while !routes.is_empty() {
+            let Some(super::InboundParcel::Closed(close)) = socket.receive_service_payload(link).await? else {
+                return Err(protocol("expected final document route closure"));
+            };
+            let index = routes.iter().position(|&expected| expected == (close.sublink, close.sequence_length))
+                .ok_or_else(|| protocol("invalid final document route or sequence"))?;
+            routes.swap_remove(index);
+        }
+        Ok(())
+    }
+
+    async fn shutdown(self) -> io::Result<std::process::ExitStatus> {
+        self.role.socket.close_writes()?;
         let super::NetworkRole { socket, process, .. } = self.role;
         drop(socket);
-        let exit = super::wait_for_worker_exit(process, std::time::Instant::now() + super::SHUTDOWN_TIMEOUT).await?;
-        if !exit.success() { return Err(protocol("network worker exited unsuccessfully")); }
-        Ok(error)
+        super::wait_for_worker_exit(process, std::time::Instant::now() + super::SHUTDOWN_TIMEOUT).await
+    }
+
+    async fn reap(self) -> io::Result<()> {
+        if !self.shutdown().await?.success() { return Err(protocol("network worker exited unsuccessfully")); }
+        Ok(())
     }
 }
 

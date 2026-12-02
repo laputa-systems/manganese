@@ -155,12 +155,19 @@ def document_client_frames(trace: Path, client: int, *, inline_response_head: bo
     channel = unique(channels, 'network invitation channel')
     packets = {}
     body_updates = []
+    closures = {}
     for path in network:
         with path.open() as lines:
             for line in lines:
                 if not line.startswith(('sendmsg(', 'sendto(')) or not (socket := wire.SOCKET.match(line)) or socket[1] != channel:
                     continue
                 packet = wire.frame(line.rstrip(), 20, int(line.startswith('sendmsg(')))
+                if packet is None:
+                    close = wire.frame(line.rstrip(), 22, 0)
+                    if close and len(close) == 64:
+                        route, sequence_length = struct.unpack_from('<QQ', close, 48)
+                        closures[route] = sequence_length, struct.unpack_from('<Q', close, 24)[0]
+                    continue
                 if packet and len(packet) == 112 and struct.unpack_from('<I', packet, 84) == (64,):
                     body_updates.append(packet)
                 if packet and len(packet) >= 112 and struct.unpack_from('<Q', packet, 48) == (client,):
@@ -187,10 +194,14 @@ def document_client_frames(trace: Path, client: int, *, inline_response_head: bo
     if len(end) != 112 or struct.unpack_from('<Q', end, 72) != (0,) or end[88:] != bytes(24):
         raise ValueError('expected final document client parcel in primary shared memory')
     body_route, = struct.unpack_from('<Q', head, handles + 32)
-    updates = sorted(struct.unpack_from('<Q', packet, 56)[0] for packet in body_updates
-                     if struct.unpack_from('<Q', packet, 48) == (body_route,))
-    if not updates or updates != list(range(len(updates))):
+    writes = sorted((struct.unpack_from('<Q', packet, 56)[0], packet) for packet in body_updates
+                    if struct.unpack_from('<Q', packet, 48)[0] == body_route)
+    if not writes or [sequence for sequence, _ in writes] != list(range(len(writes))):
         raise ValueError('missing sequenced writes on the transferred document body portal')
+    for route, count, last in [(client, len(packets), end), (body_route, len(writes), writes[-1][1])]:
+        length, node_sequence = closures[route]
+        if length != count or node_sequence <= struct.unpack_from('<Q', last, 24)[0]:
+            raise ValueError('document client or body portal closed at an unexpected sequence')
     return head, end
 
 
