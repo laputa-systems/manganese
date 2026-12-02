@@ -1,6 +1,7 @@
 """Serve a held attachment and inspect browser download state."""
 
 import json
+import re
 from pathlib import Path
 import socketserver
 import struct
@@ -12,6 +13,8 @@ from cdp import Cdp, CdpError
 
 FILES = Path('/fixture')
 DOWNLOADS = Path('/downloads')
+DOWNLOAD_PATH = '/home/browser/Downloads'
+ENDPOINT = 'http://127.0.0.1:9221'
 BODY = bytes(range(251)) * 4096
 PREFIX = 131072
 
@@ -52,11 +55,25 @@ class Peer(socketserver.BaseRequestHandler):
         with (FILES / 'requests.jsonl').open('a') as log:
             log.write(json.dumps(request.decode('latin-1')) + '\n')
         count = len((FILES / 'requests.jsonl').read_text().splitlines())
-        self.request.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n'
+        headers = {key.lower(): value.strip() for key, value in
+                   (line.split(b':', 1) for line in request.split(b'\r\n')[1:] if b':' in line)}
+        match = re.fullmatch(rb'bytes=(\d+)-', headers.get(b'range', b''))
+        if match:
+            offset = int(match[1])
+            if headers.get(b'if-range') != b'"download-restart"' or not 0 <= offset < len(BODY):
+                raise ValueError('invalid resume range or validator')
+            payload = BODY[offset:]
+            status = b'206 Partial Content'
+            content_range = f'Content-Range: bytes {offset}-{len(BODY) - 1}/{len(BODY)}\r\n'.encode()
+        else:
+            payload = BODY
+            status = b'200 OK'
+            content_range = b''
+        self.request.sendall(b'HTTP/1.1 ' + status + b'\r\nContent-Type: application/octet-stream\r\n'
                              b'Content-Disposition: attachment; filename=restart.bin\r\n'
                              b'Accept-Ranges: bytes\r\nETag: "download-restart"\r\n'
                              b'Last-Modified: Sat, 01 Nov 2025 00:00:00 GMT\r\n'
-                             + f'Content-Length: {len(BODY)}\r\nConnection: close\r\n\r\n'.encode() + (BODY[:PREFIX] if count == 1 else BODY))
+                             + f'Content-Length: {len(payload)}\r\n'.encode() + content_range + b'Connection: close\r\n\r\n' + (payload[:PREFIX] if count == 1 else payload))
         if count != 1:
             return
         (FILES / 'prefix-sent').touch()
@@ -65,10 +82,10 @@ class Peer(socketserver.BaseRequestHandler):
             sleep(0.05)
 
 
-def start() -> None:
-    client = Cdp.connect_when_ready()
+def start(*, abrupt: bool = False) -> None:
+    client = Cdp.connect_when_ready(ENDPOINT)
     try:
-        client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': '/home/browser/Downloads', 'eventsEnabled': True})
+        client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': DOWNLOAD_PATH, 'eventsEnabled': True})
         page = client.page()
         navigation = client.send('Page.navigate', {'url': 'http://forms.test/attachment'}, session=page)
         begin = client.wait_event('Browser.downloadWillBegin', timeout=15)
@@ -86,16 +103,17 @@ def start() -> None:
         result = {'navigation': navigation, 'begin': begin, 'progress': events,
                   'partial_name': path.name, 'partial_size': path.stat().st_size}
         (FILES / 'started.json').write_text(json.dumps(result, indent=2))
-        client.send('Browser.close', timeout=10)
+        if not abrupt:
+            client.send('Browser.close', timeout=10)
         print(json.dumps(result), flush=True)
     finally:
         client.close()
 
 
-def restart() -> None:
-    client = Cdp.connect_when_ready()
+def restart(*, resume: bool = False) -> None:
+    client = Cdp.connect_when_ready(ENDPOINT)
     try:
-        client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': '/home/browser/Downloads', 'eventsEnabled': True})
+        client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': DOWNLOAD_PATH, 'eventsEnabled': True})
         sleep(3)
         page = client.page()
         nav = client.send('Page.navigate', {'url': 'chrome://downloads/'}, session=page)
@@ -107,9 +125,20 @@ def restart() -> None:
             ui = {'error': str(error)}
         events = [event for event in client.events if str(event.get('method', '')).startswith('Browser.download')]
         requests_before_retry = len((FILES / 'requests.jsonl').read_text().splitlines())
-        clicked = client.evaluate(page, """(() => { const item = document.querySelector('downloads-manager')?.shadowRoot?.querySelector('downloads-item'); const root = item?.shadowRoot; const menu = root?.querySelector('#more-actions'); const retry = root?.querySelector('#retry'); if (!menu || !retry || retry.hidden) return false; menu.click(); retry.click(); return true; })()""")
+        action = 'pause-or-resume' if resume else 'retry'
+        clicked = client.evaluate(page, """((action) => { const item = document.querySelector('downloads-manager')?.shadowRoot?.querySelector('downloads-item'); const root = item?.shadowRoot; const menu = root?.querySelector('#more-actions'); const button = root?.querySelector('#' + action); if (!menu || !button || button.hidden) return false; menu.click(); button.click(); return true; })(""" + json.dumps(action) + ')')
         retry_events = []
-        if clicked:
+        if clicked and resume:
+            retry_begin = None
+            deadline = monotonic() + 15
+            path = DOWNLOADS / 'restart.bin'
+            while monotonic() < deadline and not path.is_file():
+                sleep(0.05)
+            if not path.is_file() or path.read_bytes() != BODY:
+                raise ValueError('resumed file differs')
+            client.send('Browser.getVersion')
+            retry_events = [event for event in client.events if str(event.get('method', '')).startswith('Browser.download')]
+        elif clicked:
             retry_begin = client.wait_event('Browser.downloadWillBegin', timeout=15)
             while True:
                 event = client.wait_event('Browser.downloadProgress', timeout=15)
