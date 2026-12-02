@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+stock=$(rustc --print sysroot)
+source=$stock/lib/rustlib/src/rust/library
+handler=std/src/sys/pal/unix/stack_overflow/handler_signal.rs
+(cd "$source" && printf '%s  %s\n' 463e812ae50181c6239878d7c3f82628950a8351de0cae5b3f7bb4bf281bc3cc "$handler" | sha256sum -c >&2)
+mkdir -p .work/tmp
+library=$(mktemp -d "$root/.work/tmp/network-stdlib.XXXXXXXX")
+cp -R "$source/." "$library/"
+(cd "$library" && patch -p1 < "$root/toolchain/musl-signal-stack.patch" >&2)
+printf '%s\n' "$library"

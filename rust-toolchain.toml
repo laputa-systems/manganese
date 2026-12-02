@@ -1,5 +1,5 @@
 [toolchain]
 channel = "nightly-2026-11-09"
 profile = "minimal"
-components = ["clippy"]
+components = ["clippy", "rust-src"]
 targets = ["x86_64-unknown-linux-musl"]

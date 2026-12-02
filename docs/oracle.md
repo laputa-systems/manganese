@@ -1104,18 +1104,31 @@ launcher to check that startup enabled the main thread's alternate signal stack.
 It exhausts a guarded Rust thread and requires the thread's overflow diagnostic
 on stderr and `SIGABRT` in the exit status returned to the parent.
 
-An offline standard-library probe isolated the `MAP_STACK` difference. At pinned
-rustc `5b7b37aef`, copy the installed `rust-src` library and exempt x86-64
-Linux musl from the two Linux `cfg` arms in `get_stack` in
-`std/src/sys/pal/unix/stack_overflow/handler_signal.rs`. Build a probe with
-`cargo -Zbuild-std=std,panic_abort build --offline --target x86_64-unknown-linux-musl`,
-using the copy as `__CARGO_TESTS_ONLY_SRC_ROOT` and its `vendor` directory as
-the crates.io source replacement. Run the same 64 KiB thread exhaustion as the
-witness above under `strace -f -e mmap,mprotect,sigaltstack`. The stock probe
-issued two `MAP_STACK` mappings. The rebuilt probe issued zero, installed both
-alternate stacks and produced the same overflow diagnostic and `SIGABRT`.
-The product build still uses the stock standard library. Qualification requires
-pinning the adapted input and tracing the real worker again.
+Build the network-role suite with the adapted x86-64 musl standard library
+from the repository root. The preparation step checks the pinned signal-handler
+source, copies the standard-library source to scratch, and applies
+the Manganese alternate-stack patch there. Cargo rebuilds the target standard
+library and worker offline. The source override is specific to the pinned Cargo
+nightly. Keep the prepared source and build directory for subsequent runs.
+
+```sh
+export RUSTC_WRAPPER=kache
+__CARGO_TESTS_ONLY_SRC_ROOT=$(scripts/prepare-network-stdlib) || exit 1
+export __CARGO_TESTS_ONLY_SRC_ROOT
+export CARGO_TARGET_DIR="$PWD/.work/tmp/network-role-target"
+export CARGO_UNSTABLE_BUILD_STD=std,panic_abort
+cargo test --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
+```
+
+The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
+adapted probe issued zero, installed both alternate stacks, identified the
+overflowing thread on stderr and terminated with `SIGABRT`. All 13
+network-role tests passed with the adapted library. Its request trace had
+four of 89 entries outside the census. The twelve ordinary network-role
+cases had the same four of 92. All four are SIGBUS and SIGSEGV disposition
+queries and installations. Use the same exported variables with
+`make https-document-service` for the frozen comparison.
 
 To reproduce the twelve network-role cases in the original trace, replace the
 `--exact` argument and its test name with `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
