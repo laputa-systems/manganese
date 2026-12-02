@@ -1639,6 +1639,30 @@ cargo test --locked --offline \
   --test network_role --test network_signal_mask -- --include-ignored
 ```
 
+For M4 launcher qualification, use that same prepared tree and target directory
+in the same shell. The toolchain input is the `rust-src` component selected by
+`rust-toolchain.toml` (nightly-2026-11-09). The preparation script verifies
+the original signal-handler file and applies `toolchain/musl-signal-stack.patch`
+to a scratch copy. Cargo compiles that source for the target. Record the source
+revision, compiler, Cargo and artifact digests alongside each comparison:
+
+```sh
+git rev-parse HEAD
+rustc -vV
+cargo -Vv
+sha256sum rust-toolchain.toml Cargo.lock toolchain/musl-signal-stack.patch
+cargo build --locked --offline --target x86_64-unknown-linux-musl \
+  -p asm-headless-fetch --no-default-features --example document_service
+launcher="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+python3 -B oracle/harness/https/document_service.py --candidate "$launcher" --cookies
+```
+
+The comparison prints the supplied ELF's SHA-256 and launches that executable
+as both browser and network child. It checks the redirected cookie requests
+and that shutdown reaps the child. Network-role tests start a separate witness
+executable. Identify that witness and the test executable for their respective
+traces; those results alone cannot qualify the ordinary launcher's ABI or signals.
+
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
 dispositions it replaced. For a user-generated fault signal, it restores the

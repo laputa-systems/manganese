@@ -1,6 +1,8 @@
 """Compare the live document service with the frozen browser using the same CDP client, SOCKS relay and TLS origins."""
 
+import argparse
 from contextlib import nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +28,9 @@ def observe_service(config: str) -> None:
             child = Path('/proc') / children[0]
             if not os.path.samefile(owner / 'exe', child / 'exe'):
                 raise RuntimeError('the network child did not exec the document service ELF')
+            with (child / 'exe').open('rb') as executable:
+                if hashlib.file_digest(executable, 'sha256').hexdigest() != os.environ['MANGANESE_LAUNCHER_SHA256']:
+                    raise RuntimeError('running launcher differs from the selected candidate')
             code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', config], timeout=150)
             if code:
                 raise RuntimeError(f'HTTPS fixture client exited with {code}')
@@ -134,16 +139,27 @@ def main() -> None:
     import launch
 
     root = fixture.ROOT
-    target = Path(os.environ.get('CARGO_TARGET_DIR', root / '.work/tmp/target')).resolve()
-    env = {**os.environ, 'CARGO_TARGET_DIR': str(target), 'TMPDIR': str(root / '.work/tmp'), 'RUSTC_WRAPPER': 'kache'}
-    subprocess.run(['cargo', 'build', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
-                    '-p', 'asm-headless-fetch', '--no-default-features', '--example', 'document_service'],
-                   cwd=root, env=env, check=True)
-    binary = target / 'x86_64-unknown-linux-musl/debug/examples/document_service'
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--candidate', type=Path, help='use this prebuilt document_service executable')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--idle', action='store_true')
+    modes.add_argument('--cookies', action='store_true')
+    modes.add_argument('--bodies', action='store_true')
+    args = parser.parse_args()
+    if args.candidate is None:
+        target = Path(os.environ.get('CARGO_TARGET_DIR', root / '.work/tmp/target')).resolve()
+        env = {**os.environ, 'CARGO_TARGET_DIR': str(target), 'TMPDIR': str(root / '.work/tmp'), 'RUSTC_WRAPPER': 'kache'}
+        subprocess.run(['cargo', 'build', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
+                        '-p', 'asm-headless-fetch', '--no-default-features', '--example', 'document_service'],
+                       cwd=root, env=env, check=True)
+        binary = target / 'x86_64-unknown-linux-musl/debug/examples/document_service'
+    else:
+        binary = args.candidate.resolve(strict=True)
+    with binary.open('rb') as candidate_file:
+        digest = hashlib.file_digest(candidate_file, 'sha256').hexdigest()
+    print(f'candidate {binary} sha256 {digest}', flush=True)
     from page_navigate import document_cases
-    idle = sys.argv[1:] == ['--idle']
-    cookies = sys.argv[1:] == ['--cookies']
-    bodies = sys.argv[1:] == ['--bodies']
+    idle, cookies, bodies = args.idle, args.cookies, args.bodies
     if bodies:
         cases, policy, trust, moment = response_body_cases()
     else:
@@ -179,6 +195,7 @@ def main() -> None:
         trace_args = ['-e', 'MANGANESE_NETWORK_TRACE=1', '-v', f'{trace_dir}:/network-trace']
     candidate = subprocess.run([
         'docker', 'run', '--rm', '--network', 'none',
+        '-e', f'MANGANESE_LAUNCHER_SHA256={digest}',
         '-v', f'{binary}:/document-service:ro', '-v', f'{files}:/fixture:ro',
         '-v', f'{root / "oracle/launch"}:/launch:ro', '-v', f'{Path(__file__).resolve().parent}:/https:ro',
         *trace_args,
