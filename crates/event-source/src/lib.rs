@@ -2,6 +2,20 @@
 
 const DEFAULT_RETRY_MILLIS: u64 = 3000;
 
+const MAX_EVENT_RECORD_BYTES: usize = 2 * 1024 * 1024;
+
+/// An event-stream line or pending event exceeded the parser's byte limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordTooLarge;
+
+impl std::fmt::Display for RecordTooLarge {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "event stream record exceeds {MAX_EVENT_RECORD_BYTES} bytes")
+    }
+}
+
+impl std::error::Error for RecordTooLarge {}
+
 /// An event dispatched from a complete event-stream record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
@@ -38,22 +52,32 @@ impl Default for EventSource {
 }
 
 impl EventSource {
-    /// Consume response bytes and return events completed by blank lines.
-    pub fn push(&mut self, bytes: &[u8]) -> Vec<Event> {
-        let mut events = Vec::new();
-        for &byte in bytes {
-            if self.after_cr {
-                self.after_cr = false;
-                if byte == b'\n' { continue; }
+    /// Consume response bytes as the returned iterator is advanced.
+    ///
+    /// # Errors
+    /// Yields an error and ends iteration when an unfinished record exceeds the byte limit.
+    /// Call [Self::end_response] before starting another response after an error.
+    pub fn push<'a>(&'a mut self, bytes: &'a [u8]) -> impl Iterator<Item = Result<Event, RecordTooLarge>> + 'a {
+        let mut remaining = bytes.iter();
+        std::iter::from_fn(move || {
+            for &byte in remaining.by_ref() {
+                if self.after_cr {
+                    self.after_cr = false;
+                    if byte == b'\n' { continue; }
+                }
+                if matches!(byte, b'\r' | b'\n') {
+                    self.after_cr = byte == b'\r';
+                    if let Some(event) = self.parse_line() { return Some(Ok(event)); }
+                } else {
+                    if self.line.len() + self.data.len() >= MAX_EVENT_RECORD_BYTES {
+                        remaining = [].iter();
+                        return Some(Err(RecordTooLarge));
+                    }
+                    self.line.push(byte);
+                }
             }
-            if matches!(byte, b'\r' | b'\n') {
-                self.parse_line(&mut events);
-                self.after_cr = byte == b'\r';
-            } else {
-                self.line.push(byte);
-            }
-        }
-        events
+            None
+        })
     }
 
     /// Discard an incomplete response and prepare to parse the next response.
@@ -72,7 +96,7 @@ impl EventSource {
     /// The current reconnect delay in milliseconds; an empty retry field restores 3,000 ms.
     pub fn retry_millis(&self) -> u64 { self.retry_millis }
 
-    fn parse_line(&mut self, events: &mut Vec<Event>) {
+    fn parse_line(&mut self) -> Option<Event> {
         let mut line = std::mem::take(&mut self.line);
         if self.first_line {
             self.first_line = false;
@@ -80,17 +104,17 @@ impl EventSource {
         }
         if line.is_empty() {
             self.last_event_id.clone_from(&self.pending_id);
-            if !self.data.is_empty() {
+            let event_type = std::mem::take(&mut self.event_type);
+            return if self.data.is_empty() { None } else {
                 self.data.pop();
-                events.push(Event {
-                    event_type: if self.event_type.is_empty() { "message".into() } else { self.event_type.clone() },
+                let event = Event {
+                    event_type: if event_type.is_empty() { "message".into() } else { event_type },
                     data: String::from_utf8_lossy(&self.data).into_owned(),
                     last_event_id: self.last_event_id.clone(),
-                });
+                };
                 self.data.clear();
-            }
-            self.event_type.clear();
-            return;
+                Some(event)
+            };
         }
         let split = line.iter().position(|byte| *byte == b':').unwrap_or(line.len());
         let field = &line[..split];
@@ -106,5 +130,6 @@ impl EventSource {
             }
             _ => {}
         }
+        None
     }
 }

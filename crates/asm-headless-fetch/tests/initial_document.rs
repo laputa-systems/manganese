@@ -219,6 +219,38 @@ fn event_source_delivers_h2_data_without_end_stream_and_resets_on_drop() {
 }
 
 #[test]
+fn event_source_closes_an_oversized_record_while_the_origin_is_open() {
+    for process in [false, true] {
+        let (request_seen, seen) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
+        let (release, held) = std::sync::mpsc::sync_channel(1);
+        let initial = HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        });
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\ndata: ".to_vec();
+        response.resize(response.len() + 2 * 1024 * 1024, b'x');
+        let held_open = HttpsOrigin::new(OriginScript::StallBody { partial: response, request_seen, release: held, observed });
+        let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![initial, held_open]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let stream = event_stream(&service, &frame, &document.loader_id, "/events");
+        assert!(wait_signal(&seen));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Open)));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Closed(EventSourceClose::RecordTooLarge))));
+        assert!(next_event(&stream).is_none());
+        release.send(()).unwrap();
+        assert!(wait_signal(&closed));
+        assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn document_resource_uses_the_committed_origin_and_jar() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://forms.test\r\nAccess-Control-Expose-Headers: X-Visible, Set-Cookie\r\nX-Visible: one\r\nX-Visible: two\r\nX-Hidden: private\r\nSet-Cookie: document=one; Path=/; HttpOnly\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nread";
     let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });

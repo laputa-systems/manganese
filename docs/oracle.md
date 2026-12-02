@@ -740,6 +740,8 @@ loader. The document worker applies the resource origin, cookie, redirect, and
 transport policies before it accepts a response body. Bounded channels deliver
 bytes to the parser as they arrive. Closing or replacing the document, or
 dropping the stream, cancels the connection and any pending reconnect.
+Manganese limits an unfinished record to 2 MiB of buffered input and closes
+the connection when the limit is exceeded.
 
 Run `cargo test --locked --offline --target x86_64-unknown-linux-musl -p
 asm-headless-fetch --test initial_document event_source_` for the local and

@@ -42,6 +42,7 @@ pub enum EventSourceEvent {
 pub enum EventSourceClose {
     HttpStatus(i32),
     ContentType,
+    RecordTooLarge,
     Fetch(CorsResourceError),
 }
 
@@ -50,6 +51,7 @@ impl fmt::Display for EventSourceClose {
         match self {
             Self::HttpStatus(status) => write!(f, "event stream returned HTTP {status}"),
             Self::ContentType => f.write_str("event stream requires text/event-stream with UTF-8 encoding"),
+            Self::RecordTooLarge => event_source::RecordTooLarge.fmt(f),
             Self::Fetch(error) => error.fmt(f),
         }
     }
@@ -59,6 +61,7 @@ impl std::error::Error for EventSourceClose {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Fetch(error) => Some(error),
+            Self::RecordTooLarge => Some(&event_source::RecordTooLarge),
             Self::HttpStatus(_) | Self::ContentType => None,
         }
     }
@@ -109,19 +112,21 @@ impl ResponseStream {
 }
 
 pub(crate) async fn consume(
-    heads: Receiver<ResponseHead>, chunks: Receiver<Vec<u8>>, parser: &mut EventSource, events: &Sender<EventSourceEvent>,
+    heads: Receiver<ResponseHead>, chunks: Receiver<Vec<u8>>, parser: &mut EventSource, events: &Sender<EventSourceEvent>, abort: Sender<()>,
 ) -> Option<ResponseHead> {
     let head = heads.recv().await.ok()?;
     if let ResponseHead::Open(url) = &head {
         let origin = url.origin().ascii_serialization();
         if events.send(EventSourceEvent::Open).await.is_err() { return None; }
         while let Ok(bytes) = chunks.recv().await {
-            for fragment in bytes.split_inclusive(|byte| matches!(byte, b'\r' | b'\n')) {
-                for event in parser.push(fragment) {
-                    let event = EventSourceEvent::Message { origin: origin.clone(), event_type: event.event_type,
-                        data: event.data, last_event_id: event.last_event_id };
-                    if events.send(event).await.is_err() { return None; }
-                }
+            for event in parser.push(&bytes) {
+                let Ok(event) = event else {
+                    let _ = abort.try_send(());
+                    return Some(ResponseHead::Refused(EventSourceClose::RecordTooLarge));
+                };
+                let event = EventSourceEvent::Message { origin: origin.clone(), event_type: event.event_type,
+                    data: event.data, last_event_id: event.last_event_id };
+                if events.send(event).await.is_err() { return None; }
             }
         }
         parser.end_response();

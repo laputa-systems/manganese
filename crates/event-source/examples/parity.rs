@@ -19,6 +19,7 @@ fn main() -> io::Result<()> {
         if input.len() < size { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "frame body")); }
         for byte in &input[..size] {
             for event in source.push(&[*byte]) {
+                let event = event.map_err(io::Error::other)?;
                 println!("e|{}|{}|{}", hex(event.event_type.as_bytes()), hex(event.data.as_bytes()), hex(event.last_event_id.as_bytes()));
             }
         }

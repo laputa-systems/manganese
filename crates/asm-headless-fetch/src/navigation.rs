@@ -624,7 +624,7 @@ impl NavigationService {
         if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
             return Err(invalid());
         }
-        let (send, events) = smol::channel::bounded(8);
+        let (send, events) = smol::channel::bounded(1);
         self.queue_resource(ResourceJob { document, task: ResourceTask::EventSource { url, credentials: request.credentials, events: send } })?;
         Ok(EventSourceStream { events })
     }
@@ -730,24 +730,28 @@ impl PageNetwork {
         loop {
             let (head, heads) = smol::channel::bounded(1);
             let (chunks, body) = smol::channel::bounded(1);
+            let (abort, aborted) = smol::channel::bounded(1);
             let mut headers = http::HeaderMap::new();
             headers.insert(http::header::ACCEPT, http::HeaderValue::from_static("text/event-stream"));
             let request = ResourceRequest { url: url.to_string(), method: http::Method::GET,
                 headers, body: Vec::new(), credentials, mode: ResourceMode::Cors, redirect: ResourceRedirectMode::Follow };
             let stream = ResponseStream { last_event_id: parser.last_event_id().to_owned(), chunks, head };
-            let request = async move { self.resource(document, request, Some(&stream)).await };
-            let receive = crate::event_stream::consume(heads, body, &mut parser, events);
+            let request = smol::future::or(async {
+                if aborted.recv().await.is_ok() { return None; }
+                std::future::pending().await
+            }, async move { Some(self.resource(document, request, Some(&stream)).await) });
+            let receive = crate::event_stream::consume(heads, body, &mut parser, events, abort);
             let (result, head) = smol::future::zip(request, receive).await;
             let close = match head {
                 Some(ResponseHead::Refused(reason)) => Some(reason),
                 head => {
                     if let Some(ResponseHead::Open(final_url)) = head { url = final_url; }
                     match result {
-                        Ok(_) | Err(DocumentResourceError::Fetch(CorsResourceError::Network(
+                        Some(Ok(_) | Err(DocumentResourceError::Fetch(CorsResourceError::Network(
                             FetchError::Http1(_) | FetchError::Http2(_) | FetchError::NetworkRole(RequestError::Network(_)),
-                        ))) => None,
-                        Err(DocumentResourceError::Fetch(error)) => Some(EventSourceClose::Fetch(error)),
-                        Err(_) => return,
+                        )))) => None,
+                        Some(Err(DocumentResourceError::Fetch(error))) => Some(EventSourceClose::Fetch(error)),
+                        Some(Err(_)) | None => return,
                     }
                 }
             };
