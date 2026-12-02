@@ -488,6 +488,8 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session document_content_streams_while_the_origin_connection_is_open
 ```
 
+### Document downloads
+
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
@@ -515,8 +517,26 @@ closing it. A clean close removes the partial, leaves a canceled History entry, 
 offers Retry after reopening. Retry starts a full GET with a new GUID. In the native
 host SIGKILL run, the partial survived and History had no entry at restart. Hydrogen
 offered Resume and kept the original GUID, issuing a full GET with identity encoding
-in that fixture. It made no automatic request in the five-second observation window.
-Abrupt appliance-container and candidate restart qualification remain open.
+when the retained offset was zero or the entity had no strong validator. After a
+nonzero offset and strong ETag reached disk, Resume sent `Range` and `If-Range` and
+accepted the matching 206 suffix. It made no automatic request in the five-second
+observation window.
+
+The [profile handoff capture](../oracle/harness/download-profile-handoff/capture.py)
+collects a native checkpoint from the verified browser extraction. The
+`profile-downloads` handoff tests reopen a copy of that database, update a
+checkpoint without changing the other shared clients, and let Hydrogen reopen it.
+Hydrogen also opens a fresh database created by the Rust owner. The host-run tests
+use `--no-sandbox` with isolated profiles and shares.
+
+The `held_download_checkpoint_survives_sigkill_but_not_browser_close` assembly test
+runs the browser owner with each transport. The peer holds the HTTP/1 response after
+131,072 bytes. The test waits for the durable checkpoint, checks the file and
+checkpoint after SIGKILL, then reopens the database using the Rust owner. A separate
+`Browser.close` run removes the partial and checkpoint and exits successfully even
+though the origin is still waiting. The checkpoint producer covers unencoded
+downloads with a retained profile. Candidate manual Resume, canceled History rows
+and abrupt shutdown in the appliance container still need qualification.
 
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,

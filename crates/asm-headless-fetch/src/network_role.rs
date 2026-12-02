@@ -441,6 +441,8 @@ impl Socket {
         Ok(Self { stream: Async::new(stream)?, sending: smol::lock::Mutex::new(()) })
     }
 
+    pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
+
     pub(crate) async fn send(&self, message: &impl Serialize) -> io::Result<()> {
         let payload = serde_json_lenient::to_vec(message).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
         let _sending = self.sending.lock().await;

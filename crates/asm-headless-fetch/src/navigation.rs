@@ -47,6 +47,7 @@ struct PageNetwork {
     https_upgrades: HttpAllowance,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+    download_checkpoints: Option<Rc<crate::download_checkpoints::DownloadCheckpoints>>,
 }
 
 struct LocalTransport {
@@ -358,7 +359,15 @@ impl NavigationService {
     /// # Errors
     /// Returns an error if the listener, profile stores, or document service cannot start.
     pub fn start_with_profile_and_network_role(address: SocketAddr, profile: NavigationProfile, role: NetworkRole) -> io::Result<Self> {
-        Self::start_for_profile(address, TransportConfig::Process(role), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+        Self::start_process_with_profile(address, role, profile, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
+    }
+
+    /// Starts the process-backed browser with a persistent profile and a specified download share.
+    ///
+    /// # Errors
+    /// Returns an error if the listener, profile stores, or document service cannot start.
+    pub fn start_process_with_profile(address: SocketAddr, role: NetworkRole, profile: NavigationProfile, downloads: PathBuf) -> io::Result<Self> {
+        Self::start_for_profile(address, TransportConfig::Process(role), Some(profile), downloads)
     }
 
     /// Starts with the Cookies, History, TransportSecurity and HTTP cache stores in the profile's Default directory.
@@ -451,6 +460,11 @@ impl NavigationService {
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
             let (storage_stop, storage_stopped) = smol::channel::bounded(1);
+            let (download_checkpoints, checkpoint_worker) = storage_profile.clone().map(|profile| {
+                let (checkpoints, pending) = crate::download_checkpoints::DownloadCheckpoints::new(profile);
+                let owner = Rc::clone(&checkpoints);
+                (checkpoints, executor.spawn(async move { owner.run(pending).await }))
+            }).unzip();
             let storage_worker = executor.spawn(crate::local_storage::serve(storage_requests, storage_stopped, storage_profile));
             let (transport, process_worker) = match transport {
                 TransportConfig::Local { relay, counter, tls } => (Transport::Local(LocalTransport {
@@ -462,7 +476,7 @@ impl NavigationService {
                 }
             };
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
-                downloads, history, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
+                downloads, history, download_checkpoints, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default() });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
@@ -478,6 +492,7 @@ impl NavigationService {
                 consume(receiver, stopped, Rc::clone(&network), results, &executor).await;
                 storage_stop.close();
                 resource_worker.cancel().await;
+                if let Some(worker) = checkpoint_worker { worker.cancel().await; }
                 if let Transport::Process(process) = &network.transport { process.close(); }
                 network.transport_security.close();
                 network.https_upgrades.close();
@@ -763,7 +778,7 @@ async fn navigate(
     let mut cancellation = Box::pin(deadline.wait());
     let download_cancel = Arc::new(devtools_endpoint::endpoint::DownloadCancellation::default());
     let download = Rc::new(crate::download::DownloadStream::new(network.downloads.clone(), network.publisher.clone(),
-        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), tab_url));
+        frame_id.clone(), Rc::clone(&delivery), Arc::clone(&download_cancel), network.history.clone(), network.download_checkpoints.clone(), tab_url));
     let mut redirect_response = None;
     let mut hops = 0;
     let mut upgraded_urls = Vec::new();

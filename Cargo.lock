@@ -201,6 +201,7 @@ dependencies = [
  "net-policy",
  "percent-encoding",
  "profile-cookies",
+ "profile-downloads",
  "profile-history",
  "profile-local-storage",
  "profile-preferences",

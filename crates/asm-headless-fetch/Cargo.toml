@@ -15,6 +15,7 @@ manganese-url = { path = "../url" }
 manganese-adblock = { path = "../adblock" }
 cookies = { path = "../cookies" }
 profile-cookies = { path = "../profile-cookies" }
+profile-downloads = { path = "../profile-downloads" }
 profile-history = { path = "../profile-history" }
 profile-local-storage = { path = "../profile-local-storage" }
 profile-preferences = { path = "../profile-preferences" }

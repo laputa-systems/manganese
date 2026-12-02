@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -13,18 +14,27 @@ fn main() -> io::Result<()> {
         .parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     match mode.as_str() {
         "--network-role" if args.next().is_none() => network_role::serve(relay, fixture_tls()),
-        "--browser-local" | "--browser-process" => {
-            let directory = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile path"))?;
-            let disk = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache path"))?;
+        "--browser-local" | "--browser-process" | "--download-profile-local" | "--download-profile-process" => {
+            let directory = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile path"))?);
+            let location = PathBuf::from(args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache or download path"))?);
             if args.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected browser argument")); }
-            let profile = NavigationProfile { directory: directory.into(), disk_cache_root: Some(disk.into()), adblock_seed: None, hsts_preloads: None };
             let endpoint = SocketAddr::from(([127, 0, 0, 1], 0));
-            let service = if mode == "--browser-local" {
-                NavigationService::start_with_profile_storage(endpoint, relay, Arc::new(ConnectionCounter::default()), fixture_tls, profile)
-            } else {
-                let mut child = Command::new(std::env::current_exe()?);
-                child.arg("--network-role").arg(relay.to_string());
-                NavigationService::start_with_profile_and_network_role(endpoint, profile, NetworkRole::spawn(child)?)
+            let local = || Arc::new(ConnectionCounter::default());
+            let process = || -> io::Result<NetworkRole> {
+                let mut command = Command::new(std::env::current_exe()?);
+                command.arg("--network-role").arg(relay.to_string());
+                NetworkRole::spawn(command)
+            };
+            let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+            let service = match mode.as_str() {
+                "--browser-local" => NavigationService::start_with_profile_storage(endpoint, relay, local(), fixture_tls,
+                    NavigationProfile { disk_cache_root: Some(location), ..profile }),
+                "--browser-process" => NavigationService::start_with_profile_and_network_role(endpoint,
+                    NavigationProfile { disk_cache_root: Some(location), ..profile }, process()?),
+                "--download-profile-local" => NavigationService::start_with_profile_and_download_directory(endpoint, relay, local(), fixture_tls,
+                    profile.directory, location),
+                "--download-profile-process" => NavigationService::start_process_with_profile(endpoint, process()?, profile, location),
+                _ => unreachable!("the witness mode was matched"),
             }?;
             println!("http://{}", service.endpoint().local_addr());
             io::stdout().flush()?;

@@ -12,6 +12,7 @@ use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
 
 use crate::cdp::string;
 use crate::content_decoding::{self, Coding};
+use crate::download_checkpoints::DownloadCheckpoints;
 
 pub(crate) fn is_download(status: i32, fields: &[(&[u8], &[u8])], mime: &str) -> bool {
     let disposition = field(fields, b"content-disposition").unwrap_or_default();
@@ -185,6 +186,13 @@ struct Transfer {
     last_progress: Option<std::time::Instant>,
 }
 
+fn checkpoint_validators(validator: Option<&[u8]>, receipt: &Receipt) -> (String, String) {
+    if validator.is_none() { return (String::new(), String::new()); }
+    let etag = std::str::from_utf8(&receipt.etag).unwrap_or_default().to_owned();
+    let last_modified = std::str::from_utf8(&receipt.last_modified).unwrap_or_default().to_owned();
+    (etag, last_modified)
+}
+
 impl Transfer {
     fn progress(&self, state: &str, path: Option<String>) {
         let path = path.map_or_else(String::new, |p| format!(",\"filePath\":{}", string(&p)));
@@ -279,6 +287,8 @@ pub(crate) struct DownloadStream {
     delivery: Rc<Cell<Delivery>>,
     transfer: RefCell<Option<Transfer>>,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+    checkpoints: Option<Rc<DownloadCheckpoints>>,
+    checkpoint_guid: RefCell<Option<String>>,
     urls: RefCell<Vec<String>>,
     tab_url: String,
 }
@@ -290,8 +300,10 @@ impl std::fmt::Debug for DownloadStream {
 }
 
 impl DownloadStream {
-    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>, history: Option<Arc<Mutex<profile_history::HistoryStore>>>, tab_url: String) -> Self {
-        Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default(), history, urls: RefCell::default(), tab_url }
+    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>,
+        history: Option<Arc<Mutex<profile_history::HistoryStore>>>, checkpoints: Option<Rc<DownloadCheckpoints>>, tab_url: String) -> Self {
+        Self { root, publisher, frame, delivery, cancellation, transfer: RefCell::default(), history, checkpoints,
+            checkpoint_guid: RefCell::default(), urls: RefCell::default(), tab_url }
     }
 
     pub(crate) fn follow(&self, url: &str) {
@@ -327,8 +339,46 @@ impl DownloadStream {
             self.delivery.set(Delivery::Denied);
         } else {
             self.delivery.set(Delivery::Download);
+            self.start_checkpoint(&transfer);
             self.transfer.replace(Some(transfer));
         }
+    }
+
+    fn start_checkpoint(&self, transfer: &Transfer) {
+        let (Some(owner), Some(name), Some(receipt)) = (&self.checkpoints, &transfer.destination, &transfer.receipt) else { return; };
+        if !transfer.codings.is_empty() { return; }
+        let Ok(total_bytes) = i64::try_from(transfer.total) else { return; };
+        let (etag, last_modified) = checkpoint_validators(transfer.validator.as_deref(), receipt);
+        let record = profile_downloads::Checkpoint {
+            guid: transfer.guid.clone(), url_chain: receipt.urls.clone(), etag, last_modified, total_bytes, received_bytes: 0,
+            state: 0, interrupt_reason: 0, current_path: PathBuf::new(), target_path: Path::new(DOWNLOAD_DIRECTORY).join(name),
+        };
+        match owner.start(record) {
+            Ok(()) => { self.checkpoint_guid.replace(Some(transfer.guid.clone())); }
+            Err(error) => eprintln!("starting download checkpoint: {error}"),
+        }
+    }
+
+    fn update_checkpoint(&self, transfer: &Transfer) {
+        let (Some(owner), Some(stage), Some(guid)) = (&self.checkpoints, &transfer.staging, self.checkpoint_guid.borrow().clone()) else { return; };
+        let path = Path::new(DOWNLOAD_DIRECTORY).join(&stage.name);
+        if let Err(error) = owner.progress(&guid, &path, &stage.file, &stage.directory, transfer.written, std::time::Instant::now()) {
+            eprintln!("updating download checkpoint: {error}");
+        }
+    }
+
+    fn reset_checkpoint(&self, transfer: &Transfer) {
+        let guid = self.checkpoint_guid.borrow().clone();
+        let (Some(owner), Some(receipt), Some(guid)) = (&self.checkpoints, &transfer.receipt, guid) else { return; };
+        let Ok(total) = i64::try_from(transfer.total) else { self.end_checkpoint(); return; };
+        if !transfer.codings.is_empty() { self.end_checkpoint(); return; }
+        let (etag, last_modified) = checkpoint_validators(transfer.validator.as_deref(), receipt);
+        if let Err(error) = owner.restart_body(&guid, total, etag, last_modified) { eprintln!("resetting download checkpoint: {error}"); }
+    }
+
+    fn end_checkpoint(&self) {
+        if let (Some(owner), Some(guid)) = (&self.checkpoints, self.checkpoint_guid.take())
+            && let Err(error) = owner.end(&guid) { eprintln!("removing download checkpoint: {error}"); }
     }
 
     pub(crate) fn recovery(&self, reason: profile_history::DownloadInterruption) -> Option<DownloadRequest> {
@@ -339,6 +389,7 @@ impl DownloadStream {
         let range = active.validator.as_ref().filter(|_| active.written > 0 && active.codings.is_empty())
             .map(|value| (active.written, value.clone()));
         if range.is_none() && active.written > 0 {
+            self.reset_checkpoint(active);
             drop(active.staging.take());
             active.received = 0;
             active.written = 0;
@@ -356,13 +407,14 @@ impl DownloadStream {
         }
         match status {
             200 => {
-                drop(transfer.staging.take());
                 transfer.received = 0;
                 transfer.written = 0;
                 transfer.codings = content_decoding::codings(fields);
                 transfer.wire_length = length(fields);
                 transfer.total = if transfer.codings.is_empty() { transfer.wire_length.unwrap_or(0) } else { 0 };
                 transfer.validator = range_validator(protocol, fields);
+                self.reset_checkpoint(&transfer);
+                drop(transfer.staging.take());
                 transfer.progress("inProgress", None);
             }
             206 => {
@@ -385,7 +437,10 @@ impl DownloadStream {
         let Some(transfer) = self.transfer.take() else { return; };
         let bytes = chunk.to_vec();
         match smol::unblock(move || transfer.append(bytes)).await {
-            Ok(transfer) => { self.transfer.replace(Some(transfer)); }
+            Ok(transfer) => {
+                self.update_checkpoint(&transfer);
+                self.transfer.replace(Some(transfer));
+            }
             Err(error) => eprintln!("writing download data: {error}"),
         }
     }
@@ -394,5 +449,10 @@ impl DownloadStream {
         if let Some(transfer) = self.transfer.take() && let Err(error) = smol::unblock(move || transfer.finish()).await {
             eprintln!("publishing download: {error}");
         }
+        self.end_checkpoint();
     }
+}
+
+impl Drop for DownloadStream {
+    fn drop(&mut self) { self.end_checkpoint(); }
 }

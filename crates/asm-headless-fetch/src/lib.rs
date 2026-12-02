@@ -44,6 +44,7 @@ mod content_decoding;
 mod document_cache;
 mod http_allowance;
 mod download;
+mod download_checkpoints;
 mod download_type;
 mod local_storage;
 

@@ -3,6 +3,7 @@ use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
+use std::time::Duration;
 
 use devtools_endpoint::endpoint::{DocumentCapture, monotonic_timestamp};
 use diagnostics::Collector;
@@ -14,6 +15,7 @@ use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct ProcessDocuments {
     requests: Sender<Request>,
@@ -119,9 +121,11 @@ async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: N
         result
     };
     drop(socket);
-    let status = smol::unblock(move || process.finish()).await;
-    result?;
-    let status = status?;
+    if let Err(error) = result {
+        let _ = smol::unblock(move || process.terminate()).await;
+        return Err(error);
+    }
+    let status = smol::unblock(move || process.finish()).await?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("network process exited with {status}"))) }
 }
 
@@ -156,7 +160,18 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
             }).await
         };
         match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
-            Event::Requested(Err(_)) => return Ok(()),
+            Event::Requested(Err(_)) => {
+                socket.close_writes()?;
+                let drain = async {
+                    while replies.recv().await.map_err(|_| service_closed())??.is_some() {}
+                    Ok(())
+                };
+                let timeout = async {
+                    smol::Timer::after(SHUTDOWN_TIMEOUT).await;
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "the network process did not close its socket"))
+                };
+                return smol::future::or(drain, timeout).await;
+            }
             Event::Requested(Ok(Request { url, parameters, notices, result, document_capture })) => {
                 if result.is_closed() { continue; }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;

@@ -590,3 +590,30 @@ fn a_reopened_browser_recognizes_the_guid_of_its_completed_download() {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn held_download_checkpoint_survives_sigkill_but_not_browser_close() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("download-checkpoint-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/download-restart/candidate_checkpoint.py");
+    for mode in ["local", "process"] {
+        let directory = root.join(mode);
+        let output = Command::new("python3").arg("-B").arg(&probe)
+            .args([env!("CARGO_BIN_EXE_network-role-witness"), mode]).arg(&directory).output().unwrap();
+        assert!(output.status.success(), "{mode}: {}", String::from_utf8_lossy(&output.stderr));
+        let mut guids = std::str::from_utf8(&output.stdout).unwrap().lines();
+        let clean_guid = guids.next().unwrap();
+        let abrupt_guid = guids.next().unwrap();
+        let mut clean = profile_downloads::DownloadStore::open(&directory.join("clean/profile")).unwrap();
+        assert!(clean.get(clean_guid).unwrap().is_none());
+        assert!(clean.records().unwrap().is_empty());
+        clean.close().unwrap();
+        let mut abrupt = profile_downloads::DownloadStore::open(&directory.join("abrupt/profile")).unwrap();
+        let record = abrupt.get(abrupt_guid).unwrap().unwrap();
+        assert_eq!(record.checkpoint.received_bytes, 131072);
+        assert_eq!(abrupt.records().unwrap().len(), 1);
+        abrupt.close().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
