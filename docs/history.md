@@ -9,6 +9,11 @@ Two cautions apply when reading it:
 - Entries written before requirements manifest version 2 call arm64 evidence open or pending. [Owner decision 17](roadmap.md#decisions) (2026-11-28) removed arm64 from the campaign, so that wording is provenance and creates no obligation.
 - The limits recorded here for accepted boxes still hold until a later slice changes them. The roadmap's Sequence tables carry their short form.
 
+## Service evidence through 2026-12-02
+
+- The SQLite nested schema rollback fix `2bbac57` passed 398 seen cases, 260 holdouts and all 5,436 cases from `make box-fuzz BOX=sqlite SEED=1796086922123610536 CASES=5436`. Case 5435 was the original failure. The Rust regression lives in `crates/sqlite/tests/nested_rollback.rs`.
+- The separate-process navigation witnesses for R1 D (`b50dd27`), cookies (`fd7af6d`) and completed bodies (`8c8dadc`) qualified their respective boundaries. The R1 D assembly passed 154 tests. The document service matched 12 frozen navigation cases, including the first H2 HEADERS, TLS and transfer observations. The idle witness observed PING acknowledgement after completion and connection EOF on browser close. [Reproduction](oracle.md#network-process-request-witness)
+
 ## Owner directions and the 2026-11-26 review queue
 
 - **State:** resumed 2026-11-29. The kache detour is accepted: the kache roadmap's Chromium build-cache campaign closed with CBC-05 at kache c1607aa (warm `chrome` rebuild 11m20s, every C/C++ and Rust compile a hit; measurements in docs/oracle.md), `oracle/capture/kache.lock` pins c1607aa for the oracle, and `scripts/setup-dev` pins host release a18dd2d4, a descendant that adds only the kache rename, the opt-in `kache cargo-gc` and a macOS test fix. Resume with [Resume: owner reorientation](#resume-owner-reorientation-2026-11-28), which supersedes **Next slice** below; first command `make check lint` on main. Full C/C++ ccache parity (KACH-26) is not part of the detour.

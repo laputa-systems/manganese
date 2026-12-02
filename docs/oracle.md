@@ -778,9 +778,22 @@ origin and sends `Origin: null`. A cross-origin no-cors chain stays opaque when 
 to the initiator. `SameOrigin` and the error redirect mode prevent the second request.
 Manual mode returns an opaque redirect without exposing its location.
 
+The browser applies CORS, cookies, and authenticated HSTS before it decides
+whether to read the redirect body. The frozen HTTP/1 witness holds an old body
+until Follow, Manual, or Error reaches its result. It repeats the comparison
+with a truncated body and checks missing, empty, malformed, and duplicate
+`Location` fields.
+
+The local and process-backed candidate tests exercise held and truncated
+redirects through HTTP/1 and HTTP/2. One pooled H2 connection carries three
+requests. The abandoned redirect resets stream 3 with CANCEL, the follow-up
+uses stream 5, and stream 1 delivers its complete body across both requests.
+
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document document_resource_redirects_match_the_frozen_fetch_trace
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test resource_redirect_head
 python3 -B oracle/harness/devtools-endpoint/document_resource_redirect.py \
   /absolute/path/to/browser/chrome .work/tmp
 ```
