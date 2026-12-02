@@ -1,5 +1,8 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -57,6 +60,20 @@ fn check_navigation(endpoint: &str, url: &str, protocol: &str) {
     let output = Command::new("python3").arg("-B").arg(harness)
         .args([endpoint, url, "200", protocol, url]).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn worker_runtime_reports_stack_overflow_before_aborting() {
+    let (mut diagnostic, child_stderr) = UnixStream::pair().unwrap();
+    diagnostic.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+    command.arg("--verify-stack-guard").stderr(Stdio::from(OwnedFd::from(child_stderr)));
+    let worker = NetworkRole::spawn(command).unwrap();
+    let status = worker.close().unwrap();
+    let mut stderr = String::new();
+    diagnostic.read_to_string(&mut stderr).unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "{stderr}");
+    assert!(stderr.contains("thread 'network-role-stack-probe'") && stderr.contains("has overflowed its stack"), "{stderr}");
 }
 
 #[test]

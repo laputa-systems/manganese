@@ -14,6 +14,7 @@ fn main() -> io::Result<()> {
     network_role::install_broken_pipe_policy()?;
     let mut args = std::env::args().skip(1);
     let mode = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing witness mode"))?;
+    if mode == "--verify-stack-guard" && args.next().is_none() { return verify_stack_guard(); }
     let address = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing relay address or request frame"))?;
     if mode == "--inspect-h2-request" && args.next().is_none() { return inspect_h2_request(&address); }
     let relay = address.parse::<SocketAddr>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -77,6 +78,29 @@ fn main() -> io::Result<()> {
         }
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid witness invocation")),
     }
+}
+
+fn verify_stack_guard() -> io::Result<()> {
+    let limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: the initialized limit is read by the kernel for this process only.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) } == -1 { return Err(io::Error::last_os_error()); }
+    let mut stack = std::mem::MaybeUninit::<libc::stack_t>::uninit();
+    // SAFETY: the null input queries the current stack into a valid output buffer.
+    if unsafe { libc::sigaltstack(std::ptr::null(), stack.as_mut_ptr()) } == -1 { return Err(io::Error::last_os_error()); }
+    // SAFETY: a successful query initialized the output buffer.
+    let stack = unsafe { stack.assume_init() };
+    assert_eq!(stack.ss_flags & libc::SS_DISABLE, 0, "startup must enable the alternate stack");
+    std::thread::Builder::new().name("network-role-stack-probe".into()).stack_size(64 * 1024)
+        .spawn(|| consume_stack(128))?.join().unwrap();
+    Err(io::Error::other("the guarded thread returned after exhausting its stack"))
+}
+
+#[inline(never)]
+fn consume_stack(depth: usize) {
+    let frame = [0_u8; 4096];
+    std::hint::black_box(&frame);
+    if depth > 0 { consume_stack(depth - 1); }
+    std::hint::black_box(&frame);
 }
 
 fn trusted_tls(der: Vec<u8>) -> BrowserTls {

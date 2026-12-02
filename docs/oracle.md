@@ -1099,8 +1099,13 @@ and explicit SIGPIPE policy removed the five pre-exec differences. The
 request trace found five of 90 entries outside the census. Four signal
 combinations and the main thread's alternate-stack `MAP_STACK` mapping
 occur in Rust startup after `execve`.
-To trace all twelve network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run found the same five of 93 entries
+The `worker_runtime_reports_stack_overflow_before_aborting` test uses the process
+launcher to check that startup enabled the main thread's alternate signal stack.
+It exhausts a guarded Rust thread and requires the thread's overflow diagnostic
+on stderr and `SIGABRT` in the exit status returned to the parent.
+To reproduce the twelve network-role cases in the original trace, replace the
+`--exact` argument and its test name with `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
+That run found the same five of 93 entries
 outside the census. For a focused trace of refused connects, select
 `the_network_role_reports_relay_refusal_without_contacting_the_origin`.
 Smol arms both directions for the connect waiter, then reads `SO_ERROR`.
