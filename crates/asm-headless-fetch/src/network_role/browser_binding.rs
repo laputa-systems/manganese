@@ -136,11 +136,71 @@ impl Socket {
         if self.browser_routes.values().any(|state| !state.both_sides_stable()) {
             return Err(protocol("native receiver did not stabilize"));
         }
+        self.document_factory = Some(clone);
         self.browser_routes.remove(&factory);
         self.sending.get_mut().node = node;
         self.sending.get_mut().initial = 1;
         self.receiving.get_mut().sequences.node = received;
         Ok(())
+    }
+}
+
+/// A single native document request on its own network role.
+#[derive(Debug)]
+pub struct NativeDocumentLoad {
+    role: super::NetworkRole,
+    client: u64,
+}
+
+impl super::NetworkRole {
+    /// Sends an initial GET on the live cloned document factory, transferring fresh loader and client endpoints.
+    /// This consumes the role so its native client owns all subsequent reads.
+    ///
+    /// # Errors
+    /// Returns an error if no factory is bound or the request or handle transfer fails.
+    pub async fn start_native_document(mut self, request_id: i32, target: &str) -> io::Result<NativeDocumentLoad> {
+        let socket = &mut self.socket;
+        let factory = socket.document_factory.ok_or_else(|| protocol("missing cloned document factory"))?;
+        let context = socket.context_headers.get().ok_or_else(|| protocol("missing document request context"))?;
+        let payload = context.document_get_message(request_id, target)?;
+        let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
+        let loader = link.allocate_sublinks(4)?;
+        let client = loader + 2;
+        let mut node = socket.sending.get_mut().node;
+        socket.transfer_receivers(factory, 1, &mut node, &payload, &[loader, client]).await?;
+        socket.sending.get_mut().node = node;
+        Ok(NativeDocumentLoad { role: self, client })
+    }
+}
+
+impl NativeDocumentLoad {
+    /// Closes the connection and reaps the network role, cancelling an outstanding request.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`super::NetworkRole::close`].
+    pub fn close(self) -> io::Result<std::process::ExitStatus> { self.role.close() }
+
+    /// Receives a terminal network failure on this request's native client endpoint.
+    ///
+    /// # Errors
+    /// Returns an error for a disconnected child or an unexpected callback.
+    pub async fn failure(self) -> io::Result<i32> {
+        let socket = &self.role.socket;
+        let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
+        let message = socket.receive_service_payload(link).await?;
+        let Some(super::InboundParcel::ClientNotification(parcel, bytes)) = message else {
+            return Err(protocol("missing native URLLoaderClient completion"));
+        };
+        if parcel.sublink != self.client || parcel.parcel_sequence != 0 {
+            return Err(protocol("unexpected document client route or sequence"));
+        }
+        let error = super::native_service::document_completion::failure(&bytes)?;
+        socket.close_writes()?;
+        let super::NetworkRole { socket, process, .. } = self.role;
+        drop(socket);
+        let exit = super::wait_for_worker_exit(process, std::time::Instant::now() + super::SHUTDOWN_TIMEOUT).await?;
+        if !exit.success() { return Err(protocol("network worker exited unsuccessfully")); }
+        Ok(error)
     }
 }
 

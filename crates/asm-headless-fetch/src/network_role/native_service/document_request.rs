@@ -6,7 +6,7 @@ use http1::request_url::RequestUrl;
 use super::context::NetworkContextHeaders;
 use super::{Objects, message, protocol, wide, word};
 
-pub(super) const CREATE_LOADER_AND_START: u32 = 0x042bc559;
+pub(in crate::network_role) const CREATE_LOADER_AND_START: u32 = 0x042bc559;
 
 fn invalid() -> io::Error { protocol("invalid document URLRequest") }
 

@@ -1,3 +1,4 @@
+pub(super) mod document_completion;
 pub(super) mod document_loader;
 mod document_start;
 pub(super) mod context;
@@ -287,6 +288,17 @@ pub(super) struct NetworkBinding {
     output: Option<FileLog>,
 }
 
+#[derive(Debug)]
+pub(crate) struct BoundDocument {
+    pub(super) request: document_loader::DocumentGet,
+    loader: Route,
+    client: Route,
+}
+
+impl BoundDocument {
+    pub(super) fn endpoints(&self) -> (u64, u64) { (self.loader.central, self.client.central) }
+}
+
 impl NetworkBinding {
     pub(super) fn start_log(&mut self, parcel: InlineParcel, bytes: &[u8], mut file: File) -> io::Result<()> {
         let route = self.service.as_mut().ok_or_else(|| protocol("missing NetworkService for file grant"))?;
@@ -328,10 +340,26 @@ impl NetworkBinding {
         Ok(offset)
     }
 
+    pub(super) fn document_factory(&self, sublink: u64) -> bool {
+        self.factory.iter().flat_map(|factory| &factory.receivers).any(|route| route.matches(sublink))
+    }
+
+    pub(super) fn start_document(&mut self, parcel: InlineParcel, bytes: &[u8], routers: Vec<RouterTransfer>,
+        link: &NodeLinkMemory, context: &context::NetworkContextHeaders) -> io::Result<BoundDocument> {
+        let factory = self.factory.iter_mut().flat_map(|factory| &mut factory.receivers)
+            .find(|route| route.matches(parcel.sublink)).ok_or_else(|| protocol("missing document factory"))?;
+        factory.check(parcel)?;
+        let start = document_loader::DocumentLoaderStart::decode(bytes, routers, context)?;
+        let loader = Route::adopt(link, &start.loader)?;
+        let client = Route::adopt(link, &start.client)?;
+        factory.delivered()?;
+        Ok(BoundDocument { request: start.request, loader, client })
+    }
+
     pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
             || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
-            || self.factory.iter().flat_map(|factory| &factory.receivers).any(|route| route.matches(sublink))
+            || self.document_factory(sublink)
             || self.service.iter().chain(&self.context).chain(&self.manager).any(|route| route.matches(sublink))
     }
 

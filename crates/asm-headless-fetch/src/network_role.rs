@@ -1,4 +1,6 @@
 mod browser_binding;
+#[doc(inline)]
+pub use browser_binding::NativeDocumentLoad;
 mod histogram;
 mod mojo;
 mod native_service;
@@ -59,6 +61,8 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClientMessage {
+    #[serde(skip)]
+    StartDocument(Box<native_service::BoundDocument>),
     Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
@@ -534,11 +538,37 @@ impl Drop for PendingRequest<'_> {
 }
 
 const NETWORK_SERVICE_PORTAL: u32 = 1;
+const ERR_NOT_IMPLEMENTED: i32 = -11;
 
 #[derive(Debug, Default)]
 struct Sequences {
     node: u64,
     initial: u64,
+}
+
+pub(crate) enum InboundParcel {
+    Assembly(Vec<u8>),
+    ClientNotification(services::parcel::InlineParcel, Vec<u8>),
+    Document(Box<native_service::BoundDocument>),
+}
+
+pub(crate) trait SocketMessage: DeserializeOwned {
+    fn decode(parcel: InboundParcel) -> io::Result<Self> {
+        let InboundParcel::Assembly(bytes) = parcel else { return Err(protocol("unexpected native document request")); };
+        serde_json_lenient::from_slice(&bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
+    }
+}
+
+impl SocketMessage for ServerMessage {}
+
+impl SocketMessage for ClientMessage {
+    fn decode(parcel: InboundParcel) -> io::Result<Self> {
+        match parcel {
+            InboundParcel::Assembly(bytes) => serde_json_lenient::from_slice(&bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause)),
+            InboundParcel::Document(document) => Ok(Self::StartDocument(document)),
+            InboundParcel::ClientNotification(..) => Err(protocol("unexpected document callback in worker")),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -558,6 +588,7 @@ pub(crate) struct Socket {
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
+    document_factory: Option<u64>,
     browser_routes: HashMap<u64, services::RouterState>,
 }
 
@@ -571,7 +602,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), browser_routes: HashMap::new() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), document_factory: None, browser_routes: HashMap::new() })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -616,7 +647,7 @@ impl Socket {
         }
     }
 
-    async fn receive_service_payload(&self, link: &services::NodeLinkMemory) -> io::Result<Option<Vec<u8>>> {
+    async fn receive_service_payload(&self, link: &services::NodeLinkMemory) -> io::Result<Option<InboundParcel>> {
         use services::parcel::{HEADER_BYTES, InlineParcel, validate_channel_prefix};
         let initial = link.initial_sublink(NETWORK_SERVICE_PORTAL)?;
         let mut stream = crate::socket_io::ParcelReader(&self.stream);
@@ -691,7 +722,7 @@ impl Socket {
             }
             if parcel.sublink == initial {
                 advance(&mut inbound.sequences.initial)?;
-                if !transferred { return Ok(Some(bytes)); }
+                if !transferred { return Ok(Some(InboundParcel::Assembly(bytes))); }
             }
             if let Some(table) = table {
                 let mut trailer = vec![0; table.trailer_len()];
@@ -711,6 +742,14 @@ impl Socket {
                 };
                 if !inbound.native_routes.insert(sublink) { return Err(protocol("duplicate transferred sublink")); }
             }
+            if self.document_factory.is_some() && self.browser_routes.contains_key(&parcel.sublink) && routers.is_empty() {
+                return Ok(Some(InboundParcel::ClientNotification(parcel, bytes)));
+            }
+            if inbound.network.document_factory(parcel.sublink) && bytes.get(12..16) == Some(&native_service::document_request::CREATE_LOADER_AND_START.to_le_bytes()) {
+                let context = self.context_headers.get().ok_or_else(|| protocol("missing document context"))?;
+                let start = inbound.network.start_document(parcel, &bytes, routers, link, context)?;
+                return Ok(Some(InboundParcel::Document(Box::new(start))));
+            }
             let reply = if inbound.network.accepts(parcel.sublink, &bytes) && inbound.histogram.is_some() {
                 inbound.network.dispatch(link, parcel, &bytes, &routers, self)?
             } else {
@@ -728,10 +767,10 @@ impl Socket {
         }
     }
 
-    pub(crate) async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
-        let bytes = if let Some(link) = &self.node_link {
-            let Some(bytes) = self.receive_service_payload(link).await? else { return Ok(None); };
-            bytes
+    pub(crate) async fn receive<T: SocketMessage>(&self) -> io::Result<Option<T>> {
+        let parcel = if let Some(link) = &self.node_link {
+            let Some(parcel) = self.receive_service_payload(link).await? else { return Ok(None); };
+            parcel
         } else {
             let mut stream = crate::socket_io::SocketReader(&self.stream);
             let mut header = [0; 4];
@@ -739,12 +778,12 @@ impl Socket {
             stream.read_exact(&mut header[1..]).await?;
             let mut bytes = vec![0; services::decode_length(header)?];
             stream.read_exact(&mut bytes).await?;
-            bytes
+            InboundParcel::Assembly(bytes)
         };
-        serde_json_lenient::from_slice(&bytes).map(Some).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
+        T::decode(parcel).map(Some)
     }
 
-    pub(crate) async fn forward<T: DeserializeOwned>(&self, messages: smol::channel::Sender<io::Result<Option<T>>>) {
+    pub(crate) async fn forward<T: SocketMessage>(&self, messages: smol::channel::Sender<io::Result<Option<T>>>) {
         loop {
             let message = self.receive().await;
             let terminal = !matches!(message, Ok(Some(_)));
@@ -819,9 +858,20 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     input: smol::channel::Receiver<io::Result<Option<ClientMessage>>>, transport: Rc<ChildTransport>) -> io::Result<()> {
     let (completed, finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
+    let mut native_task: Option<smol::Task<io::Result<()>>> = None;
     let mut last = 0;
     loop {
-        let next = smol::future::or(async { Err(finished.recv().await) }, async { Ok(input.recv().await) }).await;
+        let native_done = async {
+            match &mut native_task {
+                Some(task) => task.await,
+                None => std::future::pending().await,
+            }
+        };
+        let incoming = smol::future::or(async { Err(finished.recv().await) }, async { Ok(input.recv().await) });
+        let next = match smol::future::or(async { Ok(incoming.await) }, async { Err(native_done.await) }).await {
+            Ok(next) => next,
+            Err(done) => { done?; native_task = None; continue; }
+        };
         let command = match next {
             Ok(command) => command.map_err(|_| io::ErrorKind::UnexpectedEof)??,
             Err(finished) => {
@@ -832,6 +882,24 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         };
         match command {
             None => return Ok(()),
+            Some(ClientMessage::StartDocument(document)) => {
+                if native_task.is_some() { return Err(protocol("another native document is active")); }
+                let transport = Rc::clone(&transport);
+                let socket = Rc::clone(socket);
+                native_task = Some(executor.spawn(async move {
+                    let (_, client) = document.endpoints();
+                    let (_trigger, deadline) = runtime::Deadline::controlled();
+                    let result = document.request.fetch(transport.relay, Arc::clone(&transport.counter), &transport.tls,
+                        deadline, &NetLog::disabled(), &Cdp::disabled()).await;
+                    let error = match result {
+                        Err(e) => e.net_error().unwrap_or(crate::cdp::ERR_FAILED),
+                        Ok(_) => ERR_NOT_IMPLEMENTED,
+                    };
+                    let payload = native_service::document_completion::failed(error);
+                    let mut sending = socket.sending.lock().await;
+                    socket.write_native_parcel(client, 0, &mut sending.node, &payload).await
+                }));
+            }
             Some(ClientMessage::Cancel { id }) if id <= last => {
                 if let Some(request) = active.get(&id) { let _ = request.cancel.try_send(()); }
             }

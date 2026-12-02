@@ -1384,7 +1384,17 @@ returning the request. Its caller owns parcel sequencing and router adoption.
 `DocumentGet::fetch` uses the same HTTP and TLS transport as the network worker's
 raw GET. The focused test observes the bound user agent and language at both an
 HTTP/1 origin and a TLS-verified HTTP/2 origin behind SOCKS.
-The running launcher still dispatches document loads over the assembly protocol.
+`NetworkRole::start_native_document` consumes a bootstrapped role and sends a
+single initial GET on its cloned factory. The child adopts both fresh endpoints,
+dispatches the GET through its configured SOCKS relay and reports network errors
+on the client route using OnComplete. Closing the dedicated role cancels a held
+load and reaps the child. Run the two execed checks with
+`cargo test --locked -p asm-headless-fetch --target x86_64-unknown-linux-musl --test network_role cloned_document_factory`
+in the adapted build environment. The managed Hydrogen method trace confirms the
+OnComplete ordinal and 240-byte payload size. Its shared completion block leaves
+the field values unobserved. Successful native response delivery is pending;
+this path currently returns ERR_NOT_IMPLEMENTED after a successful transfer.
+Ordinary launcher navigation still uses the assembly protocol.
 
 The captured start transfers nine endpoints. The loader and client start at
 outgoing sequence zero. The other seven resume at one. The services router

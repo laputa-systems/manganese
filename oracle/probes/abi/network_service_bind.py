@@ -83,6 +83,10 @@ def check_inline_response(frame: bytes, method_trace: Path) -> None:
     method_names(events, 'URLLoaderClient', 'OnReceiveResponse', network, browser, payload_size=length,
                  wire_identity=struct.unpack_from('<I4xI', message, 12))
 
+    completions = method_names(events, 'URLLoaderClient', 'OnComplete', network, browser, payload_size=240)
+    if {name for name, _ in completions} != {757711416}:
+        raise ValueError('unexpected document client completion ordinal')
+
     def target(at: int) -> int:
         offset = struct.unpack_from('<Q', message, at)[0]
         if not offset or offset % 8 or at + offset + 8 > length:

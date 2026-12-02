@@ -89,6 +89,39 @@ fn worker_runtime_reports_stack_overflow_before_aborting() {
 }
 
 #[test]
+fn cloned_document_factory_dispatches_before_release_and_shutdown_cancels_the_load() {
+    let (seen, request) = smol::channel::bounded(1);
+    let (release, held) = std::sync::mpsc::sync_channel(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let mut relay = spawn_relay(RelayMode::Stall { request_seen: seen, release: held, observed });
+    let worker = spawn(relay.address());
+    let document = smol::block_on(worker.start_native_document(-4, "http://forms.test/native-held")).unwrap();
+    assert!(wait_signal(request));
+    assert!(relay.observations().request.lock().unwrap().starts_with("GET /native-held HTTP/1.1\r\n"));
+    assert!(document.close().unwrap().success());
+    release.send(()).unwrap();
+    assert!(wait_signal(closed));
+    assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
+    relay.stop_and_join();
+}
+
+#[test]
+fn cloned_document_factory_reports_the_failed_tunnel_on_its_client() {
+    let mut relay = spawn_relay(RelayMode::RejectConnect);
+    let worker = spawn(relay.address());
+    let completion = smol::block_on(async {
+        let load = worker.start_native_document(-5, "https://native.https.test/rejected").await.unwrap();
+        smol::future::or(load.failure(), async {
+            smol::Timer::after(Duration::from_secs(5)).await;
+            Err(std::io::ErrorKind::TimedOut.into())
+        }).await
+    }).unwrap();
+    assert_eq!(completion, socks_egress::NetError::SocksConnectionFailed.code());
+    assert_eq!(*relay.observations().connect_target.lock().unwrap(), "native.https.test:443");
+    relay.stop_and_join();
+}
+
+#[test]
 fn an_execed_network_role_sends_http_and_verified_tls_through_socks() {
     let origin = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecure".to_vec(),
