@@ -885,9 +885,13 @@ the launcher retained it. The launcher also preserves the exec error channel.
 
 The network assembly's Cargo profiles carry `-Zon-broken-pipe=inherit`. The
 browser and worker explicitly ignore SIGPIPE at their process entry so writes
-to closed pipes return errors. This leaves the other signal dispositions and
-Rust's alternate-stack fault handling to their existing owners. The worker
-status test checks the SIGPIPE disposition while serving a request.
+to closed pipes return errors. Before exec, the launcher restores default
+dispositions for the twelve signals reset by Chromium's content startup.
+The new worker clears its inherited signal mask before installing its sandbox
+and starting the reactor. The signal-mask test launches a worker with SIGTERM
+ignored and blocked, waits for a successful HTTP response, then sends SIGTERM
+and verifies that the browser reaps a child terminated by that signal.
+[Pinned content startup](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/content/app/content_main.cc#89)
 
 The role applies Linux `PR_SET_NO_NEW_PRIVS`, installs its seccomp filter,
 and selects Smol's level-triggered stream reactor before accepting
@@ -1127,8 +1131,8 @@ The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
 adapted probe issued zero, installed both alternate stacks, identified the
 overflowing thread on stderr and terminated with `SIGABRT`. All 13
 network-role tests passed with the adapted library. Its request trace had
-four of 91 entries outside the census. The twelve ordinary network-role
-cases had the same four of 94. All four are SIGBUS and SIGSEGV disposition
+four of 102 entries outside the census. The twelve ordinary network-role
+cases had the same four of 105. All four are SIGBUS and SIGSEGV disposition
 queries and installations. Use the same exported variables with
 `make https-document-service` for the frozen comparison.
 

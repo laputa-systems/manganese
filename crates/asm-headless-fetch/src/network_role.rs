@@ -552,6 +552,13 @@ pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
 
 fn serve_with_bootstrap(relay: SocketAddr,
     initialize: impl FnOnce() -> io::Result<(services::Channel, BrowserTls)>) -> io::Result<()> {
+    // SAFETY: on Linux a zeroed sigset_t represents an empty set. The call
+    // reads that set and updates only the calling worker thread.
+    let result = unsafe {
+        let empty: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut())
+    };
+    if result != 0 { return Err(io::Error::from_raw_os_error(result)); }
     let sandbox = crate::network_sandbox::install()?;
     smol::initialize_caller_driven_stream_reactor(sandbox.new_epoll()?)?;
     let (channel, tls) = initialize()?;

@@ -155,6 +155,8 @@ impl Cancellation {
 }
 
 /// A network-role child and its parent endpoint.
+/// Launch restores the default dispositions for Chromium's content startup
+/// signals in the fork child before executing the requested image.
 #[derive(Debug)]
 pub struct NetworkProcess {
     channel: Channel,
@@ -192,7 +194,11 @@ impl NetworkProcess {
             command.pre_exec(|| {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = libc::SIG_DFL;
-                for signal in [libc::SIGBUS, libc::SIGSEGV] {
+                // Chromium content/app/content_main.cc resets these inherited dispositions.
+                for signal in [
+                    libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGILL, libc::SIGABRT, libc::SIGFPE,
+                    libc::SIGSEGV, libc::SIGALRM, libc::SIGTERM, libc::SIGCHLD, libc::SIGBUS, libc::SIGTRAP,
+                ] {
                     if libc::sigaction(signal, &raw const action, std::ptr::null_mut()) == -1 {
                         return Err(io::Error::last_os_error());
                     }
