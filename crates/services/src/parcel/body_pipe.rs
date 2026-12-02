@@ -44,10 +44,9 @@ impl BodyPipe {
             return Err(invalid());
         }
         let file = File::from(descriptor);
+        if !fcntl_get_seals(&file)?.contains(SealFlags::SHRINK | SealFlags::GROW) { return Err(invalid()); }
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() != capacity as u64 || !fcntl_get_seals(&file)?.contains(SealFlags::SHRINK | SealFlags::GROW) {
-            return Err(invalid());
-        }
+        if !metadata.is_file() || metadata.len() != capacity as u64 { return Err(invalid()); }
         // SAFETY: the descriptor has a sealed fixed extent. The new shared mapping is not shared as a Rust slice.
         let address = unsafe { mmap(std::ptr::null_mut(), capacity, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &file, 0)? };
         Ok(Self { mapping: NonNull::new(address.cast()).expect("Linux selected a nonzero mapping address"), capacity, offset, available })
@@ -70,8 +69,9 @@ impl BodyPipe {
         let first = count.min(self.capacity - self.offset);
         for (start, slice) in [(self.offset, 0..first), (0, first..count)] {
             for (index, byte) in output[slice].iter_mut().enumerate() {
-                // SAFETY: each byte lies within the live mapping. Atomic loads avoid shared byte references.
-                *byte = unsafe { AtomicU8::from_ptr(self.mapping.as_ptr().add(start + index)) }.load(Ordering::Relaxed);
+                let address = self.mapping.as_ptr().wrapping_add(start + index);
+                // SAFETY: the sealed extent contains this aligned, initialized byte in a live read/write mapping.
+                *byte = unsafe { AtomicU8::from_ptr(address) }.load(Ordering::Relaxed);
             }
         }
         self.available -= count;
