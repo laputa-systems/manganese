@@ -1377,6 +1377,13 @@ include the effective port. Cookie sites use the registrable domain and scheme's
 default port. The encoder omits optional observers and the header-client option.
 Its musl test compares the navigation and isolation bytes against the recorded
 Hydrogen request and reconstructs the exact GET received by the origin.
+On receipt, `DocumentLoaderStart::decode` accepts the candidate's initial GET
+and the loader and client descriptors from a decoded parcel table. It checks
+the navigation and first-party isolation against the bound context before
+returning the request. Its caller owns parcel sequencing and router adoption.
+`DocumentGet::fetch` uses the same HTTP and TLS transport as the network worker's
+raw GET. The focused test observes the bound user agent and language at both an
+HTTP/1 origin and a TLS-verified HTTP/2 origin behind SOCKS.
 The running launcher still dispatches document loads over the assembly protocol.
 
 The captured start transfers nine endpoints. The loader and client start at

@@ -4,6 +4,8 @@ mod mojo;
 mod native_service;
 pub use native_service::context::NetworkContextHeaders;
 #[doc(inline)]
+pub use native_service::document_loader::{DocumentGet, DocumentLoaderStart};
+#[doc(inline)]
 pub use native_service::document_request::document_get_http_fields;
 #[doc(inline)]
 pub use native_service::document_response::DocumentResponseMetadata;
@@ -1058,18 +1060,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         (RequestParameters::Document { fields, .. }, false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, fields.into_info(url, headers)?, None, None,
             &log, &cdp, crate::content_decoding::BodyMode::Document, None).await,
         (RequestParameters::Document { .. }, false) => Err(FetchError::InvalidTarget),
-        (RequestParameters::Raw, https) => {
-            if https && !crate::https::canonical_https_target(url) || !https && !crate::canonical_http_target(url) {
-                return Err(FetchError::InvalidTarget);
-            }
-            let (agent, language) = NetworkContextHeaders::values(headers);
-            let info = crate::navigation_info_with_defaults(url, agent.as_bytes(), language.as_bytes());
-            if https {
-                crate::https::https_context_navigation(relay, counter, url, tls, deadline, &info, &log, &cdp).await.outcome
-            } else {
-                crate::http_request_through(relay, counter, url, info, None, Some(deadline), &log, &cdp, crate::content_decoding::BodyMode::Raw, None).await
-            }
-        }
+        (RequestParameters::Raw, _) => DocumentGet::new(url, headers)?.fetch(relay, counter, tls, deadline, &log, &cdp).await,
         (RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. }, _) => unreachable!("resource requests use their policy gate"),
     };
     if response.is_err() { truncated.replace(cdp.take_truncated_body()); }
