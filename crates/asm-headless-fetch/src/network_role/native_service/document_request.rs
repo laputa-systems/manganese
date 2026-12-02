@@ -34,7 +34,7 @@ impl<'a> RequestObjects<'a> {
         let mut objects = self.at(field)?;
         let map = objects.structure(field, 16)?;
         let (entries, count) = objects.array(map + 8, 8)?;
-        let mut fields = Vec::new();
+        let mut fields = http1::request_headers::HttpRequestHeaders::default();
         for i in 0..count {
             let pair = objects.structure(entries + i * 8, 24)?;
             let (name, length) = objects.array(pair + 8, 1)?;
@@ -42,11 +42,10 @@ impl<'a> RequestObjects<'a> {
             let wrapper = objects.structure(pair + 16, 16)?;
             let (value, length) = objects.array(wrapper + 8, 1)?;
             let value = &self.payload[value..value + length];
-            if !http1::http_util::is_valid_header_name(name) || !http1::http_util::is_valid_header_value(value) { return Err(invalid()); }
-            fields.push((name.to_vec(), value.to_vec()));
+            fields.set(name, value).map_err(|_| invalid())?;
         }
         self.end = objects.next;
-        Ok(fields)
+        Ok(fields.into_fields())
     }
 }
 
@@ -75,14 +74,50 @@ pub fn document_get_http_fields(payload: &[u8], context: &NetworkContextHeaders)
     if !objects.url(request + 64)?.is_empty() { return Err(protocol("unsupported document referrer")); }
     let headers = objects.headers(request + 72)?;
     if !objects.headers(request + 80)?.is_empty() { return Err(protocol("unsupported CORS-exempt request headers")); }
+    let trusted = request + 208;
+    let mut activation = crate::UserActivation::Inactive;
+    if wide(payload, trusted) != 0 {
+        let mut objects = objects.at(trusted)?;
+        let params = objects.structure(trusted, 104)?;
+        if payload[params + 16] & 2 != 0 { activation = crate::UserActivation::Active; }
+    }
     Ok(crate::navigation_info_from_headers(RequestUrl::parse(&url).map_err(|_| invalid())?,
-        context.user_agent.as_bytes(), context.accept_language.as_bytes(), headers))
+        context.user_agent.as_bytes(), context.accept_language.as_bytes(), activation, headers))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use services::parcel::{HEADER_BYTES, RouterTable};
+
+    #[test]
+    fn native_document_user_header_depends_on_trusted_activation() {
+        let frame = include_bytes!("../../../../services/tests/data/hydrogen-document-start.bin");
+        let (parcel, _) = RouterTable::from_header(frame[..HEADER_BYTES].try_into().unwrap()).unwrap();
+        let mut bytes = frame[HEADER_BYTES..HEADER_BYTES + parcel.payload_len].to_vec();
+        let trusted_field = 104 + 208;
+        let trusted = trusted_field + wide(&bytes, trusted_field) as usize;
+        let name = bytes.windows(16).position(|s| s == b"sec-ch-ua-mobile").unwrap();
+        bytes[name - 8..name - 4].copy_from_slice(&22u32.to_le_bytes());
+        bytes[name - 4..name].copy_from_slice(&14u32.to_le_bytes());
+        bytes[name..name + 16].copy_from_slice(b"sEc-FeTcH-uSeR\0\0");
+        for active in [true, false] {
+            bytes[trusted + 16] = u8::from(active) << 1;
+            let info = document_get_http_fields(&bytes, &NetworkContextHeaders::default()).unwrap();
+            let wire = http1::request::build(&info).unwrap().head;
+            let fields: Vec<_> = wire.split(|&c| c == b'\n').filter(|line|
+                line.get(..15).is_some_and(|name| name.eq_ignore_ascii_case(b"Sec-Fetch-User:"))).collect();
+            if active {
+                assert_eq!(fields.len(), 1);
+                assert!(fields[0].ends_with(b": ?1\r"));
+            } else {
+                assert!(fields.is_empty());
+            }
+        }
+        bytes[trusted_field..trusted_field + 8].fill(0);
+        let info = document_get_http_fields(&bytes, &NetworkContextHeaders::default()).unwrap();
+        assert!(!info.caller_headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"Sec-Fetch-User")));
+    }
 
     #[test]
     fn native_document_get_builds_the_frozen_origin_request_byte_for_byte() {

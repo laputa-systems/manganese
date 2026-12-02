@@ -1268,7 +1268,10 @@ retry. The Digest probe also saves the complete initial origin request as
 the captured Mojo payload and sends its GET through the candidate HTTP/1
 transport. The receiving peer compares every byte with the origin capture.
 A second request changes one client hint byte and checks that it survives
-transport. Native factory dispatch and client callbacks remain open.
+transport. The Digest probe checks the trusted user activation against
+`Sec-Fetch-User` on both origin connections. A candidate regression clears
+activation and supplies a conflicting mixed-case header, then verifies that
+the HTTP request omits it. Native factory dispatch and client callbacks remain open.
 The six supplied fields in the Digest case include the client hints,
 Upgrade-Insecure-Requests, User-Agent and Accept. On
 the browser-to-child channel, the request arrives on a receiver transferred

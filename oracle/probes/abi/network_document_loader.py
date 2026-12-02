@@ -187,7 +187,7 @@ def document_client_frames(trace: Path, client: int) -> tuple[bytes, bytes]:
     return head, end
 
 
-def document_request_headers(frame: bytes) -> list[tuple[bytes, bytes]]:
+def document_request_headers(frame: bytes) -> tuple[list[tuple[bytes, bytes]], bool]:
     data, = struct.unpack_from('<I', frame, 88)
     length, = struct.unpack_from('<I', frame, data + 20)
     payload = frame[data + 24:data + 24 + length]
@@ -230,7 +230,9 @@ def document_request_headers(frame: bytes) -> list[tuple[bytes, bytes]]:
             fields.append((key.lower(), octets(value + 8)))
     if not fields:
         raise ValueError('expected browser headers on the managed document request')
-    return fields
+    trusted = request + 208
+    activated = bool(struct.unpack_from('<Q', payload, trusted)[0] and payload[structure(trusted, 104) + 16] & 2)
+    return fields, activated
 
 
 def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> bytes:
@@ -238,7 +240,7 @@ def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> byte
     params = 72 + struct.unpack_from('<Q', context, 72)[0]
     if struct.unpack_from('<II', context, params) != (264, 0):
         raise ValueError('unexpected NetworkContextParams layout')
-    expected = document_request_headers(route.start_frame)
+    expected, activated = document_request_headers(route.start_frame)
     for name, field in [(b'user-agent', 8), (b'accept-language', 16)]:
         pointer = params + field
         string = pointer + struct.unpack_from('<Q', context, pointer)[0]
@@ -271,6 +273,8 @@ def check_document_headers(route: DocumentRoute, trace: Path, path: str) -> byte
             continue
         end = stream.index(b'\r\n\r\n', start)
         fields = [bytes(line).split(b': ', 1) for line in stream[start:end].split(b'\r\n')[1:]]
+        if [v for k, v in fields if k.lower() == b'sec-fetch-user'] != ([b'?1'] if activated else []):
+            raise ValueError('origin Sec-Fetch-User differs from the native trusted activation')
         for name, value in expected:
             if [v for k, v in fields if k.lower() == name] != [value]:
                 raise ValueError(f'origin request differs from the native request or context for {name!r}')

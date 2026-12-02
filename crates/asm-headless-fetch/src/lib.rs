@@ -229,10 +229,14 @@ fn navigation_info_with_defaults(url: &str, user_agent: &[u8], language: &[u8]) 
         (b"User-Agent", user_agent),
         (b"Accept", NAVIGATION_ACCEPT),
     ]);
-    navigation_info_from_headers(url, user_agent, language, headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect())
+    navigation_info_from_headers(url, user_agent, language, UserActivation::Active, headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect())
 }
 
-fn navigation_info_from_headers(url: RequestUrl, user_agent: &[u8], language: &[u8], mut headers: Vec<(Vec<u8>, Vec<u8>)>) -> RequestInfo {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserActivation { Active, Inactive }
+
+fn navigation_info_from_headers(url: RequestUrl, user_agent: &[u8], language: &[u8], activation: UserActivation,
+    mut headers: Vec<(Vec<u8>, Vec<u8>)>) -> RequestInfo {
     const FETCH_METADATA: &[(&[u8], &[u8])] = &[
         (b"Sec-Fetch-Site", b"none"),
         (b"Sec-Fetch-Mode", b"navigate"),
@@ -240,7 +244,15 @@ fn navigation_info_from_headers(url: RequestUrl, user_agent: &[u8], language: &[
         (b"Sec-Fetch-Dest", b"document"),
     ];
     if url.is_cryptographic() || url.is_localhost() {
-        headers.extend(FETCH_METADATA.iter().map(|(name, value)| (name.to_vec(), value.to_vec())));
+        for &(name, value) in FETCH_METADATA {
+            if name == b"Sec-Fetch-User" && activation == UserActivation::Inactive {
+                headers.retain(|(key, _)| !key.eq_ignore_ascii_case(name));
+            } else if let Some((_, prior)) = headers.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(name)) {
+                if name != b"Sec-Fetch-Mode" { *prior = value.to_vec(); }
+            } else {
+                headers.push((name.to_vec(), value.to_vec()));
+            }
+        }
     }
     RequestInfo {
         url,

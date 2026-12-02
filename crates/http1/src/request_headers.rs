@@ -54,6 +54,9 @@ impl HttpRequestHeaders {
         }
     }
 
+    /// Returns the validated fields in wire order, preserving their original name casing.
+    pub fn into_fields(self) -> Vec<(Vec<u8>, Vec<u8>)> { self.headers }
+
     pub fn to_wire(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for (key, value) in &self.headers {
