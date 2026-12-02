@@ -370,10 +370,10 @@ impl NetworkRole {
 
     /// Starts the supplied network role with a DER trust anchor on its private channel.
     ///
-    /// The child receives the anchor through [`serve_with_inherited_trust_anchor`].
+    /// The child sends its network greeting and receives the anchor through [`serve_with_inherited_trust_anchor`].
     ///
     /// # Errors
-    /// Returns an I/O error if the shared bootstrap, socket, or child cannot be created.
+    /// Returns an I/O error if setup fails or the expected greeting does not arrive within five seconds of spawn.
     pub fn spawn_with_trust_anchor(command: Command, der: &[u8]) -> io::Result<Self> {
         Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, der)?)
     }

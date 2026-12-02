@@ -11,6 +11,7 @@ use rustix::net::{RecvFlags, recv};
 
 mod bootstrap;
 mod exec_fds;
+mod network_greeting;
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -61,7 +62,7 @@ impl Channel {
         Ok(Self(UnixStream::from(fd)))
     }
 
-    /// Attach to the inherited socket and consume its queued launch payload.
+    /// Attach to the inherited socket, send the network greeting, and consume its queued launch payload.
     ///
     /// # Errors
     ///
@@ -69,6 +70,7 @@ impl Channel {
     /// malformed, or the read-only descriptor cannot provide a bounded snapshot.
     pub fn attach_stdin_with_bootstrap() -> io::Result<(Self, Vec<u8>)> {
         let channel = Self::attach_stdin()?;
+        network_greeting::send(&channel.0)?;
         let bytes = bootstrap::receive(&channel.0)?;
         Ok((channel, bytes))
     }
@@ -173,7 +175,8 @@ impl NetworkProcess {
 
     /// Queue a payload in shared memory and start the role with its socket on stdin.
     ///
-    /// The child must consume the bootstrap before reading ordinary frames.
+    /// Wait up to five seconds for the child’s ipcz network greeting. The child
+    /// consumes the bootstrap before reading ordinary frames.
     ///
     /// # Errors
     ///
@@ -182,7 +185,9 @@ impl NetworkProcess {
     pub fn spawn_with_bootstrap(command: Command, payload: &[u8]) -> io::Result<Self> {
         let (parent, child_socket) = UnixStream::pair()?;
         bootstrap::queue(&parent, payload)?;
-        Self::spawn_on_channel(command, parent, child_socket)
+        let worker = Self::spawn_on_channel(command, parent, child_socket)?;
+        network_greeting::receive(&worker.channel.0, std::time::Duration::from_secs(5))?;
+        Ok(worker)
     }
 
     fn spawn_on_channel(mut command: Command, parent: UnixStream, child_socket: UnixStream) -> io::Result<Self> {

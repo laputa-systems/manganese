@@ -100,3 +100,8 @@ fn peer_close_is_observable() {
     drop(right);
     assert_eq!(channel.receive().unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn bootstrapped_launch_requires_the_network_greeting() {
+    assert!(NetworkProcess::spawn_with_bootstrap(worker("exit"), b"anchor").is_err());
+}

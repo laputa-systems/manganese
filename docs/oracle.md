@@ -1116,11 +1116,19 @@ header. The frozen definitions specify how the peers handle different initial
 portal counts. [Channel framing](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/core/channel.h#153)
 and [ipcz greetings](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/third_party/ipcz/src/ipcz/node_messages_generator.h#12).
 
-The candidate trace shows its child receiving a one-byte marker and one
-read-only trust-anchor descriptor, then reading DER bytes with `pread64`.
-The frozen shared buffer carries node-link state. The candidate still needs
-the greeting exchange, shared node-link memory and portal ownership before
-the two bootstrap protocols can be qualified together.
+The candidate child sends the 80-byte non-broker greeting on the inherited
+socket when attaching with a trust-anchor bootstrap. The browser consumes it
+before returning a bootstrapped process handle. It accepts the captured
+network profile, rejects attached handles and bounds the entire read to five
+seconds. A startup failure drops the process guard and reaps the child.
+The services test compares the output with the captured reply after replacing
+only the monotonic timestamp and verifies that the next frame remains queued.
+
+In the other direction, the candidate sends a one-byte marker and a read-only
+trust-anchor descriptor. The frozen invitation's writable buffer carries
+node-link state. Broker invitation handling, shared node-link memory, and
+routing over the initial portals remain open. Subsequent candidate requests
+still use the existing service framing.
 
 #### Network-role ABI diagnostic
 
