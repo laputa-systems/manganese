@@ -7,7 +7,7 @@ use graviola::aead::AesGcm;
 use graviola::hazmat::AesCbc;
 use graviola::hashing::{Hash, Sha256, Sha384, Sha512};
 use graviola::hashing::hmac::Hmac;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 mod jwk;
 pub use jwk::JsonWebKey;
@@ -401,4 +401,68 @@ impl HkdfKey {
         expander.expand_slice(&[info], &mut output).map_err(|_| Error::Operation)?;
         Ok(output)
     }
+}
+
+/// Hash choices for PBKDF2. SHA-1 is recognized but unavailable in the provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pbkdf2Hash { Sha1, Sha256, Sha384, Sha512 }
+
+/// A nonextractable raw PBKDF2 key with restricted usages.
+pub struct Pbkdf2Key(KeyMaterial);
+
+impl std::fmt::Debug for Pbkdf2Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Pbkdf2Key([REDACTED])") }
+}
+
+impl Pbkdf2Key {
+    /// Imports password bytes. PBKDF2 keys must be nonextractable.
+    pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let usages = ordered_usages(usages, &[KeyUsage::DeriveKey, KeyUsage::DeriveBits])?;
+        if extractable == Extractability::Extractable { return Err(Error::Syntax); }
+        Ok(Self(KeyMaterial::new(bytes, Extractability::NonExtractable, &usages)?))
+    }
+
+    /// Derives a byte-aligned number of bits. An omitted length returns `Operation`.
+    pub fn derive_bits(&self, hash: Pbkdf2Hash, salt: &[u8], iterations: u32, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
+        self.0.require(KeyUsage::DeriveBits)?;
+        let length = length_bits.ok_or(Error::Operation)?;
+        if !length.is_multiple_of(8) || iterations == 0 { return Err(Error::Operation); }
+        match hash {
+            Pbkdf2Hash::Sha1 => Err(Error::Unsupported),
+            Pbkdf2Hash::Sha256 => pbkdf2::<Sha256>(&self.0.bytes, salt, iterations, length / 8),
+            Pbkdf2Hash::Sha384 => pbkdf2::<Sha384>(&self.0.bytes, salt, iterations, length / 8),
+            Pbkdf2Hash::Sha512 => pbkdf2::<Sha512>(&self.0.bytes, salt, iterations, length / 8),
+        }
+    }
+}
+
+fn pbkdf2<H: Hash + Clone>(password: &[u8], salt: &[u8], iterations: u32, length: usize) -> Result<Vec<u8>, Error> {
+    let digest_length = H::zeroed_output().as_ref().len();
+    let blocks = length.div_ceil(digest_length);
+    if blocks > u32::MAX as usize { return Err(Error::Operation); }
+    let mut result = Zeroizing::new(Vec::new());
+    result.try_reserve_exact(length).map_err(|_| Error::Operation)?;
+    let mac = Hmac::<H>::new(password);
+    let mut previous = Zeroizing::new(vec![0; digest_length]);
+    let mut block = Zeroizing::new(vec![0; digest_length]);
+    for index in 1..=blocks {
+        let mut first = mac.clone();
+        first.update(salt);
+        first.update((index as u32).to_be_bytes());
+        let mut output = first.finish();
+        previous.copy_from_slice(output.as_ref());
+        output.as_mut().zeroize();
+        block.copy_from_slice(&previous);
+        for _ in 1..iterations {
+            let mut next = mac.clone();
+            next.update(&previous);
+            let mut output = next.finish();
+            previous.copy_from_slice(output.as_ref());
+            output.as_mut().zeroize();
+            for (byte, value) in block.iter_mut().zip(previous.iter()) { *byte ^= value; }
+        }
+        let take = (length - result.len()).min(digest_length);
+        result.extend_from_slice(&block[..take]);
+    }
+    Ok(result.to_vec())
 }
