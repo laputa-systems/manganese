@@ -1,8 +1,12 @@
 use std::io::{self, Read, Write};
+use std::mem::size_of;
 use std::net::Shutdown;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitStatus, Stdio};
+
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::net::{RecvFlags, recv};
 
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
@@ -40,11 +44,17 @@ impl Channel {
     }
 
     /// Attach to the socket supplied as standard input by the parent.
+    ///
+    /// The startup probe preserves the inherited status flags and queued bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if standard input cannot be duplicated or fails
+    /// peer validation.
     pub fn attach_stdin() -> io::Result<Self> {
         let fd = io::stdin().as_fd().try_clone_to_owned()?;
-        let stream = UnixStream::from(fd);
-        stream.peer_addr()?;
-        Ok(Self(stream))
+        validate_peer(fd.as_fd())?;
+        Ok(Self(UnixStream::from(fd)))
     }
 
     /// Write a frame. A partial I/O failure leaves the channel unusable.
@@ -75,6 +85,45 @@ impl Channel {
     /// Create a handle that can interrupt I/O on this channel.
     pub fn cancellation(&self) -> io::Result<Cancellation> {
         Ok(Cancellation(self.0.try_clone()?))
+    }
+}
+
+fn validate_peer(fd: BorrowedFd<'_>) -> io::Result<()> {
+    let mut peer = libc::ucred { pid: 0, uid: libc::uid_t::MAX, gid: libc::gid_t::MAX };
+    let size = size_of::<libc::ucred>() as libc::socklen_t;
+    let mut written = size;
+    // SAFETY: SO_PEERCRED writes at most the length supplied by `written` to
+    // the live, initialized ucred object. The fd remains borrowed throughout.
+    let result = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut peer).cast(),
+            &raw mut written,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    if written != size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid IPC peer credential length"));
+    }
+    if peer.uid == libc::uid_t::MAX || peer.gid == libc::gid_t::MAX {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+
+    // A listening Unix socket also returns credentials. Peek without consuming
+    // a frame or waiting for a peer write, then restore the inherited flags.
+    let flags = fcntl_getfl(fd)?;
+    if !flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    }
+    let probed = recv(fd, &mut [0u8; 1][..], RecvFlags::PEEK);
+    let restored = if flags.contains(OFlags::NONBLOCK) { Ok(()) } else { fcntl_setfl(fd, flags) };
+    match probed {
+        Ok(_) | Err(rustix::io::Errno::AGAIN) => restored.map_err(Into::into),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -175,5 +224,26 @@ impl Drop for ProcessGuard {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_probe_preserves_queued_bytes_and_socket_flags() -> io::Result<()> {
+        for nonblocking in [false, true] {
+            let (mut receiver, mut sender) = UnixStream::pair()?;
+            receiver.set_nonblocking(nonblocking)?;
+            sender.write_all(b"queued")?;
+            let original_flags = fcntl_getfl(&receiver)?;
+            validate_peer(receiver.as_fd())?;
+            assert_eq!(fcntl_getfl(&receiver)?, original_flags);
+            let mut bytes = [0; 6];
+            receiver.read_exact(&mut bytes)?;
+            assert_eq!(&bytes, b"queued");
+        }
+        Ok(())
     }
 }

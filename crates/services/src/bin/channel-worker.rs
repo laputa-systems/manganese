@@ -13,6 +13,9 @@ fn main() {
             channel.send(&response).unwrap();
         }
         "exit" => std::process::exit(7),
+        "probe" => {
+            if Channel::attach_stdin().is_err() { std::process::exit(9); }
+        }
         "oversize" | "truncated" => {
             let mut socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
             if std::env::args().nth(1).unwrap() == "oversize" {

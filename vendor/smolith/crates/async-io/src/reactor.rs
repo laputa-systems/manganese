@@ -485,17 +485,19 @@ pub(crate) struct Source {
 #[derive(Debug, Default)]
 struct SourceState {
     directions: [Direction; 2],
+    #[cfg(target_os = "linux")]
+    connect_in_progress: bool,
     #[cfg(all(target_os = "linux", not(polling_test_poll_backend)))]
     stream_interest: Option<StreamInterest>,
 }
 
 impl SourceState {
     fn event(&self, key: usize) -> Event {
-        Event::new(
-            key,
-            !self.directions[READ].is_empty(),
-            !self.directions[WRITE].is_empty(),
-        )
+        let writable = !self.directions[WRITE].is_empty();
+        let readable = !self.directions[READ].is_empty();
+        #[cfg(target_os = "linux")]
+        let readable = readable || (writable && self.connect_in_progress);
+        Event::new(key, readable, writable)
     }
 }
 
@@ -537,6 +539,16 @@ impl Direction {
 }
 
 impl Source {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn wait_for_connect(
+        stream: crate::Async<std::net::TcpStream>,
+    ) -> io::Result<crate::Async<std::net::TcpStream>> {
+        stream.source.state.lock().unwrap().connect_in_progress = true;
+        stream.writable().await?;
+        stream.source.state.lock().unwrap().connect_in_progress = false;
+        Ok(stream)
+    }
+
     fn update_interest(
         &self,
         reactor: &Reactor,

@@ -83,6 +83,15 @@ fn tcp_connect_with_prepared_socket() -> io::Result<()> {
         ).await?;
         let (_, peer) = listener.accept()?;
         assert_eq!(peer, stream.get_ref().local_addr()?);
+
+        let refusing = net::socket(AddressFamily::INET, SocketType::STREAM, Some(ipproto::TCP))?;
+        net::bind(&refusing, &std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let refusing = TcpListener::from(refusing);
+        let error = Async::connect_nonblocking_socket(
+            socket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?,
+            refusing.local_addr()?,
+        ).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
         Ok(())
     })
 }

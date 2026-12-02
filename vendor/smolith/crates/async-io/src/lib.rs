@@ -1496,7 +1496,8 @@ impl Async<TcpStream> {
             SocketAddr::V6(addr) => addr.as_any(),
         };
         start_connect(&socket, &address)?;
-        Self::finish_connect(socket).await
+        let stream = Source::wait_for_connect(Async::new_nonblocking(socket)?).await?;
+        Self::check_connection(stream)
     }
 
     async fn finish_connect(socket: TcpStream) -> io::Result<Self> {
@@ -1504,8 +1505,10 @@ impl Async<TcpStream> {
 
         // The stream becomes writable when connected.
         stream.writable().await?;
+        Self::check_connection(stream)
+    }
 
-        // Check if there was an error while connecting.
+    fn check_connection(stream: Self) -> io::Result<Self> {
         match stream.get_ref().take_error()? {
             None => Ok(stream),
             Some(err) => Err(err),

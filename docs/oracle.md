@@ -900,6 +900,13 @@ The frozen ABI census includes both operations. The integration test requires
 one additional filter in the child and checks that the parent keeps its
 original filter count.
 
+The child checks the inherited endpoint with `SO_PEERCRED` and a
+nonblocking `MSG_PEEK` before turning it over to Smol. A listener can return
+credentials, so the peek also checks for a connected endpoint. The check
+preserves queued bytes and restores the inherited status flags. The
+`services` tests reject a TCP peer, Unix listener, unconnected Unix
+socket, and non-socket input. [Linux Unix socket credentials](https://man7.org/linux/man-pages/man7/unix.7.html)
+
 The sandboxed worker creates the IPv4 relay socket with `SOCK_STREAM` and
 `IPPROTO_TCP`, sets close-on-exec and nonblocking with `fcntl`, and hands
 the socket to Smol for connect readiness and socket-error handling. The
@@ -1039,16 +1046,20 @@ from timerfd creation or arming. The IPC and SOCKS byte streams use
 `read(2)` through the Smol readiness registration. This removed the
 `recvfrom` entry with flags zero and null address arguments. The
 stream reactor registers read and write interest as each waiter arrives.
-The same trace matched epoll creation and registration and the IPv4
-relay socket setup. Of 93 observed network-role ABI entries, 12 remain
-outside the census, including runtime signal setup and the IPC peer probe.
+The same trace matched epoll creation and registration, IPv4 relay socket
+setup, and inherited peer validation. Of 94 observed network-role ABI
+entries, 11 remain outside the census. They concern thread synchronization,
+stack mappings, and runtime signal setup.
 To trace all ten network-role tests, replace the `--exact` argument and its
-test name with `--test-threads=1`. That run reported 13 of 96 entries outside
-the census. The new refusal test exposes an `epoll_pwait` result with
-`EPOLLERR|EPOLLHUP|EPOLLOUT`. The diagnostic clock uses Rustix's
-`use-libc-auxv` option to read the image's existing auxiliary vector.
-The ten-test trace shows the request timestamps were collected with
-no `PR_GET_AUXV` or `CLOCK_MONOTONIC` syscall.
+test name with `--test-threads=1`. That run reported 11 of 97 entries outside
+the census. For a focused trace of refused connects, select
+`the_network_role_reports_relay_refusal_without_contacting_the_origin`.
+Smol arms both directions for the connect waiter, then reads `SO_ERROR`.
+Five runs matched the censused `epoll_pwait` results and reported the
+expected relay error. The diagnostic clock uses Rustix's `use-libc-auxv`
+option to read the image's existing auxiliary vector. The ten-test trace
+shows the request timestamps were collected with no `PR_GET_AUXV` or
+`CLOCK_MONOTONIC` syscall.
 
 ### Network diagnostics
 

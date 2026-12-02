@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::process::{Command, Stdio};
 use services::{Channel, NetworkProcess, MAX_FRAME_SIZE};
 
@@ -19,6 +20,36 @@ fn exchanges_frames_with_an_execed_worker() {
     assert_ne!(process.id(), std::process::id());
     assert_eq!(payload, "request");
     assert!(process.finish().unwrap().success());
+}
+
+#[test]
+fn rejects_non_peer_stdin_descriptors() {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixListener};
+
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let connected_tcp = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
+    let (tcp_peer, _) = tcp.accept().unwrap();
+    let name = format!("manganese-channel-{}", std::process::id());
+    let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(name).unwrap()).unwrap();
+    let unconnected = rustix::net::socket(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        None,
+    ).unwrap();
+
+    for (case, descriptor) in [
+        ("TCP peer", OwnedFd::from(connected_tcp)),
+        ("Unix listener", OwnedFd::from(listener)),
+        ("unconnected Unix socket", unconnected),
+    ] {
+        let status = worker("probe").stdin(Stdio::from(descriptor)).status().unwrap();
+        assert_eq!(status.code(), Some(9), "{case}");
+    }
+    let status = worker("probe").stdin(Stdio::null()).status().unwrap();
+    assert_eq!(status.code(), Some(9), "non-socket");
+    drop(tcp_peer);
 }
 
 #[test]
