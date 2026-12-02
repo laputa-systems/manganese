@@ -110,6 +110,10 @@ impl Connection {
         }
     }
 
+    pub(crate) fn has_overflowed(&self) -> bool {
+        matches!(&self.phase, Phase::WebSocket(websocket) if websocket.sink.as_ref().is_some_and(|sink| sink.has_overflowed()))
+    }
+
     /// Writes every event queued for this connection, in publication order. A connection that fell
     /// further behind than `MAX_PENDING_EVENTS` is closed instead, because it is not reading them.
     pub fn deliver(&mut self) -> Outcome {

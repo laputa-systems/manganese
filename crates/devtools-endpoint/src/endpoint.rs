@@ -26,6 +26,7 @@ pub use crate::lifecycle::timestamp as monotonic_timestamp;
 
 const READ_LIMIT: usize = 256 * 1024;
 const NAVIGATION_CAPACITY: usize = 32;
+const CONNECTION_CAPACITY: usize = 128;
 
 /// Attachment handling for the appliance's default browser context.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -352,7 +353,13 @@ enum Arrival {
     Wake,
 }
 
-async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown: Option<Sender<()>>) {
+struct ConnectionAdmission(Arc<AtomicUsize>);
+
+impl Drop for ConnectionAdmission {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
+}
+
+async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown: Option<Sender<()>>, _admission: ConnectionAdmission) {
     let mut connection = Connection::new();
     if shutdown.is_some() { connection.browser_close = BrowserClose::Available; }
     let mut buffer = vec![0u8; 1024];
@@ -380,28 +387,47 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
             Arrival::Read(Ok(read)) => connection.receive(&handler, &buffer[..read]),
             Arrival::Wake => connection.deliver(),
         };
-        let write_failed = !outcome.send.is_empty() && stream.write_all(&outcome.send).await.is_err();
+        let mut written = 0;
+        while written < outcome.send.len() {
+            let arrival = match connection.wake() {
+                None => Arrival::Read(stream.write(&outcome.send[written..]).await),
+                Some(wake) => smol::future::or(
+                    async { Arrival::Read(stream.write(&outcome.send[written..]).await) },
+                    async { let _ = wake.recv().await; Arrival::Wake },
+                ).await,
+            };
+            match arrival {
+                Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => return,
+                Arrival::Read(Ok(count)) => written += count,
+                Arrival::Wake if connection.has_overflowed() => return,
+                Arrival::Wake => {}
+            }
+        }
         if connection.browser_close == BrowserClose::Requested && let Some(stop) = &shutdown {
             stop.close();
             return;
         }
-        if write_failed || outcome.close {
+        if outcome.close {
             return;
         }
     }
 }
 
 async fn accept_loop(listener: TcpListener, handler: Arc<Handler>, executor: Weak<Executor<'static>>, shutdown: Option<Sender<()>>) {
+    let admitted = Arc::new(AtomicUsize::new(0));
     while let Ok((stream, _)) = listener.accept().await {
+        if admitted.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| (count < CONNECTION_CAPACITY).then_some(count + 1)).is_err() { continue; }
+        let admission = ConnectionAdmission(Arc::clone(&admitted));
         let Some(executor) = executor.upgrade() else {
             return;
         };
-        executor.spawn(serve_connection(stream, Arc::clone(&handler), shutdown.clone())).detach();
+        executor.spawn(serve_connection(stream, Arc::clone(&handler), shutdown.clone(), admission)).detach();
     }
 }
 
 impl Endpoint {
-    /// Binds `address` and starts answering from `registry`.
+    /// Binds a loopback `address` and starts answering from `registry`.
+    /// Returns `InvalidInput` for a non-loopback address.
     pub fn start(address: SocketAddr, config: Config, registry: Registry) -> io::Result<Self> {
         Self::start_inner(address, config, registry, None, BrowserClose::Disabled).map(|(endpoint, _)| endpoint)
     }
@@ -425,6 +451,7 @@ impl Endpoint {
     }
 
     fn start_inner(address: SocketAddr, config: Config, registry: Registry, navigation: Option<NavigationSender>, lifecycle: BrowserClose) -> io::Result<(Self, Receiver<()>)> {
+        if !address.ip().is_loopback() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "DevTools address must be loopback")); }
         let std_listener = StdTcpListener::bind(address)?;
         std_listener.set_nonblocking(true)?;
         let address = std_listener.local_addr()?;

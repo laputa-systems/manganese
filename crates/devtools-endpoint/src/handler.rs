@@ -229,7 +229,9 @@ impl Handler {
             queue: Arc::new(SessionQueue { overflowed: AtomicBool::new(false), pending: Mutex::new(VecDeque::new()), wake }),
             attachments: Mutex::new(HashMap::new()),
         });
-        self.sessions.lock().expect("no code panics while holding the session registry").push((session, Arc::downgrade(&sink)));
+        let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
+        sessions.retain(|(_, sink)| sink.strong_count() > 0);
+        sessions.push((session, Arc::downgrade(&sink)));
         (sink, waking)
     }
 

@@ -164,7 +164,8 @@ fn masked_text(payload: &[u8]) -> Vec<u8> {
     let key = [1u8, 2, 3, 4];
     let mut frame = vec![0x81];
     if payload.len() < 126 { frame.push(0x80 | payload.len() as u8); }
-    else { frame.push(0x80 | 126); frame.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
+    else if payload.len() <= u16::MAX as usize { frame.push(0x80 | 126); frame.extend_from_slice(&(payload.len() as u16).to_be_bytes()); }
+    else { frame.push(0x80 | 127); frame.extend_from_slice(&(payload.len() as u64).to_be_bytes()); }
     frame.extend_from_slice(&key);
     frame.extend(payload.iter().enumerate().map(|(index, byte)| byte ^ key[index % 4]));
     frame
@@ -784,4 +785,89 @@ fn flattened_cache_overrides_combine_and_detach_with_their_session() {
         assert_eq!(field(&reply, "sessionId"), sessions[1]);
         assert!(reply.contains(&format!("\"id\":{id},\"result\":")), "{reply}");
     }
+}
+
+#[test]
+fn endpoint_rejects_non_loopback_addresses() {
+    for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+        let result = Endpoint::start(address.parse().unwrap(), launch::config(), launch::random_registry());
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn concurrent_clients_survive_disconnects_and_large_messages() {
+    let endpoint = endpoint();
+    let path = format!("/devtools/page/{}", launch::PAGE_ID);
+    let mut clients: Vec<_> = (0..24).map(|_| websocket(&endpoint, &path, "")).collect();
+    for (index, client) in clients.iter_mut().enumerate() {
+        send_command(client, &format!(r#"{{"id":{index},"method":"Target.getTargetInfo"}}"#));
+    }
+    for (index, client) in clients.iter_mut().enumerate() {
+        assert!(next_message(client).contains(&format!(r#""id":{index},"result""#)));
+    }
+    clients.truncate(12);
+    for _ in 0..24 {
+        let mut replacement = websocket(&endpoint, &path, "");
+        send_command(&mut replacement, r#"{"id":42,"method":"Target.getTargetInfo"}"#);
+        assert!(next_message(&mut replacement).contains(r#""id":42,"result""#));
+    }
+    clients[0].set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let command = format!(r#"{{"id":99,"method":"Target.getTargetInfo","params":{{"padding":"{}"}}}}"#, "x".repeat(32 * 1024 * 1024 - 64));
+    send_command(&mut clients[0], &command);
+    let reply = next_message(&mut clients[0]);
+    assert!(reply.contains(r#""id":99,"result""#), "{reply}");
+    send_command(&mut clients[0], r#"{"id":101,"method":"Network.enable"}"#);
+    assert!(next_message(&mut clients[0]).contains(r#""id":101,"result""#));
+    let event = format!(r#"{{"method":"Network.dataReceived","params":{{"data":"{}"}}}}"#, "x".repeat(32 * 1024 * 1024 - 64));
+    assert_eq!(endpoint.publish(&Session::Page(launch::PAGE_ID.into()), &event), 1);
+    assert_eq!(next_message(&mut clients[0]), event);
+    send_command(&mut clients[1], r#"{"id":100,"method":"Target.getTargetInfo"}"#);
+    assert!(next_message(&mut clients[1]).contains(r#""id":100,"result""#));
+}
+
+#[test]
+fn connection_admission_is_bounded_without_disrupting_existing_clients() {
+    let endpoint = endpoint();
+    let path = format!("/devtools/page/{}", launch::PAGE_ID);
+    let mut clients: Vec<_> = (0..128).map(|_| websocket(&endpoint, &path, "")).collect();
+    let mut excess = connect(&endpoint);
+    let _ = excess.write_all(b"GET /json/version HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let mut byte = [0];
+    match excess.read(&mut byte) {
+        Ok(0) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {},
+        result => panic!("excess connection remained open: {result:?}"),
+    }
+    send_command(&mut clients[0], r#"{"id":1,"method":"Target.getTargetInfo"}"#);
+    assert!(next_message(&mut clients[0]).contains(r#""id":1,"result""#));
+}
+
+#[test]
+fn overflowing_a_stalled_client_does_not_block_another() {
+    let endpoint = endpoint();
+    let mut slow = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    let mut healthy = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    healthy.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    send_command(&mut slow, r#"{"id":1,"method":"Network.enable"}"#);
+    assert!(next_message(&mut slow).contains(r#""id":1,"result""#));
+    let target = Session::Page(launch::PAGE_ID.into());
+    let event = format!(r#"{{"method":"Network.dataReceived","params":{{"data":"{}"}}}}"#, "x".repeat(65536));
+    let mut overflowed = false;
+    for _ in 0..4096 {
+        if endpoint.publish(&target, &event) == 0 { overflowed = true; break; }
+    }
+    assert!(overflowed);
+    send_command(&mut healthy, r#"{"id":2,"method":"Target.getTargetInfo"}"#);
+    assert!(next_message(&mut healthy).contains(r#""id":2,"result""#));
+    let mut buffer = [0; 65536];
+    loop {
+        match slow.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("stalled connection did not close: {error}"),
+        }
+    }
+    assert_eq!(endpoint.publish(&target, EVENT), 0);
 }
