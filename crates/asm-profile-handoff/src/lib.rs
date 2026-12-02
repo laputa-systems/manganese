@@ -115,31 +115,6 @@ pub fn storage_key(name: &str) -> Vec<u8> {
     key
 }
 
-pub fn encode_text(value: &str) -> Vec<u8> {
-    if value.chars().all(|character| (character as u32) <= 0xff) {
-        let mut encoded = vec![1u8];
-        encoded.extend(value.chars().map(|character| character as u8));
-        encoded
-    } else {
-        let mut encoded = vec![0u8];
-        for unit in value.encode_utf16() {
-            encoded.extend_from_slice(&unit.to_le_bytes());
-        }
-        encoded
-    }
-}
-
-pub fn decode_text(encoded: &[u8]) -> Option<String> {
-    match encoded.split_first()? {
-        (1, bytes) => Some(bytes.iter().map(|byte| char::from(*byte)).collect()),
-        (0, bytes) if bytes.len() % 2 == 0 => {
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
-            String::from_utf16(&units).ok()
-        }
-        _ => None,
-    }
-}
-
 pub fn open(profile: &Path) -> DB {
     leveldb::open_db(&local_storage_db(profile), &ChromiumOptions::default())
         .expect("the Rust implementation opens the Hydrogen database")
@@ -153,40 +128,27 @@ pub fn raw_get(profile: &Path, key: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn entries(profile: &Path) -> BTreeMap<String, String> {
-    let mut db = open(profile);
-    let mut iter = db
-        .new_iter_with_options(ReadOptions { verify_checksums: true, fill_cache: true })
-        .expect("an iterator over the recovered database");
-    let prefix = format!("_{ORIGIN}\0\x01");
-    let mut found = BTreeMap::new();
-    iter.seek_to_first();
-    while iter.valid() {
-        let (key, value) = iter.current().expect("a valid iterator entry");
-        if let Some(name) = std::str::from_utf8(&key).ok().and_then(|key| key.strip_prefix(&prefix)) {
-            if let Some(text) = decode_text(&value) {
-                found.insert(name.to_string(), text);
-            }
-        }
-        iter.advance();
-    }
-    assert!(iter.status().is_ok(), "the iterator reads cleanly");
-    db.close().expect("the database closes");
-    found
+    let mut store = profile_local_storage::ProfileStorage::open(profile).expect("the Rust store opens the profile");
+    let area = profile_local_storage::StorageKey::first_party_origin(ORIGIN).expect("the origin is canonical");
+    let entries = store.entries(&area).expect("the Rust store reads the area").into_iter().map(|(name, value)| {
+        (String::from_utf16(&name.0).expect("the fixture key is Unicode"), String::from_utf16(&value.0).expect("the fixture value is Unicode"))
+    }).collect();
+    store.close().expect("the Rust store closes");
+    entries
 }
 
 pub fn write(profile: &Path, changes: &[(&str, Option<&str>)]) {
-    let mut db = open(profile);
-    let mut batch = WriteBatch::default();
-    for (name, value) in changes {
-        let key = storage_key(name);
-        match value {
-            Some(text) => batch.put(&key, &encode_text(text)),
-            None => batch.delete(&key),
-        }
-    }
-    db.write(batch, true).expect("a synchronous batch write");
-    db.flush_background_work();
-    db.close().expect("the database closes after flushing");
+    let mut store = profile_local_storage::ProfileStorage::open(profile).expect("the Rust store opens the profile");
+    let area = profile_local_storage::StorageKey::first_party_origin(ORIGIN).expect("the origin is canonical");
+    let strings: Vec<_> = changes.iter().map(|(name, value)| {
+        (profile_local_storage::DomString::from(*name), value.map(profile_local_storage::DomString::from))
+    }).collect();
+    let changes: Vec<_> = strings.iter().map(|(name, value)| match value {
+        Some(value) => profile_local_storage::Change::Set { name, value },
+        None => profile_local_storage::Change::Remove { name },
+    }).collect();
+    store.apply(&area, &changes).expect("the changes commit atomically");
+    store.close().expect("the Rust store closes");
 }
 
 pub fn write_raw(profile: &Path, name: &str, value: &[u8]) {
