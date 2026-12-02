@@ -79,7 +79,9 @@ pub enum NavigationReferrerPolicy {
 /// An explicit DevTools navigation referrer and the policy that applies to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NavigationReferrer {
+    /// The raw referrer supplied by the debugger, awaiting network policy sanitation.
     pub url: String,
+    /// The explicit policy or the Chromium navigation default when omitted.
     pub policy: NavigationReferrerPolicy,
 }
 

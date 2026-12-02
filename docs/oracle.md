@@ -483,6 +483,24 @@ python3 -B oracle/harness/devtools-endpoint/document_referrer.py \
   "$probe" /absolute/path/to/browser/chrome
 ```
 
+### Cross-origin response checks
+
+`cargo test --locked --target x86_64-unknown-linux-musl -p net-policy --test cors`
+exercises Chromium's access checks and parses the received preflight allow lists. The
+native Hydrogen r2 witness confirms that a wildcard origin permits omitted credentials,
+refuses included credentials, and that a denied preflight prevents the actual request.
+Hydrogen permits `Authorization` through the wildcard allow-headers list in the frozen
+uncredentialed profile. The same case must name `Authorization` when the Chromium
+non-wildcard request headers feature is enabled.
+
+```sh
+python3 -B oracle/harness/devtools-endpoint/document_cors_frozen.py \
+  /absolute/path/to/browser/chrome .work/tmp
+```
+
+The frozen witness runs the renderer Fetch API against loopback origins. The candidate
+policy still needs its live resource request path.
+
 ## Bidirectional storage witness: `profile-handoff`
 
 `make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against
