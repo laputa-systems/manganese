@@ -574,7 +574,8 @@ profile through its network diagnostics page. Manganese reopens that profile and
 directions send only the upgraded destination to their respective loopback SOCKS peers.
 
 The assembly also accepts the pinned Chromium 156.0.8078.79 preload snapshot. The
-release-input lock identifies the Chromium source bytes and license. The assembly
+release-input lock identifies the Chromium source bytes and license. OCI generation
+`593c7d7e24d098cbdc05e3b9` passed anonymous digest and size readback for both. The assembly
 verifies the digest before loading the table. The frozen browser reports its preload
 build time as 2026-10-28 20:20:02 UTC. Both implementations use the 70-day lifetime
 from that timestamp. The native comparison covers exact and inherited matches and
@@ -608,6 +609,22 @@ Both browsers use one loopback relay and send identical address sequences.
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session automatic_https_upgrade -- --ignored --test-threads=1
+```
+
+### Network process request witness
+
+The musl assembly execs a separate network role with a private inherited Unix socket.
+The child owns the configured SOCKS relay and TLS verifier. The parent sends a URL
+and receives the completed response status, ordered header fields and body over the
+bounded control channel. Fixtures exercise HTTP/1, verified TLS over HTTP/1 and HTTP/2,
+hostname rejection and cancellation while TLS is stalled. After cancellation, the
+same child accepts another request and then exits when the parent closes the channel.
+The production CDP browser still needs to use this boundary and pass the sandbox,
+process-role and appliance checks.
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p services --test channel
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch --test network_role
 ```
 
 ## Bidirectional storage witness: `profile-handoff`

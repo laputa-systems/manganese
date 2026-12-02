@@ -207,7 +207,9 @@ dependencies = [
  "rustls",
  "rustls-graviola",
  "ruzstd",
+ "serde",
  "serde_json_lenient",
+ "services",
  "socks-egress",
  "tls-client",
  "url",
@@ -2924,6 +2926,10 @@ dependencies = [
  "ryu",
  "serde",
 ]
+
+[[package]]
+name = "services"
+version = "0.1.0"
 
 [[package]]
 name = "servo_arc"

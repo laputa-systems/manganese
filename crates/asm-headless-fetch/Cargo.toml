@@ -18,6 +18,8 @@ profile-cookies = { path = "../profile-cookies" }
 profile-history = { path = "../profile-history" }
 profile-preferences = { path = "../profile-preferences" }
 serde_json_lenient = "=0.2.4"
+serde = { version = "=1.0.229", features = ["derive"] }
+services = { path = "../services" }
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }
