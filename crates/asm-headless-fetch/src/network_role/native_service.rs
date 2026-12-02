@@ -1,0 +1,234 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::IpAddr;
+
+use services::{NodeLinkMemory, RouterState};
+use services::parcel::{InlineParcel, RouterTransfer};
+use super::{mojo::{Reply, binds, message, wide, word}, protocol};
+
+const BIND_SERVICE: u32 = 0x486a8d0b;
+const SET_PARAMS: u32 = 0x55a4cbf2;
+const GET_MANAGER: u32 = 0x4ee5ac24;
+const BIND_LISTENER: u32 = 0x73294012;
+
+#[derive(Debug)]
+struct Route {
+    central: u64,
+    decaying: u64,
+    remaining: u64,
+    incoming: u64,
+    outgoing: u64,
+    state: RouterState,
+}
+
+impl Route {
+    fn adopt(link: &NodeLinkMemory, descriptor: &RouterTransfer) -> io::Result<Self> {
+        let RouterTransfer::Bypassed { sublink, decaying, decaying_length, state_offset } = *descriptor else {
+            return Err(protocol("expected transferred central link"));
+        };
+        let state = link.adopt_router_state(state_offset)?;
+        if decaying_length == 0 { state.mark_stable(); }
+        Ok(Self { central: sublink, decaying, remaining: decaying_length, incoming: 0, outgoing: 0, state })
+    }
+
+    fn matches(&self, sublink: u64) -> bool {
+        sublink == if self.remaining == 0 { self.central } else { self.decaying }
+    }
+
+    fn check(&self, parcel: InlineParcel) -> io::Result<()> {
+        if !self.matches(parcel.sublink) || self.incoming != parcel.parcel_sequence {
+            return Err(protocol("unexpected native service route or sequence"));
+        }
+        Ok(())
+    }
+
+    fn delivered(&mut self) -> io::Result<()> {
+        super::advance(&mut self.incoming)?;
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            if self.remaining == 0 { self.state.mark_stable(); }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct InitialNetwork {
+    connection: u32,
+    subtype: u32,
+    addresses: BTreeMap<IpAddr, [u8; 8]>,
+    online: BTreeSet<i32>,
+}
+
+struct Objects<'a> {
+    bytes: &'a [u8],
+    next: usize,
+}
+
+impl Objects<'_> {
+    fn claim(&mut self, pointer: usize) -> io::Result<(usize, usize, u32)> {
+        let at = self.next;
+        if wide(self.bytes, pointer) != (at - pointer) as u64 || self.bytes.len() - at < 8 {
+            return Err(protocol("invalid network parameter pointer"));
+        }
+        let size = word(self.bytes, at) as usize;
+        if size < 8 || size.next_multiple_of(8) > self.bytes.len() - at { return Err(protocol("invalid network parameter extent")); }
+        self.next += size.next_multiple_of(8);
+        Ok((at, size, word(self.bytes, at + 4)))
+    }
+
+    fn structure(&mut self, pointer: usize, size: usize) -> io::Result<usize> {
+        let (at, actual, version) = self.claim(pointer)?;
+        if (actual, version) != (size, 0) { return Err(protocol("unsupported network parameter structure")); }
+        Ok(at)
+    }
+
+    fn array(&mut self, pointer: usize, stride: usize) -> io::Result<(usize, usize)> {
+        let (at, size, count) = self.claim(pointer)?;
+        if size != 8 + count as usize * stride { return Err(protocol("invalid network parameter array")); }
+        Ok((at + 8, count as usize))
+    }
+}
+
+fn initial_network(bytes: &[u8]) -> io::Result<InitialNetwork> {
+    if bytes.len() < 72 || !message(bytes, SET_PARAMS, 0, bytes.len()) || wide(bytes, 56) != 16 {
+        return Err(protocol("invalid NetworkService SetParams"));
+    }
+    let mut objects = Objects { bytes, next: 72 };
+    let params = objects.structure(64, 48)?;
+    let mut config = InitialNetwork { connection: word(bytes, params + 8), subtype: word(bytes, params + 12),
+        addresses: BTreeMap::new(), online: BTreeSet::new() };
+    if config.connection > 8 || config.subtype > 32 || wide(bytes, params + 32) != 0 || wide(bytes, params + 40) != 1 {
+        return Err(protocol("unsupported network connection or transferred remote indices"));
+    }
+    if wide(bytes, params + 16) != 0 {
+        let initial = objects.structure(params + 16, 24)?;
+        let wrapper = objects.structure(initial + 8, 16)?;
+        let map = objects.structure(wrapper + 8, 24)?;
+        let (keys, count) = objects.array(map + 8, 8)?;
+        let mut addresses = Vec::with_capacity(count);
+        for i in 0..count {
+            let ip = objects.structure(keys + 8 * i, 16)?;
+            let (at, len) = objects.array(ip + 8, 1)?;
+            let address = match len {
+                4 => IpAddr::from(<[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()),
+                16 => IpAddr::from(<[u8; 16]>::try_from(&bytes[at..at + 16]).unwrap()),
+                _ => return Err(protocol("unsupported initial interface address")),
+            };
+            addresses.push(address);
+        }
+        let (values, length) = objects.array(map + 16, 8)?;
+        if length != count { return Err(protocol("network interface map length mismatch")); }
+        for (i, address) in addresses.into_iter().enumerate() {
+            let value = objects.structure(values + 8 * i, 16)?;
+            if config.addresses.insert(address, bytes[value + 8..value + 16].try_into().unwrap()).is_some() {
+                return Err(protocol("duplicate interface address"));
+            }
+        }
+        let links = objects.structure(initial + 16, 16)?;
+        let (start, length) = objects.array(links + 8, 4)?;
+        for i in 0..length { config.online.insert(word(bytes, start + i * 4) as i32); }
+    }
+    if objects.array(params + 24, 8)?.1 != 0 || objects.next != bytes.len() {
+        return Err(protocol("unsupported network service environment"));
+    }
+    Ok(config)
+}
+
+#[derive(Debug)]
+struct Parameters {
+    _network: InitialNetwork,
+    _observer: Route,
+    _resolver: Route,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct NetworkBinding {
+    service: Option<Route>,
+    params: Option<Parameters>,
+    manager: Option<Route>,
+    listener: Option<u32>,
+}
+
+impl NetworkBinding {
+    pub(super) fn accepts(&self, sublink: u64, payload: &[u8]) -> bool {
+        sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
+            || self.service.iter().chain(&self.manager).any(|route| route.matches(sublink))
+    }
+
+    pub(super) fn dispatch(&mut self, link: &NodeLinkMemory, parcel: InlineParcel, bytes: &[u8], routers: &[RouterTransfer]) -> io::Result<Option<Reply>> {
+        if parcel.sublink == 1 {
+            let [descriptor] = routers else { return Err(protocol("expected one network service receiver")); };
+            if self.service.is_some() || !binds(bytes, BIND_SERVICE, b"network.mojom.NetworkService") {
+                return Err(protocol("unsupported network service bind"));
+            }
+            self.service = Some(Route::adopt(link, descriptor)?);
+            return Ok(None);
+        }
+        if let Some(manager) = &mut self.manager {
+            if manager.matches(parcel.sublink) {
+                manager.check(parcel)?;
+                if self.listener.is_some() || !routers.is_empty() || bytes.len() != 88 || word(bytes, 12) != BIND_LISTENER
+                    || wide(bytes, 0) != (3u64 << 32 | 56) || word(bytes, 8) != 0 || word(bytes, 16) != 0
+                    || wide(bytes, 32) != 24 || wide(bytes, 40) != 32 || wide(bytes, 56) != 16 || wide(bytes, 64) != 0
+                    || wide(bytes, 72) != (1u64 << 32 | 12) || !(0x8000_0001..u32::MAX).contains(&word(bytes, 80)) {
+                    return Err(protocol("invalid network interface change listener"));
+                }
+                manager.delivered()?;
+                self.listener = Some(word(bytes, 80));
+                return Ok(None);
+            }
+        }
+        let route = self.service.as_mut().ok_or_else(|| protocol("missing network service"))?;
+        route.check(parcel)?;
+        let mut reply = None;
+        match routers {
+            [observer, resolver] if self.params.is_none() => {
+                let observer = Route::adopt(link, observer)?;
+                let resolver = Route::adopt(link, resolver)?;
+                self.params = Some(Parameters { _network: initial_network(bytes)?, _observer: observer, _resolver: resolver });
+            }
+            [manager] if self.params.is_some() && self.manager.is_none() => {
+                if !message(bytes, GET_MANAGER, 0, 72) || wide(bytes, 56) != 16 || wide(bytes, 64) != 0 {
+                    return Err(protocol("invalid network change manager request"));
+                }
+                self.manager = Some(Route::adopt(link, manager)?);
+            }
+            [] if message(bytes, u32::MAX, 1, 88)
+                && wide(bytes, 56) == 24 && wide(bytes, 64) == 16 && wide(bytes, 72) == 8 && wide(bytes, 80) == 8 => {
+                let mut result = Reply::new(route.central, route.outgoing, bytes, 96);
+                result.payload[56..80].copy_from_slice(&bytes[56..80]);
+                result.payload[80..84].copy_from_slice(&16u32.to_le_bytes());
+                reply = Some(result);
+                super::advance(&mut route.outgoing)?;
+            }
+            _ => return Err(protocol("unsupported NetworkService request")),
+        }
+        route.delivered()?;
+        Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_params_loads_the_frozen_interface_map_and_rejects_invalid_references() {
+        let packet = include_bytes!("../../../services/tests/data/hydrogen-network-set-params.bin");
+        let bytes = &packet[120..488];
+        let params = initial_network(bytes).unwrap();
+        assert_eq!((params.connection, params.subtype), (6, 0));
+        assert!(params.online.is_empty());
+        assert_eq!(params.addresses.len(), 2);
+        for (address, family, prefix) in [("127.0.0.1", 2, 8), ("::1", 10, 128)] {
+            let value = params.addresses[&address.parse::<IpAddr>().unwrap()];
+            assert_eq!((value[0], value[1], word(&value, 4)), (family, prefix, 1));
+        }
+        for at in [64, 88, 96, 112, 128, 168, 192, 224] {
+            let mut bad = bytes.to_vec();
+            bad[at] ^= 16;
+            assert!(initial_network(&bad).is_err(), "invalid field at {at}");
+        }
+    }
+}

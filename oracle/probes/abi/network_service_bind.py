@@ -24,7 +24,7 @@ METHODS = (
 )
 
 
-def received_parcels(trace: Path) -> tuple[bytes, list[bytes]]:
+def received_parcels(trace: Path) -> tuple[bytes, list[bytes], bytes]:
     invitation, _ = wire.capture(trace)
     files = list(trace.glob('trace.[0-9]*'))
     roles = wire.census.trace_roles(files)
@@ -35,6 +35,7 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes]]:
             socket = None
             pending = bytearray()
             bind = None
+            manager = None
             parcels = []
             for line in lines:
                 if not line.startswith('recvmsg(') or not (endpoint := wire.SOCKET.match(line)):
@@ -68,17 +69,21 @@ def received_parcels(trace: Path) -> tuple[bytes, list[bytes]]:
                         if (central, buffer, state_size, decaying, outgoing, incoming, count, flags) != (15, 0, 64, 16, 0, 0, len(METHODS), 2):
                             raise ValueError('unexpected NetworkService transfer descriptor')
                         bind = frame
+                    if sublink == 22 and sequence == 0 and bind is not None and len(parcels) == 2:
+                        manager = frame
                     if bind is not None and sublink == 16:
                         if sequence != len(parcels) or frame[88:92] != (96).to_bytes(4, 'little'):
                             raise ValueError('unexpected queued NetworkService parcel')
                         parcels.append(frame)
                         if len(parcels) == len(METHODS):
-                            return bind, parcels
+                            if manager is None:
+                                raise ValueError('missing interleaved network change manager dispatch')
+                            return bind, parcels, manager
     raise ValueError('missing complete queued NetworkService transfer')
 
 
-def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes]]:
-    bind, parcels = received_parcels(trace)
+def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes], bytes]:
+    bind, parcels, manager = received_parcels(trace)
     recorded = json.loads(method_trace.read_bytes())['traceEvents']
     processes = {e['pid'] for e in recorded if e['name'] == 'process_name' and e['args']['name'] == f'Service: {INTERFACE}'}
     if len(processes) != 1:
@@ -99,7 +104,14 @@ def compare(trace: Path, method_trace: Path) -> tuple[bytes, list[bytes]]:
                 raise ValueError('expected a Mojo Run control request')
         if expected != info.get('ipc_hash') or size != info['data_num_bytes'] or 120 + size > len(packet):
             raise ValueError(f'wire and dispatch differ for queued parcel {sequence} ({name})')
-    return bind, parcels
+    listener_hash = int.from_bytes(hashlib.sha256(b'network::mojom::NetworkChangeManager::BindNetworkInterfaceChangeListener').digest()[:4], 'big')
+    manager_events = [e for e in recorded if e['pid'] in processes and e['name'] == 'Receive mojo message'
+                      and e.get('args', {}).get('chrome_mojo_event_info', {}).get('mojo_interface_tag') == 'network.mojom.NetworkChangeManager'
+                      and e['args']['chrome_mojo_event_info'].get('ipc_hash') == listener_hash]
+    if not any(e['args']['chrome_mojo_event_info']['data_num_bytes'] == len(manager) - 120
+               and events[1]['ts'] <= e['ts'] for e in manager_events):
+        raise ValueError('interleaved manager request did not match dispatch')
+    return bind, parcels, manager
 
 
 def main() -> None:
@@ -126,8 +138,9 @@ def main() -> None:
     finally:
         session.close()
     directory, = session.trace_dirs
-    bind, parcels = compare(directory, session.profile / 'network-methods.json')
+    bind, parcels, manager = compare(directory, session.profile / 'network-methods.json')
     (root / 'bind-network-service.bin').write_bytes(bind)
+    (root / 'queued-manager.bin').write_bytes(manager)
     for sequence, (method, parcel) in enumerate(zip(METHODS, parcels, strict=True)):
         (root / f'queued-{sequence}-{method}.bin').write_bytes(parcel)
         print(f'{sequence:2} {method:34} {len(parcel):5} bytes')

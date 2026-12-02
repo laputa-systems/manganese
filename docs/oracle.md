@@ -1203,7 +1203,8 @@ Qualification requires readiness, shutdown, a successful syscall trace and
 all 15 in-order parcel payload sizes matching the Mojo dispatch events on one
 receiving thread. The script identifies each method by Chromium’s stable
 trace hash and decodes the QueryVersion control union. The run directory
-contains the bind and each queued parcel for candidate replay.
+contains the bind, each queued parcel, and the interleaved network change
+manager call for candidate replay. The two interfaces dispatch independently.
 
 | Parcel sequence | Frozen operation in delivery order |
 |---|---|
@@ -1212,13 +1213,24 @@ contains the bind and each queued parcel for candidate replay.
 | 8–11 | SetMaxConnectionsPerProxyChain, ConfigureStubHostResolver, ConfigureSCTAuditing, SetExplicitlyAllowedPorts |
 | 12–14 | SetIPv6ReachabilityOverride, SetTLS13EarlyDataEnabled, GetNetworkQualityEstimatorManager |
 
-SetParams transfers the default URL loader observer and system DNS resolver.
+The execed candidate worker accepts the NetworkService receiver on initial
+sublink 1 and consumes its first three calls on sublink 16. SetParams
+installs the frozen initial connection type, subtype, Linux interface address
+map and online links. It adopts both the default URL loader observer and the
+system DNS resolver. The witness exercises the captured empty environment.
+GetNetworkChangeManager transfers a separate receiver whose first call
+binds the associated interface-change listener. The worker then replies to
+QueryVersion with interface version zero on central sublink 15. The test
+changes the request ID and checks the encoded response, the independently
+stable remotes, and the still-decaying NetworkService link.
+
+Live address-change notifications and calls on the observer and DNS resolver
+remain open. The next queued NetworkService call is AttachNetLogProxy.
 The dynamic HTTP auth preferences list Basic, Digest, NTLM and Negotiate.
 The candidate’s browser-owned challenge selector already handles Basic and
 Digest. Applying preferences across that process boundary remains open.
 UpdateCtLogList configures SCT auditing. The frozen verifier’s static trust
-data is a distinct consumer. Candidate dispatch, effects and replies for
-the NetworkService startup sequence remain open.
+data is a distinct consumer. Candidate dispatch for NetworkService parcel sequences 3–14 remains open.
 [NetworkService interface](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/public/mojom/network_service.mojom)
 and [Mojo trace method names](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/public/tools/bindings/generators/cpp_templates/interface_definition.tmpl).
 
@@ -1298,9 +1310,9 @@ stack witness separately requires the overflow diagnostic and SIGABRT.
 
 The stock two-thread exhaustion probe issued two `MAP_STACK` mappings. The
 adapted probe issued zero, installed both alternate stacks, identified the
-overflowing thread on stderr and terminated with `SIGABRT`. The 15 network-role and two signal-mask
+overflowing thread on stderr and terminated with `SIGABRT`. The 16 network-role and two signal-mask
 tests passed. The real request trace matched all 100 observed entries in the
-frozen census. To trace the fourteen ordinary network-role cases, replace the
+frozen census. To trace the fifteen ordinary network-role cases, replace the
 `--exact` argument and test name with
 `--test-threads=1 --skip worker_runtime_reports_stack_overflow_before_aborting`.
 With the network SIGSYS handler, shared node-link mapping and transferred-portal traffic, all 107 observed entries matched, including worker startup and shutdown.

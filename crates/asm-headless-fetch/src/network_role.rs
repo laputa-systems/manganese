@@ -1,4 +1,6 @@
 mod histogram;
+mod mojo;
+mod native_service;
 
 use std::collections::HashMap;
 use std::cell::RefCell;
@@ -500,6 +502,9 @@ struct Sequences {
 struct InboundPortals {
     sequences: Sequences,
     histogram: Option<histogram::Binding>,
+    network: native_service::NetworkBinding,
+    native_routes: std::collections::HashSet<u64>,
+    native_blocks: std::collections::HashSet<u32>,
 }
 
 #[derive(Debug)]
@@ -564,7 +569,10 @@ impl Socket {
             validate_channel_prefix(header[..8].try_into().unwrap())?;
             stream.read_exact(&mut header[8..]).await?;
             let transferred = header[92..96] != [0; 4] && inbound.histogram.is_some();
-            let parcel = if transferred { InlineParcel::decode_with_router(&header)? } else { InlineParcel::decode(&header)? };
+            let (parcel, table) = if transferred {
+                let (parcel, table) = services::parcel::RouterTable::from_header(&header)?;
+                (parcel, Some(table))
+            } else { (InlineParcel::decode(&header)?, None) };
             if parcel.node_sequence != inbound.sequences.node || (parcel.sublink == initial && parcel.parcel_sequence != inbound.sequences.initial) {
                 return Err(protocol("unexpected network parcel sequence"));
             }
@@ -576,10 +584,31 @@ impl Socket {
                 advance(&mut inbound.sequences.initial)?;
                 if !transferred { return Ok(Some(bytes)); }
             }
-            let binding = inbound.histogram.as_mut().ok_or_else(|| protocol("unexpected network parcel route"))?;
-            let mut router = [0; 120];
-            if transferred { stream.read_exact(&mut router).await?; }
-            if let Some(reply) = binding.dispatch(link, parcel, &bytes, transferred.then_some(&router))? {
+            let routers = if let Some(table) = table {
+                let mut trailer = vec![0; table.trailer_len()];
+                stream.read_exact(&mut trailer).await?;
+                table.decode(&trailer, parcel.sublink)?
+            } else { Vec::new() };
+            for router in &routers {
+                use services::parcel::RouterTransfer;
+                let sublink = match *router {
+                    RouterTransfer::Closing { sublink, .. } => sublink,
+                    RouterTransfer::Bypassed { sublink, decaying, state_offset, .. } => {
+                        if !inbound.native_routes.insert(decaying) || !inbound.native_blocks.insert(state_offset) {
+                            return Err(protocol("native receiver reuses an assigned route or block"));
+                        }
+                        sublink
+                    }
+                };
+                if !inbound.native_routes.insert(sublink) { return Err(protocol("duplicate transferred sublink")); }
+            }
+            let reply = if inbound.network.accepts(parcel.sublink, &bytes) && inbound.histogram.is_some() {
+                inbound.network.dispatch(link, parcel, &bytes, &routers)?
+            } else {
+                let binding = inbound.histogram.as_mut().ok_or_else(|| protocol("unexpected network parcel route"))?;
+                binding.dispatch(link, parcel, &bytes, &routers)?
+            };
+            if let Some(reply) = reply {
                 let mut sending = self.sending.lock().await;
                 self.write_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?;
             }

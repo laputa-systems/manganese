@@ -66,16 +66,9 @@ impl InlineParcel {
     /// # Errors
     /// Returns `InvalidData` for unsupported headers, object offsets or frame extents.
     pub fn decode_with_router(header: &[u8; HEADER_BYTES]) -> io::Result<Self> {
-        let mut inline = *header;
-        let frame = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        let extent = frame.checked_sub(120).filter(|n| *n >= HEADER_BYTES as u32)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid router parcel extent"))?;
-        if header[92..96] != (extent - 16).to_le_bytes() || header[96..100] != extent.to_le_bytes() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid router array offsets"));
-        }
-        inline[4..8].copy_from_slice(&extent.to_le_bytes());
-        inline[92..100].fill(0);
-        Self::decode(&inline)
+        let (parcel, table) = RouterTable::from_header(header)?;
+        if table.count != 1 { return Err(invalid_table()); }
+        Ok(parcel)
     }
 
     /// Validates the fixed wire profile and both array and frame extents before payload allocation.
@@ -96,6 +89,72 @@ impl InlineParcel {
     }
 }
 
+fn invalid_table() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid transferred router table")
+}
+
+/// Validated extents for the inline handle-type and router arrays.
+#[derive(Clone, Copy, Debug)]
+pub struct RouterTable {
+    count: usize,
+    handles: usize,
+}
+
+impl RouterTable {
+    /// Checks the frame and both array offsets before reading any descriptors.
+    ///
+    /// # Errors
+    /// Returns `InvalidData` for inconsistent offsets, unsupported objects or excessive extents.
+    pub fn from_header(header: &[u8; HEADER_BYTES]) -> io::Result<(InlineParcel, Self)> {
+        validate_channel_prefix(header[..8].try_into().unwrap())?;
+        let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
+        let frame = word(4);
+        let handles = word(92) + 16;
+        let routers = word(96) + 16;
+        let descriptor_bytes = frame.checked_sub(routers + 8).ok_or_else(invalid_table)?;
+        let count = descriptor_bytes / 96;
+        let handle_bytes = (8 + count * 4).next_multiple_of(8);
+        if count == 0 || descriptor_bytes % 96 != 0 || handles + handle_bytes != routers || handles < HEADER_BYTES {
+            return Err(invalid_table());
+        }
+        let mut inline = *header;
+        inline[4..8].copy_from_slice(&(handles as u32).to_le_bytes());
+        inline[92..100].fill(0);
+        Ok((InlineParcel::decode(&inline)?, Self { count, handles: handle_bytes }))
+    }
+
+    /// Total bytes following the padded inline payload.
+    pub fn trailer_len(self) -> usize { self.handles + 8 + self.count * 96 }
+
+    /// Decodes all transferred portals in handle order, rejecting duplicate routes and shared blocks.
+    ///
+    /// # Errors
+    /// Returns `InvalidData` if either array is malformed or contains unsupported descriptors.
+    pub fn decode(self, trailer: &[u8], receiving: u64) -> io::Result<Vec<RouterTransfer>> {
+        use std::collections::HashSet;
+        if trailer.len() != self.trailer_len() { return Err(invalid_table()); }
+        let word = |at: usize| u32::from_le_bytes(trailer[at..at + 4].try_into().unwrap()) as usize;
+        if word(0) != self.handles || word(4) != self.count || trailer[8..self.handles].iter().any(|b| *b != 0)
+            || word(self.handles) != 8 + self.count * 96 || word(self.handles + 4) != self.count {
+            return Err(invalid_table());
+        }
+        let mut routes = HashSet::new();
+        let mut blocks = HashSet::new();
+        trailer[self.handles + 8..].chunks_exact(96).map(|bytes| {
+            let router = RouterTransfer::descriptor(bytes.try_into().unwrap(), receiving)?;
+            let sublink = match router {
+                RouterTransfer::Closing { sublink, .. } => sublink,
+                RouterTransfer::Bypassed { sublink, decaying, state_offset, .. } => {
+                    if !routes.insert(decaying) || !blocks.insert(state_offset) { return Err(invalid_table()); }
+                    sublink
+                }
+            };
+            if !routes.insert(sublink) { return Err(invalid_table()); }
+            Ok(router)
+        }).collect()
+    }
+}
+
 /// Initial routing state of the two single-portal transfers supported on the network link.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RouterTransfer {
@@ -109,23 +168,25 @@ impl RouterTransfer {
     /// # Errors
     /// Returns `InvalidData` for an unsupported route, fragment, handle type or initial sequence.
     pub fn decode(trailer: &[u8; 120], receiving: u64) -> io::Result<Self> {
+        let table = RouterTable { count: 1, handles: 16 };
+        Ok(table.decode(trailer, receiving)?.pop().unwrap())
+    }
+
+    fn descriptor(bytes: &[u8; 96], receiving: u64) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "unsupported transferred router");
-        let word = |at: usize| u32::from_le_bytes(trailer[at..at + 4].try_into().unwrap());
-        let wide = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
-        if word(0) != 16 || word(4) != 1 || wide(8) != 0 || word(16) != 104 || word(20) != 1 {
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let wide = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let sublink = wide(8);
+        let decaying = wide(32);
+        if sublink < 12 || sublink == receiving || bytes[40..56] != [0; 16] || bytes[65..] != [0; 31] {
             return Err(invalid());
         }
-        let sublink = wide(32);
-        let decaying = wide(56);
-        if sublink < 12 || sublink == receiving || trailer[64..80] != [0; 16] || trailer[89..] != [0; 31] {
-            return Err(invalid());
-        }
-        match trailer[88] {
-            1 if wide(40) == u64::MAX && wide(48) == 0 && decaying == 0 && wide(80) == 0 =>
-                Ok(Self::Closing { sublink, incoming_length: wide(24) }),
-            2 if wide(24) == 0 && wide(40) == 0 && word(52) == 64 && crate::node_link::router_block_offset(word(48))
+        match bytes[64] {
+            1 if wide(16) == u64::MAX && wide(24) == 0 && decaying == 0 && wide(56) == 0 =>
+                Ok(Self::Closing { sublink, incoming_length: wide(0) }),
+            2 if wide(0) == 0 && wide(16) == 0 && word(28) == 64 && crate::node_link::router_block_offset(word(24))
                 && decaying >= 12 && decaying != receiving && decaying != sublink =>
-                Ok(Self::Bypassed { sublink, state_offset: word(48), decaying, decaying_length: wide(80) }),
+                Ok(Self::Bypassed { sublink, state_offset: word(24), decaying, decaying_length: wide(56) }),
             _ => Err(invalid()),
         }
     }
@@ -141,6 +202,30 @@ mod tests {
         validate_channel_prefix(packet[..8].try_into().unwrap()).unwrap();
         let result = InlineParcel::decode(packet[..HEADER_BYTES].try_into().unwrap());
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn both_set_params_remotes_have_distinct_routes_and_primary_states() {
+        let frame = include_bytes!("../tests/data/hydrogen-network-set-params.bin");
+        let mut header: [u8; HEADER_BYTES] = frame[..HEADER_BYTES].try_into().unwrap();
+        let (parcel, table) = RouterTable::from_header(&header).unwrap();
+        let trailer = &frame[HEADER_BYTES + parcel.payload_len + parcel.padding()..];
+        assert_eq!(table.trailer_len(), trailer.len());
+        assert_eq!(table.decode(trailer, 16).unwrap(), [
+            RouterTransfer::Bypassed { sublink: 17, state_offset: 1216, decaying: 18, decaying_length: 0 },
+            RouterTransfer::Bypassed { sublink: 19, state_offset: 1280, decaying: 20, decaying_length: 0 },
+        ]);
+        for (index, value) in [(4, 1), (12, 1), (20, 1), (128, 18), (152, 17)] {
+            let mut corrupt = trailer.to_vec();
+            corrupt[index] = value;
+            assert!(table.decode(&corrupt, 16).is_err());
+        }
+        let mut alias = trailer.to_vec();
+        alias[144..148].copy_from_slice(&1216u32.to_le_bytes());
+        assert!(table.decode(&alias, 16).is_err());
+        assert!(table.decode(&trailer[..trailer.len()-1], 16).is_err());
+        header[96] ^= 8;
+        assert!(RouterTable::from_header(&header).is_err());
     }
 
     #[test]

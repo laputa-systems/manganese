@@ -522,3 +522,50 @@ fn a_pending_fetcher_releases_its_unstable_block_on_worker_close() {
     recycled.mark_stable();
     assert!(!recycled.both_sides_stable());
 }
+
+#[test]
+fn native_network_service_replies_after_binding_its_initial_remotes() {
+    let (mut socket, guard, link, histogram) = start_transferred_fetcher();
+    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-fetcher-first-request.bin")).unwrap();
+    let mut pong = [0; services::parcel::HEADER_BYTES + 64];
+    socket.read_exact(&mut pong).unwrap();
+    assert!(histogram.both_sides_stable());
+
+    let state = link.allocate_router_state().unwrap();
+    let observer = link.allocate_router_state().unwrap();
+    let resolver = link.allocate_router_state().unwrap();
+    let manager = link.allocate_router_state().unwrap();
+    for block in [&state, &observer, &resolver, &manager] { block.mark_stable(); }
+    let receiver = state.reserve_transfer().unwrap();
+    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-bind-network-service.bin")).unwrap();
+    receiver.sent();
+    let default_observer = observer.reserve_transfer().unwrap();
+    let system_resolver = resolver.reserve_transfer().unwrap();
+    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-network-set-params.bin")).unwrap();
+    default_observer.sent();
+    system_resolver.sent();
+    let receiver = manager.reserve_transfer().unwrap();
+    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-get-network-change-manager.bin")).unwrap();
+    receiver.sent();
+    socket.write_all(include_bytes!("../../services/tests/data/hydrogen-bind-interface-change-listener.bin")).unwrap();
+    let mut query = *include_bytes!("../../services/tests/data/hydrogen-network-query-version.bin");
+    query[144..152].copy_from_slice(&456u64.to_le_bytes());
+    socket.write_all(&query).unwrap();
+    let mut header = [0; services::parcel::HEADER_BYTES];
+    socket.read_exact(&mut header).unwrap();
+    let reply = services::parcel::InlineParcel::decode(&header).unwrap();
+    assert_eq!((reply.sublink, reply.node_sequence, reply.parcel_sequence, reply.payload_len), (15, 1, 0, 96));
+    let mut payload = [0; 96];
+    socket.read_exact(&mut payload).unwrap();
+    assert_eq!(payload[12..20], [255, 255, 255, 255, 2, 0, 0, 0]);
+    assert_eq!(payload[24..32], 456u64.to_le_bytes());
+    assert_eq!(payload[56..64], 24u64.to_le_bytes());
+    assert_eq!(payload[64..72], 16u64.to_le_bytes());
+    assert_eq!(payload[72..80], 8u64.to_le_bytes());
+    assert_eq!(payload[80..88], 16u64.to_le_bytes());
+    assert_eq!(payload[88..96], [0; 8]);
+    assert!(observer.both_sides_stable() && resolver.both_sides_stable() && manager.both_sides_stable());
+    assert!(!state.both_sides_stable());
+    socket.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(guard.finish().unwrap().success());
+}
