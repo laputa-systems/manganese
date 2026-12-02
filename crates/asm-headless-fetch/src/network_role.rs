@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{Shutdown, SocketAddr};
@@ -16,15 +17,16 @@ use http1::request::CacheLoad;
 
 const BODY_FRAME: usize = 64 * 1024;
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
 
 #[derive(Serialize, Deserialize)]
-enum ClientMessage {
+pub(crate) enum ClientMessage {
     Fetch { id: u64, url: String, parameters: Option<DocumentParameters> },
     Cancel { id: u64 },
 }
 
 #[derive(Serialize, Deserialize)]
-enum ServerMessage {
+pub(crate) enum ServerMessage {
     Head { id: u64, head: NetworkHead },
     Data { id: u64, bytes: Vec<u8> },
     Finished { id: u64, encoded_length: usize },
@@ -92,10 +94,45 @@ impl fmt::Debug for NetworkHead {
 }
 
 impl ServerMessage {
-    fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         match self {
             Self::Head { id, .. } | Self::Data { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InboundResponse(Option<NetworkResponse>);
+
+pub(crate) enum Progress {
+    Head(NetworkHead),
+    Body,
+    Complete(Result<ProcessResponse, RequestError>),
+}
+
+impl InboundResponse {
+    pub(crate) fn accept(&mut self, message: ServerMessage) -> io::Result<Progress> {
+        match message {
+            ServerMessage::Head { head, .. } if self.0.is_none() => {
+                self.0 = Some(NetworkResponse { status: head.status, headers: head.headers.clone(), body: Vec::new() });
+                Ok(Progress::Head(head))
+            }
+            ServerMessage::Data { bytes, .. } => {
+                let current = self.0.as_mut().ok_or_else(|| protocol("network data precedes its head"))?;
+                if bytes.len() > BODY_FRAME || bytes.len() > MAX_DOCUMENT_BYTES - current.body.len() {
+                    return Err(protocol("network document exceeds its body limit"));
+                }
+                current.body.extend(bytes);
+                Ok(Progress::Body)
+            }
+            ServerMessage::Finished { encoded_length, .. } => {
+                let response = self.0.take().ok_or_else(|| protocol("the network response has no head"))?;
+                Ok(Progress::Complete(Ok(ProcessResponse { response, encoded_length })))
+            }
+            ServerMessage::Failed { code, .. } => Ok(Progress::Complete(Err(RequestError::Network(code)))),
+            ServerMessage::Cancelled { .. } => Ok(Progress::Complete(Err(RequestError::Cancelled))),
+            _ => Err(protocol("unexpected network response")),
         }
     }
 }
@@ -143,12 +180,14 @@ impl NetworkRole {
     /// Returns an I/O error when the connection cannot be opened or the process cannot be started.
     pub fn spawn(command: Command) -> io::Result<Self> {
         let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
-        let socket = Socket(Async::new(channel.into_stream())?);
+        let socket = Socket::new(channel.into_stream())?;
         Ok(Self { socket, process, sequence: 0 })
     }
 
     /// Returns the network process ID.
     pub fn pid(&self) -> u32 { self.process.id() }
+
+    pub(crate) fn into_session(self) -> (Socket, services::ProcessGuard, u64) { (self.socket, self.process, self.sequence) }
 
     /// Requests a document using the worker's configured relay and trust policy.
     /// A fired deadline cancels the request and drains its terminal message before returning.
@@ -176,7 +215,7 @@ impl NetworkRole {
         let mut pending = PendingRequest { socket: &self.socket, completed: false };
         self.socket.send(&ClientMessage::Fetch { id, url: url.to_owned(), parameters }).await?;
         let mut cancelled = false;
-        let mut response: Option<NetworkResponse> = None;
+        let mut response = InboundResponse::default();
         let result = loop {
             let mut receive = pin!(self.socket.receive::<ServerMessage>());
             let next = if cancelled { receive.await } else {
@@ -192,25 +231,15 @@ impl NetworkRole {
                 }
             }?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
             if next.id() != id { return Err(protocol("wrong network request ID").into()); }
-            match next {
-                ServerMessage::Head { head, .. } if response.is_none() => {
+            match response.accept(next)? {
+                Progress::Head(head) => {
                     if !cancelled { observe(&head); }
-                    response = Some(NetworkResponse { status: head.status, headers: head.headers, body: Vec::new() });
                 }
-                ServerMessage::Data { bytes, .. } => {
-                    let current = response.as_mut().ok_or_else(|| protocol("network data precedes its head"))?;
-                    if bytes.len() > BODY_FRAME || bytes.len() > MAX_DOCUMENT_BYTES - current.body.len() {
-                        return Err(protocol("network document exceeds its body limit").into());
-                    }
-                    current.body.extend(bytes);
+                Progress::Body => (),
+                Progress::Complete(Err(RequestError::Cancelled)) if !cancelled => {
+                    return Err(protocol("the network role cancelled without a request").into());
                 }
-                ServerMessage::Finished { encoded_length, .. } => {
-                    let response = response.ok_or_else(|| protocol("the network response has no head"))?;
-                    break Ok(ProcessResponse { response, encoded_length });
-                }
-                ServerMessage::Failed { code, .. } => break Err(RequestError::Network(code)),
-                ServerMessage::Cancelled { .. } if cancelled => break Err(RequestError::Cancelled),
-                _ => return Err(protocol("unexpected network response").into()),
+                Progress::Complete(result) => break result,
             }
         };
         pending.completed = true;
@@ -235,29 +264,45 @@ struct PendingRequest<'a> {
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        if !self.completed { let _ = self.socket.0.get_ref().shutdown(Shutdown::Both); }
+        if !self.completed { let _ = self.socket.stream.get_ref().shutdown(Shutdown::Both); }
     }
 }
 
 #[derive(Debug)]
-struct Socket(Async<UnixStream>);
+pub(crate) struct Socket {
+    stream: Async<UnixStream>,
+    sending: smol::lock::Mutex<()>,
+}
 
 impl Socket {
-    async fn send(&self, message: &impl Serialize) -> io::Result<()> {
+    fn new(stream: UnixStream) -> io::Result<Self> {
+        Ok(Self { stream: Async::new(stream)?, sending: smol::lock::Mutex::new(()) })
+    }
+
+    pub(crate) async fn send(&self, message: &impl Serialize) -> io::Result<()> {
         let payload = serde_json_lenient::to_vec(message).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
-        let mut stream = &self.0;
+        let _sending = self.sending.lock().await;
+        let mut stream = &self.stream;
         stream.write_all(&services::encode_length(payload.len())?).await?;
         stream.write_all(&payload).await
     }
 
-    async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
-        let mut stream = &self.0;
+    pub(crate) async fn receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        let mut stream = &self.stream;
         let mut header = [0u8; 4];
         if stream.read(&mut header[..1]).await? == 0 { return Ok(None); }
         stream.read_exact(&mut header[1..]).await?;
         let mut bytes = vec![0; services::decode_length(header)?];
         stream.read_exact(&mut bytes).await?;
         serde_json_lenient::from_slice(&bytes).map(Some).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))
+    }
+
+    pub(crate) async fn forward<T: DeserializeOwned>(&self, messages: smol::channel::Sender<io::Result<Option<T>>>) {
+        loop {
+            let message = self.receive().await;
+            let terminal = !matches!(message, Ok(Some(_)));
+            if messages.send(message).await.is_err() || terminal { return; }
+        }
     }
 }
 
@@ -266,104 +311,114 @@ impl Socket {
 /// # Errors
 /// Returns an error for a malformed control session or a failure to establish its inherited socket.
 pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
-    let socket = Socket(Async::new(services::Channel::attach_stdin()?.into_stream())?);
+    let socket = Socket::new(services::Channel::attach_stdin()?.into_stream())?;
     let counter = Arc::new(ConnectionCounter::default());
     let executor = smol::LocalExecutor::new();
     let (tx, rx) = smol::channel::bounded(1);
-    let peer = &socket;
-    let receive = executor.spawn(async move {
-        loop {
-            let message = peer.receive::<ClientMessage>().await;
-            let terminal = !matches!(message, Ok(Some(_)));
-            if tx.send(message).await.is_err() || terminal { break; }
-        }
-    });
-    let outcome = smol::block_on(executor.run(serve_requests(&socket, rx, relay, &counter, &tls)));
+    let receive = executor.spawn(socket.forward(tx));
+    let outcome = smol::block_on(executor.run(serve_requests(&executor, &socket, rx, relay, &counter, &tls)));
     drop(receive);
     outcome
 }
 
-async fn serve_requests(socket: &Socket, input: smol::channel::Receiver<io::Result<Option<ClientMessage>>>,
-    relay: SocketAddr, counter: &Arc<ConnectionCounter>, tls: &BrowserTls) -> io::Result<()> {
+struct ActiveRequest {
+    cancel: smol::channel::Sender<()>,
+    task: smol::Task<io::Result<()>>,
+}
+
+async fn serve_requests<'a>(executor: &smol::LocalExecutor<'a>, socket: &'a Socket, input: smol::channel::Receiver<io::Result<Option<ClientMessage>>>,
+    relay: SocketAddr, counter: &'a Arc<ConnectionCounter>, tls: &'a BrowserTls) -> io::Result<()> {
+    let (completed, finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+    let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     let mut last = 0;
-    while let Some(command) = input.recv().await.map_err(|_| io::ErrorKind::UnexpectedEof)?? {
-        let (id, url, parameters) = match command {
-            ClientMessage::Fetch { id, url, parameters } if id > last => (id, url, parameters),
-            ClientMessage::Cancel { id } if id == last => continue,
-            _ => return Err(protocol("unexpected network command")),
+    loop {
+        let next = smol::future::or(async { Err(finished.recv().await) }, async { Ok(input.recv().await) }).await;
+        let command = match next {
+            Ok(command) => command.map_err(|_| io::ErrorKind::UnexpectedEof)??,
+            Err(finished) => {
+                let id = finished.expect("the network owner retains the completion sender");
+                active.remove(&id).expect("the completed request is active").task.await?;
+                continue;
+            }
         };
-        last = id;
-        let outcome = execute(socket, &input, id, &url, parameters, relay, counter, tls).await?;
-        let result = match outcome {
-            ExchangeOutcome::Finished(result) => result,
-            ExchangeOutcome::Control(command) => match command {
-                None => return Ok(()),
-                Some(ClientMessage::Cancel { id: target }) if target == id => {
-                    socket.send(&ServerMessage::Cancelled { id }).await?;
-                    continue;
+        match command {
+            None => return Ok(()),
+            Some(ClientMessage::Cancel { id }) if id <= last => {
+                if let Some(request) = active.get(&id) { let _ = request.cancel.try_send(()); }
+            }
+            Some(ClientMessage::Fetch { id, url, parameters }) if id > last => {
+                last = id;
+                if active.len() == MAX_ACTIVE_REQUESTS {
+                    socket.send(&ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
+                } else {
+                    let (cancel, cancelled) = smol::channel::bounded(1);
+                    let completed = completed.clone();
+                    let task = executor.spawn(async move {
+                        let result = run_request(socket, id, &url, parameters, relay, counter, tls, &cancelled).await;
+                        let _ = completed.try_send(id);
+                        result
+                    });
+                    active.insert(id, ActiveRequest { cancel, task });
                 }
-                _ => return Err(protocol("unexpected command during a network request")),
-            },
-        };
-        let ProcessResponse { response, encoded_length } = match result {
-            Ok(response) if response.response.body.len() <= MAX_DOCUMENT_BYTES => response,
-            Err(error) => {
-                socket.send(&ServerMessage::Failed { id, code: error.net_error().unwrap_or(crate::cdp::ERR_FAILED) }).await?;
-                continue;
             }
-            Ok(_) => {
-                socket.send(&ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
-                continue;
-            }
-        };
-        for bytes in response.body.chunks(BODY_FRAME) {
-            socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?;
+            Some(_) => return Err(protocol("unexpected network command")),
         }
-        socket.send(&ServerMessage::Finished { id, encoded_length }).await?;
     }
-    Ok(())
+}
+
+async fn run_request(socket: &Socket, id: u64, url: &str, parameters: Option<DocumentParameters>, relay: SocketAddr,
+    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>) -> io::Result<()> {
+    let result = match execute(socket, id, url, parameters, relay, counter, tls, cancelled).await? {
+        Some(response) => response,
+        None => return socket.send(&ServerMessage::Cancelled { id }).await,
+    };
+    let ProcessResponse { response, encoded_length } = match result {
+        Ok(response) if response.response.body.len() <= MAX_DOCUMENT_BYTES => response,
+        Err(error) => {
+            return socket.send(&ServerMessage::Failed { id, code: error.net_error().unwrap_or(crate::cdp::ERR_FAILED) }).await;
+        }
+        Ok(_) => return socket.send(&ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await,
+    };
+    for bytes in response.body.chunks(BODY_FRAME) {
+        if cancelled.try_recv().is_ok() { return socket.send(&ServerMessage::Cancelled { id }).await; }
+        socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?;
+    }
+    socket.send(&ServerMessage::Finished { id, encoded_length }).await
 }
 
 enum Exchange {
-    Done(ExchangeOutcome),
+    Cancelled,
     Head(NetworkHead),
-}
-
-enum ExchangeOutcome {
-    Control(Option<ClientMessage>),
     Finished(Result<ProcessResponse, FetchError>),
 }
 
-async fn execute(socket: &Socket, input: &smol::channel::Receiver<io::Result<Option<ClientMessage>>>,
-    id: u64, url: &str, parameters: Option<DocumentParameters>, relay: SocketAddr, counter: &Arc<ConnectionCounter>, tls: &BrowserTls)
-    -> io::Result<ExchangeOutcome> {
+async fn execute(socket: &Socket, id: u64, url: &str, parameters: Option<DocumentParameters>, relay: SocketAddr,
+    counter: &Arc<ConnectionCounter>, tls: &BrowserTls, cancelled: &smol::channel::Receiver<()>)
+    -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
     let mut request = pin!(document(relay, Arc::clone(counter), url, parameters, tls, deadline, observe));
     let mut reported = false;
     loop {
-        let control = async {
-            let command = input.recv().await.map_err(|_| io::ErrorKind::UnexpectedEof)??;
-            Ok::<_, io::Error>(Exchange::Done(ExchangeOutcome::Control(command)))
-        };
+        let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
         let head = async {
-            if !reported && let Ok(head) = heads.recv().await { return Ok(Exchange::Head(head)); }
+            if !reported && let Ok(head) = heads.recv().await { return Exchange::Head(head); }
             std::future::pending().await
         };
-        let finished = async { Ok(Exchange::Done(ExchangeOutcome::Finished(request.as_mut().await))) };
-        match smol::future::or(control, smol::future::or(head, finished)).await? {
-            Exchange::Done(ExchangeOutcome::Control(command)) => return Ok(ExchangeOutcome::Control(command)),
+        let finished = async { Exchange::Finished(request.as_mut().await) };
+        match smol::future::or(control, smol::future::or(head, finished)).await {
+            Exchange::Cancelled => return Ok(None),
             Exchange::Head(head) => {
                 socket.send(&ServerMessage::Head { id, head }).await?;
                 reported = true;
             }
-            Exchange::Done(ExchangeOutcome::Finished(result)) => {
+            Exchange::Finished(result) => {
                 if !reported && let Ok(head) = heads.try_recv() {
                     socket.send(&ServerMessage::Head { id, head }).await?;
                 } else if !reported && result.is_ok() {
                     return Err(protocol("the network transport finished without a response head"));
                 }
-                return Ok(ExchangeOutcome::Finished(result));
+                return Ok(Some(result));
             }
         }
     }

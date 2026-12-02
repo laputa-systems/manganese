@@ -632,10 +632,12 @@ witness to that child. The appliance client observes the loader and response hea
 while the peer still holds the body. It reads the completed body and sends the
 learned cookie on the next request. Closing a CDP target cancels its pending relay
 connection, after which the same child accepts another request. Browser shutdown
-closes the control connection and reaps the child.
+closes the control connection and reaps the child. A stalled target can share
+the child with another document. The child handles up to 32 active requests and
+labels each head, body and terminal response with its request identity.
 
-The witness uses one active document per child. Process-backed cache, connection
-pooling, subresources, downloads, persistence and the production sandbox remain
+Process-backed cache, connection pooling, subresources, downloads, persistence
+and the production sandbox remain
 open, along with the GPU worker and appliance role checks.
 
 ```sh

@@ -26,6 +26,34 @@ impl Drop for CdpProbe {
     }
 }
 
+fn held_target(endpoint: &str, url: &str) -> CdpProbe {
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/initial_navigation.py");
+    let child = Command::new("python3").arg("-B").arg(harness).args([endpoint, url, "attach"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut probe = CdpProbe(child);
+    let mut target = String::new();
+    BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut target).unwrap();
+    assert!(!target.trim().is_empty());
+    probe
+}
+
+fn close_target(mut probe: CdpProbe) {
+    writeln!(probe.0.stdin.take().unwrap(), "close").unwrap();
+    assert!(probe.0.wait().unwrap().success());
+}
+
+fn wait_signal(receiver: smol::channel::Receiver<()>) -> bool {
+    smol::block_on(smol::future::or(async { receiver.recv().await.is_ok() },
+        async { smol::Timer::after(Duration::from_secs(5)).await; false }))
+}
+
+fn check_navigation(endpoint: &str, url: &str) {
+    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_navigation.py");
+    let output = Command::new("python3").arg("-B").arg(harness)
+        .args([endpoint, url, "200", "http/1.1", url]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 #[test]
 fn an_execed_network_role_sends_http_and_verified_tls_through_socks() {
     let origin = HttpsOrigin::new(OriginScript::Respond {
@@ -138,24 +166,34 @@ fn closing_a_cdp_target_cancels_the_childs_document_and_reuses_the_role() {
     let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![first, second]));
     let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), spawn(relay.address())).unwrap();
     let endpoint = format!("http://{}", service.endpoint().local_addr());
-    let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint");
-    let child = Command::new("python3").arg("-B").arg(harness.join("initial_navigation.py"))
-        .args([&endpoint, "https://verified.https.test/stalled", "attach"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut probe = CdpProbe(child);
-    let mut target = String::new();
-    BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut target).unwrap();
-    assert!(!target.trim().is_empty());
-    let signal = |receiver: smol::channel::Receiver<()>| smol::block_on(smol::future::or(async { receiver.recv().await.unwrap(); true },
-        async { smol::Timer::after(Duration::from_secs(5)).await; false }));
-    assert!(signal(seen));
-    writeln!(probe.0.stdin.take().unwrap(), "close").unwrap();
-    assert!(probe.0.wait().unwrap().success());
-    assert!(signal(closed));
-    let url = "https://verified.https.test/after-close";
-    let output = Command::new("python3").arg("-B").arg(harness.join("document_navigation.py"))
-        .args([&endpoint, url, "200", "http/1.1", url]).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let probe = held_target(&endpoint, "https://verified.https.test/stalled");
+    assert!(wait_signal(seen));
+    close_target(probe);
+    assert!(wait_signal(closed));
+    check_navigation(&endpoint, "https://verified.https.test/after-close");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn a_stalled_cdp_target_does_not_block_another_document_in_the_same_role() {
+    let (request_seen, seen) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
+    let stalled = HttpsOrigin::new(OriginScript::HoldResponse { request_seen, observed });
+    let healthy = || HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nworks".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![stalled, healthy(), healthy()]));
+    let service = NavigationService::start_with_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), spawn(relay.address())).unwrap();
+    let endpoint = format!("http://{}", service.endpoint().local_addr());
+    let probe = held_target(&endpoint, "https://verified.https.test/stalled");
+    assert!(wait_signal(seen));
+    check_navigation(&endpoint, "https://verified.https.test/concurrent");
+    assert!(matches!(closed.try_recv(), Err(smol::channel::TryRecvError::Empty)));
+    close_target(probe);
+    assert!(wait_signal(closed));
+    check_navigation(&endpoint, "https://verified.https.test/after-close");
     drop(service);
     relay.stop_and_join();
 }
