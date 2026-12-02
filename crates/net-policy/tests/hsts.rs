@@ -1,0 +1,58 @@
+use std::time::{Duration, Instant};
+use net_policy::hsts::HstsState;
+use url_parser::Url;
+
+fn url(value: &str) -> Url { Url::parse(value).unwrap() }
+
+#[test]
+fn admission_upgrades_and_expires_with_subdomains() {
+    let now = Instant::now();
+    let mut state = HstsState::default();
+    assert!(state.observe_authenticated_https(&url("https://Example.com./"), "max-age=10; includeSubDomains", now));
+    assert_eq!(state.upgrade(&url("http://a.example.com:80/path?q=1#f"), now).unwrap().as_str(), "https://a.example.com/path?q=1#f");
+    assert_eq!(state.upgrade(&url("http://example.com:8080/"), now).unwrap().as_str(), "https://example.com:8080/");
+    assert_eq!(state.upgrade(&url("http://example.com:443/"), now).unwrap().as_str(), "https://example.com/");
+    assert!(state.upgrade(&url("http://notexample.com/"), now).is_none());
+    assert!(state.upgrade(&url("http://example.com/"), now + Duration::from_secs(10)).is_some());
+    assert!(state.upgrade(&url("http://example.com/"), now + Duration::from_secs(11)).is_none());
+}
+
+#[test]
+fn removal_and_nearest_matching_ancestor() {
+    let now = Instant::now();
+    let mut state = HstsState::default();
+    let parent = url("https://example.com/");
+    let child = url("https://a.example.com/");
+    assert!(state.observe_authenticated_https(&parent, "max-age=100; includeSubDomains", now));
+    assert!(state.observe_authenticated_https(&child, "max-age=100", now));
+    assert!(state.upgrade(&url("http://x.a.example.com/"), now).is_some());
+    assert!(state.observe_authenticated_https(&child, "max-age=0", now));
+    assert!(state.upgrade(&url("http://a.example.com/"), now).is_some());
+    assert!(state.observe_authenticated_https(&parent, "max-age=0", now));
+    assert!(state.upgrade(&url("http://a.example.com/"), now).is_none());
+}
+
+#[test]
+fn parses_chromium_directives_and_preserves_state_on_invalid_header() {
+    let now = Instant::now();
+    let mut state = HstsState::default();
+    let host = url("https://example.com/");
+    for value in ["max-age=1", ";; MaX-aGe = \"123\"; includeSubDomains; x=\"a;b\"; x=token;", "max-age=999999999999999999999999999999"] {
+        assert!(state.observe_authenticated_https(&host, value, now), "{value}");
+    }
+    for value in ["", "max-age=", "max-age=-1", "max-age=+1", "max-age=1x", "max-age=1; MAX-AGE=2", "max-age=1; includeSubDomains=\"\"", "max-age=1; includeSubDomains; includesubdomains", "max-age=1; x=", "max-age=1; x=bad@value", "max-age=1; x=\"unterminated"] {
+        assert!(!state.observe_authenticated_https(&host, value, now), "{value}");
+    }
+    assert!(state.upgrade(&url("http://example.com/"), now + Duration::from_secs(365 * 86400)).is_some());
+    assert!(state.upgrade(&url("http://example.com/"), now + Duration::from_secs(365 * 86400 + 1)).is_none());
+}
+
+#[test]
+fn rejects_ineligible_hosts_and_non_https_observations() {
+    let now = Instant::now();
+    let mut state = HstsState::default();
+    for host in ["http://example.com/", "https://127.0.0.1/", "https://[::1]/", "https://localhost/", "https://a.localhost./", "https://bad..example/", "https://example.-bad/"] {
+        assert!(!state.observe_authenticated_https(&url(host), "max-age=100; includeSubDomains", now), "{host}");
+    }
+    assert!(state.upgrade(&url("https://example.com/"), now).is_none());
+}

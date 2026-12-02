@@ -27,3 +27,5 @@ mod tests;
 
 #[doc(inline)]
 pub use settings::CookieSettings;
+
+pub mod hsts;
