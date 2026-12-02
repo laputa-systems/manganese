@@ -958,9 +958,14 @@ For ordinary `newfstatat` pathname queries the network filter checks the
 directory descriptor first (`EPERM` unless it is `AT_FDCWD`), then the flags
 (`EINVAL` for bits other than `AT_SYMLINK_NOFOLLOW`). Valid ungranted queries
 return `EACCES`. Combining `AT_EMPTY_PATH` with another flag returns `EPERM`.
-The exact `AT_EMPTY_PATH` case still goes to the kernel, which accepts a
-nonempty pathname with that flag. Closing this gap requires inspecting the
-pathname and issuing only `fstat` on the held descriptor for an empty string.
+With exactly `AT_EMPTY_PATH`, the seccomp filter traps the syscall. The
+SIGSYS handler asks the kernel to copy one pathname byte from its own process.
+A nonempty pathname returns `EPERM`. An empty string issues `fstat` on the
+original descriptor, preserving the kernel's metadata and descriptor errors.
+The path never reaches a filesystem lookup. The fixture checks the preopened
+file's device, inode and size, an invalid descriptor, and an ungranted symlink.
+This targeted probe uses `process_vm_readv`, which is outside the frozen
+syscall census. Qualification of this path against the release ABI stays open.
 Broker IPC and positive grants remain open. [Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
 and [broker denial errno](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/sandbox_linux.cc#550)
 

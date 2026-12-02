@@ -173,11 +173,14 @@ const STATX_POLICY: [sock_filter; 5] = [
     result(SECCOMP_RET_ERRNO | EPERM as u32),
 ];
 
+const SYS_SECCOMP_SIGNAL_CODE: i32 = 1;
+const STATAT_TRAP: u32 = 1;
+
 const STATAT_POLICY: [sock_filter; 13] = [
     equal(libc::SYS_newfstatat as u32, 0, 1, 13),
     load(arg(3)),
     equal(libc::AT_EMPTY_PATH as u32, 2, 3, 4),
-    result(SECCOMP_RET_ALLOW),
+    result(SECCOMP_RET_TRAP | STATAT_TRAP),
     sock_filter { code: (BPF_JMP | BPF_JSET | BPF_K) as u16, jt: 5, jf: 0, k: libc::AT_EMPTY_PATH as u32 },
     load(arg(0)),
     equal(libc::AT_FDCWD as u32, 6, 7, 10),
@@ -266,17 +269,94 @@ impl NetworkSandbox {
     }
 }
 
+extern "C" fn network_sigsys(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    // SAFETY: SA_SIGINFO supplies initialized siginfo and ucontext records for this handler.
+    let (code, tag) = unsafe { ((*info).si_code, (*info).si_errno) };
+    if code != SYS_SECCOMP_SIGNAL_CODE || tag != STATAT_TRAP as i32 {
+        // SAFETY: restore the default fatal disposition and deliver the signal to this thread.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+            libc::_exit(128 + signal);
+        }
+    }
+
+    let frame = context.cast::<libc::ucontext_t>();
+    // SAFETY: Linux x86-64 stores the interrupted syscall arguments in these general registers.
+    let regs = unsafe { (*frame).uc_mcontext.gregs };
+    // SAFETY: this handler runs synchronously on the interrupted thread and preserves its errno.
+    let errno = unsafe { libc::__errno_location() };
+    // SAFETY: musl provides a live errno slot for each thread.
+    let saved_errno = unsafe { *errno };
+    let mut first = 0u8;
+    let local = libc::iovec { iov_base: (&raw mut first).cast(), iov_len: 1 };
+    let remote = libc::iovec { iov_base: regs[libc::REG_RSI as usize] as *mut _, iov_len: 1 };
+    let result = if regs[libc::REG_R10 as usize] != i64::from(libc::AT_EMPTY_PATH) {
+        -i64::from(EPERM)
+    } else {
+        // SAFETY: the kernel validates the caller's pathname address and copies at most one byte
+        // into the live local buffer. The source is restricted to this process.
+        let count = unsafe { libc::process_vm_readv(libc::getpid(), &raw const local, 1, &raw const remote, 1, 0) };
+        if count < 0 {
+            // SAFETY: process_vm_readv set this thread's errno.
+            -i64::from(unsafe { *errno })
+        } else if count != 1 {
+            -i64::from(libc::EFAULT)
+        } else if first != 0 {
+            -i64::from(EPERM)
+        } else {
+            // SAFETY: fstat receives only the original descriptor and a kernel-checked output address.
+            let rc = unsafe { libc::syscall(libc::SYS_fstat, regs[libc::REG_RDI as usize], regs[libc::REG_RDX as usize]) };
+            // SAFETY: a failed syscall sets the current thread's errno.
+            if rc < 0 { -i64::from(unsafe { *errno }) } else { rc }
+        }
+    };
+    // SAFETY: the kernel resumes this thread with RAX as the syscall result on signal return.
+    unsafe {
+        *errno = saved_errno;
+        (*frame).uc_mcontext.gregs[libc::REG_RAX as usize] = result;
+    }
+}
+
+fn install_sigsys() -> io::Result<libc::sigaction> {
+    // SAFETY: zero initializes the Linux signal mask and unused sigaction fields.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = network_sigsys as *const () as usize;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+    let mut previous = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: the action holds a process-lifetime SA_SIGINFO handler and previous is writable.
+    if unsafe { libc::sigaction(libc::SIGSYS, &raw const action, previous.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sigaction initialized the previous disposition on success.
+    let previous = unsafe { previous.assume_init() };
+    if previous.sa_sigaction != libc::SIG_DFL {
+        // SAFETY: restore the initialized disposition this installation would otherwise displace.
+        if unsafe { libc::sigaction(libc::SIGSYS, &raw const previous, std::ptr::null_mut()) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        return Err(io::Error::other("network worker expected the default SIGSYS disposition"));
+    }
+    Ok(previous)
+}
+
 pub(crate) fn install() -> io::Result<&'static NetworkSandbox> {
     rustix::thread::set_no_new_privs(true)?;
+    let previous = install_sigsys()?;
     let program = sock_fprog { len: NETWORK_FILTER.len() as u16, filter: NETWORK_FILTER.as_ptr().cast_mut() };
     // SAFETY: seccomp copies this valid UAPI descriptor and the static instruction array
     // synchronously. The kernel never writes through the program's instruction pointer.
     let result = unsafe { libc::syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &raw const program) };
-    match result {
-        0 => Ok(INSTALLED.get_or_init(|| NetworkSandbox(()))),
-        -1 => Err(io::Error::last_os_error()),
-        thread => Err(io::Error::other(format!("seccomp could not synchronize thread {thread}"))),
+    let failure = match result {
+        0 => return Ok(INSTALLED.get_or_init(|| NetworkSandbox(()))),
+        -1 => io::Error::last_os_error(),
+        thread => io::Error::other(format!("seccomp could not synchronize thread {thread}")),
+    };
+    // SAFETY: filter installation failed, so the process can restore its previous disposition.
+    if unsafe { libc::sigaction(libc::SIGSYS, &raw const previous, std::ptr::null_mut()) } == -1 {
+        return Err(io::Error::other(format!("{failure}; restoring SIGSYS: {}", io::Error::last_os_error())));
     }
+    Err(failure)
 }
 
 #[cfg(test)]
@@ -446,10 +526,12 @@ mod tests {
             (libc::AT_FDCWD, libc::AT_SYMLINK_NOFOLLOW, libc::EACCES),
             (libc::AT_FDCWD, libc::AT_NO_AUTOMOUNT, libc::EINVAL),
             (input.as_raw_fd(), libc::AT_NO_AUTOMOUNT, EPERM),
+            (libc::AT_FDCWD, libc::AT_EMPTY_PATH, EPERM),
             (input.as_raw_fd(), libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW, EPERM),
         ] {
             assert_eq!(statat(fd, &link_name, flags).err().unwrap().raw_os_error(), Some(errno));
         }
+        assert_eq!(statat(-1, c"", libc::AT_EMPTY_PATH).err().unwrap().raw_os_error(), Some(libc::EBADF));
         let after = statat(input.as_raw_fd(), c"", libc::AT_EMPTY_PATH).unwrap();
         assert_eq!((after.st_dev, after.st_ino, after.st_size), (inherited.st_dev, inherited.st_ino, 12));
         for syscall in [libc::SYS_stat, libc::SYS_lstat] {

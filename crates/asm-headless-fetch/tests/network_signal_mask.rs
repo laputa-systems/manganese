@@ -27,7 +27,7 @@ fn a_serving_worker_can_receive_sigterm_blocked_by_its_launcher() {
 #[test]
 #[ignore = "requires the M4 network standard library"]
 fn a_single_user_fault_signal_terminates_the_serving_worker() {
-    for signal in [libc::SIGBUS, libc::SIGSEGV] {
+    for signal in [libc::SIGBUS, libc::SIGSEGV, libc::SIGSYS] {
         // SAFETY: setrlimit reads a stack-local limit in the fork child.
         assert_worker_signal(signal, |command| unsafe {
             command.pre_exec(|| {
