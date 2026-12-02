@@ -1547,11 +1547,11 @@ pub(crate) async fn https_navigation(
 pub(crate) async fn https_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, info: &http1::request::RequestInfo,
     tls: &BrowserTls, pool: Option<(&DocumentSessions, &crate::resource_fetch::ResourcePoolKey)>,
-    head_gate: &crate::resource_fetch::ResponseHeadGate<'_>,
+    head_gate: &crate::resource_fetch::ResponseHeadGate<'_>, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
     if !canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
     let request = HttpsRequest::Resource { info, head_gate, pool };
-    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), &Cdp::disabled(), request, None)).await.outcome
+    Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), cdp, request, None)).await.outcome
 }
 
 pub(crate) async fn https_isolated_document(relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str,

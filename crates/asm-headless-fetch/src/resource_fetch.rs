@@ -360,7 +360,7 @@ impl ResourceTransport<'_> {
                 match info.url.scheme() {
                     Scheme::Http => crate::http_request_through(*relay, counter, url, info, None, None, &NetLog::disabled(),
                         &Cdp::disabled(), crate::content_decoding::BodyMode::Document, Some(&decide)).await,
-                    Scheme::Https => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide).await,
+                    Scheme::Https => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide, &Cdp::disabled()).await,
                 }
             }
             Self::Process(process) => {
