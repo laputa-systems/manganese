@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import gzip
 import hashlib
 import json
 import os
@@ -43,7 +44,8 @@ def capture(root: Path, run_dir: Path, host: str, path: str) -> bytes:
     return payload
 
 
-def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[bytes], http2: bool, body: bytes) -> dict:
+def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[bytes], http2: bool,
+              body: bytes, wire_body: bytes, compressed: bool) -> dict:
     def target(at: int) -> int:
         offset, = struct.unpack_from('<Q', payload, at)
         if not offset or offset % 8 or at + offset + 8 > len(payload):
@@ -73,10 +75,17 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
         raise ValueError('unexpected URLResponseHead layout')
     alpn = b'h2' if http2 else b'http/1.1'
     flags, connection = struct.unpack_from('<II', payload, head + 80)
-    status = octets(target(head + 32) + 8).split(b'\0', 1)[0]
+    raw_headers = octets(target(head + 32) + 8)
+    status, *fields = raw_headers.split(b'\0')
+    headers = [field.split(b':', 1) for field in fields if field]
+    lengths = [value.strip() for name, value in headers if name.lower() == b'content-length']
+    encodings = [value.strip() for name, value in headers if name.lower() == b'content-encoding']
+    if lengths != [str(len(wire_body)).encode()] or encodings != ([b'gzip'] if compressed else []):
+        raise ValueError('serialized headers differ from the origin representation')
+    length, = struct.unpack_from('<q', payload, head + 56)
     if (octets(head + 104) != alpn or connection != (4 if http2 else 1) or flags & 12 != (12 if http2 else 8)
             or status != (b'HTTP/1.1 200' if http2 else b'HTTP/1.1 200 OK')
-            or struct.unpack_from('<q', payload, head + 56)[0] != len(body)):
+            or length != (-1 if compressed else len(body)) or array(head + 272, 4)[1] != 0):
         raise ValueError('connection metadata differs from the negotiated protocol or origin response')
     ssl = target(head + 200)
     if struct.unpack_from('<II', payload, ssl) != (64, 0):
@@ -96,7 +105,7 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
             or (observed['keyExchangeGroup'], observed['protocol'], observed['cipher']) != ('X25519MLKEM768', 'TLS 1.3', 'AES_256_GCM')
             or signature != observed['serverSignatureAlgorithm']):
         raise ValueError('unexpected negotiated certificate or connection parameters')
-    return {'headers': octets(target(head + 32) + 8).hex(), 'length': len(body), 'encoded': struct.unpack_from('<q', payload, head + 64)[0],
+    return {'headers': raw_headers.hex(), 'length': None if length == -1 else length, 'encoded': struct.unpack_from('<q', payload, head + 64)[0],
             'alpn': alpn.decode('ascii'), 'body': body.hex(), 'peer': [cert.hex() for cert in peer],
             'verified': [cert.hex() for cert in verified], 'hashes': [key.hex() for key in keys], 'group': group,
             'signature': signature, 'connection': connection_status, 'certStatus': cert_status, 'knownRoot': bool(payload[ssl + 36] & 1), 'handshake': 'Full', 'ct': 'NotEnoughScts'}
@@ -105,6 +114,7 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/probes/abi/network_https_document.py --http2')
     parser.add_argument('--http2', action='store_true', help='negotiate HTTP/2 instead of HTTP/1.1')
+    parser.add_argument('--gzip', action='store_true', help='send a gzip-encoded document from the origin')
     parser.add_argument('--network-witness', type=Path, help='compare the candidate network-role-witness against the same origin')
     args = parser.parse_args()
     if os.uname().machine != 'x86_64':
@@ -117,12 +127,17 @@ def main() -> None:
     path = '/secure?x=' + '1' * 8192
     body = b'<!doctype html><link rel="icon" href="data:,">' + b'z' * 8192
     headers = b'Content-Type: text/html; charset=utf-8\r\nX-Document-Head: ' + b'r' * 8192 + b'\r\n'
-    case.update(path=path, http1_alpn=True, http1_response=http1('200 OK', headers, body))
+    wire_body = gzip.compress(body, mtime=0) if args.gzip else body
+    if args.gzip:
+        headers += b'Content-Encoding: gzip\r\n'
+    case.update(path=path, http1_alpn=True, http1_response=http1('200 OK', headers, wire_body))
     if args.http2:
-        size = str(len(body)).encode()
+        size = str(len(wire_body)).encode()
         block = (b'\x88\x00\x0econtent-length' + bytes([len(size)]) + size
                  + b'\x00\x0ccontent-type\x09text/html')
-        case['h2_response'] = [(1, 4, block.hex()), (0, 1, body.hex())]
+        if args.gzip:
+            block += b'\x00\x10content-encoding\x04gzip'
+        case['h2_response'] = [(1, 4, block.hex()), (0, 1, wire_body.hex())]
     categories = 'mojom,mojom.flow,disabled-by-default-mojom,loading'
     disabled, = (flag for flag in launch.appliance.HEADLESS_SWITCHES if flag.startswith('--disable-features='))
     result = fixture.run(cases, policy, trust, label='https-document-response', pinned_time=moment,
@@ -140,7 +155,7 @@ def main() -> None:
         raise ValueError('frozen document did not verify to the configured trust anchor')
     if observation['body'] != {'body': body.decode('ascii'), 'base64Encoded': False}:
         raise ValueError('frozen document body differs from origin bytes')
-    expected = check_tls(payload, response['securityDetails'], peer, verified, args.http2, body)
+    expected = check_tls(payload, response['securityDetails'], peer, verified, args.http2, body, wire_body, args.gzip)
     if args.network_witness:
         files = result['run_dir'] / 'fixture'
         (files / 'root.der').write_bytes(trust[0].der)

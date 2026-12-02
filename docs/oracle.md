@@ -1415,7 +1415,12 @@ parsed policy headers remain outside this comparison. Ordinary launcher
 navigation still uses the assembly protocol.
 
 Run `python3 -B oracle/probes/abi/network_https_document.py` on native
-x86-64 with the frozen launch inputs, and repeat with `--http2`. This
+x86-64 with the frozen launch inputs, and repeat with `--http2`. Add
+`--gzip` to either invocation to send the same document compressed.
+On both protocols Hydrogen preserves the encoded Content-Length and
+Content-Encoding in the serialized HTTP headers. Its URLResponseHead
+reports an unknown content length and an empty client-side decoder list,
+and CDP returns the exact decoded document. This
 headless diagnostic disables `NetworkServiceInProcess2` to observe the
 real browser/network channel.
 The probe traces the document URL to its URLLoaderClient and matches its
