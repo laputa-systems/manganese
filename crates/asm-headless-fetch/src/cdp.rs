@@ -7,6 +7,7 @@ use http1::response_headers::HttpResponseHeaders;
 
 pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
+pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
 pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
@@ -474,6 +475,7 @@ fn error_name(code: i32) -> &'static str {
     }
     match code {
         ERR_ABORTED => "ERR_ABORTED",
+        ERR_BLOCKED_BY_CLIENT => "ERR_BLOCKED_BY_CLIENT",
         -7 => "ERR_TIMED_OUT",
         -15 => "ERR_SOCKET_NOT_CONNECTED",
         -102 => "ERR_CONNECTION_REFUSED",

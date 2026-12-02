@@ -33,6 +33,7 @@ struct PageNetwork {
     publisher: EventPublisher,
     cookies: RefCell<cookies::CookieJar>,
     cache: Rc<crate::document_cache::DocumentCache>,
+    filters: Option<crate::adblock_seed::ProfileFilters>,
     sessions: crate::https::DocumentSessions,
     downloads: PathBuf,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
@@ -40,6 +41,17 @@ struct PageNetwork {
 
 impl PageNetwork {
     async fn request(&self, url: &str, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
+        let decision = self.filters.as_ref().and_then(|filters| filters.document(url));
+        let url = match decision.as_ref() {
+            Some(decision) if decision.blocked && !decision.exception => {
+                cdp.navigation_request_will_be_sent("GET", url, &[], None);
+                cdp.loading_failed(&crate::cdp::error_text(crate::cdp::ERR_BLOCKED_BY_CLIENT), false);
+                return Err(FetchError::BlockedByClient);
+            }
+            Some(decision) if !decision.exception => decision.rewritten_url.as_deref()
+                .filter(|rewritten| http1::request_url::RequestUrl::parse(rewritten).is_ok()).unwrap_or(url),
+            _ => url,
+        };
         let counter = Arc::clone(&self.counter);
         if url.starts_with("http://") {
             http_navigate(self.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
@@ -85,6 +97,8 @@ pub struct NavigationProfile {
     pub directory: PathBuf,
     /// Chromium's `--disk-cache-dir` override. Without it, cache data lives in the profile.
     pub disk_cache_root: Option<PathBuf>,
+    /// Verified, extracted offline filter bundle for the request policy.
+    pub adblock_seed: Option<PathBuf>,
 }
 
 /// The received result of a page's most recent completed navigation.
@@ -127,7 +141,7 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf) -> io::Result<Self> {
-        Self::start_with_profile_storage(address, relay, counter, tls, NavigationProfile { directory: profile, disk_cache_root: None })
+        Self::start_with_profile_storage(address, relay, counter, tls, NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None })
     }
 
     /// Starts with Chromium profile storage and the appliance download share.
@@ -148,7 +162,7 @@ impl NavigationService {
     /// # Errors
     /// Returns an I/O error if the endpoint, profile databases or document worker cannot start.
     pub fn start_with_profile_and_download_directory(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: PathBuf, downloads: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile(address, relay, counter, tls, Some(NavigationProfile { directory: profile, disk_cache_root: None }), downloads)
+        Self::start_for_profile(address, relay, counter, tls, Some(NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None }), downloads)
     }
 
     fn start_for_profile(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
@@ -162,8 +176,12 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let executor = Rc::new(smol::LocalExecutor::new());
             let sessions = crate::https::DocumentSessions::new(&executor);
-            let (cookies, history, disk) = match profile {
-                Some(NavigationProfile { directory, disk_cache_root }) => {
+            let (cookies, history, disk, filters) = match profile {
+                Some(NavigationProfile { directory, disk_cache_root, adblock_seed }) => {
+                    let filters = match adblock_seed.as_ref().map(|seed| crate::adblock_seed::ProfileFilters::open(seed, &directory)).transpose() {
+                        Ok(filters) => filters.flatten(),
+                        Err(error) => { let _ = ready.send(Err(error)); return; }
+                    };
                     let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Discard, Some(profile_cookies::CookieCrypto::posix()));
                     let Some(jar) = cookies::CookieJar::open(&directory.join("Default"), config) else {
                         let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
@@ -175,7 +193,7 @@ impl NavigationService {
                         Ok((guids, history)) => {
                             publisher.restore_downloads(guids);
                             let cache_data = disk_cache_root.as_ref().unwrap_or(&directory).join("Default/Cache/Cache_Data");
-                            (jar, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)))
+                            (jar, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)), filters)
                         }
                         Err(error) => {
                             let _ = ready.send(Err(io::Error::other(error)));
@@ -183,12 +201,12 @@ impl NavigationService {
                         }
                     }
                 }
-                None => (cookies::CookieJar::in_memory(), None, None),
+                None => (cookies::CookieJar::in_memory(), None, None, None),
             };
             let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
             let _clear_worker = executor.spawn(clears.serve(move || cache_to_clear.clear()));
-            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, cookies: RefCell::new(cookies) });
+            let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), relay, counter, tls: tls(), publisher, sessions, downloads, history, cache, filters, cookies: RefCell::new(cookies) });
             let _ = ready.send(Ok(()));
             smol::block_on(executor.run(consume(receiver, stopped, network, results, &executor)));
         })?;

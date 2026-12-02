@@ -840,6 +840,8 @@ pub enum FetchError {
     CancellationSourceClosed,
     /// The request target is not a canonical URL for the requested protocol.
     InvalidTarget,
+    /// The profile's request filters blocked the connection before egress.
+    BlockedByClient,
     /// A document redirect could not be followed.
     Redirect(RedirectFailure),
     /// The form could not be prepared for either protocol.
@@ -936,6 +938,7 @@ impl std::fmt::Display for FetchError {
             FetchError::Cancelled => f.write_str("the HTTPS request was cancelled"),
             FetchError::CancellationSourceClosed => f.write_str("the cancellation source closed before firing"),
             FetchError::InvalidTarget => f.write_str("the request requires a canonical URL for its protocol"),
+            FetchError::BlockedByClient => f.write_str("the profile blocked the request"),
             FetchError::Redirect(reason) => write!(f, "document redirect failed with {}", crate::cdp::error_text(reason.net_error())),
             FetchError::InvalidForm(error) => error.fmt(f),
             FetchError::StreamedUpload(error) => error.fmt(f),
@@ -948,7 +951,7 @@ impl std::error::Error for FetchError {
         match self {
             FetchError::Http1(_) | FetchError::SharedDocument(_) => None,
             FetchError::Http2(error) => Some(error),
-            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::Redirect(_) => None,
+            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::BlockedByClient | FetchError::Redirect(_) => None,
             FetchError::InvalidForm(error) => Some(error),
             FetchError::StreamedUpload(error) => Some(error),
         }
@@ -965,6 +968,7 @@ impl FetchError {
             FetchError::Http1(SendError::Transport(_)) => None,
             FetchError::Http2(error) => h2_net_error(error),
             FetchError::Cancelled => Some(crate::cdp::ERR_ABORTED),
+            FetchError::BlockedByClient => Some(crate::cdp::ERR_BLOCKED_BY_CLIENT),
             FetchError::Redirect(reason) => Some(reason.net_error()),
             FetchError::CancellationSourceClosed | FetchError::InvalidTarget => None,
             FetchError::InvalidForm(_) => None,

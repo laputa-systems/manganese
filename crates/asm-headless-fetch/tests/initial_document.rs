@@ -5,7 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use asm_headless_fetch::{Closing, FetchError, HttpsOrigin, NavigationService, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::{Closing, FetchError, HttpsOrigin, NavigationProfile, NavigationService, OriginScript, RelayMode, fixture_tls, spawn_relay};
 
 struct Probe(Child);
 
@@ -50,6 +50,56 @@ fn wait_signal(receiver: &smol::channel::Receiver<()>) -> bool {
         smol::Timer::after(Duration::from_secs(5)).await;
         false
     }))
+}
+
+#[test]
+fn profile_adblock_toggle_controls_the_connection_for_a_document() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("document-filters-{}", std::process::id()));
+    let profile = root.join("profile");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(profile.join("Default")).unwrap();
+    std::fs::create_dir_all(seed.join("assets/filters")).unwrap();
+    std::fs::write(seed.join("assets/assets.json"), br#"{"test":{"content":"filters","contentURL":"assets/filters/test.txt"}}"#).unwrap();
+    std::fs::write(seed.join("assets/filters/test.txt"), "!#if env_chromium\n||forms.test^$document\n!#endif\n").unwrap();
+    std::fs::write(seed.join("resources.json"), b"[]").unwrap();
+    check_profile_adblock(&profile, &seed, "/filter");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires the extracted, verified Hydrogen filter bundle in MANGANESE_ADBLOCK_SEED"]
+fn hydrogen_seed_controls_live_document_egress() {
+    let seed = std::env::var_os("MANGANESE_ADBLOCK_SEED").expect("set the verified filter bundle directory");
+    let profile = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("document-filter-profile-{}", std::process::id()));
+    std::fs::create_dir_all(profile.join("Default")).unwrap();
+    check_profile_adblock(&profile, Path::new(&seed), "/page/bouncy.php?ad=1");
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+fn check_profile_adblock(profile: &Path, seed: &Path, path: &str) {
+    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain";
+    for enabled in [true, false] {
+        let mut preferences = profile_preferences::Preferences::load(profile).unwrap();
+        preferences.set_adblock(enabled).unwrap();
+        preferences.save().unwrap();
+        let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });
+        let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+            Arc::clone(relay.counter()), fixture_tls, NavigationProfile { directory: profile.into(), disk_cache_root: None, adblock_seed: Some(seed.into()) }).unwrap();
+        let (mut probe, target) = page(&service, &format!("http://forms.test{path}"));
+        finish(&mut probe, "detach");
+        let outcome = completion(&service, &target).outcome;
+        let requests = relay.observations().request_bytes.lock().unwrap();
+        if enabled {
+            assert!(matches!(outcome, Err(FetchError::BlockedByClient)));
+            assert!(requests.is_empty(), "a filtered navigation did not reach the relay");
+        } else {
+            assert_eq!(outcome.unwrap().body, b"plain");
+            assert!(requests.starts_with(format!("GET {path} ").as_bytes()));
+        }
+        drop(requests);
+        drop(service);
+        relay.stop_and_join();
+    }
 }
 
 #[test]

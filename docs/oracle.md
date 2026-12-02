@@ -441,6 +441,32 @@ The shared-file changes are the `Cargo.lock` entries for the assembly, `h2-clien
 and the vendored h12tiny-client and laputa-h2-futures-lite crates; `Cargo.toml` already includes
 `crates/*` as workspace members. The parent integrates lock changes serially.
 
+### Offline document adblock
+
+The document service can load Hydrogen's pinned offline filter bundle through
+`NavigationProfile::adblock_seed`. It reads `Default/Preferences`, applies `adblock.enabled`,
+selects the default bundled sources and profile overrides, and compiles their desktop rules
+using adblock-rust 0.13.2 and the browser's public suffix data. The request path consults the
+filter before accessing the cache or opening SOCKS. The top-level witness sees zero relay
+requests with filtering on and one origin GET with it off.
+
+Fetch and verify the bundled filter archive named by `adblock_inputs.adblock_filters` in
+`oracle/build/config/inputs.lock`. Extract it into an empty directory and point
+`MANGANESE_ADBLOCK_SEED` there. Run:
+
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document hydrogen_seed_controls_live_document_egress -- --include-ignored
+python3 -B oracle/harness/devtools-endpoint/document_adblock_frozen.py \
+  /absolute/path/to/browser/chrome .work/tmp
+```
+
+The native Hydrogen r2 witness waits for its first filter generation to be installed.
+It verifies the same document decision and checks the appliance no-cors URL against a
+loopback SOCKS recorder. The candidate matcher recognizes that URL as a Fetch request.
+Renderer requests, resource redirects, regional selection, CNAME, scriptlets, cosmetic
+filtering and embedding the bundle into the final binary remain open.
+
 ## Bidirectional storage witness: `profile-handoff`
 
 `make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against
@@ -768,11 +794,9 @@ The six cases are:
 
 The browser-facing evidence is the reopened profile: Hydrogen's own Preferences parser accepts the
 Rust-written file and its rewrite keeps the toggled key, while the five rewritten values show why
-byte equality is not the consumer. The limits: contract 6.4's behavioral check (with the flag true
-a page's `no-cors` fetch of `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js` opens
-no connection, with it false it opens one) needs R03's adblock implementation, so it is not part of
-this witness; the crate reads the whole document into the accepted JSON stack rather than editing
-bytes, so a Preferences file outside JSON is refused rather than repaired.
+byte equality is not the consumer. The [document adblock witness](#offline-document-adblock)
+exercises the live toggle. Contract 6.4 still requires the candidate's renderer no-cors path.
+The crate reads the whole document into the accepted JSON stack and refuses files outside JSON.
 
 ### What remains for the full M3 `profile-format` box
 

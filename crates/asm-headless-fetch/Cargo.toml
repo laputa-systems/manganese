@@ -9,9 +9,12 @@ percent-encoding = "2.3.2"
 rustix = { version = "1.1.6", features = ["fs"] }
 http-cache = { path = "../http-cache" }
 manganese-url = { path = "../url" }
+manganese-adblock = { path = "../adblock" }
 cookies = { path = "../cookies" }
 profile-cookies = { path = "../profile-cookies" }
 profile-history = { path = "../profile-history" }
+profile-preferences = { path = "../profile-preferences" }
+serde_json_lenient = "=0.2.4"
 devtools-endpoint = { path = "../devtools-endpoint" }
 runtime = { path = "../runtime" }
 h2-client = { path = "../h2-client" }

@@ -38,6 +38,7 @@ pub use https::{
 mod cdp;
 pub use cdp::Cdp;
 
+mod adblock_seed;
 mod content_decoding;
 mod document_cache;
 mod download;

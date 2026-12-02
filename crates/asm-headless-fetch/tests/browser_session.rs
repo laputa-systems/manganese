@@ -144,7 +144,7 @@ fn run_disk_cache_probe(browser: Option<&Path>) {
     while let Some(start) = responses.next() {
         assert_eq!(start.unwrap(), "start");
         let counter = Arc::new(ConnectionCounter::default());
-        let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")) };
+        let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")), adblock_seed: None };
         let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
             Arc::clone(&counter), fixture_tls, storage).unwrap();
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
