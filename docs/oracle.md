@@ -1355,13 +1355,17 @@ The probe saves the first and final client frames as
 `document-client-head.bin` and `document-client-end.bin`. Their Mojo payloads
 are in shared memory and do not appear in the socket capture.
 
-The services crate decodes the captured client-head framing, adopts its sealed
-2 MiB body mapping, and exposes the published portion of its byte ring. Run
-`cargo test --locked --offline --target x86_64-unknown-linux-musl -p services`
-for the descriptor-transfer and ring-wrap regression. It passes a real memfd
-over the private socket, consumes the initial range, applies a producer update,
-and checks the subsequent bytes. The document launcher still needs to connect
-these operations to native URLLoaderClient delivery and return read credit.
+The services crate can create and receive the sealed 2 MiB response body
+mapping. The producer transfers a fresh consumer endpoint with the shared
+response-head payload and control portal. It writes at most the unacknowledged
+ring's remaining space. The consumer reads published bytes, and its four-byte
+read counts release the corresponding slots for reuse. The musl services tests
+compare the generated frame with Hydrogen's capture, transfer the actual memfd
+over a private socket, fill the ring, withhold read credit, and verify the bytes
+after reuse. Run
+`cargo test --locked --offline --target x86_64-unknown-linux-musl -p services`.
+The document launcher still needs to send the response through URLLoaderClient
+and carry the byte counts on the live control portal.
 
 Document requests and responses still use the assembly transport. Native
 CreateLoaderAndStart, client callbacks, multiple contexts and context updates

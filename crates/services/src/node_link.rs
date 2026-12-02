@@ -102,7 +102,7 @@ impl Mapping {
     }
 }
 
-fn random_name() -> io::Result<[u8; 16]> {
+pub(crate) fn random_name() -> io::Result<[u8; 16]> {
     let mut bytes = [0; 16];
     let mut remaining = &mut bytes[..];
     while !remaining.is_empty() {
@@ -149,6 +149,13 @@ fn invitation(ticks: i64, portals: u32, broker: &[u8], receiver: &[u8], guid: &[
     data
 }
 
+pub(crate) fn shared_region(size: usize) -> io::Result<std::os::fd::OwnedFd> {
+    let fd = memfd_create("shared-memory-region", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL)?;
+    ftruncate(&fd, size as u64)?;
+    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+    Ok(fd)
+}
+
 pub(super) fn offer(stream: &UnixStream) -> io::Result<Mapping> {
     static BROKER: OnceLock<[u8; 16]> = OnceLock::new();
     let broker = match BROKER.get() {
@@ -159,9 +166,7 @@ pub(super) fn offer(stream: &UnixStream) -> io::Result<Mapping> {
         }
     };
     let frame = invitation(crate::network_greeting::ticks_us(), BROKER_PORTALS, broker, &random_name()?, &random_name()?);
-    let fd = memfd_create("shared-memory-region", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL)?;
-    ftruncate(&fd, PRIMARY_BYTES as u64)?;
-    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+    let fd = shared_region(PRIMARY_BYTES)?;
     let mapping = Mapping::map(fd.as_fd())?;
     // SAFETY: only this process owns the new, fixed-size, zero-filled region until descriptor transfer.
     let bytes = unsafe { std::slice::from_raw_parts_mut(mapping.0.as_ptr().cast::<u8>(), PRIMARY_BYTES) };

@@ -1,6 +1,5 @@
-use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -8,7 +7,9 @@ use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use super::{InlineParcel, RouterTransfer};
-use crate::NodeLinkMemory;
+use crate::{DataFragment, NodeLinkMemory, RouterState};
+
+const CAPACITY: usize = 2 * 1024 * 1024;
 
 fn words(bytes: &[u8], expected: &[u32]) -> bool {
     bytes.len() == expected.len() * 4 && bytes.chunks_exact(4).zip(expected).all(|(field, value)| field == value.to_le_bytes())
@@ -20,16 +21,38 @@ fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid 
 /// drained back to the producer on the transferred control portal.
 #[derive(Debug)]
 pub struct BodyPipe {
-    mapping: NonNull<u8>,
-    capacity: usize,
+    mapping: PipeMapping,
     offset: usize,
     available: usize,
 }
 
-impl Drop for BodyPipe {
+#[derive(Debug)]
+struct PipeMapping(NonNull<u8>);
+
+impl PipeMapping {
+    fn map(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        if !fcntl_get_seals(fd)?.contains(SealFlags::SHRINK | SealFlags::GROW) { return Err(invalid()); }
+        let stat = rustix::fs::fstat(fd)?;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile || stat.st_size != CAPACITY as i64 {
+            return Err(invalid());
+        }
+        // SAFETY: the descriptor has a fixed extent. This fresh shared mapping exposes no Rust slices.
+        let address = unsafe { mmap(std::ptr::null_mut(), CAPACITY, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, fd, 0)? };
+        Ok(Self(NonNull::new(address.cast()).expect("Linux selected a nonzero mapping address")))
+    }
+
+    fn byte(&self, offset: usize) -> &AtomicU8 {
+        assert!(offset < CAPACITY);
+        let address = self.0.as_ptr().wrapping_add(offset);
+        // SAFETY: the sealed extent contains this aligned, initialized byte in a live read/write mapping.
+        unsafe { AtomicU8::from_ptr(address) }
+    }
+}
+
+impl Drop for PipeMapping {
     fn drop(&mut self) {
         // SAFETY: this owner holds the complete mapping and exposes no borrowed views of it.
-        unsafe { munmap(self.mapping.as_ptr().cast(), self.capacity) }.expect("unmap document body pipe");
+        unsafe { munmap(self.0.as_ptr().cast(), CAPACITY) }.expect("unmap document body pipe");
     }
 }
 
@@ -40,16 +63,10 @@ impl BodyPipe {
         let (offset, available, capacity) = (word(24), word(28), word(36));
         if !words(&driver[..24], &[8, 5, 24, 1, 1, 0]) || word(32) != 32
             || word(40) != 2 || word(44) != 0 || driver[48..] == [0; 16]
-            || capacity != 2 * 1024 * 1024 || offset >= capacity || available > capacity {
+            || capacity != CAPACITY || offset >= capacity || available > capacity {
             return Err(invalid());
         }
-        let file = File::from(descriptor);
-        if !fcntl_get_seals(&file)?.contains(SealFlags::SHRINK | SealFlags::GROW) { return Err(invalid()); }
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() != capacity as u64 { return Err(invalid()); }
-        // SAFETY: the descriptor has a sealed fixed extent. The new shared mapping is not shared as a Rust slice.
-        let address = unsafe { mmap(std::ptr::null_mut(), capacity, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, &file, 0)? };
-        Ok(Self { mapping: NonNull::new(address.cast()).expect("Linux selected a nonzero mapping address"), capacity, offset, available })
+        Ok(Self { mapping: PipeMapping::map(descriptor.as_fd())?, offset, available })
     }
 
     /// Adds the byte count carried by a producer control parcel.
@@ -58,7 +75,7 @@ impl BodyPipe {
     /// Rejects a zero write or a write larger than the remaining capacity.
     pub fn producer_update(&mut self, update: [u8; 4]) -> io::Result<()> {
         let count = u32::from_le_bytes(update) as usize;
-        if count == 0 || count > self.capacity - self.available { return Err(invalid()); }
+        if count == 0 || count > CAPACITY - self.available { return Err(invalid()); }
         self.available += count;
         Ok(())
     }
@@ -66,17 +83,92 @@ impl BodyPipe {
     /// Copies at most the published byte count, wrapping at the end of the ring.
     pub fn read(&mut self, output: &mut [u8]) -> usize {
         let count = output.len().min(self.available);
-        let first = count.min(self.capacity - self.offset);
+        let first = count.min(CAPACITY - self.offset);
         for (start, slice) in [(self.offset, 0..first), (0, first..count)] {
             for (index, byte) in output[slice].iter_mut().enumerate() {
-                let address = self.mapping.as_ptr().wrapping_add(start + index);
-                // SAFETY: the sealed extent contains this aligned, initialized byte in a live read/write mapping.
-                *byte = unsafe { AtomicU8::from_ptr(address) }.load(Ordering::Relaxed);
+                *byte = self.mapping.byte(start + index).load(Ordering::Relaxed);
             }
         }
         self.available -= count;
-        self.offset = (self.offset + count) % self.capacity;
+        self.offset = (self.offset + count) % CAPACITY;
         count
+    }
+}
+
+/// The writing end of a document response body pipe.
+#[derive(Debug)]
+pub struct BodyPipeProducer {
+    mapping: PipeMapping,
+    next: usize,
+    outstanding: usize,
+}
+
+/// The fresh consumer endpoint to attach to the initial URLLoaderClient response.
+#[derive(Debug)]
+pub struct BodyPipeGrant {
+    descriptor: OwnedFd,
+    guid: [u8; 16],
+}
+
+impl BodyPipeProducer {
+    /// Creates the fixed-size byte pipe and the consumer grant for the browser.
+    ///
+    /// # Errors
+    /// Returns an error if Linux cannot create or map the region or generate its identity.
+    pub fn create() -> io::Result<(Self, BodyPipeGrant)> {
+        let descriptor = crate::node_link::shared_region(CAPACITY)?;
+        let mapping = PipeMapping::map(descriptor.as_fd())?;
+        let guid = crate::node_link::random_name()?;
+        if guid == [0; 16] { return Err(invalid()); }
+        Ok((Self { mapping, next: 0, outstanding: 0 }, BodyPipeGrant { descriptor, guid }))
+    }
+
+    /// Copies bytes into the ring. Send the returned nonzero count on the control portal.
+    /// A full ring accepts zero bytes until a read acknowledgment arrives.
+    pub fn write(&mut self, bytes: &[u8]) -> usize {
+        let count = bytes.len().min(CAPACITY - self.outstanding);
+        let first = count.min(CAPACITY - self.next);
+        for (start, slice) in [(self.next, &bytes[..first]), (0, &bytes[first..count])] {
+            for (index, byte) in slice.iter().enumerate() {
+                self.mapping.byte(start + index).store(*byte, Ordering::Relaxed);
+            }
+        }
+        self.next = (self.next + count) % CAPACITY;
+        self.outstanding += count;
+        count
+    }
+
+    /// Releases space covered by a consumer control parcel.
+    ///
+    /// # Errors
+    /// Rejects a zero read or an acknowledgment exceeding the outstanding writes.
+    pub fn consumer_update(&mut self, update: [u8; 4]) -> io::Result<()> {
+        let count = u32::from_le_bytes(update) as usize;
+        if count == 0 || count > self.outstanding { return Err(invalid()); }
+        self.outstanding -= count;
+        Ok(())
+    }
+}
+
+impl BodyPipeGrant {
+    /// Encodes the consumer transfer with its payload fragment and control portal.
+    /// Reserve the router transfer before sending and commit both reservations after the write.
+    ///
+    /// # Errors
+    /// Rejects invalid routes or a payload length inconsistent with the reserved fragment.
+    pub fn into_frame(self, routing: InlineParcel, fragment: &DataFragment<'_>, portal: (u64, u64, &RouterState))
+        -> io::Result<([u8; 320], OwnedFd)> {
+        let transfer = RouterTransfer::shared_frame(routing, fragment, &[portal])?;
+        let mut frame = [0; 320];
+        frame[..transfer.len()].copy_from_slice(&transfer);
+        frame[2] = 1;
+        for (at, value) in [(4, 320u32), (32, 216), (108, 1), (116, 2), (120, 1),
+            (232, 16), (236, 1), (240, 232), (244, 1 << 16), (248, 72), (252, 64),
+            (256, 8), (260, 5), (264, 24), (268, 1), (272, 1), (288, 32), (292, CAPACITY as u32), (296, 2)] {
+            frame[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        frame[304..].copy_from_slice(&self.guid);
+        Ok((frame, self.descriptor))
     }
 }
 
@@ -117,10 +209,65 @@ impl BodyPipeParcel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::os::fd::AsFd;
     use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
     use rustix::fs::{MemfdFlags, fcntl_add_seals, ftruncate, memfd_create};
+
+    #[test]
+    fn transferred_producer_stalls_at_capacity_and_reuses_only_acknowledged_bytes() -> io::Result<()> {
+        let (local, remote) = UnixStream::pair()?;
+        let browser = crate::node_link::offer(&local)?.connect_broker(8);
+        let worker = crate::node_link::accept(&remote)?;
+        let (mut producer, grant) = BodyPipeProducer::create()?;
+        let payload = vec![36; 2272];
+        let fragment = worker.allocate_data(&payload)?.unwrap();
+        let state = worker.allocate_router_state()?;
+        let portal = worker.allocate_sublinks(2)?;
+        let frozen = include_bytes!("../../tests/data/hydrogen-document-client-head.bin");
+        let wide = |at| u64::from_le_bytes(frozen[at..at + 8].try_into().unwrap());
+        let routing = InlineParcel { sublink: wide(48), node_sequence: wide(24), parcel_sequence: wide(56), payload_len: payload.len() };
+        let (frame, fd) = grant.into_frame(routing, &fragment, (portal, portal + 1, &state))?;
+        let mut expected = *frozen;
+        for dynamic in [8..16, 80..84, 144..152, 160..164, 168..176, 304..320] {
+            expected[dynamic.clone()].copy_from_slice(&frame[dynamic]);
+        }
+        assert_eq!(frame, expected);
+
+        let reservation = state.reserve_transfer()?;
+        crate::bootstrap::send_descriptor(&remote, &frame, fd.as_fd())?;
+        reservation.sent();
+        fragment.sent();
+        drop(fd);
+        let mut received = [0; 320];
+        let received_fd = crate::bootstrap::receive_descriptor(&local, &mut received)?;
+        let parcel = BodyPipeParcel::receive(&received, received_fd, &browser)?;
+        assert_eq!(parcel.payload, payload);
+        let RouterTransfer::Bypassed { state_offset, .. } = parcel.portal else { panic!("expected a live body portal") };
+        let _receiver = browser.adopt_router_state(state_offset)?;
+        let mut body = parcel.body;
+        let original: Vec<_> = (0..CAPACITY - 1).map(|i| (i % 251) as u8).collect();
+        let count = producer.write(&original);
+        assert_eq!(count, original.len());
+        body.producer_update((count as u32).to_le_bytes())?;
+        let mut first = [0; 3];
+        assert_eq!(body.read(&mut first), 3);
+        assert_eq!(first, original[..3]);
+        assert!(producer.consumer_update((CAPACITY as u32).to_le_bytes()).is_err());
+        assert!(producer.consumer_update(0u32.to_le_bytes()).is_err());
+        assert_eq!(producer.write(b"x"), 1);
+        body.producer_update(1u32.to_le_bytes())?;
+        assert_eq!(producer.write(b"abc"), 0);
+        producer.consumer_update(3u32.to_le_bytes())?;
+        assert_eq!(producer.write(b"abcd"), 3);
+        body.producer_update(3u32.to_le_bytes())?;
+        let mut result = vec![0; CAPACITY];
+        assert_eq!(body.read(&mut result), CAPACITY);
+        assert_eq!(result[..CAPACITY - 4], original[3..]);
+        assert_eq!(&result[CAPACITY - 4..], b"xabc");
+        Ok(())
+    }
 
     #[test]
     fn document_pipe_consumes_published_bytes_and_wraps_after_the_last_slot() -> io::Result<()> {

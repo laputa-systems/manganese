@@ -2,7 +2,7 @@
 
 mod body_pipe;
 #[doc(inline)]
-pub use body_pipe::{BodyPipe, BodyPipeParcel};
+pub use body_pipe::{BodyPipe, BodyPipeGrant, BodyPipeParcel, BodyPipeProducer};
 
 use std::io;
 
