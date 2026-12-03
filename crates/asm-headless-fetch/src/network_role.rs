@@ -70,7 +70,7 @@ pub(crate) enum ClientMessage {
     StartDocument(Box<native_service::BoundDocument>),
     #[serde(skip)]
     CloseDocument(u64),
-    CookieOwnerStart,
+    CookieOwnerStart { rows: usize, bytes: usize },
     CookieOwnerChunk { rows: Vec<cookie_persistence::CookieRow> },
     CookieOwnerReady,
     CookieOwnerAck { sequence: u64, committed: bool },
@@ -637,23 +637,25 @@ impl SocketMessage for ClientMessage {
 
     fn received(&self, socket: &Socket) -> io::Result<()> {
         match self {
-            Self::CookieOwnerStart if cfg!(test) => {
+            Self::CookieOwnerStart { rows, bytes } if cfg!(test) => {
                 let mut owner = socket.worker_cookies.borrow_mut();
                 if !matches!(*owner, WorkerCookies::Unbound) { return Err(protocol("cookie owner already selected")); }
-                *owner = WorkerCookies::StagedPending;
+                *owner = WorkerCookies::StagedPending(cookie_persistence::Bootstrap::new(*rows, *bytes)?);
                 Ok(())
             }
             Self::CookieOwnerChunk { rows } if cfg!(test) => {
-                if !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedPending) || rows.is_empty()
-                    || rows.len() > cookie_persistence::MAX_STARTUP_ROWS
+                if rows.is_empty() || rows.len() > cookie_persistence::MAX_STARTUP_ROWS
                     || serde_json_lenient::to_vec(self).map_err(io::Error::other)?.len() > cookie_persistence::MAX_STARTUP_MESSAGE {
                     return Err(protocol("invalid cookie startup chunk"));
                 }
-                Ok(())
+                let mut owner = socket.worker_cookies.borrow_mut();
+                let WorkerCookies::StagedPending(bootstrap) = &mut *owner else { return Err(protocol("cookie startup chunk out of order")); };
+                bootstrap.accept(rows)
             }
             Self::CookieOwnerReady if cfg!(test) => {
                 let mut owner = socket.worker_cookies.borrow_mut();
-                if !matches!(*owner, WorkerCookies::StagedPending) { return Err(protocol("cookie owner startup out of order")); }
+                let WorkerCookies::StagedPending(bootstrap) = &*owner else { return Err(protocol("cookie owner startup out of order")); };
+                bootstrap.finish()?;
                 *owner = WorkerCookies::StagedSealed;
                 Ok(())
             }
@@ -693,14 +695,14 @@ enum WorkerCookies {
     Unbound,
     BrowserOwned,
     NetworkOwned(cookies::CookieJar),
-    StagedPending,
+    StagedPending(cookie_persistence::Bootstrap),
     StagedSealed,
     Staged(Arc<cookie_persistence::Owner>),
 }
 
 impl std::fmt::Debug for WorkerCookies {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self { Self::Unbound => "Unbound", Self::BrowserOwned => "BrowserOwned", Self::NetworkOwned(_) => "NetworkOwned", Self::StagedPending => "StagedPending", Self::StagedSealed => "StagedSealed", Self::Staged(_) => "Staged" })
+        formatter.write_str(match self { Self::Unbound => "Unbound", Self::BrowserOwned => "BrowserOwned", Self::NetworkOwned(_) => "NetworkOwned", Self::StagedPending(_) => "StagedPending", Self::StagedSealed => "StagedSealed", Self::Staged(_) => "Staged" })
     }
 }
 
@@ -709,7 +711,7 @@ impl WorkerCookies {
         match self {
             Self::Unbound => { *self = Self::NetworkOwned(cookies::CookieJar::in_memory()); Ok(()) }
             Self::NetworkOwned(_) => Ok(()),
-            Self::StagedPending | Self::StagedSealed | Self::Staged(_) => Err(protocol("staged cookie manager unavailable")),
+            Self::StagedPending(_) | Self::StagedSealed | Self::Staged(_) => Err(protocol("staged cookie manager unavailable")),
             Self::BrowserOwned => Err(protocol("browser cookie ownership already selected")),
         }
     }
@@ -718,12 +720,12 @@ impl WorkerCookies {
         match self {
             Self::Unbound => { *self = Self::BrowserOwned; Ok(()) }
             Self::BrowserOwned => Ok(()),
-            Self::NetworkOwned(_) | Self::StagedPending | Self::StagedSealed | Self::Staged(_) => Err(protocol("network cookie ownership already selected")),
+            Self::NetworkOwned(_) | Self::StagedPending(_) | Self::StagedSealed | Self::Staged(_) => Err(protocol("network cookie ownership already selected")),
         }
     }
 
     fn begin_native_document(&mut self) -> io::Result<()> {
-        if matches!(self, Self::StagedPending) { return Err(protocol("document before cookie bootstrap completes")); }
+        if matches!(self, Self::StagedPending(_)) { return Err(protocol("document before cookie bootstrap completes")); }
         if matches!(self, Self::Unbound) { *self = Self::BrowserOwned; }
         Ok(())
     }
@@ -1122,7 +1124,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         };
         match command {
             None => return Ok(()),
-            Some(ClientMessage::CookieOwnerStart) if cfg!(test) => {},
+            Some(ClientMessage::CookieOwnerStart { .. }) if cfg!(test) => {},
             Some(ClientMessage::CookieOwnerChunk { rows }) if cfg!(test) => {
                 for row in rows { cookie_rows.push(profile_cookies::CanonicalCookie::try_from(row)?); }
             }

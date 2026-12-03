@@ -10,6 +10,10 @@ use super::{ClientMessage, ServerMessage, Socket, protocol};
 const MAX_COOKIE_MESSAGE: usize = 4 * 1024 * 1024;
 pub(super) const MAX_STARTUP_MESSAGE: usize = 64 * 1024;
 pub(super) const MAX_STARTUP_ROWS: usize = 128;
+// Chromium's 3,300-cookie global threshold is soft; partitioned and recent
+// cookies can exceed it. This independent safety bound permits much larger profiles.
+const MAX_PROFILE_ROWS: usize = 65_536;
+const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct CookieRow {
@@ -17,6 +21,37 @@ pub(crate) struct CookieRow {
     creation: i64, expiry: i64, access: i64, update: i64,
     secure: bool, http_only: bool, same_site: i64, priority: i64,
     partition: Option<(String, bool)>, scheme: i64, port: i32, source: i64,
+}
+
+impl CookieRow {
+    fn footprint(&self) -> Option<usize> {
+        self.name.len().checked_add(self.value.len())?.checked_add(self.domain.len())?.checked_add(self.path.len())?
+            .checked_add(self.partition.as_ref().map_or(0, |(site, _)| site.len()))?.checked_add(256)
+    }
+}
+
+pub(super) struct Bootstrap {
+    expected_rows: usize, expected_bytes: usize, rows: usize, bytes: usize,
+}
+impl Bootstrap {
+    pub(super) fn new(rows: usize, bytes: usize) -> io::Result<Self> {
+        if rows > MAX_PROFILE_ROWS || bytes > MAX_PROFILE_BYTES { return Err(protocol("cookie profile exceeds startup limit")); }
+        Ok(Self { expected_rows: rows, expected_bytes: bytes, rows: 0, bytes: 0 })
+    }
+    pub(super) fn accept(&mut self, chunk: &[CookieRow]) -> io::Result<()> {
+        let rows = self.rows.checked_add(chunk.len()).ok_or_else(|| protocol("cookie startup count overflow"))?;
+        let mut bytes = self.bytes;
+        for row in chunk { bytes = bytes.checked_add(row.footprint().ok_or_else(|| protocol("cookie startup size overflow"))?)
+            .ok_or_else(|| protocol("cookie startup size overflow"))?; }
+        if rows > self.expected_rows || bytes > self.expected_bytes { return Err(protocol("cookie startup exceeds declaration")); }
+        self.rows = rows;
+        self.bytes = bytes;
+        Ok(())
+    }
+    pub(super) fn finish(&self) -> io::Result<()> {
+        if self.rows != self.expected_rows || self.bytes != self.expected_bytes { return Err(protocol("incomplete cookie startup")); }
+        Ok(())
+    }
 }
 
 impl From<&CanonicalCookie> for CookieRow {
@@ -65,13 +100,45 @@ enum StoreCommand {
 
 /// The sole browser-side SQLite owner; commands are bounded and execute in order.
 #[cfg(test)]
+enum JoinTarget {
+    Thread(std::thread::JoinHandle<()>),
+    Joining(smol::Task<std::thread::Result<()>>),
+}
+
+/// Owned by the browser lifecycle and drained after the store is dropped.
+#[cfg(test)]
+pub(super) struct BrowserStoreCleanup {
+    incoming: smol::channel::Receiver<JoinTarget>,
+    joining: Option<smol::Task<std::thread::Result<()>>>,
+}
+#[cfg(test)]
+impl BrowserStoreCleanup {
+    pub(super) async fn finish(&mut self) -> io::Result<()> {
+        if self.joining.is_none() {
+            let target = match self.incoming.recv().await { Ok(target) => target, Err(_) => return Ok(()) };
+            self.joining = Some(match target {
+                JoinTarget::Thread(thread) => smol::unblock(move || thread.join()),
+                JoinTarget::Joining(task) => task,
+            });
+        }
+        let joined = self.joining.as_mut().expect("cleanup owns its join").await;
+        self.joining = None;
+        joined.map_err(|_| protocol("cookie profile worker panicked"))
+    }
+}
+
+#[cfg(test)]
 pub(super) struct BrowserStore {
     commands: smol::channel::Sender<StoreCommand>,
     thread: Option<std::thread::JoinHandle<()>>,
+    close_reply: Option<smol::channel::Receiver<io::Result<()>>>,
+    close_result: Option<io::Result<()>>,
+    joining: Option<smol::Task<std::thread::Result<()>>>,
+    cleanup: smol::channel::Sender<JoinTarget>,
 }
 #[cfg(test)]
 impl BrowserStore {
-    pub(super) fn open(path: std::path::PathBuf, config: profile_cookies::StoreConfig) -> io::Result<Self> {
+    pub(super) fn open(path: std::path::PathBuf, config: profile_cookies::StoreConfig) -> io::Result<(Self, BrowserStoreCleanup)> {
         let (commands, incoming) = smol::channel::bounded(1);
         let (ready, opened) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("cookie-profile".into()).spawn(move || {
@@ -101,26 +168,44 @@ impl BrowserStore {
             // Fallback cleanup when the browser abandons the owner.
         })?;
         match opened.recv() {
-            Ok(Ok(())) => Ok(Self { commands, thread: Some(thread) }),
+            Ok(Ok(())) => {
+                let (cleanup, incoming) = smol::channel::bounded(1);
+                Ok((Self { commands, thread: Some(thread), close_reply: None, close_result: None, joining: None, cleanup }, BrowserStoreCleanup { incoming, joining: None }))
+            },
             Ok(Err(error)) => { let _ = thread.join(); Err(error) }
             Err(_) => { let _ = thread.join(); Err(protocol("cookie profile worker failed to start")) }
         }
     }
-    pub(super) async fn close(mut self) -> io::Result<()> {
-        let (reply, result) = smol::channel::bounded(1);
-        self.commands.send(StoreCommand::Close(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
-        let closed = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))?;
-        self.commands.close();
-        let thread = self.thread.take().ok_or_else(|| protocol("cookie profile worker already joined"))?;
-        let joined = smol::unblock(move || thread.join()).await;
+    pub(super) async fn close(&mut self) -> io::Result<()> {
+        if self.close_reply.is_none() && self.joining.is_none() {
+            let (reply, result) = smol::channel::bounded(1);
+            self.commands.send(StoreCommand::Close(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
+            self.close_reply = Some(result);
+        }
+        if self.joining.is_none() {
+            let closed = self.close_reply.as_ref().expect("close has a reply").recv().await.map_err(|_| protocol("cookie profile worker closed"))?;
+            self.close_reply = None;
+            self.close_result = Some(closed);
+            self.commands.close();
+            let thread = self.thread.take().ok_or_else(|| protocol("cookie profile worker already joined"))?;
+            self.joining = Some(smol::unblock(move || thread.join()));
+        }
+        let joined = self.joining.as_mut().expect("close owns its join").await;
+        self.joining = None;
         joined.map_err(|_| protocol("cookie profile worker panicked"))?;
-        closed
+        self.close_result.take().expect("close has a storage result")
     }
     pub(super) async fn initialize(&self, socket: &Socket) -> io::Result<()> {
         let (reply, result) = smol::channel::bounded(1);
         self.commands.send(StoreCommand::Load(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
         let rows = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))??;
-        socket.send(&ClientMessage::CookieOwnerStart).await?;
+        let mut bytes = 0usize;
+        for cookie in &rows {
+            bytes = bytes.checked_add(CookieRow::from(cookie).footprint().ok_or_else(|| protocol("cookie startup size overflow"))?)
+                .ok_or_else(|| protocol("cookie startup size overflow"))?;
+        }
+        Bootstrap::new(rows.len(), bytes)?;
+        socket.send(&ClientMessage::CookieOwnerStart { rows: rows.len(), bytes }).await?;
         let mut chunk = Vec::new();
         let mut size = 64;
         for cookie in &rows {
@@ -158,7 +243,11 @@ impl BrowserStore {
 impl Drop for BrowserStore {
     fn drop(&mut self) {
         self.commands.close();
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        let target = self.joining.take().map(JoinTarget::Joining).or_else(|| self.thread.take().map(JoinTarget::Thread));
+        if let Some(target) = target {
+            // One store can transfer at most one join to its lifecycle owner.
+            let _ = self.cleanup.try_send(target);
+        }
     }
 }
 
@@ -239,6 +328,80 @@ async fn persist<T>(socket: &Socket, pending: cookies::PendingCookieOperation<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_close_does_not_join_on_the_calling_thread() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        use std::time::Duration;
+        let (commands, incoming) = smol::channel::bounded(1);
+        let (release, blocked) = std::sync::mpsc::sync_channel::<()>(1);
+        let worker = std::thread::spawn(move || { let _receiver = incoming; blocked.recv().unwrap(); });
+        let (cleanup, incoming) = smol::channel::bounded(1);
+        let mut cleanup_owner = BrowserStoreCleanup { incoming, joining: None };
+        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup };
+        {
+            let mut close = std::pin::pin!(store.close());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(close.as_mut().poll(&mut context), Poll::Pending));
+        }
+        let (dropped, observed) = std::sync::mpsc::sync_channel(1);
+        let watchdog = std::thread::spawn(move || {
+            let timely = observed.recv_timeout(Duration::from_secs(5)).is_ok();
+            release.send(()).unwrap();
+            timely
+        });
+        drop(store);
+        dropped.send(()).unwrap();
+        assert!(watchdog.join().unwrap(), "dropping a cancelled close blocked on the profile thread");
+        smol::block_on(cleanup_owner.finish()).unwrap();
+    }
+
+    #[test]
+    fn cancelled_close_can_resume_and_join_the_same_worker() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let (commands, incoming) = smol::channel::bounded(1);
+        let (release, blocked) = std::sync::mpsc::sync_channel::<()>(1);
+        let worker = std::thread::spawn(move || {
+            blocked.recv().unwrap();
+            let StoreCommand::Close(reply) = incoming.recv_blocking().unwrap() else { panic!("expected close") };
+            reply.try_send(Ok(())).unwrap();
+        });
+        let (cleanup, incoming) = smol::channel::bounded(1);
+        let mut cleanup_owner = BrowserStoreCleanup { incoming, joining: None };
+        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup };
+        {
+            let mut close = std::pin::pin!(store.close());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(close.as_mut().poll(&mut context), Poll::Pending));
+        }
+        release.send(()).unwrap();
+        smol::block_on(store.close()).unwrap();
+        assert!(store.thread.is_none());
+        drop(store);
+        smol::block_on(cleanup_owner.finish()).unwrap();
+    }
+
+    #[test]
+    fn startup_bounds_repeated_chunks_and_rejects_partial_seals() {
+        let mut owner = cookies::StagedCookieJar::from_stored(Vec::new());
+        let pending = owner.set_from_navigation("https://forms.test/", "part=one; Secure; Max-Age=3600").unwrap();
+        let cookies::CookieChange::Add(cookie) = &pending.changes()[0] else { panic!("expected persistent cookie") };
+        let mut row = CookieRow::from(cookie);
+        row.value = "x".repeat(4_000);
+        let size = row.footprint().unwrap();
+        let total = size * 1_100;
+        assert!(total > 4 * 1024 * 1024);
+        let mut bootstrap = Bootstrap::new(1_100, total).unwrap();
+        let chunk = vec![row.clone(); 100];
+        assert!(bootstrap.finish().is_err());
+        for _ in 0..11 { bootstrap.accept(&chunk).unwrap(); }
+        bootstrap.finish().unwrap();
+        assert!(bootstrap.accept(&chunk).is_err());
+        assert!(Bootstrap::new(MAX_PROFILE_ROWS + 1, 0).is_err());
+        assert!(Bootstrap::new(0, MAX_PROFILE_BYTES + 1).is_err());
+    }
 
     #[test]
     fn private_cookie_row_round_trips_partition_key_and_rejects_unknown_enums() {
