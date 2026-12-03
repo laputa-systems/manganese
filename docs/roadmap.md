@@ -4,11 +4,11 @@ This is the single plan for this repository: all current and future work, and th
 
 ## Status
 
-- **Active 2026-12-03.** M4 ordinary GET navigation enters the reusable native document factory on Linux x86-64 musl. At `6864129` the adapted launcher matched Hydrogen on all five cookie and redirect requests. Worker diagnostics confirmed five factory starts. Cancellation, reuse, shutdown and four external signals passed on the same ELF. The native request and ordinary cancellation traces matched all 106 and 101 observed network ABI entries respectively. [Commands and ELF identity](oracle.md#network-process-request-witness)
+- **Active 2026-12-03.** At `b01f25e`, ordinary GET navigation consumes native URLLoaderClient heads and redirects and reads response bodies from the shared data pipe. The adapted launcher matched Hydrogen on cookies, six response-body cases and HTTP/2 idle shutdown. All four launcher tests passed, including streamed downloads and cancellation. The request and cancellation traces matched all 106 and 107 observed network ABI entries respectively. [Commands and ELF identity](oracle.md#network-process-request-witness)
 - **Request lifetime.** With six shared router blocks free, one worker cancels a stalled HTTP load while an HTTPS sibling finishes and handles successive redirect cancellation, tunnel failure and success. A separate test closes the worker with all 32 request slots occupied. The factory validates the request fields, including referrer and cache policy.
-- **Next.** Deliver ordinary response heads and bodies through the native URLLoaderClient and data pipe. The browser currently receives ordinary head decisions, cache bytes and download credits on the assembly protocol. Preserve per-hop cookie observations, authentication decisions, body streaming and cancellation. Qualify the changed executable on the same cookie and signal fixtures, response-body cases, download flow control and the network ABI census.
+- **Next.** Carry the certificate verifier's signed timestamp entries and dispositions into native SSLInfo. Qualify real signed timestamps against the pinned Chromium representation. Ordinary HTTPS currently returns a per-request unsupported error for these sessions. The browser still uses private messages for withheld headers and delivery decisions, including cache and download flow control.
 - **Limits.** The standalone native response consumer supports filtered heads, redirects and body pipes. Cookie observations for native responses use a private subscription. The six historical parallel failures passed in a reconstruction and their cause remains open. Broker grants, the external-fault trace with three ABI differences, full process-host acceptance, N8 and final appliance qualification remain open. [Parallel investigation](oracle.md#parallel-service-checkpoint-investigation)
-- **Product scope.** Retain Blink and V8 and integrate their behavior; both engine rewrites are outside the roadmap. Define their permitted release build and link inputs before claiming frozen Rust-purity closure (decision 18).
+- **Product scope.** The offline Cargo release build will link pinned static Blink and V8 artifacts into the single musl PIE. The engine input inventory, reproducible build and renderer integration remain open (decisions 18 and 19).
 - **Other unfinished edits.** `parked/https-download-restart-native` preserves unqualified fixture scripts and `parked/resource-stream-ipc` preserves an unverified stream change. Compare each with its current owner and rerun the applicable native fixture before adopting either.
 - **Historical branches.** The following branches preserve earlier service work with divergent or patch-equivalent history. Their nearest matching behavior on main is the qualification baseline. Reopen a branch only when its named slice needs missing code or evidence, compare its delta and requalify before integration.
 - Cache witnesses: `lane/cache-crash-witness`, `lane/encoded-disk-cache`, `lane/https-disk-witness`, `lane/https-h2-cache-witness`, `lane/https-sparse-witness`, `lane/sparse-cache-witness`, `lane/stacked-cache-witness`, `lane/truncated-cache-witness`, `lane/vary-disk-witness`.
@@ -158,7 +158,7 @@ M0 items may add files under `oracle/frozen/<inventory>/` and extend `oracle/fro
 | `net-foundation` | N01, N17 | | — |
 | `sqlite` | P01 | Opens Hydrogen profile databases unchanged (contract 5.3) | Evidence for the declared scope (re-accepted at `55c22b8` after the counterexample correction; 398 seen, 260 holdout, seed-1 fuzz 20,000; the three former fuzz divergences are named seen cases; FTS3/FTS5 excluded). Assembly: `profile-handoff` consumes it for the Cookies store (`crates/profile-cookies`, `aa437bf`), including hot-journal recovery both ways |
 | `leveldb` | P02 | Same | Assembly: `profile-handoff` hands Local Storage both ways, which is not every profile-backed store |
-| `storage-service` | P03, P04, P07, P10 | Persistent Local Storage through the browser worker | Assembly: the first-party DevTools path matches Hydrogen's storage key, value, order and event observations and preserves values after restart. Session Storage, partitioning, quotas, eviction and renderer integration remain open. |
+| `storage-service` | P03, P04, P07, P10 | Persistent Local Storage and target-scoped Session Storage through the browser worker | Both candidate transports match the 48-case Hydrogen DOMStorage witness. Session values survive navigation in the same target and origin. Opener cloning, session restore, partitioning, quotas, eviction and renderer integration remain open. |
 | `profile-format` | P05, P08 | Hydrogen and Manganese reopen each other's profiles | Assembly for Local Storage, Cookies, the declared IndexedDB and Preferences operations, partitioned History link visits, and dynamic transport-security rules. The first-party Local Storage owner preserves UTF-16 and native profile metadata. Hydrogen confirms IndexedDB interrupted-put rollback. The History witness validates stored URLs and frame origins, rendered visited-link state and rollback recovery. |
 | `downloads` | P06 | Browser-context attachment policy and the appliance download share | Assembly for top-level HTTP downloads with explicit DevTools behavior. Both transports reopen raw strong-validator checkpoints across SIGKILL, publish exact files and record completed or shutdown-canceled History. The plain browser handoff works in both directions. Both candidate transports also consume trusted HTTP/1.1 and H2 profiles from the native appliance witness and reject recovery without the anchor. Downloads UI, uploads and final candidate appliance operation remain open. |
 | `web-crypto` | O06, O08, O09 | Rust crypto behind browser bindings | Reusable typed backend for raw SHA-2, HMAC, supported AES-GCM and AES-CBC, HKDF-SHA256/384 and PBKDF2 with SHA-256/384/512. The frozen secure-origin fixture matches 15 raw-key observations and 19 AES-GCM and HMAC symmetric JWK observations. Native musl runs known-answer tests. The fixture also matches 22 key-generation and random-value observations using system entropy, 32 HMAC import-length observations, 25 AES-CBC observations and 20 PBKDF2 observations. SHA-1 PBKDF2, other parameters and formats, browser binding and origin isolation, credential security and full adversarial qualification remain open. See [Oracle](oracle.md#symmetric-web-crypto). |
@@ -279,7 +279,7 @@ The worker returns Chromium's broker denial errno for ungranted access checks, s
 | `sandbox` | D04, D06, D08, D09 | Seccomp-BPF policy accepted by its decisions per syscall, argument class and architecture, plus broker outcomes and negative controls; byte-identical programs are an optional witness |
 | `linux-abi` | B04, B08 | Inside the frozen ABI census (contract 10) |
 | `process-model` | B05, B06, B07, C01, C05 | |
-| `ozone-wayland` | J01, J02, J03, J09 | Against Tinyland at the frozen revision |
+| `ozone-wayland` | J01, J02, J03, J09 | The pinned Tinyland peer presents two pixel-checked buffers, releases them, and sends keyboard focus, an XKB keymap, pointer motion and key/button transitions. Popup positioning, clipboard, full input semantics and headed browser integration remain open. |
 | `input` | J04, J07 | kbvm |
 | `process-host` (*asm*) | U04 | Launches sandboxed browser, renderer, GPU, network and utility roles with shared memory and IPC, and shuts down cleanly; contract 4.2 witness and negative controls; `make abi-check A=process-host` shows every observed syscall, flag combination, ioctl and `madvise` advice inside the frozen census (contract 10). The same assembly on the appliance kernel is N8 |
 
@@ -358,7 +358,7 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 
 1. Requirements are frozen at manifest version 1; the oracle is the production package revision 2 archive per architecture (A01). Manifest version 2 (decision 17) keeps both archives frozen and compares against the x86_64 one.
 2. The project is self-contained: Chromium is only the oracle, and nothing depends on the repositories it was frozen from.
-3. Method: golden boxes and hill-climbing first, bottom-up Rust-only integration last.
+3. Develop against the golden boxes, then integrate their consumers from the bottom up. Decisions 18 and 19 define the retained engine boundary.
 4. Original order (engine ports superseded by decision 18): tooling and oracle, then leaf libraries, services, platform, graphics, Blink, and V8 last. The V8 inspector and debugger are retained.
 5. Nothing reaches the appliance until the assembled browser passes the appliance contract.
 6. Persona parity is required (F16).
@@ -380,6 +380,10 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 **Owner, 2026-12-02.**
 
 18. Retain Blink and V8. Their Rust reimplementations are outside the roadmap. Continue the surrounding Rust service, platform, graphics and browser work on Linux x86-64 musl. Track the retained engine build, link and packaging boundary before release. The frozen version 2 Rust-purity requirement still excludes these native engines; claiming final closure requires an explicit manifest amendment defining permitted inputs and their transitive closure. The appliance behavior, persona and client comparisons still apply.
+
+**Owner, 2026-12-03.**
+
+19. The final offline Cargo build links pinned static artifacts for the retained Blink and V8 engines into the x86-64 musl PIE. Each artifact requires a reproducible build from pinned sources, patches and tools, a digest, and a manifest explaining each transitive native input and the engine function that needs it. The production Chromium link map is a discovery aid. Each input still needs its own justification. The sole runtime library is musl. The renderer, appliance and persona comparisons apply to the resulting executable. Manifest version 3 records this exception. Its implementation and qualification remain open.
 
 **Prescribed** (reason; what would reverse it).
 
@@ -405,7 +409,7 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 - Order of boxes inside a milestone, and lane width to maximize useful disjoint work.
 - A crate's internal design, provided it stays behind its box's protocol and passes the per-crate Cargo purity check (requirements, build policy).
 - Corpus composition per box, with at least 30% of items in the holdout set and every conformance suite the box names included.
-- New dependencies: pure Rust, permissive license, no `-sys` or `cc` build, and no native transitive dependency (T02). No performance gate applies to the browser or its dependencies in this campaign.
+- Manganese dependencies outside the approved engine closure use permissively licensed Rust. Audit Cargo features and transitive build inputs under T02. Decision 19 describes the separate engine artifact audit. Browser and dependency performance are outside the campaign's acceptance gates.
 - Whether a fix belongs in an owned project or in Manganese, following the co-development table in the requirements.
 
 ### Baseline
@@ -436,7 +440,7 @@ Build the browser that [the requirements](requirements.md) define, prove it agai
 | Each assembly | `make assembly A=<id>` | Its named consumer boundary holds and its goldens match | Any mismatch or failed negative control |
 | Drop-in archive | `make contract ARCHIVE=<archive>` | Same results as the oracle archive under the same harness | Any contract clause differs outside the expected differences |
 | Persona | `make persona ARCHIVE=<archive>` | No unapproved difference | Any unapproved difference |
-| Closure | `make closure`, only after the assembled product and archive (M8) | Requirements definition-of-done table holds; reproducible digests | Any native implementation object, extra `DT_NEEDED`, hidden subprocess or digest drift |
+| Closure | `make closure`, only after the assembled product and archive (M8) | Requirements definition-of-done table holds, including reproducible engine and release digests | Any unapproved native object, extra `DT_NEEDED`, hidden build subprocess or digest drift |
 
 ### Needs environment
 
@@ -467,7 +471,7 @@ N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 - Opening issues, pull requests, comments or reviews in repositories outside the `joshuarli` and `laputa-systems` namespaces.
 - Publishing artifacts outside the `manganese/*` OCI repositories.
 - Signing in to real accounts or contacting live services outside the pinned-input fetch and publication grants above.
-- Changing `docs/requirements.md` or `docs/appliance-contract.md`, apart from Status lines the owner asks for and an amendment an owner decision authorizes with a new manifest version and a regenerated `docs/FROZEN.sha256` (version 2, decision 17).
+- Changing `docs/requirements.md` or `docs/appliance-contract.md` requires an owner-requested Status edit or an owner-authorized amendment with a new manifest version and regenerated `docs/FROZEN.sha256`. Decisions 17 and 19 authorize versions 2 and 3.
 - Editing `oracle/build/`, `oracle/frozen/` or `oracle/workloads/` except where an M0 item says so.
 - Patching Chromium to call Manganese code.
 
