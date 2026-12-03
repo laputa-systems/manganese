@@ -63,7 +63,7 @@ pub enum Event {
     DragDropPerformed { source: u64 },
     DragFinished { source: u64 },
     DragSend { source: u64, mime_type: String, destination: File },
-    DragEnter { serial: u32, surface: Surface, x: f64, y: f64, offer: u64, mime_types: Vec<String> },
+    DragEnter { serial: u32, surface: Surface, x: f64, y: f64, offer: Option<u64>, mime_types: Vec<String> },
     DragMotion { time: u32, x: f64, y: f64 },
     DragLeave,
     DragDrop,
@@ -130,6 +130,7 @@ struct State {
     sources: HashMap<wayland_client::backend::ObjectId, Source>,
     next_source: u64,
     drag_active: bool,
+    drag_entered: bool,
     drag_offer: Option<wayland_client::backend::ObjectId>,
     drop_offer: Option<wayland_client::backend::ObjectId>,
 }
@@ -211,7 +212,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None }, globals, compositor, shm, surface: surface.clone(), cursor: None, drag_icon: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
+        Ok(Self { queue, state: State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_entered: false, drag_offer: None, drop_offer: None }, globals, compositor, shm, surface: surface.clone(), cursor: None, drag_icon: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
     }
 
     /// Set a selection using an input serial from the focused seat.
@@ -261,6 +262,18 @@ impl Window {
         self.state.drag_active = true;
         self.queue.flush()?;
         Ok(token)
+    }
+
+    /// Start a drag whose data remains within this Wayland connection.
+    /// A release outside this connection ends the drag without a completion event.
+    ///
+    /// # Errors
+    /// Returns an error if a sourced drag is active or the request cannot be flushed.
+    pub fn start_local_drag(&mut self, serial: u32) -> Result<(), Box<dyn Error>> {
+        if self.state.drag_active { return Err(io::Error::new(io::ErrorKind::InvalidInput, "drag source already active").into()); }
+        self.data_device.start_drag(None, &self.surface, None, serial);
+        self.queue.flush()?;
+        Ok(())
     }
 
     pub fn accept_drag(&mut self, token: u64, serial: u32, mime_type: &str) -> Result<(), Box<dyn Error>> {
@@ -551,26 +564,31 @@ impl Dispatch<wl_data_device::WlDataDevice, State> for Handler {
                 state.emit(Event::Selection { offer, mime_types });
             }
             wl_data_device::Event::Enter { serial, surface, x, y, id } => {
-                if state.drag_offer.is_some() { state.invalid_event = true; return; }
+                if state.drag_entered { state.invalid_event = true; return; }
                 let Some(surface) = state.surface(&surface) else { return };
-                let Some(id) = id.map(|offer| offer.id().clone()) else { state.invalid_event = true; return };
-                let Some(offer) = state.offers.get(&id) else { state.invalid_event = true; return };
-                let token = offer.token;
-                let mime_types = offer.mime_types.clone();
-                state.drag_offer = Some(id);
+                state.drag_offer = id.map(|offer| offer.id().clone());
+                let (token, mime_types) = match state.drag_offer.as_ref() {
+                    Some(id) => match state.offers.get(id) {
+                        Some(offer) => (Some(offer.token), offer.mime_types.clone()),
+                        None => { state.invalid_event = true; return; }
+                    },
+                    None => (None, Vec::new()),
+                };
+                state.drag_entered = true;
                 state.emit(Event::DragEnter { serial, surface, x, y, offer: token, mime_types });
             }
             wl_data_device::Event::Motion { time, x, y } => {
-                if state.drag_offer.is_none() { state.invalid_event = true; }
+                if !state.drag_entered { state.invalid_event = true; }
                 else { state.emit(Event::DragMotion { time, x, y }); }
             },
             wl_data_device::Event::Drop => {
                 if state.drop_offer.is_some() { state.invalid_event = true; return; }
                 state.drop_offer = state.drag_offer.clone();
-                if state.drop_offer.is_none() { state.invalid_event = true; }
+                if !state.drag_entered { state.invalid_event = true; }
                 else { state.emit(Event::DragDrop); }
             }
             wl_data_device::Event::Leave => {
+                state.drag_entered = false;
                 if let Some(id) = state.drag_offer.take() {
                     if state.drop_offer.as_ref() != Some(&id) {
                         if let Some(offer) = state.offers.remove(&id) { offer.proxy.destroy(); }
@@ -780,7 +798,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
+        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_entered: false, drag_offer: None, drop_offer: None };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
@@ -788,7 +806,7 @@ mod tests {
 
     #[test]
     fn cancelled_popup_callback_cannot_retire_reused_identifier() {
-        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
+        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_entered: false, drag_offer: None, drop_offer: None };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Popup, generation: 1 });
         state.pending_frames.remove(&7);
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 2 });
@@ -800,7 +818,7 @@ mod tests {
 
     #[test]
     fn released_buffer_remains_busy_until_frame_completion() {
-        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
+        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_entered: false, drag_offer: None, drop_offer: None };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 1 });
         assert!(state.buffer_busy(7));
         state.pending_frames.remove(&7);

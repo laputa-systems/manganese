@@ -33,6 +33,7 @@ export PATH CARGO_TARGET_DIR
 cd "$root"
 example=drag_peer
 if [ "${5:-same}" = cross ]; then example=drag_cross_peer; fi
+if [ "${5:-same}" = local ]; then example=drag_local_peer; fi
 RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --example "$example"
 MANGANESE_DRAG_WITNESS=${4:-positive} XDG_RUNTIME_DIR=$runtime timeout 15 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/$example" &
 pid=$!
