@@ -21,8 +21,16 @@ cleanup() {
     fi
     rm -r "$runtime" "$output"
 }
+interrupted() {
+    trap - EXIT HUP INT TERM
+    cleanup
+    printf 'peer fixture interrupted\n' >&2
+    kill -s "$1" "$$"
+}
 trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
+trap 'interrupted HUP' HUP
+trap 'interrupted INT' INT
+trap 'interrupted TERM' TERM
 PATH="$HOME/.cargo/bin:$PATH"
 CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 case $CARGO_TARGET_DIR in /*) ;; *) CARGO_TARGET_DIR=$root/$CARGO_TARGET_DIR ;; esac
