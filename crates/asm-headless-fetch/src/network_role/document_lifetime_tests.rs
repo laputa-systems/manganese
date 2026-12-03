@@ -43,9 +43,9 @@ fn ordinary_document_uses_factory_and_preserves_delivery() {
     use std::sync::OnceLock;
 
     let reply = || RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: session=ok\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() };
-    let mut relay = spawn_relay(RelayMode::Concurrent(vec![reply(), reply()]));
+    let mut relay = spawn_relay(RelayMode::Concurrent((0..5).map(|_| reply()).collect()));
     let role = launch(relay.address());
-    let _reservations = reserve_all_but(&role, 2);
+    let _reservations = reserve_all_but(&role, 3);
     let collector = Collector::new(64, 4096);
     let diagnostics = Arc::new(OnceLock::new());
     diagnostics.set(collector.clone()).unwrap();
@@ -53,7 +53,7 @@ fn ordinary_document_uses_factory_and_preserves_delivery() {
     smol::block_on(executor.run(smol::future::or(async {
         let (documents, worker) = ProcessDocuments::start(&executor, role, diagnostics);
         let url = "http://forms.test/document";
-        for _ in 0..2 {
+        for _ in 0..5 {
             let mut info = crate::navigation_request_info(url);
             info.cookie_line = b"browser=sent".to_vec();
             info.referrer = Some("http://referrer.test/source".into());
@@ -65,7 +65,7 @@ fn ordinary_document_uses_factory_and_preserves_delivery() {
             }).await.unwrap();
             assert_eq!(result.response.body, b"ok");
         }
-        assert_eq!(collector.take().records.iter().filter(|record| record.name == "network.factory_started").count(), 2);
+        assert_eq!(collector.take().records.iter().filter(|record| record.name == "network.factory_started").count(), 5);
         documents.close();
         worker.await.unwrap();
     }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("ordinary factory requests failed to finish"); })));

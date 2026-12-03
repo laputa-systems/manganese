@@ -14,6 +14,7 @@ pub use native_service::document_request::document_get_http_fields;
 pub use native_service::document_redirect::DocumentRedirect;
 #[doc(inline)]
 pub use native_service::document_response::{DocumentHandshake, DocumentResponseMetadata, DocumentTlsInfo};
+pub(crate) use native_service::document_completion::{DocumentCompletion, decode as decode_document_completion};
 
 use std::collections::HashMap;
 use std::cell::RefCell;
@@ -81,6 +82,7 @@ pub(crate) enum ServerMessage {
     #[serde(skip)]
     Native(Box<InboundParcel>),
     NativeCookies { loader: u64, target: String, values: Vec<Vec<u8>> },
+    NativeResponseInfo { id: u64, delivery: BodyDelivery, auth_preferences: Option<AuthPreferences>, filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)> },
     Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
     CacheBodyData { id: u64, bytes: Vec<u8> },
@@ -281,7 +283,7 @@ impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
             Self::Native(_) | Self::NativeCookies { .. } => unreachable!("native messages are routed by endpoint"),
-            Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
+            Self::NativeResponseInfo { id, .. } | Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
             | Self::Trace { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
         }
@@ -1034,15 +1036,12 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let task = executor.spawn(async move {
                         let peer = ExchangePeer { socket: &socket, id, trace: companion.trace };
                         let result = match peer.mark(WorkerPhase::FactoryStarted).await {
-                            Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads)).await,
+                            Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads),
+                                Some(document_pipe::OneHop::new(&socket, loader, client, &target, transport.relay, cancelled.clone()))).await,
                             Err(error) => Err(error),
                         };
-                        let closed = async {
-                            socket.close_document_route(client, 0).await?;
-                            socket.close_document_route(loader, 0).await
-                        }.await;
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
-                        result.and(closed)
+                        result
                     });
                     active.insert(id, ActiveRequest { cancel, decision: Some(decision), credits: Some(credits), task });
                     continue;
@@ -1102,7 +1101,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let transport = Rc::clone(&transport);
                     let task = executor.spawn(async move {
                         let peer = ExchangePeer { socket: &socket, id, trace };
-                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads).await;
+                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads, None).await;
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
                         result
                     });
@@ -1158,32 +1157,46 @@ impl ExchangePeer<'_> {
 
 async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
-    downloads: Option<smol::channel::Receiver<()>>) -> io::Result<()> {
+    downloads: Option<smol::channel::Receiver<()>>, mut native: Option<document_pipe::OneHop<'_>>) -> io::Result<()> {
     let id = peer.id;
     peer.mark(WorkerPhase::Started).await?;
     let truncated = RefCell::new(None);
-    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, &truncated).await? {
+    let payload_length = std::cell::Cell::new(0);
+    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, &truncated, &mut native, &payload_length).await? {
         Some(response) => response,
-        None => return peer.finish(ServerMessage::Cancelled { id }).await,
+        None => return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await,
     };
     let ProcessResponse { response, encoded_length, encoded_body } = match result {
         Ok(response) if response.response.body.len() <= MAX_DOCUMENT_BYTES => response,
         Err(error) => {
             if let Some(body) = truncated.into_inner() && !peer.cache_body(&body, cancelled).await? {
-                return peer.finish(ServerMessage::Cancelled { id }).await;
+                return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await;
             }
-            return peer.finish(ServerMessage::Failed { id, code: error.net_error().unwrap_or(crate::cdp::ERR_FAILED) }).await;
+            let code = error.net_error().unwrap_or(crate::cdp::ERR_FAILED);
+            return finish_exchange(peer, native, ServerMessage::Failed { id, code }, code, 0, payload_length.get()).await;
         }
-        Ok(_) => return peer.finish(ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await,
+        Ok(_) => return finish_exchange(peer, native, ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }, crate::cdp::ERR_FAILED, 0, 0).await,
     };
     for bytes in response.body.chunks(BODY_FRAME) {
-        if cancelled.try_recv().is_ok() { return peer.finish(ServerMessage::Cancelled { id }).await; }
-        peer.socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?;
+        if cancelled.try_recv().is_ok() { return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await; }
+        if let Some(pipe) = &mut native {
+            if let Err(error) = pipe.body(bytes, false).await {
+                if error.kind() == io::ErrorKind::Interrupted { return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await; }
+                return Err(error);
+            }
+        } else { peer.socket.send(&ServerMessage::Data { id, bytes: bytes.to_vec() }).await?; }
     }
     if let Some(encoded) = encoded_body && !peer.cache_body(&encoded, cancelled).await? {
-        return peer.finish(ServerMessage::Cancelled { id }).await;
+        return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await;
     }
-    peer.finish(ServerMessage::Finished { id, encoded_length }).await
+    finish_exchange(peer, native, ServerMessage::Finished { id, encoded_length }, 0, encoded_length as u64, payload_length.get()).await
+}
+
+async fn finish_exchange(peer: &ExchangePeer<'_>, native: Option<document_pipe::OneHop<'_>>, message: ServerMessage, error: i32, total: u64, encoded: u64) -> io::Result<()> {
+    if let Some(native) = native {
+        peer.mark(if error == 0 { WorkerPhase::Finished } else if error == crate::cdp::ERR_ABORTED { WorkerPhase::Cancelled } else { WorkerPhase::Failed }).await?;
+        native.finish(error, total, encoded).await
+    } else { peer.finish(message).await }
 }
 
 enum Exchange {
@@ -1195,12 +1208,14 @@ enum Exchange {
 
 async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
-    downloads: Option<smol::channel::Receiver<()>>, truncated: &RefCell<Option<Vec<u8>>>)
+    downloads: Option<smol::channel::Receiver<()>>, truncated: &RefCell<Option<Vec<u8>>>, native: &mut Option<document_pipe::OneHop<'_>>, payload_length: &std::cell::Cell<u64>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
     let (body, chunks) = smol::channel::bounded(1);
-    let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated));
+    let (native_head, native_heads) = smol::channel::bounded(1);
+    let native_observer = native.as_ref().map(|_| native_head);
+    let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated, native_observer, payload_length));
     let mut reported = false;
     loop {
         let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
@@ -1216,11 +1231,22 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
         match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
             Exchange::Cancelled => return Ok(None),
             Exchange::Head(response) => {
-                peer.head(response).await?;
+                if let Some(native) = native.as_mut() {
+                    peer.mark(WorkerPhase::ResponseHead).await?;
+                    let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
+                    native.head(peer.id, response, raw).await?;
+                } else { peer.head(response).await?; }
                 reported = true;
             }
             Exchange::BodyData(chunk) => {
                     for bytes in chunk.bytes.chunks(BODY_FRAME) {
+                        if let Some(native) = native.as_mut() {
+                            if let Err(error) = native.body(bytes, chunk.delivery == BodyDelivery::Download).await {
+                                if error.kind() == io::ErrorKind::Interrupted { return Ok(None); }
+                                return Err(error);
+                            }
+                            continue;
+                        }
                         match chunk.delivery {
                             BodyDelivery::Document => peer.socket.send(&ServerMessage::Data { id: peer.id, bytes: bytes.to_vec() }).await?,
                             BodyDelivery::Download | BodyDelivery::Resource => {
@@ -1237,7 +1263,11 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
             }
             Exchange::Finished(result) => {
                 if !reported && let Ok(response) = heads.try_recv() {
-                    peer.head(response).await?;
+                    if let Some(native) = native.as_mut() {
+                        peer.mark(WorkerPhase::ResponseHead).await?;
+                        let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
+                        native.head(peer.id, response, raw).await?;
+                    } else { peer.head(response).await?; }
                 } else if !reported && result.is_ok() {
                     return Err(protocol("the network transport finished without a response head"));
                 }
@@ -1250,7 +1280,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
 async fn document(transport: &ChildTransport, url: &str, parameters: RequestParameters, headers: Option<&NetworkContextHeaders>,
     deadline: runtime::Deadline, observe: smol::channel::Sender<TransportHead>,
     answer: Option<smol::channel::Receiver<HeadAction>>, body: smol::channel::Sender<OutgoingChunk>,
-    truncated: &RefCell<Option<Vec<u8>>>) -> Result<ProcessResponse, FetchError> {
+    truncated: &RefCell<Option<Vec<u8>>>, native_head: Option<smol::channel::Sender<crate::cdp::NativeDocumentHead>>, payload_length: &std::cell::Cell<u64>) -> Result<ProcessResponse, FetchError> {
     let log = NetLog::disabled();
     let relay = transport.relay;
     let counter = Arc::clone(&transport.counter);
@@ -1281,7 +1311,8 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         return Ok(ProcessResponse { encoded_length: cdp.transport_length().unwrap_or(response.body.len()), response, encoded_body: None });
     }
     let cdp = match &parameters {
-        RequestParameters::Document { transfer, .. } | RequestParameters::NativeDocument { transfer, .. } => Cdp::with_transport_body(observe, *transfer, body, answer),
+        RequestParameters::NativeDocument { transfer, .. } => Cdp::with_native_transport(observe, native_head.expect("native request has a head receiver"), *transfer, body, answer, url),
+        RequestParameters::Document { transfer, .. } => Cdp::with_transport_body(observe, *transfer, body, answer),
         _ => Cdp::with_transport_head(observe),
     };
     if parameters.captures_cache_body() { cdp.capture_cache_body(); }
@@ -1298,6 +1329,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         Some(_) => Err(FetchError::InvalidTarget),
         None => DocumentGet::new(url, headers)?.fetch(relay, counter, tls, deadline, &log, &cdp).await,
     };
+    payload_length.set(cdp.transport_payload());
     if response.is_err() { truncated.replace(cdp.take_truncated_body()); }
     let response = response?;
     let encoded_length = cdp.transport_length().unwrap_or(response.body.len());

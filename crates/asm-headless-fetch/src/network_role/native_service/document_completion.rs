@@ -32,7 +32,14 @@ pub(in crate::network_role) fn failure(bytes: &[u8]) -> io::Result<i32> {
     Ok(error)
 }
 
-pub(in crate::network_role) fn status(bytes: &[u8], decoded: u64, compressed: bool) -> io::Result<i32> {
+pub(crate) struct DocumentCompletion {
+    pub(crate) error: i32,
+    pub(crate) total: u64,
+    pub(crate) encoded: u64,
+    pub(crate) decoded: u64,
+}
+
+pub(crate) fn decode(bytes: &[u8], decoded: u64, compressed: bool) -> io::Result<DocumentCompletion> {
     if !message(bytes, ON_COMPLETE, 0, 240) { return Err(protocol("expected a document client completion")); }
     let error = word(bytes, 80) as i32;
     let total = wide(bytes, 184);
@@ -41,5 +48,9 @@ pub(in crate::network_role) fn status(bytes: &[u8], decoded: u64, compressed: bo
         || bytes[56..] != completion(error, wide(bytes, 168), total, encoded, decoded)[56..] {
         return Err(protocol("invalid document completion"));
     }
-    Ok(error)
+    Ok(DocumentCompletion { error, total, encoded, decoded })
+}
+
+pub(in crate::network_role) fn status(bytes: &[u8], decoded: u64, compressed: bool) -> io::Result<i32> {
+    Ok(decode(bytes, decoded, compressed)?.error)
 }
