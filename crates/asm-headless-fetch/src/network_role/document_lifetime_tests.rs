@@ -43,9 +43,9 @@ fn ordinary_document_uses_factory_and_preserves_delivery() {
     use std::sync::OnceLock;
 
     let reply = || RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: session=ok\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() };
-    let mut relay = spawn_relay(RelayMode::Concurrent(vec![reply(), reply()]));
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![reply(), reply(), reply(), reply(), reply()]));
     let role = launch(relay.address());
-    let _reservations = reserve_all_but(&role, 2);
+    let _reservations = reserve_all_but(&role, 3);
     let collector = Collector::new(64, 4096);
     let diagnostics = Arc::new(OnceLock::new());
     diagnostics.set(collector.clone()).unwrap();
@@ -53,7 +53,7 @@ fn ordinary_document_uses_factory_and_preserves_delivery() {
     smol::block_on(executor.run(smol::future::or(async {
         let (documents, worker) = ProcessDocuments::start(&executor, role, diagnostics);
         let url = "http://forms.test/document";
-        for _ in 0..2 {
+        for _ in 0..5 {
             let mut info = crate::navigation_request_info(url);
             info.cookie_line = b"browser=sent".to_vec();
             info.referrer = Some("http://referrer.test/source".into());
@@ -65,7 +65,7 @@ fn ordinary_document_uses_factory_and_preserves_delivery() {
             }).await.unwrap();
             assert_eq!(result.response.body, b"ok");
         }
-        assert_eq!(collector.take().records.iter().filter(|record| record.name == "network.factory_started").count(), 2);
+        assert_eq!(collector.take().records.iter().filter(|record| record.name == "network.factory_started").count(), 5);
         documents.close();
         worker.await.unwrap();
     }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("ordinary factory requests failed to finish"); })));
@@ -270,5 +270,86 @@ fn native_process_delivers_cookie_observations_before_navigation_callbacks() {
     assert_eq!(reopened.navigation_header("http://other.test/next"), "");
     drop(reopened);
     std::fs::remove_dir_all(directory).unwrap();
+    relay.stop_and_join();
+}
+
+#[test]
+fn ordinary_factory_publishes_native_pipe_and_filtered_header_companion() {
+    use super::{BodyDelivery, ClientMessage, DocumentCompanion, DocumentTransfer, InboundParcel, ServerMessage};
+    use super::browser_binding::{BrowserNative, NativeNotice};
+    use crate::resource_fetch::HeadAction;
+
+    let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: role=worker\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody".to_vec() });
+    let role = launch(relay.address());
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        let target = "http://forms.test/ordinary";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), trace: false };
+        let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
+        let (notice, events) = smol::channel::bounded(1);
+        let (result, completed) = smol::channel::bounded(1);
+        let mut request = BrowserNative::new(loader, client, target.into(), notice, result, false);
+        let link = socket.node_link.as_ref().unwrap();
+        let mut companion_seen = false;
+        loop {
+            let parcel = socket.receive_service_payload(link).await.unwrap().unwrap();
+            if let InboundParcel::Assembly(bytes) = parcel {
+                let message: ServerMessage = serde_json_lenient::from_slice(&bytes).unwrap();
+                let ServerMessage::NativeResponseInfo { id, delivery, filtered_headers, .. } = message else { panic!("unexpected assembly response") };
+                assert_eq!(id, 1);
+                assert_eq!(delivery, BodyDelivery::Document);
+                assert_eq!(filtered_headers, [(0, b"Set-Cookie".to_vec(), b"role=worker".to_vec())]);
+                companion_seen = true;
+                continue;
+            }
+            if request.accept(socket, parcel).await.unwrap() { break; }
+            if let Ok(NativeNotice::Head(head, _)) = events.try_recv() {
+                assert!(companion_seen);
+                assert!(head.headers.enumerate_header(b"set-cookie").next().is_none());
+                socket.send(&ClientMessage::Decide { id: 1, action: HeadAction::Read }).await.unwrap();
+            }
+        }
+        request.finish(socket).await.unwrap();
+        assert_eq!(completed.recv().await.unwrap().unwrap().1, b"body");
+    }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("ordinary native producer timed out"); }));
+    assert!(role.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
+fn ordinary_factory_redirect_completes_one_hop_after_browser_decision() {
+    use super::{ClientMessage, DocumentCompanion, DocumentTransfer, InboundParcel, ServerMessage};
+    use crate::resource_fetch::HeadAction;
+
+    let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: redirect=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() });
+    let role = launch(relay.address());
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        let target = "http://forms.test/start";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), trace: false };
+        let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
+        let link = socket.node_link.as_ref().unwrap();
+        let Some(InboundParcel::Assembly(bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing redirect companion") };
+        let ServerMessage::NativeResponseInfo { filtered_headers, .. } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("invalid redirect companion") };
+        assert_eq!(filtered_headers, [(1, b"Set-Cookie".to_vec(), b"redirect=1".to_vec())]);
+        let Some(InboundParcel::ClientNotification(parcel, bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing native redirect") };
+        assert_eq!((parcel.sublink, parcel.parcel_sequence), (client, 0));
+        let redirect = super::DocumentRedirect::decode(&bytes, target, fetch::referrer::REDUCE_ON_CROSS_ORIGIN).unwrap();
+        assert_eq!(redirect.destination, "http://forms.test/next");
+        assert!(redirect.response.headers.enumerate_header(b"set-cookie").next().is_none());
+        socket.send(&ClientMessage::Decide { id: 1, action: HeadAction::Read }).await.unwrap();
+        let Some(InboundParcel::ClientNotification(parcel, bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing native completion") };
+        assert_eq!((parcel.sublink, parcel.parcel_sequence), (client, 1));
+        assert_eq!(super::decode_document_completion(&bytes, 0, false).unwrap().error, 0);
+        for expected in [(client, 2), (loader, 0)] {
+            let Some(InboundParcel::Closed(close)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing route closure") };
+            assert_eq!((close.sublink, close.sequence_length), expected);
+        }
+        socket.close_document_route(client, 0).await.unwrap();
+        socket.close_document_route(loader, 0).await.unwrap();
+    }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("ordinary native redirect timed out"); }));
+    assert!(role.close().unwrap().success());
     relay.stop_and_join();
 }

@@ -109,7 +109,9 @@ struct DocumentPipe<'a> {
 }
 
 impl DocumentPipe<'_> {
-    async fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    async fn write(&mut self, bytes: &[u8]) -> io::Result<()> { self.write_gated(bytes, false).await }
+
+    async fn write_gated(&mut self, mut bytes: &[u8], gated: bool) -> io::Result<()> {
         while !bytes.is_empty() {
             let count = {
                 let mut reader = self.socket.pipe_reader.borrow_mut();
@@ -133,6 +135,13 @@ impl DocumentPipe<'_> {
             advance(&mut self.sequence)?;
             self.decoded += count as u64;
             bytes = &bytes[count..];
+            if gated {
+                loop {
+                    if self.socket.pipe_reader.borrow().get(&self.route).is_some_and(|reader| reader.outstanding == 0) { break; }
+                    let resumed = smol::future::or(async { let _ = self.cancelled.recv().await; false }, async { self.freed.recv().await.is_ok() }).await;
+                    if !resumed { return Err(io::ErrorKind::Interrupted.into()); }
+                }
+            }
         }
         Ok(())
     }
@@ -266,6 +275,10 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
             Err(DeliveryError::Io(e)) => return Err(e),
         };
     };
+    if let Some((route, _)) = body_route {
+        let mut readers = socket.pipe_reader.borrow_mut();
+        if let Some(reader) = readers.get_mut(&route) { reader.retired = true; }
+    }
     let mut sending = socket.sending.lock().await;
     socket.write_native_parcel(client, sequence, &mut sending.node, &completion).await?;
     for (sublink, sequence_length) in [(client, sequence + 1), (loader, 0)].into_iter().chain(body_route) {
@@ -273,9 +286,80 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
         (&socket.stream).write_all(&close.frame()).await?;
         advance(&mut sending.node)?;
     }
-    if let Some((route, _)) = body_route {
-        let mut readers = socket.pipe_reader.borrow_mut();
-        if let Some(reader) = readers.get_mut(&route) { reader.retired = true; }
-    }
     Ok(())
+}
+
+pub(super) struct OneHop<'a> {
+    socket: &'a Socket,
+    loader: u64,
+    client: u64,
+    target: &'a str,
+    relay: std::net::SocketAddr,
+    start: document_response::ResponseTime,
+    cancelled: smol::channel::Receiver<()>,
+    pipe: Option<DocumentPipe<'a>>,
+    head: bool,
+}
+
+impl<'a> OneHop<'a> {
+    pub(super) fn new(socket: &'a Socket, loader: u64, client: u64, target: &'a str, relay: std::net::SocketAddr,
+        cancelled: smol::channel::Receiver<()>) -> Self {
+        Self { socket, loader, client, target, relay, start: document_response::ResponseTime::now(), cancelled,
+            pipe: None, head: false }
+    }
+
+    pub(super) async fn head(&mut self, id: u64, mut info: super::TransportHead, head: NativeDocumentHead) -> io::Result<()> {
+        if self.head { return Err(protocol("duplicate native response head")); }
+        if self.target.starts_with("https://") != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported native response security information"));
+        }
+        if info.head.status == 401 {
+            info.auth_preferences = Some(*self.socket.auth_preferences.lock().expect("auth preferences mutex poisoned"));
+        }
+        let filtered_headers = info.head.headers.iter().enumerate().filter(|(_, (name, _))| http1::response_headers::is_cookie_response_header(name))
+            .map(|(index, (name, value))| (index, name.clone(), value.clone())).collect();
+        self.socket.send(&super::ServerMessage::NativeResponseInfo { id, delivery: info.delivery, auth_preferences: info.auth_preferences, filtered_headers }).await?;
+        let destination = if head.headers.is_redirect() { document_redirect::destination(self.target, &head.headers).ok() } else { None };
+        if let Some(destination) = destination {
+            let policy = document_redirect::policy(&head.headers, fetch::referrer::REDUCE_ON_CROSS_ORIGIN);
+            let payload = document_redirect::callback(&destination, policy, &head, self.relay, self.start)?;
+            let mut sending = self.socket.sending.lock().await;
+            self.socket.write_native_parcel(self.client, 0, &mut sending.node, &payload).await?;
+        } else {
+            let payload = document_response::response_message(&head, self.relay, self.start, document_response::ResponseTime::now())?;
+            let (producer, route, state) = self.socket.publish_pipe(ClientRoute { sublink: self.client, sequence: 0 }, &payload).await?;
+            let (space, freed) = smol::channel::bounded(1);
+            if self.socket.pipe_reader.borrow_mut().insert(route, PipeReaderUpdates { sequence: 0, outstanding: 0, freed: 0, retired: false, space, _state: state }).is_some() {
+                return Err(protocol("duplicate document pipe route"));
+            }
+            self.pipe = Some(DocumentPipe { socket: self.socket, producer, freed, route, sequence: 0, decoded: 0, cancelled: self.cancelled.clone() });
+        }
+        self.head = true;
+        Ok(())
+    }
+
+    pub(super) async fn body(&mut self, bytes: &[u8], gated: bool) -> io::Result<()> {
+        self.pipe.as_mut().ok_or_else(|| protocol("native body without a response pipe"))?.write_gated(bytes, gated).await
+    }
+
+    pub(super) async fn finish(self, error: i32, total: u64, encoded: u64) -> io::Result<()> {
+        let decoded = self.pipe.as_ref().map_or(0, |pipe| pipe.decoded);
+        let encoded = if error != 0 && encoded == 0 { decoded } else { encoded };
+        let total = total.max(encoded);
+        let sequence = u64::from(self.head);
+        let completion = document_completion::finished(error, total, encoded, decoded);
+        let body_route = self.pipe.as_ref().map(|pipe| (pipe.route, pipe.sequence));
+        if let Some((route, _)) = body_route {
+            let mut readers = self.socket.pipe_reader.borrow_mut();
+            if let Some(reader) = readers.get_mut(&route) { reader.retired = true; }
+        }
+        let mut sending = self.socket.sending.lock().await;
+        self.socket.write_native_parcel(self.client, sequence, &mut sending.node, &completion).await?;
+        for (sublink, sequence_length) in [(self.client, sequence + 1), (self.loader, 0)].into_iter().chain(body_route) {
+            let close = services::parcel::RouteClosed { node_sequence: sending.node, sublink, sequence_length };
+            (&self.socket.stream).write_all(&close.frame()).await?;
+            advance(&mut sending.node)?;
+        }
+        Ok(())
+    }
 }

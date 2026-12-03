@@ -123,11 +123,13 @@ pub struct Cdp {
     response_head: Option<smol::channel::Sender<ResponseHead>>,
     pub(crate) native_session: RefCell<Option<Rc<tls_client::SessionInfo>>>,
     native_head: Option<smol::channel::Sender<NativeDocumentHead>>,
+    native_target: Option<String>,
     transport_head: Option<smol::channel::Sender<TransportHead>>,
     transport_head_decision: Option<smol::channel::Receiver<HeadAction>>,
     transport_body: Option<TransportBody>,
     resource_stream: Option<smol::channel::Sender<Vec<u8>>>,
     transport_length: Cell<Option<usize>>,
+    transport_payload: Cell<u64>,
     record_response_identity: bool,
     response_identity: RefCell<Option<ResponseIdentity>>,
     cache_body_capture: RefCell<CacheBodyCapture>,
@@ -217,7 +219,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -238,6 +240,11 @@ impl Cdp {
         Self { transport_body: Some(TransportBody { transfer: Some(transfer), outgoing, delivery: Cell::default(), transferred: Cell::default() }),
             transport_head_decision,
             ..Self::with_transport_head(transport_head) }
+    }
+
+    pub(crate) fn with_native_transport(transport_head: smol::channel::Sender<TransportHead>, native_head: smol::channel::Sender<NativeDocumentHead>,
+        transfer: DocumentTransfer, outgoing: smol::channel::Sender<OutgoingChunk>, decision: Option<smol::channel::Receiver<HeadAction>>, target: &str) -> Self {
+        Self { native_head: Some(native_head), native_target: Some(target.to_owned()), ..Self::with_transport_body(transport_head, transfer, outgoing, decision) }
     }
 
     pub(crate) fn stream_resource(sender: smol::channel::Sender<Vec<u8>>) -> Self {
@@ -292,6 +299,8 @@ impl Cdp {
     }
 
     pub(crate) fn transport_length(&self) -> Option<usize> { self.transport_length.get() }
+
+    pub(crate) fn transport_payload(&self) -> u64 { self.transport_payload.get() }
 
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
     pub(crate) fn set_certificate_transparency(&self, ct: Option<tls_client::CtCompliance>) { self.certificate_transparency.set(ct); }
@@ -495,7 +504,12 @@ impl Cdp {
         if matches!(auth, HeadAction::Finish) { return auth; }
         if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }
         if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
-        self.await_transport_head_decision().await
+        let action = self.await_transport_head_decision().await;
+        let native_redirect = self.native_target.as_ref().filter(|_| http1::redirect::is_redirect_status(status)).and_then(|target| {
+            let location = fields.iter().find(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty())?.1;
+            http1::redirect::resolve(target, location).ok()
+        }).is_some_and(|target| crate::canonical_http_target(&target) || crate::https::canonical_https_target(&target));
+        if native_redirect && matches!(action, HeadAction::Read) { HeadAction::Finish } else { action }
     }
 
     pub(crate) fn navigation_request_will_be_sent(&self, method: &str, url: &str, headers: &[(&[u8], &[u8])], body: Option<&[u8]>) {
@@ -663,6 +677,7 @@ impl Cdp {
     }
 
     pub(crate) async fn receive_chunk(&self, chunk: &[u8], body: &mut Vec<u8>) -> Result<(), http1::client::SendError> {
+        self.transport_payload.set(self.transport_payload.get().checked_add(chunk.len() as u64).expect("the transport payload length fits u64"));
         if let Some(stream) = &self.resource_stream {
             for bytes in chunk.chunks(crate::network_role::BODY_FRAME) {
                 stream.send(bytes.to_vec()).await.map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
