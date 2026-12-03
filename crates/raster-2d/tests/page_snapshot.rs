@@ -142,6 +142,10 @@ fn renderer_display_list_wire_matches_composited_page_screenshot() {
     invalid_noop.extend_from_slice(&[0; 16]);
     assert!(matches!(raster_2d::replay_serialized(16, 16, &invalid_noop),
         Err(raster_2d::ReplayError::Unsupported { offset: 0x200, op: 26 })));
+    let mut dither = wire.to_vec();
+    dither[0x10 + 28] |= 2;
+    assert!(matches!(raster_2d::replay_serialized(16, 16, &dither),
+        Err(raster_2d::ReplayError::Unsupported { offset: 0x10, op: 18 })));
 }
 
 #[test]
