@@ -981,6 +981,10 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         assert_eq!(response.response.status, 200);
         let target = "http://forms.test/resource";
         let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
+        let unsupported = RequestParameters::Resource { fields, pool_key: None, cookie_policy: None };
+        let error = documents.request(target, unsupported, |_| Ok(HeadAction::Read)).await.err().expect("missing policy must be rejected");
+        assert!(matches!(error, RequestError::Control(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied));
+        let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
         let parameters = RequestParameters::Resource { fields, pool_key: None,
             cookie_policy: Some(super::cookie_persistence::ResourceCookies::Include(super::cookie_persistence::ResourceContext { same_site: true, partition: None })) };
         let response = documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap();
