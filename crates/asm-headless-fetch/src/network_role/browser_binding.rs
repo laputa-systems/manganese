@@ -347,6 +347,133 @@ pub(crate) enum NativeNotice {
     Head(super::DocumentResponseMetadata, Vec<Vec<u8>>),
 }
 
+pub(crate) enum NavigationParcel {
+    Head(super::DocumentResponseMetadata, bool),
+    Body(Vec<u8>),
+    Complete,
+    Closed(bool),
+}
+
+pub(crate) struct BrowserNavigation {
+    pub(crate) id: u64,
+    loader: u64,
+    client: u64,
+    target: String,
+    pipe: Option<services::parcel::BodyPipeParcel>,
+    body_route: Option<u64>,
+    sequence: u64,
+    decoded: u64,
+    compressed: bool,
+    head: bool,
+    complete: bool,
+    terminal: Option<(i32, u64)>,
+    closed: Vec<u64>,
+    pending_ack: Option<[u8; 4]>,
+    first_body: bool,
+}
+
+impl BrowserNavigation {
+    pub(crate) fn new(id: u64, loader: u64, client: u64, target: String) -> Self {
+        Self { id, loader, client, target, pipe: None, body_route: None, sequence: 0, decoded: 0, compressed: false,
+            head: false, complete: false, terminal: None, closed: Vec::new(), pending_ack: None, first_body: false }
+    }
+
+    pub(crate) fn contains(&self, route: u64) -> bool {
+        route == self.loader || route == self.client || self.body_route == Some(route)
+    }
+
+    pub(crate) fn first_body(&mut self) -> bool {
+        if self.first_body { false } else { self.first_body = true; true }
+    }
+
+    pub(crate) fn has_pending_credit(&self) -> bool { self.pending_ack.is_some() }
+
+    pub(crate) fn terminal(&self) -> (i32, u64) { self.terminal.expect("completed navigation has a terminal status") }
+
+    pub(crate) async fn acknowledge(&mut self, socket: &Socket) -> io::Result<()> {
+        let update = self.pending_ack.take().ok_or_else(|| protocol("missing native download credit"))?;
+        let route = self.body_route.ok_or_else(|| protocol("missing native body route"))?;
+        let mut sending = socket.sending.lock().await;
+        socket.write_native_parcel(route, self.sequence, &mut sending.node, &update).await?;
+        advance(&mut self.sequence)
+    }
+
+    pub(crate) async fn accept(&mut self, socket: &Socket, parcel: super::InboundParcel, hold_credit: bool) -> io::Result<NavigationParcel> {
+        match parcel {
+            super::InboundParcel::DocumentResponse(pipe) => {
+                if pipe.routing.sublink != self.client || pipe.routing.parcel_sequence != 0 || self.head {
+                    return Err(protocol("unexpected navigation response"));
+                }
+                let RouterTransfer::Bypassed { sublink, state_offset, decaying, decaying_length: 0, outgoing: 0 } = pipe.portal else {
+                    return Err(protocol("expected a fresh navigation body pipe"));
+                };
+                let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
+                let mut routes = socket.browser_routes.borrow_mut();
+                if [sublink, decaying].iter().any(|route| routes.contains_key(route)) || routes.values().any(|state| state.offset() == state_offset) {
+                    return Err(protocol("duplicate navigation body route"));
+                }
+                let state = link.adopt_router_state(state_offset)?;
+                state.mark_stable();
+                routes.insert(sublink, state);
+                drop(routes);
+                let metadata = super::DocumentResponseMetadata::decode(&pipe.payload)?;
+                self.compressed = metadata.headers.enumerate_header(b"content-encoding").next().is_some();
+                self.head = true;
+                self.body_route = Some(sublink);
+                self.pipe = Some(pipe);
+                Ok(NavigationParcel::Head(metadata, false))
+            }
+            super::InboundParcel::ClientNotification(parcel, bytes) if parcel.sublink == self.client => {
+                if !self.head && bytes.get(12..16) == Some(&super::native_service::document_redirect::ON_RECEIVE_REDIRECT.to_le_bytes()) {
+                    if parcel.parcel_sequence != 0 { return Err(protocol("invalid navigation redirect sequence")); }
+                    let redirect = super::DocumentRedirect::decode(&bytes, &self.target, fetch::referrer::REDUCE_ON_CROSS_ORIGIN)?;
+                    self.head = true;
+                    Ok(NavigationParcel::Head(redirect.response, true))
+                } else {
+                    if parcel.parcel_sequence != u64::from(self.head) || self.complete { return Err(protocol("invalid navigation completion sequence")); }
+                    let completion = super::native_service::document_completion::decode(&bytes, self.decoded, self.compressed)?;
+                    self.complete = true;
+                    self.terminal = Some((completion.error, completion.total));
+                    Ok(NavigationParcel::Complete)
+                }
+            }
+            super::InboundParcel::ClientNotification(parcel, bytes) if self.body_route == Some(parcel.sublink) => {
+                if parcel.parcel_sequence != self.sequence || self.pending_ack.is_some() { return Err(protocol("invalid navigation pipe sequence")); }
+                let update: [u8; 4] = bytes.as_slice().try_into().map_err(|_| protocol("invalid navigation pipe update"))?;
+                let count = u32::from_le_bytes(update) as usize;
+                if count == 0 || count > super::BODY_FRAME { return Err(protocol("invalid navigation pipe length")); }
+                let pipe = self.pipe.as_mut().expect("the body route has a pipe");
+                pipe.body.producer_update(update)?;
+                let mut body = vec![0; count];
+                if pipe.body.read(&mut body) != count { return Err(protocol("incomplete navigation pipe read")); }
+                self.decoded = self.decoded.checked_add(count as u64).ok_or_else(|| protocol("navigation body length overflow"))?;
+                self.pending_ack = Some(update);
+                if !hold_credit { self.acknowledge(socket).await?; }
+                Ok(NavigationParcel::Body(body))
+            }
+            super::InboundParcel::Closed(close) => {
+                let expected = if close.sublink == self.loader { 0 }
+                    else if close.sublink == self.client { u64::from(self.head) + 1 }
+                    else if self.body_route == Some(close.sublink) { self.sequence }
+                    else { return Err(protocol("unexpected navigation route closure")); };
+                if close.sequence_length != expected || self.closed.contains(&close.sublink) { return Err(protocol("invalid navigation route closure")); }
+                self.closed.push(close.sublink);
+                Ok(NavigationParcel::Closed(self.complete && self.closed.contains(&self.loader) && self.closed.contains(&self.client)
+                    && self.body_route.is_none_or(|route| self.closed.contains(&route))))
+            }
+            _ => Err(protocol("unexpected navigation parcel")),
+        }
+    }
+
+    pub(crate) async fn finish(self, socket: &Socket) -> io::Result<()> {
+        for (route, sequence) in [(self.loader, 0), (self.client, 0)].into_iter().chain(self.body_route.map(|route| (route, self.sequence))) {
+            socket.close_document_route(route, sequence).await?;
+            socket.retire_document_route(route)?;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct BrowserNative {
     pub(crate) loader: u64,
     client: u64,
