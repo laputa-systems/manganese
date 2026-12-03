@@ -68,6 +68,7 @@ pub enum StoreError {
     Statement(&'static str),
     Step(&'static str),
     Transaction,
+    BootstrapLimit,
 }
 
 impl fmt::Display for StoreError {
@@ -85,6 +86,7 @@ impl fmt::Display for StoreError {
             Self::Statement(sql) => write!(formatter, "cannot prepare {sql}"),
             Self::Step(sql) => write!(formatter, "cannot run {sql}"),
             Self::Transaction => formatter.write_str("the cookie database transaction failed"),
+            Self::BootstrapLimit => formatter.write_str("the cookie profile exceeds its bootstrap limit"),
         }
     }
 }
@@ -119,6 +121,15 @@ impl fmt::Display for LoadProblem {
 pub struct Loaded {
     pub cookies: Vec<CanonicalCookie>,
     pub problems: Vec<LoadProblem>,
+}
+
+/// Limits for the stored rows admitted during cookie bootstrap.
+#[derive(Clone, Copy, Debug)]
+pub struct BootstrapLimits {
+    /// Maximum number of stored rows, including session rows.
+    pub max_rows: usize,
+    /// Maximum sum of TEXT/BLOB byte lengths plus 256 bytes per stored row.
+    pub max_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +285,15 @@ fn cookie_key(host: &[u8], registrable_domain: RegistrableDomain) -> String {
 
 impl CookieStore {
     pub fn open(path: &Path, config: StoreConfig) -> Result<Self, StoreError> {
+        let mut store = Self::open_database(path, config)?;
+        if let Err(error) = store.migrate().and_then(|()| store.create_schema()).and_then(|()| store.initialize()) {
+            store.reset();
+            return Err(error);
+        }
+        Ok(store)
+    }
+
+    fn open_database(path: &Path, config: StoreConfig) -> Result<Self, StoreError> {
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory).map_err(StoreError::Directory)?;
         }
@@ -282,7 +302,7 @@ impl CookieStore {
             db.close();
             return Err(StoreError::Open);
         }
-        let mut store = Self {
+        Ok(Self {
             path: path.to_path_buf(),
             config,
             db,
@@ -291,12 +311,78 @@ impl CookieStore {
             hosts_to_load: BTreeMap::new(),
             pending: BTreeMap::new(),
             operations: 0,
+        })
+    }
+
+    /// Opens and loads a profile in one transaction after bounding its stored rows.
+    /// The byte limit counts 256 bytes per row plus every TEXT or BLOB cell,
+    /// including encrypted and session values. Metadata is separately bounded by
+    /// at least 128 rows and 64 KiB, or the supplied limits if they are larger.
+    /// A rejected supported profile is not changed.
+    ///
+    /// # Errors
+    /// Returns an error if the profile exceeds either limit or cannot be safely read or loaded.
+    pub fn open_bounded(path: &Path, config: StoreConfig, limits: BootstrapLimits) -> Result<(Self, Loaded), StoreError> {
+        let mut store = Self::open_database(path, config)?;
+        if !store.db.begin_transaction() { return Err(StoreError::Transaction); }
+        let metadata_limits = BootstrapLimits { max_rows: limits.max_rows.max(128), max_bytes: limits.max_bytes.max(64 * 1024) };
+        let legacy = (|| {
+            if !MetaTable::does_table_exist(&mut store.db) { return Ok(false); }
+            store.check_bootstrap_limit("meta", metadata_limits.max_rows, metadata_limits.max_bytes)?;
+            Ok(MetaTable::version(&mut store.db) < 23 && MetaTable::compatible_version(&mut store.db) <= CURRENT_VERSION)
+        })();
+        let legacy = match legacy {
+            Ok(legacy) => legacy,
+            Err(error) => { store.db.rollback_all_transactions(); return Err(error); }
         };
-        if let Err(error) = store.migrate().and_then(|()| store.create_schema()).and_then(|()| store.initialize()) {
-            store.reset();
-            return Err(error);
+        if legacy {
+            if !store.db.commit_transaction() { return Err(StoreError::Transaction); }
+            store.migrate()?;
+            if !store.db.begin_transaction() { return Err(StoreError::Transaction); }
         }
-        Ok(store)
+        let result = (|| {
+            if MetaTable::does_table_exist(&mut store.db) {
+                store.check_bootstrap_limit("meta", metadata_limits.max_rows, metadata_limits.max_bytes)?;
+                let version = MetaTable::version(&mut store.db);
+                if version < 23 && MetaTable::compatible_version(&mut store.db) <= CURRENT_VERSION { return Err(StoreError::Migration { version }); }
+            }
+            if store.db.does_table_exist(b"cookies") { store.check_bootstrap_limit("cookies", limits.max_rows, limits.max_bytes)?; }
+            store.migrate()?;
+            if store.db.does_table_exist(b"cookies") { store.check_bootstrap_limit("cookies", limits.max_rows, limits.max_bytes)?; }
+            store.create_schema()?;
+            store.initialize()?;
+            store.load()
+        })();
+        match result {
+            Ok(loaded) if store.db.commit_transaction() => Ok((store, loaded)),
+            Ok(_) => { store.db.rollback_all_transactions(); Err(StoreError::Transaction) }
+            Err(error) => { store.db.rollback_all_transactions(); Err(error) }
+        }
+    }
+
+    fn check_bootstrap_limit(&mut self, table: &str, max_rows: usize, max_bytes: usize) -> Result<(), StoreError> {
+        let alias = self.db.unshadowed_rowid_alias(table).map_err(|_| StoreError::Statement("unshadowed bootstrap rowid"))?;
+        let sql = format!("SELECT {alias} FROM {table} NOT INDEXED");
+        let select = self.db.unique_statement(sql.as_bytes());
+        if !self.db.is_valid(select) { self.db.finalize(select); return Err(StoreError::Statement("SELECT rowid for bootstrap")); }
+        let mut rows = 0_usize;
+        let mut bytes = 0_usize;
+        let result = (|| {
+            while self.db.step(select) {
+                rows = rows.checked_add(1).ok_or(StoreError::BootstrapLimit)?;
+                bytes = bytes.checked_add(256).ok_or(StoreError::BootstrapLimit)?;
+                if rows > max_rows || bytes > max_bytes { return Err(StoreError::BootstrapLimit); }
+                let rowid = self.db.row(select)[0].int64();
+                for length in self.db.record_byte_lengths(table, rowid).map_err(|_| StoreError::Step("bootstrap row lengths"))? {
+                    let length = usize::try_from(length).map_err(|_| StoreError::BootstrapLimit)?;
+                    bytes = bytes.checked_add(length).ok_or(StoreError::BootstrapLimit)?;
+                    if bytes > max_bytes { return Err(StoreError::BootstrapLimit); }
+                }
+            }
+            if self.db.succeeded(select) { Ok(()) } else { Err(StoreError::Step("SELECT rowid for bootstrap")) }
+        })();
+        self.db.finalize(select);
+        result
     }
 
     fn reset(&mut self) {

@@ -195,14 +195,16 @@ impl<'a> BrowserStore<'a> {
         let (commands, incoming) = smol::channel::bounded(1);
         let (ready, opened) = smol::channel::bounded(1);
         let thread = std::thread::Builder::new().name("cookie-profile".into()).spawn(move || {
-            let mut store = match profile_cookies::CookieStore::open(&path, config) {
+            let limits = profile_cookies::BootstrapLimits { max_rows: MAX_PROFILE_ROWS, max_bytes: MAX_PROFILE_BYTES };
+            let (mut store, initial) = match profile_cookies::CookieStore::open_bounded(&path, config, limits) {
                 Ok(store) => { let _ = ready.try_send(Ok(())); store }
                 Err(error) => { let _ = ready.try_send(Err(io::Error::other(error))); return; }
             };
+            let mut initial = Some(initial);
             while let Ok(command) = incoming.recv_blocking() {
                 match command {
                     StoreCommand::Load(reply) => {
-                        let result = store.load().map(|loaded| loaded.cookies).map_err(io::Error::other);
+                        let result = match initial.take() { Some(loaded) => Ok(loaded.cookies), None => store.load().map(|loaded| loaded.cookies).map_err(io::Error::other) };
                         // A cancelled browser request may no longer need the result.
                         let _ = reply.try_send(result);
                     }

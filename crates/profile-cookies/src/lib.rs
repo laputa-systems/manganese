@@ -14,7 +14,7 @@ pub use cookie::{CanonicalCookie, PORT_INVALID, PORT_UNSPECIFIED, PartitionKey, 
 pub use cookie_crypto::{CookieCrypto, domain_hash};
 #[doc(inline)]
 pub use cookie_store::{
-    Batch, COMMIT_BATCH_SIZE, COMMIT_INTERVAL, COMPATIBLE_VERSION, CURRENT_VERSION, CommitProblem, CommitReport, CookieMutation, CookieStore, LoadProblem, Loaded,
+    Batch, BootstrapLimits, COMMIT_BATCH_SIZE, COMMIT_INTERVAL, COMPATIBLE_VERSION, CURRENT_VERSION, CommitProblem, CommitReport, CookieMutation, CookieStore, LoadProblem, Loaded,
     SessionCookies, StoreConfig, StoreError,
 };
 #[doc(inline)]
