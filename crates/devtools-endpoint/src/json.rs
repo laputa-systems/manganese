@@ -104,23 +104,26 @@ pub fn escape_html(value: &str) -> String {
 }
 
 pub fn protocol_string(value: &str, out: &mut String) {
+    protocol_units(value.encode_utf16(), out);
+}
+
+pub(crate) fn protocol_utf16(value: &[u16], out: &mut String) {
+    protocol_units(value.iter().copied(), out);
+}
+
+fn protocol_units(units: impl Iterator<Item = u16>, out: &mut String) {
     out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            ch if (32..=127).contains(&(ch as u32)) => out.push(ch),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            ch => {
-                let mut units = [0u16; 2];
-                for unit in ch.encode_utf16(&mut units) {
-                    let _ = write!(out, "\\u{unit:04x}");
-                }
-            }
+    for unit in units {
+        match unit {
+            0x22 => out.push_str("\\\""),
+            0x5c => out.push_str("\\\\"),
+            0x20..=0x7f => out.push(char::from(unit as u8)),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            _ => write!(out, "\\u{unit:04x}").expect("writing to a string succeeds"),
         }
     }
     out.push('"');
