@@ -1,7 +1,10 @@
+mod repeat;
+
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::io;
+use std::time::Instant;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
@@ -65,6 +68,8 @@ pub enum Event {
     DragLeave,
     DragDrop,
     Key { serial: u32, key: u32, pressed: bool },
+    /// Held key repeated after synchronizing pending input with the compositor.
+    KeyRepeated { key: u32 },
     /// XKB keymap file and byte length; the file offset is unspecified.
     Keymap { file: File, size: u32 },
     PointerButton { serial: u32, button: u32, pressed: bool },
@@ -104,6 +109,7 @@ struct Popup {
 }
 
 struct State {
+    repeat: repeat::Repeat,
     events: VecDeque<Event>,
     size: (i32, i32),
     configured: bool,
@@ -205,7 +211,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None }, globals, compositor, shm, surface: surface.clone(), cursor: None, drag_icon: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
+        Ok(Self { queue, state: State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None }, globals, compositor, shm, surface: surface.clone(), cursor: None, drag_icon: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
     }
 
     /// Set a selection using an input serial from the focused seat.
@@ -338,7 +344,34 @@ impl Window {
             if self.state.invalid_event { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Wayland event").into()); }
             if self.state.overflowed { return Err(io::Error::other("Wayland event queue overflow").into()); }
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
-            self.queue.blocking_dispatch(&mut self.state)?;
+            let Some(deadline) = self.state.repeat.deadline() else {
+                self.queue.blocking_dispatch(&mut self.state)?;
+                continue;
+            };
+            if self.queue.dispatch_pending(&mut self.state)? != 0 { continue; }
+            let now = Instant::now();
+            if now >= deadline {
+                self.queue.roundtrip(&mut self.state)?;
+                if self.state.repeat.deadline() != Some(deadline) { continue; }
+                if let Some(key) = self.state.repeat.commit(Instant::now()) {
+                    self.state.emit(Event::KeyRepeated { key });
+                }
+                continue;
+            }
+            self.queue.flush()?;
+            if let Some(guard) = self.queue.prepare_read() {
+                let fd = guard.connection_fd();
+                let mut descriptors = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+                let timeout = (deadline - now).try_into()?;
+                match rustix::event::poll(&mut descriptors, Some(&timeout)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                    Ok(_) => match guard.read() {
+                        Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        result => { result?; }
+                    },
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
     }
 
@@ -628,6 +661,7 @@ impl Dispatch<wl_seat::WlSeat, State> for Handler {
             if capabilities.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, Handler));
             } else if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                state.repeat.stop();
                 if let Some(keyboard) = state.keyboard.take() { keyboard.release(); }
             }
             if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
@@ -649,14 +683,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
                 }
             },
             wl_keyboard::Event::Key { serial, key, state: key_state, .. } => match key_state {
-                wl_keyboard::KeyState::Pressed => state.emit(Event::Key { serial, key, pressed: true }),
-                wl_keyboard::KeyState::Released => state.emit(Event::Key { serial, key, pressed: false }),
+                wl_keyboard::KeyState::Pressed => { state.repeat.update(key, true, Instant::now()); state.emit(Event::Key { serial, key, pressed: true }); }
+                wl_keyboard::KeyState::Released => { state.repeat.update(key, false, Instant::now()); state.emit(Event::Key { serial, key, pressed: false }); }
                 _ => state.invalid_event = true,
             },
             wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => state.emit(Event::KeyboardModifiers { serial, depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group }),
-            wl_keyboard::Event::RepeatInfo { rate, delay } => state.emit(Event::KeyboardRepeat { rate, delay }),
+            wl_keyboard::Event::RepeatInfo { rate, delay } if rate >= 0 && delay >= 0 => { state.repeat.configure(rate, delay); state.emit(Event::KeyboardRepeat { rate, delay }); }
             wl_keyboard::Event::Enter { serial, surface, .. } => { if let Some(surface) = state.surface(&surface) { state.emit(Event::KeyboardEnter { surface, serial }); } },
-            wl_keyboard::Event::Leave { serial, surface } => { if let Some(surface) = state.surface(&surface) { state.emit(Event::KeyboardLeave { surface, serial }); } },
+            wl_keyboard::Event::Leave { serial, surface } => { state.repeat.stop(); if let Some(surface) = state.surface(&surface) { state.emit(Event::KeyboardLeave { surface, serial }); } },
             _ => {}
         }
     }
@@ -746,7 +780,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
+        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
@@ -754,7 +788,7 @@ mod tests {
 
     #[test]
     fn cancelled_popup_callback_cannot_retire_reused_identifier() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
+        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Popup, generation: 1 });
         state.pending_frames.remove(&7);
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 2 });
@@ -766,7 +800,7 @@ mod tests {
 
     #[test]
     fn released_buffer_remains_busy_until_frame_completion() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
+        let mut state = State { repeat: repeat::Repeat::default(), events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 1 });
         assert!(state.buffer_busy(7));
         state.pending_frames.remove(&7);

@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-rustix = { version = "1.1.6", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["event", "fs"] }
 wayland-client = { path = "../../vendor/wayland-rs/wayland-client" }
 wayland-protocols = { path = "../../vendor/wayland-rs/wayland-protocols", features = ["client"] }
 
