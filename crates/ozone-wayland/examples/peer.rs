@@ -20,10 +20,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut modifiers = false;
     let mut repeat = false;
     let mut keymap = false;
+    let mut selection = None;
     let (width, height) = loop {
         match window.next_event()? {
             Event::Configure { width, height } => break (width, height),
             Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
+            Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => selection = Some(token),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::KeyboardModifiers { .. } => modifiers = true,
             Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
@@ -64,6 +66,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
                 Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
+            Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => selection = Some(token),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::KeyboardModifiers { .. } => modifiers = true,
             Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
@@ -76,7 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         stream.read_exact(&mut byte)?;
         if byte != [1] { return Err("invalid frame acknowledgment".into()); }
     }
-    while !key || !key_up || !button || !button_up || !motion || !wheel || !pointer_frame || pointer_serial.is_none() || !keyboard_focus || !keymap || !modifiers || !repeat {
+    while !key || !key_up || !button || !button_up || !motion || !wheel || !pointer_frame || pointer_serial.is_none() || !keyboard_focus || !keymap || !modifiers || !repeat || selection.is_none() {
         match window.next_event()? {
             Event::Key { key: 30, pressed: true } => key = true,
                 Event::Key { key: 30, pressed: false } => key_up = true,
@@ -86,6 +89,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
                 Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
+            Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => selection = Some(token),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::KeyboardModifiers { .. } => modifiers = true,
             Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
@@ -94,10 +98,38 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    let (clipboard, destination) = rustix::pipe::pipe()?;
+    let mut clipboard = std::fs::File::from(clipboard);
+    let destination = std::fs::File::from(destination);
+    if window.receive_selection(selection.ok_or("missing selection")?, "text/plain;charset=utf-8", &clipboard).is_ok() { return Err("read-only pipe accepted".into()); }
+    window.receive_selection(selection.ok_or("missing selection")?, "text/plain;charset=utf-8", &destination)?;
+    drop(destination);
+    let mut text = String::new();
+    clipboard.read_to_string(&mut text)?;
+    if text != "peer clipboard" { return Err("unexpected clipboard text".into()); }
     UnixStream::connect(runtime.join("return.sock"))?.write_all(&[1])?;
-    let cursor_serial = loop {
-        if let Event::PointerEnter { serial, .. } = window.next_event()? { break serial; }
-    };
+    let old_selection = selection.ok_or("missing selection")?;
+    let mut next_selection = None;
+    let mut cursor_serial = None;
+    while next_selection.is_none() || cursor_serial.is_none() {
+        match window.next_event()? {
+            Event::PointerEnter { serial, .. } => cursor_serial = Some(serial),
+            Event::Selection { offer: Some(token), .. } if token != old_selection => next_selection = Some(token),
+            _ => {}
+        }
+    }
+    if window.release_selection(next_selection.ok_or("missing replacement selection")?).is_ok() { return Err("current selection released".into()); }
+    let (clipboard, destination) = rustix::pipe::pipe()?;
+    let mut clipboard = std::fs::File::from(clipboard);
+    let destination = std::fs::File::from(destination);
+    if window.receive_selection(old_selection, "text/plain;charset=utf-8", &destination).is_ok() { return Err("stale selection accepted".into()); }
+    window.release_selection(old_selection)?;
+    window.receive_selection(next_selection.ok_or("missing replacement selection")?, "text/plain;charset=utf-8", &destination)?;
+    drop(destination);
+    let mut text = String::new();
+    clipboard.read_to_string(&mut text)?;
+    if text != "next clipboard" { return Err("unexpected replacement clipboard text".into()); }
+    let cursor_serial = cursor_serial.ok_or("missing pointer serial")?;
     let mut cursor = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("cursor"))?;
     cursor.write_all(&[13, 14, 15, 255])?;
     window.set_cursor(cursor_serial, 8, &cursor, 1, 1, (0, 0))?;
