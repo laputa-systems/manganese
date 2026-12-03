@@ -138,7 +138,7 @@ impl DocumentPipe<'_> {
     }
 }
 
-async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
+async fn publish(socket: &Socket, observe: bool, loader: u64, target: &str, client: ClientRoute, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
     heads: smol::channel::Receiver<NativeDocumentHead>,
     chunks: smol::channel::Receiver<OutgoingChunk>, cancelled: smol::channel::Receiver<()>) -> Result<Published, DeliveryError> {
     let mut published = Published { encoded: 0, decoded: 0, header_bytes: 0, body_route: None };
@@ -154,6 +154,7 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
         _ => return Err(DeliveryError::UnsupportedResponse),
     };
     published.header_bytes = head.header_bytes;
+    if observe { observe_cookies(socket, loader, target, &head).await?; }
     let payload = document_response::response_message(&head, relay, start, document_response::ResponseTime::now())?;
     let (producer, route, state) = socket.publish_pipe(client, &payload).await?;
     let (space, freed) = smol::channel::bounded(1);
@@ -197,7 +198,12 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
     Ok(published)
 }
 
-pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, transport: Rc<ChildTransport>, cancelled: smol::channel::Receiver<()>) -> io::Result<()> {
+async fn observe_cookies(socket: &Socket, loader: u64, target: &str, head: &NativeDocumentHead) -> io::Result<()> {
+    let values = head.headers.enumerate_header(b"set-cookie").map(<[u8]>::to_vec).collect();
+    socket.send(&super::ServerMessage::NativeCookies { loader, target: target.to_owned(), values }).await
+}
+
+pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, transport: Rc<ChildTransport>, cancelled: smol::channel::Receiver<()>, observe: bool) -> io::Result<()> {
     let (loader, client) = document.endpoints();
     let mut request = document.request;
     let mut redirects = 0;
@@ -216,7 +222,7 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
             Ok((result, cdp.transport_length()))
         };
         let route = ClientRoute { sublink: client, sequence: redirects };
-        let outcome = smol::future::try_zip(fetch, publish(&socket, route, transport.relay, start, https, heads, chunks, cancelled.clone())).await;
+        let outcome = smol::future::try_zip(fetch, publish(&socket, observe, loader, request.target(), route, transport.relay, start, https, heads, chunks, cancelled.clone())).await;
         match outcome {
             Ok(((result, length), published)) => {
                 let error = match result {
@@ -237,6 +243,7 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
                 };
                 policy = document_redirect::policy(&head.headers, policy);
                 let callback = document_redirect::callback(&target, policy, &head, transport.relay, start)?;
+                if observe { observe_cookies(&socket, loader, request.target(), &head).await?; }
                 let (follow, decision) = smol::channel::bounded(1);
                 if socket.redirect_decision.borrow_mut().insert(loader, RedirectDecision { sequence: redirects, follow }).is_some() {
                     return Err(protocol("duplicate document redirect decision"));

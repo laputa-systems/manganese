@@ -68,6 +68,7 @@ pub(crate) enum ClientMessage {
     StartDocument(Box<native_service::BoundDocument>),
     #[serde(skip)]
     CloseDocument(u64),
+    SubscribeNativeCookies,
     Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
@@ -78,6 +79,7 @@ pub(crate) enum ClientMessage {
 pub(crate) enum ServerMessage {
     #[serde(skip)]
     Native(Box<InboundParcel>),
+    NativeCookies { loader: u64, target: String, values: Vec<Vec<u8>> },
     Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
     CacheBodyData { id: u64, bytes: Vec<u8> },
@@ -252,7 +254,7 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Native(_) => unreachable!("native parcels are routed by endpoint"),
+            Self::Native(_) | Self::NativeCookies { .. } => unreachable!("native messages are routed by endpoint"),
             Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
             | Self::Trace { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
@@ -950,6 +952,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     let (native_completed, native_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut native_tasks: HashMap<u64, ActiveNative> = HashMap::new();
+    let mut native_cookies = false;
     let mut last = 0;
     loop {
         let native_done = async { native_finished.recv().await };
@@ -972,6 +975,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         };
         match command {
             None => return Ok(()),
+            Some(ClientMessage::SubscribeNativeCookies) if !native_cookies && native_tasks.is_empty() => native_cookies = true,
             Some(ClientMessage::StartDocument(document)) => {
                 if native_tasks.len() == MAX_ACTIVE_REQUESTS { return Err(protocol("too many native documents")); }
                 let (loader, _) = document.endpoints();
@@ -981,7 +985,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 let socket = Rc::clone(socket);
                 let completed = native_completed.clone();
                 let task = executor.spawn(async move {
-                    let result = document_pipe::dispatch(document, socket, transport, cancelled).await;
+                    let result = document_pipe::dispatch(document, socket, transport, cancelled, native_cookies).await;
                     let _ = completed.send(loader).await;
                     result
                 });

@@ -228,19 +228,25 @@ impl NativeDocumentLoad {
         -> Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError> {
         let (notices, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
-        let mut request = BrowserNative::new(self.loader, self.client, std::mem::take(&mut self.target), notices, result);
+        let mut request = BrowserNative::new(self.loader, self.client, std::mem::take(&mut self.target), notices, result, false);
         let socket = &self.role.socket;
         let link = socket.node_link.as_ref().ok_or_else(|| protocol("missing native link"))?;
         let mut observe = Some(observe);
         loop {
             let parcel = socket.receive_service_payload(link).await?.ok_or_else(|| protocol("native document disconnected"))?;
+            if let super::InboundParcel::Assembly(bytes) = parcel {
+                let message: super::ServerMessage = serde_json_lenient::from_slice(&bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause))?;
+                let super::ServerMessage::NativeCookies { loader, target, values } = message else { return Err(protocol("unexpected native companion message").into()); };
+                request.observe_cookies(loader, &target, values)?;
+                continue;
+            }
             if request.accept(socket, parcel).await? { break; }
             match events.try_recv() {
-                Ok(NativeNotice::Head(head)) => {
+                Ok(NativeNotice::Head(head, _)) => {
                     let observe = observe.take().ok_or_else(|| protocol("duplicate native document head"))?;
                     observe(&head);
                 }
-                Ok(NativeNotice::Redirect(_, hop)) => {
+                Ok(NativeNotice::Redirect(_, hop, _)) => {
                     if redirect(&hop).is_break() {
                         self.reap().await?;
                         return Err(super::RequestError::Cancelled);
@@ -323,8 +329,8 @@ mod tests {
 }
 
 pub(crate) enum NativeNotice {
-    Redirect(u64, super::DocumentRedirect),
-    Head(super::DocumentResponseMetadata),
+    Redirect(u64, super::DocumentRedirect, Vec<Vec<u8>>),
+    Head(super::DocumentResponseMetadata, Vec<Vec<u8>>),
 }
 
 pub(crate) struct BrowserNative {
@@ -334,6 +340,8 @@ pub(crate) struct BrowserNative {
     policy: u8,
     redirects: u64,
     pending_redirect: Option<super::DocumentRedirect>,
+    cookies: Option<Vec<Vec<u8>>>,
+    observe_cookies: bool,
     pipe: Option<services::parcel::BodyPipeParcel>,
     body_route: Option<u64>,
     body_sequence: u64,
@@ -348,10 +356,18 @@ pub(crate) struct BrowserNative {
 
 impl BrowserNative {
     pub(crate) fn new(loader: u64, client: u64, target: String, notices: smol::channel::Sender<NativeNotice>,
-        result: smol::channel::Sender<Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError>>) -> Self {
-        Self { loader, client, target, policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, redirects: 0, pending_redirect: None,
+        result: smol::channel::Sender<Result<(super::DocumentResponseMetadata, Vec<u8>), super::RequestError>>, observe_cookies: bool) -> Self {
+        Self { loader, client, target, policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, redirects: 0, pending_redirect: None, cookies: None, observe_cookies,
             pipe: None, body_route: None, body_sequence: 0, body: Vec::new(), metadata: None, error: None,
             closed: Vec::new(), loader_closed: false, notices, result }
+    }
+
+    pub(crate) fn observe_cookies(&mut self, loader: u64, target: &str, values: Vec<Vec<u8>>) -> io::Result<()> {
+        if !self.observe_cookies || loader != self.loader || target != self.target || self.cookies.is_some() || self.pending_redirect.is_some() || self.metadata.is_some() {
+            return Err(protocol("unexpected native cookie observation"));
+        }
+        self.cookies = Some(values);
+        Ok(())
     }
 
     pub(crate) fn contains(&self, route: u64) -> bool {
@@ -397,9 +413,10 @@ impl BrowserNative {
                 routes.insert(sublink, state);
                 drop(routes);
                 let metadata = super::DocumentResponseMetadata::decode(&pipe.payload)?;
+                let cookies = if self.observe_cookies { self.cookies.take().ok_or_else(|| protocol("missing native cookie observation"))? } else { Vec::new() };
                 if !self.result.is_closed() {
                     let observed = super::DocumentResponseMetadata::decode(&pipe.payload)?;
-                    self.notices.try_send(NativeNotice::Head(observed)).map_err(|_| protocol("native head notice queue full"))?;
+                    self.notices.try_send(NativeNotice::Head(observed, cookies)).map_err(|_| protocol("native head notice queue full"))?;
                 }
                 self.metadata = Some(metadata);
                 self.body_route = Some(sublink);
@@ -410,8 +427,9 @@ impl BrowserNative {
                     if self.redirects + 1 >= crate::navigation::MAX_DOCUMENT_REQUESTS as u64 || parcel.parcel_sequence != self.redirects || self.pending_redirect.is_some() { return Err(protocol("invalid native redirect sequence")); }
                     let redirect = super::DocumentRedirect::decode(&bytes, &self.target, self.policy)?;
                     let observed = super::DocumentRedirect::decode(&bytes, &self.target, self.policy)?;
+                    let cookies = if self.observe_cookies { self.cookies.take().ok_or_else(|| protocol("missing native cookie observation"))? } else { Vec::new() };
                     self.pending_redirect = Some(redirect);
-                    if !self.result.is_closed() { self.notices.try_send(NativeNotice::Redirect(self.loader, observed)).map_err(|_| protocol("native redirect notice queue full"))?; }
+                    if !self.result.is_closed() { self.notices.try_send(NativeNotice::Redirect(self.loader, observed, cookies)).map_err(|_| protocol("native redirect notice queue full"))?; }
                 } else {
                     let expected = self.redirects + u64::from(self.pending_redirect.is_some()) + u64::from(self.metadata.is_some());
                     if parcel.parcel_sequence != expected || self.error.is_some() { return Err(protocol("invalid native completion sequence")); }
