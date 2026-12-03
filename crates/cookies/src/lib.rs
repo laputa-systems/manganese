@@ -7,9 +7,18 @@ mod parsed;
 mod session;
 mod status;
 mod store;
+mod staged;
 
 #[doc(inline)]
 pub use client::{CookieJar, ResourceCookieContext, ResourceSameSite};
+#[doc(inline)]
+pub use cookie::{AccessResult, AccessSemantics, EffectiveSameSite};
+#[doc(inline)]
+pub use staged::{PendingCookieOperation, StagedCookieError, StagedCookieJar};
+#[doc(inline)]
+pub use status::InclusionStatus;
+#[doc(inline)]
+pub use store::CookieChange;
 #[doc(inline)]
 pub use session::Session;
 

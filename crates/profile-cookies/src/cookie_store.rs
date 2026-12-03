@@ -151,6 +151,23 @@ pub enum Batch {
     Committed(CommitReport),
 }
 
+/// A canonical cookie mutation in a single ordered storage transaction.
+#[derive(Clone, Copy)]
+pub enum CookieMutation<'a> {
+    /// Insert a canonical cookie.
+    Add(&'a CanonicalCookie),
+    /// Remove the row matching the canonical cookie's unique key.
+    Delete(&'a CanonicalCookie),
+    /// Update the last-access time of the matching cookie.
+    UpdateAccess(&'a CanonicalCookie),
+}
+
+impl fmt::Debug for CookieMutation<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self { Self::Add(_) => "Add(..)", Self::Delete(_) => "Delete(..)", Self::UpdateAccess(_) => "UpdateAccess(..)" })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Add,
@@ -491,11 +508,59 @@ impl CookieStore {
         self.batch(Operation::Delete, cookie)
     }
 
+    /// Applies an ordered batch in one transaction, rolling it back if a statement fails.
+    ///
+    /// # Errors
+    /// Returns an error if other operations are queued or the transaction cannot be applied.
+    /// A failed transaction closes this store; reopen it before applying more mutations.
+    pub fn apply_atomic(&mut self, mutations: &[CookieMutation<'_>]) -> Result<(), StoreError> {
+        if !self.open { return Err(StoreError::Open); }
+        if !self.pending.is_empty() { return Err(StoreError::Step("an atomic cookie batch while operations are queued")); }
+        if mutations.is_empty() { return Ok(()); }
+        let add = self.db.unique_statement(INSERT);
+        let update = self.db.unique_statement(UPDATE_ACCESS);
+        let delete = self.db.unique_statement(DELETE_COOKIE);
+        let statements = [add, update, delete];
+        let prepared = statements.iter().all(|id| self.db.is_valid(*id));
+        if !prepared || !self.db.begin_transaction() {
+            for id in statements { self.db.finalize(id); }
+            return Err(if prepared { StoreError::Transaction } else { StoreError::Statement("the atomic cookie statements") });
+        }
+        let mut failed = false;
+        for mutation in mutations {
+            let (cookie, operation) = match mutation {
+                CookieMutation::Add(cookie) => (*cookie, Operation::Add),
+                CookieMutation::Delete(cookie) => (*cookie, Operation::Delete),
+                CookieMutation::UpdateAccess(cookie) => (*cookie, Operation::UpdateAccess),
+            };
+            let row = StoredRow::from_cookie(cookie, self.config.crypto.as_ref());
+            let statement = match operation {
+                Operation::Add => { self.bind_insert(add, &row); add }
+                Operation::Delete => { self.db.reset(delete, true); self.bind_unique_key(delete, 0, &row); delete }
+                Operation::UpdateAccess => {
+                    self.db.reset(update, true);
+                    self.db.bind(update, 0, &SqlValue::Integer(row.last_access_utc));
+                    self.bind_unique_key(update, 1, &row);
+                    update
+                }
+            };
+            if !self.db.run(statement) { failed = true; break; }
+        }
+        let committed = if failed { self.db.rollback_transaction(); false } else { self.db.commit_transaction() };
+        for id in statements { self.db.finalize(id); }
+        if committed { Ok(()) } else {
+            self.db.close();
+            self.open = false;
+            Err(StoreError::Transaction)
+        }
+    }
+
     pub fn queued_operations(&self) -> usize {
         self.pending.values().map(Vec::len).sum()
     }
 
     fn batch(&mut self, operation: Operation, cookie: &CanonicalCookie) -> Result<Batch, StoreError> {
+        if !self.open { return Err(StoreError::Open); }
         let queue = self.pending.entry(cookie.strictly_unique_key()).or_default();
         match operation {
             Operation::Delete => queue.clear(),

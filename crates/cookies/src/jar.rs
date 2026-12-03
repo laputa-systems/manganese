@@ -16,13 +16,21 @@ pub enum PartitionCollection {
 
 pub struct Jar {
     cookies: Vec<CanonicalCookie>,
-    store: Option<crate::store::PersistentStore>,
+    store: Option<crate::store::Persistence>,
     now: i64,
 }
 
 impl Jar {
     pub fn new(store: Option<crate::store::PersistentStore>, now: i64) -> Self {
-        Self { cookies: Vec::new(), store, now }
+        Self { cookies: Vec::new(), store: store.map(crate::store::Persistence::Local), now }
+    }
+
+    pub(crate) fn staged(cookies: Vec<CanonicalCookie>, now: i64) -> Self {
+        Self { cookies, store: Some(crate::store::Persistence::journal()), now }
+    }
+
+    pub(crate) fn take_changes(&mut self) -> Option<Vec<crate::store::CookieChange>> {
+        self.store.as_mut()?.take_changes()
     }
 
     pub fn now(&self) -> i64 {

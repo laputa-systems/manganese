@@ -45,9 +45,11 @@
 #include "net/cert/multi_log_ct_verifier.h"
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
+#include "net/cookies/canonical_cookie.h"
 #include "net/log/net_log_with_source.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "services/network/public/mojom/cookie_access_observer.mojom.h"
+#include "services/network/public/mojom/cookie_manager.mojom.h"
 #include "services/network/public/mojom/trust_token_access_observer.mojom.h"
 #include "services/network/public/mojom/devtools_observer.mojom.h"
 #include "services/network/public/mojom/device_bound_sessions.mojom.h"
@@ -449,6 +451,20 @@ int main(int argc, char** argv) {
   base::CommandLine::Init(argc, argv);
   base::FeatureList::InitInstance("", "");
   base::ScopedMemoryConsumerRegistry<base::DummyMemoryConsumerRegistry> memory_consumers;
+  if (argc == 2 && (std::string_view(argv[1]) == "--dump-canonical-cookie" || std::string_view(argv[1]) == "--dump-partitioned-cookie")) {
+    mojo::core::Init();
+    const bool partitioned = std::string_view(argv[1]) == "--dump-partitioned-cookie";
+    auto key = partitioned ? std::make_optional(net::CookiePartitionKey::FromURLForTesting(GURL("https://top.example.test/"))) : std::nullopt;
+    auto cookie = net::CanonicalCookie::Create(GURL("https://example.test/path"),
+        partitioned ? "sample=value; Path=/; Secure; HttpOnly; SameSite=Lax; Partitioned" : "sample=value; Path=/; Secure; HttpOnly; SameSite=Lax",
+        base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(13300000000000000)), std::nullopt, key,
+        net::CookieSourceType::kHTTP, nullptr);
+    if (!cookie) return 1;
+    auto message = mojo::internal::SerializeAsMessageImpl<network::mojom::CanonicalCookieDataView>(cookie.get());
+    std::cout.write(reinterpret_cast<const char*>(message.payload()), message.payload_num_bytes()).flush();
+    mojo::core::ShutDown();
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--dump-resume-request") {
     mojo::core::Init();
     download::DownloadUrlParameters params(GURL("https://verified.https.test/attachment"), TRAFFIC_ANNOTATION_FOR_TESTS);

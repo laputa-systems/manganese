@@ -12,7 +12,7 @@ use crate::store::PersistentStore;
 
 /// A `CookieMonster`-shaped jar over a `profile-cookies` store.
 pub struct CookieJar {
-    jar: Jar,
+    pub(crate) jar: Jar,
 }
 
 /// The schemeful SameSite context of a resource request and response.

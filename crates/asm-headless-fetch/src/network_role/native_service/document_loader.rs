@@ -35,6 +35,11 @@ impl DocumentGet {
 
     pub(in crate::network_role) fn into_fields(self) -> RequestInfo { self.fields }
 
+    pub(in crate::network_role) fn set_cookie_line(&mut self, value: String) {
+        if !value.is_empty() { self.fields.caller_headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"Cookie")); }
+        self.fields.cookie_line = value.into_bytes();
+    }
+
     pub(in crate::network_role) fn is_https(&self) -> bool { self.fields.url.is_cryptographic() }
 
     pub(in crate::network_role) fn new(target: &str, context: Option<&NetworkContextHeaders>) -> Result<Self, FetchError> {

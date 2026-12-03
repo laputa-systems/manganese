@@ -6,6 +6,7 @@ pub(super) mod context;
 pub(super) mod factory;
 pub(super) mod document_request;
 pub(super) mod document_response;
+pub(super) mod cookie_manager;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -288,6 +289,7 @@ pub(super) struct NetworkBinding {
     service: Option<Route>,
     params: Option<Parameters>,
     context: Option<Route>,
+    cookie_manager: Option<Route>,
     factory: Option<factory::BrowserFactory>,
     manager: Option<Route>,
     listener: Option<u32>,
@@ -353,6 +355,14 @@ impl NetworkBinding {
         Ok(offset)
     }
 
+    pub(super) fn close_cookie_manager(&mut self, close: services::parcel::RouteClosed) -> io::Result<Option<u32>> {
+        let Some(route) = self.cookie_manager.as_ref().filter(|route| route.central == close.sublink) else { return Ok(None); };
+        if route.remaining != 0 || route.incoming != close.sequence_length {
+            return Err(protocol("CookieManager closed before its final parcel"));
+        }
+        Ok(self.cookie_manager.take().map(|route| route.state.offset()))
+    }
+
     pub(super) fn document_factory(&self, sublink: u64) -> bool {
         self.factory.iter().flat_map(|factory| &factory.receivers).any(|route| route.matches(sublink))
     }
@@ -373,7 +383,7 @@ impl NetworkBinding {
         sublink == 1 && payload.len() >= 16 && word(payload, 12) == BIND_SERVICE
             || self.proxy.as_ref().is_some_and(|proxy| proxy.sink.matches(sublink))
             || self.document_factory(sublink)
-            || self.service.iter().chain(&self.context).chain(&self.manager).any(|route| route.matches(sublink))
+            || self.service.iter().chain(&self.context).chain(&self.manager).chain(&self.cookie_manager).any(|route| route.matches(sublink))
     }
 
     pub(super) fn dispatch(&mut self, link: &NodeLinkMemory, parcel: InlineParcel, bytes: &[u8], routers: &[RouterTransfer],
@@ -409,10 +419,29 @@ impl NetworkBinding {
                 return Ok(None);
             }
         }
+        if let Some(manager) = &mut self.cookie_manager && manager.matches(parcel.sublink) {
+            manager.check(parcel)?;
+            if !routers.is_empty() { return Err(protocol("unexpected CookieManager handles")); }
+            if bytes.get(12..16) == Some(&u32::MAX.to_le_bytes()) {
+                let reply = manager.version_reply(bytes)?;
+                manager.delivered()?;
+                return Ok(Some(reply));
+            }
+            let cookies = socket.worker_cookies.borrow_mut().cookies()?;
+            let reply = cookie_manager::all_cookies_reply(manager.central, manager.outgoing, bytes, &cookies)?;
+            super::advance(&mut manager.outgoing)?;
+            manager.delivered()?;
+            return Ok(Some(reply));
+        }
         if let Some(context) = &mut self.context && context.matches(parcel.sublink) {
             context.check(parcel)?;
             let reply = match routers {
                 [] => Some(context.version_reply(bytes)?),
+                [receiver] if cfg!(test) && cookie_manager::bind_request(bytes) && self.cookie_manager.is_none() => {
+                    socket.worker_cookies.borrow_mut().activate()?;
+                    self.cookie_manager = Some(Route::adopt(link, receiver)?);
+                    None
+                }
                 [receiver] if self.factory.is_none() => {
                     self.factory = Some(factory::BrowserFactory::bind(bytes, Route::adopt(link, receiver)?)?);
                     None
