@@ -66,6 +66,21 @@ fn grease_values_relate_as_boringssl_derives_them() {
 }
 
 #[test]
+fn signature_algorithms_do_not_advertise_unimplemented_ml_dsa() {
+    let hello = hello();
+    let algorithms = hello.extension(0x000d);
+    let mut at = 2;
+    let mut values = Vec::new();
+    while at < algorithms.len() {
+        values.push(u16_at(algorithms, at));
+        at += 2;
+    }
+    for ml_dsa in [0x0904, 0x0905, 0x0906] {
+        assert!(!values.contains(&ml_dsa), "ML-DSA scheme {ml_dsa:#x} is advertised without verification support");
+    }
+}
+
+#[test]
 fn extension_order_changes_between_handshakes() {
     let orders: std::collections::HashSet<Vec<u16>> = (0..8).map(|_| hello().extensions.iter().map(|(kind, _)| *kind).filter(|kind| !is_grease(*kind)).collect()).collect();
     assert!(orders.len() > 1);

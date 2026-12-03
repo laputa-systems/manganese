@@ -313,9 +313,7 @@ pub fn verify_signed_data(algorithm: SignatureAlgorithm, message: &[u8], signatu
         (SignatureAlgorithm::Ecdsa(digest), PublicKey::Ec(curve)) => Box::new(Ecdsa(*curve, digest)),
         (SignatureAlgorithm::MlDsa44, PublicKey::MlDsa(MlDsa::L44))
         | (SignatureAlgorithm::MlDsa65, PublicKey::MlDsa(MlDsa::L65))
-        | (SignatureAlgorithm::MlDsa87, PublicKey::MlDsa(MlDsa::L87)) => {
-            panic!("ML-DSA signature verification is outside the record domain: no Graviola or released RustCrypto ML-DSA verifier exists")
-        }
+        | (SignatureAlgorithm::MlDsa87, PublicKey::MlDsa(MlDsa::L87)) => return false,
         _ => return false,
     };
     if signature.unused_bits != 0 {
@@ -325,5 +323,27 @@ pub fn verify_signed_data(algorithm: SignatureAlgorithm, message: &[u8], signatu
     match webpki::RawPublicKeyEntity::try_from(&spki) {
         Ok(entity) => entity.verify_signature(verifier.as_ref(), message, signature.bytes).is_ok(),
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_ml_dsa_verification_fails_without_panicking() {
+        for (algorithm, level) in [
+            (SignatureAlgorithm::MlDsa44, MlDsa::L44),
+            (SignatureAlgorithm::MlDsa65, MlDsa::L65),
+            (SignatureAlgorithm::MlDsa87, MlDsa::L87),
+        ] {
+            assert!(!verify_signed_data(
+                algorithm,
+                b"message",
+                BitString { bytes: b"signature", unused_bits: 0 },
+                &PublicKey::MlDsa(level),
+                b"not an spki",
+            ));
+        }
     }
 }
