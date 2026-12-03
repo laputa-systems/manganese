@@ -1721,6 +1721,28 @@ to exercise concurrent cancellation and repeated native loads with six shared
 router blocks available. The test holds the HTTPS sibling’s body until the
 stalled HTTP peer observes closure.
 
+At `6864129`, the adapted launcher SHA-256 was
+`958a923c5a393505a65485b6598f24f95b70bd305b07da01b62c5e853b2583aa`.
+With `MANGANESE_NETWORK_TRACE=1`, the cookie comparison above requires one
+worker-side factory start for each ordinary request. All five requests passed
+and both origins observed the same cookies as Hydrogen. The browser supplies
+delivery mode and its cookie line through a private control message. The
+worker takes the URL and request headers from the validated factory call.
+Requests outside the supported projection use assembly admission. Ordinary
+responses still use assembly delivery.
+
+The three ignored `network_launcher` tests pass in the fixture namespace with
+`--test-threads=1`. The native request trace matches all 106 observed entries.
+Repeat the trace with `ordinary_launcher_cancels_a_document_and_serves_the_next`
+to exercise a stalled and a successful ordinary HTTPS GET on the same identified
+worker. All 101 network ABI entries matched. The four external signals retained
+their expected termination statuses. The same ELF matched all six
+`--bodies` cases and the `--idle` HTTP/2 PING and shutdown comparison on
+separate runs. When the two fixtures ran concurrently, Hydrogen's idle
+shutdown failed and the response-body fixture's shutdown probe stalled
+before launching Python. The latter reproduced CTRS-228. The cause of
+the Hydrogen idle failure is still unknown.
+
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
 dispositions it replaced. For a user-generated fault signal, it restores the

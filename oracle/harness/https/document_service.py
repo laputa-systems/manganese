@@ -229,7 +229,7 @@ def main() -> None:
                 raise ValueError(f'{name}: unexpected document cookie visibility in Network events')
         if trace_args:
             events = json.loads((trace_dir / 'events.json').read_text())
-            def request_ids(name):
+            def request_ids(name: str) -> list[int]:
                 return sorted(event['args']['request'] for event in events if event['name'] == name)
             submitted = request_ids('browser.request_submitted')
             admitted = request_ids('network.factory_started')
