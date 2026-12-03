@@ -11,6 +11,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 from restore import Cdp, Page, start
+from cdp import CdpError
 from witness_signals import run_interruptible
 
 
@@ -88,6 +89,19 @@ def main():
         observed = pages(client, origin)
         if [item['url'] for item in observed] != [origin + '/first', origin + '/second']:
             raise RuntimeError(f'candidate tab order: {observed!r}')
+        deadline = time.monotonic() + 30
+        for item in observed:
+            session = client.send('Target.attachToTarget', {'targetId': item['targetId'], 'flatten': True})['sessionId']
+            while True:
+                try:
+                    client.send('DOMStorage.getDOMStorageItems', {'storageId': {'securityOrigin': origin, 'isLocalStorage': False}}, session=session)
+                    break
+                except CdpError as error:
+                    if error.error.get('message') != 'Frame not found for the given storage id':
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f'candidate did not commit {item["url"]}') from error
+                    time.sleep(.05)
         with urllib.request.urlopen(endpoint + '/json/list', timeout=10) as response:
             listing = json.load(response)
         if listing[0]['url'] != origin + '/first':
