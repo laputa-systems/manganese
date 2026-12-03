@@ -10,10 +10,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
     let socket = runtime.join(env::var_os("WAYLAND_DISPLAY").ok_or("missing display")?);
     let mut window = Window::connect(UnixStream::connect(socket)?)?;
-    let names: Vec<_> = window.globals().iter().map(|global| global.interface.as_str()).collect();
-    for name in ["wl_compositor", "wl_shm", "wl_output", "wl_seat", "wl_data_device_manager", "xdg_wm_base"] {
-        if !names.contains(&name) { return Err(format!("missing global {name}").into()); }
-    }
+    let mut names: Vec<_> = window.globals().iter().map(|global| global.interface.as_str()).collect();
+    names.sort_unstable();
+    let expected = ["wl_compositor", "wl_data_device_manager", "wl_output", "wl_seat", "wl_shm", "wl_subcompositor", "xdg_wm_base"];
+    if names != expected { return Err(format!("unexpected globals {names:?}").into()); }
     let (width, height) = loop {
         if let Event::Configure { width, height } = window.next_event()? { break (width, height); }
     };

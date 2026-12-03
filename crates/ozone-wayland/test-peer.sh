@@ -8,7 +8,16 @@ export TINYLAND_XKB_ROOT
 mkdir -p "$root/.work/tmp" "$HOME/.s"
 runtime=$(mktemp -d "$HOME/.s/manganese-wayland-XXXXXX")
 output=$(mktemp -d "$root/.work/tmp/wayland-peer-XXXXXX")
-trap 'rm -r "$runtime" "$output"' EXIT HUP INT TERM
+pid=
+cleanup() {
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        wait "$pid" 2>/dev/null || :
+    fi
+    rm -r "$runtime" "$output"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 PATH="$HOME/.cargo/bin:$PATH"
 export PATH
 RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --example peer
@@ -29,3 +38,4 @@ for frame in first second; do
     test -f "$runtime/$frame-observed"
 done
 wait "$pid"
+pid=
