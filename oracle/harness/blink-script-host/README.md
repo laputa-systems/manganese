@@ -8,9 +8,10 @@ isolate or context.
 The caller must enable JavaScript and navigate the frame to a document containing
 `<p id="proof">Blink document</p>`. The probe changes that element through JavaScript, delivers the
 immediate value to the synchronous Rust callback, runs the main world's microtask checkpoint, and
-delivers the `MutationObserver` result. The Rust capture copies each bounded byte sequence and does
+checks a thrown exception in that context, and reads the `MutationObserver` result after recovery. The Rust capture copies each bounded byte sequence and does
 not retain the V8 buffer. `Capture::valid()` requires both expected values exactly once. The caller
-must inspect the probe status and capture before closing the frame.
+checks the probe status, both Rust observations and the DOM text before reporting success.
+The [document host](../blink-embed/README.md) runs these checks against a committed frame.
 
 From the repository root, compile the C++ probe against the pinned production source-oracle volume
 and builder:
@@ -29,6 +30,6 @@ docker run --rm --network none --memory=2g --memory-swap=2g --cpus=1 \
 
 The compiler reads the production Blink GN flags after checking their digest. The object remains in
 the container's tmpfs and is removed on exit. The Rust callback has been checked separately with a
-`no_std` object and bounded-copy tests. The probe has not yet been linked to a running Blink frame;
-its DOM, observer, callback and teardown behavior remain unverified until the base Blink bootstrap
-works.
+`no_std` object and bounded-copy tests. The document host linked this probe against the retained production
+objects. Both direct execution and explicit musl-loader invocation passed the DOM, exception
+recovery and observer checks. Engine shutdown is qualified only to one-shot process exit.

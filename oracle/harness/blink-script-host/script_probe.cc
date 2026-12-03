@@ -45,6 +45,15 @@ extern "C" int manganese_blink_script_probe(
   if (queue) queue->PerformCheckpoint(isolate);
   else v8::MicrotasksScope::PerformCheckpoint(isolate);
   if (caught.HasCaught()) return 7;
+  {
+    v8::TryCatch expected_error(isolate);
+    auto throwing = v8::String::NewFromUtf8Literal(isolate, "throw new Error('mutation check')");
+    v8::Local<v8::Script> script;
+    if (!v8::Script::Compile(context, throwing).ToLocal(&script) ||
+        !script->Run(context).IsEmpty() || !expected_error.HasCaught()) return 11;
+    v8::String::Utf8Value message(isolate, expected_error.Exception());
+    if (!*message || std::string(*message, message.length()) != "Error: mutation check") return 12;
+  }
   auto observed = blink::WebString::FromUtf8("JSON.stringify(globalThis.__manganeseRecords)");
   result = frame->ExecuteScriptAndReturnValue(blink::WebScriptSource(observed));
   if (result.IsEmpty() || caught.HasCaught()) return 8;
