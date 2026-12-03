@@ -143,6 +143,27 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False, candidat
         call('session-set', 'setDOMStorageItem', {'storageId': session_id, 'key': 'session', 'value': 'only'}, {}, [(a, 'DOMStorage.domStorageItemAdded', session_event)])
         call('session-isolated', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []}, page=c)
         call('local-unaffected', 'getDOMStorageItems', {'storageId': aid}, {'entries': [['\ud800', '\udfff']]})
+        session_event = lambda method, **fields: [(a, 'DOMStorage.' + method, {'storageId': {'securityOrigin': origins[0], 'storageKey': origins[0] + '/', 'isLocalStorage': False}, **fields})]
+        call('session-utf16', 'setDOMStorageItem', {'storageId': session_id, 'key': '\ud801', 'value': '\udffe'}, {}, session_event('domStorageItemAdded', key='\ud801', newValue='\udffe'))
+        call('session-utf16-get', 'getDOMStorageItems', {'storageId': session_id}, {'entries': [['\ud801', '\udffe'], ['session', 'only']]})
+        call('session-remove', 'removeDOMStorageItem', {'storageId': session_id, 'key': '\ud801'}, {}, session_event('domStorageItemRemoved', key='\ud801'))
+        call('session-clear', 'clear', {'storageId': session_id}, {}, session_event('domStorageItemsCleared'))
+        call('session-cleared', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []})
+        call('session-retain-set', 'setDOMStorageItem', {'storageId': session_id, 'key': 'retained', 'value': 'yes'}, {}, session_event('domStorageItemAdded', key='retained', newValue='yes'))
+        if candidate:
+            client.send('Page.navigate', {'url': origins[1] + '/'}, session=a)
+            client.wait_event('Network.loadingFinished', session=a)
+        else:
+            client.send('Page.navigate', {'url': origins[1] + '/'}, session=a)
+            client.wait_event('Page.loadEventFired', session=a)
+        call('session-other-origin', 'getDOMStorageItems', {'storageId': {'securityOrigin': origins[1], 'isLocalStorage': False}}, {'entries': []})
+        if candidate:
+            client.send('Page.navigate', {'url': origins[0] + '/'}, session=a)
+            client.wait_event('Network.loadingFinished', session=a)
+        else:
+            client.send('Page.navigate', {'url': origins[0] + '/'}, session=a)
+            client.wait_event('Page.loadEventFired', session=a)
+        call('session-retained', 'getDOMStorageItems', {'storageId': session_id}, {'entries': [['retained', 'yes']]})
     try:
         client.send('DOMStorage.getDOMStorageItems', {'storageId': {'securityOrigin': origins[0]}}, session=a)
         raise AssertionError('missing isLocalStorage was accepted')
@@ -156,6 +177,24 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False, candidat
     call('after-disable', 'setDOMStorageItem', {'storageId': aid, 'key': 'after', 'value': 'off'}, {}, [(c, name, params)])
     call('enable-a', 'enable', {}, {})
     call('after-enable', 'removeDOMStorageItem', {'storageId': aid, 'key': 'after'}, {}, both('domStorageItemRemoved', key='after'))
+    if not local_only:
+        target = client.send('Target.getTargetInfo', session=a)['targetInfo']['targetId']
+        closed = client.send('Target.closeTarget', {'targetId': target})
+        assert closed == {'success': True}
+        sessions.remove(a)
+        call('session-close-isolated', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []}, page=c)
+        replacement = client.page()
+        names[replacement] = 'replacement'
+        sessions.append(replacement)
+        if candidate:
+            client.send('Network.enable', session=replacement)
+            client.send('Page.navigate', {'url': origins[0] + '/'}, session=replacement)
+            client.wait_event('Network.loadingFinished', session=replacement)
+        else:
+            client.send('Page.enable', session=replacement)
+            client.send('Page.navigate', {'url': origins[0] + '/'}, session=replacement)
+            client.wait_event('Page.loadEventFired', session=replacement)
+        call('session-close-new-target', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []}, page=replacement)
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/dom-storage/witness.py /path/to/browser/chrome. Ctrl-C cleans up the browser and servers; a second signal forces exit.')
