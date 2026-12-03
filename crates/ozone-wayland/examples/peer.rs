@@ -21,9 +21,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut repeat = false;
     let mut keymap = false;
     let mut selection = None;
-    let (width, height) = loop {
+    let mut size = None;
+    let mut output_geometry = false;
+    let mut output_mode = false;
+    let mut output_scale = false;
+    let mut output_done = false;
+    while size.is_none() || !output_geometry || !output_mode || !output_scale || !output_done {
         match window.next_event()? {
-            Event::Configure { width, height } => break (width, height),
+            Event::Configure { width, height } => size = Some((width, height)),
+            Event::OutputGeometry { x: 0, y: 0, physical_width: 0, physical_height: 0, ref make, ref model, .. } if make == "tinyland" && model == "virtio-gpu" => output_geometry = true,
+            Event::OutputMode { width: 2, height: 1, refresh_millihz: 60000, current: true, preferred: true, .. } => output_mode = true,
+            Event::OutputScale { scale: 1, .. } => output_scale = true,
+            Event::OutputDone { .. } => output_done = true,
             Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
             Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => selection = Some(token),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
@@ -32,7 +41,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             Event::Keymap { file, size } => { check_keymap(file, size)?; keymap = true; },
             _ => {}
         }
-    };
+    }
+    let (width, height) = size.ok_or("missing configuration")?;
     if (width, height) != (2, 1) { return Err(format!("unexpected size {width}x{height}").into()); }
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
     file.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
