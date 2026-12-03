@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import sys
@@ -27,6 +28,12 @@ run_interruptible(run, force_on_second=FORCE)
 
 
 class WitnessSignalsTest(unittest.TestCase):
+    def read_line(self, child: subprocess.Popen[str]) -> str:
+        with selectors.DefaultSelector() as selector:
+            selector.register(child.stdout, selectors.EVENT_READ)
+            self.assertTrue(selector.select(timeout=5), 'child did not reach the next synchronization point')
+            return child.stdout.readline()
+
     def start_child(self, force: bool) -> subprocess.Popen[str]:
         env = os.environ.copy()
         env['PYTHONPATH'] = str(Path(__file__).resolve().parent)
@@ -34,9 +41,9 @@ class WitnessSignalsTest(unittest.TestCase):
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True, env=env)
         self.addCleanup(self.stop_child, child)
-        self.assertEqual(child.stdout.readline(), 'ready\n')
+        self.assertEqual(self.read_line(child), 'ready\n')
         child.send_signal(signal.SIGINT)
-        self.assertEqual(child.stdout.readline(), 'cleanup\n')
+        self.assertEqual(self.read_line(child), 'cleanup\n')
         return child
 
     def stop_child(self, child: subprocess.Popen[str]) -> None:
