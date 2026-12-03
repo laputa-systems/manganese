@@ -623,6 +623,17 @@ before any HTTP request and leaves the partial intact. The native and candidate
 witnesses use the same controlled peer and its private CA.
 [Trusted restart witness](../oracle/harness/download-restart/tls_appliance_restart_linux.py)
 
+At `05cc5e2`, each trusted process run correlated the one submitted Resume
+with its native factory start. To compare the request separately, build
+`make cert-verify-harness`, save the binary output of
+`.work/tmp/cert-verify/oracle --dump-resume-request`, and point
+`MANGANESE_RESUME_REQUEST_REFERENCE` at that file when running the
+`download_resume_factory_preserves_range_and_fetch_metadata` library test.
+The candidate matched all 1,336 bytes of the pinned Chromium serializer's
+ResourceRequest. The browser witness explicitly submits the saved GUID.
+Driving this operation by clicking Resume in the candidate requires
+the downloads UI.
+
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,
 extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
