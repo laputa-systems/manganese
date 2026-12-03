@@ -1,6 +1,29 @@
 use std::path::PathBuf;
 
 #[test]
+#[ignore = "requires the extracted Hydrogen executable in MANGANESE_FROZEN_BROWSER"]
+fn hydrogen_restores_replaced_forward_history() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen executable");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let profile = root.join(format!(".work/tmp/history-branch-{}", std::process::id()));
+    std::fs::create_dir(&profile).unwrap();
+    let run = |mode: &str| {
+        let result = std::process::Command::new("python3").arg("-B")
+            .arg(root.join("oracle/harness/session-storage/history.py")).arg(&browser).arg(&profile).arg(mode).output().unwrap();
+        assert!(result.status.success(), "{mode}: {}", String::from_utf8_lossy(&result.stderr));
+    };
+    run("capture");
+    let lease = profile_sessions::SessionLease::open(&profile).unwrap();
+    let mut tabs = lease.tabs().to_vec();
+    let changed = tabs.iter_mut().find(|tab| tab.url == "data:text/html,first").expect("back navigation was saved");
+    changed.url = "data:text/html,third".into();
+    lease.save(&tabs).unwrap();
+    drop(lease);
+    run("verify");
+    std::fs::remove_dir_all(&profile).unwrap();
+}
+
+#[test]
 #[ignore = "requires a profile captured from the pinned Hydrogen browser"]
 fn replays_a_hydrogen_clean_shutdown() {
     let profile = PathBuf::from(std::env::var_os("MANGANESE_SESSION_PROFILE").expect("a captured Hydrogen profile"));

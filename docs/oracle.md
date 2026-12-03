@@ -2142,9 +2142,21 @@ Both transports preserve the previous value and accept a write after shrinking
 the entry. The reference page separately verifies the JavaScript exception.
 
 The live comparison covered a single window and clean shutdown on a tmpfs
-profile, with both local and process-backed network services. Multiple
-windows, history pruning and navigation from a nonfinal history entry require
-additional session support.
+profile, with both local and process-backed network services. The session
+reader also applies Chromium's front, back and range navigation prune
+commands. On a new navigation after Back, the writer appends a range prune
+before the new entry. To compare the saved history, set
+`MANGANESE_FROZEN_BROWSER` and run:
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p profile-sessions \
+  --test hydrogen hydrogen_restores_replaced_forward_history -- --ignored --exact
+```
+
+Hydrogen saves a tab with forward history. Manganese branches from its selected
+entry. After restart, Hydrogen's `Page.getNavigationHistory` returns the original
+page and the new current page in order. Multiple windows and eviction when
+appending past the 50-entry limit remain open.
 
 The Local Storage owner consumes the public `leveldb::open_db`,
 `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
