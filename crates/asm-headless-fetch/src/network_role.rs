@@ -93,6 +93,7 @@ pub(crate) enum ServerMessage {
     #[serde(skip)]
     Native(Box<InboundParcel>),
     CookiePersist { sequence: u64, changes: Vec<cookie_persistence::Change> },
+    CookieSnapshotChanged { id: u64 },
     NativeCookies { loader: u64, target: String, values: Vec<Vec<u8>> },
     NativeResponseInfo { id: u64, delivery: BodyDelivery, auth_preferences: Option<AuthPreferences>, filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)> },
     Head { id: u64, response: TransportHead },
@@ -125,6 +126,8 @@ pub(crate) struct DocumentCompanion {
     pub(crate) cookie_line: Vec<u8>,
     #[serde(default)]
     pub(crate) cookie_owner: bool,
+    #[serde(default)]
+    pub(crate) cookie_expectation: Option<Vec<u8>>,
     pub(crate) trace: bool,
 }
 
@@ -189,6 +192,8 @@ pub(crate) struct RequestFields {
     cookie_line: Vec<u8>,
     #[serde(default)]
     cookie_owner: bool,
+    #[serde(default)]
+    cookie_expectation: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -211,6 +216,8 @@ impl From<RequestCacheLoad> for CacheLoad {
 
 impl RequestFields {
     pub(crate) fn cookie_line(&self) -> &[u8] { &self.cookie_line }
+    pub(crate) fn expect_current_cookie_line(&mut self) { self.cookie_expectation = Some(self.cookie_line.clone()); }
+    pub(crate) fn cookie_expectation(&self) -> Option<Vec<u8>> { self.cookie_expectation.clone() }
     pub(crate) fn use_cookie_owner(&mut self) {
         self.cookie_owner = true;
         self.cookie_line.clear();
@@ -242,12 +249,12 @@ impl RequestFields {
             UploadBody::Chunked(chunks) => RequestBody::Chunked(chunks) };
         let user_agent = defaults.is_none_or(|h| user_agent != h.user_agent.as_bytes()).then_some(user_agent);
         let accept_language = defaults.is_none_or(|h| accept_language != h.accept_language.as_bytes()).then_some(accept_language);
-        Self { method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line, cookie_owner: false }
+        Self { method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line, cookie_owner: false, cookie_expectation: None }
     }
 
     fn into_info(self, url: &str, headers: Option<&NetworkContextHeaders>) -> Result<RequestInfo, FetchError> {
         let url = RequestUrl::parse(url).map_err(|_| FetchError::InvalidTarget)?;
-        let Self { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, cookie_owner: _ } = self;
+        let Self { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, cookie_owner: _, cookie_expectation: _ } = self;
         let upload = match upload { RequestBody::None => UploadBody::None, RequestBody::Bytes(bytes) => UploadBody::Bytes(bytes),
             RequestBody::Chunked(chunks) => UploadBody::Chunked(chunks) };
         let (agent, language) = NetworkContextHeaders::values(headers);
@@ -313,7 +320,7 @@ impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
             Self::Native(_) | Self::NativeCookies { .. } | Self::CookiePersist { .. } => unreachable!("native messages are routed by endpoint"),
-            Self::NativeResponseInfo { id, .. } | Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
+            Self::CookieSnapshotChanged { id } | Self::NativeResponseInfo { id, .. } | Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
             | Self::Trace { id, .. } | Self::UploadNeeded { id } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
         }
@@ -622,6 +629,7 @@ impl Drop for PendingRequest<'_> {
 
 const NETWORK_SERVICE_PORTAL: u32 = 1;
 const ERR_NOT_IMPLEMENTED: i32 = -11;
+pub(crate) const ERR_COOKIE_SNAPSHOT_CHANGED: i32 = -100_001;
 
 #[derive(Debug, Default)]
 struct Sequences {
@@ -1258,7 +1266,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         continue;
                     }
                     let target = document.request.target().to_owned();
-                    let cookie_policy = companion.cookie_owner.then_some(RequestCookies::Navigation);
+                    let cookie_policy = companion.cookie_owner.then_some(RequestCookies::Navigation(companion.cookie_expectation));
                     let mut fields = document.request.into_fields();
                     fields.cookie_line = companion.cookie_line;
                     let parameters = RequestParameters::NativeDocument { fields, transfer: companion.transfer, capture_cache_body: companion.capture_cache_body };
@@ -1331,7 +1339,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 let cookie_policy = match &parameters {
                     RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. }
                     | RequestParameters::ResourceUpload { cookie_policy, .. } if cfg!(test) => cookie_policy.clone().map(RequestCookies::Resource),
-                    RequestParameters::Document { fields, .. } if cfg!(test) && fields.cookie_owner => Some(RequestCookies::Navigation),
+                    RequestParameters::Document { fields, .. } if cfg!(test) && fields.cookie_owner => Some(RequestCookies::Navigation(fields.cookie_expectation())),
                     _ => None,
                 };
                 if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
@@ -1420,6 +1428,10 @@ async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestPara
     let truncated = RefCell::new(None);
     let payload_length = std::cell::Cell::new(0);
     let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, upload, &truncated, &mut native, &payload_length, cookie_policy).await {
+        Ok(Some(Err(FetchError::SharedDocument(ERR_COOKIE_SNAPSHOT_CHANGED)))) => {
+            peer.socket.send(&ServerMessage::CookieSnapshotChanged { id }).await?;
+            return finish_exchange(peer, native, ServerMessage::Failed { id, code: crate::cdp::ERR_ABORTED }, crate::cdp::ERR_ABORTED, 0, 0).await;
+        }
         Ok(Some(response)) => response,
         Ok(None) => return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await,
         Err(error) if error.kind() == io::ErrorKind::Unsupported && native.is_some() => {
@@ -1468,7 +1480,7 @@ enum Exchange {
     Finished(Result<ProcessResponse, FetchError>),
 }
 
-enum RequestCookies { Navigation, Resource(cookie_persistence::ResourceCookies) }
+enum RequestCookies { Navigation(Option<Vec<u8>>), Resource(cookie_persistence::ResourceCookies) }
 
 async fn apply_request_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, RequestCookies)>,
     url: &str, head: &NetworkHead) -> io::Result<()> {
@@ -1476,7 +1488,7 @@ async fn apply_request_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, R
         let values = head.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
             .filter_map(|(_, value)| std::str::from_utf8(value).ok().map(str::to_owned)).collect();
         match policy {
-            RequestCookies::Navigation => owner.receive(url, values).await?,
+            RequestCookies::Navigation(_) => owner.receive(url, values).await?,
             RequestCookies::Resource(cookie_persistence::ResourceCookies::Include(context)) => owner.resource_receive(url, context.clone(), values).await?,
             RequestCookies::Resource(cookie_persistence::ResourceCookies::Omit) => unreachable!("omitted cookies have no owner"),
         }
@@ -1503,10 +1515,13 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
     let mut parameters = parameters;
     if let Some((owner, policy)) = &owner {
         let line = match policy {
-            RequestCookies::Navigation => owner.header(url).await?,
+            RequestCookies::Navigation(_) => owner.header(url).await?,
             RequestCookies::Resource(cookie_persistence::ResourceCookies::Include(context)) => owner.resource_header(url, context.clone()).await?,
             RequestCookies::Resource(cookie_persistence::ResourceCookies::Omit) => unreachable!("omitted cookies have no owner"),
         };
+        if let RequestCookies::Navigation(Some(expected)) = policy && expected.as_slice() != line.as_bytes() {
+            return Ok(Some(Err(FetchError::SharedDocument(ERR_COOKIE_SNAPSHOT_CHANGED))));
+        }
         match &mut parameters {
             RequestParameters::NativeDocument { fields, .. } => fields.cookie_line = line.into_bytes(),
             RequestParameters::Document { fields, .. } | RequestParameters::Resource { fields, .. }

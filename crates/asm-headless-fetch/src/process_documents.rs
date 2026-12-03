@@ -59,6 +59,9 @@ struct ActiveRequest<'a> {
     document_capture: Option<DocumentCapture>,
     trace: Option<&'a Collector>,
     native_info: Option<NativeResponseInfo>,
+    cookie_snapshot_changed: bool,
+    expects_cookie_snapshot: bool,
+    observed_head: bool,
     upload: Option<bool>,
 }
 
@@ -282,7 +285,13 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
     let mut native_cookies = false;
     let mut navigations = HashMap::<u64, BrowserNavigation>::new();
     let mut persistence: Option<std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + '_>>> = None;
-    let manager = if store.is_some() { Some(socket.bind_cookie_manager().await?) } else { None };
+    let manager = if store.is_some() {
+        let cancelled = async {
+            let _ = controls.recv().await;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "CookieManager startup cancelled"))
+        };
+        Some(smol::future::or(socket.bind_cookie_manager(), cancelled).await?)
+    } else { None };
     let mut cookie_sequence = 0u64;
     let mut cookie_reply_sequence = 0u64;
     let mut cookie_pending: HashMap<u64, Sender<io::Result<String>>> = HashMap::new();
@@ -362,6 +371,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 if store.is_some() && let RequestParameters::Document { fields, .. } = &mut parameters { fields.use_cookie_owner(); }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
+                let expects_cookie_snapshot = matches!(&parameters, RequestParameters::Document { fields, .. } if store.is_some() && fields.cookie_expectation().is_some());
                 let upload = matches!(&parameters, RequestParameters::ResourceUpload { .. }).then_some(false);
                 let download = if parameters.has_stream_credit() { DownloadState::Available } else { DownloadState::Unsupported };
                 let response = InboundResponse::for_request(&parameters);
@@ -370,7 +380,8 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let native = match (&parameters, socket.document_context()) {
                     (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
                         .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
-                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: store.is_some(), trace: trace.is_some() })),
+                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: store.is_some(),
+                            cookie_expectation: fields.cookie_expectation(), trace: trace.is_some() })),
                     _ => None,
                 };
                 if let Some((payload, companion)) = native {
@@ -380,7 +391,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
                 }
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
-                    waits_for_decision, download, document_capture, trace, native_info: None, upload });
+                    waits_for_decision, download, document_capture, trace, native_info: None, cookie_snapshot_changed: false, expects_cookie_snapshot, observed_head: false, upload });
             }
             Event::Native(Ok(request)) => {
                 if store.is_some() { return Err(protocol("standalone native cookie observer conflicts with owner")); }
@@ -491,19 +502,37 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     persistence = Some(Box::pin(store.apply(socket, sequence, changes)));
                     continue;
                 }
+                if let ServerMessage::CookieSnapshotChanged { id } = message {
+                    let request = active.get_mut(&id).ok_or_else(|| protocol("unknown cookie snapshot request"))?;
+                    if !request.expects_cookie_snapshot || request.cookie_snapshot_changed || request.native_info.is_some() || request.observed_head {
+                        return Err(protocol("unexpected cookie snapshot change"));
+                    }
+                    request.cookie_snapshot_changed = true;
+                    continue;
+                }
                 if let ServerMessage::NativeCookies { loader, target, values } = message {
                     documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
                     continue;
                 }
                 if let ServerMessage::NativeResponseInfo { id, delivery, auth_preferences, filtered_headers } = message {
                     let request = active.get_mut(&id).ok_or_else(|| protocol("unknown native response information"))?;
-                    if request.native_info.replace(NativeResponseInfo { delivery, auth_preferences, filtered_headers }).is_some() {
+                    if request.cookie_snapshot_changed || request.native_info.replace(NativeResponseInfo { delivery, auth_preferences, filtered_headers }).is_some() {
                         return Err(protocol("duplicate native response information"));
                     }
                     continue;
                 }
                 let id = message.id();
                 let request = active.get_mut(&id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wrong network request ID"))?;
+                if matches!(message, ServerMessage::Failed { code: crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED, .. }) {
+                    return Err(protocol("unmarked cookie snapshot failure"));
+                }
+                if request.cookie_snapshot_changed && !matches!(message, ServerMessage::Trace { .. } | ServerMessage::Failed { code: crate::cdp::ERR_ABORTED, .. })
+                    && !(request.cancelled && matches!(message, ServerMessage::Cancelled { .. })) {
+                    return Err(protocol("invalid cookie snapshot completion"));
+                }
+                if request.cookie_snapshot_changed && matches!(message, ServerMessage::Failed { code: crate::cdp::ERR_ABORTED, .. }) {
+                    message = ServerMessage::Failed { id, code: crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED };
+                }
                 if let ServerMessage::Trace { phase, stamp, .. } = message {
                     let collector = request.trace.ok_or_else(|| protocol("unsolicited network trace"))?;
                     stamp.record(collector, pid, id, phase.name());
@@ -536,6 +565,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 }
                 match request.response.accept(message)? {
                     Progress::Head(response) => {
+                        request.observed_head = true;
                         if matches!(response.delivery, BodyDelivery::Download | BodyDelivery::Resource) {
                             if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
                             request.download = DownloadState::Streaming;

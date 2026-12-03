@@ -47,6 +47,8 @@ struct PageNetwork {
     transport_security: TransportSecurity,
     https_upgrades: HttpAllowance,
     downloads: crate::download::DownloadContext,
+    #[cfg(test)]
+    cookie_dispatch_gate: RefCell<Option<(Sender<bool>, Receiver<()>)>>,
 }
 
 struct LocalTransport {
@@ -180,13 +182,24 @@ impl PageNetwork {
         let authorized = cdp.document_request(url, &mut expected, &mut request).await?;
         let intercept_head = cdp.needs_authentication_head();
         let cache = headers.cache.as_ref().filter(|_| !authorized && !intercept_head);
-        let pending = match crate::document_cache::lookup(cache, url, &mut expected, &mut request, cdp).await {
+        for attempt in 0..3 {
+        let mut attempt_info = expected.clone();
+        if attempt != 0 {
+            attempt_info.cookie_line = process.navigation_cookie_header(url).await.map_err(|error| FetchError::NetworkRole(error.into()))?.into_bytes();
+            // A prior cache selection used a different cookie. Do not send that
+            // representation's validators, including on a Vary mismatch.
+            attempt_info.cache_load = http1::request::CacheLoad::BypassCache;
+        }
+        let mut request = http1::client::PreparedRequest::new(&attempt_info).map_err(|_| FetchError::InvalidTarget)?;
+        let pending = match crate::document_cache::lookup(cache, url, &mut attempt_info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
             crate::document_cache::Lookup::Repair(repair) => {
-                let result = repair.deliver(&expected, cdp, |request| async {
-                    let parameters = RequestParameters::Document { fields: RequestFields::from_info(request, process.headers.as_ref()),
+                let result = repair.deliver(&attempt_info, cdp, |request| async {
+                    let mut fields = RequestFields::from_info(request, process.headers.as_ref());
+                    if process.uses_cookie_owner() { fields.expect_current_cookie_line(); }
+                    let parameters = RequestParameters::Document { fields,
                         transfer: DocumentTransfer::Navigation, capture_cache_body: false };
                     let identity = RefCell::new(None);
                     let reply = process.request(url, parameters, |response| {
@@ -202,13 +215,30 @@ impl PageNetwork {
                     }).await.map_err(FetchError::NetworkRole)?;
                     let identity = identity.into_inner().ok_or(FetchError::InvalidTarget)?;
                     Ok(crate::document_cache::RangeReply { response: reply.response, identity, transferred: reply.encoded_length })
-                }).await?;
+                }).await;
+                let result = match result {
+                    Err(FetchError::NetworkRole(RequestError::Network(crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED))) => {
+                        cdp.cache_flight().unavailable();
+                        cdp.take_validated();
+                        continue;
+                    }
+                    other => other?,
+                };
                 if let Some(response) = result { return Ok(response); }
                 None
             }
         };
         let capture_cache_body = pending.as_ref().is_some_and(crate::document_cache::Pending::writes_disk);
-        let parameters = RequestParameters::Document { fields: RequestFields::from_info(expected, process.headers.as_ref()), transfer, capture_cache_body };
+        let mut fields = RequestFields::from_info(attempt_info, process.headers.as_ref());
+        if process.uses_cookie_owner() { fields.expect_current_cookie_line(); }
+        let parameters = RequestParameters::Document { fields, transfer, capture_cache_body };
+        #[cfg(test)]
+        let cookie_gate = self.cookie_dispatch_gate.borrow_mut().take();
+        #[cfg(test)]
+        if let Some((started, resume)) = cookie_gate {
+            started.send(request.header(b"if-none-match").is_some()).await.map_err(|_| FetchError::Cancelled)?;
+            resume.recv().await.map_err(|_| FetchError::Cancelled)?;
+        }
         let reply = process.request_with_body(url, parameters, cdp.document_capture(), |response| async move {
             let head = response.head;
             let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
@@ -224,21 +254,30 @@ impl PageNetwork {
         match reply {
             Ok(reply) if cdp.has_auth_retry() => {
                 guard.disarm();
-                Ok(reply.response)
+                return Ok(reply.response);
             }
             Ok(reply) => {
                 cdp.finish_download().await;
                 let fields: Vec<_> = reply.response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
                 cdp.body_finished(reply.encoded_length, &fields, &reply.response.body);
-                Ok(match pending { Some(write) => write.finish(reply.response, reply.encoded_body, cdp), None => reply.response })
+                return Ok(match pending { Some(write) => write.finish(reply.response, reply.encoded_body, cdp), None => reply.response });
+            }
+            Err(failure) if matches!(failure.error, RequestError::Network(crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED)) => {
+                if pending.is_some() { cdp.cache_flight().unavailable(); }
+                cdp.take_validated();
+                continue;
             }
             Err(failure) => {
                 if let (Some(write), Some(body)) = (pending, failure.truncated_body) { write.store_truncated(body); }
                 let error = FetchError::NetworkRole(failure.error);
                 cdp.loading_failed(&crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)), false);
-                Err(error)
+                return Err(error);
             }
         }
+        }
+        let error = FetchError::NetworkRole(RequestError::Network(crate::cdp::ERR_FAILED));
+        cdp.loading_failed(&crate::cdp::error_text(crate::cdp::ERR_FAILED), false);
+        Err(error)
     }
 
     fn receive_cookies(&self, url: &str, head: &crate::cdp::ResponseHead) {
@@ -629,7 +668,8 @@ impl NavigationService {
             let downloads = crate::download::DownloadContext::new(downloads, publisher.clone(), history, download_checkpoints, transfer_lifetime);
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
                 downloads, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
-                preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default() });
+                preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default(),
+                #[cfg(test)] cookie_dispatch_gate: RefCell::new(None) });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
                 let network = Rc::clone(&network);
@@ -1355,7 +1395,12 @@ mod cookie_cache_tests {
         drop(starting);
         let mut relay = spawn_relay(RelayMode::Concurrent(vec![
             RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nSet-Cookie: variant=b; Path=/; Max-Age=3600\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\nConnection: close\r\n\r\none".to_vec() },
-            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nETag: \"variant-b\"\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: variant=c; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nCache-Control: max-age=3600\r\nContent-Length: 5\r\nConnection: close\r\n\r\nthree".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: variant=d; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: variant=e; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: variant=f; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
         ]));
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
@@ -1372,7 +1417,8 @@ mod cookie_cache_tests {
             let network = PageNetwork { executor: std::rc::Weak::new(), transport: Transport::Process(documents), publisher,
                 cookies: RefCell::new(cookies::CookieJar::in_memory()), credentials: Rc::default(), cache: Rc::clone(&cache),
                 filters: None, cookie_settings: net_policy::CookieSettings::new(), preflights: BrowserPreflights::new(),
-                transport_security: TransportSecurity::default(), https_upgrades: HttpAllowance::default(), downloads };
+                transport_security: TransportSecurity::default(), https_upgrades: HttpAllowance::default(), downloads,
+                cookie_dispatch_gate: RefCell::new(None) };
             let target = "http://forms.test/vary";
             for expected in [b"one".as_slice(), b"two", b"two"] {
                 let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&cache)), cache_load: http1::request::CacheLoad::Normal,
@@ -1384,6 +1430,66 @@ mod cookie_cache_tests {
             assert!(network.cookies.borrow_mut().navigation_header(target).is_empty());
             let Transport::Process(documents) = &network.transport else { unreachable!() };
             assert_eq!(documents.navigation_cookie_header(target).await.unwrap(), "variant=b");
+            let (entered, entered_receive) = smol::channel::bounded(1);
+            let (resume, resume_receive) = smol::channel::bounded(1);
+            network.cookie_dispatch_gate.replace(Some((entered, resume_receive)));
+            let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&cache)), cache_load: http1::request::CacheLoad::ValidateCache,
+                cookie_line: network.local_navigation_cookie_header(target), extra_headers: Vec::new(), referrer: None, authorization: None };
+            let (cdp, _heads) = watch_navigation(&network.publisher, "frame", "loader");
+            let log = NetLog::disabled();
+            let revalidate = network.request(target, headers, &log, &cdp);
+            let mutate = async {
+                assert!(entered_receive.recv().await.unwrap(), "the stale attempt must contain a validator before the cookie changes");
+                let url = "http://forms.test/mutate";
+                let fields = RequestFields::from_info(crate::navigation_request_info(url), documents.headers.as_ref());
+                let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+                documents.request(url, parameters, |_| Ok(HeadAction::Read)).await.unwrap();
+                resume.send(()).await.unwrap();
+            };
+            let (response, ()) = smol::future::zip(revalidate, mutate).await;
+            assert_eq!(response.unwrap().body, b"three");
+            {
+                let wire = relay.observations().request_bytes.lock().unwrap();
+                assert!(wire.windows(b"Cookie: variant=c\r\n".len()).any(|part| part == b"Cookie: variant=c\r\n"));
+                assert!(!wire.windows(b"If-None-Match:".len()).any(|part| part.eq_ignore_ascii_case(b"If-None-Match:")));
+            }
+            let (entered, mut entered_receive) = smol::channel::bounded(1);
+            let (mut resume, resume_receive) = smol::channel::bounded(1);
+            network.cookie_dispatch_gate.replace(Some((entered, resume_receive)));
+            let headers = crate::DocumentHeaders { download: None, cache: None, cache_load: http1::request::CacheLoad::Normal,
+                cookie_line: Vec::new(), extra_headers: Vec::new(), referrer: None, authorization: None };
+            let (cdp, _heads) = watch_navigation(&network.publisher, "frame", "churn");
+            let request = network.request("http://forms.test/never-sent", headers, &log, &cdp);
+            let churn = async {
+                for index in 0..3 {
+                    entered_receive.recv().await.unwrap();
+                    let url = format!("http://forms.test/churn{index}");
+                    let fields = RequestFields::from_info(crate::navigation_request_info(&url), documents.headers.as_ref());
+                    let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+                    documents.request(&url, parameters, |_| Ok(HeadAction::Read)).await.unwrap();
+                    if index < 2 {
+                        let (next, next_receive) = smol::channel::bounded(1);
+                        let (next_resume, next_resume_receive) = smol::channel::bounded(1);
+                        network.cookie_dispatch_gate.replace(Some((next, next_resume_receive)));
+                        resume.send(()).await.unwrap();
+                        entered_receive = next_receive;
+                        resume = next_resume;
+                    } else { resume.send(()).await.unwrap(); }
+                }
+            };
+            let (result, ()) = smol::future::zip(request, churn).await;
+            assert!(matches!(result, Err(FetchError::NetworkRole(RequestError::Network(crate::cdp::ERR_FAILED)))));
+            assert!(!relay.observations().request_bytes.lock().unwrap().windows(b"never-sent".len()).any(|part| part == b"never-sent"));
+            let fallback_url = "http://forms.test/fallback-never-sent";
+            let mut fallback = crate::navigation_request_info(fallback_url);
+            fallback.method = b"POST".to_vec();
+            fallback.cookie_line = b"variant=old".to_vec();
+            let mut fields = RequestFields::from_info(fallback, documents.headers.as_ref());
+            fields.expect_current_cookie_line();
+            let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+            let result = documents.request(fallback_url, parameters, |_| Ok(HeadAction::Read)).await;
+            assert!(matches!(result, Err(RequestError::Network(crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED))));
+            assert!(!relay.observations().request_bytes.lock().unwrap().windows(b"fallback-never-sent".len()).any(|part| part == b"fallback-never-sent"));
             documents.close();
             worker.await.unwrap();
         }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie Vary test timed out"); })));

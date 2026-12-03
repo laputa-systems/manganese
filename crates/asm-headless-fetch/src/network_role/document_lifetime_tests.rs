@@ -285,7 +285,7 @@ fn ordinary_factory_publishes_native_pipe_and_filtered_header_companion() {
         let socket = &role.socket;
         let target = "http://forms.test/ordinary";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
-        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, trace: false };
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let (notice, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
@@ -328,7 +328,7 @@ fn ordinary_factory_redirect_completes_one_hop_after_browser_decision() {
         let socket = &role.socket;
         let target = "http://forms.test/start";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
-        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, trace: false };
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let link = socket.node_link.as_ref().unwrap();
         let Some(InboundParcel::Assembly(bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing redirect companion") };
@@ -405,7 +405,7 @@ fn ordinary_factory_delivers_signed_timestamps_through_native_response() {
         let socket = &role.socket;
         let target = "https://verified.https.test/sct";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
-        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, trace: false };
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let (notice, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
@@ -943,7 +943,7 @@ fn staged_owner_applies_ordinary_factory_redirect_before_the_next_hop() {
         let target = "http://forms.test/start";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
         let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false,
-            cookie_line: Vec::new(), cookie_owner: true, trace: false };
+            cookie_line: Vec::new(), cookie_owner: true, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let link = socket.node_link.as_ref().unwrap();
         let Some(InboundParcel::Assembly(bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing persistence request") };
@@ -967,7 +967,7 @@ fn staged_owner_applies_ordinary_factory_redirect_before_the_next_hop() {
         let target = "http://forms.test/next";
         let payload = socket.context_headers.get().unwrap().document_get_message(-2, target).unwrap();
         let companion = DocumentCompanion { id: 2, transfer: DocumentTransfer::Navigation, capture_cache_body: false,
-            cookie_line: Vec::new(), cookie_owner: true, trace: false };
+            cookie_line: Vec::new(), cookie_owner: true, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let (notice, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
