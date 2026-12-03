@@ -1,0 +1,152 @@
+"""Build an early Blink embedding witness from a pinned production GN output."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
+from witness_signals import run_interruptible
+
+
+def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None) -> bytes | None:
+    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE if capture else None, start_new_session=True)
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        raise
+    if process.returncode:
+        raise subprocess.CalledProcessError(process.returncode, command, output=stdout)
+    return stdout
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--gn-output', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--rustc', type=Path, required=True)
+    parser.add_argument('--cxx', type=Path, required=True)
+    parser.add_argument('--static-unwind', type=Path, required=True)
+    parser.add_argument('--readelf', type=Path, required=True)
+    parser.add_argument('--static-expat', type=Path)
+    parser.add_argument('--compile-only', action='store_true')
+    args = parser.parse_args()
+    out = args.gn_output.resolve(strict=True)
+    output = args.output.resolve()
+    if output.is_relative_to(out) or output.exists():
+        parser.error('output must be a new directory outside the GN output')
+    pins = {
+        'args.gn': 'decfbfc4c83745b54a702f1bb39a2c9565dd4d768c815f4ba7426a651c2963ba',
+        'obj/chrome/chrome_initial.ninja': 'aa9c208592fe365b6ff45a8d9adfc49c4a05539f3550fce4612e32b2a55da987',
+        'obj/third_party/blink/renderer/core/core.ninja': '2a671cc3aa6125a83bc1d2bb8ffb25113fdc6b87a4953b4356d6f53215075400',
+        'snapshot_blob.bin': '29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e',
+        'icudtl.dat': 'e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2',
+    }
+    for relative, expected in pins.items():
+        with (out / relative).open('rb') as source:
+            actual = hashlib.file_digest(source, 'sha256').hexdigest()
+        if actual != expected:
+            raise ValueError(f'pinned GN input differs: {relative}: {actual}')
+    names = ('defines', 'include_dirs', 'cflags', 'cflags_cc')
+    compile_flags = {}
+    for line in (out / 'obj/third_party/blink/renderer/core/core.ninja').read_text().splitlines():
+        for name in names:
+            if line.startswith(name + ' = '):
+                compile_flags[name] = shlex.split(line.split(' = ', 1)[1])
+    if compile_flags.keys() != set(names):
+        raise ValueError('incomplete Blink compiler flags')
+    lines = (out / 'obj/chrome/chrome_initial.ninja').read_text().splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith('build ./chrome: link '):
+            edge = line.split(' link ', 1)[1].split(' | ', 1)[0].split()
+            variables = {}
+            for value in lines[index + 1:]:
+                if not value.startswith('  '):
+                    break
+                key, value = value.split('=', 1)
+                variables[key.strip()] = value.strip()
+            break
+    else:
+        raise ValueError('production Chrome link edge missing')
+    objects = [name for name in edge if name.endswith('.o')]
+    archives = [name for name in edge if name.endswith('.a')]
+    if not objects or not archives:
+        raise ValueError('production object closure missing')
+    ignored = ('-Wl,--version-script=', '-Wl,--thinlto-cache-dir=', '-Wl,--thinlto-cache-policy=',
+               '-Wl,--icf=', '-rdynamic', '-Wl,-mllvm,-enable-ext-tsp-block-placement')
+    ldflags = [flag for flag in shlex.split(variables['ldflags']) if not flag.startswith(ignored)]
+    libs = shlex.split(variables.get('libs', ''))
+    if args.static_expat:
+        archive = args.static_expat.resolve(strict=True)
+        with archive.open('rb') as source_file:
+            digest = hashlib.file_digest(source_file, 'sha256').hexdigest()
+        if digest != '974dbf03a9239ad4e92372cbc34629fd6abaafd7e95b725f7d1798384b1b1c4b' or libs.count('-lexpat') != 1:
+            raise ValueError('unexpected static Expat input or GN link flags')
+        libs[libs.index('-lexpat')] = str(archive)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix='.blink-reference-', dir=output.parent) as temporary:
+        stage = Path(temporary)
+        bridge = stage / 'bridge.o'
+        flags = [flag for name in names for flag in compile_flags[name]
+                 if flag != '-DINSIDE_BLINK' and not flag.startswith('-fcrash-diagnostics-dir=')]
+        run([str(args.cxx), *flags, '-c', str(source / 'bridge.cc'), '-o', str(bridge)], out)
+        if args.compile_only:
+            os.rename(stage, output)
+            print(f'Blink public API bridge compiled: {output / "bridge.o"}', flush=True)
+            return
+        response = stage / 'production-link.rsp'
+        cache = output.parent / 'blink-thinlto-cache'
+        cache.mkdir(exist_ok=True)
+        native = [*ldflags, '-Wl,--thinlto-cache-dir=' + str(cache),
+                  '-Wl,--thinlto-cache-policy=cache_size_bytes=12g', '-Wl,--thinlto-jobs=2',
+                  '-Wl,-Map=' + str(stage / 'blink-host.map'), '-Wl,--why-extract=' + str(stage / 'extracted.tsv'),
+                  '-Wl,--error-limit=0', '-Wl,--start-lib', *objects, '-Wl,--end-lib',
+                  '-Wl,--start-group', *archives, '-Wl,--end-group', '-Wl,--start-group',
+                  *shlex.split(variables.get('rlibs', '')), '-Wl,--end-group', *libs]
+        response.write_text('\n'.join(shlex.quote(arg) for arg in native) + '\n')
+        print(f'production link: {len(objects)} objects, {len(archives)} archives', flush=True)
+        host = stage / 'host.o'
+        run([str(args.rustc), '--edition=2024', '--target=x86_64-unknown-linux-musl', '--crate-type=lib',
+             '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out)
+        run([str(args.cxx), str(host), str(bridge), f'@{response}', '-L', str(args.static_unwind), '-o', str(stage / 'blink-host')], out)
+        binary = stage / 'blink-host'
+        headers = subprocess.check_output([str(args.readelf), '-h', str(binary)], text=True)
+        program = subprocess.check_output([str(args.readelf), '-l', str(binary)], text=True)
+        dynamic = subprocess.check_output([str(args.readelf), '-d', str(binary)], text=True)
+        needed = re.findall(r'\(NEEDED\).*?\[([^]]+)\]', dynamic)
+        if not re.search(r'Type:\s+DYN\b', headers) or '/lib/ld-musl-x86_64.so.1' not in program:
+            raise ValueError(f'unexpected executable ABI: needed={needed}')
+        print(f'native shared libraries: {needed}', flush=True)
+        if needed != ['libc.musl-x86_64.so.1']:
+            print('reference is not qualified for the appliance musl-only library contract', flush=True)
+        with (stage / 'undefined-dynamic.txt').open('wb') as symbols:
+            subprocess.run([str(args.readelf.with_name('llvm-nm')), '-D', '--undefined-only', str(binary)], stdout=symbols, check=True)
+        for name in ('icudtl.dat', 'snapshot_blob.bin'):
+            shutil.copyfile(out / name, stage / name)
+        os.chmod(stage, 0o755)
+        os.rename(stage, output)
+        binary = output / 'blink-host'
+        artifacts = [str(output / 'icudtl.dat'), str(output / 'snapshot_blob.bin')]
+        for command in ([str(binary), *artifacts], ['/lib/ld-musl-x86_64.so.1', str(binary), *artifacts]):
+            text = run(command, out, capture=True, timeout=30)
+            if text != b'Blink document':
+                raise ValueError(f'unexpected Blink document text: {text!r}')
+        print(f'Blink DOM text: {text.decode()}', flush=True)
+        print(f'exploratory Blink document witness passed: {output / "blink-host"}', flush=True)
+
+
+if __name__ == '__main__':
+    run_interruptible(main)
