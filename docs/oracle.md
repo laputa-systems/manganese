@@ -162,6 +162,14 @@ cursor to disappear. The peer also opens and dismisses an xdg popup, remaps it a
 checks keyboard focus after a second toplevel closes. To exercise clipboard reads,
 the remote host replaces a UTF-8 text selection. The client reads both selections
 through pipes, rejects a read-only destination and rejects the superseded offer.
+For a client-owned selection, a second client requests text and checks the bytes
+written by the owner. Clearing the selection delivers cancellation to the owner.
+The pointer fixture also checks the source and discrete steps of a wheel event.
+
+Use the same peer binaries with `crates/input-xkb/test-peer.sh` to test the
+keyboard consumer. Tinyland supplies its keymap, the A key press and release,
+and the repeat settings. The fixture then applies Shift and Caps Lock modifier
+states to the observed press and checks the uppercase keysym and text.
 
 ## Service-assembly witness: `headless-fetch`
 

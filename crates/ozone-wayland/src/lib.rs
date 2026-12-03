@@ -15,6 +15,9 @@ use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surfa
 pub enum Axis { Horizontal, Vertical }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AxisSource { Wheel, Finger, Continuous, WheelTilt }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface { Toplevel, Popup }
 
 #[derive(Debug)]
@@ -46,6 +49,9 @@ pub enum Event {
     PointerButton { serial: u32, button: u32, pressed: bool },
     PointerMotion { time: u32, x: f64, y: f64 },
     PointerAxis { time: u32, axis: Axis, value: f64 },
+    PointerAxisSource { source: AxisSource },
+    PointerAxisDiscrete { axis: Axis, steps: i32 },
+    PointerAxisStop { time: u32, axis: Axis },
     PointerFrame,
     PointerEnter { surface: Surface, serial: u32, x: f64, y: f64 },
     PointerLeave { surface: Surface, serial: u32 },
@@ -508,6 +514,23 @@ impl Dispatch<wl_pointer::WlPointer, State> for Handler {
             wl_pointer::Event::Axis { time, axis, value } => match axis {
                 wl_pointer::Axis::HorizontalScroll => state.emit(Event::PointerAxis { time, axis: Axis::Horizontal, value }),
                 wl_pointer::Axis::VerticalScroll => state.emit(Event::PointerAxis { time, axis: Axis::Vertical, value }),
+                _ => state.invalid_event = true,
+            },
+            wl_pointer::Event::AxisSource { axis_source } => match axis_source {
+                wl_pointer::AxisSource::Wheel => state.emit(Event::PointerAxisSource { source: AxisSource::Wheel }),
+                wl_pointer::AxisSource::Finger => state.emit(Event::PointerAxisSource { source: AxisSource::Finger }),
+                wl_pointer::AxisSource::Continuous => state.emit(Event::PointerAxisSource { source: AxisSource::Continuous }),
+                wl_pointer::AxisSource::WheelTilt => state.emit(Event::PointerAxisSource { source: AxisSource::WheelTilt }),
+                _ => state.invalid_event = true,
+            },
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => match axis {
+                wl_pointer::Axis::HorizontalScroll => state.emit(Event::PointerAxisDiscrete { axis: Axis::Horizontal, steps: discrete }),
+                wl_pointer::Axis::VerticalScroll => state.emit(Event::PointerAxisDiscrete { axis: Axis::Vertical, steps: discrete }),
+                _ => state.invalid_event = true,
+            },
+            wl_pointer::Event::AxisStop { time, axis } => match axis {
+                wl_pointer::Axis::HorizontalScroll => state.emit(Event::PointerAxisStop { time, axis: Axis::Horizontal }),
+                wl_pointer::Axis::VerticalScroll => state.emit(Event::PointerAxisStop { time, axis: Axis::Vertical }),
                 _ => state.invalid_event = true,
             },
             wl_pointer::Event::Frame => state.emit(Event::PointerFrame),
