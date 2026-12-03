@@ -320,6 +320,7 @@ async fn send_bounded(socket: &Socket, message: &impl Serialize) -> io::Result<(
 }
 
 enum Operation {
+    CookieList { query: super::native_service::cookie_list::Query, reply: smol::channel::Sender<io::Result<cookies::CookieList>> },
     Header { url: String, reply: smol::channel::Sender<io::Result<String>> },
     Receive { url: String, values: Vec<String>, reply: smol::channel::Sender<io::Result<()>> },
     ResourceHeader { url: String, context: ResourceContext, reply: smol::channel::Sender<io::Result<String>> },
@@ -332,6 +333,11 @@ impl Owner {
     pub(super) fn new(rows: Vec<CanonicalCookie>) -> (Self, Actor) {
         let (send, receive) = smol::channel::bounded(super::MAX_ACTIVE_REQUESTS);
         (Self { send }, Actor { jar: cookies::StagedCookieJar::from_stored(rows), receive })
+    }
+    pub(super) async fn cookie_list(&self, query: super::native_service::cookie_list::Query) -> io::Result<cookies::CookieList> {
+        let (reply, result) = smol::channel::bounded(1);
+        self.send.send(Operation::CookieList { query, reply }).await.map_err(|_| protocol("cookie owner closed"))?;
+        result.recv().await.map_err(|_| protocol("cookie owner closed"))?
     }
     pub(super) async fn header(&self, url: &str) -> io::Result<String> {
         let (reply, result) = smol::channel::bounded(1);
@@ -358,6 +364,13 @@ impl Actor {
     pub(super) async fn run(mut self, socket: std::rc::Rc<Socket>) {
         while let Ok(operation) = self.receive.recv().await {
             match operation {
+                Operation::CookieList { query, reply } => {
+                    let result = match self.jar.cookie_list(&query.url, &query.options, query.partitions) {
+                        Ok(pending) => persist(&socket, pending).await,
+                        Err(error) => Err(io::Error::other(error)),
+                    };
+                    let _ = reply.send(result).await;
+                }
                 Operation::Header { url, reply } => {
                     let result = match self.jar.navigation_header(&url) {
                         Ok(pending) => persist(&socket, pending).await,

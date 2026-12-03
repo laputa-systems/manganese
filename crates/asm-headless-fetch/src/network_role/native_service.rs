@@ -7,8 +7,7 @@ pub(super) mod factory;
 pub(super) mod document_request;
 pub(super) mod document_response;
 pub(super) mod cookie_manager;
-#[cfg(test)]
-mod cookie_list;
+pub(super) mod cookie_list;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
@@ -292,6 +291,7 @@ pub(super) struct NetworkBinding {
     params: Option<Parameters>,
     context: Option<Route>,
     cookie_manager: Option<Route>,
+    cookie_lifetime: Option<std::sync::Arc<CookieManagerLifetime>>,
     factory: Option<factory::BrowserFactory>,
     manager: Option<Route>,
     listener: Option<u32>,
@@ -299,6 +299,26 @@ pub(super) struct NetworkBinding {
     proxy: Option<NetLogProxy>,
     log: crate::NetLog,
     output: Option<FileLog>,
+}
+
+#[derive(Debug, Default)]
+struct CookieManagerLifetime {
+    closed: std::sync::atomic::AtomicBool,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) struct CookieQuery {
+    pub(super) query: cookie_list::Query,
+    pub(super) request: Vec<u8>,
+    pub(super) route: u64,
+    pub(super) sequence: u64,
+    lifetime: std::sync::Arc<CookieManagerLifetime>,
+}
+impl CookieQuery {
+    pub(super) fn closed(&self) -> bool { self.lifetime.closed.load(std::sync::atomic::Ordering::Relaxed) }
+}
+impl Drop for CookieQuery {
+    fn drop(&mut self) { self.lifetime.pending.store(false, std::sync::atomic::Ordering::Relaxed); }
 }
 
 #[derive(Debug)]
@@ -362,7 +382,22 @@ impl NetworkBinding {
         if route.remaining != 0 || route.incoming != close.sequence_length {
             return Err(protocol("CookieManager closed before its final parcel"));
         }
+        if let Some(lifetime) = self.cookie_lifetime.take() { lifetime.closed.store(true, std::sync::atomic::Ordering::Relaxed); }
         Ok(self.cookie_manager.take().map(|route| route.state.offset()))
+    }
+
+    pub(super) fn cookie_query(&mut self, parcel: InlineParcel, bytes: &[u8], routers: &[RouterTransfer]) -> io::Result<Option<CookieQuery>> {
+        let Some(manager) = &mut self.cookie_manager else { return Ok(None); };
+        if !manager.matches(parcel.sublink) || bytes.get(12..16) != Some(&cookie_list::GET_COOKIE_LIST.to_le_bytes()) { return Ok(None); }
+        manager.check(parcel)?;
+        if !routers.is_empty() { return Err(protocol("unexpected CookieManager handles")); }
+        let query = cookie_list::decode(bytes)?;
+        let lifetime = self.cookie_lifetime.as_ref().ok_or_else(|| protocol("missing CookieManager lifetime"))?.clone();
+        if lifetime.pending.swap(true, std::sync::atomic::Ordering::Relaxed) { return Err(protocol("concurrent CookieManager query is not yet supported")); }
+        let result = CookieQuery { query, request: bytes.to_vec(), route: manager.central, sequence: manager.outgoing, lifetime };
+        super::advance(&mut manager.outgoing)?;
+        manager.delivered()?;
+        Ok(Some(result))
     }
 
     pub(super) fn document_factory(&self, sublink: u64) -> bool {
@@ -424,6 +459,9 @@ impl NetworkBinding {
         if let Some(manager) = &mut self.cookie_manager && manager.matches(parcel.sublink) {
             manager.check(parcel)?;
             if !routers.is_empty() { return Err(protocol("unexpected CookieManager handles")); }
+            if self.cookie_lifetime.as_ref().is_some_and(|lifetime| lifetime.pending.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(protocol("concurrent CookieManager request is not yet supported"));
+            }
             if bytes.get(12..16) == Some(&u32::MAX.to_le_bytes()) {
                 let reply = manager.version_reply(bytes)?;
                 manager.delivered()?;
@@ -442,6 +480,7 @@ impl NetworkBinding {
                 [receiver] if cfg!(test) && cookie_manager::bind_request(bytes) && self.cookie_manager.is_none() => {
                     socket.worker_cookies.borrow_mut().activate()?;
                     self.cookie_manager = Some(Route::adopt(link, receiver)?);
+                    self.cookie_lifetime = Some(std::sync::Arc::new(CookieManagerLifetime::default()));
                     None
                 }
                 [receiver] if self.factory.is_none() => {

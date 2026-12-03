@@ -12,7 +12,9 @@ mod staged;
 #[doc(inline)]
 pub use client::{CookieJar, ResourceCookieContext, ResourceSameSite};
 #[doc(inline)]
-pub use cookie::{AccessResult, AccessSemantics, EffectiveSameSite};
+pub use cookie::{AccessResult, AccessSemantics, ContextType, CookieOptions, EffectiveSameSite};
+#[doc(inline)]
+pub use jar::PartitionCollection;
 #[doc(inline)]
 pub use staged::{PendingCookieOperation, StagedCookieError, StagedCookieJar};
 #[doc(inline)]
@@ -21,6 +23,9 @@ pub use status::InclusionStatus;
 pub use store::CookieChange;
 #[doc(inline)]
 pub use session::Session;
+
+/// Included and excluded cookies paired with their access results.
+pub type CookieList = (Vec<(profile_cookies::CanonicalCookie, AccessResult)>, Vec<(profile_cookies::CanonicalCookie, AccessResult)>);
 
 #[cfg(test)]
 mod tests {

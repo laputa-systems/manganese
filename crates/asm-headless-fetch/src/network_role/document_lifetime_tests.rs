@@ -685,6 +685,66 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
 }
 
 #[test]
+fn staged_native_cookie_list_waits_for_durable_access_update() {
+    use super::{InboundParcel, ServerMessage, cookie_persistence::BrowserStore};
+    use super::native_service::cookie_list::{CookieListOptions, SameSiteContext, request};
+    use super::mojo::{wide, word};
+    use profile_cookies::{CookieStore, SessionCookies, StoreConfig, ChromeTime};
+    let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join(format!("worker-cookie-list-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("Cookies");
+    let config = StoreConfig::new(SessionCookies::Restore, None);
+    let mut seed = cookies::StagedCookieJar::from_stored(Vec::new());
+    let pending = seed.set_from_navigation("http://forms.test/", "saved=one; Path=/; Max-Age=3600").unwrap();
+    let cookies::CookieChange::Add(cookie) = &pending.changes()[0] else { panic!("expected persistent cookie") };
+    let mut cookie = cookie.clone();
+    cookie.last_access = ChromeTime::from_windows_epoch_micros(cookie.last_access.windows_epoch_micros() - 120_000_000);
+    let old_access = cookie.last_access;
+    let mut database = CookieStore::open(&path, config.clone()).unwrap();
+    database.apply_atomic(&[profile_cookies::CookieMutation::Add(&cookie)]).unwrap();
+    database.close().unwrap();
+    drop(pending);
+    let mut relay = spawn_relay(RelayMode::Concurrent(Vec::new()));
+    let role = launch(relay.address());
+    let mut cleanup = super::cookie_persistence::BrowserStoreCleanup::default();
+    let mut starting = BrowserStore::start(path.clone(), config.clone(), &mut cleanup).unwrap();
+    let mut store = smol::block_on(starting.ready()).unwrap();
+    drop(starting);
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        store.initialize(socket).await.unwrap();
+        let manager = socket.bind_cookie_manager().await.unwrap();
+        let options = CookieListOptions { exclude_http_only: false, update_access_time: true, return_excluded: true,
+            context: SameSiteContext::Strict, schemeful_context: SameSiteContext::Strict };
+        let payload = request("http://forms.test/path", &options, None, 17).unwrap();
+        {
+            let mut sending = socket.sending.lock().await;
+            socket.write_native_parcel(manager, 0, &mut sending.node, &payload).await.unwrap();
+        }
+        let link = socket.node_link.as_ref().unwrap();
+        let InboundParcel::Assembly(bytes) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("cookie reply arrived before persistence") };
+        let ServerMessage::CookiePersist { sequence, changes } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("expected access update") };
+        store.apply(socket, sequence, changes).await.unwrap();
+        let InboundParcel::ClientNotification(parcel, reply) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("expected cookie list") };
+        assert_eq!((parcel.sublink, word(&reply, 16), wide(&reply, 24)), (manager, 2, 17));
+        let included = 64 + wide(&reply, 64) as usize;
+        let excluded = 72 + wide(&reply, 72) as usize;
+        assert_eq!((word(&reply, included + 4), word(&reply, excluded + 4)), (1, 0));
+        assert!(reply.windows(b"saved".len()).any(|value| value == b"saved"));
+    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie list timed out"); }));
+    assert!(role.close().unwrap().success());
+    smol::block_on(store.close()).unwrap();
+    drop(store);
+    smol::block_on(cleanup.finish()).unwrap();
+    let mut database = CookieStore::open(&path, config).unwrap();
+    assert!(database.load().unwrap().cookies[0].last_access > old_access);
+    database.close().unwrap();
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn staged_network_cookie_failed_persistence_never_publishes_head() {
     use super::{ClientMessage, InboundParcel, ServerMessage, cookie_persistence::BrowserStore};
     use profile_cookies::{CookieStore, SessionCookies, StoreConfig};

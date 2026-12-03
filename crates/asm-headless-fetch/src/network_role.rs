@@ -71,6 +71,8 @@ pub(crate) enum ClientMessage {
     StartDocument(Box<native_service::BoundDocument>),
     #[serde(skip)]
     CloseDocument(u64),
+    #[serde(skip)]
+    CookieQuery(Box<native_service::CookieQuery>),
     CookieOwnerStart { rows: usize, bytes: usize },
     CookieOwnerChunk { rows: Vec<cookie_persistence::CookieRow> },
     CookieOwnerReady,
@@ -614,6 +616,7 @@ pub(crate) enum InboundParcel {
     DocumentResponse(services::parcel::BodyPipeParcel),
     Closed(services::parcel::RouteClosed),
     Document(Box<native_service::BoundDocument>),
+    CookieQuery(Box<native_service::CookieQuery>),
 }
 
 pub(crate) trait SocketMessage: DeserializeOwned {
@@ -639,6 +642,7 @@ impl SocketMessage for ClientMessage {
         match parcel {
             InboundParcel::Assembly(bytes) => serde_json_lenient::from_slice(&bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause)),
             InboundParcel::Document(document) => Ok(Self::StartDocument(document)),
+            InboundParcel::CookieQuery(query) => Ok(Self::CookieQuery(query)),
             InboundParcel::Closed(close) => Ok(Self::CloseDocument(close.sublink)),
             InboundParcel::ClientNotification(..) | InboundParcel::DocumentResponse(_) => Err(protocol("unexpected document callback in worker")),
         }
@@ -741,8 +745,8 @@ impl WorkerCookies {
     fn activate(&mut self) -> io::Result<()> {
         match self {
             Self::Unbound => { *self = Self::NetworkOwned(cookies::CookieJar::in_memory()); Ok(()) }
-            Self::NetworkOwned(_) => Ok(()),
-            Self::StagedPending(_) | Self::StagedSealed | Self::Staged(_) => Err(protocol("staged cookie manager unavailable")),
+            Self::NetworkOwned(_) | Self::StagedSealed | Self::Staged(_) => Ok(()),
+            Self::StagedPending(_) => Err(protocol("staged cookie manager unavailable")),
             Self::BrowserOwned => Err(protocol("browser cookie ownership already selected")),
         }
     }
@@ -1011,6 +1015,9 @@ impl Socket {
                 }
                 return Ok(Some(InboundParcel::Document(Box::new(start))));
             }
+            if let Some(query) = inbound.network.cookie_query(parcel, &bytes, &routers)? {
+                return Ok(Some(InboundParcel::CookieQuery(Box::new(query))));
+            }
             let reply = if inbound.network.accepts(parcel.sublink, &bytes) && inbound.histogram.is_some() {
                 inbound.network.dispatch(link, parcel, &bytes, &routers, self)?
             } else {
@@ -1168,6 +1175,35 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 _cookie_actor = Some(executor.spawn(actor.run(Rc::clone(socket))));
             }
             Some(ClientMessage::CookieOwnerAck { .. }) if cfg!(test) => {},
+            Some(ClientMessage::CookieQuery(query)) if cfg!(test) => {
+                while let Ok(done) = native_finished.try_recv() {
+                    native_tasks.remove(&done).ok_or_else(|| protocol("unknown native completion"))?.task.await?;
+                }
+                let owner = match &*socket.worker_cookies.borrow() {
+                    WorkerCookies::Staged(owner) => Arc::clone(owner),
+                    _ => return Err(protocol("CookieManager query requires staged owner")),
+                };
+                let route = query.route;
+                if active.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS || native_tasks.contains_key(&route) {
+                    return Err(protocol("too many native requests"));
+                }
+                let (cancel, _) = smol::channel::bounded(1);
+                let completed = native_completed.clone();
+                let socket = Rc::clone(socket);
+                let task = executor.spawn(async move {
+                    let result = async {
+                        let list = owner.cookie_list(query.query.clone()).await?;
+                        let reply = native_service::cookie_list::reply(query.route, query.sequence, &query.request, &list)?;
+                        let mut sending = socket.sending.lock().await;
+                        if !query.closed() { socket.write_native_parcel(reply.route, reply.sequence, &mut sending.node, &reply.payload).await?; }
+                        Ok(())
+                    }.await;
+                    drop(query);
+                    completed.send(route).await.map_err(|_| protocol("native completion queue closed"))?;
+                    result
+                });
+                native_tasks.insert(route, ActiveNative { cancel, task });
+            }
             Some(ClientMessage::SubscribeNativeCookies) if !native_cookies && native_tasks.is_empty() => {
                 native_cookies = true;
             }
