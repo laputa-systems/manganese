@@ -17,3 +17,11 @@ Restore a specific file with `git show origin/archive/manganese-scratch:PATH > D
 inventory/retired.tsv gives the tips retired during preparation. inventory/large-evidence.tsv records the exact size and digest of five Blink hosts, their five linker maps and the exported oracle archive; at inventory time these digests were absent from the default local artifact store. Raw browser profiles, certificates, keys, cookies, session transcripts and unrestricted diagnostic logs are excluded from Git. The full scratch allocation was about 152 GiB; hard links, open files and shared caches affect actual reclamation.
 
 Rebuild commands are on the default branch and the parked engine/raster branches. A fresh rebuild and full acceptance were not run for vacation.
+
+## Additional private data identified before deletion
+
+The 12.8 GiB registry state in primary scratch contains manifests and references for multiple projects. The 12.7 GiB cache has the same set of 89,100 blob names. Publication of the complete state and byte equality of every cache entry have not been verified. Preserve the state privately outside the clone, and keep the cache unless byte comparison proves it redundant. Never import registry state or credentials into this Git archive.
+
+An estimated 15.1 GiB of DevTools fixture runs, 8.8 GiB across both profile handoff trees, 2.9 GiB of raw service-bind captures and 2.9 GiB of earlier winddown evidence include exact records and potentially private browser data. Preserve unmatched files privately before cleanup. Pinned Hydrogen archives can be compared against the locked store copy. The 10 GiB network-policy tree contains a 9.1 GiB Cargo target; keep hand-written scripts and historical ABI evidence separately. No clean-room reconstruction or full origin publication check was performed.
+
+At inspection the SQLite acceptance driver (16731) and raster watchdog (4009) were stopped. Fuzz (10383) and the linker (9942) continued. Nested engine daemon 21801 and its parent container, profile-handoff sessions 22987 and 20674 and their sidecar, several campaign-owned ctrs clients and orphaned tests need ownership checks before release. Some kache daemons serve other repositories. Ignore PIDs from this inventory after reboot and verify command, parent, start time, cwd and mounts afresh. No campaign crontab entry was identified.

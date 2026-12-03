@@ -24,7 +24,7 @@ campaign/session-storage	e2974bb1e516a119d74ed9b4c5b27fc6748e2e24	0	Held by acce
 campaign/session-windows	2b3b5c9073bb88def74b253e98dceba2041f1fb7	618	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
 campaign/storage-wire	cbe5368a7962db8266fc8e8a0b70301b4dea72f1	0	Held by accepted main. Local reference may retire.
 campaign/upload-stream	42035244af45f6c24d35dd8e7a89e8a222a12e97	0	Held by accepted main. Local reference may retire.
-campaign/v8-archive-prep	c30217a6357480c5dd2a1588f4bcb981f5716271	0	Held by accepted main. Local reference may retire.
+campaign/v8-archive-prep	b57bbb243271c36acb6fc880695b788e758b398d	595	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
 campaign/v8-embed-smoke	7f5fb4df3fb210eed8ba078a9d468a58e5bc1ced	0	Held by accepted main. Local reference may retire.
 campaign/wayland-client	a477b4913cc1319c48904b845fa441271c70ca6b	0	Held by accepted main. Local reference may retire.
 campaign/wayland-local-drag	87e437630cff3a6e58ab9d5f3fb2bb5c9d6de0a3	0	Held by accepted main. Local reference may retire.
@@ -66,7 +66,7 @@ lane/vary-disk-witness	9975cd3a7b54c1cb4254959e7dcebbede48d5979	110	Keep histori
 lane/web-crypto-generate	ee0035bb2da00c39718776b22298ba9e140a042c	106	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
 lane/web-crypto-jwk	0d692b710ead11af31afb3661530c27e7154414a	109	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
 lane/websocket-deflate	4bce1815880ec5b02bb2dbf6b961f9d53f54604e	0	Held by accepted main. Local reference may retire.
-main	e84f36377b727ae57f221cd132ca5a1bf1b91e91	190	Keep default branch and its vacation handoff.
+main	8699e13195e7a34a27672822cd3b6cb974fbb1d9	572	Keep default branch and its vacation handoff.
 parked/event-source-compression-20261202	51ab771814aecef07e95ddc05fc9f5bfbafcf056	367	Keep parked comparison. Requalify on current main if the owning requirement reopens.
 parked/https-download-restart-native	abb37d3721f5fcd36ac402a1bddaa5e6c96b6ce8	252	Keep parked comparison. Requalify on current main if the owning requirement reopens.
 parked/resource-stream-ipc	8aabc8ccb56e863554c04bc4bb55a9cbb48e2144	507	Keep parked comparison. Requalify on current main if the owning requirement reopens.
