@@ -42,9 +42,17 @@ cleanup() {
     fi
     kill -TERM "$daemon_pid" 2>/dev/null || true
 }
+interrupted() {
+    signal=$1
+    printf 'resume outer: interrupted; stopping this private builder and preserving resumable work\n' >&2
+    trap - INT TERM
+    cleanup
+    trap - EXIT
+    kill -"$signal" "$$"
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'interrupted INT' INT
+trap 'interrupted TERM' TERM
 
 attempt=0
 while [ ! -S "$socket" ]; do
