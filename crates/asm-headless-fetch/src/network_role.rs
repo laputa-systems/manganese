@@ -1137,6 +1137,8 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     let (native_completed, native_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut native_tasks: HashMap<u64, ActiveNative> = HashMap::new();
+    let (cookie_completed, cookie_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+    let mut cookie_tasks: HashMap<(u64, u64), smol::Task<io::Result<()>>> = HashMap::new();
     let mut native_cookies = false;
     let mut _cookie_actor: Option<smol::Task<()>> = None;
     let mut cookie_rows = Vec::new();
@@ -1145,11 +1147,18 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     loop {
         let native_done = async { native_finished.recv().await };
         let incoming = smol::future::or(async { Err(finished.recv().await) }, async { Ok(input.recv().await) });
-        let next = match smol::future::or(async { Ok(incoming.await) }, async { Err(native_done.await) }).await {
+        let next = match smol::future::or(async { Ok(incoming.await) }, async {
+            Err(smol::future::or(async { Ok(native_done.await) }, async { Err(cookie_finished.recv().await) }).await)
+        }).await {
             Ok(next) => next,
-            Err(done) => {
+            Err(Ok(done)) => {
                 let loader = done.map_err(|_| protocol("native completion queue closed"))?;
                 native_tasks.remove(&loader).ok_or_else(|| protocol("unknown native completion"))?.task.await?;
+                continue;
+            }
+            Err(Err(done)) => {
+                let key = done.map_err(|_| protocol("cookie completion queue closed"))?;
+                cookie_tasks.remove(&key).ok_or_else(|| protocol("unknown cookie completion"))?.await?;
                 continue;
             }
         };
@@ -1176,22 +1185,23 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
             }
             Some(ClientMessage::CookieOwnerAck { .. }) if cfg!(test) => {},
             Some(ClientMessage::CookieQuery(query)) if cfg!(test) => {
-                while let Ok(done) = native_finished.try_recv() {
-                    native_tasks.remove(&done).ok_or_else(|| protocol("unknown native completion"))?.task.await?;
+                while let Ok(done) = cookie_finished.try_recv() {
+                    cookie_tasks.remove(&done).ok_or_else(|| protocol("unknown cookie completion"))?.await?;
                 }
                 let owner = match &*socket.worker_cookies.borrow() {
                     WorkerCookies::Staged(owner) => Arc::clone(owner),
                     _ => return Err(protocol("CookieManager query requires staged owner")),
                 };
-                let route = query.route;
-                if active.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS || native_tasks.contains_key(&route) {
+                let key = (query.route, query.sequence);
+                if cookie_tasks.len() >= MAX_ACTIVE_REQUESTS || cookie_tasks.contains_key(&key) {
                     return Err(protocol("too many native requests"));
                 }
-                let (cancel, _) = smol::channel::bounded(1);
-                let completed = native_completed.clone();
+                let completed = cookie_completed.clone();
                 let socket = Rc::clone(socket);
                 let task = executor.spawn(async move {
                     let result = async {
+                        if let Some(previous) = &query.previous { let _ = previous.recv().await; }
+                        if query.closed() { return Ok(()); }
                         let list = owner.cookie_list(query.query.clone()).await?;
                         let reply = native_service::cookie_list::reply(query.route, query.sequence, &query.request, &list)?;
                         let mut sending = socket.sending.lock().await;
@@ -1199,10 +1209,10 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         Ok(())
                     }.await;
                     drop(query);
-                    completed.send(route).await.map_err(|_| protocol("native completion queue closed"))?;
+                    completed.send(key).await.map_err(|_| protocol("cookie completion queue closed"))?;
                     result
                 });
-                native_tasks.insert(route, ActiveNative { cancel, task });
+                cookie_tasks.insert(key, task);
             }
             Some(ClientMessage::SubscribeNativeCookies) if !native_cookies && native_tasks.is_empty() => {
                 native_cookies = true;

@@ -718,9 +718,11 @@ fn staged_native_cookie_list_waits_for_durable_access_update() {
         let options = CookieListOptions { exclude_http_only: false, update_access_time: true, return_excluded: true,
             context: SameSiteContext::Strict, schemeful_context: SameSiteContext::Strict };
         let payload = request("http://forms.test/path", &options, None, 17).unwrap();
+        let second = request("http://forms.test/path", &options, None, 18).unwrap();
         {
             let mut sending = socket.sending.lock().await;
             socket.write_native_parcel(manager, 0, &mut sending.node, &payload).await.unwrap();
+            socket.write_native_parcel(manager, 1, &mut sending.node, &second).await.unwrap();
         }
         let link = socket.node_link.as_ref().unwrap();
         let InboundParcel::Assembly(bytes) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("cookie reply arrived before persistence") };
@@ -732,6 +734,8 @@ fn staged_native_cookie_list_waits_for_durable_access_update() {
         let excluded = 72 + wide(&reply, 72) as usize;
         assert_eq!((word(&reply, included + 4), word(&reply, excluded + 4)), (1, 0));
         assert!(reply.windows(b"saved".len()).any(|value| value == b"saved"));
+        let InboundParcel::ClientNotification(parcel, reply) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("expected second cookie list") };
+        assert_eq!((parcel.sublink, parcel.parcel_sequence, wide(&reply, 24)), (manager, 1, 18));
     }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie list timed out"); }));
     assert!(role.close().unwrap().success());
     smol::block_on(store.close()).unwrap();

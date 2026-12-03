@@ -292,6 +292,7 @@ pub(super) struct NetworkBinding {
     context: Option<Route>,
     cookie_manager: Option<Route>,
     cookie_lifetime: Option<std::sync::Arc<CookieManagerLifetime>>,
+    cookie_tail: Option<smol::channel::Receiver<()>>,
     factory: Option<factory::BrowserFactory>,
     manager: Option<Route>,
     listener: Option<u32>,
@@ -304,7 +305,7 @@ pub(super) struct NetworkBinding {
 #[derive(Debug, Default)]
 struct CookieManagerLifetime {
     closed: std::sync::atomic::AtomicBool,
-    pending: std::sync::atomic::AtomicBool,
+    pending: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) struct CookieQuery {
@@ -312,13 +313,18 @@ pub(crate) struct CookieQuery {
     pub(super) request: Vec<u8>,
     pub(super) route: u64,
     pub(super) sequence: u64,
+    pub(super) previous: Option<smol::channel::Receiver<()>>,
+    done: smol::channel::Sender<()>,
     lifetime: std::sync::Arc<CookieManagerLifetime>,
 }
 impl CookieQuery {
     pub(super) fn closed(&self) -> bool { self.lifetime.closed.load(std::sync::atomic::Ordering::Relaxed) }
 }
 impl Drop for CookieQuery {
-    fn drop(&mut self) { self.lifetime.pending.store(false, std::sync::atomic::Ordering::Relaxed); }
+    fn drop(&mut self) {
+        self.done.close();
+        self.lifetime.pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug)]
@@ -383,6 +389,7 @@ impl NetworkBinding {
             return Err(protocol("CookieManager closed before its final parcel"));
         }
         if let Some(lifetime) = self.cookie_lifetime.take() { lifetime.closed.store(true, std::sync::atomic::Ordering::Relaxed); }
+        self.cookie_tail.take();
         Ok(self.cookie_manager.take().map(|route| route.state.offset()))
     }
 
@@ -393,8 +400,13 @@ impl NetworkBinding {
         if !routers.is_empty() { return Err(protocol("unexpected CookieManager handles")); }
         let query = cookie_list::decode(bytes)?;
         let lifetime = self.cookie_lifetime.as_ref().ok_or_else(|| protocol("missing CookieManager lifetime"))?.clone();
-        if lifetime.pending.swap(true, std::sync::atomic::Ordering::Relaxed) { return Err(protocol("concurrent CookieManager query is not yet supported")); }
-        let result = CookieQuery { query, request: bytes.to_vec(), route: manager.central, sequence: manager.outgoing, lifetime };
+        if lifetime.pending.load(std::sync::atomic::Ordering::Relaxed) >= super::MAX_ACTIVE_REQUESTS {
+            return Err(protocol("too many pending CookieManager queries"));
+        }
+        lifetime.pending.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (done, next) = smol::channel::bounded(1);
+        let previous = self.cookie_tail.replace(next);
+        let result = CookieQuery { query, request: bytes.to_vec(), route: manager.central, sequence: manager.outgoing, previous, done, lifetime };
         super::advance(&mut manager.outgoing)?;
         manager.delivered()?;
         Ok(Some(result))
@@ -459,7 +471,7 @@ impl NetworkBinding {
         if let Some(manager) = &mut self.cookie_manager && manager.matches(parcel.sublink) {
             manager.check(parcel)?;
             if !routers.is_empty() { return Err(protocol("unexpected CookieManager handles")); }
-            if self.cookie_lifetime.as_ref().is_some_and(|lifetime| lifetime.pending.load(std::sync::atomic::Ordering::Relaxed)) {
+            if self.cookie_lifetime.as_ref().is_some_and(|lifetime| lifetime.pending.load(std::sync::atomic::Ordering::Relaxed) != 0) {
                 return Err(protocol("concurrent CookieManager request is not yet supported"));
             }
             if bytes.get(12..16) == Some(&u32::MAX.to_le_bytes()) {
