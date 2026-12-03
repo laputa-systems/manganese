@@ -99,20 +99,24 @@ impl Relay {
         self.thread.is_some()
     }
 
+    /// Stops the relay and waits for its worker.
+    ///
+    /// # Panics
+    /// Panics if the relay worker did not complete successfully.
     pub fn stop_and_join(&mut self) {
+        self.stop().expect("relay stub completed without a panic");
+    }
+
+    fn stop(&mut self) -> std::thread::Result<()> {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.stop_signal.try_send(());
-        if let Some(thread) = self.thread.take() {
-            if thread.join().is_err() {
-                eprintln!("relay stub panicked during cleanup");
-            }
-        }
+        self.thread.take().map_or(Ok(()), |thread| thread.join())
     }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.stop_and_join();
+        if self.stop().is_err() { eprintln!("relay stub panicked during cleanup"); }
     }
 }
 

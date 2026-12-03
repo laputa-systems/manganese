@@ -322,6 +322,18 @@ fn restored_session_storage_crosses_the_hydrogen_boundary() {
 }
 
 #[test]
+fn explicit_relay_shutdown_reports_worker_failure() {
+    let mut relay = spawn_relay(RelayMode::RejectConnect);
+    let mut client = std::net::TcpStream::connect(relay.address()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.write_all(&[4, 0]).unwrap();
+    let mut reply = [0u8; 1];
+    assert_eq!(client.read(&mut reply).unwrap(), 0);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| relay.stop_and_join()));
+    assert!(result.is_err(), "explicit shutdown must report the worker failure");
+}
+
+#[test]
 #[ignore = "requires the pinned Hydrogen browser"]
 fn restored_selected_tab_is_observable_and_saved_across_hydrogen() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen browser");
