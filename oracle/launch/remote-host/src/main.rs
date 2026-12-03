@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
-use tinyland_remote::{read_compositor, write_host, CompositorMessage, HostMessage, Size};
+use tinyland_remote::{read_compositor, write_host, Button, CompositorMessage, HostMessage, Size};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = child.stdin.take().ok_or("missing stdin")?;
     let mut size: Option<Size> = None;
     let mut frame = Vec::new();
+    let mut inject_input = env::var_os("MANGANESE_PEER_INPUT").is_some();
     while let Some(message) = read_compositor(&mut input, size)? {
         let serial = match message {
             CompositorMessage::Ready { size: s } => { size = Some(s); frame = vec![0; s.pixel_len()]; continue; }
@@ -33,6 +34,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match write_host(&mut output, &HostMessage::Presented { serial }).and_then(|()| output.flush()) {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
             result => result?,
+        }
+        if inject_input && frame.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]) {
+            for message in [
+                HostMessage::Pointer { source: 1, x: 1, y: 0 },
+                HostMessage::Button { source: 1, button: Button::Left, pressed: true },
+                HostMessage::Key { source: 1, code: 30, pressed: true },
+                HostMessage::Key { source: 1, code: 30, pressed: false },
+                HostMessage::Button { source: 1, button: Button::Left, pressed: false },
+            ] { write_host(&mut output, &message)?; }
+            output.flush()?;
+            inject_input = false;
         }
         let s = size.ok_or("frame before ready")?;
         let mut rgba = frame.clone();
