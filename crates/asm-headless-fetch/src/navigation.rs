@@ -746,13 +746,13 @@ impl PageNetwork {
             let close = match head {
                 Some(ResponseHead::Refused(reason)) => Some(reason),
                 head => {
-                    if let Some(ResponseHead::Open(final_url)) = head { url = final_url; }
+                    if let Some(ResponseHead::Open { url: final_url, .. }) = head { url = final_url; }
                     match result {
                         Some(Ok(_) | Err(DocumentResourceError::Fetch(CorsResourceError::Network(
                             FetchError::Http1(_) | FetchError::Http2(_) | FetchError::NetworkRole(RequestError::Network(_)),
-                        )))) => None,
+                        )))) | None => None,
                         Some(Err(DocumentResourceError::Fetch(error))) => Some(EventSourceClose::Fetch(error)),
-                        Some(Err(_)) | None => return,
+                        Some(Err(_)) => return,
                     }
                 }
             };

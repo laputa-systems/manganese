@@ -14,22 +14,10 @@ sys.path.insert(0, str(ROOT / 'oracle' / 'launch'))
 from cdp import Cdp
 
 ENCODED = {
-    'gzip': (
-        '1f8b0800000000000003ca4cb15228c9cf4ecde32a4a2d29aab45230e04a492c49b45248cb2c2a2ee1e202000000ffff',
-        '83708a5393f3f352b8b80078358c792e000000',
-    ),
-    'deflate': (
-        '789cca4cb15228c9cf4ecde32a4a2d29aab45230e04a492c49b45248cb2c2a2ee1e202000000ffff',
-        '83708a5393f3f352b8b80067240ed1',
-    ),
-    'br': (
-        '8b0f8069643a20746f6b656e0a72657472793a20300a646174613a2066697273740a0a',
-        'd100805f42a10891a41ae0040d',
-    ),
-    'zstd': (
-        '28b52ffd005800010069643a20746f6b656e0a72657472793a20300a646174613a2066697273740a0a',
-        '710000646174613a207365636f6e640a0a',
-    ),
+    coding: (bytes.fromhex(first), bytes.fromhex(tail))
+    for coding, first, tail in (
+        row.split() for row in Path(__file__).with_name('compressed-fixtures.tsv').read_text().splitlines()
+    )
 }
 
 
@@ -83,10 +71,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.close_connection = True
             return
-        first, second = (bytes.fromhex(part) for part in ENCODED[coding])
+        first, second = ENCODED[coding]
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
-        self.send_header('Content-Encoding', coding)
+        self.send_header('Content-Encoding', coding.removesuffix('-raw'))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Connection', 'close')
         self.send_header('Content-Length', str(len(first) + len(second)))
