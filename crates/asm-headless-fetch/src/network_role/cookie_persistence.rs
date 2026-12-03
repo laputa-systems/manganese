@@ -105,17 +105,18 @@ enum JoinTarget {
     Joining(smol::Task<std::thread::Result<()>>),
 }
 
-/// Owned by the browser lifecycle and drained after the store is dropped.
+/// The enclosing browser lifecycle owns and drains this supervisor.
 #[cfg(test)]
+#[derive(Default)]
 pub(super) struct BrowserStoreCleanup {
-    incoming: smol::channel::Receiver<JoinTarget>,
+    pending: Option<JoinTarget>,
     joining: Option<smol::Task<std::thread::Result<()>>>,
 }
 #[cfg(test)]
 impl BrowserStoreCleanup {
     pub(super) async fn finish(&mut self) -> io::Result<()> {
         if self.joining.is_none() {
-            let target = match self.incoming.recv().await { Ok(target) => target, Err(_) => return Ok(()) };
+            let Some(target) = self.pending.take() else { return Ok(()); };
             self.joining = Some(match target {
                 JoinTarget::Thread(thread) => smol::unblock(move || thread.join()),
                 JoinTarget::Joining(task) => task,
@@ -126,27 +127,40 @@ impl BrowserStoreCleanup {
         joined.map_err(|_| protocol("cookie profile worker panicked"))
     }
 }
+#[cfg(test)]
+impl Drop for BrowserStoreCleanup {
+    fn drop(&mut self) {
+        // The enclosing browser thread drops the supervisor outside its async executor.
+        if let Some(target) = self.pending.take() {
+            match target {
+                JoinTarget::Thread(thread) => { let _ = thread.join(); }
+                JoinTarget::Joining(task) => { let _ = smol::block_on(task); }
+            }
+        }
+        if let Some(task) = self.joining.take() { let _ = smol::block_on(task); }
+    }
+}
 
 #[cfg(test)]
-pub(super) struct BrowserStore {
+pub(super) struct BrowserStore<'a> {
     commands: smol::channel::Sender<StoreCommand>,
     thread: Option<std::thread::JoinHandle<()>>,
     close_reply: Option<smol::channel::Receiver<io::Result<()>>>,
     close_result: Option<io::Result<()>>,
     joining: Option<smol::Task<std::thread::Result<()>>>,
-    cleanup: smol::channel::Sender<JoinTarget>,
+    cleanup: &'a mut BrowserStoreCleanup,
 }
 /// A startup handle whose readiness wait can be cancelled and retried.
 #[cfg(test)]
-pub(super) struct StartingBrowserStore {
+pub(super) struct StartingBrowserStore<'a> {
     commands: Option<smol::channel::Sender<StoreCommand>>,
     opened: smol::channel::Receiver<io::Result<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    cleanup: Option<smol::channel::Sender<JoinTarget>>,
+    cleanup: Option<&'a mut BrowserStoreCleanup>,
 }
 #[cfg(test)]
-impl StartingBrowserStore {
-    pub(super) async fn ready(&mut self) -> io::Result<BrowserStore> {
+impl<'a> StartingBrowserStore<'a> {
+    pub(super) async fn ready(&mut self) -> io::Result<BrowserStore<'a>> {
         self.opened.recv().await.map_err(|_| protocol("cookie profile worker failed to start"))??;
         let commands = self.commands.take().ok_or_else(|| protocol("cookie profile already started"))?;
         let thread = self.thread.take().ok_or_else(|| protocol("cookie profile already started"))?;
@@ -155,18 +169,20 @@ impl StartingBrowserStore {
     }
 }
 #[cfg(test)]
-impl Drop for StartingBrowserStore {
+impl Drop for StartingBrowserStore<'_> {
     fn drop(&mut self) {
         if let Some(commands) = self.commands.take() { commands.close(); }
         if let (Some(thread), Some(cleanup)) = (self.thread.take(), self.cleanup.take()) {
-            // A cancelled startup transfers the worker to the browser lifecycle owner.
-            let _ = cleanup.try_send(JoinTarget::Thread(thread));
+            debug_assert!(cleanup.pending.is_none() && cleanup.joining.is_none());
+            cleanup.pending = Some(JoinTarget::Thread(thread));
         }
     }
 }
 #[cfg(test)]
-impl BrowserStore {
-    pub(super) fn start(path: std::path::PathBuf, config: profile_cookies::StoreConfig) -> io::Result<(StartingBrowserStore, BrowserStoreCleanup)> {
+impl<'a> BrowserStore<'a> {
+    pub(super) fn start(path: std::path::PathBuf, config: profile_cookies::StoreConfig,
+        cleanup: &'a mut BrowserStoreCleanup) -> io::Result<StartingBrowserStore<'a>> {
+        if cleanup.pending.is_some() || cleanup.joining.is_some() { return Err(protocol("previous cookie profile worker is not joined")); }
         let (commands, incoming) = smol::channel::bounded(1);
         let (ready, opened) = smol::channel::bounded(1);
         let thread = std::thread::Builder::new().name("cookie-profile".into()).spawn(move || {
@@ -195,9 +211,7 @@ impl BrowserStore {
             }
             // Fallback cleanup when the browser abandons the owner.
         })?;
-        let (cleanup, incoming) = smol::channel::bounded(1);
-        Ok((StartingBrowserStore { commands: Some(commands), opened, thread: Some(thread), cleanup: Some(cleanup) },
-            BrowserStoreCleanup { incoming, joining: None }))
+        Ok(StartingBrowserStore { commands: Some(commands), opened, thread: Some(thread), cleanup: Some(cleanup) })
     }
     pub(super) async fn close(&mut self) -> io::Result<()> {
         if self.close_reply.is_none() && self.joining.is_none() {
@@ -263,13 +277,13 @@ impl BrowserStore {
     }
 }
 #[cfg(test)]
-impl Drop for BrowserStore {
+impl Drop for BrowserStore<'_> {
     fn drop(&mut self) {
         self.commands.close();
         let target = self.joining.take().map(JoinTarget::Joining).or_else(|| self.thread.take().map(JoinTarget::Thread));
         if let Some(target) = target {
-            // One store can transfer at most one join to its lifecycle owner.
-            let _ = self.cleanup.try_send(target);
+            debug_assert!(self.cleanup.pending.is_none() && self.cleanup.joining.is_none());
+            self.cleanup.pending = Some(target);
         }
     }
 }
@@ -353,12 +367,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unwinding_joins_both_starting_and_open_profile_workers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        for starting in [true, false] {
+            let finished = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&finished);
+            let result = std::panic::catch_unwind(move || {
+                let mut cleanup = BrowserStoreCleanup::default();
+                let (commands, incoming) = smol::channel::bounded::<StoreCommand>(1);
+                let worker = std::thread::spawn(move || {
+                    let _ = incoming.recv_blocking();
+                    observed.store(true, Ordering::SeqCst);
+                });
+                if starting {
+                    let (_ready, opened) = smol::channel::bounded(1);
+                    let _store = StartingBrowserStore { commands: Some(commands), opened, thread: Some(worker), cleanup: Some(&mut cleanup) };
+                    panic!("exercise startup unwind");
+                }
+                let _store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup: &mut cleanup };
+                panic!("exercise store unwind");
+            });
+            assert!(result.is_err());
+            assert!(finished.load(Ordering::SeqCst), "supervisor must join the worker during unwind");
+        }
+    }
+
+    #[test]
     fn profile_open_failure_is_reported_and_joined() {
         let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
             .join(format!("cookie-profile-start-error-{}", std::process::id()));
         std::fs::write(&root, b"not a directory").unwrap();
         let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Restore, None);
-        let (mut starting, mut cleanup) = BrowserStore::start(root.join("Cookies"), config).unwrap();
+        let mut cleanup = BrowserStoreCleanup::default();
+        let mut starting = BrowserStore::start(root.join("Cookies"), config, &mut cleanup).unwrap();
         assert!(smol::block_on(starting.ready()).is_err());
         drop(starting);
         smol::block_on(cleanup.finish()).unwrap();
@@ -371,14 +413,13 @@ mod tests {
         use std::task::{Context, Poll, Waker};
         let (commands, incoming) = smol::channel::bounded(1);
         let (ready, opened) = smol::channel::bounded(1);
-        let (cleanup, incoming_cleanup) = smol::channel::bounded(1);
+        let mut owner = BrowserStoreCleanup::default();
         let (release, blocked) = std::sync::mpsc::sync_channel::<()>(1);
         let worker = std::thread::spawn(move || {
             let _inputs = (incoming, ready);
             blocked.recv().unwrap();
         });
-        let mut starting = StartingBrowserStore { commands: Some(commands), opened, thread: Some(worker), cleanup: Some(cleanup) };
-        let mut owner = BrowserStoreCleanup { incoming: incoming_cleanup, joining: None };
+        let mut starting = StartingBrowserStore { commands: Some(commands), opened, thread: Some(worker), cleanup: Some(&mut owner) };
         {
             let mut wait = std::pin::pin!(starting.ready());
             let mut context = Context::from_waker(Waker::noop());
@@ -397,9 +438,8 @@ mod tests {
         let (commands, incoming) = smol::channel::bounded(1);
         let (release, blocked) = std::sync::mpsc::sync_channel::<()>(1);
         let worker = std::thread::spawn(move || { let _receiver = incoming; blocked.recv().unwrap(); });
-        let (cleanup, incoming) = smol::channel::bounded(1);
-        let mut cleanup_owner = BrowserStoreCleanup { incoming, joining: None };
-        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup };
+        let mut cleanup_owner = BrowserStoreCleanup::default();
+        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup: &mut cleanup_owner };
         {
             let mut close = std::pin::pin!(store.close());
             let mut context = Context::from_waker(Waker::noop());
@@ -428,9 +468,8 @@ mod tests {
             let StoreCommand::Close(reply) = incoming.recv_blocking().unwrap() else { panic!("expected close") };
             reply.try_send(Ok(())).unwrap();
         });
-        let (cleanup, incoming) = smol::channel::bounded(1);
-        let mut cleanup_owner = BrowserStoreCleanup { incoming, joining: None };
-        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup };
+        let mut cleanup_owner = BrowserStoreCleanup::default();
+        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup: &mut cleanup_owner };
         {
             let mut close = std::pin::pin!(store.close());
             let mut context = Context::from_waker(Waker::noop());
