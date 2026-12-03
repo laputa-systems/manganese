@@ -38,6 +38,7 @@
 #include "third_party/blink/public/web/web_settings.h"
 #include "third_party/blink/public/web/web_view.h"
 #include "url/gurl.h"
+#include "ui/gfx/geometry/rect.h"
 
 using HostObserver = int (*)(void*, uint32_t, const char*, size_t);
 extern "C" int manganese_blink_host_observe(void*, uint32_t, const char*, size_t);
@@ -70,7 +71,15 @@ class FrameClient final : public blink::WebLocalFrameClient {
 };
 }
 
-extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* capture, char* output, size_t capacity) {
+struct NavigationInput {
+  const char* url;
+  const char* mime;
+  const char* body;
+  size_t body_size;
+};
+
+extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* capture,
+    const NavigationInput* navigation, char* output, size_t capacity) {
   base::File snapshot(snapshot_fd);
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
@@ -114,12 +123,15 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* captu
   view->DidAttachLocalMainFrame();
   widget->Resize(gfx::Size(640, 480));
   auto params = std::make_unique<blink::WebNavigationParams>();
-  params->url = blink::WebURL(GURL("https://example.test/"));
+  params->url = blink::WebURL(GURL(navigation ? navigation->url : "https://example.test/"));
   params->http_status_code = 200;
   params->policy_container = std::make_unique<blink::WebPolicyContainer>();
   constexpr char html[] = "<!doctype html><p id='proof'>Blink document</p>";
-  blink::WebNavigationParams::FillStaticResponse(params.get(), blink::WebString::FromUtf8("text/html"),
-      blink::WebString::FromUtf8("UTF-8"), base::span(html).first<sizeof(html) - 1>());
+  auto body = navigation ? base::span(navigation->body, navigation->body_size)
+                         : base::span(html).first<sizeof(html) - 1>();
+  blink::WebNavigationParams::FillStaticResponse(params.get(),
+      blink::WebString::FromUtf8(navigation ? navigation->mime : "text/html"),
+      blink::WebString::FromUtf8("UTF-8"), body);
   std::fprintf(stderr, "blink phase: commit navigation\n");
   client.control()->CommitNavigation(std::move(params), nullptr);
   base::RunLoop().RunUntilIdle();
@@ -130,13 +142,21 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* captu
   if (script_result) std::fprintf(stderr, "Blink script probe failed at %d\n", script_result);
   auto node = frame->GetDocument().GetElementById(blink::WebString::FromUtf8("proof"));
   const std::string text = node.IsNull() ? std::string() : node.TextContent().Utf8();
-  const bool fits = text.size() <= capacity;
-  if (fits) std::memcpy(output, text.data(), text.size());
+  std::string result = text;
+  if (navigation && !node.IsNull()) {
+    const auto document = frame->GetDocument();
+    const auto rect = node.BoundsInWidget();
+    result = document.Url().GetString().Utf8() + "\n" + document.BaseURL().GetString().Utf8() + "\n" + text + "\n" +
+        std::to_string(rect.x()) + " " + std::to_string(rect.y()) + " " +
+        std::to_string(rect.width()) + " " + std::to_string(rect.height());
+  }
+  const bool fits = !node.IsNull() && result.size() <= capacity;
+  if (fits) std::memcpy(output, result.data(), result.size());
   std::fprintf(stderr, "blink phase: close view\n");
   view->Close();
   base::RunLoop().RunUntilIdle();
   agent.reset();
   scheduler->Shutdown();
   io_thread.Stop();
-  return fits && !script_result ? static_cast<int>(text.size()) : -1;
+  return fits && !script_result ? static_cast<int>(result.size()) : -1;
 }

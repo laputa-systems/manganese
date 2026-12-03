@@ -841,6 +841,63 @@ fn event_source_decodes_compressed_h2_before_end_stream() {
 }
 
 #[test]
+fn navigation_completion_carries_the_final_redirect_url_and_response() {
+    let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
+    let final_page = RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal".to_vec() };
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![redirect, final_page]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, "http://forms.test/start");
+    let document = completion(&service, &frame);
+    assert_eq!(document.final_url, "http://forms.test/final");
+    assert!(!format!("{document:?}").contains("forms.test"));
+    let response = document.outcome.unwrap();
+    assert_eq!(response.body, b"final");
+    assert!(response.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"content-type") && value == b"text/html"));
+    finish(&mut probe, "close");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+#[ignore = "requires the retained Blink reference executable and pinned data"]
+fn completed_navigation_reaches_blink() {
+    let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink reference executable");
+    let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
+    let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
+    let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
+    let observations: Vec<_> = oracle.lines().collect();
+    assert_eq!(observations.len(), 8, "two Hydrogen observations");
+    for (index, html) in [include_str!("../../../oracle/harness/blink-embed/pages/first.html"),
+                          include_str!("../../../oracle/harness/blink-embed/pages/second.html")].into_iter().enumerate() {
+        let expected = observations[index * 4..index * 4 + 4].join("\n");
+        let url = observations[index * 4];
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html);
+        let page_mode = RelayMode::Capture { response: response.into_bytes() };
+        let (origin_url, mode) = if index == 0 {
+            let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /first\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
+            (url.strip_suffix("/first").unwrap().to_owned() + "/redirect", RelayMode::Concurrent(vec![redirect, page_mode]))
+        } else { (url.to_owned(), page_mode) };
+        let mut relay = spawn_relay(mode);
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+        let (mut probe, frame) = page(&service, &origin_url);
+        let document = completion(&service, &frame);
+        let response = document.outcome.unwrap();
+        let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+            .map(|(_, value)| std::str::from_utf8(value).unwrap()).expect("response content type");
+        let mut child = Command::new("timeout").args(["-k", "5", "30"]).arg(&executable).arg(&icu).arg(&snapshot)
+            .arg("--navigation").arg(&document.final_url).arg(mime)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the Blink witness starts");
+        child.stdin.take().unwrap().write_all(&response.body).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "Blink navigation failed: {}", output.status);
+        assert_eq!(output.stdout, expected.as_bytes());
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn document_resource_uses_the_committed_origin_and_jar() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://forms.test\r\nAccess-Control-Expose-Headers: X-Visible, Set-Cookie\r\nX-Visible: one\r\nX-Visible: two\r\nX-Hidden: private\r\nSet-Cookie: document=one; Path=/; HttpOnly\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nread";
     let mut relay = spawn_relay(RelayMode::Capture { response: response.to_vec() });

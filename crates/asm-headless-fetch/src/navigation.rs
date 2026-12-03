@@ -286,14 +286,22 @@ pub struct NavigationProfile {
 }
 
 /// The received result of a page's most recent completed navigation.
-#[derive(Debug)]
 pub struct NavigationCompletion {
     /// The top-level frame targeted by the command.
     pub frame_id: String,
     /// The identifier allocated for this navigation.
     pub loader_id: String,
+    /// The final URL after redirects and navigation upgrades.
+    pub final_url: String,
     /// The verified response or the typed request failure.
     pub outcome: Result<NetworkResponse, FetchError>,
+}
+
+impl std::fmt::Debug for NavigationCompletion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("NavigationCompletion").field("frame_id", &self.frame_id)
+            .field("loader_id", &self.loader_id).field("outcome", &self.outcome).finish_non_exhaustive()
+    }
 }
 
 /// A resource request from the currently committed top-level document of a page.
@@ -1257,7 +1265,7 @@ async fn navigate(
     }
     if delivery.get() == crate::download::Delivery::Document && !target_closed.is_closed() {
         completed.lock().expect("navigation completions are not poisoned").insert(frame_id.clone(), CompletedNavigation {
-            completion: NavigationCompletion { frame_id, loader_id, outcome: result }, target_closed,
+            completion: NavigationCompletion { frame_id, loader_id, final_url: url, outcome: result }, target_closed,
         });
     }
     let _ = wake.try_send(());
