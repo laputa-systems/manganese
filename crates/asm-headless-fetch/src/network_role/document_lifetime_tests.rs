@@ -490,3 +490,114 @@ fn full_download_redirect_rebuilds_empty_destination_without_range_or_credential
     let fields = super::RequestFields::from_info(request, Some(&context));
     assert!(fields.factory_payload(target, &context, super::DocumentTransfer::DownloadRecovery).is_none());
 }
+
+#[test]
+fn network_owned_cookie_manager_observes_redirect_and_final_write() {
+    use super::{InboundParcel, browser_binding::{BrowserNative, NativeNotice}};
+    use super::mojo::{field, notification, wide, word};
+    use crate::test_support::RelayMode;
+
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+        RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: hop=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: final=2; Path=/next\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+    ]));
+    let role = launch(relay.address());
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        let manager = socket.bind_cookie_manager().await.unwrap();
+        let target = "http://forms.test/start";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-55, target).unwrap();
+        let (loader, client) = socket.start_document_payload(&payload).await.unwrap();
+        let (notice, events) = smol::channel::bounded(2);
+        let (result, completed) = smol::channel::bounded(1);
+        let mut request = BrowserNative::new(loader, client, target.into(), notice, result, false);
+        let link = socket.node_link.as_ref().unwrap();
+        loop {
+            let parcel = socket.receive_service_payload(link).await.unwrap().unwrap();
+            if request.accept(socket, parcel).await.unwrap() { break; }
+            if let Ok(notice) = events.try_recv() {
+                match notice {
+                    NativeNotice::Redirect(_, _, _) => request.follow(socket).await.unwrap(),
+                    NativeNotice::Head(_, _) => {
+                        let observed = relay.observations().request_bytes.lock().unwrap();
+                        assert!(observed.windows(b"Cookie: hop=1\r\n".len()).any(|bytes| bytes == b"Cookie: hop=1\r\n"));
+                    }
+                }
+            }
+        }
+        request.finish(socket).await.unwrap();
+        assert_eq!(completed.recv().await.unwrap().unwrap().1, b"ok");
+        let mut get = notification(0x7e86_ea8a, 64);
+        get[16..20].copy_from_slice(&1u32.to_le_bytes());
+        field(&mut get, 24, 1);
+        field(&mut get, 56, 8);
+        {
+            let mut sending = socket.sending.lock().await;
+            socket.write_native_parcel(manager, 0, &mut sending.node, &get).await.unwrap();
+        }
+        let InboundParcel::ClientNotification(parcel, bytes) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("missing CookieManager response") };
+        assert_eq!((parcel.sublink, word(&bytes, 12), word(&bytes, 16)), (manager, 0x7e86_ea8a, 2));
+        assert_eq!(wide(&bytes, 56), 16);
+        let array = 64 + wide(&bytes, 64) as usize;
+        assert_eq!(word(&bytes, array + 4), 2);
+        let mut names = Vec::new();
+        for index in 0..2 {
+            let pointer = array + 8 + index * 8;
+            let cookie = pointer + wide(&bytes, pointer) as usize;
+            let name = cookie + 8 + wide(&bytes, cookie + 8) as usize;
+            let length = word(&bytes, name + 4) as usize;
+            names.push(std::str::from_utf8(&bytes[name + 8..name + 8 + length]).unwrap().to_owned());
+        }
+        assert_eq!(names, ["final", "hop"]);
+    }, async { smol::Timer::after(Duration::from_secs(20)).await; panic!("network cookie owner timed out"); }));
+    assert!(role.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
+fn network_owned_cookie_survives_cancellation_after_head() {
+    use super::{InboundParcel, browser_binding::{BrowserNative, NativeNotice}};
+    use super::mojo::{field, notification, wide, word};
+
+    let mut relay = spawn_relay(RelayMode::Replay {
+        response: b"HTTP/1.1 200 OK\r\nSet-Cookie: held=1; Path=/\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".to_vec(),
+        hold_open: true,
+    });
+    let role = launch(relay.address());
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        let manager = socket.bind_cookie_manager().await.unwrap();
+        let target = "http://forms.test/held";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-55, target).unwrap();
+        let (loader, client) = socket.start_document_payload(&payload).await.unwrap();
+        let (notice, events) = smol::channel::bounded(2);
+        let (result, _completed) = smol::channel::bounded(1);
+        let mut request = BrowserNative::new(loader, client, target.into(), notice, result, false);
+        let link = socket.node_link.as_ref().unwrap();
+        let mut canceled = false;
+        loop {
+            let parcel = socket.receive_service_payload(link).await.unwrap().unwrap();
+            if request.accept(socket, parcel).await.unwrap() { break; }
+            if let Ok(NativeNotice::Head(_, _)) = events.try_recv() {
+                request.cancel(socket).await.unwrap();
+                canceled = true;
+            }
+        }
+        assert!(canceled, "the held response must expose its head before cancellation");
+        request.finish(socket).await.unwrap();
+        let mut get = notification(0x7e86_ea8a, 64);
+        get[16..20].copy_from_slice(&1u32.to_le_bytes());
+        field(&mut get, 24, 1);
+        field(&mut get, 56, 8);
+        {
+            let mut sending = socket.sending.lock().await;
+            socket.write_native_parcel(manager, 0, &mut sending.node, &get).await.unwrap();
+        }
+        let InboundParcel::ClientNotification(_, bytes) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("missing CookieManager response") };
+        let array = 64 + wide(&bytes, 64) as usize;
+        assert_eq!(word(&bytes, array + 4), 1);
+        assert!(bytes.windows(4).any(|value| value == b"held"));
+    }, async { smol::Timer::after(Duration::from_secs(20)).await; panic!("cookie cancellation test timed out"); }));
+    assert!(role.close().unwrap().success());
+    relay.stop_and_join();
+}

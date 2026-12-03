@@ -44,6 +44,18 @@ fn auth_message(schemes: &str) -> io::Result<Vec<u8>> {
 impl Socket {
     pub(crate) fn document_context(&self) -> Option<&super::NetworkContextHeaders> { self.context_headers.get() }
 
+    #[cfg(test)]
+    pub(super) async fn bind_cookie_manager(&self) -> io::Result<u64> {
+        let context = self.network_context.ok_or_else(|| protocol("missing native context"))?;
+        let link = self.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
+        let manager = link.allocate_sublinks(2)?;
+        let mut payload = notification(super::native_service::cookie_manager::GET_COOKIE_MANAGER, 72);
+        field(&mut payload, 56, 16);
+        let mut sending = self.sending.lock().await;
+        self.transfer_receivers(context, 2, &mut sending.node, &payload, &[manager]).await?;
+        Ok(manager)
+    }
+
     async fn transfer_receivers(&self, route: u64, sequence: u64, node: &mut u64, payload: &[u8], links: &[u64]) -> io::Result<()> {
         let link = self.node_link.as_ref().ok_or_else(|| protocol("native receiver requires a node link"))?;
         let states = links.iter().map(|_| link.allocate_router_state()).collect::<io::Result<Vec<_>>>()?;
@@ -139,6 +151,7 @@ impl Socket {
             return Err(protocol("native receiver did not stabilize"));
         }
         self.document_factory = Some(clone);
+        self.network_context = Some(context);
         self.browser_routes.borrow_mut().remove(&factory);
         self.sending.get_mut().node = node;
         self.sending.get_mut().initial = 1;

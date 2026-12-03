@@ -155,6 +155,7 @@ async fn publish(socket: &Socket, observe: bool, loader: u64, target: &str, clie
     if https != head.session.is_some() {
         return Err(DeliveryError::UnsupportedResponse);
     }
+    socket.worker_cookies.borrow_mut().receive(target, &head.headers);
     if head.headers.is_redirect() { return Err(DeliveryError::Redirect(head)); }
     let mut decoding = match codings(&head.headers.header_lines()).as_slice() {
         [] if head.headers.enumerate_header(b"content-encoding").next().is_none() => None,
@@ -218,6 +219,7 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
     let mut redirects = 0;
     let mut policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
     let (sequence, body_route, completion) = loop {
+        if let Some(cookies) = socket.worker_cookies.borrow_mut().header(request.target()) { request.set_cookie_line(cookies); }
         let (_trigger, deadline) = runtime::Deadline::controlled();
         let (head, heads) = smol::channel::bounded(1);
         let (body, chunks) = smol::channel::bounded(1);
