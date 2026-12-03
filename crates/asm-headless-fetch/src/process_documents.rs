@@ -378,6 +378,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     continue;
                     }
                 }
+                if matches!(message, ServerMessage::CookiePersist { .. }) { return Err(protocol("unsolicited cookie persistence request")); }
                 if let ServerMessage::NativeCookies { loader, target, values } = message {
                     documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
                     continue;
