@@ -45,6 +45,9 @@ pub fn error_code(error: &LimboError) -> i32 {
 }
 
 impl Engine {
+    pub fn unshadowed_rowid_alias(&self, table: &str) -> Result<&'static str, i32> {
+        self.connection.unshadowed_rowid_alias(table).map_err(|error| error_code(&error))
+    }
     pub fn record_byte_lengths(&self, table: &str, rowid: i64) -> Result<Vec<u64>, i32> {
         self.connection.record_byte_lengths(table, rowid).map_err(|error| error_code(&error))
     }

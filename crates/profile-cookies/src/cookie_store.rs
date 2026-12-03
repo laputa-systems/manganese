@@ -361,8 +361,9 @@ impl CookieStore {
     }
 
     fn check_bootstrap_limit(&mut self, table: &str, max_rows: usize, max_bytes: usize) -> Result<(), StoreError> {
-        let sql = match table { "cookies" => b"SELECT rowid FROM cookies NOT INDEXED".as_slice(), "meta" => b"SELECT rowid FROM meta NOT INDEXED".as_slice(), _ => unreachable!() };
-        let select = self.db.unique_statement(sql);
+        let alias = self.db.unshadowed_rowid_alias(table).map_err(|_| StoreError::Statement("unshadowed bootstrap rowid"))?;
+        let sql = format!("SELECT {alias} FROM {table} NOT INDEXED");
+        let select = self.db.unique_statement(sql.as_bytes());
         if !self.db.is_valid(select) { self.db.finalize(select); return Err(StoreError::Statement("SELECT rowid for bootstrap")); }
         let mut rows = 0_usize;
         let mut bytes = 0_usize;

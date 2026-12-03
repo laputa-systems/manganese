@@ -137,6 +137,17 @@ fn quote_identifier(name: &[u8]) -> Vec<u8> {
 }
 
 impl Database {
+    /// Returns a rowid spelling that does not name an explicit table column.
+    ///
+    /// # Errors
+    /// Returns an error for a missing or rowid-less table, or if every alias is shadowed.
+    pub fn unshadowed_rowid_alias(&self, table: &str) -> std::io::Result<&'static str> {
+        let result = match &self.connection {
+            Some(Connection::Open(engine)) => engine.unshadowed_rowid_alias(table),
+            _ => Err(engine::SQLITE_MISUSE),
+        };
+        result.map_err(|code| std::io::Error::other(format!("SQLite rowid alias error {code}")))
+    }
     /// Returns stored TEXT and BLOB byte lengths in physical column order for a row.
     /// Numeric and NULL columns have length zero. Cell contents are not loaded.
     ///

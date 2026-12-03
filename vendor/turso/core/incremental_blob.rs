@@ -277,7 +277,27 @@ fn check_column_writable(
 }
 
 impl Connection {
+    /// Return an unshadowed SQLite rowid alias for a rowid table.
+    ///
+    /// # Errors
+    /// Returns an error if the table is inaccessible, has no rowid, or shadows every alias.
+    pub fn unshadowed_rowid_alias(&self, table: &str) -> Result<&'static str> {
+        self.with_schema_mut(|schema| {
+            let tbl = schema.get_btree_table(NamespaceId::ROOT, table)
+                .ok_or_else(|| LimboError::InternalError(format!("no such table: {table}")))?;
+            check_blob_privileges(self, schema, &tbl.name, false)?;
+            if !tbl.has_rowid { return Err(LimboError::InternalError(format!("cannot open table without rowid: {table}"))); }
+            ["rowid", "_rowid_", "oid"].into_iter().find(|alias| {
+                !tbl.columns().iter().any(|column| column.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(alias)))
+            }).ok_or_else(|| LimboError::InternalError(format!("all rowid aliases are shadowed: {table}")))
+        })?
+    }
     /// Read stored TEXT and BLOB lengths in physical column order without loading values.
+    /// Numeric and NULL fields are represented by zero. Callers requiring a stable
+    /// result across multiple calls must hold a transaction on this connection.
+    ///
+    /// # Errors
+    /// Returns an error if the table or row cannot be read, or its record header is invalid.
     pub fn record_byte_lengths(self: &Arc<Self>, table: &str, rowid: i64) -> Result<Vec<u64>> {
         if self.mvcc_enabled() {
             return Err(LimboError::InternalError("record lengths are not supported in MVCC mode".to_string()));

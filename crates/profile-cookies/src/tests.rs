@@ -550,3 +550,43 @@ fn bounded_bootstrap_rejects_oversized_version_metadata_without_changes() {
     assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Discard), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::BootstrapLimit)));
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn bounded_bootstrap_handles_shadowed_rowid_without_reading_its_value() {
+    let path = scratch("bounded-shadowed-rowid");
+    write(&path, &[cookie("a", "profile.test")]);
+    execute(&path, "ALTER TABLE cookies ADD COLUMN rowid BLOB");
+    execute(&path, "UPDATE cookies SET rowid = zeroblob(1048576)");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::BootstrapLimit)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    execute(&path, "ALTER TABLE cookies ADD COLUMN _rowid_ INTEGER");
+    execute(&path, "ALTER TABLE cookies ADD COLUMN oid INTEGER");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::Statement("unshadowed bootstrap rowid"))));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn bounded_bootstrap_rejects_without_rowid_metadata_without_writes() {
+    let path = scratch("bounded-without-rowid");
+    write(&path, &[cookie("a", "profile.test")]);
+    execute(&path, "ALTER TABLE meta RENAME TO old_meta");
+    execute(&path, "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID");
+    execute(&path, "INSERT INTO meta SELECT * FROM old_meta");
+    execute(&path, "DROP TABLE old_meta");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::Statement("unshadowed bootstrap rowid"))));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn bounded_bootstrap_handles_shadowed_metadata_rowid() {
+    let path = scratch("bounded-meta-shadowed");
+    write(&path, &[cookie("a", "profile.test")]);
+    execute(&path, "ALTER TABLE meta ADD COLUMN rowid BLOB");
+    execute(&path, "UPDATE meta SET rowid = zeroblob(1048576) WHERE key = 'version'");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::BootstrapLimit)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
