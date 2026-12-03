@@ -123,7 +123,7 @@ pub enum OriginScript {
     /// Sends final frames, then closes the transport with the upload still open.
     H2WireClose(Vec<u8>),
     /// Sends an early response, then closes after the source sends data.
-    H2WireTimedClose { frames: Vec<u8>, ready: AsyncSender<()>, unread: AsyncSender<usize>, drain: bool },
+    H2WireTimedClose { frames: Vec<u8>, ready: AsyncSender<()>, unread: AsyncSender<(usize, Vec<u8>)>, drain: bool },
     /// Sends final frames while keeping the upload connection open.
     H2WireHeld { frames: Vec<u8>, sent: AsyncSender<()> },
     /// Resets or closes before consuming an open upload.
@@ -820,10 +820,22 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
         let _ = ready.try_send(());
         std::thread::sleep(std::time::Duration::from_secs(2));
         server.stream.set_nonblocking(true).unwrap();
-        let mut buffer = [0; 65536];
-        let count = server.stream.peek(&mut buffer).unwrap_or(0);
-        if *drain { while server.stream.read(&mut buffer).is_ok_and(|count| count > 0) {} }
-        let _ = unread.try_send(count);
+        let mut encrypted = [0; 65536];
+        let count = server.stream.peek(&mut encrypted).unwrap_or(0);
+        let mut copy = &encrypted[..count];
+        while !copy.is_empty() { server.input.read(&mut copy).unwrap(); }
+        server.process().unwrap();
+        server.take_plaintext(&mut buffer);
+        let mut upload = Vec::new();
+        while buffer.len() >= 9 {
+            let size = usize::from(buffer[0]) << 16 | usize::from(buffer[1]) << 8 | usize::from(buffer[2]);
+            if buffer.len() < 9 + size { break; }
+            let frame_stream = u32::from_be_bytes(buffer[5..9].try_into().unwrap());
+            if buffer[3] == H2_FRAME_DATA && frame_stream == stream { upload.extend_from_slice(&buffer[9..9 + size]); }
+            buffer.drain(..9 + size);
+        }
+        if *drain { while server.stream.read(&mut encrypted).is_ok_and(|count| count > 0) {} }
+        let _ = unread.try_send((count, upload));
         return;
     }
     if let OriginScript::H2WireHeld { frames, sent } = &origin.script {

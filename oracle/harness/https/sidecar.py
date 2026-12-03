@@ -308,19 +308,37 @@ def h2_exchange(channel, case):
                     H2SERVER[name] = {'stream': stream, 'early': True}
                     H2FRAMES[name] = bytes(data[:request_end]).hex()
                 time.sleep(case['stream_early_close_secs'])
-                if case['stream_early_drain']:
+                if case['stream_early_close_secs'] == 2:
                     drained = 0
                     timeout = channel.request.gettimeout()
                     channel.request.setblocking(False)
                     try:
-                        while chunk := channel.request.recv(65536):
-                            drained += len(chunk)
-                    except BlockingIOError:
-                        pass
+                        encrypted = channel.request.recv(65536, socket.MSG_PEEK)
+                        channel.incoming.write(encrypted)
+                        plaintext = bytearray(data[request_end:])
+                        try:
+                            while chunk := channel.tls.read(65536):
+                                plaintext.extend(chunk)
+                        except ssl.SSLWantReadError:
+                            pass
+                        upload = bytearray()
+                        while len(plaintext) >= 9:
+                            end = 9 + int.from_bytes(plaintext[:3], 'big')
+                            if len(plaintext) < end:
+                                break
+                            if plaintext[3] == 0 and int.from_bytes(plaintext[5:9], 'big') == stream:
+                                upload.extend(plaintext[9:end])
+                            del plaintext[:end]
+                        if case['stream_early_drain']:
+                            try:
+                                while chunk := channel.request.recv(65536):
+                                    drained += len(chunk)
+                            except BlockingIOError:
+                                pass
                     finally:
                         channel.request.settimeout(timeout)
                     with LOCK:
-                        H2SERVER[name]['drained'] = drained
+                        H2SERVER[name].update(peeked=len(encrypted), upload=upload.hex(), drained=drained)
                 return
             if ((case['post_value'] is not None and (not case['same_origin_form'] or not flags & 1))
                     or (case['stream_chunks'] is not None and not flags & 1)):

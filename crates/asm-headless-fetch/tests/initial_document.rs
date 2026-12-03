@@ -453,7 +453,9 @@ fn early_response_transport_close_matches_frozen_browser() {
         let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
         let source = First { gate: Box::pin(async move { let _ = release.recv().await; }), sent: false };
         let result = smol::block_on(service.fetch_document_resource_streamed(request, source, Deadline::after(Duration::from_secs(6)).unwrap()));
-        assert!(observed.try_recv().unwrap() > 0, "peer must receive the initial upload bytes");
+        let (unread, upload) = observed.try_recv().unwrap();
+        assert!(unread > 0, "peer must have unread encrypted transport bytes");
+        assert_eq!(upload, b"first", "peer must observe the initial H2 DATA payload");
         assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if error.net_error() == Some(expected)), "drain={drain}: {result:?}");
         finish(&mut probe, "close");
         drop(service);
