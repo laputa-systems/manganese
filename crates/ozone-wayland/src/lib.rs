@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 
 use wayland_client::{Connection, Dispatch, EventQueue, NoopIgnore, QueueHandle};
 use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_output, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub enum Event {
     Frame { time: u32 },
     Released { id: u64 },
     Close,
+    Key { key: u32, pressed: bool },
+    PointerButton { button: u32, pressed: bool },
 }
 
 struct Handler;
@@ -26,6 +28,9 @@ struct State {
     size: (i32, i32),
     configured: bool,
     overflowed: bool,
+    invalid_event: bool,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
     buffers: HashMap<u64, wl_buffer::WlBuffer>,
 }
 
@@ -66,9 +71,9 @@ impl Window {
         let shm = registry.bind_singleton(1..=1, &qh, NoopIgnore)?;
         let wm_base: xdg_wm_base::XdgWmBase = registry.bind_singleton(1..=1, &qh, Handler)?;
         let output = registry.bind_all(1..=2, &qh, |_| NoopIgnore)?;
-        let seat = registry.bind_all(1..=5, &qh, |_| NoopIgnore)?;
-        if output.is_empty() || seat.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "Wayland output or seat missing").into());
+        let seat = registry.bind_all(3..=5, &qh, |_| Handler)?;
+        if output.is_empty() || seat.len() != 1 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Wayland output missing or seat count unsupported").into());
         }
         let data_device_manager = registry.bind_singleton(1..=3, &qh, NoopIgnore)?;
         let surface = compositor.create_surface(&qh, NoopIgnore);
@@ -76,13 +81,14 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, buffers: HashMap::new() }, globals, shm, surface, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() }, globals, shm, surface, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
 
     pub fn next_event(&mut self) -> Result<Event, Box<dyn Error>> {
         loop {
+            if self.state.invalid_event { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Wayland input state").into()); }
             if self.state.overflowed { return Err(io::Error::other("Wayland event queue overflow").into()); }
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
             self.queue.blocking_dispatch(&mut self.state)?;
@@ -112,6 +118,8 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(pointer) = self.state.pointer.take() { pointer.release(); }
+        if let Some(keyboard) = self.state.keyboard.take() { keyboard.release(); }
         for (_, buffer) in self.state.buffers.drain() { buffer.destroy(); }
         self.toplevel.destroy();
         self.xdg_surface.destroy();
@@ -121,6 +129,44 @@ impl Drop for Window {
     }
 }
 
+impl Dispatch<wl_seat::WlSeat, State> for Handler {
+    fn event(&self, state: &mut State, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &Connection, qh: &QueueHandle<State>) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            if capabilities.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, Handler));
+            } else if !capabilities.contains(wl_seat::Capability::Keyboard) {
+                if let Some(keyboard) = state.keyboard.take() { keyboard.release(); }
+            }
+            if capabilities.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, Handler));
+            } else if !capabilities.contains(wl_seat::Capability::Pointer) {
+                if let Some(pointer) = state.pointer.take() { pointer.release(); }
+            }
+        }
+    }
+}
+impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
+    fn event(&self, state: &mut State, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<State>) {
+        if let wl_keyboard::Event::Key { key, state: key_state, .. } = event {
+            match key_state {
+                wl_keyboard::KeyState::Pressed => state.emit(Event::Key { key, pressed: true }),
+                wl_keyboard::KeyState::Released => state.emit(Event::Key { key, pressed: false }),
+                _ => state.invalid_event = true,
+            }
+        }
+    }
+}
+impl Dispatch<wl_pointer::WlPointer, State> for Handler {
+    fn event(&self, state: &mut State, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &Connection, _: &QueueHandle<State>) {
+        if let wl_pointer::Event::Button { button, state: button_state, .. } = event {
+            match button_state {
+                wl_pointer::ButtonState::Pressed => state.emit(Event::PointerButton { button, pressed: true }),
+                wl_pointer::ButtonState::Released => state.emit(Event::PointerButton { button, pressed: false }),
+                _ => state.invalid_event = true,
+            }
+        }
+    }
+}
 impl Dispatch<xdg_wm_base::XdgWmBase, State> for Handler {
     fn event(&self, _: &mut State, proxy: &xdg_wm_base::XdgWmBase, event: xdg_wm_base::Event, _: &Connection, _: &QueueHandle<State>) {
         if let xdg_wm_base::Event::Ping { serial } = event { proxy.pong(serial); }
@@ -164,7 +210,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, buffers: HashMap::new() };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);

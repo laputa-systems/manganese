@@ -20,6 +20,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     if (width, height) != (2, 1) { return Err(format!("unexpected size {width}x{height}").into()); }
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
     file.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
+    let mut key = false;
+    let mut key_up = false;
+    let mut button = false;
+    let mut button_up = false;
     let ack = UnixListener::bind(runtime.join("ack.sock"))?;
     for buffer_width in [width, 1] {
         if buffer_width == 1 {
@@ -35,6 +39,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::Released { id: released_id } if released_id == 7 => released = true,
                 Event::Frame { .. } => frame = true,
                 Event::Close => return Err("unexpected close".into()),
+                Event::Key { key: 30, pressed: true } => key = true,
+                Event::Key { key: 30, pressed: false } => key_up = true,
+                Event::PointerButton { button: 0x110, pressed: true } => button = true,
+                Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
                 _ => {}
             }
         }
@@ -42,6 +50,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut byte = [0];
         stream.read_exact(&mut byte)?;
         if byte != [1] { return Err("invalid frame acknowledgment".into()); }
+    }
+    while !key || !key_up || !button || !button_up {
+        match window.next_event()? {
+            Event::Key { key: 30, pressed: true } => key = true,
+                Event::Key { key: 30, pressed: false } => key_up = true,
+            Event::PointerButton { button: 0x110, pressed: true } => button = true,
+                Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
+            Event::Close => return Err("unexpected close".into()),
+            _ => {}
+        }
     }
     Ok(())
 }

@@ -40,7 +40,7 @@ RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p o
 binary_dir=$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples
 timeout 20 "$binary_dir/observe" "$output" "$runtime" &
 observer=$!
-XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$binary_dir/peer" &
+MANGANESE_PEER_INPUT=1 XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$binary_dir/peer" &
 pid=$!
 wait "$pid"
 pid=
