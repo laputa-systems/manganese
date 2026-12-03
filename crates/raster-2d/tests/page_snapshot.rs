@@ -98,6 +98,9 @@ fn cc_serialized_page_operations_match_source_and_frozen_pixels() {
     assert_eq!(image.pixels(), expected);
     assert_eq!(image.pixels(), include_bytes!("../../../oracle/harness/raster-2d/fixtures/clip.rgba"));
 
+    let mut hard_clip = stream.to_vec();
+    hard_clip[0xd0 + 24] = 0;
+    assert_eq!(raster_2d::replay_serialized(16, 16, &hard_clip).unwrap().pixels(), expected);
     let mut missing_clip = stream.to_vec();
     missing_clip.drain(0xd0..0xf0);
     assert_ne!(raster_2d::replay_serialized(16, 16, &missing_clip).unwrap().pixels(), expected);
@@ -123,6 +126,9 @@ fn cc_serialized_stream_rejects_corruption_and_unsupported_paints() {
     let mut shader = stream.to_vec();
     shader[0x20 + 52] = 1;
     assert!(matches!(replay_serialized(16, 16, &shader), Err(ReplayError::Unsupported { offset: 0x20, op: 18 })));
+    let mut difference = stream.to_vec();
+    difference[0xd0 + 20] = 0;
+    assert!(matches!(replay_serialized(16, 16, &difference), Err(ReplayError::Unsupported { offset: 0xd0, op: 2 })));
     let mut fractional = stream.to_vec();
     fractional[0xf0 + 56..0xf0 + 60].copy_from_slice(&0.5_f32.to_le_bytes());
     assert!(matches!(replay_serialized(16, 16, &fractional), Err(ReplayError::Unsupported { offset: 0xf0, op: 18 })));
