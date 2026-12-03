@@ -601,3 +601,94 @@ fn network_owned_cookie_survives_cancellation_after_head() {
     assert!(role.close().unwrap().success());
     relay.stop_and_join();
 }
+
+#[test]
+fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
+    use super::{InboundParcel, ServerMessage, browser_binding::{BrowserNative, NativeNotice}, cookie_persistence::BrowserStore};
+    use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
+    let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join(format!("worker-cookie-reopen-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("Cookies");
+    let config = StoreConfig::new(SessionCookies::Restore, None);
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: saved=one; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+    ]));
+    for iteration in 0..2 {
+        let role = launch(relay.address());
+        let store = CookieStore::open(&path, config.clone()).unwrap();
+        let mut store = BrowserStore::new(store);
+        smol::block_on(smol::future::or(async {
+            let socket = &role.socket;
+            store.initialize(socket).await.unwrap();
+            let target = "http://forms.test/path";
+            let payload = socket.context_headers.get().unwrap().document_get_message(-55, target).unwrap();
+            let (loader, client) = socket.start_document_payload(&payload).await.unwrap();
+            let (notice, events) = smol::channel::bounded(2);
+            let (result, completed) = smol::channel::bounded(1);
+            let mut request = BrowserNative::new(loader, client, target.into(), notice, result, false);
+            let link = socket.node_link.as_ref().unwrap();
+            let mut commits = 0;
+            loop {
+                let parcel = socket.receive_service_payload(link).await.unwrap().unwrap();
+                if let InboundParcel::Assembly(bytes) = parcel {
+                    let ServerMessage::CookiePersist { sequence, changes } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("unexpected cookie message") };
+                    store.apply(socket, sequence, changes).await.unwrap();
+                    commits += 1;
+                    continue;
+                }
+                if request.accept(socket, parcel).await.unwrap() { break; }
+                if let Ok(notice) = events.try_recv() {
+                    match notice {
+                        NativeNotice::Redirect(_, _, _) => panic!("unexpected redirect"),
+                        NativeNotice::Head(_, _) => assert_eq!(commits, usize::from(iteration == 0), "the durable cookie precedes the public head"),
+                    }
+                }
+            }
+            request.finish(socket).await.unwrap();
+            assert_eq!(completed.recv().await.unwrap().unwrap().1, b"ok");
+            assert_eq!(commits, usize::from(iteration == 0));
+        }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("staged cookie worker timed out"); }));
+        assert!(role.close().unwrap().success());
+        drop(store);
+    }
+    let wire = relay.observations().request_bytes.lock().unwrap();
+    assert!(wire.windows(b"Cookie: saved=one\r\n".len()).any(|line| line == b"Cookie: saved=one\r\n"));
+    drop(wire);
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn staged_network_cookie_failed_persistence_never_publishes_head() {
+    use super::{ClientMessage, InboundParcel, ServerMessage, cookie_persistence::BrowserStore};
+    use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
+    let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join(format!("worker-cookie-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("Cookies");
+    let config = StoreConfig::new(SessionCookies::Restore, None);
+    let mut store = BrowserStore::new(CookieStore::open(&path, config.clone()).unwrap());
+    let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: saved=one; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
+    let role = launch(relay.address());
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        store.initialize(socket).await.unwrap();
+        let target = "http://forms.test/path";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-55, target).unwrap();
+        let (_loader, _client) = socket.start_document_payload(&payload).await.unwrap();
+        let link = socket.node_link.as_ref().unwrap();
+        let InboundParcel::Assembly(bytes) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("head arrived before persistence") };
+        let ServerMessage::CookiePersist { sequence, .. } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("expected persistence request") };
+        socket.send(&ClientMessage::CookieOwnerAck { sequence, committed: false }).await.unwrap();
+        assert!(matches!(socket.receive_service_payload(link).await, Ok(None) | Err(_)), "a failed commit must not publish a head");
+    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie failure did not close worker"); }));
+    assert!(!role.close().unwrap().success());
+    drop(store);
+    let mut reopened = CookieStore::open(&path, config).unwrap();
+    assert!(reopened.load().unwrap().cookies.is_empty());
+    reopened.close().unwrap();
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -155,7 +155,11 @@ async fn publish(socket: &Socket, observe: bool, loader: u64, target: &str, clie
     if https != head.session.is_some() {
         return Err(DeliveryError::UnsupportedResponse);
     }
-    socket.worker_cookies.borrow_mut().receive(target, &head.headers);
+    let staged = match &*socket.worker_cookies.borrow() { super::WorkerCookies::Staged(owner) => Some(Arc::clone(owner)), _ => None };
+    if let Some(owner) = staged {
+        let values = head.headers.enumerate_header(b"set-cookie").filter_map(|value| std::str::from_utf8(value).ok().map(str::to_owned)).collect();
+        owner.receive(target, values).await?;
+    } else { socket.worker_cookies.borrow_mut().receive(target, &head.headers); }
     if head.headers.is_redirect() { return Err(DeliveryError::Redirect(head)); }
     let mut decoding = match codings(&head.headers.header_lines()).as_slice() {
         [] if head.headers.enumerate_header(b"content-encoding").next().is_none() => None,
@@ -219,7 +223,10 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
     let mut redirects = 0;
     let mut policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
     let (sequence, body_route, completion) = loop {
-        if let Some(cookies) = socket.worker_cookies.borrow_mut().header(request.target()) { request.set_cookie_line(cookies); }
+        let staged = match &*socket.worker_cookies.borrow() { super::WorkerCookies::Staged(owner) => Some(Arc::clone(owner)), _ => None };
+        let header = if let Some(owner) = staged { Some(owner.header(request.target()).await?) }
+            else { socket.worker_cookies.borrow_mut().header(request.target()) };
+        if let Some(cookies) = header { request.set_cookie_line(cookies); }
         let (_trigger, deadline) = runtime::Deadline::controlled();
         let (head, heads) = smol::channel::bounded(1);
         let (body, chunks) = smol::channel::bounded(1);

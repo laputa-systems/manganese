@@ -2,6 +2,7 @@ pub(crate) mod browser_binding;
 #[doc(inline)]
 pub use browser_binding::NativeDocumentLoad;
 mod document_pipe;
+mod cookie_persistence;
 mod histogram;
 mod mojo;
 mod native_service;
@@ -69,6 +70,8 @@ pub(crate) enum ClientMessage {
     StartDocument(Box<native_service::BoundDocument>),
     #[serde(skip)]
     CloseDocument(u64),
+    CookieOwnerStart { rows: Vec<cookie_persistence::CookieRow> },
+    CookieOwnerAck { sequence: u64, committed: bool },
     SubscribeNativeCookies,
     DocumentCompanion { loader: u64, companion: DocumentCompanion },
     Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
@@ -81,6 +84,7 @@ pub(crate) enum ClientMessage {
 pub(crate) enum ServerMessage {
     #[serde(skip)]
     Native(Box<InboundParcel>),
+    CookiePersist { sequence: u64, changes: Vec<cookie_persistence::Change> },
     NativeCookies { loader: u64, target: String, values: Vec<Vec<u8>> },
     NativeResponseInfo { id: u64, delivery: BodyDelivery, auth_preferences: Option<AuthPreferences>, filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)> },
     Head { id: u64, response: TransportHead },
@@ -290,7 +294,7 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Native(_) | Self::NativeCookies { .. } => unreachable!("native messages are routed by endpoint"),
+            Self::Native(_) | Self::NativeCookies { .. } | Self::CookiePersist { .. } => unreachable!("native messages are routed by endpoint"),
             Self::NativeResponseInfo { id, .. } | Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
             | Self::Trace { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
@@ -527,6 +531,7 @@ impl NetworkRole {
                     }
                 }
             }?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+            if matches!(next, ServerMessage::CookiePersist { .. }) { return Err(protocol("unsolicited cookie persistence request").into()); }
             if next.id() != id { return Err(protocol("wrong network request ID").into()); }
             match response.accept(next)? {
                 Progress::Head(response) => {
@@ -630,6 +635,19 @@ impl SocketMessage for ClientMessage {
 
     fn received(&self, socket: &Socket) -> io::Result<()> {
         match self {
+            Self::CookieOwnerStart { .. } if cfg!(test) => {
+                let encoded = serde_json_lenient::to_vec(self).map_err(io::Error::other)?;
+                if encoded.len() > 4 * 1024 * 1024 { return Err(protocol("cookie startup exceeds limit")); }
+                let mut owner = socket.worker_cookies.borrow_mut();
+                if !matches!(*owner, WorkerCookies::Unbound) { return Err(protocol("cookie owner already selected")); }
+                *owner = WorkerCookies::StagedPending;
+                Ok(())
+            }
+            Self::CookieOwnerAck { sequence, committed } if cfg!(test) => {
+                let (expected, send) = socket.cookie_ack.borrow_mut().take().ok_or_else(|| protocol("unsolicited cookie acknowledgement"))?;
+                if *sequence != expected { return Err(protocol("cookie acknowledgement sequence mismatch")); }
+                send.try_send(*committed).map_err(|_| protocol("cookie acknowledgement receiver closed"))
+            }
             Self::SubscribeNativeCookies | Self::DocumentCompanion { .. } | Self::Fetch { .. } => socket.worker_cookies.borrow_mut().browser_owned(),
             Self::StartDocument(_) => { socket.worker_cookies.borrow_mut().begin_native_document(); Ok(()) }
             _ => Ok(()),
@@ -661,11 +679,13 @@ enum WorkerCookies {
     Unbound,
     BrowserOwned,
     NetworkOwned(cookies::CookieJar),
+    StagedPending,
+    Staged(Arc<cookie_persistence::Owner>),
 }
 
 impl std::fmt::Debug for WorkerCookies {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self { Self::Unbound => "Unbound", Self::BrowserOwned => "BrowserOwned", Self::NetworkOwned(_) => "NetworkOwned" })
+        formatter.write_str(match self { Self::Unbound => "Unbound", Self::BrowserOwned => "BrowserOwned", Self::NetworkOwned(_) => "NetworkOwned", Self::StagedPending => "StagedPending", Self::Staged(_) => "Staged" })
     }
 }
 
@@ -674,6 +694,7 @@ impl WorkerCookies {
         match self {
             Self::Unbound => { *self = Self::NetworkOwned(cookies::CookieJar::in_memory()); Ok(()) }
             Self::NetworkOwned(_) => Ok(()),
+            Self::StagedPending | Self::Staged(_) => Err(protocol("staged cookie manager unavailable")),
             Self::BrowserOwned => Err(protocol("browser cookie ownership already selected")),
         }
     }
@@ -682,7 +703,7 @@ impl WorkerCookies {
         match self {
             Self::Unbound => { *self = Self::BrowserOwned; Ok(()) }
             Self::BrowserOwned => Ok(()),
-            Self::NetworkOwned(_) => Err(protocol("network cookie ownership already selected")),
+            Self::NetworkOwned(_) | Self::StagedPending | Self::Staged(_) => Err(protocol("network cookie ownership already selected")),
         }
     }
 
@@ -715,6 +736,8 @@ pub(crate) struct Socket {
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
     worker_cookies: RefCell<WorkerCookies>,
+    cookie_sequence: std::cell::Cell<u64>,
+    cookie_ack: RefCell<Option<(u64, smol::channel::Sender<bool>)>>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
     redirect_decision: RefCell<HashMap<u64, document_pipe::RedirectDecision>>,
     pipe_reader: RefCell<HashMap<u64, document_pipe::PipeReaderUpdates>>,
@@ -734,7 +757,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), worker_cookies: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, network_context: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), worker_cookies: Default::default(), cookie_sequence: Default::default(), cookie_ack: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, network_context: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -1057,6 +1080,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     let (native_completed, native_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut native_tasks: HashMap<u64, ActiveNative> = HashMap::new();
     let mut native_cookies = false;
+    let mut _cookie_actor: Option<smol::Task<()>> = None;
     let mut companions = HashMap::<u64, DocumentCompanion>::new();
     let mut last = 0;
     loop {
@@ -1080,6 +1104,14 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         };
         match command {
             None => return Ok(()),
+            Some(ClientMessage::CookieOwnerStart { rows }) if cfg!(test) => {
+                let (owner, actor) = cookie_persistence::Owner::new(rows)?;
+                let mut selected = socket.worker_cookies.borrow_mut();
+                if !matches!(*selected, WorkerCookies::StagedPending) { return Err(protocol("cookie owner startup out of order")); }
+                *selected = WorkerCookies::Staged(Arc::new(owner));
+                _cookie_actor = Some(executor.spawn(actor.run(Rc::clone(socket))));
+            }
+            Some(ClientMessage::CookieOwnerAck { .. }) if cfg!(test) => {},
             Some(ClientMessage::SubscribeNativeCookies) if !native_cookies && native_tasks.is_empty() => {
                 native_cookies = true;
             }
