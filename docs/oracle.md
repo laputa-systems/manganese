@@ -174,7 +174,9 @@ The repeat fixture holds the A key until the client receives two repeated
 presses. The client processes the compositor's release before reporting another
 repeat. On the same peer, headed Hydrogen reported an initial KeyA keydown,
 two keydowns with the repeat flag, and a KeyA keyup with the flag cleared.
-Tinyland supplies a 600 ms delay and 25 repeats per second. The timer unit test
+Run `oracle/harness/input-xkb/repeat.py` with the verified Hydrogen executable,
+pinned Tinyland, repeat-capable remote host and a short scratch directory to
+capture the DOM events. Tinyland supplies a 600 ms delay and 25 repeats per second. The timer unit test
 checks those deadlines and cancellation independently of host scheduling.
 
 ## Service-assembly witness: `headless-fetch`
@@ -2081,6 +2083,18 @@ and checks the restored URL, UTF-16 storage and back navigation in Hydrogen.
 cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session restored_session_storage_crosses_the_hydrogen_boundary -- --ignored --exact
 ```
+
+The `restored_selected_tab_is_observable_and_saved_across_hydrogen` test
+uses the same command with `--ignored --exact`. Hydrogen selects the first
+of two loaded tabs. Manganese restores both in order, activates the second
+and closes. Hydrogen reopens with the second tab visible.
+
+Run `dom_storage_quota_matches_the_frozen_browser_in_both_transports`
+in the same test binary without `--ignored` for the per-area quota comparison.
+Keys and values count two bytes per UTF-16 code unit. At the 10 MiB limit,
+CDP reports success for an oversized replacement and emits no change event.
+Both transports preserve the previous value and accept a write after shrinking
+the entry. The reference page separately verifies the JavaScript exception.
 
 The live comparison covered a single window and clean shutdown on a tmpfs
 profile, with both local and process-backed network services. Multiple
