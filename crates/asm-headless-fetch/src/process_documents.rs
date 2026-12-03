@@ -141,9 +141,13 @@ impl ProcessDocuments {
                     use smol::io::AsyncReadExt;
                     let reader = upload.as_deref_mut().ok_or_else(|| protocol("unexpected upload request"))?;
                     let mut bytes = vec![0; 16 * 1024];
-                    let chunk = match reader.read(&mut bytes).await {
+                    let read = smol::future::or(async { Ok(reader.read(&mut bytes).await) }, async { Err(completed.recv().await) }).await;
+                    let chunk = match read {
+                        Err(result) => return result.map_err(|_| service_closed())?,
+                        Ok(result) => match result {
                         Ok(count) => { bytes.truncate(count); Ok(bytes) }
                         Err(error) => Err(error.to_string()),
+                        },
                     };
                     Some(Control::UploadData { id, chunk })
                 }

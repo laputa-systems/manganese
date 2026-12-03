@@ -14,6 +14,38 @@ PATH = '/witness'
 LOG = 'h2-stream-upload-netlog.json'
 
 
+def check_redirect_and_early_response() -> None:
+    for status in (301, 302):
+        cases, policy, trust, moment = fixture.sample()
+        block = b'\x00\x07:status\x03' + str(status).encode() + b'\x00\x08location\x06/after'
+        cases[0].update(path=PATH, stream_chunks=CHUNKS, stream_bootstrap_default=True,
+                        h2_response=[(1, 5, block.hex())])
+        result = fixture.run(cases, policy, trust, label=f'https-h2-stream-redirect-{status}', pinned_time=moment,
+                             http2_cases=('verified',), capture_network=True, bypass_cache=False)
+        observed = json.loads(result['output'])
+        network = observed['network']['verified']
+        methods = [event['params']['request']['method'] for event in network if event['method'] == 'Network.requestWillBeSent']
+        error = observed['observed']['verified'].get('error')
+        if error != 'net::ERR_INVALID_ARGUMENT' or methods != ['POST']:
+            raise SystemExit(f'unexpected {status} streamed redirect: error={error}, methods={methods}')
+        print(f'{status} streamed POST: {error}, no redirected request')
+
+    for close_after, expected in ((35, 'timeout'), (2, 'net::ERR_CONNECTION_RESET')):
+        cases, policy, trust, moment = fixture.sample()
+        cases[0].update(path=PATH, stream_chunks=['first'], stream_pending=True, stream_early_close_secs=close_after)
+        result = fixture.run(cases, policy, trust, label=f'https-h2-stream-early-{close_after}', pinned_time=moment,
+                             http2_cases=('verified',), capture_network=True, bypass_cache=False)
+        observed = json.loads(result['output'])
+        browser = observed['observed']['verified']
+        methods = [event['method'] for event in observed['network']['verified']]
+        actual = 'timeout' if browser.get('timeout') else browser.get('error')
+        peer = observed['http2_server']['verified']
+        if (actual != expected or 'Network.responseReceived' in methods
+                or not peer.get('early') or peer.get('stream', 0) <= 0 or peer['stream'] % 2 != 1):
+            raise SystemExit(f'unexpected early response: browser={browser}, methods={methods}, peer={peer}')
+        print(f'early H2 response with upload pending, peer closes after {close_after}s: {actual}')
+
+
 def main() -> None:
     cases, policy, trust, moment = fixture.sample()
     cases[0].update(path=PATH, stream_chunks=CHUNKS, h2_response=[(1, 4, HEAD.hex()), (0, 1, BODY.hex())])
@@ -74,6 +106,7 @@ def main() -> None:
         staged = Path(directory) / output.name
         staged.write_bytes(bytes.fromhex(uploads[0]['body']))
         staged.replace(output)
+    check_redirect_and_early_response()
 
 
 if __name__ == '__main__':

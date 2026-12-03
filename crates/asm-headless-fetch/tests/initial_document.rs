@@ -66,6 +66,15 @@ fn upload_request(frame: &str, loader: &str, url: &str, mode: ResourceMode) -> D
         headers: http::HeaderMap::new(), credentials: CredentialsMode::SameOrigin, mode, redirect: ResourceRedirectMode::Follow }
 }
 
+#[test]
+fn streamed_resource_debug_redacts_url_and_headers() {
+    let mut request = upload_request("frame", "loader", "https://private.test/secret", ResourceMode::SameOrigin);
+    request.headers.insert(http::header::AUTHORIZATION, http::HeaderValue::from_static("private-token"));
+    let debug = format!("{request:?}");
+    assert!(debug.contains("header_count: 1"));
+    assert!(!debug.contains("private.test") && !debug.contains("private-token"));
+}
+
 fn event_stream(service: &NavigationService, frame: &str, loader: &str, url: &str) -> EventSourceStream {
     service.open_event_source(EventSourceRequest { frame_id: frame.into(), loader_id: loader.into(), url: url.into(),
         credentials: EventSourceCredentials::SameOrigin }).unwrap()
@@ -364,6 +373,75 @@ fn stalled_streamed_upload_does_not_block_a_sibling_request() {
                 panic!("stalled upload ended while its sibling was running: {:?}", upload.as_mut().await.err());
             }).await.unwrap();
             assert!(matches!(response, ResourceResponse::Readable(response) if response.body == b"ok"));
+        });
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn closed_peer_ends_a_stalled_streamed_upload() {
+    struct Stalled;
+    impl futures_io::AsyncRead for Stalled {
+        fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+    for process in [false, true] {
+        let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        }));
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireClose(vec![0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88, 0, 0, 0, 0, 1, 0, 0, 0, 1]));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(origin)]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
+        let result = smol::block_on(service.fetch_document_resource_streamed(request, Stalled, Deadline::after(Duration::from_secs(3)).unwrap()));
+        assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if !matches!(error, FetchError::Cancelled)), "{result:?}");
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn early_response_waits_for_the_streamed_upload_to_finish() {
+    struct Held(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>);
+    impl futures_io::AsyncRead for Held {
+        fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, _: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.as_mut().poll(cx).map(|()| Ok(0))
+        }
+    }
+    for process in [false, true] {
+        let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        }));
+        let (sent, response_sent) = smol::channel::bounded(1);
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireHeld { frames: vec![0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88, 0, 0, 0, 0, 1, 0, 0, 0, 1], sent });
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(origin)]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
+        let (release, released) = smol::channel::bounded::<()>(1);
+        smol::block_on(async {
+            let source = Held(Box::pin(async move { let _ = released.recv().await; }));
+            let mut request = Box::pin(service.fetch_document_resource_streamed(request, source, Deadline::after(Duration::from_secs(10)).unwrap()));
+            smol::future::or(async { response_sent.recv().await.unwrap() }, async {
+                panic!("upload ended before the early response: {:?}", request.as_mut().await.err());
+            }).await;
+            assert!(smol::future::poll_once(request.as_mut()).await.is_none());
+            release.send(()).await.unwrap();
+            let response = request.await.unwrap();
+            assert!(matches!(response, ResourceResponse::Readable(response) if response.status == 200));
         });
         finish(&mut probe, "close");
         drop(service);

@@ -316,6 +316,7 @@ impl SessionSecurity {
 struct DocumentSession {
     client: h2_client::Client,
     driver: smol::Task<()>,
+    closed: smol::channel::Receiver<()>,
     security: SessionSecurity,
 }
 
@@ -1047,12 +1048,13 @@ impl HttpsExchange<'_, '_> {
                                 return Err(error);
                             }
                         };
-                        let drive = async move { let _ = connection.await; };
+                        let (closed_tx, closed) = smol::channel::bounded(1);
+                        let drive = async move { let _ = connection.await; drop(closed_tx); };
                         let driver = match &pool {
                             Some((pool, _)) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
                             None => executor.spawn(drive),
                         };
-                        let session = Rc::new(DocumentSession { client, driver, security });
+                        let session = Rc::new(DocumentSession { client, driver, closed, security });
                         if let Some((_, origin)) = &pool { origin.http2.replace(Some(Rc::clone(&session))); }
                         Dialed::Http2(session)
                     }
@@ -1151,7 +1153,7 @@ impl HttpsExchange<'_, '_> {
                     if let HttpsRequest::StreamingResource { upload, .. } = kind {
                         let head = h2_navigation_builder(info, request, url).body(()).map_err(|_| FetchError::InvalidTarget)?;
                         let mut streamed = HttpsStreamedRequest { head, body: &mut **upload };
-                        return match send_h2_streamed(client, &mut streamed, log, h2_session_id).await {
+                        return match send_h2_streamed(client, &mut streamed, &session.closed, log, h2_session_id).await {
                             Ok((response, stream_id)) => {
                                 let accepted = streamed.head.headers().get(http::header::ACCEPT_ENCODING).map_or(&[][..], http::HeaderValue::as_bytes);
                                 complete_h2_response(response, accepted, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await
@@ -1160,7 +1162,7 @@ impl HttpsExchange<'_, '_> {
                         };
                     }
                     if let HttpsRequest::Streamed(streamed) = kind {
-                        return match send_h2_streamed(client, streamed, log, h2_session_id).await {
+                        return match send_h2_streamed(client, streamed, &session.closed, log, h2_session_id).await {
                             Ok((response, stream_id)) => {
                                 let accepted = streamed.head.headers().get(http::header::ACCEPT_ENCODING).map_or(&[][..], http::HeaderValue::as_bytes);
                                 complete_h2_response(response, accepted, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await
@@ -1323,6 +1325,7 @@ async fn complete_h2_response(
 async fn send_h2_streamed(
     client: &h2_client::Client,
     streamed: &mut HttpsStreamedRequest<'_>,
+    closed: &smol::channel::Receiver<()>,
     log: &NetLog,
     session_id: usize,
 ) -> Result<(h2_client::Response, u32), FetchError> {
@@ -1334,8 +1337,13 @@ async fn send_h2_streamed(
     let send = async {
         let mut buffer = [0; 16_384];
         loop {
-            let count = smol::io::AsyncReadExt::read(&mut *streamed.body, &mut buffer).await
-                .map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Read(error)))?;
+            let count = smol::future::or(async {
+                smol::io::AsyncReadExt::read(&mut *streamed.body, &mut buffer).await
+                    .map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Read(error)))
+            }, async {
+                let _ = closed.recv().await;
+                Err(FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed)))
+            }).await?;
             if count == 0 {
                 break;
             }

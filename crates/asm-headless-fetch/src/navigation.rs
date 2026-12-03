@@ -321,6 +321,13 @@ pub struct DocumentStreamedResourceRequest {
     pub redirect: ResourceRedirectMode,
 }
 
+impl std::fmt::Debug for DocumentStreamedResourceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentStreamedResourceRequest").field("frame_id", &self.frame_id).field("loader_id", &self.loader_id)
+            .field("method", &self.method).field("header_count", &self.headers.len()).finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for DocumentResourceRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocumentResourceRequest").field("frame_id", &self.frame_id).field("loader_id", &self.loader_id)
