@@ -9,33 +9,32 @@ mkdir -p "$root/.work/tmp" "$HOME/.s"
 runtime=$(mktemp -d "$HOME/.s/manganese-wayland-XXXXXX")
 output=$(mktemp -d "$root/.work/tmp/wayland-peer-XXXXXX")
 pid=
+observer=
 cleanup() {
     if [ -n "$pid" ]; then
         kill "$pid" 2>/dev/null || :
         wait "$pid" 2>/dev/null || :
+    fi
+    if [ -n "$observer" ]; then
+        kill "$observer" 2>/dev/null || :
+        wait "$observer" 2>/dev/null || :
     fi
     rm -r "$runtime" "$output"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 PATH="$HOME/.cargo/bin:$PATH"
-export PATH
-RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --example peer
-printf '\001\002\003\377\004\005\006\377' > "$output/first"
-printf '\007\010\011\377\000\000\000\377' > "$output/second"
-XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$root/target/x86_64-unknown-linux-musl/debug/examples/peer" &
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
+case $CARGO_TARGET_DIR in /*) ;; *) CARGO_TARGET_DIR=$root/$CARGO_TARGET_DIR ;; esac
+export PATH CARGO_TARGET_DIR
+cd "$root"
+RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --examples
+binary_dir=$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples
+timeout 20 "$binary_dir/observe" "$output" "$runtime" &
+observer=$!
+XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$binary_dir/peer" &
 pid=$!
-for frame in first second; do
-    count=0
-    while [ "$count" -lt 100 ]; do
-        if cmp -s "$output/$frame" "$output/frame.rgba"; then
-            : > "$runtime/$frame-observed"
-            break
-        fi
-        sleep 0.1
-        count=$((count + 1))
-    done
-    if [ ! -f "$runtime/$frame-observed" ]; then od -An -tu1 "$output/frame.rgba"; exit 1; fi
-done
 wait "$pid"
 pid=
+wait "$observer"
+observer=

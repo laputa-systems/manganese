@@ -25,7 +25,18 @@ struct State {
     events: VecDeque<Event>,
     size: (i32, i32),
     configured: bool,
+    overflowed: bool,
     buffers: HashMap<u64, wl_buffer::WlBuffer>,
+}
+
+impl State {
+    fn emit(&mut self, event: Event) {
+        if self.events.len() == 256 {
+            self.overflowed = true;
+        } else if !self.overflowed {
+            self.events.push_back(event);
+        }
+    }
 }
 
 impl GlobalListHandler for State {}
@@ -65,13 +76,14 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, buffers: HashMap::new() }, globals, shm, surface, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, buffers: HashMap::new() }, globals, shm, surface, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
 
     pub fn next_event(&mut self) -> Result<Event, Box<dyn Error>> {
         loop {
+            if self.state.overflowed { return Err(io::Error::other("Wayland event queue overflow").into()); }
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
             self.queue.blocking_dispatch(&mut self.state)?;
         }
@@ -118,7 +130,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, State> for Handler {
     fn event(&self, state: &mut State, _: &xdg_toplevel::XdgToplevel, event: xdg_toplevel::Event, _: &Connection, _: &QueueHandle<State>) {
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => state.size = (width, height),
-            xdg_toplevel::Event::Close => state.events.push_back(Event::Close),
+            xdg_toplevel::Event::Close => state.emit(Event::Close),
             _ => {}
         }
     }
@@ -128,20 +140,33 @@ impl Dispatch<xdg_surface::XdgSurface, State> for Handler {
         if let xdg_surface::Event::Configure { serial } = event {
             proxy.ack_configure(serial);
             state.configured = true;
-            state.events.push_back(Event::Configure { width: state.size.0, height: state.size.1 });
+            state.emit(Event::Configure { width: state.size.0, height: state.size.1 });
         }
     }
 }
 impl Dispatch<wl_callback::WlCallback, State> for Handler {
     fn event(&self, state: &mut State, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &Connection, _: &QueueHandle<State>) {
-        if let wl_callback::Event::Done { callback_data } = event { state.events.push_back(Event::Frame { time: callback_data }); }
+        if let wl_callback::Event::Done { callback_data } = event { state.emit(Event::Frame { time: callback_data }); }
     }
 }
 impl Dispatch<wl_buffer::WlBuffer, State> for BufferId {
     fn event(&self, state: &mut State, _: &wl_buffer::WlBuffer, event: wl_buffer::Event, _: &Connection, _: &QueueHandle<State>) {
         if let wl_buffer::Event::Release = event {
             if let Some(buffer) = state.buffers.remove(&self.0) { buffer.destroy(); }
-            state.events.push_back(Event::Released { id: self.0 });
+            state.emit(Event::Released { id: self.0 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_flood_fails_at_a_bounded_queue() {
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, buffers: HashMap::new() };
+        for _ in 0..257 { state.emit(Event::Close); }
+        assert!(state.overflowed);
+        assert_eq!(state.events.len(), 256);
     }
 }

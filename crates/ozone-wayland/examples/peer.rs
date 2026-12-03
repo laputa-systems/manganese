@@ -1,8 +1,8 @@
 use std::env;
 use std::error::Error;
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use ozone_wayland::{Event, Window};
 
@@ -20,7 +20,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if (width, height) != (2, 1) { return Err(format!("unexpected size {width}x{height}").into()); }
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
     file.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
-    for (marker, buffer_width) in [("first-observed", width), ("second-observed", 1)] {
+    let ack = UnixListener::bind(runtime.join("ack.sock"))?;
+    for buffer_width in [width, 1] {
         if buffer_width == 1 {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&[9, 8, 7, 255, 12, 11, 10, 255])?;
@@ -37,11 +38,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 _ => {}
             }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !runtime.join(marker).exists() {
-            if std::time::Instant::now() >= deadline { return Err("frame was not observed".into()); }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let (mut stream, _) = ack.accept()?;
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        if byte != [1] { return Err("invalid frame acknowledgment".into()); }
     }
     Ok(())
 }
