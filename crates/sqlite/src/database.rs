@@ -137,6 +137,18 @@ fn quote_identifier(name: &[u8]) -> Vec<u8> {
 }
 
 impl Database {
+    /// Returns stored TEXT and BLOB byte lengths in physical column order for a row.
+    /// Numeric and NULL columns have length zero. Cell contents are not loaded.
+    ///
+    /// # Errors
+    /// Returns an error if the connection, table or row cannot be opened.
+    pub fn record_byte_lengths(&self, table: &str, rowid: i64) -> std::io::Result<Vec<u64>> {
+        let result = match &self.connection {
+            Some(Connection::Open(engine)) => engine.record_byte_lengths(table, rowid),
+            _ => Err(engine::SQLITE_MISUSE),
+        };
+        result.map_err(|code| std::io::Error::other(format!("SQLite record length error {code}")))
+    }
     pub fn new(options: DatabaseOptions) -> Self {
         Self {
             options,

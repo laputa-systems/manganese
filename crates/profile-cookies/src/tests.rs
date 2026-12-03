@@ -5,7 +5,7 @@ use crate::chrome_time::ChromeTime;
 use crate::cookie::{CanonicalCookie, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
 use crate::cookie_crypto::CookieCrypto;
 use crate::cookie_crypto;
-use crate::cookie_store::{Batch, CommitProblem, CookieMutation, CookieStore, LoadProblem, SessionCookies, StoreConfig, StoreError};
+use crate::cookie_store::{Batch, BootstrapLimits, CommitProblem, CookieMutation, CookieStore, LoadProblem, SessionCookies, StoreConfig, StoreError};
 use crate::cookie_store;
 use sqlite::database::{Database, DatabaseOptions};
 use sqlite::sql_value::SqlValue;
@@ -444,4 +444,109 @@ fn an_unsupported_version_is_replaced_by_a_fresh_database() {
     assert!(loaded.is_empty() && problems.is_empty(), "the version 22 store is deleted and recreated");
     let meta = query(&path, "SELECT value FROM meta WHERE key = 'version'");
     assert_eq!(meta[0][0].int64(), i64::from(cookie_store::CURRENT_VERSION));
+}
+
+#[test]
+fn bounded_bootstrap_limits_rows_and_raw_bytes_before_modifying_profile() {
+    let path = scratch("bounded-bootstrap");
+    let first = cookie("first", "a.example.test");
+    let second = cookie("second", "b.example.test");
+    write(&path, &[first.clone(), second.clone()]);
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Discard), BootstrapLimits { max_rows: 1, max_bytes: usize::MAX }), Err(StoreError::BootstrapLimit)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let row1 = StoredRow::from_cookie(&first, config(SessionCookies::Restore).crypto.as_ref());
+    let row2 = StoredRow::from_cookie(&second, config(SessionCookies::Restore).crypto.as_ref());
+    let size = |row: &StoredRow| 256 + row.host_key.len() + row.top_frame_site_key.len() + row.name.len() + row.value.len() + row.encrypted_value.len() + row.path.len();
+    let bytes = size(&row1) + size(&row2);
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 2, max_bytes: bytes - 1 }), Err(StoreError::BootstrapLimit)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let (store, loaded) = CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 2, max_bytes: bytes }).unwrap();
+    assert_eq!(sorted(loaded.cookies), sorted(vec![first, second]));
+    assert!(loaded.problems.is_empty());
+    store.close().unwrap();
+}
+
+#[test]
+fn bounded_bootstrap_rejects_one_oversized_host_or_blob() {
+    for field in ["host_key", "encrypted_value", "creation_utc", "extra"] {
+        let path = scratch(field);
+        write(&path, &[cookie("large", "example.test")]);
+        if field == "extra" { execute(&path, "ALTER TABLE cookies ADD COLUMN extra BLOB"); }
+        execute(&path, &format!("UPDATE cookies SET {field} = zeroblob(1048576)"));
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::BootstrapLimit)));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn bounded_bootstrap_preserves_group_recovery_and_session_policy() {
+    let path = scratch("bounded-recovery");
+    let mut session = cookie("session", "other.test");
+    session.expiry = ChromeTime::NULL;
+    write(&path, &[cookie("good", "good.test"), cookie("bad", "bad.test"), session]);
+    execute(&path, "UPDATE cookies SET priority = 99 WHERE host_key = 'bad.test'");
+    let (store, loaded) = CookieStore::open_bounded(&path, config(SessionCookies::Discard), BootstrapLimits { max_rows: 20, max_bytes: 100_000 }).unwrap();
+    assert_eq!(loaded.cookies, vec![cookie("good", "good.test")]);
+    assert_eq!(loaded.problems, vec![LoadProblem::Row(RowProblem::InvalidPriority)]);
+    store.close().unwrap();
+    assert_eq!(query(&path, "SELECT count(*) FROM cookies")[0][0].int64(), 1);
+}
+
+#[test]
+fn bounded_bootstrap_recreates_unsupported_legacy_session() {
+    let path = scratch("bounded-v22");
+    write(&path, &[cookie("old", "legacy.test")]);
+    execute(&path, "UPDATE meta SET value = 22 WHERE key IN ('version', 'last_compatible_version')");
+    let (store, loaded) = CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 0, max_bytes: 0 }).unwrap();
+    assert!(loaded.cookies.is_empty() && loaded.problems.is_empty());
+    store.close().unwrap();
+    assert_eq!(query(&path, "SELECT value FROM meta WHERE key = 'version'")[0][0].int64(), i64::from(cookie_store::CURRENT_VERSION));
+}
+
+#[test]
+fn bounded_bootstrap_migrates_v23_only_after_size_check() {
+    let path = scratch("bounded-v23");
+    write(&path, &[cookie("a", "profile.test")]);
+    let encrypted = CookieCrypto::posix().encrypt(b"a-value");
+    let literal: String = encrypted.iter().map(|byte| format!("{byte:02X}")).collect();
+    execute(&path, &format!("UPDATE cookies SET encrypted_value = X'{literal}'"));
+    execute(&path, "UPDATE meta SET value = 23 WHERE key IN ('version', 'last_compatible_version')");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 0, max_bytes: 0 }), Err(StoreError::BootstrapLimit)));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let (store, loaded) = CookieStore::open_bounded(&path, config(SessionCookies::Restore), BootstrapLimits { max_rows: 10, max_bytes: 10_000 }).unwrap();
+    assert_eq!(loaded.cookies, vec![cookie("a", "profile.test")]);
+    assert!(loaded.problems.is_empty());
+    store.close().unwrap();
+    assert_eq!(query(&path, "SELECT value FROM meta WHERE key = 'version'")[0][0].int64(), 24);
+}
+
+#[test]
+fn bounded_bootstrap_scans_a_realistic_profile_at_the_exact_limit() {
+    let path = scratch("bounded-realistic");
+    let plain = StoreConfig::new(SessionCookies::Restore, None);
+    let rows: Vec<_> = (0..3300).map(|index| cookie(&format!("cookie-{index}"), "profile.test")).collect();
+    let bytes: usize = rows.iter().map(|cookie| {
+        256 + cookie.domain.len() + cookie.name.len() + cookie.value.len() + cookie.path.len()
+    }).sum();
+    let mut store = CookieStore::open(&path, plain.clone()).unwrap();
+    let mutations: Vec<_> = rows.iter().map(CookieMutation::Add).collect();
+    store.apply_atomic(&mutations).unwrap();
+    store.close().unwrap();
+    let (store, loaded) = CookieStore::open_bounded(&path, plain, BootstrapLimits { max_rows: rows.len(), max_bytes: bytes }).unwrap();
+    assert_eq!(sorted(loaded.cookies), sorted(rows));
+    assert!(loaded.problems.is_empty());
+    store.close().unwrap();
+}
+
+#[test]
+fn bounded_bootstrap_rejects_oversized_version_metadata_without_changes() {
+    let path = scratch("bounded-meta");
+    write(&path, &[cookie("a", "profile.test")]);
+    execute(&path, "UPDATE meta SET value = zeroblob(1048576) WHERE key = 'version'");
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(CookieStore::open_bounded(&path, config(SessionCookies::Discard), BootstrapLimits { max_rows: 10, max_bytes: 4096 }), Err(StoreError::BootstrapLimit)));
+    assert_eq!(fs::read(&path).unwrap(), before);
 }

@@ -45,6 +45,9 @@ pub fn error_code(error: &LimboError) -> i32 {
 }
 
 impl Engine {
+    pub fn record_byte_lengths(&self, table: &str, rowid: i64) -> Result<Vec<u64>, i32> {
+        self.connection.record_byte_lengths(table, rowid).map_err(|error| error_code(&error))
+    }
     pub fn open(path: &str, read_only: bool, triggers_enabled: bool, views_enabled: bool) -> Result<Self, i32> {
         let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(|error| error_code(&error))?);
         let flags = if read_only { OpenFlags::ReadOnly } else { OpenFlags::Create };
