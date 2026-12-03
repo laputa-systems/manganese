@@ -322,6 +322,45 @@ fn restored_session_storage_crosses_the_hydrogen_boundary() {
 }
 
 #[test]
+#[ignore = "requires the pinned Hydrogen browser"]
+fn restored_selected_tab_is_observable_and_saved_across_hydrogen() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen browser");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("selected-session-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/selected.py");
+    let mut probe = SessionProbe(Command::new("python3").arg("-B").arg(script).arg(browser).arg(&profile)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the selected-tab fixture starts"));
+    let mut input = probe.0.stdin.take().unwrap();
+    let mut output = BufReader::new(probe.0.stdout.take().unwrap()).lines();
+    let port: u16 = output.next().unwrap().unwrap().parse().unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "start");
+    let lease = profile_sessions::SessionLease::open(&profile).unwrap();
+    assert_eq!(lease.tabs().len(), 2);
+    assert_eq!(lease.selected_index(), Some(0));
+    assert!(lease.tabs()[0].url.ends_with("/first"));
+    assert!(lease.tabs()[1].url.ends_with("/second"));
+    drop(lease);
+    let mut relay = spawn_relay(RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], port))));
+    let config = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+    let service = NavigationService::restore_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls, config).unwrap();
+    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "closed");
+    service.wait_for_shutdown().unwrap();
+    let lease = profile_sessions::SessionLease::open(&profile).unwrap();
+    assert_eq!(lease.selected_index(), Some(1));
+    assert!(lease.tabs()[0].url.ends_with("/first"));
+    assert!(lease.tabs()[1].url.ends_with("/second"));
+    drop(lease);
+    writeln!(input, "closed").unwrap();
+    let result = output.next().unwrap().unwrap();
+    assert!(probe.0.wait().unwrap().success(), "{result}");
+    assert!(result.contains("selected"), "{result}");
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "requires complex session profiles captured from the pinned Hydrogen browser"]
 fn refuses_complex_session_restore_before_opening_the_profile() {
     let root = std::path::PathBuf::from(std::env::var_os("MANGANESE_SESSION_CAPTURE_ROOT").expect("captured Hydrogen profiles"));

@@ -305,6 +305,26 @@ impl Drop for NavigationReceiver {
     }
 }
 
+/// A page and its persisted session state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPage {
+    /// The current page URL.
+    pub url: String,
+    /// The tab's persisted storage namespace.
+    pub namespace: String,
+    /// Navigations committed since restoration.
+    pub navigations: Vec<String>,
+}
+
+/// Pages in creation order and the selected page's index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPages {
+    /// Open pages in creation order.
+    pub pages: Vec<SessionPage>,
+    /// The selected page's index, or `None` if no pages remain.
+    pub selected_index: Option<usize>,
+}
+
 /// A running DevTools endpoint: an HTTP and WebSocket listener answering from a target registry.
 /// Dropping it stops the listener and drops every open connection.
 pub struct Endpoint {
@@ -619,16 +639,20 @@ impl Endpoint {
         else { Err(io::Error::other("could not admit restored page")) }
     }
 
-    /// Returns live pages, their namespaces, and their committed navigations in creation order.
+    /// Returns live pages in creation order and the index of the most recently activated page.
     ///
     /// # Errors
     /// Rejects a page whose restore-session navigation sequence exceeded the supported bound.
-    pub fn session_pages(&self) -> io::Result<Vec<(String, String, Vec<String>)>> {
+    pub fn session_pages(&self) -> io::Result<SessionPages> {
         let registry = self.handler.registry();
-        registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).map(|target| {
+        let selected = registry.by_activity().into_iter().find(|target| target.kind == crate::registry::TargetKind::Page).map(|target| target.id.clone());
+        let targets: Vec<_> = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).collect();
+        let selected_index = selected.and_then(|id| targets.iter().position(|target| target.id == id));
+        let pages = targets.into_iter().map(|target| {
             let navigations = target.session_navigations().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
-            Ok((target.url.clone(), target.session_namespace().to_owned(), navigations.to_vec()))
-        }).collect()
+            Ok(SessionPage { url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations: navigations.to_vec() })
+        }).collect::<io::Result<Vec<_>>>()?;
+        Ok(SessionPages { pages, selected_index })
     }
 
     /// Connects the browser's local storage owner to bounded debugger requests.
