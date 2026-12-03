@@ -97,6 +97,8 @@ def main() -> None:
     parser.add_argument('--host', type=Path, required=True, help='repeat-enabled remote host executable')
     parser.add_argument('--scratch', type=Path, required=True, help='short absolute scratch directory under .work')
     args = parser.parse_args()
+    if not args.scratch.is_absolute():
+        parser.error('--scratch must be an absolute path')
     args.scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='hydrogen-repeat-', dir=args.scratch) as directory:
         root = Path(directory)
@@ -109,7 +111,7 @@ def main() -> None:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         url = f'http://127.0.0.1:{server.server_port}/'
-        environment = {**os.environ, 'XDG_RUNTIME_DIR': str(runtime), 'XKB_CONFIG_ROOT': '/usr/share/X11/xkb',
+        environment = {**os.environ, 'TMPDIR': str(args.scratch), 'XDG_RUNTIME_DIR': str(runtime), 'XKB_CONFIG_ROOT': '/usr/share/X11/xkb',
                        'TINYLAND_XKB_ROOT': '/usr/share/X11/xkb', 'MANGANESE_PEER_INPUT': '1',
                        'MANGANESE_PEER_REPEAT': '1', 'LD_LIBRARY_PATH': str(args.browser.parent / 'lib')}
         command = [str(args.host), str(root), str(args.tinyland), '--remote', '--width', '1024', '--height', '768',
