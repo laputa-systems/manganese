@@ -51,6 +51,7 @@ struct ActiveRequest<'a> {
     document_capture: Option<DocumentCapture>,
     trace: Option<&'a Collector>,
     native_info: Option<NativeResponseInfo>,
+    upload: Option<bool>,
 }
 
 struct NativeResponseInfo {
@@ -70,12 +71,14 @@ enum DownloadState {
 enum Notice {
     Head { response: TransportHead, decision_id: Option<u64> },
     DownloadData { id: u64, bytes: Vec<u8> },
+    UploadNeeded { id: u64 },
 }
 
 enum Control {
     Decide { id: u64, action: HeadAction },
     DownloadCredit { id: u64 },
     NativeFollow { loader: u64 },
+    UploadData { id: u64, chunk: Result<Vec<u8>, String> },
 }
 
 impl ProcessDocuments {
@@ -96,6 +99,21 @@ impl ProcessDocuments {
     pub(crate) async fn request_with_body<H, B>(&self, url: &str, parameters: RequestParameters, document_capture: Option<DocumentCapture>,
         mut observe: impl FnMut(TransportHead) -> H, mut consume: impl FnMut(Vec<u8>) -> B)
         -> Result<ProcessResponse, ProcessFailure>
+    where H: Future<Output = io::Result<HeadAction>>, B: Future<Output = io::Result<()>> {
+        self.request_exchange(url, parameters, document_capture, &mut observe, &mut consume, None).await
+    }
+
+    pub(crate) async fn request_upload(&self, url: &str, fields: crate::network_role::RequestFields,
+        pool_key: Option<crate::resource_fetch::ResourcePoolKey>, upload: &mut (dyn futures_io::AsyncRead + Send + Unpin),
+        mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>) -> Result<ProcessResponse, RequestError> {
+        self.request_exchange(url, RequestParameters::ResourceUpload { fields, pool_key }, None,
+            &mut |head| std::future::ready(observe(head)), &mut |_| async { Err(protocol("unexpected streamed response")) }, Some(upload))
+            .await.map_err(|failure| failure.error)
+    }
+
+    async fn request_exchange<H, B>(&self, url: &str, parameters: RequestParameters, document_capture: Option<DocumentCapture>,
+        observe: &mut impl FnMut(TransportHead) -> H, consume: &mut impl FnMut(Vec<u8>) -> B,
+        mut upload: Option<&mut (dyn futures_io::AsyncRead + Send + Unpin)>) -> Result<ProcessResponse, ProcessFailure>
     where H: Future<Output = io::Result<HeadAction>>, B: Future<Output = io::Result<()>> {
         let (send, notices) = smol::channel::bounded(2);
         let (result, completed) = smol::channel::bounded(1);
@@ -118,6 +136,20 @@ impl ProcessDocuments {
                 Notice::DownloadData { id, bytes } => {
                     consume(bytes).await?;
                     Some(Control::DownloadCredit { id })
+                }
+                Notice::UploadNeeded { id } => {
+                    use smol::io::AsyncReadExt;
+                    let reader = upload.as_deref_mut().ok_or_else(|| protocol("unexpected upload request"))?;
+                    let mut bytes = vec![0; 16 * 1024];
+                    let read = smol::future::or(async { Ok(reader.read(&mut bytes).await) }, async { Err(completed.recv().await) }).await;
+                    let chunk = match read {
+                        Err(result) => return result.map_err(|_| service_closed())?,
+                        Ok(result) => match result {
+                        Ok(count) => { bytes.truncate(count); Ok(bytes) }
+                        Err(error) => Err(error.to_string()),
+                        },
+                    };
+                    Some(Control::UploadData { id, chunk })
                 }
             };
             if let Some(control) = control {
@@ -235,6 +267,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 if result.is_closed() { continue; }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
+                let upload = matches!(&parameters, RequestParameters::ResourceUpload { .. }).then_some(false);
                 let download = if parameters.has_stream_credit() { DownloadState::Available } else { DownloadState::Unsupported };
                 let response = InboundResponse::for_request(&parameters);
                 let trace = diagnostics.get();
@@ -252,7 +285,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
                 }
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
-                    waits_for_decision, download, document_capture, trace, native_info: None });
+                    waits_for_decision, download, document_capture, trace, native_info: None, upload });
             }
             Event::Native(Ok(request)) => {
                 if request.result.is_closed() { continue; }
@@ -291,6 +324,13 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     if let Some(navigation) = navigations.values_mut().find(|navigation| navigation.id == id) {
                         navigation.acknowledge(socket).await?;
                     } else { socket.send(&ClientMessage::DownloadCredit { id }).await?; }
+                }
+            }
+            Event::Control(Control::UploadData { id, chunk }) => {
+                if let Some(request) = active.get_mut(&id) && !request.cancelled {
+                    if request.upload != Some(true) { return Err(protocol("unexpected upload data")); }
+                    request.upload = if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) { Some(false) } else { None };
+                    socket.send(&ClientMessage::UploadData { id, chunk }).await?;
                 }
             }
             Event::Peer(reply) => {
@@ -361,6 +401,12 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                         request.mark(id, "browser.request_ended");
                         active.remove(&id);
                     }
+                    continue;
+                }
+                if let ServerMessage::UploadNeeded { .. } = message {
+                    if request.upload != Some(false) { return Err(protocol("unexpected upload request")); }
+                    request.upload = Some(true);
+                    request.notify(Notice::UploadNeeded { id })?;
                     continue;
                 }
                 if let ServerMessage::DownloadData { bytes, .. } = message {

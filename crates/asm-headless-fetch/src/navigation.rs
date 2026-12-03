@@ -309,6 +309,25 @@ pub struct DocumentResourceRequest {
     pub redirect: ResourceRedirectMode,
 }
 
+/// A resource request with a lengthless, non-replayable body.
+pub struct DocumentStreamedResourceRequest {
+    pub frame_id: String,
+    pub loader_id: String,
+    pub url: String,
+    pub method: http::Method,
+    pub headers: http::HeaderMap,
+    pub credentials: net_policy::cors::CredentialsMode,
+    pub mode: ResourceMode,
+    pub redirect: ResourceRedirectMode,
+}
+
+impl std::fmt::Debug for DocumentStreamedResourceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentStreamedResourceRequest").field("frame_id", &self.frame_id).field("loader_id", &self.loader_id)
+            .field("method", &self.method).field("header_count", &self.headers.len()).finish_non_exhaustive()
+    }
+}
+
 impl std::fmt::Debug for DocumentResourceRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DocumentResourceRequest").field("frame_id", &self.frame_id).field("loader_id", &self.loader_id)
@@ -356,6 +375,7 @@ struct ResourceRequest {
     method: http::Method,
     headers: http::HeaderMap,
     body: Vec<u8>,
+    upload: Option<Box<dyn futures_io::AsyncRead + Send + Unpin>>,
     credentials: net_policy::cors::CredentialsMode,
     mode: ResourceMode,
     redirect: ResourceRedirectMode,
@@ -364,7 +384,7 @@ struct ResourceRequest {
 impl From<DocumentResourceRequest> for ResourceRequest {
     fn from(request: DocumentResourceRequest) -> Self {
         let DocumentResourceRequest { url, method, headers, body, credentials, mode, redirect, .. } = request;
-        Self { url, method, headers, body, credentials, mode, redirect }
+        Self { url, method, headers, body, upload: None, credentials, mode, redirect }
     }
 }
 
@@ -659,6 +679,23 @@ impl NavigationService {
         outcome.recv().await.map_err(|_| DocumentResourceError::ServiceClosed)?
     }
 
+    /// Sends a lengthless resource body once through the committed document's network policy.
+    /// HTTPS with HTTP/2 is required, and no-CORS mode is unsupported. Cross-origin requests use CORS preflight;
+    /// redirects that would replay the body fail, while a 303 follows as GET.
+    ///
+    /// # Errors
+    /// Rejects a stale document, an unsupported transport, or a failed resource request.
+    pub async fn fetch_document_resource_streamed<R>(&self, request: DocumentStreamedResourceRequest, body: R, deadline: Deadline)
+        -> Result<ResourceResponse, DocumentResourceError>
+    where R: futures_io::AsyncRead + Send + Unpin + 'static {
+        let document = self.endpoint.committed_document(&request.frame_id, &request.loader_id).ok_or(DocumentResourceError::DocumentClosed)?;
+        let (reply, outcome) = smol::channel::bounded(1);
+        let DocumentStreamedResourceRequest { url, method, headers, credentials, mode, redirect, .. } = request;
+        let request = ResourceRequest { url, method, headers, body: Vec::new(), upload: Some(Box::new(body)), credentials, mode, redirect };
+        self.queue_resource(ResourceJob { document, task: ResourceTask::Fetch { request, deadline, reply } })?;
+        outcome.recv().await.map_err(|_| DocumentResourceError::ServiceClosed)?
+    }
+
     /// Opens a GET event stream with the origin, lifetime and policy of the committed document.
     ///
     /// # Errors
@@ -789,7 +826,7 @@ impl PageNetwork {
             let mut headers = http::HeaderMap::new();
             headers.insert(http::header::ACCEPT, http::HeaderValue::from_static("text/event-stream"));
             let request = ResourceRequest { url: url.to_string(), method: http::Method::GET,
-                headers, body: Vec::new(), credentials, mode: ResourceMode::Cors, redirect: ResourceRedirectMode::Follow };
+                headers, body: Vec::new(), upload: None, credentials, mode: ResourceMode::Cors, redirect: ResourceRedirectMode::Follow };
             let stream = ResponseStream { last_event_id: parser.last_event_id().to_owned(), chunks, head };
             let request = smol::future::or(async {
                 if aborted.recv().await.is_ok() { return None; }
@@ -874,7 +911,10 @@ impl PageNetwork {
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
                 transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref(), redirect: Some(request.redirect) };
-            let hop = transport.fetch(fetch, policy, stream).await
+            let mut upload = request.upload.take();
+            let streamed = upload.is_some();
+            let reader = upload.as_mut().map(|reader| &mut **reader as &mut (dyn futures_io::AsyncRead + Send + Unpin));
+            let hop = transport.fetch(fetch, policy, stream, reader).await
                 .map_err(DocumentResourceError::Fetch)?;
             let Some(redirect) = hop.redirect else {
                 if request.redirect == ResourceRedirectMode::Manual && hop.redirect_status { return Ok(ResourceResponse::OpaqueRedirect); }
@@ -886,6 +926,10 @@ impl PageNetwork {
                 ResourceRedirectMode::Manual => return Ok(ResourceResponse::OpaqueRedirect),
                 ResourceRedirectMode::Error => return Err(DocumentResourceError::Fetch(CorsResourceError::RedirectDisallowed)),
                 ResourceRedirectMode::Follow => {}
+            }
+            if streamed && redirect.status != 303 {
+                return Err(DocumentResourceError::Fetch(CorsResourceError::Network(
+                    FetchError::StreamedUpload(crate::StreamingUploadFailure::Redirect))));
             }
             if redirects == MAX_RESOURCE_REDIRECTS { return Err(redirect_error(RedirectFailure::TooMany)); }
             if !matches!(next.scheme(), "http" | "https") { return Err(redirect_error(RedirectFailure::Unsafe)); }

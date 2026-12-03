@@ -301,6 +301,14 @@ def h2_exchange(channel, case):
             request_end = offset + 9 + length
             with LOCK:
                 FIRST_HEADERS.setdefault(name, bytes(data[offset:request_end]).hex())
+            if case['stream_early_close_secs'] is not None and case['stream_chunks'] is not None and not flags & 1:
+                block = b'\x88\x00\x0econtent-length\x015'
+                channel.send(h2_frame(1, 4, stream, block) + h2_frame(0, 1, stream, b'early'))
+                with LOCK:
+                    H2SERVER[name] = {'stream': stream, 'early': True}
+                    H2FRAMES[name] = bytes(data[:request_end]).hex()
+                time.sleep(case['stream_early_close_secs'])
+                return
             if ((case['post_value'] is not None and (not case['same_origin_form'] or not flags & 1))
                     or (case['stream_chunks'] is not None and not flags & 1)):
                 upload = bytearray()
@@ -347,7 +355,7 @@ def h2_exchange(channel, case):
                 channel.send(h2_frame(3, 0, stream, struct.pack('>I', reason)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
-            if case['h2_response'] is None:
+            if case['h2_response'] is None or (case['stream_bootstrap_default'] and flags & 1):
                 body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] or case['same_origin_form'] else b''
                 content_length = str(len(body)).encode('ascii')
                 block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
@@ -366,7 +374,8 @@ def h2_exchange(channel, case):
                     channel.send(frame)
                     frames.append(frame)
             with LOCK:
-                H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
+                if not H2SERVER.get(name, {}).get('early'):
+                    H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
             offset = request_end
             if (case['stream_chunks'] is not None or case['same_origin_form']) and flags & 1:
                 continue
@@ -569,7 +578,7 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None, same_origin_form: bool = False,
+def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None, stream_pending=False, same_origin_form: bool = False,
             response_seen: threading.Event | None = None):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
@@ -579,6 +588,7 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
         client.wait_event('Page.loadEventFired', session=page)
         expression = f'''(() => {{
             const chunks = {json.dumps(stream_chunks)};
+            const pending = {json.dumps(stream_pending)};
             const encoder = new TextEncoder();
             const body = new ReadableStream({{
                 async pull(controller) {{
@@ -586,6 +596,7 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
                         controller.close();
                     }} else {{
                         controller.enqueue(encoder.encode(chunks.shift()));
+                        if (pending) await new Promise(() => {{}});
                         await new Promise(resolve => setTimeout(resolve, 0));
                     }}
                 }}
@@ -726,7 +737,7 @@ try:
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(
             client, page, f"https://{case['host']}{case['path']}", events,
-            post_value=case['post_value'], stream_chunks=case['stream_chunks'],
+            post_value=case['post_value'], stream_chunks=case['stream_chunks'], stream_pending=case['stream_pending'],
             same_origin_form=case['same_origin_form'],
             response_seen=H2_RESPONSE_SEEN.get(case['name']))}
         if events is not None:
