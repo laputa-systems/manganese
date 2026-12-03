@@ -271,6 +271,32 @@ fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     }
 }
 
+fn is_peer_reset(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
+}
+
+fn closed_upload_error(early_ok: bool, peer_reset: bool) -> FetchError {
+    if early_ok && peer_reset {
+        FetchError::Http1(SendError::Net(http1::net_error::NetError::ConnectionReset))
+    } else {
+        FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed))
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    #[test]
+    fn disconnected_transport_is_not_assumed_to_be_a_peer_reset() {
+        assert!(super::is_peer_reset(std::io::ErrorKind::ConnectionReset));
+        assert!(super::is_peer_reset(std::io::ErrorKind::BrokenPipe));
+        assert!(!super::is_peer_reset(std::io::ErrorKind::NotConnected));
+        assert!(!super::is_peer_reset(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(super::closed_upload_error(true, true).net_error(), Some(-101));
+        assert_eq!(super::closed_upload_error(true, false).net_error(), Some(-100));
+        assert_eq!(super::closed_upload_error(false, true).net_error(), Some(-100));
+    }
+}
+
 impl From<SendError<HttpsDialError>> for FetchError {
     fn from(error: SendError<HttpsDialError>) -> Self {
         FetchError::Http1(error)
@@ -1054,8 +1080,7 @@ impl HttpsExchange<'_, '_> {
                         let driver_reset = Rc::clone(&reset);
                         let drive = async move {
                             if let Err(error) = connection.await {
-                                driver_reset.set(error.transport().is_some_and(|error| matches!(error.kind(),
-                                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected)));
+                                driver_reset.set(error.transport().is_some_and(|error| is_peer_reset(error.kind())));
                             }
                             drop(closed_tx);
                         };
@@ -1354,11 +1379,7 @@ async fn send_h2_streamed(
             }, async {
                 let _ = closed.recv().await;
                 // The streaming oracle observes a reset when an early 200 is followed by an abrupt peer close.
-                if early_ok.get() && reset.get() {
-                    Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::ConnectionReset)))
-                } else {
-                    Err(FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed)))
-                }
+                Err(closed_upload_error(early_ok.get(), reset.get()))
             }).await?;
             if count == 0 {
                 break;
