@@ -511,7 +511,7 @@ fn the_execed_network_role_receives_managed_ca_certificates() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
         command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
         let anchors = if managed { vec![ROOT.to_vec(), include_bytes!("../data/rsa-root.der").to_vec()] } else { Vec::new() };
-        let mut worker = NetworkRole::spawn_with_managed_ca_certificates(command, include_bytes!("../data/untrusted.der"), &anchors, "basic,digest").unwrap();
+        let mut worker = NetworkRole::spawn_with_managed_ca_certificates(command, include_bytes!("../data/untrusted.der"), &anchors, Some("basic,digest")).unwrap();
         let result = smol::block_on(worker.fetch("https://verified.https.test/managed", Deadline::after(Duration::from_secs(5)).unwrap()));
         if expected { assert_eq!(result.unwrap().body, b"ok"); }
         else { assert!(matches!(result, Err(RequestError::Network(-202))), "{result:?}"); }

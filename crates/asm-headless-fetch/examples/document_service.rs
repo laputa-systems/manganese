@@ -32,11 +32,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("--network-role");
     let directory = Path::new("/etc/chromium/policies/managed");
-    let schemes = managed_auth_schemes(directory)?
-        .unwrap_or_else(|| "basic,digest,ntlm,negotiate".into());
+    let policy = managed_policy(directory)?;
     let anchor = std::fs::read(first)?;
-    let managed = managed_ca_certificates(directory)?;
-    let role = NetworkRole::spawn_with_managed_ca_certificates(command, &anchor, &managed, &schemes)?;
+    let role = NetworkRole::spawn_with_managed_ca_certificates(command, &anchor, &policy.certificates, policy.auth_schemes.as_deref())?;
     let profile = NavigationProfile { directory: "/profile".into(), disk_cache_root: Some("/tmp/cache".into()), adblock_seed, hsts_preloads };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9221));
     let service = if restore { NavigationService::restore_with_profile_and_network_role(address, profile, role)? }
@@ -49,24 +47,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn managed_auth_schemes(directory: &Path) -> io::Result<Option<String>> {
-    Ok(managed_policy_value(directory, "AuthSchemes")?.and_then(|value| value.as_str().map(str::to_owned)))
+#[derive(Default)]
+struct ManagedPolicy {
+    auth_schemes: Option<String>,
+    certificates: Vec<Vec<u8>>,
 }
 
-fn managed_ca_certificates(directory: &Path) -> io::Result<Vec<Vec<u8>>> {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let Some(value) = managed_policy_value(directory, "CACertificates")? else { return Ok(Vec::new()); };
-    let Some(entries) = value.as_array() else { return Ok(Vec::new()); };
-    Ok(entries.iter().filter_map(|value| value.as_str()).filter_map(|value| STANDARD.decode(value).ok())
-        .filter(|der| !der.is_empty()).collect())
+fn decode_managed_certificate(value: &str) -> Option<Vec<u8>> {
+    use base64::{alphabet, engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig}, Engine};
+    const DECODER: GeneralPurpose = GeneralPurpose::new(&alphabet::STANDARD, GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true));
+    DECODER.decode(value).ok().filter(|der| !der.is_empty())
 }
 
-fn managed_policy_value(directory: &Path, key: &str) -> io::Result<Option<serde_json_lenient::Value>> {
+fn managed_policy(directory: &Path) -> io::Result<ManagedPolicy> {
     use serde::Deserialize;
     use serde_json_lenient::{Deserializer, Value};
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ManagedPolicy::default()),
         Err(error) => return Err(error),
     };
     let mut files = Vec::new();
@@ -75,6 +73,8 @@ fn managed_policy_value(directory: &Path, key: &str) -> io::Result<Option<serde_
         if path.is_file() { files.push(path); }
     }
     files.sort_unstable();
+    let mut policy = ManagedPolicy::default();
+    let (mut auth_seen, mut certs_seen) = (false, false);
     for path in files.into_iter().rev() {
         let contents = match std::fs::read(&path) {
             Ok(contents) => contents,
@@ -85,13 +85,53 @@ fn managed_policy_value(directory: &Path, key: &str) -> io::Result<Option<serde_
         json.set_allow_comments(true);
         match Value::deserialize(&mut json).and_then(|value| json.end().map(|()| value)) {
             Ok(Value::Object(values)) => {
-                if let Some(value) = values.get(key) { return Ok(Some(value.clone())); }
+                if !auth_seen && let Some(value) = values.get("AuthSchemes") {
+                    auth_seen = true;
+                    policy.auth_schemes = value.as_str().map(str::to_owned);
+                }
+                if !certs_seen && let Some(value) = values.get("CACertificates") {
+                    certs_seen = true;
+                    if let Some(entries) = value.as_array() {
+                        policy.certificates = entries.iter().filter_map(|value| value.as_str())
+                            .filter_map(decode_managed_certificate).collect();
+                    }
+                }
+                if auth_seen && certs_seen { break; }
             }
             Ok(_) => eprintln!("{}: expected a policy dictionary", path.display()),
             Err(error) => eprintln!("{}: {error}", path.display()),
         }
     }
-    Ok(None)
+    Ok(policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_managed_certificate, managed_policy};
+
+    #[test]
+    fn managed_certificates_use_chromium_strict_base64() {
+        assert_eq!(decode_managed_certificate("AA=="), Some(vec![0]));
+        assert_eq!(decode_managed_certificate("AB=="), Some(vec![0]));
+        for value in ["AA", "AA==\n", " AA==", "AA===", "AA_="] {
+            assert_eq!(decode_managed_certificate(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn managed_policy_resolves_each_key_from_one_ordered_scan() {
+        let directory = std::env::temp_dir().join(format!("manganese-managed-policy-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let result = (|| {
+            std::fs::write(directory.join("a.json"), r#"{"AuthSchemes":"basic","CACertificates":["AQ=="]}"#).unwrap();
+            std::fs::write(directory.join("b.json"), r#"{"CACertificates":["Ag==","AB==","AQ==\n",5]}"#).unwrap();
+            let policy = managed_policy(&directory).unwrap();
+            assert_eq!(policy.auth_schemes.as_deref(), Some("basic"));
+            assert_eq!(policy.certificates, [vec![2], vec![0]]);
+        })();
+        std::fs::remove_dir_all(directory).unwrap();
+        result
+    }
 }
 
 fn write_network_trace(mut trace: diagnostics::Batch) -> Result<(), Box<dyn Error>> {
