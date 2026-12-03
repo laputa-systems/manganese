@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -19,6 +20,69 @@ impl Drop for Probe {
         if let Err(error) = self.0.kill() { eprintln!("could not stop CDP probe: {error}"); }
         if let Err(error) = self.0.wait() { eprintln!("could not reap CDP probe: {error}"); }
     }
+}
+
+// Owns the watchdog and its renderer as one process group, including unwinding.
+struct BlinkProcess {
+    child: Child,
+    finished: bool,
+}
+
+impl BlinkProcess {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        command.process_group(0).spawn().map(|child| Self { child, finished: false })
+    }
+
+    fn finish(&mut self) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+        let mut output = Vec::new();
+        self.child.stdout.take().expect("the witness has stdout").take(1025).read_to_end(&mut output)?;
+        if output.len() > 1024 { return Err(std::io::Error::other("Blink witness output exceeds 1024 bytes")); }
+        let status = self.child.wait()?;
+        self.finished = true;
+        Ok((status, output))
+    }
+}
+
+impl Drop for BlinkProcess {
+    fn drop(&mut self) {
+        if self.finished { return; }
+        let group = i32::try_from(self.child.id()).expect("Linux process IDs fit in i32");
+        // SAFETY: spawn created a process group whose ID is the child PID.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) { eprintln!("could not stop Blink process group: {error}"); }
+        }
+        if let Err(error) = self.child.wait() { eprintln!("could not reap Blink watchdog: {error}"); }
+    }
+}
+
+#[test]
+fn blink_process_cleans_up_after_early_write_failure() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
+    let mut command = Command::new("sh");
+    command.args(["-c", "exec 0<&-; sleep 60 </dev/null & printf '%s\\n' \"$!\"; wait"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut process = BlinkProcess::spawn(&mut command).unwrap();
+    let pid = i32::try_from(process.child.id()).unwrap();
+    let mut descendant = String::new();
+    BufReader::new(process.child.stdout.as_mut().unwrap()).read_line(&mut descendant).unwrap();
+    let descendant: i32 = descendant.trim().parse().unwrap();
+    // SAFETY: pidfd_open takes a process ID and zero flags; the returned descriptor is newly owned.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, descendant, 0) };
+    assert!(descriptor >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: pidfd_open succeeded and transferred a unique descriptor.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+    assert_eq!(process.child.stdin.take().unwrap().write_all(b"response").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    drop(process);
+    // SAFETY: signal 0 only checks the already-reaped watchdog's existence.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    let mut pollfd = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: pollfd points to one initialized poll descriptor for a live pidfd.
+    assert_eq!(unsafe { libc::poll(&raw mut pollfd, 1, 2000) }, 1, "renderer descendant did not exit");
+    assert_ne!(pollfd.revents & libc::POLLIN, 0);
 }
 
 fn create(service: &NavigationService, url: &str, mode: &str) -> (Probe, String) {
@@ -861,6 +925,7 @@ fn navigation_completion_carries_the_final_redirect_url_and_response() {
 #[test]
 #[ignore = "requires the retained Blink reference executable and pinned data"]
 fn completed_navigation_reaches_blink() {
+    asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
     let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink reference executable");
     let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
     let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
@@ -884,13 +949,15 @@ fn completed_navigation_reaches_blink() {
         let response = document.outcome.unwrap();
         let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
             .map(|(_, value)| std::str::from_utf8(value).unwrap()).expect("response content type");
-        let mut child = Command::new("timeout").args(["-k", "5", "30"]).arg(&executable).arg(&icu).arg(&snapshot)
+        let mut command = Command::new("timeout");
+        command.args(["-k", "5", "30"]).arg(&executable).arg(&icu).arg(&snapshot)
             .arg("--navigation").arg(&document.final_url).arg(mime)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the Blink witness starts");
-        child.stdin.take().unwrap().write_all(&response.body).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "Blink navigation failed: {}", output.status);
-        assert_eq!(output.stdout, expected.as_bytes());
+            .stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut process = BlinkProcess::spawn(&mut command).expect("the Blink witness starts");
+        process.child.stdin.take().unwrap().write_all(&response.body).unwrap();
+        let (status, output) = process.finish().unwrap();
+        assert!(status.success(), "Blink navigation failed: {status}");
+        assert_eq!(output, expected.as_bytes());
         finish(&mut probe, "close");
         drop(service);
         relay.stop_and_join();
