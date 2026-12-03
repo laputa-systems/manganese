@@ -65,7 +65,7 @@ mod transport_security;
 pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource};
 #[doc(inline)]
 pub use event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream};
-pub use navigation::{DocumentResourceError, DocumentResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
+pub use navigation::{DocumentResourceError, DocumentResourceRequest, DocumentStreamedResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
 
 const MAX_RETAINED_CONNECTIONS: usize = 8;
 pub(crate) const TRIGGER_ELAPSED: Duration = Duration::from_millis(9);
