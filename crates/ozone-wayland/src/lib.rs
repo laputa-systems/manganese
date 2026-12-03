@@ -64,8 +64,10 @@ pub struct Window {
     queue: EventQueue<State>,
     state: State,
     globals: Vec<Global>,
+    compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
+    cursor: Option<wl_surface::WlSurface>,
     xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
     wm_base: xdg_wm_base::XdgWmBase,
@@ -95,7 +97,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() }, globals, shm, surface, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() }, globals, compositor, shm, surface, cursor: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
@@ -107,6 +109,36 @@ impl Window {
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
             self.queue.blocking_dispatch(&mut self.state)?;
         }
+    }
+
+    /// The caller must keep the backing file unchanged and untruncated until `Released`.
+    pub fn set_cursor(&mut self, serial: u32, id: u64, file: &File, width: i32, height: i32, hotspot: (i32, i32)) -> Result<(), Box<dyn Error>> {
+        let length = width.checked_mul(4).and_then(|stride| stride.checked_mul(height))
+            .filter(|_| width > 0 && height > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid cursor dimensions"))?;
+        let pointer = self.state.pointer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "pointer unavailable"))?;
+        if self.state.buffers.contains_key(&id) || file.metadata()?.len() < length as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "buffer busy or backing file too short").into());
+        }
+        let qh = self.queue.handle();
+        let cursor = self.cursor.get_or_insert_with(|| self.compositor.create_surface(&qh, NoopIgnore));
+        let pool = self.shm.create_pool(file.as_fd(), length, &qh, NoopIgnore);
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &qh, BufferId(id));
+        pool.destroy();
+        pointer.set_cursor(serial, Some(cursor), hotspot.0, hotspot.1);
+        cursor.attach(Some(&buffer), 0, 0);
+        cursor.damage(0, 0, width, height);
+        cursor.commit();
+        self.state.buffers.insert(id, buffer);
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    pub fn hide_cursor(&mut self, serial: u32) -> Result<(), Box<dyn Error>> {
+        let pointer = self.state.pointer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "pointer unavailable"))?;
+        pointer.set_cursor(serial, None, 0, 0);
+        self.queue.flush()?;
+        Ok(())
     }
 
     /// The caller must keep the backing file unchanged and untruncated until `Released`.
@@ -138,6 +170,7 @@ impl Drop for Window {
         self.toplevel.destroy();
         self.xdg_surface.destroy();
         self.surface.destroy();
+        if let Some(cursor) = self.cursor.take() { cursor.destroy(); }
         self.wm_base.destroy();
         let _ = self.queue.flush();
     }

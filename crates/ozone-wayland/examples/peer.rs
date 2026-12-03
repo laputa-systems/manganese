@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     names.sort_unstable();
     let expected = ["wl_compositor", "wl_data_device_manager", "wl_output", "wl_seat", "wl_shm", "wl_subcompositor", "xdg_wm_base"];
     if names != expected { return Err(format!("unexpected globals {names:?}").into()); }
+    let mut pointer_serial = None;
     let mut keyboard_focus = false;
     let mut modifiers = false;
     let mut repeat = false;
@@ -21,6 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (width, height) = loop {
         match window.next_event()? {
             Event::Configure { width, height } => break (width, height),
+            Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::KeyboardModifiers { .. } => modifiers = true,
             Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
@@ -60,7 +62,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
-                Event::KeyboardEnter { .. } => keyboard_focus = true,
+                Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
+            Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::KeyboardModifiers { .. } => modifiers = true,
             Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
             Event::Keymap { file, size } => { check_keymap(file, size)?; keymap = true; },
@@ -72,7 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         stream.read_exact(&mut byte)?;
         if byte != [1] { return Err("invalid frame acknowledgment".into()); }
     }
-    while !key || !key_up || !button || !button_up || !motion || !wheel || !pointer_frame || !keyboard_focus || !keymap || !modifiers || !repeat {
+    while !key || !key_up || !button || !button_up || !motion || !wheel || !pointer_frame || pointer_serial.is_none() || !keyboard_focus || !keymap || !modifiers || !repeat {
         match window.next_event()? {
             Event::Key { key: 30, pressed: true } => key = true,
                 Event::Key { key: 30, pressed: false } => key_up = true,
@@ -81,13 +84,31 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
-                Event::KeyboardEnter { .. } => keyboard_focus = true,
+                Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
+            Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::KeyboardModifiers { .. } => modifiers = true,
             Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
             Event::Keymap { file, size } => { check_keymap(file, size)?; keymap = true; },
             Event::Close => return Err("unexpected close".into()),
             _ => {}
         }
+    }
+    let cursor_serial = loop {
+        if let Event::PointerEnter { serial, .. } = window.next_event()? { break serial; }
+    };
+    let mut cursor = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("cursor"))?;
+    cursor.write_all(&[13, 14, 15, 255])?;
+    window.set_cursor(cursor_serial, 8, &cursor, 1, 1, (0, 0))?;
+    let (mut stream, _) = ack.accept()?;
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    if byte != [1] { return Err("invalid cursor acknowledgment".into()); }
+    window.hide_cursor(cursor_serial)?;
+    let (mut stream, _) = ack.accept()?;
+    stream.read_exact(&mut byte)?;
+    if byte != [1] { return Err("invalid hidden cursor acknowledgment".into()); }
+    loop {
+        if let Event::Released { id: 8 } = window.next_event()? { break; }
     }
     Ok(())
 }

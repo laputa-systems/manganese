@@ -26,5 +26,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         UnixStream::connect(runtime.join("ack.sock"))?.write_all(&[1])?;
     }
+    loop {
+        match fs::read(output.join("cursor.rgba")) {
+            Ok(cursor) if cursor == [13, 14, 15, 255] => break,
+            Ok(_) => return Err("unexpected cursor pixels".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.into()),
+        }
+        reader.next()?;
+    }
+    UnixStream::connect(runtime.join("ack.sock"))?.write_all(&[1])?;
+    loop {
+        if fs::read(output.join("cursor.rgba"))?.is_empty() { break; }
+        reader.next()?;
+    }
+    UnixStream::connect(runtime.join("ack.sock"))?.write_all(&[1])?;
     Ok(())
 }
+
+
