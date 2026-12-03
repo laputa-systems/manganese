@@ -17,7 +17,7 @@ fn aes(name: &str, length: u16, extractable: Extractability, requested: &[KeyUsa
 }
 fn hmac(name: &str, hash: HashAlgorithm, length: Option<u32>, extractable: Extractability, requested: &[KeyUsage]) {
     match HmacKey::generate(hash, length, extractable, requested) {
-        Ok(key) => println!("{name}=secret|HMAC|{}|{}|{}|{}|{}", key.length_bits(), match hash { HashAlgorithm::Sha256 => "SHA-256", HashAlgorithm::Sha384 => "SHA-384", HashAlgorithm::Sha512 => "SHA-512" }, extractable == Extractability::Extractable, usages(key.usages()), bytes(key.export_raw())),
+        Ok(key) => println!("{name}=secret|HMAC|{}|{}|{}|{}|{}", key.length_bits(), match hash { HashAlgorithm::Sha1 => "SHA-1", HashAlgorithm::Sha256 => "SHA-256", HashAlgorithm::Sha384 => "SHA-384", HashAlgorithm::Sha512 => "SHA-512" }, extractable == Extractability::Extractable, usages(key.usages()), bytes(key.export_raw())),
         Err(error) => println!("{name}={error:?}Error"),
     }
 }

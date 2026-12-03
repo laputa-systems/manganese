@@ -1906,16 +1906,19 @@ AES-CBC uses the pinned Graviola provider and PKCS#7 padding. The native fixture
 matches 25 observations of 128-bit and 256-bit keys, raw and JWK input, key generation,
 usage checks, ciphertext, and rejected IVs, lengths and padding. AES-192 import and
 generation return the same `OperationError` as the frozen browser.
-Raw PBKDF2 keys derive bits through Graviola HMAC with SHA-256, SHA-384 or SHA-512.
-Twenty observations match Hydrogen, including empty inputs, multiple output blocks
-and rejection rules for lengths, iterations and key usage. Hydrogen also accepts
-SHA-1, which the current provider reports as unsupported.
+Raw PBKDF2 keys derive bits and AES-GCM, AES-CBC or HMAC keys. SHA-2 uses Graviola
+HMAC; SHA-1 uses the RustCrypto SHA-1 primitive already used by Graviola's TLS-CBC
+component and RustCrypto HMAC. The secure-origin fixture compares 72 generated
+observations with Hydrogen, including all four PBKDF2 hashes, supported key targets,
+multiple output blocks, empty inputs, and rejection rules for lengths and usages.
 Blink and V8 bindings, additional algorithms and formats, origin isolation and the
 full qualification corpus remain open.
 
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare.py
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  python3 -B oracle/harness/web-crypto/compare_pbkdf2.py
 cargo test --locked --target x86_64-unknown-linux-musl -p web-crypto
 ```
 
