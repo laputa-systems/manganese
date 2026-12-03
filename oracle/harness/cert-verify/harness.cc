@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "components/certificate_transparency/ct_known_logs.h"
 #include "components/version_info/version_info.h"
 #include "crypto/hash.h"
+#include "mojo/core/embedder/embedder.h"
 #include "net/base/features.h"
 #include "net/base/ip_address.h"
 #include "net/base/net_errors.h"
@@ -42,12 +44,14 @@
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
 #include "net/log/net_log_with_source.h"
+#include "services/network/public/mojom/signed_certificate_timestamp_and_status.mojom.h"
 #include "third_party/boringssl/src/include/openssl/pool.h"
 #include "third_party/boringssl/src/pki/parsed_certificate.h"
 
 namespace {
 
 base::Time g_now;
+bool g_sct_detail = false;
 
 base::Time FixedNow() {
   return g_now;
@@ -342,6 +346,18 @@ std::string Execute(std::string_view input) {
     output += " " + base::ToLowerASCII(base::HexEncode(crypto::hash::Sha256(net::x509_util::CryptoBufferAsSpan(buffer.get()))));
   }
   output += "\n";
+  if (g_sct_detail) {
+    for (const auto& entry : result.scts) {
+      const auto& sct = *entry.sct;
+      const auto hex = [](std::string_view bytes) { return base::ToLowerASCII(base::HexEncode(base::as_byte_span(bytes))); };
+      output += "sct " + hex(sct.log_id) + " " + base::NumberToString((sct.timestamp - base::Time::UnixEpoch()).InMicroseconds()) +
+          " " + hex(sct.extensions) + " " + base::NumberToString(sct.signature.hash_algorithm) + " " +
+          base::NumberToString(sct.signature.signature_algorithm) + " " + hex(sct.signature.signature_data) + " " +
+          base::NumberToString(sct.origin) + " " + hex(sct.log_description) + " " + base::NumberToString(entry.status) + "\n";
+      const auto wire = network::mojom::SignedCertificateTimestampAndStatus::Serialize(&entry);
+      output += "sct-wire " + base::ToLowerASCII(base::HexEncode(wire)) + "\n";
+    }
+  }
   return output;
 }
 
@@ -401,7 +417,7 @@ std::string DumpTrustData() {
     auto found = disqualified.find(id);
     out += "ct-log " + base::ToLowerASCII(base::HexEncode(base::as_byte_span(id))) + " " + base::Base64Encode(key) + " " + type +
            " " + base::Base64Encode(log.current_operator) + " " + (previous.empty() ? "-" : previous) + " " +
-           (found == disqualified.end() ? std::string("-") : base::NumberToString(found->second)) + "\n";
+           (found == disqualified.end() ? std::string("-") : base::NumberToString(found->second)) + " " + base::Base64Encode(log.log_name) + "\n";
   }
   for (const auto& ev : net::GetEvRootCaMetadata()) {
     for (const auto& oid : ev.policy_oids) {
@@ -429,6 +445,11 @@ int main(int argc, char** argv) {
     std::cout << DumpTrustData();
     return 0;
   }
+  g_sct_detail = std::getenv("MANGANESE_SCT_DETAIL") != nullptr;
+  if (g_sct_detail) mojo::core::Init();
+  struct MojoLifetime {
+    ~MojoLifetime() { if (g_sct_detail) mojo::core::ShutDown(); }
+  } mojo_lifetime;
   char magic[4];
   if (!ReadExact(magic, 4) || std::string(magic, 4) != "MGB1") return 1;
   std::cout.write("MGB1", 4).flush();

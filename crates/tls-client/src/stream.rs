@@ -250,7 +250,7 @@ pub struct SessionInfo {
     pub public_key_hashes: Vec<[u8; 32]>,
     pub cert_status: u32,
     pub is_issued_by_known_root: bool,
-    pub has_signed_timestamps: bool,
+    pub signed_certificate_timestamps: Vec<cert_verify::SignedCertificateTimestamp>,
     pub certificate_transparency: cert_verify::CtCompliance,
     pub version: u16,
     pub cipher_suite: u16,
@@ -303,7 +303,8 @@ impl<T> TlsStream<T> {
             verified_chain: verified.chain.clone(), peer_chain: std::iter::once(&peer.end_entity)
                 .chain(&peer.intermediates).map(|cert| cert.to_vec()).collect(),
             public_key_hashes: verified.public_key_hashes.clone(), cert_status: verified.status,
-            is_issued_by_known_root: verified.is_issued_by_known_root, has_signed_timestamps: verified.has_signed_timestamps,
+            is_issued_by_known_root: verified.is_issued_by_known_root,
+            signed_certificate_timestamps: verified.signed_certificate_timestamps.clone(),
             certificate_transparency: self.certificate_transparency.unwrap_or(cert_verify::CtCompliance::DetailsNotAvailable),
             version: self.tls_version()?, cipher_suite: self.cipher_suite()?,
             key_exchange_group: self.conn.negotiated_key_exchange_group().map(|group| u16::from(group.name())),
