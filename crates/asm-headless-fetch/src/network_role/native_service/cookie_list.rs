@@ -78,6 +78,20 @@ mod tests {
     fn pointed(bytes: &[u8], field: usize) -> usize { field + wide(bytes, field) as usize }
 
     #[test]
+    fn request_matches_pinned_chromium_proxy() {
+        let Some(path) = std::env::var_os("MANGANESE_COOKIE_LIST_REFERENCE") else { return; };
+        let mut reference = std::fs::read(path).unwrap();
+        let options = CookieListOptions { exclude_http_only: false, update_access_time: true, return_excluded: true,
+            context: SameSiteContext::Lax, schemeful_context: SameSiteContext::CrossSite };
+        let partition = PartitionKey { top_level_site: "https://example.test".into(), has_cross_site_ancestor: true };
+        let mut actual = request("https://example.test/path", &options, Some(&partition), 0).unwrap();
+        // The sender assigns the trace nonce independently on each process.
+        actual[20..24].fill(0);
+        reference[20..24].fill(0);
+        assert_eq!(actual, reference);
+    }
+
+    #[test]
     fn pinned_request_layout_includes_explicit_options_and_partition() {
         let options = CookieListOptions { exclude_http_only: false, update_access_time: true, return_excluded: true,
             context: SameSiteContext::Lax, schemeful_context: SameSiteContext::CrossSite };
