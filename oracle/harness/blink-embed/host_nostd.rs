@@ -7,6 +7,10 @@ unsafe extern "C" {
     fn write(fd: i32, buffer: *const u8, length: usize) -> isize;
 }
 
+/// Runs the one-shot Blink document witness.
+///
+/// # Safety
+/// The C runtime supplies `argc` readable argument pointers to live NUL-terminated strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if argc != 3 || argv.is_null() { return 1; }
