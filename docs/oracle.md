@@ -145,6 +145,29 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+## Blink link inputs
+
+Run the inventory against the prepared production output from the repository root.
+
+```sh
+mkdir -p .work/tmp
+docker run --rm --read-only --network none --memory 384m --cpus 1 \
+  --mount type=volume,src=manganese-oracle-work-amd64,dst=/source,readonly \
+  --mount "type=bind,src=$PWD/oracle/probes/engine/blink_inputs.py,dst=/blink_inputs.py,readonly" \
+  --workdir /source/out/chromium-wayland-release --entrypoint python3 \
+  sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \
+  /blink_inputs.py > .work/tmp/blink-inputs.json
+sha256sum .work/tmp/blink-inputs.json
+```
+
+The manifest records the production link rule and GN argument file digests,
+the ordered inputs under `obj/third_party/blink/`, and the member names in
+each thin archive. Every named file has a SHA-256 digest, including each
+object stored outside a thin archive. The inventory from the pinned output
+has digest `925ef27ae02d34b788eb33352b05fde2d3a8290020410d2f3ccd3749095b7ceb`.
+Skia, V8 and other inputs outside the Blink directory need separate accounting
+at the embedded renderer link.
+
 ## Wayland client and seat
 
 Run the client against the pinned Tinyland compositor and the input fixture on the campaign host.
