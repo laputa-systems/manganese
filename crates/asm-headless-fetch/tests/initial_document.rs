@@ -420,6 +420,49 @@ fn closed_peer_ends_a_stalled_streamed_upload() {
 }
 
 #[test]
+fn early_response_transport_close_matches_frozen_browser() {
+    struct First {
+        gate: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+        sent: bool,
+    }
+    impl futures_io::AsyncRead for First {
+        fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buffer: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+            if self.sent { return std::task::Poll::Pending; }
+            if self.gate.as_mut().poll(cx).is_pending() { return std::task::Poll::Pending; }
+            let count = buffer.len().min(5);
+            buffer[..count].copy_from_slice(&b"first"[..count]);
+            self.sent = true;
+            std::task::Poll::Ready(Ok(count))
+        }
+    }
+    for process in [false, true] {
+      for (drain, expected) in [(false, -101), (true, -100)] {
+        let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        }));
+        let (ready, release) = smol::channel::bounded(1);
+        let (unread, observed) = smol::channel::bounded(1);
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireTimedClose { frames: early_upload_response(), ready, unread, drain });
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(origin)]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
+        let source = First { gate: Box::pin(async move { let _ = release.recv().await; }), sent: false };
+        let result = smol::block_on(service.fetch_document_resource_streamed(request, source, Deadline::after(Duration::from_secs(6)).unwrap()));
+        assert!(observed.try_recv().unwrap() > 0, "peer must receive the initial upload bytes");
+        assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if error.net_error() == Some(expected)), "drain={drain}: {result:?}");
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+      }
+    }
+}
+
+#[test]
 fn h2_resets_keep_their_codes_for_a_stalled_upload() {
     struct Stalled;
     impl futures_io::AsyncRead for Stalled {
