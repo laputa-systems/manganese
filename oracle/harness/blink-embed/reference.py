@@ -16,18 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from witness_signals import run_interruptible
 
 
-def run(command: list[str], cwd: Path, capture: bool = False) -> bytes | None:
+def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None) -> bytes | None:
     process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE if capture else None, start_new_session=True)
     try:
-        stdout, _ = process.communicate()
+        stdout, _ = process.communicate(timeout=timeout)
     except BaseException:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
         raise
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command, output=stdout)
@@ -141,9 +139,11 @@ def main() -> None:
         os.chmod(stage, 0o755)
         os.rename(stage, output)
         binary = output / 'blink-host'
-        text = run([str(binary)], out, capture=True)
-        if text != b'Blink document':
-            raise ValueError(f'unexpected Blink document text: {text!r}')
+        artifacts = [str(output / 'icudtl.dat'), str(output / 'snapshot_blob.bin')]
+        for command in ([str(binary), *artifacts], ['/lib/ld-musl-x86_64.so.1', str(binary), *artifacts]):
+            text = run(command, out, capture=True, timeout=30)
+            if text != b'Blink document':
+                raise ValueError(f'unexpected Blink document text: {text!r}')
         print(f'Blink DOM text: {text.decode()}', flush=True)
         print(f'exploratory Blink document witness passed: {output / "blink-host"}', flush=True)
 

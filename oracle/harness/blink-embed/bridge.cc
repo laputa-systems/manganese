@@ -8,6 +8,8 @@
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
+#include "base/files/file.h"
+#include "base/files/memory_mapped_file.h"
 #include "base/i18n/icu_util.h"
 #include "base/message_loop/message_pump.h"
 #include "base/run_loop.h"
@@ -63,13 +65,16 @@ class FrameClient final : public blink::WebLocalFrameClient {
 };
 }
 
-extern "C" int manganese_blink_document(char* output, size_t capacity) {
+extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, char* output, size_t capacity) {
+  base::File snapshot(snapshot_fd);
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
   base::CommandLine::Init(0, nullptr);
   std::fprintf(stderr, "blink phase: ICU and snapshot\n");
-  if (!base::i18n::InitializeICU()) return -2;
-  gin::V8Initializer::LoadV8Snapshot();
+  if (!base::i18n::InitializeICUWithFileDescriptor(
+          icu_fd, base::MemoryMappedFile::Region::kWholeFile)) return -2;
+  gin::V8Initializer::LoadV8SnapshotFromFile(
+      std::move(snapshot), nullptr, gin::V8SnapshotFileType::kDefault);
   std::fprintf(stderr, "blink phase: feature list and thread pool\n");
   base::FeatureList::InitInstance("", "");
   base::ThreadPoolInstance::CreateAndStartWithDefaultParams("manganese-blink");

@@ -12,7 +12,7 @@ Place the Expat archive at `.work/tmp/blink-libexpat.a`; its SHA-256 must be
 Choose a new output directory for each run. Run from the repository root:
 
 ```sh
-docker run --rm --network=none --memory 10g --memory-swap 10g --cpus 2 \
+timeout -k 30 2700 docker run --rm --network=none --memory 10g --memory-swap 10g --cpus 2 \
   -v manganese-oracle-work-amd64:/source:ro -v "$PWD:/lane" \
   -v "$HOME/.rustup/toolchains/nightly-2026-11-09-x86_64-unknown-linux-musl:/rust-toolchain:ro" \
   -v /usr/local/lib/manganese/static-unwind:/static-unwind:ro \
@@ -31,19 +31,24 @@ link map, extraction reasons and dynamic undefined symbols under the output
 directory, including when the runtime fails. The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
-On the campaign host, the reference returned `Blink document` and exited 0.
+On the campaign host, the Rust host opened the pinned ICU data and snapshot
+and passed their file descriptors to Chromium. Direct execution and explicit
+musl-loader invocation both returned `Blink document` and exited 0.
 The resulting ELF SHA-256 was
-`858d35a3d6f656648ad18c977c276620dd56637fef3d17fe7ab73d8785eb8c05`.
+`a546370921beea0790b7e5a7f6b1bceaf85d57bc5b442454c8d21aeafcc9f995`.
 The V8 snapshot SHA-256 was
 `29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e`.
 The ICU data SHA-256 was
 `e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2`.
 
+This is a process-exit-only exploratory witness. It does not establish safe
+shutdown of the global ThreadPool, Mojo, or Blink state, and must not be reused
+as a long-lived engine boundary. Chromium documents that ThreadPool shutdown
+can leave CONTINUE_ON_SHUTDOWN tasks running.
+
 This is not a release build. Its ELF directly needs `libglib-2.0.so.0` and
 musl; the verified static Expat removes the direct Expat dependency. Chromium's
 Rust standard library conflicts with the campaign toolchain's standard library,
 so the reference uses a no-std Rust entry object and Chromium's runtime. The
-approved per-object inventory and offline Cargo integration remain open. The
-direct executable runs, but invoking the same ELF through the musl loader fails
-to locate ICU data. The standalone child memory coordinator is not connected to
-a browser-owned memory policy service.
+approved per-object inventory and offline Cargo integration remain open. The standalone child memory
+coordinator still needs a browser-owned memory policy service.
