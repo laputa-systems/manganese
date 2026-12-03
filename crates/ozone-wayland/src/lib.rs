@@ -29,6 +29,7 @@ pub struct PopupPosition {
 pub enum Event {
     Configure { width: i32, height: i32 },
     Frame { surface: Surface, id: u64, time: u32 },
+    FrameCancelled { surface: Surface, id: u64 },
     Released { id: u64 },
     Close,
     PopupConfigure { x: i32, y: i32, width: i32, height: i32 },
@@ -72,9 +73,14 @@ struct State {
     popup_geometry: (i32, i32, i32, i32),
     popup_configured: bool,
     buffers: HashMap<u64, wl_buffer::WlBuffer>,
+    pending_frames: HashMap<u64, Surface>,
 }
 
 impl State {
+    fn buffer_busy(&self, id: u64) -> bool {
+        self.buffers.contains_key(&id) || self.pending_frames.contains_key(&id)
+    }
+
     fn surface(&mut self, surface: &wl_surface::WlSurface) -> Option<Surface> {
         if self.toplevel_surface.as_ref() == Some(surface) { Some(Surface::Toplevel) }
         else if self.popup_surface.as_ref() == Some(surface) { Some(Surface::Popup) }
@@ -130,7 +136,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new() }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new() }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
@@ -191,6 +197,11 @@ impl Window {
             self.state.popup_configured = false;
             self.queue.roundtrip(&mut self.state)?;
             self.state.popup_surface = None;
+            let cancelled: Vec<_> = self.state.pending_frames.iter().filter_map(|(&id, &surface)| (surface == Surface::Popup).then_some(id)).collect();
+            for id in cancelled {
+                self.state.pending_frames.remove(&id);
+                self.state.emit(Event::FrameCancelled { surface: Surface::Popup, id });
+            }
         }
         Ok(())
     }
@@ -204,6 +215,7 @@ impl Window {
         popup.surface.attach(Some(&buffer), 0, 0);
         popup.surface.damage(0, 0, width, height);
         popup.surface.frame(&qh, FrameHandler { surface: Surface::Popup, id });
+        self.state.pending_frames.insert(id, Surface::Popup);
         popup.surface.commit();
         self.state.buffers.insert(id, buffer);
         Ok(())
@@ -220,7 +232,7 @@ impl Window {
         let length = width.checked_mul(4).and_then(|stride| stride.checked_mul(height))
             .filter(|_| width > 0 && height > 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid buffer dimensions"))?;
-        if self.state.buffers.contains_key(&id) || file.metadata()?.len() < length as u64 {
+        if self.state.buffer_busy(id) || file.metadata()?.len() < length as u64 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "buffer busy or backing file too short").into());
         }
         let qh = self.queue.handle();
@@ -240,6 +252,7 @@ impl Window {
         self.surface.attach(Some(&buffer), 0, 0);
         self.surface.damage(0, 0, width, height);
         self.surface.frame(&qh, FrameHandler { surface: Surface::Toplevel, id });
+        self.state.pending_frames.insert(id, Surface::Toplevel);
         self.surface.commit();
         self.state.buffers.insert(id, buffer);
         Ok(())
@@ -369,7 +382,10 @@ impl Dispatch<xdg_surface::XdgSurface, State> for Handler {
 }
 impl Dispatch<wl_callback::WlCallback, State> for FrameHandler {
     fn event(&self, state: &mut State, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &Connection, _: &QueueHandle<State>) {
-        if let wl_callback::Event::Done { callback_data } = event { state.emit(Event::Frame { surface: self.surface, id: self.id, time: callback_data }); }
+        if let wl_callback::Event::Done { callback_data } = event {
+            state.pending_frames.remove(&self.id);
+            state.emit(Event::Frame { surface: self.surface, id: self.id, time: callback_data });
+        }
     }
 }
 impl Dispatch<wl_buffer::WlBuffer, State> for BufferId {
@@ -387,9 +403,18 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new() };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new() };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
+    }
+
+    #[test]
+    fn released_buffer_remains_busy_until_frame_completion() {
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new() };
+        state.pending_frames.insert(7, Surface::Toplevel);
+        assert!(state.buffer_busy(7));
+        state.pending_frames.remove(&7);
+        assert!(!state.buffer_busy(7));
     }
 }

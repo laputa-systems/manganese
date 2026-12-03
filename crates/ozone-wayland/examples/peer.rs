@@ -151,7 +151,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     loop {
         if let Event::PopupConfigure { x: 0, y: 0, width: 1, height: 1 } = window.next_event()? { break; }
     }
+    window.submit_popup(10, &popup, 1, 1)?;
     window.close_popup()?;
+    let mut finished = false;
+    let mut released = false;
+    while !finished || !released {
+        match window.next_event()? {
+            Event::Frame { surface: Surface::Popup, id: 10, .. } | Event::FrameCancelled { surface: Surface::Popup, id: 10 } => finished = true,
+            Event::Released { id: 10 } => released = true,
+            _ => {}
+        }
+    }
     Ok(())
 }
 
