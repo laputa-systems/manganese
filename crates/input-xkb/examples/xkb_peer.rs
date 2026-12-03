@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use input_xkb::{Keyboard, Transition};
+use input_xkb::{Composition, Keyboard, Transition};
 use ozone_wayland::{Event, Window};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -36,6 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let locked = keyboard.handle_event(&event)?.ok_or("missing locked key")?;
                         if locked.keysyms != [0x41] || locked.text != "A" || locked.modifiers != 2 { return Err(format!("unexpected locked key {locked:?}").into()); }
                         keyboard.handle_event(&Event::KeyboardModifiers { serial: 0, depressed: 0, latched: 0, locked: 0, group: 0 })?;
+                        check_compose(&runtime, &event)?;
                         pressed = true;
                     },
                     Transition::Released if key.text.is_empty() => released = true,
@@ -45,5 +46,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if keyboard.repeat() != Some(input_xkb::Repeat { rate: 25, delay: 600 }) { return Err("unexpected repeat settings".into()); }
+    Ok(())
+}
+
+fn check_compose(runtime: &std::path::Path, event: &Event) -> Result<(), Box<dyn std::error::Error>> {
+    let map = b"xkb_keymap { xkb_keycodes { <a> = 38; }; xkb_symbols { key <a> { symbols[Group1] = [ dead_acute ], symbols[Group2] = [ e ], symbols[Group3] = [ Cyrillic_ya ], symbols[Group4] = [ b ] }; }; };\0";
+    let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("compose-keymap"))?;
+    file.write_all(map)?;
+    let mut keyboard = Keyboard::default();
+    keyboard.handle_event(&Event::Keymap { file, size: map.len() as u32 })?;
+    keyboard.set_compose_table(b"<dead_acute> <e> : \"\xc3\xa9\" eacute\n")?;
+    let dead = keyboard.handle_event(event)?.ok_or("missing dead key")?;
+    if dead.composition != Composition::Pending || !dead.text.is_empty() { return Err(format!("unexpected dead key {dead:?}").into()); }
+    keyboard.handle_event(&Event::KeyboardModifiers { serial: 0, depressed: 0, latched: 0, locked: 0, group: 1 })?;
+    let composed = keyboard.handle_event(event)?.ok_or("missing composed key")?;
+    if composed.composition != Composition::Composed || composed.text != "é" { return Err(format!("unexpected composition {composed:?}").into()); }
+    keyboard.handle_event(&Event::KeyboardModifiers { serial: 0, depressed: 0, latched: 0, locked: 0, group: 2 })?;
+    let cyrillic = keyboard.handle_event(event)?.ok_or("missing Cyrillic key")?;
+    if cyrillic.text != "я" || cyrillic.group != 2 || cyrillic.composition != Composition::None { return Err(format!("unexpected Cyrillic key {cyrillic:?}").into()); }
+    keyboard.handle_event(&Event::KeyboardModifiers { serial: 0, depressed: 0, latched: 0, locked: 0, group: 0 })?;
+    keyboard.handle_event(event)?;
+    keyboard.handle_event(&Event::KeyboardModifiers { serial: 0, depressed: 0, latched: 0, locked: 0, group: 3 })?;
+    let cancelled = keyboard.handle_event(event)?.ok_or("missing cancelled key")?;
+    if cancelled.composition != Composition::Cancelled || !cancelled.text.is_empty() { return Err(format!("unexpected cancellation {cancelled:?}").into()); }
+    let after = keyboard.handle_event(event)?.ok_or("missing key after cancellation")?;
+    if after.text != "b" || after.composition != Composition::None { return Err(format!("unexpected key after cancellation {after:?}").into()); }
     Ok(())
 }
