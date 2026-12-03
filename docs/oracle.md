@@ -145,6 +145,21 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+## Wayland client and seat
+
+Run the client against the pinned Tinyland compositor and the input fixture on the campaign host.
+
+```sh
+remote_host=$(PYTHONPATH=oracle/launch python3 -B -c 'import launch; print(launch.ensure_compositor())')
+crates/ozone-wayland/test-peer.sh "$(dirname "$remote_host")/tinyland" "$remote_host" /usr/share/X11/xkb
+```
+
+The peer checks the pixels of two successive buffers and their release and frame events.
+The remote host sends pointer and keyboard input through Tinyland. The client observes
+the XKB keymap, focus, modifiers, repeat settings, key and button transitions, pointer
+motion and scroll. The observer checks cursor pixels and hotspot, then waits for the
+cursor to disappear. The integrated client at `3ddc5ab` passed these checks.
+
 ## Service-assembly witness: `headless-fetch`
 
 `make assembly A=headless-fetch` runs `crates/asm-headless-fetch`'s tests against the accepted
