@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 use tinyland_remote::{read_compositor, write_host, Button, CompositorMessage, HostMessage, Size};
 
@@ -8,13 +9,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let dir = std::path::PathBuf::from(args.next().ok_or("missing run directory")?);
     let command = args.next().ok_or("missing command")?;
+    let input_fixture = env::var_os("MANGANESE_PEER_INPUT").is_some();
+    let mut return_pointer = if input_fixture {
+        let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+        Some(UnixListener::bind(runtime.join("return.sock"))?)
+    } else { None };
     let mut child = Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdout.take().ok_or("missing stdout")?;
     let mut output = child.stdin.take().ok_or("missing stdin")?;
     let mut size: Option<Size> = None;
     let mut frame = Vec::new();
-    let mut inject_input = env::var_os("MANGANESE_PEER_INPUT").is_some();
-    let mut return_pointer = inject_input;
+    let mut inject_input = input_fixture;
     let mut popup_input = inject_input;
     while let Some(message) = read_compositor(&mut input, size)? {
         let serial = match message {
@@ -56,11 +61,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output.flush()?;
             inject_input = false;
         }
-        if return_pointer && frame.starts_with(&[9, 8, 7, 255]) {
-            write_host(&mut output, &HostMessage::Pointer { source: 1, x: 0, y: 0 })?;
-            output.flush()?;
-            return_pointer = false;
-        }
         if popup_input && frame.starts_with(&[20, 21, 22, 255]) {
             for message in [
                 HostMessage::Pointer { source: 1, x: 0, y: 0 },
@@ -76,6 +76,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(dir.join("frame.tmp"), &rgba)?;
         fs::rename(dir.join("frame.tmp"), dir.join("frame.rgba"))?;
         fs::write(dir.join("frame-size"), format!("{} {}\n", s.width(), s.height()))?;
+        if frame.starts_with(&[9, 8, 7, 255]) {
+            if let Some(listener) = return_pointer.take() {
+                let (mut ready, _) = listener.accept()?;
+                let mut byte = [0];
+                ready.read_exact(&mut byte)?;
+                if byte != [1] { return Err("invalid pointer synchronization".into()); }
+                write_host(&mut output, &HostMessage::Pointer { source: 1, x: 0, y: 0 })?;
+                output.flush()?;
+            }
+        }
     }
     drop(output);
     let status = child.wait()?;

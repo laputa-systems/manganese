@@ -94,6 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    UnixStream::connect(runtime.join("return.sock"))?.write_all(&[1])?;
     let cursor_serial = loop {
         if let Event::PointerEnter { serial, .. } = window.next_event()? { break serial; }
     };
