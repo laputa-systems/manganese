@@ -311,6 +311,14 @@ Blink supplies the DOM, parser, style, layout, paint and Oilpan. V8 supplies Jav
 | `renderer-integration` (*asm*) | M6 exit | Retained Blink and V8 drive page requests, storage, input and graphics through their production bindings. The WPT subset, extension suite and CDP DOM and Runtime transcripts qualify the assembled renderer. |
 | `intl` | H07 | Verify observable Intl output against the frozen browser. |
 
+The pinned Chromium production graph builds V8's main engine as source sets.
+Its `//v8:v8` group has no standalone archive. The source defines
+`//v8:v8_monolith` for a separate configuration with `v8_monolithic=true`,
+`is_component_build=false` and `v8_use_external_startup_data=false`. Use an
+isolated build output to identify its actual inputs and test independent builds.
+Blink's existing core and modules archives also have external dependencies.
+Inventory those at the production renderer link before accepting either archive.
+
 ### M7 — engine rewrites out of scope
 
 Decision 18 retires the Blink and V8 rewrite work, including bridge deletion. M8 follows renderer integration in M6.
