@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         while !released || !frame {
             match window.next_event()? {
                 Event::Released { id: released_id } if released_id == 7 => released = true,
-                Event::Frame { .. } => frame = true,
+                Event::Frame { surface: Surface::Toplevel, id: 7, .. } => frame = true,
                 Event::Close => return Err("unexpected close".into()),
                 Event::Key { key: 30, pressed: true } => key = true,
                 Event::Key { key: 30, pressed: false } => key_up = true,
@@ -94,6 +94,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    UnixStream::connect(runtime.join("return.sock"))?.write_all(&[1])?;
     let cursor_serial = loop {
         if let Event::PointerEnter { serial, .. } = window.next_event()? { break serial; }
     };
@@ -129,7 +130,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !popup_released || !popup_frame || !popup_focused || !popup_press || !popup_release {
         match window.next_event()? {
             Event::Released { id: 9 } => popup_released = true,
-            Event::Frame { .. } => popup_frame = true,
+            Event::Frame { surface: Surface::Popup, id: 9, .. } => popup_frame = true,
             Event::PointerEnter { surface: Surface::Popup, .. } => popup_focused = true,
             Event::PointerButton { button: 0x111, pressed: true } if popup_focused => popup_press = true,
             Event::PointerButton { button: 0x111, pressed: false } if popup_focused => popup_release = true,
@@ -151,7 +152,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     loop {
         if let Event::PopupConfigure { x: 0, y: 0, width: 1, height: 1 } = window.next_event()? { break; }
     }
+    window.submit_popup(10, &popup, 1, 1)?;
     window.close_popup()?;
+    let mut finished = false;
+    let mut released = false;
+    while !finished || !released {
+        match window.next_event()? {
+            Event::Frame { surface: Surface::Popup, id: 10, .. } | Event::FrameCancelled { surface: Surface::Popup, id: 10 } => finished = true,
+            Event::Released { id: 10 } => released = true,
+            _ => {}
+        }
+    }
     Ok(())
 }
 
