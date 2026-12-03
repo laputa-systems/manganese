@@ -29,6 +29,7 @@ profile-cookies = { path = "../profile-cookies" }
 profile-downloads = { path = "../profile-downloads" }
 profile-history = { path = "../profile-history" }
 profile-local-storage = { path = "../profile-local-storage" }
+profile-sessions = { path = "../profile-sessions" }
 profile-preferences = { path = "../profile-preferences" }
 serde_json_lenient = "=0.2.4"
 serde = { version = "=1.0.229", features = ["derive"] }

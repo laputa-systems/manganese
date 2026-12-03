@@ -195,6 +195,7 @@ pub struct VerifiedSct {
 pub struct DelegateData {
     pub ct_compliance: CtCompliance,
     pub valid_scts: Vec<VerifiedSct>,
+    pub observed_scts: Vec<crate::ct::SignedCertificateTimestamp>,
 }
 
 impl ResultPath {
@@ -318,7 +319,7 @@ pub fn build(target: Rc<ParsedCertificate>, sources: &Sources<'_>, time: &Genera
             certs: Vec::new(),
             trust: Trust::UNSPECIFIED,
             errors: CertPathErrors::default(),
-            delegate: DelegateData { ct_compliance: CtCompliance::DetailsNotAvailable, valid_scts: Vec::new() },
+            delegate: DelegateData { ct_compliance: CtCompliance::DetailsNotAvailable, valid_scts: Vec::new(), observed_scts: Vec::new() },
         };
         match iter.next_path(sources, &mut path, &mut iterations, max_iterations) {
             Step::Exhausted => {

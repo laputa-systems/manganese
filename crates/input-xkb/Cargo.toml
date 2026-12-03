@@ -1,0 +1,9 @@
+[package]
+name = "input-xkb"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+ozone-wayland = { path = "../ozone-wayland" }
+kbvm = { git = "https://github.com/laputa-systems/kbvm", rev = "c21a0508a6505639ec0d46e6f21a60de2d83e2e4", default-features = false, features = ["compose"] }

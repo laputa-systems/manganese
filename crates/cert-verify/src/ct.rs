@@ -11,8 +11,49 @@ use crate::trust_data::CtLog;
 use crate::trust_data::CtLogType;
 
 const OID_EMBEDDED_SCT: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02];
-const OID_OCSP_SCT: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x05];
-const OID_BASIC_RESPONSE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
+
+/// The verifier's disposition for a signed certificate timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SctStatus { LogUnknown, InvalidSignature, Ok, InvalidTimestamp }
+
+/// A hash algorithm identified by a signed certificate timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SctHashAlgorithm { None = 0, Md5 = 1, Sha1 = 2, Sha224 = 3, Sha256 = 4, Sha384 = 5, Sha512 = 6 }
+
+impl SctHashAlgorithm {
+    /// Returns the algorithm represented by the TLS numeric identifier.
+    pub fn from_code(value: u8) -> Option<Self> {
+        match value { 0 => Some(Self::None), 1 => Some(Self::Md5), 2 => Some(Self::Sha1), 3 => Some(Self::Sha224),
+            4 => Some(Self::Sha256), 5 => Some(Self::Sha384), 6 => Some(Self::Sha512), _ => None }
+    }
+}
+
+/// A signature algorithm identified by a signed certificate timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SctSignatureAlgorithm { Anonymous = 0, Rsa = 1, Dsa = 2, Ecdsa = 3 }
+
+impl SctSignatureAlgorithm {
+    /// Returns the algorithm represented by the TLS numeric identifier.
+    pub fn from_code(value: u8) -> Option<Self> {
+        match value { 0 => Some(Self::Anonymous), 1 => Some(Self::Rsa), 2 => Some(Self::Dsa), 3 => Some(Self::Ecdsa), _ => None }
+    }
+}
+
+/// A parsed certificate timestamp and its verification result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedCertificateTimestamp {
+    pub log_id: [u8; 32],
+    pub timestamp_unix_micros: i64,
+    pub extensions: Vec<u8>,
+    pub hash_algorithm: SctHashAlgorithm,
+    pub signature_algorithm: SctSignatureAlgorithm,
+    pub signature: Vec<u8>,
+    pub origin: SctOrigin,
+    pub log_description: String,
+    pub status: SctStatus,
+}
 
 struct ParsedSct<'a> {
     log_id: [u8; 32],
@@ -37,18 +78,15 @@ fn parse_sct(data: &[u8]) -> Option<ParsedSct<'_>> {
     let (signature_algorithm, rest) = rest.split_first()?;
     let (length, rest) = rest.split_at_checked(2)?;
     let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
-    if length == 0 {
-        return None;
-    }
-    let (signature, rest) = rest.split_at_checked(length)?;
-    if !rest.is_empty() {
-        return None;
-    }
+    let (signature, _) = rest.split_at_checked(length)?;
+    if *hash_algorithm > 6 || *signature_algorithm > 3 { return None; }
     let mut log_id = [0u8; 32];
     log_id.copy_from_slice(id);
+    let timestamp_ms = u64::from_be_bytes([timestamp[0], timestamp[1], timestamp[2], timestamp[3], timestamp[4], timestamp[5], timestamp[6], timestamp[7]]);
+    if timestamp_ms > i64::MAX as u64 { return None; }
     Some(ParsedSct {
         log_id,
-        timestamp_ms: u64::from_be_bytes([timestamp[0], timestamp[1], timestamp[2], timestamp[3], timestamp[4], timestamp[5], timestamp[6], timestamp[7]]),
+        timestamp_ms,
         extensions,
         hash_algorithm: *hash_algorithm,
         signature_algorithm: *signature_algorithm,
@@ -78,68 +116,11 @@ fn parse_list(data: &[u8]) -> Option<Vec<Vec<u8>>> {
     Some(out)
 }
 
-pub(crate) fn has_signed_timestamps(leaf: &[u8], tls: &[u8], ocsp: &[u8]) -> bool {
-    !tls.is_empty() || embedded_list(leaf).is_some_and(|list| !list.is_empty())
-        || ocsp_list(ocsp).is_some_and(|list| !list.is_empty())
-}
-
 fn embedded_list(leaf_der: &[u8]) -> Option<Vec<Vec<u8>>> {
     let extensions = cert::parse_extensions(cert::parse_tbs(cert::parse_outer(leaf_der)?.tbs_tlv)?.extensions_tlv?)?;
     let value = extensions.get(OID_EMBEDDED_SCT)?;
     let inner = der::Parser::new(&value.value).read_tag(der::OCTET_STRING)?;
     parse_list(inner)
-}
-
-fn ocsp_list(ocsp: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut response = der::Parser::new(ocsp);
-    let mut body = response.read_sequence()?;
-    let response_bytes = body.read_raw_tlv()?;
-    if body.has_more() || response.has_more() {
-        return None;
-    }
-    let mut basic = der::Parser::new(response_bytes);
-    let mut sequence = basic.read_sequence()?;
-    let oid = sequence.read_tag(der::OBJECT)?;
-    if oid != OID_BASIC_RESPONSE {
-        return None;
-    }
-    let contents = sequence.read_tag(der::OCTET_STRING)?;
-    let mut basic_response = der::Parser::new(contents);
-    let mut responses = basic_response.read_sequence()?;
-    while responses.has_more() {
-        if let Some(list) = find_ocsp_scts(responses.read_raw_tlv()?) {
-            return Some(list);
-        }
-    }
-    None
-}
-
-fn find_ocsp_scts(single_response: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut parser = der::Parser::new(single_response);
-    let mut response = parser.read_sequence()?;
-    response.read_raw_tlv()?;
-    while response.has_more() {
-        let tag = response.read_raw_tlv()?;
-        if !tag.starts_with(&[0xa1]) {
-            continue;
-        }
-        let mut outer = der::Parser::new(tag);
-        let constructed = outer.read_constructed(der::context_constructed(1))?;
-        let mut extensions = constructed;
-        while extensions.has_more() {
-            let extension = extensions.read_raw_tlv()?;
-            let mut seq = der::Parser::new(extension);
-            let mut fields = seq.read_sequence()?;
-            let oid = fields.read_tag(der::OBJECT)?;
-            if oid != OID_OCSP_SCT {
-                continue;
-            }
-            let value = fields.read_tag(der::OCTET_STRING)?;
-            let inner = der::Parser::new(value).read_tag(der::OCTET_STRING)?;
-            return parse_list(inner);
-        }
-    }
-    None
 }
 
 fn algorithm(hash: u8, signature: u8) -> Option<SignatureAlgorithm> {
@@ -250,7 +231,8 @@ fn operator<'a>(log: &'a CtLog, timestamp_ms: u64) -> &'a [u8] {
     &log.operator
 }
 
-pub(crate) fn verify_scts(logs: &[CtLog], leaf_der: &[u8], issuer_der: Option<&[u8]>, tls: &[u8], ocsp: &[u8]) -> Vec<VerifiedSct> {
+pub(crate) fn verify_scts(logs: &[CtLog], leaf_der: &[u8], issuer_der: Option<&[u8]>, tls: &[u8], time: i64) -> (Vec<VerifiedSct>, Vec<SignedCertificateTimestamp>) {
+    if logs.is_empty() { return (Vec::new(), Vec::new()); }
     let precert = precert_tbs(leaf_der).and_then(|tbs| {
         let issuer = issuer_der?;
         let spki = cert::parse_tbs(cert::parse_outer(issuer)?.tbs_tlv)?.spki_tlv;
@@ -272,38 +254,44 @@ pub(crate) fn verify_scts(logs: &[CtLog], leaf_der: &[u8], issuer_der: Option<&[
         }
     }
     if let Some(entry) = &x509_entry {
-        if !ocsp.is_empty() {
-            for sct in ocsp_list(ocsp).unwrap_or_default() {
-                inputs.push((sct, SctOrigin::Ocsp, entry.clone()));
-            }
-        }
         if !tls.is_empty() {
             for sct in parse_list(tls).unwrap_or_default() {
                 inputs.push((sct, SctOrigin::Tls, entry.clone()));
             }
         }
     }
-    let mut out = Vec::new();
+    let mut valid = Vec::new();
+    let mut observed = Vec::new();
     for (bytes, origin, entry) in inputs {
         let Some(sct) = parse_sct(&bytes) else { continue };
-        let Some(index) = logs.iter().position(|log| log.id == sct.log_id) else { continue };
-        let log = &logs[index];
-        let Some(algorithm) = algorithm(sct.hash_algorithm, sct.signature_algorithm) else { continue };
-        if log.log_type == CtLogType::Static && !has_valid_leaf_index(sct.extensions) {
-            continue;
-        }
-        let mut signed = vec![0, 0];
-        signed.extend_from_slice(&sct.timestamp_ms.to_be_bytes());
-        signed.extend_from_slice(&entry);
-        signed.extend_from_slice(&(sct.extensions.len() as u16).to_be_bytes());
-        signed.extend_from_slice(sct.extensions);
-        let Some(key) = keys::parse_public_key(&log.key) else { continue };
-        if !keys::verify_signed_data(algorithm, &signed, BitString { bytes: sct.signature, unused_bits: 0 }, &key, &log.key) {
-            continue;
-        }
-        out.push(VerifiedSct { log_index: index, timestamp_ms: sct.timestamp_ms, origin });
+        let index = logs.iter().position(|log| log.id == sct.log_id);
+        let mut description = String::new();
+        let status = if let Some(index) = index {
+            let log = &logs[index];
+            description.clone_from(&log.description);
+            let mut signed = vec![0, 0];
+            signed.extend_from_slice(&sct.timestamp_ms.to_be_bytes());
+            signed.extend_from_slice(&entry);
+            signed.extend_from_slice(&(sct.extensions.len() as u16).to_be_bytes());
+            signed.extend_from_slice(sct.extensions);
+            let signature_valid = algorithm(sct.hash_algorithm, sct.signature_algorithm).and_then(|algorithm| {
+                let key = keys::parse_public_key(&log.key)?;
+                Some(keys::verify_signed_data(algorithm, &signed, BitString { bytes: sct.signature, unused_bits: 0 }, &key, &log.key))
+            }).unwrap_or(false) && (log.log_type != CtLogType::Static || has_valid_leaf_index(sct.extensions));
+            if !signature_valid { SctStatus::InvalidSignature }
+            else if i128::from(sct.timestamp_ms) > (i128::from(time) + 60) * 1000 { SctStatus::InvalidTimestamp }
+            else {
+                valid.push(VerifiedSct { log_index: index, timestamp_ms: sct.timestamp_ms, origin });
+                SctStatus::Ok
+            }
+        } else { SctStatus::LogUnknown };
+        let micros = (i128::from(sct.timestamp_ms) * 1000).min(i128::from(i64::MAX) - 11_644_473_600_000_000);
+        observed.push(SignedCertificateTimestamp { log_id: sct.log_id, timestamp_unix_micros: micros as i64,
+            extensions: sct.extensions.to_vec(), hash_algorithm: SctHashAlgorithm::from_code(sct.hash_algorithm).expect("parsed SCT hash algorithm"),
+            signature_algorithm: SctSignatureAlgorithm::from_code(sct.signature_algorithm).expect("parsed SCT signature algorithm"),
+            signature: sct.signature.to_vec(), origin, log_description: description, status });
     }
-    out
+    (valid, observed)
 }
 
 fn is_timely(time: i64, log_list_micros: i64) -> bool {
@@ -362,5 +350,63 @@ pub(crate) fn compliance(logs: &[CtLog], scts: &[VerifiedSct], time: i64, valid_
         CtCompliance::Complies
     } else {
         CtCompliance::NotEnoughScts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for item in items {
+            bytes.extend_from_slice(&(item.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(item);
+        }
+        let mut list = (bytes.len() as u16).to_be_bytes().to_vec();
+        list.extend(bytes);
+        list
+    }
+
+    fn timestamp(id: [u8; 32], signature: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0];
+        bytes.extend(id);
+        bytes.extend(1234u64.to_be_bytes());
+        bytes.extend(0u16.to_be_bytes());
+        bytes.extend([4, 3]);
+        bytes.extend((signature.len() as u16).to_be_bytes());
+        bytes.extend(signature);
+        bytes
+    }
+
+    #[test]
+    fn sct_dispositions_retain_unknown_and_bad_signatures() {
+        let logs = crate::load_trust_data().ct_logs;
+        let unknown = timestamp([0x5a; 32], b"x");
+        let invalid = timestamp(logs[0].id, b"bad");
+        let malformed = vec![1];
+        let (valid, observed) = verify_scts(&logs, b"leaf", None, &list(&[unknown, invalid, malformed]), 10);
+        assert!(valid.is_empty());
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].status, SctStatus::LogUnknown);
+        assert_eq!(observed[0].origin, SctOrigin::Tls);
+        assert!(observed[0].log_description.is_empty());
+        assert_eq!(observed[1].status, SctStatus::InvalidSignature);
+        assert_eq!(observed[1].log_description, logs[0].description);
+        assert_eq!(observed[1].signature, b"bad");
+    }
+
+    #[test]
+    fn valid_public_scts_become_invalid_when_future_dated() {
+        let pem = include_str!("../../../oracle/harness/cert-verify/fixtures/ct-public-chain.pem");
+        let certs: Vec<_> = pem.split("-----BEGIN CERTIFICATE-----").skip(1).map(|part| {
+            let encoded: String = part.split("-----END CERTIFICATE-----").next().unwrap().lines().collect();
+            crate::trust_data::base64(&encoded)
+        }).collect();
+        let logs = crate::load_trust_data().ct_logs;
+        let (_, observed) = verify_scts(&logs, &certs[0], Some(&certs[1]), &[], 1_795_000_000);
+        assert!(observed.iter().any(|sct| sct.status == SctStatus::Ok));
+        let (_, future) = verify_scts(&logs, &certs[0], Some(&certs[1]), &[], 0);
+        assert!(future.iter().any(|sct| sct.status == SctStatus::InvalidTimestamp));
     }
 }

@@ -4,6 +4,7 @@ use event_source::EventSource;
 use smol::channel::{Receiver, Sender};
 use url::Url;
 
+use crate::content_decoding::{self, Coding};
 use crate::resource_fetch::{CorsResourceError, HeadAction};
 
 /// Credentials included by the browser when opening an event stream.
@@ -80,7 +81,7 @@ impl EventSourceStream {
 }
 
 pub(crate) enum ResponseHead {
-    Open(Url),
+    Open { url: Url, codings: Vec<Coding> },
     Refused(EventSourceClose),
 }
 
@@ -101,7 +102,7 @@ impl ResponseStream {
             .is_some_and(|(_, field)| is_event_stream(field)) {
             (ResponseHead::Refused(EventSourceClose::ContentType), HeadAction::Finish)
         } else {
-            (ResponseHead::Open(url.clone()), HeadAction::Read)
+            (ResponseHead::Open { url: url.clone(), codings: content_decoding::codings(headers) }, HeadAction::Read)
         };
         if self.head.try_send(head).is_ok() { action } else { HeadAction::Reject }
     }
@@ -115,23 +116,52 @@ pub(crate) async fn consume(
     heads: Receiver<ResponseHead>, chunks: Receiver<Vec<u8>>, parser: &mut EventSource, events: &Sender<EventSourceEvent>, abort: Sender<()>,
 ) -> Option<ResponseHead> {
     let head = heads.recv().await.ok()?;
-    if let ResponseHead::Open(url) = &head {
+    if let ResponseHead::Open { url, codings } = &head {
         let origin = url.origin().ascii_serialization();
         if events.send(EventSourceEvent::Open).await.is_err() { return None; }
-        while let Ok(bytes) = chunks.recv().await {
-            for event in parser.push(&bytes) {
-                let Ok(event) = event else {
-                    let _ = abort.try_send(());
-                    return Some(ResponseHead::Refused(EventSourceClose::RecordTooLarge));
-                };
-                let event = EventSourceEvent::Message { origin: origin.clone(), event_type: event.event_type,
-                    data: event.data, last_event_id: event.last_event_id };
-                if events.send(event).await.is_err() { return None; }
-            }
+        let decoded = if codings.is_empty() {
+            deliver(&chunks, parser, events, &origin).await
+        } else {
+            let (send, receive) = smol::channel::bounded(1);
+            let decode = content_decoding::decode_stream(codings, chunks.clone(), send);
+            let deliver = async {
+                let result = deliver(&receive, parser, events, &origin).await;
+                if result.is_err() {
+                    receive.close();
+                    chunks.close();
+                }
+                result
+            };
+            let (finished, delivered) = smol::future::zip(decode, deliver).await;
+            if finished.is_err() { let _ = abort.try_send(()); }
+            delivered
+        };
+        if let Err(reason) = decoded {
+            let _ = abort.try_send(());
+            return match reason {
+                DeliveryFailure::Closed => None,
+                DeliveryFailure::RecordTooLarge => Some(ResponseHead::Refused(EventSourceClose::RecordTooLarge)),
+            };
         }
         parser.end_response();
     }
     Some(head)
+}
+
+enum DeliveryFailure { Closed, RecordTooLarge }
+
+async fn deliver(
+    chunks: &Receiver<Vec<u8>>, parser: &mut EventSource, events: &Sender<EventSourceEvent>, origin: &str,
+) -> Result<(), DeliveryFailure> {
+    while let Ok(bytes) = chunks.recv().await {
+        for event in parser.push(&bytes) {
+            let event = event.map_err(|_| DeliveryFailure::RecordTooLarge)?;
+            let event = EventSourceEvent::Message { origin: origin.to_owned(), event_type: event.event_type,
+                data: event.data, last_event_id: event.last_event_id };
+            if events.send(event).await.is_err() { return Err(DeliveryFailure::Closed); }
+        }
+    }
+    Ok(())
 }
 
 fn is_event_stream(value: &[u8]) -> bool {
@@ -149,4 +179,30 @@ fn is_event_stream(value: &[u8]) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_response_updates_reconnect_state() {
+        let row = include_str!("../../../oracle/harness/event-source/compressed-fixtures.tsv").lines().next().unwrap();
+        let bytes = row.split_ascii_whitespace().skip(1).flat_map(|hex| hex.as_bytes().chunks_exact(2).map(|pair|
+            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())).collect();
+        let (head, heads) = smol::channel::bounded(1);
+        let (body, chunks) = smol::channel::bounded(1);
+        let (events, received) = smol::channel::bounded(4);
+        let (abort, _aborted) = smol::channel::bounded(1);
+        head.try_send(ResponseHead::Open { url: Url::parse("https://example.test/events").unwrap(), codings: vec![Coding::Gzip] }).ok().unwrap();
+        body.try_send(bytes).unwrap();
+        body.close();
+        let mut parser = EventSource::default();
+        smol::block_on(consume(heads, chunks, &mut parser, &events, abort));
+        assert!(matches!(received.try_recv(), Ok(EventSourceEvent::Open)));
+        assert!(matches!(received.try_recv(), Ok(EventSourceEvent::Message { data, last_event_id, .. }) if data == "first" && last_event_id == "token"));
+        assert!(matches!(received.try_recv(), Ok(EventSourceEvent::Message { data, last_event_id, .. }) if data == "second" && last_event_id == "token"));
+        assert_eq!(parser.last_event_id(), "token");
+        assert_eq!(parser.retry_millis(), 0);
+    }
 }

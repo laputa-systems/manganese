@@ -19,8 +19,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         network_role::serve_with_inherited_trust_anchor(SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)))?;
         return Ok(());
     }
-    let adblock_seed = arguments.next().map(Into::into);
-    if arguments.next().is_some() { return Err("expected the trust anchor and optional adblock seed paths".into()); }
+    let mut adblock_seed = None;
+    let mut restore = false;
+    for argument in arguments {
+        if argument == "--restore-last-session" { restore = true; }
+        else if adblock_seed.is_none() { adblock_seed = Some(argument.into()); }
+        else { return Err("expected the trust anchor, optional adblock seed, and restore flag".into()); }
+    }
     let hsts_preloads = if let Some(path) = std::env::var_os("MANGANESE_HSTS_PRELOAD") {
         Some(HstsPreloads::from_hydrogen_snapshot(&std::fs::read(path)?)?)
     } else { None };
@@ -31,8 +36,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(schemes) => NetworkRole::spawn_with_http_auth(command, &der, &schemes)?,
         None => NetworkRole::spawn_with_trust_anchor(command, &der)?,
     };
-    let service = NavigationService::start_with_profile_and_network_role(SocketAddr::from((Ipv4Addr::LOCALHOST, 9221)),
-        NavigationProfile { directory: "/profile".into(), disk_cache_root: Some("/tmp/cache".into()), adblock_seed, hsts_preloads }, role)?;
+    let profile = NavigationProfile { directory: "/profile".into(), disk_cache_root: Some("/tmp/cache".into()), adblock_seed, hsts_preloads };
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9221));
+    let service = if restore { NavigationService::restore_with_profile_and_network_role(address, profile, role)? }
+        else { NavigationService::start_with_profile_and_network_role(address, profile, role)? };
     let trace = if std::env::var_os("MANGANESE_NETWORK_TRACE").is_some_and(|value| value == "1") {
         service.enable_network_diagnostics()
     } else { None };

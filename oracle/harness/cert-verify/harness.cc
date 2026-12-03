@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -22,8 +23,11 @@
 #include "components/certificate_transparency/chrome_ct_policy_enforcer.h"
 #include "components/certificate_transparency/chrome_require_ct_delegate.h"
 #include "components/certificate_transparency/ct_known_logs.h"
+#include "components/download/public/common/download_url_parameters.h"
+#include "components/download/public/common/download_utils.h"
 #include "components/version_info/version_info.h"
 #include "crypto/hash.h"
+#include "mojo/core/embedder/embedder.h"
 #include "net/base/features.h"
 #include "net/base/ip_address.h"
 #include "net/base/net_errors.h"
@@ -42,12 +46,20 @@
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
 #include "net/log/net_log_with_source.h"
+#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
+#include "services/network/public/mojom/cookie_access_observer.mojom.h"
+#include "services/network/public/mojom/trust_token_access_observer.mojom.h"
+#include "services/network/public/mojom/devtools_observer.mojom.h"
+#include "services/network/public/mojom/device_bound_sessions.mojom.h"
+#include "services/network/public/mojom/url_request.mojom.h"
+#include "services/network/public/mojom/signed_certificate_timestamp_and_status.mojom.h"
 #include "third_party/boringssl/src/include/openssl/pool.h"
 #include "third_party/boringssl/src/pki/parsed_certificate.h"
 
 namespace {
 
 base::Time g_now;
+bool g_sct_detail = false;
 
 base::Time FixedNow() {
   return g_now;
@@ -342,6 +354,18 @@ std::string Execute(std::string_view input) {
     output += " " + base::ToLowerASCII(base::HexEncode(crypto::hash::Sha256(net::x509_util::CryptoBufferAsSpan(buffer.get()))));
   }
   output += "\n";
+  if (g_sct_detail) {
+    for (const auto& entry : result.scts) {
+      const auto& sct = *entry.sct;
+      const auto hex = [](std::string_view bytes) { return base::ToLowerASCII(base::HexEncode(base::as_byte_span(bytes))); };
+      output += "sct " + hex(sct.log_id) + " " + base::NumberToString((sct.timestamp - base::Time::UnixEpoch()).InMicroseconds()) +
+          " " + hex(sct.extensions) + " " + base::NumberToString(sct.signature.hash_algorithm) + " " +
+          base::NumberToString(sct.signature.signature_algorithm) + " " + hex(sct.signature.signature_data) + " " +
+          base::NumberToString(sct.origin) + " " + hex(sct.log_description) + " " + base::NumberToString(entry.status) + "\n";
+      const auto wire = network::mojom::SignedCertificateTimestampAndStatus::Serialize(&entry);
+      output += "sct-wire " + base::ToLowerASCII(base::HexEncode(wire)) + "\n";
+    }
+  }
   return output;
 }
 
@@ -401,7 +425,7 @@ std::string DumpTrustData() {
     auto found = disqualified.find(id);
     out += "ct-log " + base::ToLowerASCII(base::HexEncode(base::as_byte_span(id))) + " " + base::Base64Encode(key) + " " + type +
            " " + base::Base64Encode(log.current_operator) + " " + (previous.empty() ? "-" : previous) + " " +
-           (found == disqualified.end() ? std::string("-") : base::NumberToString(found->second)) + "\n";
+           (found == disqualified.end() ? std::string("-") : base::NumberToString(found->second)) + " " + base::Base64Encode(log.log_name) + "\n";
   }
   for (const auto& ev : net::GetEvRootCaMetadata()) {
     for (const auto& oid : ev.policy_oids) {
@@ -425,10 +449,28 @@ int main(int argc, char** argv) {
   base::CommandLine::Init(argc, argv);
   base::FeatureList::InitInstance("", "");
   base::ScopedMemoryConsumerRegistry<base::DummyMemoryConsumerRegistry> memory_consumers;
+  if (argc == 2 && std::string_view(argv[1]) == "--dump-resume-request") {
+    mojo::core::Init();
+    download::DownloadUrlParameters params(GURL("https://verified.https.test/attachment"), TRAFFIC_ANNOTATION_FOR_TESTS);
+    params.set_offset(131072);
+    params.set_etag("\"download-restart\"");
+    params.add_request_header("Accept-Encoding", "identity");
+    params.set_referrer_policy(net::ReferrerPolicy::NEVER_CLEAR);
+    auto request = download::CreateResourceRequest(&params);
+    auto message = network::mojom::URLRequest::SerializeAsMessage(request.get());
+    std::cout.write(reinterpret_cast<const char*>(message.payload()), message.payload_num_bytes()).flush();
+    mojo::core::ShutDown();
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--dump-trust-data") {
     std::cout << DumpTrustData();
     return 0;
   }
+  g_sct_detail = std::getenv("MANGANESE_SCT_DETAIL") != nullptr;
+  if (g_sct_detail) mojo::core::Init();
+  struct MojoLifetime {
+    ~MojoLifetime() { if (g_sct_detail) mojo::core::ShutDown(); }
+  } mojo_lifetime;
   char magic[4];
   if (!ReadExact(magic, 4) || std::string(magic, 4) != "MGB1") return 1;
   std::cout.write("MGB1", 4).flush();

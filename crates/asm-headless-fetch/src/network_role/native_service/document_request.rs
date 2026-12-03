@@ -4,6 +4,7 @@ use http1::request::RequestInfo;
 use http1::request_url::RequestUrl;
 
 use super::context::NetworkContextHeaders;
+use super::document_start::DocumentKind;
 use super::{Objects, message, protocol, wide, word};
 
 pub(in crate::network_role) const CREATE_LOADER_AND_START: u32 = 0x042bc559;
@@ -54,7 +55,7 @@ pub(super) fn header_table(objects: &mut Objects<'_>, field: usize) -> io::Resul
     Ok(fields)
 }
 
-/// Reconstructs the HTTP fields of a browser-initiated top-level document GET from a native
+/// Reconstructs HTTP fields for a top-level document or download resume GET from a native
 /// CreateLoaderAndStart Mojo payload. The caller owns authorization, isolation and endpoint
 /// binding. This projection does not validate the request for dispatch.
 ///
@@ -65,6 +66,7 @@ pub fn document_get_http_fields(payload: &[u8], context: &NetworkContextHeaders)
 }
 
 pub(super) struct DocumentRequestFields {
+    pub kind: DocumentKind,
     pub target: String,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub activation: crate::UserActivation,
@@ -72,10 +74,24 @@ pub(super) struct DocumentRequestFields {
     pub cache_load: http1::request::CacheLoad,
 }
 
+pub(super) fn download_request_info(url: RequestUrl, user_agent: &[u8], language: &[u8], mut headers: Vec<(Vec<u8>, Vec<u8>)>) -> RequestInfo {
+    if url.is_cryptographic() || url.is_localhost() {
+        for (name, value) in [(b"Sec-Fetch-Site".as_slice(), b"none".as_slice()), (b"Sec-Fetch-Mode", b"navigate"), (b"Sec-Fetch-Dest", b"empty")] {
+            headers.push((name.to_vec(), value.to_vec()));
+        }
+    }
+    RequestInfo { url, method: b"GET".to_vec(), cache_load: http1::request::CacheLoad::Normal,
+        upload: http1::request::UploadBody::None, caller_headers: headers, referrer: None,
+        user_agent: user_agent.to_vec(), accept_language: language.to_vec(), cookie_line: Vec::new() }
+}
+
 impl DocumentRequestFields {
     pub fn into_request_info(self, context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
-        let mut info = crate::navigation_info_from_headers(RequestUrl::parse(&self.target).map_err(|_| invalid())?,
-            context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.activation, self.headers);
+        let url = RequestUrl::parse(&self.target).map_err(|_| invalid())?;
+        let mut info = match self.kind {
+            DocumentKind::Navigation => crate::navigation_info_from_headers(url, context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.activation, self.headers),
+            DocumentKind::DownloadResume => download_request_info(url, context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.headers),
+        };
         info.referrer = self.referrer;
         info.cache_load = self.cache_load;
         Ok(info)
@@ -87,9 +103,10 @@ impl DocumentRequestFields {
             return Err(invalid());
         }
         let request = 104;
+        let kind = if word(payload, request + 88) == 0x10 { DocumentKind::DownloadResume } else { DocumentKind::Navigation };
         if wide(payload, request + 40) != 0 || wide(payload, request + 56) != 0 || wide(payload, request + 136) != 0
-            || word(payload, request + 88) & !0x8103 != 0 || word(payload, request + 92) != 0
-            || word(payload, request + 104) != 4 || word(payload, request + 116) != 3 || payload[request + 33] & 2 == 0 {
+            || word(payload, request + 92) != 0 || word(payload, request + 104) != 4
+            || (kind == DocumentKind::Navigation && (word(payload, request + 88) & !0x8103 != 0 || word(payload, request + 116) != 3 || payload[request + 33] & 2 == 0)) {
             return Err(protocol("unsupported document GET fields"));
         }
         let mut method = Objects { bytes: payload, next: request + 304 };
@@ -112,6 +129,11 @@ impl DocumentRequestFields {
         }
         let referrer = (!referrer.is_empty()).then_some(referrer);
         let headers = objects.headers(request + 72)?;
+        if kind == DocumentKind::DownloadResume && (headers.iter().any(|(name, _)| name.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-fetch-")))
+            || !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"Range"))
+            || !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"If-Range"))) {
+            return Err(protocol("unsupported download resume headers"));
+        }
         if !objects.headers(request + 80)?.is_empty() { return Err(protocol("unsupported CORS-exempt request headers")); }
         let trusted = request + 208;
         let mut activation = crate::UserActivation::Inactive;
@@ -120,7 +142,7 @@ impl DocumentRequestFields {
             let params = objects.structure(trusted, 104)?;
             if payload[params + 16] & 2 != 0 { activation = crate::UserActivation::Active; }
         }
-        Ok(Self { target: url, headers, activation, referrer, cache_load })
+        Ok(Self { kind, target: url, headers, activation, referrer, cache_load })
     }
 }
 

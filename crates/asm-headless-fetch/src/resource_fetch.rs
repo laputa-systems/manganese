@@ -316,7 +316,6 @@ impl ResourceTransport<'_> {
         let mut actual = request_info(&request.method, headers, upload);
         if let Some(stream) = stream {
             actual.cache_load = CacheLoad::BypassCache;
-            actual.caller_headers.push((b"Accept-Encoding".to_vec(), b"identity".to_vec()));
             if !stream.last_event_id.is_empty() {
                 actual.caller_headers.push((b"Last-Event-ID".to_vec(), stream.last_event_id.as_bytes().to_vec()));
             }

@@ -24,12 +24,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut size = None;
     let mut output_geometry = false;
     let mut output_mode = false;
+    let version_two = window.globals().iter().any(|global| global.interface == "wl_output" && global.version >= 2);
     let mut output_scale = false;
     let mut output_done = false;
-    while size.is_none() || !output_geometry || !output_mode || !output_scale || !output_done {
+    while size.is_none() || !output_geometry || !output_mode || (version_two && !(output_scale && output_done)) {
         match window.next_event()? {
             Event::Configure { width, height } => size = Some((width, height)),
-            Event::OutputGeometry { x: 0, y: 0, physical_width: 0, physical_height: 0, ref make, ref model, .. } if make == "tinyland" && model == "virtio-gpu" => output_geometry = true,
+            Event::OutputGeometry { x: 0, y: 0, physical_width: 0, physical_height: 0, subpixel: 0, transform: 0, ref make, ref model, .. } if make == "tinyland" && model == "virtio-gpu" => output_geometry = true,
             Event::OutputMode { width: 2, height: 1, refresh_millihz: 60000, current: true, preferred: true, .. } => output_mode = true,
             Event::OutputScale { scale: 1, .. } => output_scale = true,
             Event::OutputDone { .. } => output_done = true,

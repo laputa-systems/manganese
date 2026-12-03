@@ -70,6 +70,23 @@ def verify_trace(path: Path, browser: int, worker: int) -> None:
         raise ValueError('the trace has no complete request shared by both processes')
 
 
+def verify_native_delivery(path: Path, expected: list[tuple[str, ...]]) -> None:
+    requests: dict[int, list[str]] = {}
+    for event in json.loads(path.read_bytes()):
+        request = event['args']['request']
+        name = event['name']
+        if name == 'browser.request_submitted':
+            if request in requests:
+                raise ValueError(f'duplicate request submission {request}')
+            requests[request] = []
+        elif name in ('network.factory_started', 'browser.native_response_head',
+                      'browser.native_redirect', 'browser.native_body_read'):
+            requests[request].append(name)
+    received = [tuple(events) for events in requests.values()]
+    if received != expected:
+        raise ValueError(f'native document delivery: expected {expected}, received {received}')
+
+
 def document(raw, case):
     import fixture
     from network import navigation, normalize
@@ -110,6 +127,8 @@ def document(raw, case):
 def response_body_cases():
     import gzip
     import fixture
+    from cases import embedded_sct_list, pem_blocks
+    from pki import octets
 
     cases, policy, trust, moment = fixture.sample()
     template = cases.pop()
@@ -121,11 +140,17 @@ def response_body_cases():
         ('plain', 'text/plain; charset=windows-1252', b'caf\xe9 \x80'),
         ('image', 'image/png', b'\x89PNG\r\n\x1a\n'),
         ('empty', 'text/plain', b''),
+        ('embedded-sct', 'text/plain', b'document with certificate timestamps'),
     ]
     for name, mime, payload in payloads:
         host = f'{name}.body.test'
+        extensions = []
+        if name == 'embedded-sct':
+            public_chain = fixture.ROOT / 'oracle/harness/cert-verify/fixtures/ct-public-chain.pem'
+            timestamps, _, _ = embedded_sct_list(pem_blocks(public_chain)[0])
+            extensions.append(fixture.extension('1.3.6.1.4.1.11129.2.4.2', octets(timestamps)))
         leaf = fixture.issue(host, template['key'], intermediate, names=[('dns', host)],
-                             nb=moment - fixture.DAY, na=moment + fixture.DAY)
+                             nb=moment - fixture.DAY, na=moment + fixture.DAY, extensions=extensions)
         head = f'HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n'.encode()
         if name == 'gzip':
             head += b'Content-Encoding: gzip\r\n'
@@ -209,11 +234,20 @@ def main() -> None:
     if bodies:
         for case in cases:
             name = case['name']
-            want = reference['observed'][name]['body']
-            got = raw['observed'][name]['body']
+            want = reference['observed'][name].get('body')
+            if want is None:
+                raise ValueError(f"{name}: reference returned {reference['observed'][name].get('error')} without a body")
+            got = raw['observed'][name].get('body')
+            if got is None:
+                raise ValueError(f"{name}: candidate returned {raw['observed'][name].get('error')} without a body")
             if got != want:
                 raise ValueError(f'{name}: expected {want}, received {got}')
             print(f'{name}: matching response body and base64 flag')
+        if trace_args:
+            response = ('network.factory_started', 'browser.native_response_head')
+            expected = [response + ('browser.native_body_read',) if reference['observed'][case['name']]['body']['body']
+                        else response for case in cases]
+            verify_native_delivery(trace_dir / 'events.json', expected)
         return
     if cookies:
         host = cases[0]['host']
@@ -228,14 +262,10 @@ def main() -> None:
                     or not any(headers.get('X-Document') == 'visible' for headers in fields)):
                 raise ValueError(f'{name}: unexpected document cookie visibility in Network events')
         if trace_args:
-            events = json.loads((trace_dir / 'events.json').read_text())
-            def request_ids(name: str) -> list[int]:
-                return sorted(event['args']['request'] for event in events if event['name'] == name)
-            submitted = request_ids('browser.request_submitted')
-            admitted = request_ids('network.factory_started')
-            if len(admitted) != len(expected) or len(set(submitted)) != len(expected) or submitted != admitted:
-                raise ValueError(f'expected one native factory start per cookie request: submitted={submitted}, admitted={admitted}')
-            print(f'The native factory admitted all {len(admitted)} ordinary cookie requests.')
+            redirect = ('network.factory_started', 'browser.native_redirect')
+            body = ('network.factory_started', 'browser.native_response_head', 'browser.native_body_read')
+            verify_native_delivery(trace_dir / 'events.json', [redirect, redirect, body, redirect, body])
+            print('The browser consumed three native redirect callbacks and two native document bodies.')
         print('Both peers received the scoped and HttpOnly cookies on matching requests and no cookies at the separate origin.')
         return
     differences = []

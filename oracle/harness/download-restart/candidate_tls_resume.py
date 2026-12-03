@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import shutil
 import socketserver
@@ -63,8 +64,11 @@ def run(binary: str, mode: str, source: Path, root: Path, *, trusted: bool) -> N
         command = [binary, f'--download-profile-{mode}', relay, profile, downloads, '--manual-resume']
         if trusted:
             command.extend(['--trust-root', source / 'tls/root.der'])
+        environment = os.environ.copy()
+        if mode == 'process' and trusted:
+            environment['MANGANESE_RESUME_TRACE'] = str(root / 'resume-trace.json')
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              start_new_session=True, text=True) as process:
+                              start_new_session=True, text=True, env=environment) as process:
             try:
                 client = peer.Cdp.connect_when_ready(checkpoint.witness_line(process))
                 try:
@@ -91,6 +95,13 @@ def run(binary: str, mode: str, source: Path, root: Path, *, trusted: bool) -> N
                 if process.poll() is None:
                     checkpoint.kill(process)
     observed = requests(binary, fixture)
+    if mode == 'process' and trusted:
+        trace = json.loads((root / 'resume-trace.json').read_text())
+        submitted = [event['request'] for event in trace['events'] if event['name'] == 'browser.request_submitted']
+        started = [event['request'] for event in trace['events'] if event['name'] == 'network.factory_started']
+        if trace['dropped'] or len(submitted) != 1 or started != submitted:
+            raise ValueError(f'unexpected Resume trace: {trace}')
+        print(json.dumps({'resume_requests': submitted, 'native_factory_requests': started}), flush=True)
     rows = history(profile)['downloads']
     if not trusted:
         if observed or rows or list(downloads.iterdir()) != [partial] or partial.read_bytes() != peer.BODY[:peer.PREFIX]:
@@ -99,7 +110,8 @@ def run(binary: str, mode: str, source: Path, root: Path, *, trusted: bool) -> N
     connections = [json.loads(line) for line in (fixture / 'connections.jsonl').read_text().splitlines()]
     if connections != [{'host': tls.HOST, 'port': 443, 'alpn': protocol}]:
         raise ValueError(f'expected one negotiated {protocol} connection: {connections}')
-    headers = {'range': f'bytes={peer.PREFIX}-', 'if-range': '"download-restart"', 'accept-encoding': 'identity'}
+    headers = {'range': f'bytes={peer.PREFIX}-', 'if-range': '"download-restart"', 'accept-encoding': 'identity',
+               'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'empty'}
     if len(observed) != 1 or observed[0]['method'] != 'GET' or observed[0]['path'] != '/attachment' or any(
         observed[0]['headers'].get(name) != value for name, value in headers.items()
     ):

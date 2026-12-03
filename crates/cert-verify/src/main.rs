@@ -154,7 +154,7 @@ fn compliance_name(compliance: CtCompliance) -> &'static str {
     }
 }
 
-fn render(outcome: &Outcome) -> String {
+fn render(outcome: &Outcome, sct_detail: bool) -> String {
     let mut out = format!("error {} {}\n", outcome.error, error_name(outcome.error));
     if outcome.error == cert_verify::ERR_SSL_SERVER_CERT_BAD_FORMAT {
         return out;
@@ -172,17 +172,28 @@ fn render(outcome: &Outcome) -> String {
         }
     }
     out += "\n";
+    if sct_detail {
+        let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        for sct in &outcome.signed_certificate_timestamps {
+            let origin = match sct.origin { cert_verify::SctOrigin::Embedded => 0, cert_verify::SctOrigin::Tls => 1, cert_verify::SctOrigin::Ocsp => 2 };
+            let status = match sct.status { cert_verify::SctStatus::LogUnknown => 1, cert_verify::SctStatus::InvalidSignature => 4,
+                cert_verify::SctStatus::Ok => 3, cert_verify::SctStatus::InvalidTimestamp => 5 };
+            out += &format!("sct {} {} {} {} {} {} {} {} {}\n", hex(&sct.log_id), sct.timestamp_unix_micros, hex(&sct.extensions),
+                sct.hash_algorithm as u8, sct.signature_algorithm as u8, hex(&sct.signature), origin, hex(sct.log_description.as_bytes()), status);
+        }
+    }
     out
 }
 
-fn execute(verifier: &Verifier, input: &[u8]) -> String {
+fn execute(verifier: &Verifier, input: &[u8], sct_detail: bool) -> String {
     match parse_request(input) {
         Err(reason) => format!("invalid {reason}\n"),
-        Ok(request) => render(&verifier.verify(request.time, &request.hostname, &request.chain, &request.trust, &request.scts, &request.ocsp)),
+        Ok(request) => render(&verifier.verify(request.time, &request.hostname, &request.chain, &request.trust, &request.scts, &request.ocsp), sct_detail),
     }
 }
 
 fn main() {
+    let sct_detail = std::env::var_os("MANGANESE_SCT_DETAIL").is_some();
     let verifier = Verifier::new(cert_verify::load_trust_data());
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -199,7 +210,7 @@ fn main() {
         }
         let mut request = vec![0u8; u32::from_be_bytes(header) as usize];
         stdin.read_exact(&mut request).expect("the peer sends the announced request bytes");
-        let response = execute(&verifier, &request);
+        let response = execute(&verifier, &request, sct_detail);
         let length = u32::try_from(response.len()).expect("responses fit the frame length");
         stdout.write_all(&length.to_be_bytes()).and_then(|()| stdout.write_all(response.as_bytes())).and_then(|()| stdout.flush()).expect("stdout accepts the response");
     }

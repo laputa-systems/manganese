@@ -56,6 +56,10 @@ fn main() -> io::Result<()> {
                     command.arg("--bootstrap-anchor");
                     return NetworkRole::spawn_with_trust_anchor(command, anchor);
                 }
+                if std::env::var_os("MANGANESE_RESUME_NATIVE_FACTORY").is_some() {
+                    command.arg("--bootstrap-anchor");
+                    return NetworkRole::spawn_with_trust_anchor(command, include_bytes!("../../data/root.der"));
+                }
                 NetworkRole::spawn(command)
             };
             let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
@@ -72,6 +76,8 @@ fn main() -> io::Result<()> {
             }?;
             println!("http://{}", service.endpoint().local_addr());
             io::stdout().flush()?;
+            let trace_path = std::env::var_os("MANGANESE_RESUME_TRACE");
+            let trace = trace_path.as_ref().and_then(|_| service.enable_network_diagnostics());
             if manual_resume {
                 let mut guid = String::new();
                 io::stdin().read_line(&mut guid)?;
@@ -80,6 +86,17 @@ fn main() -> io::Result<()> {
                     Err(error) => println!("resume rejected: {error}"),
                 }
                 io::stdout().flush()?;
+            }
+            if let (Some(path), Some(trace)) = (trace_path, trace) {
+                let batch = trace.take();
+                let events: Vec<_> = batch.records.into_iter().map(|record| {
+                    let request = record.fields.into_iter().find_map(|field| match (field.name.as_str(), field.value) {
+                        ("request", diagnostics::OwnedValue::Unsigned(id)) => Some(id),
+                        _ => None,
+                    });
+                    serde_json_lenient::json!({"name": record.name, "request": request})
+                }).collect();
+                std::fs::write(path, serde_json_lenient::to_vec(&serde_json_lenient::json!({"dropped": batch.dropped, "events": events}))?)?;
             }
             service.wait_for_shutdown()
         }
@@ -177,7 +194,7 @@ fn inspect_h2_request(frame: &str) -> io::Result<()> {
         let mut server = h2::server::handshake(transport).await.map_err(io::Error::other)?;
         let (request, _reply) = server.accept().await.ok_or(io::ErrorKind::UnexpectedEof)?.map_err(io::Error::other)?;
         let mut headers = serde_json_lenient::Map::new();
-        for name in ["range", "if-range", "accept-encoding"] {
+        for name in ["range", "if-range", "accept-encoding", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"] {
             if let Some(value) = request.headers().get(name) {
                 headers.insert(name.to_owned(), serde_json_lenient::Value::String(value.to_str().map_err(io::Error::other)?.to_owned()));
             }

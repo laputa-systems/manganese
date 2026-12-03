@@ -165,7 +165,8 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         partial.symlink_to(outside)
     peer.FILES, peer.HOLD_PREFIX = files, False
     peer.VALIDATOR = 'weak' if case in ('weak', 'validator-mismatch') else 'strong'
-    peer.RESTART_LOCATION = b'/asset' if case in ('redirect-range', 'redirect-full') else None
+    peer.RESTART_LOCATION = (b'http://other.test/asset' if case == 'redirect-cross' else
+                             b'/asset' if case in ('redirect-range', 'redirect-full') else None)
     retry_guid = None
     with ExitStack() as cleanup:
         server = cleanup.enter_context(socketserver.ThreadingTCPServer(('127.0.0.1', 0), peer.Peer))
@@ -176,8 +177,12 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         cleanup.callback(server.shutdown)
         relay = f'127.0.0.1:{server.server_address[1]}'
         command = [binary, f'--download-profile-{mode}', relay, profile, downloads, '--manual-resume']
+        environment = os.environ.copy()
+        if mode == 'process' and case in ('redirect-range', 'redirect-full', 'redirect-cross'):
+            environment['MANGANESE_RESUME_TRACE'] = str(root / 'resume-trace.json')
+            environment['MANGANESE_RESUME_NATIVE_FACTORY'] = '1'
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              start_new_session=True, text=True) as process:
+                              start_new_session=True, text=True, env=environment) as process:
             try:
                 client = peer.Cdp.connect_when_ready(witness_line(process))
                 try:
@@ -195,6 +200,9 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
                     elif case in ('validator-mismatch', 'redirect-range'):
                         if result != 'resume rejected: the resumed transfer did not publish a complete file':
                             raise ValueError(f'the browser accepted the mismatched entity: {result}')
+                    elif case == 'redirect-cross':
+                        if result != 'resume rejected: document redirect failed with net::ERR_UNSAFE_REDIRECT':
+                            raise ValueError(f'the browser accepted the cross-origin redirect: {result}')
                     elif result != 'resumed':
                         raise ValueError(f'browser did not complete {case} Resume: {result}')
                     client.send('Browser.getVersion')
@@ -210,6 +218,13 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
                     kill(process)
     log = files / 'requests.jsonl'
     requests = [json.loads(line).lower() for line in log.read_text().splitlines()] if log.exists() else []
+    if mode == 'process' and case in ('redirect-range', 'redirect-full', 'redirect-cross'):
+        trace = json.loads((root / 'resume-trace.json').read_text())
+        submitted = [event['request'] for event in trace['events'] if event['name'] == 'browser.request_submitted']
+        started = [event['request'] for event in trace['events'] if event['name'] == 'network.factory_started']
+        expected_starts = submitted if case == 'redirect-range' else []
+        if trace['dropped'] or len(submitted) != len(requests) or started != expected_starts:
+            raise ValueError(f'unexpected redirect Resume trace: {trace}')
     rows = history(profile)['downloads']
     if case == 'clean':
         assert canceled is not None and retry_guid is not None
@@ -219,17 +234,20 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         if requests or rows or outside.read_bytes() != peer.BODY[:peer.PREFIX] or not partial.is_symlink():
             raise ValueError('rejecting the symlink changed the file or issued a request')
         return
-    ranges = [] if case in ('early', 'weak', 'redirect-full') else ['range']
+    ranges = [] if case in ('early', 'weak', 'redirect-full', 'redirect-cross') else ['range']
     if case in ('early', 'weak', 'short'):
         ranges.append('full')
     if case == 'redirect-full':
         if len(requests) != 2 or not requests[0].startswith('get /attachment ') or not requests[1].startswith('get /asset '):
             raise ValueError(f'full Resume did not follow the saved URL redirect: {requests}')
         ranges.extend(['full', 'full'])
+    if case == 'redirect-cross':
+        ranges.append('full')
     if len(requests) != len(ranges):
         raise ValueError(f'unexpected request sequence after Resume: {requests}')
     for request, kind in zip(requests, ranges, strict=True):
         if ('\r\naccept-encoding: identity\r\n' not in request
+            or '\r\nauthorization:' in request or '\r\nproxy-authorization:' in request
             or ('\r\nrange:' in request) != (kind == 'range')
             or ('\r\nif-range:' in request) != (kind == 'range')):
             raise ValueError(f'incorrect Resume headers: {request}')
@@ -239,6 +257,10 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
     if case in ('validator-mismatch', 'redirect-range'):
         if rows or list(downloads.iterdir()) != [partial] or partial.read_bytes() != expected[:peer.PREFIX]:
             raise ValueError('a rejected range response changed the saved transfer')
+        return
+    if case == 'redirect-cross':
+        if rows or list(downloads.iterdir()) != [partial] or partial.read_bytes() != peer.BODY[:peer.PREFIX]:
+            raise ValueError('a cross-origin redirect changed the saved transfer')
         return
     published = downloads / 'restart.bin'
     if list(downloads.iterdir()) != [published] or published.read_bytes() != expected:
@@ -325,6 +347,7 @@ def main() -> None:
         resume(binary, mode, root / 'abrupt', root / f'resume-{case}', abrupt, case)
     resume(binary, mode, root / 'early', root / 'resume-early', early, 'early')
     resume(binary, mode, root / 'early', root / 'resume-redirect-full', early, 'redirect-full')
+    resume(binary, mode, root / 'early', root / 'resume-redirect-cross', early, 'redirect-cross')
     resume(binary, mode, root / 'weak', root / 'resume-weak', weak, 'weak')
     print(clean)
     print(abrupt)

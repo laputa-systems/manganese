@@ -76,7 +76,8 @@ pub(super) fn check_cancellation_and_reuse(listener: TcpListener, start: impl Fn
         (worker_pid, "network.request_cancelled"), (browser_pid, "browser.request_ended")]);
     assert_request_trace(&batch.records, 2, &[(browser_pid, "browser.request_submitted"),
         (worker_pid, "network.factory_started"), (worker_pid, "network.request_started"), (worker_pid, "network.response_head"),
-        (browser_pid, "browser.response_head"), (worker_pid, "network.request_finished"),
+        (browser_pid, "browser.native_response_head"), (browser_pid, "browser.response_head"),
+        (browser_pid, "browser.native_body_read"), (worker_pid, "network.request_finished"),
         (browser_pid, "browser.request_ended")]);
 }
 

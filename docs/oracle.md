@@ -145,6 +145,32 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+## Wayland client and seat
+
+Run the client against the pinned Tinyland compositor and the input fixture on the campaign host.
+
+```sh
+remote_host=$(PYTHONPATH=oracle/launch python3 -B -c 'import launch; print(launch.ensure_compositor())')
+crates/ozone-wayland/test-peer.sh "$(dirname "$remote_host")/tinyland" "$remote_host" /usr/share/X11/xkb
+```
+
+The peer checks the pixels of two successive buffers and their release and frame events.
+The remote host sends pointer and keyboard input through Tinyland. The client observes
+the XKB keymap, focus, modifiers, repeat settings, key and button transitions, pointer
+motion and scroll. The observer checks cursor pixels and hotspot, then waits for the
+cursor to disappear. The peer also opens and dismisses an xdg popup, remaps it and
+checks keyboard focus after a second toplevel closes. To exercise clipboard reads,
+the remote host replaces a UTF-8 text selection. The client reads both selections
+through pipes, rejects a read-only destination and rejects the superseded offer.
+For a client-owned selection, a second client requests text and checks the bytes
+written by the owner. Clearing the selection delivers cancellation to the owner.
+The pointer fixture also checks the source and discrete steps of a wheel event.
+
+Use the same peer binaries with `crates/input-xkb/test-peer.sh` to test the
+keyboard consumer. Tinyland supplies its keymap, the A key press and release,
+and the repeat settings. The fixture then applies Shift and Caps Lock modifier
+states to the observed press and checks the uppercase keysym and text.
+
 ## Service-assembly witness: `headless-fetch`
 
 `make assembly A=headless-fetch` runs `crates/asm-headless-fetch`'s tests against the accepted
@@ -396,6 +422,14 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery an_encoded_h2_document_keeps_its_verified_chain_after_restart
 ```
 
+Run `python3 -B oracle/harness/http-cache-tls/appliance_lifetime.py "$BROWSER_ROOT" "$DOCUMENT_SERVICE"`
+to check the appliance mount lifetime. The writer and reader run inside the appliance
+container. Each of the four Hydrogen/Manganese pairings returned the exact HTTPS
+document with one origin request across two browser launches. Replacing the
+container retained the profile, mounted a fresh `/tmp` and produced a second
+origin request. The witness checks that `/tmp/cache` is populated and resides
+on a different device from the profile. This case uses HTTP/1.1.
+
 The frozen sparse-range witness starts with a 206, reopens the range on disk, and
 fetches a disjoint range. An overlapping request fetches only its missing interval
 with `If-Range`. A full GET validates the contiguous cached prefix with `If-None-Match`
@@ -597,6 +631,17 @@ before any HTTP request and leaves the partial intact. The native and candidate
 witnesses use the same controlled peer and its private CA.
 [Trusted restart witness](../oracle/harness/download-restart/tls_appliance_restart_linux.py)
 
+At `05cc5e2`, each trusted process run correlated the one submitted Resume
+with its native factory start. To compare the request separately, build
+`make cert-verify-harness`, save the binary output of
+`.work/tmp/cert-verify/oracle --dump-resume-request`, and point
+`MANGANESE_RESUME_REQUEST_REFERENCE` at that file when running the
+`download_resume_factory_preserves_range_and_fetch_metadata` library test.
+The candidate matched all 1,336 bytes of the pinned Chromium serializer's
+ResourceRequest. The browser witness explicitly submits the saved GUID.
+Driving this operation by clicking Resume in the candidate requires
+the downloads UI.
+
 The same fixture compares 21 declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,
 extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
@@ -765,9 +810,10 @@ cancellation reset.
 Run `MANGANESE_FROZEN_CHROME=/path/to/verified/chrome python3 -B
 oracle/harness/event-source/witness.py` for the frozen browser parser and retry
 comparison. It checks the GET headers, events delivered before EOF, the
-reconnect IDs, and invalid, reset and maximum retry values. The assembly
-currently requests identity content coding. Compressed streams and the renderer
-binding remain open.
+reconnect IDs, and invalid, reset and maximum retry values. The compressed
+fixture checks gzip, deflate, Brotli and Zstd before EOF and across reconnects,
+including ambiguous raw deflate and five nested gzip layers. The assembly tests
+both transports and an HTTP/2 stream. The renderer binding remains open.
 
 ### Resource redirects
 
@@ -1743,6 +1789,42 @@ shutdown failed and the response-body fixture's shutdown probe stalled
 before launching Python. The latter reproduced CTRS-228. The cause of
 the Hydrogen idle failure is still unknown.
 
+At `b01f25e`, the adapted launcher SHA-256 was
+`68af89a19bcd2838a24d5d127028ba4ea4aece912c6001b8286a222af61b4005`.
+Run the three comparisons separately with `MANGANESE_NETWORK_TRACE=1`
+and `--candidate` set to that build. The `--cookies` trace showed three
+URLLoaderClient redirect callbacks and two response heads followed by native
+pipe reads. Both peers saw matching cookies. All six `--bodies` cases matched
+Hydrogen, including an empty response with a native head and no pipe read.
+The `--idle` peers acknowledged the HTTP/2 PING and closed the connection
+on browser shutdown.
+
+Run the four ignored `network_launcher` tests serially in the loopback fixture
+namespace with `MANGANESE_LAUNCHER` set to the same executable. All four
+passed, including the ordinary download witness, which checks the published
+files, progress, cancellation, retries and native pipe reads. The request
+and ordinary cancellation traces observed 106 and 107 network ABI entries
+respectively, all within the frozen census. The adapted `network_role`
+suite passed all 32 tests. This revision returned an error on an ordinary
+response from a fixture certificate with embedded timestamps.
+
+At `f58313d`, native SSLInfo carries complete signed certificate timestamp
+entries and verification dispositions. The adapted launcher's SHA-256 was
+`42759bb277fc37574f733fcf3db17671187008348330bac33093dd6fadd98381`.
+The seventh `--bodies` case uses a locally trusted leaf with the timestamp
+list from the public certificate fixture. The previous launcher returned
+`net::ERR_FAILED`. This launcher matched Hydrogen on all seven bodies,
+the five cookie requests and HTTP/2 idle shutdown. All four launcher and
+32 network-role tests passed. The two network ABI witnesses reported 106
+and 107 entries with zero outside the frozen census.
+
+The verifier comparison under `oracle/harness/cert-verify/sct_detail.py`
+compares entry fields and disposition with the pinned Chromium verifier
+and the Mojo representation with its generated serializer. Thirteen cases
+passed, including the pinned default that ignores OCSP-supplied timestamps.
+The final certificate holdout passed all 812 cases. The 1,484 seen cases
+passed before the OCSP correction and contain no OCSP input.
+
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
 dispositions it replaced. For a user-generated fault signal, it restores the
@@ -1886,22 +1968,25 @@ AES-CBC uses the pinned Graviola provider and PKCS#7 padding. The native fixture
 matches 25 observations of 128-bit and 256-bit keys, raw and JWK input, key generation,
 usage checks, ciphertext, and rejected IVs, lengths and padding. AES-192 import and
 generation return the same `OperationError` as the frozen browser.
-Raw PBKDF2 keys derive bits through Graviola HMAC with SHA-256, SHA-384 or SHA-512.
-Twenty observations match Hydrogen, including empty inputs, multiple output blocks
-and rejection rules for lengths, iterations and key usage. Hydrogen also accepts
-SHA-1, which the current provider reports as unsupported.
+Raw PBKDF2 keys derive bits and AES-GCM, AES-CBC or HMAC keys. SHA-2 uses Graviola
+HMAC; SHA-1 uses the RustCrypto SHA-1 primitive already used by Graviola's TLS-CBC
+component and RustCrypto HMAC. The secure-origin fixture compares 72 generated
+observations with Hydrogen, including all four PBKDF2 hashes, supported key targets,
+multiple output blocks, empty inputs, and rejection rules for lengths and usages.
 Blink and V8 bindings, additional algorithms and formats, origin isolation and the
 full qualification corpus remain open.
 
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare.py
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  python3 -B oracle/harness/web-crypto/compare_pbkdf2.py
 cargo test --locked --target x86_64-unknown-linux-musl -p web-crypto
 ```
 
 ## Bidirectional storage witness: `profile-handoff`
 
-`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against
+`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s profile tests against
 the accepted `leveldb` crate, the `profile-cookies` cookie store, the `profile-indexeddb` IndexedDB
 store, the `profile-preferences` Preferences store and the frozen x86_64 archive.
 `oracle/harness/profile-handoff/session.py` copies a profile
@@ -1961,8 +2046,8 @@ before publishing events to enabled sessions at the same origin. An unchanged se
 a missing removal emit no event. The browser matches Hydrogen's key order by maintaining
 mutation order over the pinned hash table and rebuilding it from encoded keys when it
 opens the database. Both transports pass the 34-case DevTools witness. A separate service
-restart reads back the exact lone surrogates written through DevTools. Session Storage,
-partitioned areas and renderer bindings remain open.
+restart reads back the exact lone surrogates written through DevTools. Partitioned
+areas and renderer bindings remain open.
 [DOM Storage witness](../oracle/harness/dom-storage/witness.py)
 
 ```sh
@@ -1972,7 +2057,31 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery devtools_local_storage_reopens_persistent_values_after_browser_restart
 ```
 
-The owner makes no change to `crates/leveldb`. It consumes the public `leveldb::open_db`,
+With `--restore-last-session`, the document service reads the latest
+`Default/Sessions/Session_*` log and the corresponding tab namespaces in
+the profile's Session Storage database. On clean shutdown it preserves the
+existing commands and appends supported changes. An ordinary launch preserves
+the prior session log. Use the profile with one browser at a time. Manganese
+restore clients coordinate with an advisory lock and detect changes to the
+saved log. Hydrogen uses its own profile ownership mechanism.
+
+To reproduce the live handoff, point `MANGANESE_FROZEN_BROWSER` at the verified
+Hydrogen executable and run the following test. Set `MANGANESE_SESSION_SCRATCH`
+to a directory on the filesystem under test. The fixture starts with both a
+populated session and a valid empty session, reopens each in Manganese twice,
+and checks the restored URL, UTF-16 storage and back navigation in Hydrogen.
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session restored_session_storage_crosses_the_hydrogen_boundary -- --ignored --exact
+```
+
+The live comparison covered a single window and clean shutdown on a tmpfs
+profile, with both local and process-backed network services. Multiple
+windows, history pruning and navigation from a nonfinal history entry require
+additional session support.
+
+The Local Storage owner consumes the public `leveldb::open_db`,
 `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
 ReadOptions, WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
 `DB::flush_background_work`, `DB::close` and iterator methods. The IndexedDB store added one
@@ -2240,9 +2349,10 @@ The six cases are:
     reloads and sees the flag with every other key and value unchanged, the file mode kept and no
     temporary sibling; a second toggle to false reopens.
 21. `preference_step3_frozen_browser_reopens_the_rust_written_preferences`: the frozen browser
-    reopens the Rust-written profile, keeps `adblock.enabled: true`, adds and removes no keys, and
-    rewrites five session/bookkeeping values (`in_product_help`, `profile`, `protection`,
-    `schedule_to_flush_to_disk`, `sessions`) among the 28 other keys; Rust then reads the browser's
+    reopens the Rust-written profile, keeps `adblock.enabled: true` and every original key, and
+    may add its asynchronously initialized `helium.adblock` regional defaults. It rewrites
+    session/bookkeeping values (`in_product_help`, `profile`, `protection`,
+    `schedule_to_flush_to_disk`, `sessions`) among the other keys; Rust then reads the browser's
     rewrite.
 22. `preference_step4_interrupted_write_preserves_the_original_for_both_readers`: the stopped writer
     leaves a staged temporary file before the rename; the target still holds the original bytes,
@@ -2283,7 +2393,7 @@ The crate reads the whole document into the accepted JSON stack and refuses file
   Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
   Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
   `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
-  LevelDB stores (Session Storage, `shared_proto_db`, Sync Data, Site Characteristics,
+  LevelDB stores (`shared_proto_db`, Sync Data, Site Characteristics,
   BudgetDatabase and the commerce databases) have no consumer yet.
 - The golden-box corpus/scoreboard for `profile-format` is still open.
 

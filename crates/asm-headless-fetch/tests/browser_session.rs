@@ -1,3 +1,7 @@
+#[path = "support/download.rs"]
+mod download;
+use download::run_document_download_probe;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -15,6 +19,16 @@ struct FixtureProbe(Child);
 impl Drop for FixtureProbe {
     fn drop(&mut self) {
         if let Err(error) = self.0.wait() { eprintln!("could not reap the CDP fixture probe: {error}"); }
+    }
+}
+
+struct SessionProbe(Child);
+impl Drop for SessionProbe {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = Command::new("kill").arg("-TERM").arg(self.0.id().to_string()).status();
+        }
+        let _ = self.0.wait();
     }
 }
 
@@ -247,7 +261,190 @@ fn document_content_streams_while_the_origin_connection_is_open() {
 
 #[test]
 fn local_storage_commands_resolve_the_committed_origin_and_broadcast_to_it() {
-    run_origin_fixture("dom-storage/witness.py", &["--local-only"], &[0, 1, 0], 34);
+    run_origin_fixture("dom-storage/witness.py", &[], &[0, 1, 0, 1, 0, 0], 48);
+}
+
+#[test]
+fn dom_storage_quota_matches_the_frozen_browser_in_both_transports() {
+    run_origin_fixture("dom-storage/quota.py", &[], &[0], 2);
+}
+
+#[test]
+#[ignore = "requires the pinned Hydrogen browser"]
+fn restored_session_storage_crosses_the_hydrogen_boundary() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen browser");
+    for mode in ["existing", "empty"] {
+        for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+            let label = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
+            let scratch = std::env::var_os("MANGANESE_SESSION_SCRATCH").map_or_else(
+                || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp"), std::path::PathBuf::from);
+            let root = scratch.join(format!("session-assembly-{}-{mode}-{label}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            let profile = root.join("profile");
+            let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/assembly.py");
+            let mut probe = SessionProbe(Command::new("python3").arg("-B").arg(script).arg(&browser).arg(&profile).arg(mode)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the session probe starts"));
+            let mut input = probe.0.stdin.take().unwrap();
+            let mut output = BufReader::new(probe.0.stdout.take().unwrap()).lines();
+            let port: u16 = output.next().unwrap().unwrap().parse().unwrap();
+            if mode == "empty" {
+                assert_eq!(output.next().unwrap().unwrap(), "prepare-empty");
+                profile_sessions::write(&profile, &[]).unwrap();
+                writeln!(input, "prepared").unwrap();
+            }
+            assert_eq!(output.next().unwrap().unwrap(), "start");
+            let mut relay = spawn_relay(RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], port))));
+            let address = SocketAddr::from(([127, 0, 0, 1], 0));
+            let start = || {
+                let config = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+                match transport {
+                    CacheProbeTransport::Local => NavigationService::restore_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config),
+                    CacheProbeTransport::Process => NavigationService::restore_with_profile_and_network_role(address, config, network_witness_role(relay.address())),
+                }.expect("the session restores")
+            };
+            let service = start();
+            writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+            assert_eq!(output.next().unwrap().unwrap(), "closed");
+            service.wait_for_shutdown().unwrap();
+            writeln!(input, "closed").unwrap();
+            let service = start();
+            writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+            assert_eq!(output.next().unwrap().unwrap(), "reclosed");
+            service.wait_for_shutdown().unwrap();
+            writeln!(input, "reclosed").unwrap();
+            let result = output.next().unwrap().unwrap();
+            assert!(probe.0.wait().unwrap().success(), "{result}");
+            assert!(result.contains("candidate_to_hydrogen"), "{result}");
+            relay.stop_and_join();
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned Hydrogen browser"]
+fn restored_selected_tab_is_observable_and_saved_across_hydrogen() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen browser");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("selected-session-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/selected.py");
+    let mut probe = SessionProbe(Command::new("python3").arg("-B").arg(script).arg(browser).arg(&profile)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the selected-tab fixture starts"));
+    let mut input = probe.0.stdin.take().unwrap();
+    let mut output = BufReader::new(probe.0.stdout.take().unwrap()).lines();
+    let port: u16 = output.next().unwrap().unwrap().parse().unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "start");
+    let lease = profile_sessions::SessionLease::open(&profile).unwrap();
+    assert_eq!(lease.tabs().len(), 2);
+    assert_eq!(lease.selected_index(), Some(0));
+    assert!(lease.tabs()[0].url.ends_with("/first"));
+    assert!(lease.tabs()[1].url.ends_with("/second"));
+    drop(lease);
+    let mut relay = spawn_relay(RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], port))));
+    let config = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+    let service = NavigationService::restore_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls, config).unwrap();
+    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "closed");
+    service.wait_for_shutdown().unwrap();
+    let lease = profile_sessions::SessionLease::open(&profile).unwrap();
+    assert_eq!(lease.selected_index(), Some(1));
+    assert!(lease.tabs()[0].url.ends_with("/first"));
+    assert!(lease.tabs()[1].url.ends_with("/second"));
+    drop(lease);
+    writeln!(input, "closed").unwrap();
+    let result = output.next().unwrap().unwrap();
+    assert!(probe.0.wait().unwrap().success(), "{result}");
+    assert!(result.contains("selected"), "{result}");
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "requires complex session profiles captured from the pinned Hydrogen browser"]
+fn refuses_complex_session_restore_before_opening_the_profile() {
+    let root = std::path::PathBuf::from(std::env::var_os("MANGANESE_SESSION_CAPTURE_ROOT").expect("captured Hydrogen profiles"));
+    for mode in ["windows"] {
+        let profile = root.join(mode);
+        let sessions = profile.join("Default/Sessions");
+        let mut before: Vec<_> = std::fs::read_dir(&sessions).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        }).collect();
+        before.sort_by(|left, right| left.0.cmp(&right.0));
+        let config = NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+        let error = NavigationService::restore_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 1)), Arc::new(ConnectionCounter::default()), fixture_tls, config)
+            .expect_err("unsupported session structure must not be flattened");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{mode}: {error}");
+        let mut after: Vec<_> = std::fs::read_dir(sessions).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        }).collect();
+        after.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(before, after, "{mode} session files changed");
+    }
+}
+
+#[test]
+fn ordinary_profile_shutdown_preserves_prior_session_after_multiple_navigations() {
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        let label = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("ordinary-session-{}-{label}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = root.join("profile");
+        let saved = profile_sessions::RestoredTab { url: "https://previous.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        profile_sessions::write(&profile, &[saved]).unwrap();
+        let directory = profile.join("Default/Sessions");
+        let before: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        }).collect();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/ordinary.py");
+        let mut probe = SessionProbe(Command::new("python3").arg("-B").arg(script)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut input = probe.0.stdin.take().unwrap();
+        let mut output = BufReader::new(probe.0.stdout.take().unwrap()).lines();
+        let port: u16 = output.next().unwrap().unwrap().parse().unwrap();
+        let mut relay = spawn_relay(RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], port))));
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let config = NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+        let service = match transport {
+            CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config),
+            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, config, network_witness_role(relay.address())),
+        }.unwrap();
+        writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+        assert_eq!(output.next().unwrap().unwrap(), "closed");
+        service.wait_for_shutdown().expect("ordinary shutdown does not persist a partial session");
+        assert!(probe.0.wait().unwrap().success());
+        let after: Vec<_> = std::fs::read_dir(directory).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), std::fs::read(entry.path()).unwrap())
+        }).collect();
+        assert_eq!(before, after, "ordinary startup must preserve the prior session");
+        relay.stop_and_join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn restore_mode_excludes_a_second_browser_for_the_same_profile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("restore-exclusive-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile");
+    let tab = profile_sessions::RestoredTab { url: "about:blank".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+    profile_sessions::write(&profile, &[tab.clone()]).unwrap();
+    let start = || {
+        let config = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+        NavigationService::restore_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 1)), Arc::new(ConnectionCounter::default()), fixture_tls, config)
+    };
+    let first = start().expect("the first browser owns the session");
+    let error = start().expect_err("a second restore browser cannot acquire the same session");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    drop(first);
+    assert_eq!(profile_sessions::read(&profile).unwrap(), vec![tab]);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn run_origin_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
@@ -518,36 +715,18 @@ fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
 
 #[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
-    run_document_download_probe("local", |address, relay, downloads| {
+    run_document_download_probe("local", 0, |address, relay, downloads| {
         NavigationService::start_with_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, downloads).unwrap()
     });
 }
 
 #[test]
 fn the_network_process_streams_downloads_and_recovers_interrupted_responses() {
-    run_document_download_probe("process", |address, relay, downloads| {
+    run_document_download_probe("process", 0, |address, relay, downloads| {
         NavigationService::start_with_network_role_and_download_directory(address, network_witness_role(relay.address()), downloads).unwrap()
     });
 }
 
-fn run_document_download_probe(name: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::test_support::Relay, std::path::PathBuf) -> NavigationService) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("document-downloads-{name}-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_download.py");
-    let mut peer = Command::new("python3").arg("-B").arg(probe).arg(&root)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut origin = String::new();
-    BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
-    let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
-    let service = start(SocketAddr::from(([127, 0, 0, 1], 0)), &relay, root.clone());
-    writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
-    assert!(peer.wait().unwrap().success(), "the appliance client should observe the downloaded files and their terminal events");
-    drop(service);
-    relay.stop_and_join();
-    assert_eq!(relay.counter().active(), 0);
-    std::fs::remove_dir_all(root).unwrap();
-}
 
 #[test]
 fn a_reopened_browser_recognizes_the_guid_of_its_completed_download() {
@@ -626,6 +805,9 @@ fn downloads_reopen_after_sigkill_and_cancel_on_browser_close() {
             assert_eq!(saved.checkpoint.received_bytes, 131072);
             rejected.close().unwrap();
         }
+        let mut rejected = profile_downloads::DownloadStore::open(&directory.join("resume-redirect-cross/profile")).unwrap();
+        assert_eq!(rejected.records().unwrap().len(), 1, "{mode} lost the cross-origin redirect checkpoint");
+        rejected.close().unwrap();
     }
     std::fs::remove_dir_all(root).unwrap();
 }

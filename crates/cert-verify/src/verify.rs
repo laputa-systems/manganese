@@ -102,7 +102,7 @@ pub struct Outcome {
     pub chain: Vec<Vec<u8>>,
     pub public_key_hashes: Vec<[u8; 32]>,
     pub is_issued_by_known_root: bool,
-    pub has_signed_timestamps: bool,
+    pub signed_certificate_timestamps: Vec<crate::ct::SignedCertificateTimestamp>,
 }
 
 fn is_error(status: u32) -> bool {
@@ -208,7 +208,6 @@ struct Context<'a> {
     constraints: Vec<AdditionalConstraint>,
     time: i64,
     scts: &'a [u8],
-    ocsp: &'a [u8],
 }
 
 fn compare_versions(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
@@ -246,18 +245,19 @@ impl Verifier {
         self.crs_constraints.iter().find(|a| a.cert.der == cert.der).map_or(&[], |a| a.constraints.as_slice())
     }
 
-    pub fn verify(&self, time: i64, hostname: &[u8], chain: &[Vec<u8>], trust: &[TrustEntry], scts: &[u8], ocsp: &[u8]) -> Outcome {
+    pub fn verify(&self, time: i64, hostname: &[u8], chain: &[Vec<u8>], trust: &[TrustEntry], scts: &[u8], _ocsp: &[u8]) -> Outcome {
         let host = std::str::from_utf8(hostname).ok();
         let Some(target_fields) = x509_fields(&chain[0]) else {
             return Outcome { error: ERR_SSL_SERVER_CERT_BAD_FORMAT, status: 0, ct: CtCompliance::DetailsNotAvailable, chain: Vec::new(),
-                public_key_hashes: Vec::new(), is_issued_by_known_root: false, has_signed_timestamps: false };
+                public_key_hashes: Vec::new(), is_issued_by_known_root: false, signed_certificate_timestamps: Vec::new() };
         };
-        let context = Context::new(self, trust, time, scts, ocsp);
+        let context = Context::new(self, trust, time, scts);
         let mut status = 0u32;
         let mut ct = CtCompliance::DetailsNotAvailable;
         let mut verified: Vec<Vec<u8>> = chain.to_vec();
         let mut public_key_hashes: Vec<[u8; 32]> = Vec::new();
         let mut known_root = false;
+        let mut signed_certificate_timestamps = Vec::new();
         let mut error = match ParsedCertificate::parse(&chain[0]) {
             None => {
                 status |= STATUS_INVALID;
@@ -279,6 +279,7 @@ impl Verifier {
                         verified = std::iter::once(chain[0].clone()).chain(best.certs[1..].iter().map(|c| c.der.clone())).collect();
                         status |= map_path_errors(best);
                         ct = best.delegate.ct_compliance;
+                        signed_certificate_timestamps.clone_from(&best.delegate.observed_scts);
                         if is_error(status) { map_status(status) } else { OK }
                     }
                 }
@@ -326,7 +327,7 @@ impl Verifier {
             }
         }
         Outcome { error, status, ct, chain: verified, public_key_hashes, is_issued_by_known_root: known_root,
-            has_signed_timestamps: ct::has_signed_timestamps(&chain[0], scts, ocsp) }
+            signed_certificate_timestamps }
     }
 }
 
@@ -475,7 +476,7 @@ fn map_path_errors(path: &ResultPath) -> u32 {
 }
 
 impl<'a> Context<'a> {
-    fn new(verifier: &'a Verifier, trust: &[TrustEntry], time: i64, scts: &'a [u8], ocsp: &'a [u8]) -> Self {
+    fn new(verifier: &'a Verifier, trust: &[TrustEntry], time: i64, scts: &'a [u8]) -> Self {
         let parse = |der: &[u8]| ParsedCertificate::parse(der).map(Rc::new);
         let x509_valid = |der: &[u8]| x509_fields(der).is_some();
         let mut additional = TrustStoreInMemory::default();
@@ -519,7 +520,7 @@ impl<'a> Context<'a> {
                 additional.add(cert, Trust::UNSPECIFIED);
             }
         }
-        Self { verifier, additional, constraints, time, scts, ocsp }
+        Self { verifier, additional, constraints, time, scts }
     }
 
     fn is_non_chrome_anchor(&self, cert: &ParsedCertificate) -> bool {
@@ -612,12 +613,12 @@ impl<'a> Context<'a> {
     }
 
     fn check_path(&self, path: &mut ResultPath) {
-        path.delegate.valid_scts = ct::verify_scts(
+        (path.delegate.valid_scts, path.delegate.observed_scts) = ct::verify_scts(
             &self.verifier.data.ct_logs,
             &path.certs[0].der,
             path.certs.get(1).map(|cert| cert.der.as_slice()),
             self.scts,
-            self.ocsp,
+            self.time,
         );
         self.check_extra_constraints(path);
         self.check_chrome_root_constraints(path);

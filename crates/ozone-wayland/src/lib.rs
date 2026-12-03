@@ -40,7 +40,8 @@ pub struct PopupPosition {
 #[derive(Debug)]
 pub enum Event {
     Configure { width: i32, height: i32 },
-    OutputGeometry { name: u32, x: i32, y: i32, physical_width: i32, physical_height: i32, subpixel: wl_output::Subpixel, make: String, model: String, transform: wl_output::Transform },
+    /// Subpixel layout and transform are the unsigned protocol values from wl_output.geometry.
+    OutputGeometry { name: u32, x: i32, y: i32, physical_width: i32, physical_height: i32, subpixel: u32, make: String, model: String, transform: u32 },
     OutputMode { name: u32, width: i32, height: i32, refresh_millihz: i32, current: bool, preferred: bool },
     OutputScale { name: u32, scale: i32 },
     OutputDone { name: u32 },
@@ -192,7 +193,7 @@ impl Window {
         let compositor: wl_compositor::WlCompositor = registry.bind_singleton(1..=4, &qh, NoopIgnore)?;
         let shm = registry.bind_singleton(1..=1, &qh, NoopIgnore)?;
         let wm_base: xdg_wm_base::XdgWmBase = registry.bind_singleton(1..=1, &qh, Handler)?;
-        let output = registry.bind_all(2..=2, &qh, |global| OutputHandler { name: global.name })?;
+        let output = registry.bind_all(1..=2, &qh, |global| OutputHandler { name: global.name })?;
         let seat = registry.bind_all(3..=5, &qh, |_| Handler)?;
         if output.is_empty() || seat.len() != 1 {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Wayland output missing or seat count unsupported").into());
@@ -208,6 +209,10 @@ impl Window {
     }
 
     /// Set a selection using an input serial from the focused seat.
+    ///
+    /// # Errors
+    /// Returns an error if the source or MIME limits are exceeded, the list or a MIME
+    /// type is empty, source tokens are exhausted, or the request cannot be flushed.
     pub fn set_selection(&mut self, serial: u32, mime_types: Vec<String>) -> Result<u64, Box<dyn Error>> {
         if self.state.sources.len() >= 32 || mime_types.is_empty() || mime_types.len() > 32 || mime_types.iter().any(|mime| mime.is_empty() || mime.len() > 4096) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid selection source").into());
@@ -286,6 +291,9 @@ impl Window {
     }
 
     /// Clear the selection using an input serial from the focused seat.
+    ///
+    /// # Errors
+    /// Returns an error if the request cannot be flushed.
     pub fn clear_selection(&mut self, serial: u32) -> Result<(), Box<dyn Error>> {
         self.data_device.set_selection(None, serial);
         self.queue.flush()?;
@@ -293,6 +301,10 @@ impl Window {
     }
 
     /// Start a transfer into a writable pipe. Tinyland can cancel it when the selection changes.
+    ///
+    /// # Errors
+    /// Returns an error if the pipe cannot be inspected or written, the token is stale,
+    /// the offer lacks the requested MIME type, or the Wayland request cannot be flushed.
     pub fn receive_selection(&mut self, token: u64, mime_type: &str, destination: &File) -> Result<(), Box<dyn Error>> {
         if !destination.metadata()?.file_type().is_fifo() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection destination must be a pipe").into()); }
         let flags = rustix::fs::fcntl_getfl(destination)?;
@@ -306,6 +318,10 @@ impl Window {
     }
 
     /// Release a no-longer-current offer after its transfers have finished.
+    ///
+    /// # Errors
+    /// Returns an error if the token is unknown, its offer is still current,
+    /// or the destroy request cannot be flushed.
     pub fn release_selection(&mut self, token: u64) -> Result<(), Box<dyn Error>> {
         let id = self.state.offers.iter().find_map(|(id, offer)| (offer.token == token).then_some(id.clone()))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection offer missing"))?;
@@ -465,7 +481,7 @@ impl Dispatch<wl_output::WlOutput, State> for OutputHandler {
         match event {
             wl_output::Event::Geometry { x, y, physical_width, physical_height, subpixel, make, model, transform } => {
                 if physical_width < 0 || physical_height < 0 || make.len() > 4096 || model.len() > 4096 { state.invalid_event = true; }
-                else { state.emit(Event::OutputGeometry { name: self.name, x, y, physical_width, physical_height, subpixel, make, model, transform }); }
+                else { state.emit(Event::OutputGeometry { name: self.name, x, y, physical_width, physical_height, subpixel: subpixel.0, make, model, transform: transform.0 }); }
             }
             wl_output::Event::Mode { flags, width, height, refresh } => {
                 if width <= 0 || height <= 0 || refresh < 0 { state.invalid_event = true; }

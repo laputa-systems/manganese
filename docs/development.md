@@ -1,6 +1,6 @@
 # Development
 
-A campaign host is an isolated Alpine Linux x86_64 machine. The campaign target is `x86_64-unknown-linux-musl` ([requirements](requirements.md), manifest version 2), and the source oracle builds only on x86_64; `scripts/setup-dev` and `make check` refuse any other architecture. Docker must be able to run privileged containers.
+A campaign host is an isolated Alpine Linux x86_64 machine. The campaign target is `x86_64-unknown-linux-musl`, and the source oracle builds only on x86_64. Docker must be able to run privileged containers. The release build contract permits offline Cargo to link pinned static artifacts for retained Blink and V8 after independent rebuild and provenance verification. The approved input inventory and release build are still outstanding. [Requirements](requirements.md)
 
 ## Set up a host
 

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -14,7 +14,7 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
     Socket, TransportHead, wait_for_worker_exit};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
-use crate::network_role::browser_binding::{BrowserNative, NativeNotice};
+use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, NativeNotice, NavigationParcel};
 use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
@@ -50,6 +50,13 @@ struct ActiveRequest<'a> {
     download: DownloadState,
     document_capture: Option<DocumentCapture>,
     trace: Option<&'a Collector>,
+    native_info: Option<NativeResponseInfo>,
+}
+
+struct NativeResponseInfo {
+    delivery: BodyDelivery,
+    auth_preferences: Option<crate::http_auth::AuthPreferences>,
+    filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -186,7 +193,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
     let mut native_cookies = false;
-    let mut companion_routes = HashSet::new();
+    let mut navigations = HashMap::<u64, BrowserNavigation>::new();
     loop {
         let queued = async {
             if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
@@ -233,20 +240,19 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let trace = diagnostics.get();
                 if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
                 let native = match (&parameters, socket.document_context()) {
-                    (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context)
+                    (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
                         .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
                             capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), trace: trace.is_some() })),
                     _ => None,
                 };
                 if let Some((payload, companion)) = native {
                     let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await?;
-                    companion_routes.insert(loader);
-                    companion_routes.insert(client);
+                    navigations.insert(loader, BrowserNavigation::new(sequence, loader, client, url));
                 } else {
                     socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
                 }
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
-                    waits_for_decision, download, document_capture, trace });
+                    waits_for_decision, download, document_capture, trace, native_info: None });
             }
             Event::Native(Ok(request)) => {
                 if request.result.is_closed() { continue; }
@@ -268,6 +274,8 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 request.cancelled = true;
                 request.response = InboundResponse::default();
                 request.mark(id, "browser.cancel_requested");
+                if let Some(navigation) = navigations.values_mut().find(|navigation| navigation.id == id)
+                    && navigation.has_pending_credit() { navigation.acknowledge(socket).await?; }
                 socket.send(&ClientMessage::Cancel { id }).await?;
             }
             Event::Control(Control::Decide { id, action }) => {
@@ -280,33 +288,65 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 if let Some(request) = active.get_mut(&id) && !request.cancelled {
                     if request.download != DownloadState::WaitingForCredit { return Err(protocol("unexpected stream credit")); }
                     request.download = DownloadState::Streaming;
-                    socket.send(&ClientMessage::DownloadCredit { id }).await?;
+                    if let Some(navigation) = navigations.values_mut().find(|navigation| navigation.id == id) {
+                        navigation.acknowledge(socket).await?;
+                    } else { socket.send(&ClientMessage::DownloadCredit { id }).await?; }
                 }
             }
             Event::Peer(reply) => {
-                let message = reply?.ok_or_else(service_closed)?;
+                let mut message = reply?.ok_or_else(service_closed)?;
                 if let ServerMessage::Native(parcel) = message {
-                    if let InboundParcel::Closed(close) = &*parcel && companion_routes.remove(&close.sublink) {
-                        if close.sequence_length != 0 { return Err(protocol("unexpected companion route sequence")); }
-                        socket.close_document_route(close.sublink, 0).await?;
-                        socket.retire_document_route(close.sublink)?;
-                        continue;
-                    }
                     let route = match &*parcel {
                         InboundParcel::Closed(close) => close.sublink,
                         InboundParcel::ClientNotification(parcel, _) => parcel.sublink,
                         InboundParcel::DocumentResponse(pipe) => pipe.routing.sublink,
                         _ => return Err(protocol("unexpected native browser message")),
                     };
+                    if let Some((&loader, navigation)) = navigations.iter_mut().find(|(_, navigation)| navigation.contains(route)) {
+                        let id = navigation.id;
+                        let request = active.get_mut(&id);
+                        let hold_credit = request.as_ref().is_some_and(|request| request.download == DownloadState::Streaming && !request.cancelled);
+                        let event = navigation.accept(socket, *parcel, hold_credit).await?;
+                        message = match event {
+                            NavigationParcel::Head(metadata, redirect) => {
+                                let request = request.ok_or_else(|| protocol("native head without active navigation"))?;
+                                request.mark(id, if redirect { "browser.native_redirect" } else { "browser.native_response_head" });
+                                let info = request.native_info.take().ok_or_else(|| protocol("missing native response information"))?;
+                                ServerMessage::Head { id, response: native_transport_head(metadata, info)? }
+                            }
+                            NavigationParcel::Body(bytes) => {
+                                if let Some(request) = request && navigation.first_body() { request.mark(id, "browser.native_body_read"); }
+                                if hold_credit { ServerMessage::DownloadData { id, bytes } } else { ServerMessage::Data { id, bytes } }
+                            }
+                            NavigationParcel::Complete => continue,
+                            NavigationParcel::Closed(done) => {
+                                if !done { continue; }
+                                let navigation = navigations.remove(&loader).expect("completed navigation");
+                                let (error, total) = navigation.terminal();
+                                navigation.finish(socket).await?;
+                                if error == 0 { ServerMessage::Finished { id, encoded_length: usize::try_from(total).map_err(|_| protocol("native encoded length overflow"))? } }
+                                else if error == crate::cdp::ERR_ABORTED && request.as_ref().is_some_and(|request| request.cancelled) { ServerMessage::Cancelled { id } }
+                                else { ServerMessage::Failed { id, code: error } }
+                            }
+                        };
+                    } else {
                     let document = documents.values_mut().find(|doc| doc.contains(route)).ok_or_else(|| protocol("unknown native document route"))?;
                     if document.accept(socket, *parcel).await? {
                         let loader = document.loader;
                         documents.remove(&loader).expect("completed native request").finish(socket).await?;
                     }
                     continue;
+                    }
                 }
                 if let ServerMessage::NativeCookies { loader, target, values } = message {
                     documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
+                    continue;
+                }
+                if let ServerMessage::NativeResponseInfo { id, delivery, auth_preferences, filtered_headers } = message {
+                    let request = active.get_mut(&id).ok_or_else(|| protocol("unknown native response information"))?;
+                    if request.native_info.replace(NativeResponseInfo { delivery, auth_preferences, filtered_headers }).is_some() {
+                        return Err(protocol("duplicate native response information"));
+                    }
                     continue;
                 }
                 let id = message.id();
@@ -378,6 +418,39 @@ impl ActiveRequest<'_> {
     }
 }
 
+fn native_transport_head(metadata: DocumentResponseMetadata, info: NativeResponseInfo) -> io::Result<TransportHead> {
+    let mut headers: Vec<_> = metadata.headers.header_lines().into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
+    let mut previous = None;
+    for (index, name, value) in info.filtered_headers {
+        if !http1::response_headers::is_cookie_response_header(&name) || index > headers.len() || previous.is_some_and(|prior| index <= prior) {
+            return Err(protocol("invalid filtered native response header"));
+        }
+        headers.insert(index, (name, value));
+        previous = Some(index);
+    }
+    let version = metadata.headers.version();
+    let protocol_name = if metadata.alpn_negotiated_protocol.as_deref() == Some("h2") { "h2".to_owned() }
+        else { format!("http/{}.{}", version.major, version.minor) };
+    let status_text = if protocol_name == "h2" { String::new() } else {
+        String::from_utf8_lossy(metadata.headers.status_line().splitn(3, |byte| *byte == b' ').nth(2).unwrap_or_default()).into_owned()
+    };
+    let (verified_chain, tls, certificate_transparency) = match metadata.tls {
+        Some(tls) => {
+            let version = match (tls.connection_status >> 20) & 7 {
+                5 => 0x0303,
+                6 => 0x0304,
+                _ => return Err(protocol("unsupported native TLS version")),
+            };
+            (tls.verified_chain, Some(crate::network_role::TlsParameters { version, suite: tls.connection_status as u16 }),
+                Some(crate::network_role::ReportedCt(tls.certificate_transparency)))
+        }
+        None => (None, None, None),
+    };
+    Ok(TransportHead { head: crate::network_role::NetworkHead { status: metadata.headers.response_code(), status_text,
+        protocol: protocol_name, mime_type: metadata.mime_type, headers, verified_chain, tls },
+        delivery: info.delivery, auth_preferences: info.auth_preferences, certificate_transparency })
+}
+
 fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
 
 fn service_closed() -> io::Error { io::Error::new(io::ErrorKind::BrokenPipe, "the network document service closed") }
@@ -390,6 +463,71 @@ mod tests {
     use crate::network_role::{NetworkRole, RequestFields, RequestParameters};
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn native_head_restores_filtered_headers_in_their_original_order() {
+        let metadata = || DocumentResponseMetadata {
+            headers: http1::response_headers::HttpResponseHeaders::from_mojo(b"HTTP/1.1 200 Fine\0a:1\0b:2\0\0").unwrap(),
+            mime_type: "text/plain".into(), charset: String::new(), content_length: None, encoded_data_length: None,
+            alpn_negotiated_protocol: None, tls: None,
+        };
+        let info = || NativeResponseInfo { delivery: BodyDelivery::Buffered, auth_preferences: None,
+            filtered_headers: vec![(1, b"Set-Cookie".to_vec(), b"a=b".to_vec()), (3, b"Clear-Site-Data".to_vec(), b"\"cookies\"".to_vec())] };
+        let head = native_transport_head(metadata(), info()).unwrap();
+        assert_eq!(head.head.headers.iter().map(|(name, _)| name.as_slice()).collect::<Vec<_>>(),
+            [b"a".as_slice(), b"Set-Cookie", b"b", b"Clear-Site-Data"]);
+        assert_eq!(head.head.status_text, "Fine");
+        let mut invalid = info();
+        invalid.filtered_headers[0].1 = b"Content-Type".to_vec();
+        assert!(native_transport_head(metadata(), invalid).is_err());
+    }
+
+    #[test]
+    fn native_download_credit_does_not_block_a_sibling_and_cancel_retires_the_pipe() {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=x\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend(std::iter::repeat_n(b'x', 262144));
+        let held = RelayMode::Replay { response, hold_open: true };
+        let sibling = RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() };
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![held, sibling]));
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+            .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
+        let network = NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap();
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(smol::future::or(async {
+            let (documents, worker) = ProcessDocuments::start(&executor, network, Arc::default());
+            let url = "http://forms.test/download";
+            let fields = || RequestFields::from_info(navigation_request_info(url), documents.headers.as_ref());
+            let (chunks, observed) = smol::channel::bounded(1);
+            let (release, blocked) = smol::channel::bounded::<()>(1);
+            let request = documents.request_with_body(url, RequestParameters::Document { fields: fields(),
+                transfer: crate::network_role::DocumentTransfer::Navigation, capture_cache_body: false }, None,
+                |head| async move { assert_eq!(head.delivery, BodyDelivery::Download); Ok(HeadAction::Read) }, |bytes| {
+                    let chunks = chunks.clone();
+                    let blocked = blocked.clone();
+                    async move { chunks.send(bytes).await.unwrap(); let _ = blocked.recv().await; Ok(()) }
+                });
+            let mut request = Box::pin(request);
+            let bytes = smol::future::or(async { observed.recv().await.unwrap() }, async {
+                let result = request.as_mut().await;
+                panic!("download ended before its sink blocked: {:?}", result.err().map(|failure| failure.error));
+            }).await;
+            assert!(!bytes.is_empty() && bytes.len() <= BODY_FRAME && bytes.iter().all(|&byte| byte == b'x'));
+            let next = documents.request(url, RequestParameters::Document { fields: fields(),
+                transfer: crate::network_role::DocumentTransfer::Navigation, capture_cache_body: false }, |_| Ok(HeadAction::Read));
+            let result = smol::future::or(next, async {
+                let result = request.as_mut().await;
+                panic!("blocked download ended during sibling: {:?}", result.err().map(|failure| failure.error));
+            }).await.unwrap();
+            assert_eq!(result.response.body, b"ok");
+            assert!(observed.try_recv().is_err());
+            drop(request);
+            drop(release);
+            documents.close();
+            worker.await.unwrap();
+        }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("native download did not drain"); })));
+        relay.stop_and_join();
+    }
 
     #[test]
     #[ignore = "runs only as the child network role"]

@@ -6,6 +6,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use crate::handler::SessionSink;
 
+const MAX_PENDING_SESSION_NAVIGATIONS: usize = 128;
+const MAX_PENDING_SESSION_URL_BYTES: usize = 1 << 20;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiscoveryFilter(pub Vec<(Option<String>, bool)>);
 
@@ -54,6 +57,10 @@ pub struct Target {
     pub description: String,
     pub(crate) lifecycle: crate::lifecycle::Lifecycle,
     activity: u64,
+    session_namespace: String,
+    session_navigations: Vec<String>,
+    session_navigation_overflow: bool,
+    session_navigation_bytes: usize,
     closed: smol::channel::Receiver<()>,
     close: smol::channel::Sender<()>,
     pub(crate) attachments: Arc<AtomicUsize>,
@@ -64,8 +71,14 @@ impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed,
+        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: Vec::new(), session_navigation_overflow: false, session_navigation_bytes: 0, close, closed,
             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
+    }
+
+    /// The persistent namespace associated with this tab.
+    pub fn session_namespace(&self) -> &str { &self.session_namespace }
+    pub(crate) fn session_navigations(&self) -> Option<&[String]> {
+        (!self.session_navigation_overflow).then_some(self.session_navigations.as_slice())
     }
 
     pub(crate) fn closed(&self) -> smol::channel::Receiver<()> { self.closed.clone() }
@@ -85,6 +98,7 @@ pub struct Registry {
     clock: u64,
     ids: Box<dyn IdSource>,
     discovery: Vec<DiscoverySubscription>,
+    session_history: bool,
 }
 
 impl fmt::Debug for Registry {
@@ -99,7 +113,7 @@ impl Registry {
         let browser_id = browser_id.unwrap_or_else(|| ids.browser_id());
         let context_id = ids.context_id();
         let clock = targets.iter().map(|target| target.activity).max().unwrap_or(0);
-        Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new() }
+        Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new(), session_history: false }
     }
 
     pub(crate) fn set_discovery(&mut self, sink: &Arc<SessionSink>, filter: Option<DiscoveryFilter>) {
@@ -171,13 +185,24 @@ impl Registry {
         self.targets.iter().find(|target| target.id == id)
     }
 
+    /// Tracks a bounded navigation sequence for a restore session.
+    pub fn enable_session_history(&mut self) { self.session_history = true; }
+
     pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>, url: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
+        let session_history = self.session_history;
         let Some(target) = self.targets.iter_mut().find(|target| target.id == id) else { return false; };
         if target.kind != TargetKind::Page || !target.closed.same_channel(lifetime) || target.closed.is_closed() {
             return false;
         }
         let changed = target.url != url;
         target.url = url.to_owned();
+        if session_history {
+            let bytes = target.session_navigation_bytes.checked_add(url.len());
+            if target.session_navigations.len() < MAX_PENDING_SESSION_NAVIGATIONS && bytes.is_some_and(|size| size <= MAX_PENDING_SESSION_URL_BYTES) {
+                target.session_navigation_bytes = bytes.expect("the checked byte count exists");
+                target.session_navigations.push(url.to_owned());
+            } else { target.session_navigation_overflow = true; }
+        }
         target.verified_chain = chain;
         if changed { self.publish_changed(id); }
         true
@@ -205,6 +230,14 @@ impl Registry {
         target.activity = self.clock;
         self.targets.push(target.clone());
         target
+    }
+
+    /// Creates a page with its previously persisted storage namespace.
+    pub fn restore(&mut self, url: &str, namespace: String) -> Target {
+        let target = self.create(url);
+        let entry = self.get_mut(&target.id).expect("the restored target was created");
+        entry.session_namespace = namespace;
+        entry.clone()
     }
 
     pub fn activate(&mut self, id: &str) -> bool {
@@ -338,6 +371,17 @@ mod tests {
         assert!(!closed.is_closed());
         assert!(registry.close(&created.id));
         assert!(closed.is_closed());
+    }
+
+    #[test]
+    fn restore_history_overflow_fails_instead_of_discarding_navigations() {
+        let mut registry = launch();
+        registry.enable_session_history();
+        let lifetime = registry.get("1").unwrap().closed();
+        for index in 0..=MAX_PENDING_SESSION_NAVIGATIONS {
+            assert!(registry.commit_navigation("1", &lifetime, &format!("https://example.test/{index}"), None));
+        }
+        assert!(registry.get("1").unwrap().session_navigations().is_none());
     }
 
     #[test]

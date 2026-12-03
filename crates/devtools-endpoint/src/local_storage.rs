@@ -56,7 +56,9 @@ impl Drop for LocalStorageRequests {
 /// A single request bound to the target and its committed document.
 pub struct LocalStorageCommand {
     origin: String,
+    is_local: bool,
     target_id: String,
+    namespace: String,
     operation: LocalStorageOperation,
     id: i32,
     sink: Weak<SessionSink>,
@@ -70,6 +72,12 @@ pub struct LocalStorageCommand {
 impl LocalStorageCommand {
     /// The canonical first-party origin for the storage area.
     pub fn storage_origin(&self) -> &str { &self.origin }
+    /// Whether the operation addresses local storage.
+    pub fn is_local(&self) -> bool { self.is_local }
+    /// The target's persistent session-storage namespace.
+    pub fn session_namespace(&self) -> &str { &self.namespace }
+    /// The lifetime of the target owning a session storage namespace.
+    pub fn target_lifetime(&self) -> crate::endpoint::TargetLifetime { crate::endpoint::TargetLifetime::new(self.target_closed.clone()) }
     /// The requested operation.
     pub fn operation(&self) -> &LocalStorageOperation { &self.operation }
     /// Whether the original target and committed document are still current.
@@ -88,11 +96,15 @@ impl LocalStorageCommand {
         } else { match result {
             Ok(LocalStorageOutcome::Items(items)) if matches!(self.operation, LocalStorageOperation::GetItems) => (items_reply(self.id, &items), None),
             Ok(LocalStorageOutcome::Mutation(event)) if !matches!(self.operation, LocalStorageOperation::GetItems) => (reply(self.id, "{}"), event),
-            Ok(_) | Err(LocalStorageError::Unavailable) => (error(self.id, -32000, "Local storage unavailable", None), None),
+            Ok(_) | Err(LocalStorageError::Unavailable) => (error(self.id, -32000, self.unavailable_message(), None), None),
             Err(LocalStorageError::TargetGone) => (error(self.id, -32000, FRAME_MISSING, None), None),
         }};
         if let Some(sink) = self.sink.upgrade() { sink.push(&reply); }
         if let Some(event) = event { self.publish(&event, (!current).then_some(self.target_id.as_str())); }
+    }
+
+    fn unavailable_message(&self) -> &'static str {
+        if self.is_local { "Local storage unavailable" } else { "Session storage unavailable" }
     }
 
     fn publish(&self, event: &LocalStorageEvent, exclude: Option<&str>) {
@@ -101,20 +113,20 @@ impl LocalStorageCommand {
         let sessions = sessions.lock().expect("session registry is not poisoned");
         let recipients: Vec<_> = sessions.iter().filter_map(|(session, sink)| {
             let Session::Page(id) = session else { return None };
-            if exclude == Some(id.as_str()) { return None; }
+            if exclude == Some(id.as_str()) || (!self.is_local && id != &self.target_id) { return None; }
             let target = registry.get(id)?;
             if origin(&target.url).as_deref() != Some(&self.origin) { return None; }
             sink.upgrade().filter(|sink| sink.is_active() && sink.local_storage_enabled.load(Ordering::SeqCst))
         }).collect();
         drop(sessions);
         drop(registry);
-        let message = event_message(&self.origin, event);
+        let message = event_message(&self.origin, self.is_local, event);
         for sink in recipients { sink.push(&message); }
     }
 }
 impl Drop for LocalStorageCommand {
     fn drop(&mut self) {
-        if !self.answered && let Some(sink) = self.sink.upgrade() { sink.push(&error(self.id, -32000, "Local storage unavailable", None)); }
+        if !self.answered && let Some(sink) = self.sink.upgrade() { sink.push(&error(self.id, -32000, self.unavailable_message(), None)); }
     }
 }
 
@@ -140,7 +152,7 @@ fn items_reply(id: i32, items: &[(Vec<u16>, Vec<u16>)]) -> Vec<u8> {
     result.push_str("]}");
     reply(id, &result)
 }
-fn event_message(origin: &str, event: &LocalStorageEvent) -> Vec<u8> {
+fn event_message(origin: &str, is_local: bool, event: &LocalStorageEvent) -> Vec<u8> {
     let method = match event {
         LocalStorageEvent::Added { .. } => "domStorageItemAdded",
         LocalStorageEvent::Updated { .. } => "domStorageItemUpdated",
@@ -151,7 +163,7 @@ fn event_message(origin: &str, event: &LocalStorageEvent) -> Vec<u8> {
     crate::json::protocol_string(origin, &mut out);
     out.push_str(",\"storageKey\":");
     crate::json::protocol_string(&format!("{origin}/"), &mut out);
-    out.push_str(",\"isLocalStorage\":true}");
+    write!(out, ",\"isLocalStorage\":{is_local}}}").expect("writing to a string succeeds");
     match event {
         LocalStorageEvent::Added { name, value } => { out.push_str(",\"key\":"); utf16(name, &mut out); out.push_str(",\"newValue\":"); utf16(value, &mut out); }
         LocalStorageEvent::Updated { name, old_value, value } => { out.push_str(",\"key\":"); utf16(name, &mut out); out.push_str(",\"oldValue\":"); utf16(old_value, &mut out); out.push_str(",\"newValue\":"); utf16(value, &mut out); }
@@ -249,7 +261,7 @@ impl Handler {
             Ok(values) => values,
             Err(data) => return answer(error(id, -32602, "Invalid parameters", Some(&nested_error(&data, command.params())))),
         };
-        if storage[2] == Some(FieldValue::Bool(false)) { return answer(error(id, -32000, "Session storage unavailable", None)); }
+        let is_local = storage[2] == Some(FieldValue::Bool(true));
         let key = field_string(&storage[1]);
         let selected = if let Some(key) = key { key.strip_suffix('/') } else { field_string(&storage[0]) };
         let registry = self.registry();
@@ -263,7 +275,7 @@ impl Handler {
             b"DOMStorage.removeDOMStorageItem" => LocalStorageOperation::Remove { name: match &values[1] { Some(FieldValue::Utf16(name)) => name.clone(), _ => unreachable!() } },
             _ => LocalStorageOperation::Set { name: match &values[1] { Some(FieldValue::Utf16(name)) => name.clone(), _ => unreachable!() }, value: match &values[2] { Some(FieldValue::Utf16(value)) => value.clone(), _ => unreachable!() } },
         };
-        let request = LocalStorageCommand { origin: actual_origin.expect("a selected origin"), target_id: target_id.clone(), operation, id, sink: Arc::downgrade(sink), registry: Arc::downgrade(&self.registry), sessions: Arc::downgrade(&self.sessions), target_closed: target.closed(), document_replaced, answered: false };
+        let request = LocalStorageCommand { origin: actual_origin.expect("a selected origin"), is_local, target_id: target_id.clone(), namespace: target.session_namespace().to_owned(), operation, id, sink: Arc::downgrade(sink), registry: Arc::downgrade(&self.registry), sessions: Arc::downgrade(&self.sessions), target_closed: target.closed(), document_replaced, answered: false };
         drop(registry);
         drop(sender.try_send(request));
         answer(Vec::new())
@@ -315,6 +327,33 @@ mod tests {
         assert!(other.take_pending().is_empty());
         let wrong = r#"{"id":3,"method":"DOMStorage.getDOMStorageItems","params":{"storageId":{"securityOrigin":"http://b.test","isLocalStorage":true}}}"#;
         assert!(String::from_utf8(request(&handler, "a", &first, wrong)).unwrap().contains(FRAME_MISSING));
+    }
+
+    #[test]
+    fn session_storage_events_stay_with_the_target() {
+        let (handler, receiver, first, same, _) = setup();
+        let other_id = {
+            let mut registry = handler.registry();
+            let target = registry.create("about:blank");
+            let entry = registry.get_mut(&target.id).unwrap();
+            entry.url = "http://a.test/".to_owned();
+            entry.lifecycle.replace(&target.id, "loader-peer");
+            target.id
+        };
+        let (peer, _) = handler.open_session(Session::Page(other_id.clone()));
+        for (target, sink) in [("a", &first), ("a", &same), (other_id.as_str(), &peer)] {
+            request(&handler, target, sink, r#"{"id":1,"method":"DOMStorage.enable"}"#);
+        }
+        let set = r#"{"id":2,"method":"DOMStorage.setDOMStorageItem","params":{"storageId":{"securityOrigin":"http://a.test","isLocalStorage":false},"key":"\ud800","value":"\udfff"}}"#;
+        assert!(request(&handler, "a", &first, set).is_empty());
+        let command = smol::block_on(receiver.recv()).unwrap();
+        assert!(!command.is_local());
+        command.complete(Ok(LocalStorageOutcome::Mutation(Some(LocalStorageEvent::Added { name: vec![0xd800], value: vec![0xdfff] }))));
+        let messages = first.take_pending();
+        assert_eq!(messages[0], br#"{"id":2,"result":{}}"#);
+        assert!(String::from_utf8_lossy(&messages[1]).contains(r#""isLocalStorage":false"#));
+        assert_eq!(same.take_pending(), vec![messages[1].clone()]);
+        assert!(peer.take_pending().is_empty());
     }
 
     #[test]

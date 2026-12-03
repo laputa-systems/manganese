@@ -33,6 +33,7 @@ pub enum CtLogType {
 pub struct CtLog {
     pub id: [u8; 32],
     pub key: Vec<u8>,
+    pub description: String,
     pub log_type: CtLogType,
     pub operator: Vec<u8>,
     pub previous: Vec<(Vec<u8>, i64)>,
@@ -64,7 +65,7 @@ fn hash(text: &str) -> [u8; 32] {
     out
 }
 
-fn base64(text: &str) -> Vec<u8> {
+pub(crate) fn base64(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0;
@@ -137,6 +138,7 @@ pub fn load() -> TrustData {
                 data.ct_logs.push(CtLog {
                     id: hash(fields[1]),
                     key: base64(fields[2]),
+                    description: String::from_utf8(base64(fields[7])).expect("CT log descriptions are UTF-8"),
                     log_type,
                     operator: base64(fields[4]),
                     previous,
