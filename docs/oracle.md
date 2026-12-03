@@ -168,6 +168,42 @@ has digest `925ef27ae02d34b788eb33352b05fde2d3a8290020410d2f3ccd3749095b7ceb`.
 Skia, V8 and other inputs outside the Blink directory need separate accounting
 at the embedded renderer link.
 
+### Static Expat for the renderer reference
+
+The renderer link pulls Skia’s JPEG metadata decoder through its paint preview
+code. Skia reads XMP metadata with `SkDOM` and `SkXMLParser`. The reference
+executable imports eleven Expat functions, including `XML_SetHashSalt16Bytes`.
+Its other native runtime dependency beyond musl is GLib. Chromium's
+`base::CurrentThread` links the GLib message pump in this configuration.
+
+Build the static Expat candidate with the pinned Chromium builder. The recipe
+checks the four translation units, included files and MIT license from
+Chromium's Expat revision `a851869e111c06fbcdc89edf639abf5fc2b6deba`.
+It uses a fresh output directory and verifies the archive digest before
+publishing it there.
+
+```sh
+mkdir -p .work/tmp
+output=$(mktemp -d "$PWD/.work/tmp/expat.XXXXXXXX")
+docker run --rm --pull=never --read-only --network none --memory 384m --cpus 1 \
+  --user "$(id -u):$(id -g)" \
+  --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly \
+  --mount "type=bind,src=$PWD/oracle/harness/blink-embed,dst=/recipe,readonly" \
+  --mount "type=bind,src=$output,dst=/output" --entrypoint sh \
+  sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \
+  /recipe/static-expat.sh
+sha256sum "$output/libexpat.a"
+```
+
+Two builds produced `974dbf03a9239ad4e92372cbc34629fd6abaafd7e95b725f7d1798384b1b1c4b`.
+The pinned Skia objects parsed a nested XML element and decoded its attribute
+with both the builder’s shared Expat and this archive. The static Skia witness
+loaded only musl. Linking the same archive into the full renderer reference
+removed its shared Expat dependency. That executable loaded GLib and musl and
+created a Blink view and frame. Document commit and release qualification
+remain open. Chromium’s GN graph with `use_glib = false` selects the Linux
+epoll message pump. A linked renderer under that configuration remains open.
+
 ## Wayland client and seat
 
 Run the client against the pinned Tinyland compositor and the input fixture on the campaign host.
