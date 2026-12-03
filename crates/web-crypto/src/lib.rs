@@ -1,4 +1,4 @@
-//! A bounded Web Crypto backend for raw symmetric keys and SHA-2.
+//! A bounded Web Crypto backend for raw symmetric keys and SHA hashes.
 //!
 //! Unsupported valid AES-GCM parameters and HKDF hashes return `Error::Unsupported`.
 //! This crate does not implement browser bindings or origin isolation.
@@ -7,6 +7,8 @@ use graviola::aead::AesGcm;
 use graviola::hazmat::AesCbc;
 use graviola::hashing::{Hash, Sha256, Sha384, Sha512};
 use graviola::hashing::hmac::Hmac;
+use hmac::{Hmac as Sha1Hmac, KeyInit, Mac};
+use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
 mod jwk;
@@ -21,6 +23,7 @@ pub enum Error {
     Operation,
     QuotaExceeded,
     Unsupported,
+    Type,
 }
 
 impl std::fmt::Display for Error {
@@ -39,6 +42,7 @@ pub enum Extractability {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HashAlgorithm {
+    Sha1,
     Sha256,
     Sha384,
     Sha512,
@@ -46,10 +50,11 @@ pub enum HashAlgorithm {
 
 pub fn digest(hash: HashAlgorithm, data: &[u8]) -> Vec<u8> {
     match hash {
-        HashAlgorithm::Sha256 => Sha256::hash(data),
-        HashAlgorithm::Sha384 => Sha384::hash(data),
-        HashAlgorithm::Sha512 => Sha512::hash(data),
-    }.as_ref().to_vec()
+        HashAlgorithm::Sha1 => Sha1::digest(data).to_vec(),
+        HashAlgorithm::Sha256 => Sha256::hash(data).as_ref().to_vec(),
+        HashAlgorithm::Sha384 => Sha384::hash(data).as_ref().to_vec(),
+        HashAlgorithm::Sha512 => Sha512::hash(data).as_ref().to_vec(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -270,7 +275,7 @@ fn parameters<'a>(iv: &'a [u8], aad: &[u8], tag_bits: u16, data_len: usize) -> R
     iv.try_into().map_err(|_| Error::Unsupported)
 }
 
-/// A raw HMAC key with an associated SHA-2 hash and restricted usages.
+/// A raw HMAC key with an associated SHA hash and restricted usages.
 pub struct HmacKey {
     material: KeyMaterial,
     hash: HashAlgorithm,
@@ -285,7 +290,7 @@ impl HmacKey {
     /// Generates a key using the system RNG; omitted length selects the hash block size.
     pub fn generate(hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = ordered_usages(usages, &[KeyUsage::Sign, KeyUsage::Verify])?;
-        let length_bits = length_bits.unwrap_or(match hash { HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 });
+        let length_bits = length_bits.unwrap_or(match hash { HashAlgorithm::Sha1 | HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 });
         if length_bits == 0 { return Err(Error::Operation); }
         if usages.is_empty() { return Err(Error::Syntax); }
         let bytes = random_key_bytes(length_bits)?;
@@ -340,6 +345,7 @@ impl HmacKey {
     pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>, Error> {
         self.material.require(KeyUsage::Sign)?;
         Ok(match self.hash {
+            HashAlgorithm::Sha1 => sign_sha1(&self.material.bytes, data),
             HashAlgorithm::Sha256 => sign::<Sha256>(&self.material.bytes, data),
             HashAlgorithm::Sha384 => sign::<Sha384>(&self.material.bytes, data),
             HashAlgorithm::Sha512 => sign::<Sha512>(&self.material.bytes, data),
@@ -349,6 +355,11 @@ impl HmacKey {
     pub fn verify(&self, signature: &[u8], data: &[u8]) -> Result<bool, Error> {
         self.material.require(KeyUsage::Verify)?;
         Ok(match self.hash {
+            HashAlgorithm::Sha1 => {
+                let mut hmac = Sha1Hmac::<Sha1>::new_from_slice(&self.material.bytes).expect("HMAC accepts any key length");
+                hmac.update(data);
+                hmac.verify_slice(signature).is_ok()
+            }
             HashAlgorithm::Sha256 => verify::<Sha256>(&self.material.bytes, signature, data),
             HashAlgorithm::Sha384 => verify::<Sha384>(&self.material.bytes, signature, data),
             HashAlgorithm::Sha512 => verify::<Sha512>(&self.material.bytes, signature, data),
@@ -357,7 +368,13 @@ impl HmacKey {
 }
 
 fn hmac_alg(hash: HashAlgorithm) -> &'static str {
-    match hash { HashAlgorithm::Sha256 => "HS256", HashAlgorithm::Sha384 => "HS384", HashAlgorithm::Sha512 => "HS512" }
+    match hash { HashAlgorithm::Sha1 => "HS1", HashAlgorithm::Sha256 => "HS256", HashAlgorithm::Sha384 => "HS384", HashAlgorithm::Sha512 => "HS512" }
+}
+
+fn sign_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut hmac = Sha1Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
+    hmac.update(data);
+    hmac.finalize().into_bytes().to_vec()
 }
 
 fn sign<H: Hash>(key: &[u8], data: &[u8]) -> Vec<u8> {
@@ -391,6 +408,7 @@ impl HkdfKey {
         self.0.require(KeyUsage::DeriveBits)?;
         if length_bits % 8 != 0 { return Err(Error::Operation); }
         let provider = match hash {
+            HashAlgorithm::Sha1 => return Err(Error::Unsupported),
             HashAlgorithm::Sha256 => rustls_graviola::suites::TLS13_AES_128_GCM_SHA256.hkdf_provider,
             HashAlgorithm::Sha384 => rustls_graviola::suites::TLS13_AES_256_GCM_SHA384.hkdf_provider,
             HashAlgorithm::Sha512 => return Err(Error::Unsupported),
@@ -403,9 +421,20 @@ impl HkdfKey {
     }
 }
 
-/// Hash choices for PBKDF2. SHA-1 is recognized but unavailable in the provider.
+/// Hash choices for PBKDF2.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Pbkdf2Hash { Sha1, Sha256, Sha384, Sha512 }
+
+/// Parameters for deriving a key from a PBKDF2 password.
+#[derive(Clone, Copy, Debug)]
+pub struct Pbkdf2Parameters<'a> {
+    /// Hash used by PBKDF2's pseudorandom function.
+    pub hash: Pbkdf2Hash,
+    /// Salt supplied by the caller.
+    pub salt: &'a [u8],
+    /// Number of PBKDF2 iterations; zero is rejected.
+    pub iterations: u32,
+}
 
 /// A nonextractable raw PBKDF2 key with restricted usages.
 pub struct Pbkdf2Key(KeyMaterial);
@@ -426,9 +455,74 @@ impl Pbkdf2Key {
     pub fn derive_bits(&self, hash: Pbkdf2Hash, salt: &[u8], iterations: u32, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::DeriveBits)?;
         let length = length_bits.ok_or(Error::Operation)?;
+        self.derive(hash, salt, iterations, length)
+    }
+
+    /// Derives an AES-GCM key using the password's derive-key permission.
+    ///
+    /// # Errors
+    /// Rejects invalid usage, unsupported key lengths and invalid PBKDF2 parameters.
+    pub fn derive_aes_gcm(&self, params: Pbkdf2Parameters<'_>, length_bits: u16,
+        extractable: Extractability, usages: &[KeyUsage]) -> Result<AesGcmKey, Error> {
+        let (bytes, usages) = self.derive_aes_material(params, length_bits, usages)?;
+        AesGcmKey::import_raw(&bytes, extractable, &usages)
+    }
+
+    /// Derives an AES-CBC key using the password's derive-key permission.
+    ///
+    /// # Errors
+    /// Rejects invalid usage, unsupported key lengths and invalid PBKDF2 parameters.
+    pub fn derive_aes_cbc(&self, params: Pbkdf2Parameters<'_>, length_bits: u16,
+        extractable: Extractability, usages: &[KeyUsage]) -> Result<AesCbcKey, Error> {
+        let (bytes, usages) = self.derive_aes_material(params, length_bits, usages)?;
+        AesCbcKey::import_raw(&bytes, extractable, &usages)
+    }
+
+    fn derive_aes_material(&self, params: Pbkdf2Parameters<'_>, length_bits: u16,
+        usages: &[KeyUsage]) -> Result<(Zeroizing<Vec<u8>>, Vec<KeyUsage>), Error> {
+        self.0.require(KeyUsage::DeriveKey)?;
+        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
+        if usages.is_empty() { return Err(Error::Syntax); }
+        if !matches!(length_bits, 128 | 256) { return Err(Error::Operation); }
+        let bytes = Zeroizing::new(self.derive(params.hash, params.salt, params.iterations, usize::from(length_bits))?);
+        Ok((bytes, usages))
+    }
+
+    /// Derives an HMAC key, using the hash block size when the length is omitted.
+    ///
+    /// # Errors
+    /// Rejects invalid usage, zero or non-byte-aligned lengths and invalid PBKDF2 parameters.
+    pub fn derive_hmac(&self, params: Pbkdf2Parameters<'_>, hash: HashAlgorithm, length_bits: Option<u32>,
+        extractable: Extractability, usages: &[KeyUsage]) -> Result<HmacKey, Error> {
+        self.0.require(KeyUsage::DeriveKey)?;
+        let usages = ordered_usages(usages, &[KeyUsage::Sign, KeyUsage::Verify])?;
+        if usages.is_empty() { return Err(Error::Syntax); }
+        let length = length_bits.unwrap_or(match hash { HashAlgorithm::Sha1 | HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 });
+        if length == 0 { return Err(Error::Type); }
+        let bytes = Zeroizing::new(self.derive(params.hash, params.salt, params.iterations, length as usize)?);
+        HmacKey::import_raw_with_length(&bytes, hash, Some(length), extractable, &usages)
+    }
+
+    /// PBKDF2 password keys cannot be exported in Web Crypto.
+    ///
+    /// # Errors
+    /// Always returns [`Error::Unsupported`].
+    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { Err(Error::Unsupported) }
+
+    fn derive(&self, hash: Pbkdf2Hash, salt: &[u8], iterations: u32, length: usize) -> Result<Vec<u8>, Error> {
         if !length.is_multiple_of(8) || iterations == 0 { return Err(Error::Operation); }
         match hash {
-            Pbkdf2Hash::Sha1 => Err(Error::Unsupported),
+            Pbkdf2Hash::Sha1 => {
+                let mac = Sha1Hmac::<Sha1>::new_from_slice(&self.0.bytes).expect("HMAC accepts any key length");
+                pbkdf2_with(salt, iterations, length / 8, 20, |input, suffix, output| {
+                    let mut mac = mac.clone();
+                    mac.update(input);
+                    mac.update(suffix);
+                    let mut result = mac.finalize().into_bytes();
+                    output.copy_from_slice(&result);
+                    result.zeroize();
+                })
+            }
             Pbkdf2Hash::Sha256 => pbkdf2::<Sha256>(&self.0.bytes, salt, iterations, length / 8),
             Pbkdf2Hash::Sha384 => pbkdf2::<Sha384>(&self.0.bytes, salt, iterations, length / 8),
             Pbkdf2Hash::Sha512 => pbkdf2::<Sha512>(&self.0.bytes, salt, iterations, length / 8),
@@ -438,27 +532,32 @@ impl Pbkdf2Key {
 
 fn pbkdf2<H: Hash + Clone>(password: &[u8], salt: &[u8], iterations: u32, length: usize) -> Result<Vec<u8>, Error> {
     let digest_length = H::zeroed_output().as_ref().len();
+    let mac = Hmac::<H>::new(password);
+    pbkdf2_with(salt, iterations, length, digest_length, |input, suffix, output| {
+        let mut mac = mac.clone();
+        mac.update(input);
+        mac.update(suffix);
+        let mut result = mac.finish();
+        output.copy_from_slice(result.as_ref());
+        result.as_mut().zeroize();
+    })
+}
+
+fn pbkdf2_with(salt: &[u8], iterations: u32, length: usize, digest_length: usize,
+    mac: impl Fn(&[u8], &[u8], &mut [u8])) -> Result<Vec<u8>, Error> {
     let blocks = length.div_ceil(digest_length);
     if blocks > u32::MAX as usize { return Err(Error::Operation); }
     let mut result = Zeroizing::new(Vec::new());
     result.try_reserve_exact(length).map_err(|_| Error::Operation)?;
-    let mac = Hmac::<H>::new(password);
     let mut previous = Zeroizing::new(vec![0; digest_length]);
     let mut block = Zeroizing::new(vec![0; digest_length]);
+    let mut next = Zeroizing::new(vec![0; digest_length]);
     for index in 1..=blocks {
-        let mut first = mac.clone();
-        first.update(salt);
-        first.update((index as u32).to_be_bytes());
-        let mut output = first.finish();
-        previous.copy_from_slice(output.as_ref());
-        output.as_mut().zeroize();
+        mac(salt, &(index as u32).to_be_bytes(), &mut previous);
         block.copy_from_slice(&previous);
         for _ in 1..iterations {
-            let mut next = mac.clone();
-            next.update(&previous);
-            let mut output = next.finish();
-            previous.copy_from_slice(output.as_ref());
-            output.as_mut().zeroize();
+            mac(&previous, &[], &mut next);
+            previous.copy_from_slice(&next);
             for (byte, value) in block.iter_mut().zip(previous.iter()) { *byte ^= value; }
         }
         let take = (length - result.len()).min(digest_length);

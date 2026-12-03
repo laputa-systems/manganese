@@ -147,15 +147,9 @@ def main() -> None:
     expected = dict(line.split('=', 1) for line in rust.stdout.splitlines())
     with tempfile.TemporaryDirectory(prefix='web-crypto-pbkdf2-', dir=scratch) as profile, origin() as url:
         actual = frozen(browser, Path(profile), url, 'pbkdf2.js')
-    native_only = {key: actual.pop(key) for key in ('SHA-1-1', 'SHA-1-2', 'SHA-1-4096', 'export')}
-    if native_only != {'SHA-1-1': '0c60c80f961f0e71f3a9b524af6012062fe037a6e0f0eb94fe8fc46bdc637164',
-                       'SHA-1-2': 'ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957cae93136266537a8d7bf4b76',
-                       'SHA-1-4096': '4b007901b765489abead49d926f721d065a429c12e463f6c4cd79401085b03db',
-                       'export': 'NotSupportedError'}:
-        raise AssertionError(f'unexpected native-only PBKDF2 observations: {native_only!r}')
     if actual != expected:
         raise AssertionError(f'Hydrogen: {actual!r}\nRust: {expected!r}')
-    print(f'matched {len(expected)} PBKDF2 observations; SHA-1 and export remain native-only')
+    print(f'matched {len(expected)} PBKDF2 observations')
 
 
 if __name__ == '__main__':
