@@ -166,6 +166,11 @@ For a client-owned selection, a second client requests text and checks the bytes
 written by the owner. Clearing the selection delivers cancellation to the owner.
 The pointer fixture also checks the source and discrete steps of a wheel event.
 
+The drag fixture uses a separately built Tinyland producer at `d54fc33`. It checks
+sourced Copy transfers and source-less motion, local drop, cancellation outside the
+origin client, and exclusion of another client. The pinned compositor cancels both
+drag types. The compositor pin remains unchanged.
+
 Use the same peer binaries with `crates/input-xkb/test-peer.sh` to test the
 keyboard consumer. Tinyland supplies its keymap, the A key press and release,
 and the repeat settings. The fixture then applies Shift and Caps Lock modifier

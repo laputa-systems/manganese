@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,38 @@ def evidence():
 
 
 class NegativeControls(unittest.TestCase):
+    def test_compositor_rebuilds_after_remote_host_module_changes(self):
+        scratch = contract.launch.ROOT / '.work/tmp'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            launch = root / 'launch'
+            host_root = launch / 'remote-host'
+            module = host_root / 'src/nested/local_drag.rs'
+            module.parent.mkdir(parents=True)
+            for path in (host_root / 'Cargo.toml', host_root / 'Cargo.lock', module):
+                path.write_text('fixture')
+                os.utime(path, ns=(1_000_000_000, 1_000_000_000))
+            compositor = root / 'compositor'
+            compositor.mkdir()
+            for name in ('tinyland', 'remote-host'):
+                path = compositor / name
+                path.write_text('cached')
+                os.utime(path, ns=(2_000_000_000, 2_000_000_000))
+            source = root / 'source'
+            source.mkdir()
+            (source / 'Cargo.toml').write_text('fixture')
+            build = root / '.work/tmp/tinyland-target/x86_64-unknown-linux-musl/debug'
+            build.mkdir(parents=True)
+            for name in ('tinyland', 'manganese-remote-host'):
+                (build / name).write_text('rebuilt')
+            with mock.patch.multiple(contract.launch, ROOT=root, LAUNCH=launch, COMPOSITOR=compositor, TINYLAND_SOURCE=source), mock.patch.object(contract.launch, 'checked') as checked:
+                self.assertEqual(contract.launch.ensure_compositor().read_text(), 'cached')
+                checked.assert_not_called()
+                os.utime(module, ns=(3_000_000_000, 3_000_000_000))
+                self.assertEqual(contract.launch.ensure_compositor().read_text(), 'rebuilt')
+                self.assertEqual(checked.call_count, 2)
+
     def test_replacing_a_running_peer(self):
         scratch = contract.launch.ROOT / '.work/tmp'
         scratch.mkdir(parents=True, exist_ok=True)
