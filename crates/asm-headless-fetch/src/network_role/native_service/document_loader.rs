@@ -27,6 +27,7 @@ pub struct DocumentGet {
     target: String,
     fields: RequestInfo,
     activation: crate::UserActivation,
+    kind: super::document_start::DocumentKind,
 }
 
 impl DocumentGet {
@@ -41,7 +42,8 @@ impl DocumentGet {
             return Err(FetchError::InvalidTarget);
         }
         let (agent, language) = NetworkContextHeaders::values(context);
-        Ok(Self { target: target.to_owned(), activation: crate::UserActivation::Active, fields: crate::navigation_info_with_defaults(target, agent.as_bytes(), language.as_bytes()) })
+        Ok(Self { target: target.to_owned(), activation: crate::UserActivation::Active, kind: super::document_start::DocumentKind::Navigation,
+            fields: crate::navigation_info_with_defaults(target, agent.as_bytes(), language.as_bytes()) })
     }
 
     pub(in crate::network_role) fn follow(&self, target: String, updates: super::document_redirect::HeaderUpdates) -> io::Result<Self> {
@@ -58,9 +60,13 @@ impl DocumentGet {
             fields.remove(b"Proxy-Authorization");
         }
         updates.apply(&mut fields);
-        let info = crate::navigation_info_from_headers(url, &self.fields.user_agent, &self.fields.accept_language,
-            self.activation, fields.into_fields());
-        Ok(Self { target, fields: info, activation: self.activation })
+        let info = match self.kind {
+            super::document_start::DocumentKind::Navigation => crate::navigation_info_from_headers(url, &self.fields.user_agent, &self.fields.accept_language,
+                self.activation, fields.into_fields()),
+            super::document_start::DocumentKind::DownloadResume => super::document_request::download_request_info(url,
+                &self.fields.user_agent, &self.fields.accept_language, fields.into_fields()),
+        };
+        Ok(Self { target, fields: info, activation: self.activation, kind: self.kind })
     }
 
     /// Issues this GET through the configured SOCKS relay and verifies HTTPS using the supplied trust policy.
@@ -106,7 +112,7 @@ impl DocumentLoaderStart {
         if payload[..20] != expected[..20] || payload[24..48] != expected[24..48] || payload[56..] != expected[56..] {
             return Err(protocol("unsupported document factory request or isolation context"));
         }
-        let request = DocumentGet { target: fields.target.clone(), activation: fields.activation, fields: fields.into_request_info(context)? };
+        let request = DocumentGet { target: fields.target.clone(), activation: fields.activation, kind: fields.kind, fields: fields.into_request_info(context)? };
         Ok(Self { request_id, request, loader, client })
     }
 }
@@ -207,5 +213,34 @@ mod tests {
         let mut invalid = context.document_get_message(-7, target).unwrap();
         invalid[104 + 88] |= 3;
         assert!(DocumentLoaderStart::decode(&invalid, endpoints(), &context).is_err());
+    }
+
+    #[test]
+    fn followed_download_request_preserves_range_and_empty_fetch_destination() {
+        let context = NetworkContextHeaders::default();
+        let fields = [
+            (b"Range".to_vec(), b"bytes=131072-".to_vec()),
+            (b"If-Range".to_vec(), b"\"download-restart\"".to_vec()),
+            (b"Accept-Encoding".to_vec(), b"identity".to_vec()),
+            (b"Authorization".to_vec(), b"test-credential".to_vec()),
+            (b"Proxy-Authorization".to_vec(), b"test-proxy-credential".to_vec()),
+            (b"Cookie".to_vec(), b"test=cookie".to_vec()),
+        ];
+        let message = context.download_resume("https://one.test/attachment", &fields, None).unwrap();
+        for (target, same_origin) in [("https://one.test/next", true), ("https://two.test/next", false)] {
+            let start = DocumentLoaderStart::decode(&message, endpoints(), &context).unwrap();
+            let follow = super::super::document_redirect::follow_message(target, context.user_agent.as_bytes()).unwrap();
+            let updates = super::super::document_redirect::HeaderUpdates::decode(&follow).unwrap();
+            let request = start.request.follow(target.to_owned(), updates).unwrap();
+            let prepared = http1::client::PreparedRequest::new(&request.fields).unwrap();
+            assert_eq!(prepared.header(b"Range"), Some(b"bytes=131072-".as_slice()));
+            assert_eq!(prepared.header(b"If-Range"), Some(b"\"download-restart\"".as_slice()));
+            assert_eq!(prepared.header(b"Accept-Encoding"), Some(b"identity".as_slice()));
+            assert_eq!(prepared.header(b"Sec-Fetch-Dest"), Some(b"empty".as_slice()));
+            assert_eq!(prepared.header(b"Sec-Fetch-User"), None);
+            assert_eq!(prepared.header(b"Cookie"), None);
+            assert_eq!(prepared.header(b"Authorization").is_some(), same_origin);
+            assert_eq!(prepared.header(b"Proxy-Authorization").is_some(), same_origin);
+        }
     }
 }

@@ -74,22 +74,23 @@ pub(super) struct DocumentRequestFields {
     pub cache_load: http1::request::CacheLoad,
 }
 
+pub(super) fn download_request_info(url: RequestUrl, user_agent: &[u8], language: &[u8], mut headers: Vec<(Vec<u8>, Vec<u8>)>) -> RequestInfo {
+    if url.is_cryptographic() || url.is_localhost() {
+        for (name, value) in [(b"Sec-Fetch-Site".as_slice(), b"none".as_slice()), (b"Sec-Fetch-Mode", b"navigate"), (b"Sec-Fetch-Dest", b"empty")] {
+            headers.push((name.to_vec(), value.to_vec()));
+        }
+    }
+    RequestInfo { url, method: b"GET".to_vec(), cache_load: http1::request::CacheLoad::Normal,
+        upload: http1::request::UploadBody::None, caller_headers: headers, referrer: None,
+        user_agent: user_agent.to_vec(), accept_language: language.to_vec(), cookie_line: Vec::new() }
+}
+
 impl DocumentRequestFields {
     pub fn into_request_info(self, context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
         let url = RequestUrl::parse(&self.target).map_err(|_| invalid())?;
         let mut info = match self.kind {
             DocumentKind::Navigation => crate::navigation_info_from_headers(url, context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.activation, self.headers),
-            DocumentKind::DownloadResume => {
-                let mut headers = self.headers;
-                if url.is_cryptographic() || url.is_localhost() {
-                    for (name, value) in [(b"Sec-Fetch-Site".as_slice(), b"none".as_slice()), (b"Sec-Fetch-Mode", b"navigate"), (b"Sec-Fetch-Dest", b"empty")] {
-                        headers.push((name.to_vec(), value.to_vec()));
-                    }
-                }
-                RequestInfo { url, method: b"GET".to_vec(), cache_load: http1::request::CacheLoad::Normal,
-                    upload: http1::request::UploadBody::None, caller_headers: headers, referrer: None,
-                    user_agent: context.user_agent.as_bytes().to_vec(), accept_language: context.accept_language.as_bytes().to_vec(), cookie_line: Vec::new() }
-            }
+            DocumentKind::DownloadResume => download_request_info(url, context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.headers),
         };
         info.referrer = self.referrer;
         info.cache_load = self.cache_load;
