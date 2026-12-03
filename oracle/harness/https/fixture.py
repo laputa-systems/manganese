@@ -188,8 +188,13 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
     session = launch.open_session(run_dir, archive)
     browser = None
     try:
-        encoded = b64(json.dumps(policy).encode())
-        session.root(f'mkdir -p {policy_dir} && echo {encoded} | base64 -d > {policy_dir}/{policy_file} && chmod 644 {policy_dir}/{policy_file}')
+        contents = json.dumps(policy).encode()
+        encoded = b64(contents)
+        path = f'{policy_dir}/{policy_file}'
+        receipt = session.root(f'mkdir -p {policy_dir} && echo {encoded} | base64 -d > {path} && chmod 644 {path} && sha256sum < {path}',
+                               timeout=30)
+        if receipt.split()[:1] != [hashlib.sha256(contents).hexdigest()]:
+            raise RuntimeError('the reference browser container did not confirm installation of its managed certificate policy')
         _, browser = session.start_browser('headless', extra=extra)
         command = ['python3', '-B', '/https-fixture/sidecar.py', json.dumps(config)]
         mounts = {ROOT / 'oracle/harness/https': '/https-fixture:ro', files: '/fixture:ro'}

@@ -210,8 +210,8 @@ class Session:
             f" && ln -s {appliance.INSTALL_ROOT}/chrome {appliance.LAUNCHER_LINK}"
         )
 
-    def root(self, script: str) -> str:
-        return checked(["docker", "exec", self.name, "sh", "-c", script])
+    def root(self, script: str, *, timeout: float | None = None) -> str:
+        return checked(["docker", "exec", self.name, "sh", "-c", script], timeout=timeout)
 
     def as_browser(self, command: list[str], environment: dict[str, str]) -> list[str]:
         """A docker exec command line that runs COMMAND as the browser user with exactly ENVIRONMENT."""
