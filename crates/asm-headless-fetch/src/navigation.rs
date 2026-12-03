@@ -508,7 +508,13 @@ impl NavigationService {
         let has_restored = !restored.is_empty();
         if has_restored {
             registry.close(launch::PAGE_ID);
-            for tab in restored { registry.restore(&tab.url, tab.namespace); }
+            let selected = session_lease.as_ref().and_then(|lease| lease.selected_index());
+            let mut selected_target = None;
+            for (index, tab) in restored.into_iter().enumerate() {
+                let target = registry.restore(&tab.url, tab.namespace);
+                if Some(index) == selected { selected_target = Some(target.id); }
+            }
+            if let Some(id) = selected_target { registry.activate(&id); }
         }
         let network_diagnostics = matches!(transport, TransportConfig::Process(_)).then(|| Arc::new(OnceLock::new()));
         let diagnostics = network_diagnostics.clone();
@@ -696,10 +702,11 @@ impl NavigationService {
         self.worker.take().expect("the navigation service owns its worker").join()
             .map_err(|_| io::Error::other("navigation worker failed during shutdown"))??;
         if let Some(lease) = &self.session_lease {
-            let tabs: Vec<_> = self.endpoint.session_pages()?.into_iter().map(|(url, namespace, navigations)| profile_sessions::SessionUpdate {
-                tab: profile_sessions::RestoredTab { url, namespace }, navigations,
+            let session = self.endpoint.session_pages()?;
+            let tabs: Vec<_> = session.pages.into_iter().map(|page| profile_sessions::SessionUpdate {
+                tab: profile_sessions::RestoredTab { url: page.url, namespace: page.namespace }, navigations: page.navigations,
             }).collect();
-            lease.save_updates(&tabs)?;
+            lease.save_updates_with_selection(&tabs, session.selected_index)?;
         }
         Ok(())
     }
