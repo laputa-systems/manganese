@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
+tinyland=${1:?usage: test-peer.sh TINYLAND REMOTE_HOST XKB_ROOT}
+remote_host=${2:?usage: test-peer.sh TINYLAND REMOTE_HOST XKB_ROOT}
+TINYLAND_XKB_ROOT=${3:?usage: test-peer.sh TINYLAND REMOTE_HOST XKB_ROOT}
+export TINYLAND_XKB_ROOT
+mkdir -p "$root/.work/tmp" "$HOME/.s"
+runtime=$(mktemp -d "$HOME/.s/manganese-wayland-XXXXXX")
+output=$(mktemp -d "$root/.work/tmp/wayland-peer-XXXXXX")
+trap 'rm -r "$runtime" "$output"' EXIT HUP INT TERM
+PATH="$HOME/.cargo/bin:$PATH"
+export PATH
+RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --example peer
+printf '\001\002\003\377\004\005\006\377' > "$output/expected"
+XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$root/target/x86_64-unknown-linux-musl/debug/examples/peer" &
+pid=$!
+count=0
+while [ "$count" -lt 100 ]; do
+    if cmp -s "$output/expected" "$output/frame.rgba"; then
+        : > "$runtime/observed"
+        break
+    fi
+    sleep 0.1
+    count=$((count + 1))
+done
+wait "$pid"
+test -f "$runtime/observed"

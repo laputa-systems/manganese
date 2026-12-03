@@ -1,0 +1,9 @@
+[package]
+name = "ozone-wayland"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+wayland-client = { path = "../../vendor/wayland-rs/wayland-client" }
+wayland-protocols = { path = "../../vendor/wayland-rs/wayland-protocols", features = ["client"] }

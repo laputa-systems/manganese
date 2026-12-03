@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["wayland-client", "wayland-backend", "wayland-scanner", "wayland-server", "wayland-sys", "wayland-protocols"]
