@@ -402,12 +402,12 @@ impl ResourceTransport<'_> {
                 let fields = RequestFields::from_info(info, process.headers.as_ref());
                 let response = match stream {
                     Some(stream) => {
-                        let parameters = RequestParameters::StreamedResource { fields, pool_key };
+                        let parameters = RequestParameters::StreamedResource { fields, pool_key, cookie_policy: None };
                         Box::pin(process.request_with_body(url, parameters, None, |head| std::future::ready(observe(head)),
                             |bytes| stream.send(bytes))).await
                             .map_err(|failure| failure.error)
                     }
-                    None => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key }, observe)).await,
+                    None => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy: None }, observe)).await,
                 };
                 response.map(|completed| completed.response).map_err(FetchError::NetworkRole)
             }

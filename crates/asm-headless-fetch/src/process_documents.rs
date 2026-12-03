@@ -588,7 +588,7 @@ mod tests {
     }
 
     fn parameters(url: &str) -> RequestParameters {
-        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url), None), pool_key: None }
+        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url), None), pool_key: None, cookie_policy: None }
     }
 
     #[test]

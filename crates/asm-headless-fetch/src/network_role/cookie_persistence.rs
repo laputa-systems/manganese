@@ -81,6 +81,23 @@ impl TryFrom<CookieRow> for CanonicalCookie {
     }
 }
 
+/// The browser authorizes cookie access for a resource or explicitly omits it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum ResourceCookies { Omit, Include(ResourceContext) }
+
+/// Browser-selected resource context; permission and credentials are decided by the browser.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ResourceContext {
+    pub same_site: bool,
+    pub partition: Option<(String, bool)>,
+}
+impl From<ResourceContext> for cookies::ResourceCookieContext {
+    fn from(context: ResourceContext) -> Self {
+        Self { same_site: if context.same_site { cookies::ResourceSameSite::SameSite } else { cookies::ResourceSameSite::CrossSite },
+            partition: context.partition.map(|(top_level_site, has_cross_site_ancestor)| PartitionKey { top_level_site, has_cross_site_ancestor }) }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Change { Add(CookieRow), Delete(CookieRow), UpdateAccess(CookieRow) }
 
@@ -297,6 +314,8 @@ async fn send_bounded(socket: &Socket, message: &impl Serialize) -> io::Result<(
 enum Operation {
     Header { url: String, reply: smol::channel::Sender<io::Result<String>> },
     Receive { url: String, values: Vec<String>, reply: smol::channel::Sender<io::Result<()>> },
+    ResourceHeader { url: String, context: ResourceContext, reply: smol::channel::Sender<io::Result<String>> },
+    ResourceReceive { url: String, context: ResourceContext, values: Vec<String>, reply: smol::channel::Sender<io::Result<()>> },
 }
 
 pub(super) struct Owner { send: smol::channel::Sender<Operation> }
@@ -316,6 +335,16 @@ impl Owner {
         self.send.send(Operation::Receive { url: url.to_owned(), values, reply }).await.map_err(|_| protocol("cookie owner closed"))?;
         result.recv().await.map_err(|_| protocol("cookie owner closed"))?
     }
+    pub(super) async fn resource_header(&self, url: &str, context: ResourceContext) -> io::Result<String> {
+        let (reply, result) = smol::channel::bounded(1);
+        self.send.send(Operation::ResourceHeader { url: url.to_owned(), context, reply }).await.map_err(|_| protocol("cookie owner closed"))?;
+        result.recv().await.map_err(|_| protocol("cookie owner closed"))?
+    }
+    pub(super) async fn resource_receive(&self, url: &str, context: ResourceContext, values: Vec<String>) -> io::Result<()> {
+        let (reply, result) = smol::channel::bounded(1);
+        self.send.send(Operation::ResourceReceive { url: url.to_owned(), context, values, reply }).await.map_err(|_| protocol("cookie owner closed"))?;
+        result.recv().await.map_err(|_| protocol("cookie owner closed"))?
+    }
 }
 impl Actor {
     pub(super) async fn run(mut self, socket: std::rc::Rc<Socket>) {
@@ -327,6 +356,26 @@ impl Actor {
                         Err(error) => Err(io::Error::other(error)),
                     };
                     // Cancellation may discard the reply; the persistence operation still completes.
+                    let _ = reply.send(result).await;
+                }
+                Operation::ResourceHeader { url, context, reply } => {
+                    let context = context.into();
+                    let result = match self.jar.resource_header(&url, &context) {
+                        Ok(pending) => persist(&socket, pending).await,
+                        Err(error) => Err(io::Error::other(error)),
+                    };
+                    let _ = reply.send(result).await;
+                }
+                Operation::ResourceReceive { url, context, values, reply } => {
+                    let context = context.into();
+                    let mut result = Ok(());
+                    for value in values {
+                        result = match self.jar.set_from_resource(&url, &value, &context) {
+                            Ok(pending) => persist(&socket, pending).await.map(|_| ()),
+                            Err(error) => Err(io::Error::other(error)),
+                        };
+                        if result.is_err() { break; }
+                    }
                     let _ = reply.send(result).await;
                 }
                 Operation::Receive { url, values, reply } => {

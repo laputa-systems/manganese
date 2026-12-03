@@ -103,8 +103,8 @@ pub(crate) enum ServerMessage {
 pub(crate) enum RequestParameters {
     Raw,
     Document { fields: RequestFields, transfer: DocumentTransfer, capture_cache_body: bool },
-    Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
-    StreamedResource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
+    Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
+    StreamedResource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
     #[serde(skip)]
     NativeDocument { fields: RequestInfo, transfer: DocumentTransfer, capture_cache_body: bool },
 }
@@ -664,6 +664,13 @@ impl SocketMessage for ClientMessage {
                 if *sequence != expected { return Err(protocol("cookie acknowledgement sequence mismatch")); }
                 send.try_send(*committed).map_err(|_| protocol("cookie acknowledgement receiver closed"))
             }
+            Self::Fetch { parameters: RequestParameters::Resource { fields, cookie_policy: Some(_), .. }
+                | RequestParameters::StreamedResource { fields, cookie_policy: Some(_), .. }, .. } => {
+                if !cfg!(test) || !fields.cookie_line.is_empty() || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
+                    return Err(protocol("invalid resource cookie owner"));
+                }
+                Ok(())
+            }
             Self::SubscribeNativeCookies | Self::DocumentCompanion { .. } | Self::Fetch { .. } => socket.worker_cookies.borrow_mut().browser_owned(),
             Self::StartDocument(_) => socket.worker_cookies.borrow_mut().begin_native_document(),
             _ => Ok(()),
@@ -1171,7 +1178,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         let peer = ExchangePeer { socket: &socket, id, trace: companion.trace };
                         let result = match peer.mark(WorkerPhase::FactoryStarted).await {
                             Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads),
-                                Some(document_pipe::OneHop::new(&socket, loader, client, &target, transport.relay, cancelled.clone()))).await,
+                                Some(document_pipe::OneHop::new(&socket, loader, client, &target, transport.relay, cancelled.clone())), None).await,
                             Err(error) => Err(error),
                         };
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
@@ -1217,6 +1224,10 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
             }
             Some(ClientMessage::Fetch { id, url, parameters, trace }) if id > last => {
                 last = id;
+                let cookie_policy = match &parameters {
+                    RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. } if cfg!(test) => cookie_policy.clone(),
+                    _ => None,
+                };
                 if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
                     let peer = ExchangePeer { socket, id, trace };
                     peer.finish(ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
@@ -1235,7 +1246,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let transport = Rc::clone(&transport);
                     let task = executor.spawn(async move {
                         let peer = ExchangePeer { socket: &socket, id, trace };
-                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads, None).await;
+                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads, None, cookie_policy).await;
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
                         result
                     });
@@ -1291,12 +1302,13 @@ impl ExchangePeer<'_> {
 
 async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
-    downloads: Option<smol::channel::Receiver<()>>, mut native: Option<document_pipe::OneHop<'_>>) -> io::Result<()> {
+    downloads: Option<smol::channel::Receiver<()>>, mut native: Option<document_pipe::OneHop<'_>>,
+    cookie_policy: Option<cookie_persistence::ResourceCookies>) -> io::Result<()> {
     let id = peer.id;
     peer.mark(WorkerPhase::Started).await?;
     let truncated = RefCell::new(None);
     let payload_length = std::cell::Cell::new(0);
-    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, &truncated, &mut native, &payload_length).await {
+    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, &truncated, &mut native, &payload_length, cookie_policy).await {
         Ok(Some(response)) => response,
         Ok(None) => return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await,
         Err(error) if error.kind() == io::ErrorKind::Unsupported && native.is_some() => {
@@ -1344,15 +1356,40 @@ enum Exchange {
     Finished(Result<ProcessResponse, FetchError>),
 }
 
+async fn apply_resource_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, cookie_persistence::ResourceContext)>,
+    url: &str, head: &NetworkHead) -> io::Result<()> {
+    if let Some((owner, context)) = owner {
+        let values = head.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
+            .filter_map(|(_, value)| std::str::from_utf8(value).ok().map(str::to_owned)).collect();
+        owner.resource_receive(url, context.clone(), values).await?;
+    }
+    Ok(())
+}
+
 async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
-    downloads: Option<smol::channel::Receiver<()>>, truncated: &RefCell<Option<Vec<u8>>>, native: &mut Option<document_pipe::OneHop<'_>>, payload_length: &std::cell::Cell<u64>)
+    downloads: Option<smol::channel::Receiver<()>>, truncated: &RefCell<Option<Vec<u8>>>, native: &mut Option<document_pipe::OneHop<'_>>, payload_length: &std::cell::Cell<u64>,
+    cookie_policy: Option<cookie_persistence::ResourceCookies>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
     let (body, chunks) = smol::channel::bounded(1);
     let (native_head, native_heads) = smol::channel::bounded(1);
     let native_observer = native.as_ref().map(|_| native_head);
+    let owner = match (&*peer.socket.worker_cookies.borrow(), &cookie_policy) {
+        (WorkerCookies::Staged(owner), Some(cookie_persistence::ResourceCookies::Include(context))) => Some((Arc::clone(owner), context.clone())),
+        (WorkerCookies::Staged(_), Some(cookie_persistence::ResourceCookies::Omit)) | (_, None) => None,
+        (_, Some(_)) => return Err(protocol("resource cookie owner is absent")),
+    };
+    let mut parameters = parameters;
+    if let Some((owner, context)) = &owner {
+        let line = owner.resource_header(url, context.clone()).await?;
+        let fields = match &mut parameters {
+            RequestParameters::Resource { fields, .. } | RequestParameters::StreamedResource { fields, .. } => fields,
+            _ => return Err(protocol("invalid staged resource request")),
+        };
+        fields.cookie_line = line.into_bytes();
+    }
     let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated, native_observer, payload_length));
     let mut reported = false;
     loop {
@@ -1369,6 +1406,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
         match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
             Exchange::Cancelled => return Ok(None),
             Exchange::Head(response) => {
+                apply_resource_cookies(&owner, url, &response.head).await?;
                 if let Some(native) = native.as_mut() {
                     peer.mark(WorkerPhase::ResponseHead).await?;
                     let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
@@ -1401,6 +1439,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
             }
             Exchange::Finished(result) => {
                 if !reported && let Ok(response) = heads.try_recv() {
+                    apply_resource_cookies(&owner, url, &response.head).await?;
                     if let Some(native) = native.as_mut() {
                         peer.mark(WorkerPhase::ResponseHead).await?;
                         let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
@@ -1425,8 +1464,8 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
     let tls = &transport.tls;
     if let RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } = parameters {
         let (fields, pool_key, streaming) = match parameters {
-            RequestParameters::Resource { fields, pool_key } => (fields, pool_key, false),
-            RequestParameters::StreamedResource { fields, pool_key } => (fields, pool_key, true),
+            RequestParameters::Resource { fields, pool_key, .. } => (fields, pool_key, false),
+            RequestParameters::StreamedResource { fields, pool_key, .. } => (fields, pool_key, true),
             _ => unreachable!(),
         };
         let cdp = if streaming { Cdp::with_resource_transport(body) } else { Cdp::disabled() };
