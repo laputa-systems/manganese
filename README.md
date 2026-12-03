@@ -1,3 +1,21 @@
+# Manganese vacation recovery, 2026-12-03
+
+The owner accepted the preparation recommendations and prioritized completing valuable in-flight work before reclaiming disk. See `docs/roadmap.md` on `main` for the first resume command and rebuild sequence. `inventory/closed-worktrees.tsv` lists the retired checkouts and source revisions. `inventory/retired.tsv` also records removed local references and detached reviews. The existing auto-attach stash and its published recovery ref were retained.
+
+| Preparation item | Final disposition |
+|---|---|
+| Registered lanes and source | Closed after owner and process checks. Published refs preserve the source. Reviewed small probes remain under this branch's `.work/`. |
+| SQLite acceptance | Bounded cookie bootstrap integrated at `dbb91fe`. Receipt `eaa940e` binds 398 seen cases, 260 holdouts, 20,000 fuzz cases and 20 frozen-browser database comparisons to `16c2f63`. Exact binaries and raw evidence preserved privately. |
+| Renderer link | The instrumented browser captured the eight-item display list. All 256 pixels of the Rust replay matched the screenshot. Ordinary compositor transport remains unqualified. The wire and expected screenshot are Git fixtures; the full linked ELF and raw diagnostics are private. |
+| Network and filter changes | Native CDP cookie queries and the pinned adblock rewrite method guard integrated at `bad3672` and `0489ed1`. |
+| Oracle and engine inputs | The private rebuilt browser export differs from the frozen release. Both were retained. The external production source volume remains available. Two audited idle V8 volumes were removed. Offline retained-engine release qualification remains open. |
+| Other scratch and bridge state | Rebuildable Cargo outputs and verified duplicates were removed. Unknown or sensitive captures, exact ABI witnesses, worker records and the registry were preserved privately. Restore from the private vacation index. |
+| Background jobs | Both long-running acceptance jobs finished. Owned obsolete sessions were released. Shared services remain available. |
+
+To extract the reviewed Git material from a fresh checkout, run `git fetch origin` followed by `git archive origin/archive/manganese-scratch .work | tar -x`. Private host material is indexed in `~/.local/share/manganese/vacation-20261203/README.md`.
+
+## Preparation inventory
+
 # Manganese vacation archive, 2026-12-03
 
 The default branch has the resume instructions in docs/roadmap.md. This branch holds individually reviewed scratch probes, selected observations and sanitized historical test results. Some scripts depend on old harnesses. The original runs are historical evidence. The lifecycle callback compiled and its Hydrogen event order was captured; the new Blink callback has no runtime qualification.
