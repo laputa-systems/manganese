@@ -168,6 +168,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    window.submit(10, &file, 1, 1)?;
+    let mut finished = false;
+    let mut released = false;
+    while !finished || !released {
+        match window.next_event()? {
+            Event::Frame { surface: Surface::Toplevel, id: 10, .. } => finished = true,
+            Event::Released { id: 10 } => released = true,
+            _ => {}
+        }
+    }
     let socket = runtime.join(env::var_os("WAYLAND_DISPLAY").ok_or("missing display")?);
     let mut second = Window::connect(UnixStream::connect(socket)?)?;
     loop {
