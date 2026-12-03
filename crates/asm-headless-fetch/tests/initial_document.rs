@@ -310,6 +310,48 @@ fn event_source_decodes_native_compressed_events_before_eof() {
 }
 
 #[test]
+fn event_source_preserves_events_for_truncated_deflate_and_unknown_encoding() {
+    // Hydrogen delivers the decoded deflate prefix at EOF and treats an unknown
+    // Content-Encoding as identity. Both responses contain the same literal SSE.
+    let literal = b"id: literal-id\nretry: 0\ndata: byte-preserved\n\n";
+    let truncated_deflate = decode_hex("789ccb4cb152c8c92c492d4accd1cd4ce12a4a2d29aab45230e04a492c49b45248aa2c49d52d284a2d4e2d2a4b4de1e20200");
+    for (coding, body) in [("deflate", truncated_deflate.as_slice()), ("x-future-codec", literal.as_slice())] {
+        for process in [false, true] {
+            let initial = HttpsOrigin::new(OriginScript::Respond {
+                response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+                closing: Closing::CloseNotify,
+            });
+            let mut response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+            response.extend_from_slice(body);
+            let stream = HttpsOrigin::new(OriginScript::Respond { response, closing: Closing::CloseNotify });
+            let (reconnect_seen, reconnected) = smol::channel::bounded(1);
+            let (complete, completion_allowed) = std::sync::mpsc::sync_channel(1);
+            let stop = HttpsOrigin::new(OriginScript::DeferredResponse {
+                response: b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec(),
+                request_seen: reconnect_seen,
+                release: completion_allowed,
+            });
+            let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![initial, stream, stop]));
+            let service = event_source_service(&relay, process);
+            let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+            let document = completion(&service, &frame);
+            assert!(document.outcome.is_ok());
+            let events = event_stream(&service, &frame, &document.loader_id, "/events");
+            assert!(matches!(next_event(&events), Some(EventSourceEvent::Open)), "{coding}, child {process}");
+            assert!(matches!(next_event(&events), Some(EventSourceEvent::Message { data, last_event_id, .. })
+                if data == "byte-preserved" && last_event_id == "literal-id"), "{coding}, child {process}");
+            assert!(matches!(next_event(&events), Some(EventSourceEvent::Reconnecting)), "{coding}, child {process}");
+            assert!(wait_signal(&reconnected), "{coding}, child {process}");
+            complete.send(()).unwrap();
+            assert!(matches!(next_event(&events), Some(EventSourceEvent::Closed(EventSourceClose::HttpStatus(204)))), "{coding}, child {process}");
+            finish(&mut probe, "close");
+            drop(service);
+            relay.stop_and_join();
+        }
+    }
+}
+
+#[test]
 fn event_source_decodes_compressed_h2_before_end_stream() {
     let row = include_str!("../../../oracle/harness/event-source/compressed-fixtures.tsv").lines().next().unwrap();
     let first = decode_hex(row.split_ascii_whitespace().nth(1).unwrap());
