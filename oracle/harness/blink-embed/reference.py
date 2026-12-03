@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,10 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from witness_signals import run_interruptible
 
 
-def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None) -> bytes | None:
-    process = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE if capture else None, start_new_session=True)
+def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None,
+        payload: bytes | None = None) -> bytes | None:
+    process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if payload is not None else None,
+                               stdout=subprocess.PIPE if capture else None, start_new_session=True)
     try:
-        stdout, _ = process.communicate(timeout=timeout)
+        stdout, _ = process.communicate(input=payload, timeout=timeout)
     except BaseException:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -30,6 +33,20 @@ def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | N
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command, output=stdout)
     return stdout
+
+
+def check_session_input(command: list[str], cwd: Path) -> None:
+    if run(command, cwd, capture=True, timeout=30, payload=b'') != b'':
+        raise ValueError('idle session produced a response')
+    for packet in (b'\x01', struct.pack('<III', 1, 1, 5) + b'xmab',
+                   struct.pack('<III', 65536, 1, 0), struct.pack('<III', 1, 1, 0) + b'\x00m'):
+        try:
+            run(command, cwd, capture=True, timeout=30, payload=packet)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 1 and error.output == b'':
+                continue
+            raise
+        raise ValueError('session accepted malformed navigation input')
 
 
 def main() -> None:
@@ -148,6 +165,7 @@ def main() -> None:
                 if text != expected.encode():
                     raise ValueError(f'unexpected Blink document text: {text!r}')
                 print(f'Blink DOM text: {text.decode()}', flush=True)
+        check_session_input([str(binary), *artifacts, '--session'], out)
         print(f'exploratory Blink document witness passed: {output / "blink-host"}', flush=True)
 
 

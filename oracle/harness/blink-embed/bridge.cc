@@ -78,8 +78,55 @@ struct NavigationInput {
   size_t body_size;
 };
 
-extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* capture,
-    const NavigationInput* navigation, char* output, size_t capacity) {
+namespace {
+struct LiveFrame {
+  blink::WebLocalFrame* frame;
+  blink::WebNavigationControl* control;
+  blink::WebFrameWidget* widget;
+  WidgetClient& widget_client;
+  blink::scheduler::WebAgentGroupScheduler* agent;
+};
+}
+
+extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navigation,
+    void* capture, char* output, size_t capacity) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  auto params = std::make_unique<blink::WebNavigationParams>();
+  params->url = blink::WebURL(GURL(navigation ? navigation->url : "https://example.test/"));
+  params->http_status_code = 200;
+  params->policy_container = std::make_unique<blink::WebPolicyContainer>();
+  constexpr char html[] = "<!doctype html><p id='proof'>Blink document</p>";
+  auto body = navigation ? base::span(navigation->body, navigation->body_size)
+                         : base::span(html).first<sizeof(html) - 1>();
+  blink::WebNavigationParams::FillStaticResponse(params.get(),
+      blink::WebString::FromUtf8(navigation ? navigation->mime : "text/html"),
+      blink::WebString::FromUtf8("UTF-8"), body);
+  std::fprintf(stderr, "blink phase: commit navigation\n");
+  live.control->CommitNavigation(std::move(params), nullptr);
+  base::RunLoop().RunUntilIdle();
+  if (live.widget_client.TakePending()) live.widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
+  std::fprintf(stderr, "blink phase: inspect document\n");
+  const int script_result = capture ? manganese_blink_script_probe(
+      live.frame, live.agent, manganese_blink_host_observe, capture) : 0;
+  if (script_result) std::fprintf(stderr, "Blink script probe failed at %d\n", script_result);
+  auto node = live.frame->GetDocument().GetElementById(blink::WebString::FromUtf8("proof"));
+  const std::string text = node.IsNull() ? std::string() : node.TextContent().Utf8();
+  std::string result = text;
+  if (navigation && !node.IsNull()) {
+    const auto document = live.frame->GetDocument();
+    const auto rect = node.BoundsInWidget();
+    result = document.Url().GetString().Utf8() + "\n" + document.BaseURL().GetString().Utf8() + "\n" + text + "\n" +
+        std::to_string(rect.x()) + " " + std::to_string(rect.y()) + " " +
+        std::to_string(rect.width()) + " " + std::to_string(rect.height());
+  }
+  const bool fits = !node.IsNull() && result.size() <= capacity;
+  if (fits) std::memcpy(output, result.data(), result.size());
+  return fits && !script_result ? static_cast<int>(result.size()) : -1;
+}
+
+using FrameDriver = int (*)(void*, void*);
+extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_script,
+    void* host, FrameDriver drive) {
   base::File snapshot(snapshot_fd);
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
@@ -111,7 +158,7 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* captu
   auto agent = scheduler->CreateWebAgentGroupScheduler();
   auto* view = blink::WebView::Create(nullptr, false, nullptr, std::nullopt, false, true,
       nullptr, {}, *agent, {}, std::nullopt, base::UnguessableToken::Create(), nullptr, 0, 0);
-  view->GetSettings()->SetJavaScriptEnabled(capture != nullptr);
+  view->GetSettings()->SetJavaScriptEnabled(enable_script);
   std::fprintf(stderr, "blink phase: create frame\n");
   FrameClient client;
   auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},
@@ -122,41 +169,13 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* captu
   widget->InitializeNonCompositing(&widget_client);
   view->DidAttachLocalMainFrame();
   widget->Resize(gfx::Size(640, 480));
-  auto params = std::make_unique<blink::WebNavigationParams>();
-  params->url = blink::WebURL(GURL(navigation ? navigation->url : "https://example.test/"));
-  params->http_status_code = 200;
-  params->policy_container = std::make_unique<blink::WebPolicyContainer>();
-  constexpr char html[] = "<!doctype html><p id='proof'>Blink document</p>";
-  auto body = navigation ? base::span(navigation->body, navigation->body_size)
-                         : base::span(html).first<sizeof(html) - 1>();
-  blink::WebNavigationParams::FillStaticResponse(params.get(),
-      blink::WebString::FromUtf8(navigation ? navigation->mime : "text/html"),
-      blink::WebString::FromUtf8("UTF-8"), body);
-  std::fprintf(stderr, "blink phase: commit navigation\n");
-  client.control()->CommitNavigation(std::move(params), nullptr);
-  base::RunLoop().RunUntilIdle();
-  if (widget_client.TakePending()) widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
-  std::fprintf(stderr, "blink phase: inspect document\n");
-  const int script_result = capture ? manganese_blink_script_probe(
-      frame, agent.get(), manganese_blink_host_observe, capture) : 0;
-  if (script_result) std::fprintf(stderr, "Blink script probe failed at %d\n", script_result);
-  auto node = frame->GetDocument().GetElementById(blink::WebString::FromUtf8("proof"));
-  const std::string text = node.IsNull() ? std::string() : node.TextContent().Utf8();
-  std::string result = text;
-  if (navigation && !node.IsNull()) {
-    const auto document = frame->GetDocument();
-    const auto rect = node.BoundsInWidget();
-    result = document.Url().GetString().Utf8() + "\n" + document.BaseURL().GetString().Utf8() + "\n" + text + "\n" +
-        std::to_string(rect.x()) + " " + std::to_string(rect.y()) + " " +
-        std::to_string(rect.width()) + " " + std::to_string(rect.height());
-  }
-  const bool fits = !node.IsNull() && result.size() <= capacity;
-  if (fits) std::memcpy(output, result.data(), result.size());
+  LiveFrame live{frame, client.control(), widget, widget_client, agent.get()};
+  const int status = drive(host, &live);
   std::fprintf(stderr, "blink phase: close view\n");
   view->Close();
   base::RunLoop().RunUntilIdle();
   agent.reset();
   scheduler->Shutdown();
   io_thread.Stop();
-  return fits && !script_result ? static_cast<int>(result.size()) : -1;
+  return status;
 }

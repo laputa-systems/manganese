@@ -14,62 +14,140 @@ struct NavigationInput {
 }
 
 unsafe extern "C" {
-    fn manganese_blink_document(icu_fd: i32, snapshot_fd: i32, capture: *mut c_void, navigation: *const NavigationInput, output: *mut u8, capacity: usize) -> i32;
+    fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool, host: *mut c_void,
+        drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
+    fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
+        output: *mut u8, capacity: usize) -> i32;
     fn open(path: *const u8, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn read(fd: i32, buffer: *mut u8, length: usize) -> isize;
     fn write(fd: i32, buffer: *const u8, length: usize) -> isize;
 }
 
-/// Runs the one-shot Blink document witness.
+enum Documents<'a> {
+    Baseline,
+    Script,
+    Navigation(&'a CStr, &'a CStr),
+    Session,
+}
+
+fn input(buffer: &mut [u8]) -> Result<usize, ()> {
+    // SAFETY: stdin is inherited; the mutable slice covers the entire requested length.
+    usize::try_from(unsafe { read(0, buffer.as_mut_ptr(), buffer.len()) }).map_err(|_| ())
+}
+
+fn fill(mut buffer: &mut [u8]) -> Result<(), ()> {
+    while !buffer.is_empty() {
+        let received = input(buffer)?;
+        if received == 0 { return Err(()); }
+        buffer = buffer.get_mut(received..).ok_or(())?;
+    }
+    Ok(())
+}
+
+fn output(mut bytes: &[u8]) -> Result<(), ()> {
+    while !bytes.is_empty() {
+        // SAFETY: stdout is inherited and this initialized slice remains live until write returns.
+        let sent = unsafe { write(1, bytes.as_ptr(), bytes.len()) };
+        if sent <= 0 { return Err(()); }
+        bytes = bytes.get(sent as usize..).ok_or(())?;
+    }
+    Ok(())
+}
+
+fn commit(frame: *mut c_void, navigation: Option<NavigationInput>, script: bool, framed: bool) -> Result<(), ()> {
+    let mut capture = observer::Capture::new();
+    let state = if script { capture.as_context() } else { core::ptr::null_mut() };
+    let mut result = [0; 1024];
+    // SAFETY: drive owns the frame borrow. All buffers and the observer outlive this synchronous call.
+    let count = unsafe { manganese_blink_commit(frame, navigation.as_ref().map_or(core::ptr::null(), |doc| doc), state, result.as_mut_ptr(), result.len()) };
+    let count = usize::try_from(count).map_err(|_| ())?;
+    if count == 0 || count > result.len() || (script && !capture.valid()) { return Err(()); }
+    if framed { output(&(count as u32).to_le_bytes())?; }
+    output(result.get(..count).ok_or(())?)
+}
+
+fn session(frame: *mut c_void) -> Result<(), ()> {
+    let mut url = [0; 65536];
+    let mut mime = [0; 8192];
+    let mut body = [0; 65536];
+    loop {
+        let mut lengths = [0; 12];
+        let received = input(&mut lengths)?;
+        if received == 0 { return Ok(()); }
+        fill(lengths.get_mut(received..).ok_or(())?)?;
+        let [url_size, mime_size, body_size] = lengths.as_chunks::<4>().0 else { return Err(()); };
+        let (url_len, mime_len, body_len) = (u32::from_le_bytes(*url_size) as usize,
+            u32::from_le_bytes(*mime_size) as usize, u32::from_le_bytes(*body_size) as usize);
+        if url_len == 0 || url_len >= url.len() || mime_len == 0 || mime_len >= mime.len() || body_len > body.len() { return Err(()); }
+        let url_bytes = url.get_mut(..url_len).ok_or(())?;
+        fill(url_bytes)?;
+        if url_bytes.iter().any(|byte| *byte == 0) { return Err(()); }
+        let mime_bytes = mime.get_mut(..mime_len).ok_or(())?;
+        fill(mime_bytes)?;
+        if mime_bytes.iter().any(|byte| *byte == 0) { return Err(()); }
+        fill(body.get_mut(..body_len).ok_or(())?)?;
+        url[url_len] = 0;
+        mime[mime_len] = 0;
+        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len };
+        commit(frame, Some(document), false, true)?;
+    }
+}
+
+unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
+    // SAFETY: the bridge calls back on the main thread with main's live Documents and one live frame.
+    let docs = unsafe { &*host.cast::<Documents<'_>>() };
+    let result = match docs {
+        Documents::Session => session(frame),
+        Documents::Navigation(url, mime) => {
+            let mut body = [0; 65536];
+            let mut size = 0;
+            loop {
+                if size == body.len() { return 1; }
+                let Some(rest) = body.get_mut(size..) else { return 1; };
+                match input(rest) {
+                    Ok(0) => break,
+                    Ok(count) => size += count,
+                    Err(()) => return 1,
+                }
+            }
+            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size };
+            commit(frame, Some(doc), false, false)
+        }
+        Documents::Baseline | Documents::Script => commit(frame, None, matches!(docs, Documents::Script), false),
+    };
+    i32::from(result.is_err())
+}
+
+/// Runs the Blink frame on the main thread.
 ///
 /// # Safety
 /// The C runtime supplies `argc` readable argument pointers to live NUL-terminated strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
-    if argv.is_null() { return 1; }
-    // SAFETY: With six arguments, argv[3] is a live NUL-terminated process argument.
-    let navigation = argc == 6 && unsafe { CStr::from_ptr((*argv.add(3)).cast()).to_bytes() } == b"--navigation";
-    let script = match argc {
-        3 | 6 if argc == 3 || navigation => false,
-        // SAFETY: argv has argc NUL-terminated strings.
-        4 if unsafe { CStr::from_ptr((*argv.add(3)).cast()).to_bytes() } == b"--script" => true,
+    if argv.is_null() || argc < 3 { return 1; }
+    // SAFETY: the runtime guarantees argc argument pointers and their NUL-terminated contents.
+    let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
+    // SAFETY: the caller guarantees every argument is a live C string.
+    let arg = |ptr: &*const u8| unsafe { CStr::from_ptr((*ptr).cast()) };
+    let mut documents = match &args[3..] {
+        [] => Documents::Baseline,
+        [mode] if arg(mode).to_bytes() == b"--script" => Documents::Script,
+        [mode] if arg(mode).to_bytes() == b"--session" => Documents::Session,
+        [mode, url, mime] if arg(mode).to_bytes() == b"--navigation" => Documents::Navigation(arg(url), arg(mime)),
         _ => return 1,
     };
-    let mut capture = observer::Capture::new();
-    let state = if script { capture.as_context() } else { core::ptr::null_mut() };
-    // SAFETY: The process entry point supplies argc valid argument pointers.
-    let icu_fd = unsafe { open(*argv.add(1), 0) };
+    // SAFETY: these paths are NUL-terminated; read-only opens require no mode argument.
+    let icu_fd = unsafe { open(args[1], 0) };
     if icu_fd < 0 { return 1; }
-    // SAFETY: The second argument is also a process-provided NUL-terminated path.
-    let snapshot_fd = unsafe { open(*argv.add(2), 0) };
+    // SAFETY: args[2] is the live NUL-terminated snapshot path.
+    let snapshot_fd = unsafe { open(args[2], 0) };
     if snapshot_fd < 0 {
-        // SAFETY: This descriptor is still owned by the host.
+        // SAFETY: the host still owns the successful ICU open.
         unsafe { close(icu_fd) };
         return 1;
     }
-    let mut body = [0; 65536];
-    let mut body_size = 0;
-    if navigation {
-        loop {
-            if body_size == body.len() { return 1; }
-            // SAFETY: The remaining slice is writable and stdin is process-owned.
-            let count = unsafe { read(0, body.as_mut_ptr().add(body_size), body.len() - body_size) };
-            if count < 0 { return 1; }
-            if count == 0 { break; }
-            body_size += count as usize;
-        }
-    }
-    // SAFETY: Process entry provides argc valid argument pointers when navigation is selected.
-    let input = if navigation { Some(NavigationInput { url: unsafe { *argv.add(4) }, mime: unsafe { *argv.add(5) },
-        body: body.as_ptr(), body_size }) } else { None };
-    let mut bytes = [0; 1024];
-    // SAFETY: Input pointers and the capture stay live for the synchronous call;
-    // the bridge takes both descriptors and writes at most the output capacity.
-    let result = unsafe { manganese_blink_document(icu_fd, snapshot_fd, state, input.as_ref().map_or(core::ptr::null(), |value| value), bytes.as_mut_ptr(), bytes.len()) };
-    if result <= 0 || result > 1024 || (script && !capture.valid()) { return 1; }
-    // SAFETY: The return value was checked against the initialized buffer length.
-    let written = unsafe { write(1, bytes.as_ptr(), result as usize) };
-    if written != result as isize { return 1; }
-    0
+    // SAFETY: the bridge owns both descriptors and synchronously drives documents before releasing its frame.
+    unsafe { manganese_blink_run(icu_fd, snapshot_fd, matches!(documents, Documents::Script),
+        (&raw mut documents).cast(), drive) }
 }
