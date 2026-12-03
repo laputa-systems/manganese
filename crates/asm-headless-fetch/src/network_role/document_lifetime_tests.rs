@@ -637,7 +637,9 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
     ]));
     for iteration in 0..2 {
         let role = launch(relay.address());
-        let (mut store, mut cleanup) = BrowserStore::open(path.clone(), config.clone()).unwrap();
+        let (mut starting, mut cleanup) = BrowserStore::start(path.clone(), config.clone()).unwrap();
+        let mut store = smol::block_on(starting.ready()).unwrap();
+        drop(starting);
         smol::block_on(smol::future::or(async {
             let socket = &role.socket;
             store.initialize(socket).await.unwrap();
@@ -690,7 +692,9 @@ fn staged_network_cookie_failed_persistence_never_publishes_head() {
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("Cookies");
     let config = StoreConfig::new(SessionCookies::Restore, None);
-    let (mut store, mut cleanup) = BrowserStore::open(path.clone(), config.clone()).unwrap();
+    let (mut starting, mut cleanup) = BrowserStore::start(path.clone(), config.clone()).unwrap();
+    let mut store = smol::block_on(starting.ready()).unwrap();
+    drop(starting);
     let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: saved=one; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
     let role = launch(relay.address());
     smol::block_on(smol::future::or(async {

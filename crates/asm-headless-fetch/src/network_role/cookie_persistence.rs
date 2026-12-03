@@ -136,15 +136,43 @@ pub(super) struct BrowserStore {
     joining: Option<smol::Task<std::thread::Result<()>>>,
     cleanup: smol::channel::Sender<JoinTarget>,
 }
+/// A startup handle whose readiness wait can be cancelled and retried.
+#[cfg(test)]
+pub(super) struct StartingBrowserStore {
+    commands: Option<smol::channel::Sender<StoreCommand>>,
+    opened: smol::channel::Receiver<io::Result<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    cleanup: Option<smol::channel::Sender<JoinTarget>>,
+}
+#[cfg(test)]
+impl StartingBrowserStore {
+    pub(super) async fn ready(&mut self) -> io::Result<BrowserStore> {
+        self.opened.recv().await.map_err(|_| protocol("cookie profile worker failed to start"))??;
+        let commands = self.commands.take().ok_or_else(|| protocol("cookie profile already started"))?;
+        let thread = self.thread.take().ok_or_else(|| protocol("cookie profile already started"))?;
+        let cleanup = self.cleanup.take().ok_or_else(|| protocol("cookie profile already started"))?;
+        Ok(BrowserStore { commands, thread: Some(thread), close_reply: None, close_result: None, joining: None, cleanup })
+    }
+}
+#[cfg(test)]
+impl Drop for StartingBrowserStore {
+    fn drop(&mut self) {
+        if let Some(commands) = self.commands.take() { commands.close(); }
+        if let (Some(thread), Some(cleanup)) = (self.thread.take(), self.cleanup.take()) {
+            // A cancelled startup transfers the worker to the browser lifecycle owner.
+            let _ = cleanup.try_send(JoinTarget::Thread(thread));
+        }
+    }
+}
 #[cfg(test)]
 impl BrowserStore {
-    pub(super) fn open(path: std::path::PathBuf, config: profile_cookies::StoreConfig) -> io::Result<(Self, BrowserStoreCleanup)> {
+    pub(super) fn start(path: std::path::PathBuf, config: profile_cookies::StoreConfig) -> io::Result<(StartingBrowserStore, BrowserStoreCleanup)> {
         let (commands, incoming) = smol::channel::bounded(1);
-        let (ready, opened) = std::sync::mpsc::sync_channel(1);
+        let (ready, opened) = smol::channel::bounded(1);
         let thread = std::thread::Builder::new().name("cookie-profile".into()).spawn(move || {
             let mut store = match profile_cookies::CookieStore::open(&path, config) {
-                Ok(store) => { let _ = ready.send(Ok(())); store }
-                Err(error) => { let _ = ready.send(Err(io::Error::other(error))); return; }
+                Ok(store) => { let _ = ready.try_send(Ok(())); store }
+                Err(error) => { let _ = ready.try_send(Err(io::Error::other(error))); return; }
             };
             while let Ok(command) = incoming.recv_blocking() {
                 match command {
@@ -167,14 +195,9 @@ impl BrowserStore {
             }
             // Fallback cleanup when the browser abandons the owner.
         })?;
-        match opened.recv() {
-            Ok(Ok(())) => {
-                let (cleanup, incoming) = smol::channel::bounded(1);
-                Ok((Self { commands, thread: Some(thread), close_reply: None, close_result: None, joining: None, cleanup }, BrowserStoreCleanup { incoming, joining: None }))
-            },
-            Ok(Err(error)) => { let _ = thread.join(); Err(error) }
-            Err(_) => { let _ = thread.join(); Err(protocol("cookie profile worker failed to start")) }
-        }
+        let (cleanup, incoming) = smol::channel::bounded(1);
+        Ok((StartingBrowserStore { commands: Some(commands), opened, thread: Some(thread), cleanup: Some(cleanup) },
+            BrowserStoreCleanup { incoming, joining: None }))
     }
     pub(super) async fn close(&mut self) -> io::Result<()> {
         if self.close_reply.is_none() && self.joining.is_none() {
@@ -328,6 +351,43 @@ async fn persist<T>(socket: &Socket, pending: cookies::PendingCookieOperation<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_open_failure_is_reported_and_joined() {
+        let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("cookie-profile-start-error-{}", std::process::id()));
+        std::fs::write(&root, b"not a directory").unwrap();
+        let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Restore, None);
+        let (mut starting, mut cleanup) = BrowserStore::start(root.join("Cookies"), config).unwrap();
+        assert!(smol::block_on(starting.ready()).is_err());
+        drop(starting);
+        smol::block_on(cleanup.finish()).unwrap();
+        std::fs::remove_file(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_startup_hands_the_worker_to_owned_cleanup() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let (commands, incoming) = smol::channel::bounded(1);
+        let (ready, opened) = smol::channel::bounded(1);
+        let (cleanup, incoming_cleanup) = smol::channel::bounded(1);
+        let (release, blocked) = std::sync::mpsc::sync_channel::<()>(1);
+        let worker = std::thread::spawn(move || {
+            let _inputs = (incoming, ready);
+            blocked.recv().unwrap();
+        });
+        let mut starting = StartingBrowserStore { commands: Some(commands), opened, thread: Some(worker), cleanup: Some(cleanup) };
+        let mut owner = BrowserStoreCleanup { incoming: incoming_cleanup, joining: None };
+        {
+            let mut wait = std::pin::pin!(starting.ready());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(wait.as_mut().poll(&mut context), Poll::Pending));
+        }
+        drop(starting);
+        release.send(()).unwrap();
+        smol::block_on(owner.finish()).unwrap();
+    }
 
     #[test]
     fn cancelled_close_does_not_join_on_the_calling_thread() {
