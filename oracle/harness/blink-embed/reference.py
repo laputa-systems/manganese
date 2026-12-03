@@ -103,9 +103,14 @@ def main() -> None:
         flags = [flag for name in names for flag in compile_flags[name]
                  if flag != '-DINSIDE_BLINK' and not flag.startswith('-fcrash-diagnostics-dir=')]
         run([str(args.cxx), *flags, '-c', str(source / 'bridge.cc'), '-o', str(bridge)], out)
+        probe = stage / 'script_probe.o'
+        run([str(args.cxx), *flags, '-c', str(source.parent / 'blink-script-host/script_probe.cc'), '-o', str(probe)], out)
+        host = stage / 'host.o'
+        run([str(args.rustc), '--edition=2024', '--target=x86_64-unknown-linux-musl', '--crate-type=lib',
+             '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out)
         if args.compile_only:
             os.rename(stage, output)
-            print(f'Blink public API bridge compiled: {output / "bridge.o"}', flush=True)
+            print(f'Blink frame, script probe and Rust host compiled: {output}', flush=True)
             return
         response = stage / 'production-link.rsp'
         cache = output.parent / 'blink-thinlto-cache'
@@ -118,10 +123,7 @@ def main() -> None:
                   *shlex.split(variables.get('rlibs', '')), '-Wl,--end-group', *libs]
         response.write_text('\n'.join(shlex.quote(arg) for arg in native) + '\n')
         print(f'production link: {len(objects)} objects, {len(archives)} archives', flush=True)
-        host = stage / 'host.o'
-        run([str(args.rustc), '--edition=2024', '--target=x86_64-unknown-linux-musl', '--crate-type=lib',
-             '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out)
-        run([str(args.cxx), str(host), str(bridge), f'@{response}', '-L', str(args.static_unwind), '-o', str(stage / 'blink-host')], out)
+        run([str(args.cxx), str(host), str(bridge), str(probe), f'@{response}', '-L', str(args.static_unwind), '-o', str(stage / 'blink-host')], out)
         binary = stage / 'blink-host'
         headers = subprocess.check_output([str(args.readelf), '-h', str(binary)], text=True)
         program = subprocess.check_output([str(args.readelf), '-l', str(binary)], text=True)
@@ -140,11 +142,12 @@ def main() -> None:
         os.rename(stage, output)
         binary = output / 'blink-host'
         artifacts = [str(output / 'icudtl.dat'), str(output / 'snapshot_blob.bin')]
-        for command in ([str(binary), *artifacts], ['/lib/ld-musl-x86_64.so.1', str(binary), *artifacts]):
-            text = run(command, out, capture=True, timeout=30)
-            if text != b'Blink document':
-                raise ValueError(f'unexpected Blink document text: {text!r}')
-        print(f'Blink DOM text: {text.decode()}', flush=True)
+        for launcher in ([str(binary)], ['/lib/ld-musl-x86_64.so.1', str(binary)]):
+            for flags, expected in (([], 'Blink document'), (['--script'], 'JS mutation λ')):
+                text = run([*launcher, *artifacts, *flags], out, capture=True, timeout=30)
+                if text != expected.encode():
+                    raise ValueError(f'unexpected Blink document text: {text!r}')
+                print(f'Blink DOM text: {text.decode()}', flush=True)
         print(f'exploratory Blink document witness passed: {output / "blink-host"}', flush=True)
 
 

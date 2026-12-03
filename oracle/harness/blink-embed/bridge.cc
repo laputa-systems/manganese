@@ -39,6 +39,11 @@
 #include "third_party/blink/public/web/web_view.h"
 #include "url/gurl.h"
 
+using HostObserver = int (*)(void*, uint32_t, const char*, size_t);
+extern "C" int manganese_blink_host_observe(void*, uint32_t, const char*, size_t);
+extern "C" int manganese_blink_script_probe(blink::WebLocalFrame*,
+    blink::scheduler::WebAgentGroupScheduler*, HostObserver, void*);
+
 namespace {
 class WidgetClient final : public blink::WebNonCompositedWidgetClient {
  public:
@@ -65,7 +70,7 @@ class FrameClient final : public blink::WebLocalFrameClient {
 };
 }
 
-extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, char* output, size_t capacity) {
+extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, void* capture, char* output, size_t capacity) {
   base::File snapshot(snapshot_fd);
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
@@ -97,7 +102,7 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, char* outpu
   auto agent = scheduler->CreateWebAgentGroupScheduler();
   auto* view = blink::WebView::Create(nullptr, false, nullptr, std::nullopt, false, true,
       nullptr, {}, *agent, {}, std::nullopt, base::UnguessableToken::Create(), nullptr, 0, 0);
-  view->GetSettings()->SetJavaScriptEnabled(false);
+  view->GetSettings()->SetJavaScriptEnabled(capture != nullptr);
   std::fprintf(stderr, "blink phase: create frame\n");
   FrameClient client;
   auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},
@@ -120,6 +125,9 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, char* outpu
   base::RunLoop().RunUntilIdle();
   if (widget_client.TakePending()) widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
   std::fprintf(stderr, "blink phase: inspect document\n");
+  const int script_result = capture ? manganese_blink_script_probe(
+      frame, agent.get(), manganese_blink_host_observe, capture) : 0;
+  if (script_result) std::fprintf(stderr, "Blink script probe failed at %d\n", script_result);
   auto node = frame->GetDocument().GetElementById(blink::WebString::FromUtf8("proof"));
   const std::string text = node.IsNull() ? std::string() : node.TextContent().Utf8();
   const bool fits = text.size() <= capacity;
@@ -130,5 +138,5 @@ extern "C" int manganese_blink_document(int icu_fd, int snapshot_fd, char* outpu
   agent.reset();
   scheduler->Shutdown();
   io_thread.Stop();
-  return fits ? static_cast<int>(text.size()) : -1;
+  return fits && !script_result ? static_cast<int>(text.size()) : -1;
 }

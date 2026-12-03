@@ -1,8 +1,10 @@
 # Blink document reference
 
 Run this witness against the retained production Chromium output. It uses Blink's
-public view, frame, widget and navigation interfaces, disables JavaScript, and
-reads the text of a parsed DOM node through a Rust entry point. It does not use
+public view, frame, widget and navigation interfaces. A Rust entry point reads
+the parsed DOM text with JavaScript disabled. A second invocation enables
+JavaScript, changes the same element in the frame's main world and observes
+the mutation from Rust. It does not use
 `content_shell`, Blink test helpers, or a replacement parser.
 
 The reference needs the pinned source-oracle volume, the campaign Rust
@@ -31,11 +33,13 @@ link map, extraction reasons and dynamic undefined symbols under the output
 directory, including when the runtime fails. The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
-On the campaign host, the Rust host opened the pinned ICU data and snapshot
-and passed their file descriptors to Chromium. Direct execution and explicit
-musl-loader invocation both returned `Blink document` and exited 0.
-The resulting ELF SHA-256 was
-`a546370921beea0790b7e5a7f6b1bceaf85d57bc5b442454c8d21aeafcc9f995`.
+The host opens the pinned ICU data and V8 snapshot and passes their descriptors
+to Chromium. With JavaScript disabled, direct and explicit musl-loader execution
+both returned `Blink document`. With JavaScript enabled, both returned
+`JS mutation λ`. Rust checked the immediate value and the observer payload;
+Blink read the mutated node after the exception and recovery check.
+The tested ELF SHA-256 was
+`9d600864eac5953e45c0c3698bf8bdeca675d04068dc89b1e0858248d3ecfb92`.
 The V8 snapshot SHA-256 was
 `29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e`.
 The ICU data SHA-256 was
