@@ -28,7 +28,7 @@ pub struct PopupPosition {
 #[derive(Debug)]
 pub enum Event {
     Configure { width: i32, height: i32 },
-    Frame { time: u32 },
+    Frame { surface: Surface, id: u64, time: u32 },
     Released { id: u64 },
     Close,
     PopupConfigure { x: i32, y: i32, width: i32, height: i32 },
@@ -50,6 +50,7 @@ pub enum Event {
 
 struct Handler;
 struct BufferId(u64);
+struct FrameHandler { surface: Surface, id: u64 }
 struct PopupHandler;
 
 struct Popup {
@@ -202,7 +203,7 @@ impl Window {
         let qh = self.queue.handle();
         popup.surface.attach(Some(&buffer), 0, 0);
         popup.surface.damage(0, 0, width, height);
-        popup.surface.frame(&qh, Handler);
+        popup.surface.frame(&qh, FrameHandler { surface: Surface::Popup, id });
         popup.surface.commit();
         self.state.buffers.insert(id, buffer);
         Ok(())
@@ -238,7 +239,7 @@ impl Window {
         let qh = self.queue.handle();
         self.surface.attach(Some(&buffer), 0, 0);
         self.surface.damage(0, 0, width, height);
-        self.surface.frame(&qh, Handler);
+        self.surface.frame(&qh, FrameHandler { surface: Surface::Toplevel, id });
         self.surface.commit();
         self.state.buffers.insert(id, buffer);
         Ok(())
@@ -366,9 +367,9 @@ impl Dispatch<xdg_surface::XdgSurface, State> for Handler {
         }
     }
 }
-impl Dispatch<wl_callback::WlCallback, State> for Handler {
+impl Dispatch<wl_callback::WlCallback, State> for FrameHandler {
     fn event(&self, state: &mut State, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &Connection, _: &QueueHandle<State>) {
-        if let wl_callback::Event::Done { callback_data } = event { state.emit(Event::Frame { time: callback_data }); }
+        if let wl_callback::Event::Done { callback_data } = event { state.emit(Event::Frame { surface: self.surface, id: self.id, time: callback_data }); }
     }
 }
 impl Dispatch<wl_buffer::WlBuffer, State> for BufferId {

@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         while !released || !frame {
             match window.next_event()? {
                 Event::Released { id: released_id } if released_id == 7 => released = true,
-                Event::Frame { .. } => frame = true,
+                Event::Frame { surface: Surface::Toplevel, id: 7, .. } => frame = true,
                 Event::Close => return Err("unexpected close".into()),
                 Event::Key { key: 30, pressed: true } => key = true,
                 Event::Key { key: 30, pressed: false } => key_up = true,
@@ -129,7 +129,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     while !popup_released || !popup_frame || !popup_focused || !popup_press || !popup_release {
         match window.next_event()? {
             Event::Released { id: 9 } => popup_released = true,
-            Event::Frame { .. } => popup_frame = true,
+            Event::Frame { surface: Surface::Popup, id: 9, .. } => popup_frame = true,
             Event::PointerEnter { surface: Surface::Popup, .. } => popup_focused = true,
             Event::PointerButton { button: 0x111, pressed: true } if popup_focused => popup_press = true,
             Event::PointerButton { button: 0x111, pressed: false } if popup_focused => popup_release = true,
