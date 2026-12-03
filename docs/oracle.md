@@ -1986,7 +1986,7 @@ cargo test --locked --target x86_64-unknown-linux-musl -p web-crypto
 
 ## Bidirectional storage witness: `profile-handoff`
 
-`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s twenty-four named tests against
+`make assembly A=profile-handoff` runs `crates/asm-profile-handoff`'s profile tests against
 the accepted `leveldb` crate, the `profile-cookies` cookie store, the `profile-indexeddb` IndexedDB
 store, the `profile-preferences` Preferences store and the frozen x86_64 archive.
 `oracle/harness/profile-handoff/session.py` copies a profile
@@ -2325,9 +2325,10 @@ The six cases are:
     reloads and sees the flag with every other key and value unchanged, the file mode kept and no
     temporary sibling; a second toggle to false reopens.
 21. `preference_step3_frozen_browser_reopens_the_rust_written_preferences`: the frozen browser
-    reopens the Rust-written profile, keeps `adblock.enabled: true`, adds and removes no keys, and
-    rewrites five session/bookkeeping values (`in_product_help`, `profile`, `protection`,
-    `schedule_to_flush_to_disk`, `sessions`) among the 28 other keys; Rust then reads the browser's
+    reopens the Rust-written profile, keeps `adblock.enabled: true` and every original key, and
+    may add its asynchronously initialized `helium.adblock` regional defaults. It rewrites
+    session/bookkeeping values (`in_product_help`, `profile`, `protection`,
+    `schedule_to_flush_to_disk`, `sessions`) among the other keys; Rust then reads the browser's
     rewrite.
 22. `preference_step4_interrupted_write_preserves_the_original_for_both_readers`: the stopped writer
     leaves a staged temporary file before the rename; the target still holds the original bytes,
