@@ -227,6 +227,15 @@ def main() -> None:
             if (any(key.lower() in ('cookie', 'set-cookie') for headers in fields for key in headers)
                     or not any(headers.get('X-Document') == 'visible' for headers in fields)):
                 raise ValueError(f'{name}: unexpected document cookie visibility in Network events')
+        if trace_args:
+            events = json.loads((trace_dir / 'events.json').read_text())
+            def request_ids(name):
+                return sorted(event['args']['request'] for event in events if event['name'] == name)
+            submitted = request_ids('browser.request_submitted')
+            admitted = request_ids('network.factory_started')
+            if len(admitted) != len(expected) or len(set(submitted)) != len(expected) or submitted != admitted:
+                raise ValueError(f'expected one native factory start per cookie request: submitted={submitted}, admitted={admitted}')
+            print(f'The native factory admitted all {len(admitted)} ordinary cookie requests.')
         print('Both peers received the scoped and HttpOnly cookies on matching requests and no cookies at the separate origin.')
         return
     differences = []

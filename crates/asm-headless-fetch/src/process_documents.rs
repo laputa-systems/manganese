@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
@@ -186,6 +186,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
     let mut native_cookies = false;
+    let mut companion_routes = HashSet::new();
     loop {
         let queued = async {
             if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
@@ -231,7 +232,19 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let response = InboundResponse::for_request(&parameters);
                 let trace = diagnostics.get();
                 if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
-                socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
+                let native = match (&parameters, socket.document_context()) {
+                    (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context)
+                        .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
+                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), trace: trace.is_some() })),
+                    _ => None,
+                };
+                if let Some((payload, companion)) = native {
+                    let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await?;
+                    companion_routes.insert(loader);
+                    companion_routes.insert(client);
+                } else {
+                    socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
+                }
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
                     waits_for_decision, download, document_capture, trace });
             }
@@ -273,6 +286,12 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             Event::Peer(reply) => {
                 let message = reply?.ok_or_else(service_closed)?;
                 if let ServerMessage::Native(parcel) = message {
+                    if let InboundParcel::Closed(close) = &*parcel && companion_routes.remove(&close.sublink) {
+                        if close.sequence_length != 0 { return Err(protocol("unexpected companion route sequence")); }
+                        socket.close_document_route(close.sublink, 0).await?;
+                        socket.retire_document_route(close.sublink)?;
+                        continue;
+                    }
                     let route = match &*parcel {
                         InboundParcel::Closed(close) => close.sublink,
                         InboundParcel::ClientNotification(parcel, _) => parcel.sublink,

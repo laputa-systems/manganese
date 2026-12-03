@@ -32,6 +32,8 @@ pub struct DocumentGet {
 impl DocumentGet {
     pub(in crate::network_role) fn target(&self) -> &str { &self.target }
 
+    pub(in crate::network_role) fn into_fields(self) -> RequestInfo { self.fields }
+
     pub(in crate::network_role) fn is_https(&self) -> bool { self.fields.url.is_cryptographic() }
 
     pub(in crate::network_role) fn new(target: &str, context: Option<&NetworkContextHeaders>) -> Result<Self, FetchError> {

@@ -42,6 +42,8 @@ fn auth_message(schemes: &str) -> io::Result<Vec<u8>> {
 }
 
 impl Socket {
+    pub(crate) fn document_context(&self) -> Option<&super::NetworkContextHeaders> { self.context_headers.get() }
+
     async fn transfer_receivers(&self, route: u64, sequence: u64, node: &mut u64, payload: &[u8], links: &[u64]) -> io::Result<()> {
         let link = self.node_link.as_ref().ok_or_else(|| protocol("native receiver requires a node link"))?;
         let states = links.iter().map(|_| link.allocate_router_state()).collect::<io::Result<Vec<_>>>()?;
@@ -145,10 +147,17 @@ impl Socket {
     }
 
     pub(crate) async fn start_document_payload(&self, payload: &[u8]) -> io::Result<(u64, u64)> {
+        self.start_document_with_companion(payload, None).await
+    }
+
+    pub(crate) async fn start_document_with_companion(&self, payload: &[u8], companion: Option<super::DocumentCompanion>) -> io::Result<(u64, u64)> {
         let factory = self.document_factory.ok_or_else(|| protocol("missing cloned document factory"))?;
         let link = self.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
         let loader = link.allocate_sublinks(4)?;
         let client = loader + 2;
+        if let Some(companion) = companion {
+            self.send(&super::ClientMessage::DocumentCompanion { loader, companion }).await?;
+        }
         let mut sending = self.sending.lock().await;
         let sequence = self.factory_sequence.get();
         let next = sequence.checked_add(1).ok_or_else(|| protocol("document factory sequence exhausted"))?;
@@ -162,6 +171,11 @@ impl Socket {
         let close = services::parcel::RouteClosed { node_sequence: sending.node, sublink: loader, sequence_length: sequence };
         (&self.stream).write_all(&close.frame()).await?;
         advance(&mut sending.node)
+    }
+
+    pub(crate) fn retire_document_route(&self, route: u64) -> io::Result<()> {
+        self.browser_routes.borrow_mut().remove(&route).ok_or_else(|| protocol("missing browser document route"))?;
+        Ok(())
     }
 }
 

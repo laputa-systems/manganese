@@ -1,3 +1,6 @@
+#[path = "support/cancellation.rs"]
+mod cancellation;
+
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -43,4 +46,11 @@ fn ordinary_launcher_delivers_external_worker_signals() {
         assert_eq!(unsafe { libc::kill(worker.pid() as libc::pid_t, signal) }, 0);
         assert_eq!(worker.close().unwrap().signal(), Some(signal));
     }
+}
+
+#[test]
+#[ignore = "requires the identified M4 launcher build"]
+fn ordinary_launcher_cancels_a_document_and_serves_the_next() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 1080)).unwrap();
+    cancellation::check_cancellation_and_reuse(listener, |_| worker(&launcher()));
 }

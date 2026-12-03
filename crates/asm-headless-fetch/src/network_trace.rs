@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum WorkerPhase {
+    FactoryStarted,
     Started,
     ResponseHead,
     Finished,
@@ -14,6 +15,7 @@ pub(crate) enum WorkerPhase {
 impl WorkerPhase {
     pub(crate) fn name(self) -> &'static str {
         match self {
+            Self::FactoryStarted => "network.factory_started",
             Self::Started => "network.request_started",
             Self::ResponseHead => "network.response_head",
             Self::Finished => "network.request_finished",
