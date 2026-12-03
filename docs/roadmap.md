@@ -291,7 +291,7 @@ The worker returns Chromium's broker denial errno for ungranted access checks, s
 
 | ID | TODOs | Note |
 |---|---|---|
-| `raster-2d` | I01, I02 | `PaintOpBuffer` to pixels, Skia-exact |
+| `raster-2d` | I01, I02 | Integer solid-color rectangles and clipping reproduce the pinned browser pixels for the overlap page and a 64-case color matrix. A source-constructed 416-byte Chromium paint stream reproduces the overlap page through the Rust decoder. Direct renderer-stream capture, other paint operations and dispatch-specific qualification remain open. [Raster fixture provenance](../oracle/harness/raster-2d/fixtures/provenance.json) |
 | `glyph-masks` | H03 | Glyph coverage masks through the Skia-exact text-mask stage; needs `raster-2d` and `glyph-outlines` |
 | `compositor` | I03, I04, I05, I14 | |
 | `webgl` | I06 to I13, I15 to I17 | GPU command buffer to pixels, exact with the oracle's software path |
