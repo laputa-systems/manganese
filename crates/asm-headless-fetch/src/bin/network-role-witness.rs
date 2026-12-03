@@ -72,6 +72,8 @@ fn main() -> io::Result<()> {
             }?;
             println!("http://{}", service.endpoint().local_addr());
             io::stdout().flush()?;
+            let trace_path = std::env::var_os("MANGANESE_RESUME_TRACE");
+            let trace = trace_path.as_ref().and_then(|_| service.enable_network_diagnostics());
             if manual_resume {
                 let mut guid = String::new();
                 io::stdin().read_line(&mut guid)?;
@@ -80,6 +82,17 @@ fn main() -> io::Result<()> {
                     Err(error) => println!("resume rejected: {error}"),
                 }
                 io::stdout().flush()?;
+            }
+            if let (Some(path), Some(trace)) = (trace_path, trace) {
+                let batch = trace.take();
+                let events: Vec<_> = batch.records.into_iter().map(|record| {
+                    let request = record.fields.into_iter().find_map(|field| match (field.name.as_str(), field.value) {
+                        ("request", diagnostics::OwnedValue::Unsigned(id)) => Some(id),
+                        _ => None,
+                    });
+                    serde_json_lenient::json!({"name": record.name, "request": request})
+                }).collect();
+                std::fs::write(path, serde_json_lenient::to_vec(&serde_json_lenient::json!({"dropped": batch.dropped, "events": events}))?)?;
             }
             service.wait_for_shutdown()
         }

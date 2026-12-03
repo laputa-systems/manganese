@@ -23,6 +23,8 @@
 #include "components/certificate_transparency/chrome_ct_policy_enforcer.h"
 #include "components/certificate_transparency/chrome_require_ct_delegate.h"
 #include "components/certificate_transparency/ct_known_logs.h"
+#include "components/download/public/common/download_url_parameters.h"
+#include "components/download/public/common/download_utils.h"
 #include "components/version_info/version_info.h"
 #include "crypto/hash.h"
 #include "mojo/core/embedder/embedder.h"
@@ -44,6 +46,12 @@
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
 #include "net/log/net_log_with_source.h"
+#include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
+#include "services/network/public/mojom/cookie_access_observer.mojom.h"
+#include "services/network/public/mojom/trust_token_access_observer.mojom.h"
+#include "services/network/public/mojom/devtools_observer.mojom.h"
+#include "services/network/public/mojom/device_bound_sessions.mojom.h"
+#include "services/network/public/mojom/url_request.mojom.h"
 #include "services/network/public/mojom/signed_certificate_timestamp_and_status.mojom.h"
 #include "third_party/boringssl/src/include/openssl/pool.h"
 #include "third_party/boringssl/src/pki/parsed_certificate.h"
@@ -441,6 +449,19 @@ int main(int argc, char** argv) {
   base::CommandLine::Init(argc, argv);
   base::FeatureList::InitInstance("", "");
   base::ScopedMemoryConsumerRegistry<base::DummyMemoryConsumerRegistry> memory_consumers;
+  if (argc == 2 && std::string_view(argv[1]) == "--dump-resume-request") {
+    mojo::core::Init();
+    download::DownloadUrlParameters params(GURL("https://verified.https.test/attachment"), TRAFFIC_ANNOTATION_FOR_TESTS);
+    params.set_offset(131072);
+    params.set_etag("\"download-restart\"");
+    params.add_request_header("Accept-Encoding", "identity");
+    params.set_referrer_policy(net::ReferrerPolicy::NEVER_CLEAR);
+    auto request = download::CreateResourceRequest(&params);
+    auto message = network::mojom::URLRequest::SerializeAsMessage(request.get());
+    std::cout.write(reinterpret_cast<const char*>(message.payload()), message.payload_num_bytes()).flush();
+    mojo::core::ShutDown();
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--dump-trust-data") {
     std::cout << DumpTrustData();
     return 0;

@@ -194,11 +194,19 @@ impl From<RequestCacheLoad> for CacheLoad {
 impl RequestFields {
     pub(crate) fn cookie_line(&self) -> &[u8] { &self.cookie_line }
 
-    pub(crate) fn factory_payload(&self, url: &str, context: &NetworkContextHeaders) -> Option<Vec<u8>> {
+    pub(crate) fn factory_payload(&self, url: &str, context: &NetworkContextHeaders, transfer: DocumentTransfer) -> Option<Vec<u8>> {
         if self.method != b"GET" || !matches!(&self.upload, RequestBody::None) { return None; }
         let original = self.clone().into_info(url, Some(context)).ok()?;
-        let payload = context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
-            original.referrer.as_deref(), original.cache_load).ok()?;
+        let payload = match transfer {
+            DocumentTransfer::Navigation => context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
+                original.referrer.as_deref(), original.cache_load),
+            DocumentTransfer::DownloadRecovery => {
+                if !matches!(original.cache_load, CacheLoad::Normal) { return None; }
+                let headers: Vec<_> = original.caller_headers.iter().filter(|(name, _)|
+                    !name.get(..10).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sec-fetch-"))).cloned().collect();
+                context.download_resume(url, &headers, original.referrer.as_deref())
+            }
+        }.ok()?;
         let mut projected = native_service::document_request::document_get_http_fields(&payload, context).ok()?;
         projected.cookie_line.clone_from(&original.cookie_line);
         let original = http1::client::PreparedRequest::new(&original).ok()?;

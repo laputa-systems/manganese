@@ -98,7 +98,10 @@ impl DocumentLoaderStart {
         }
         let fields = super::document_request::DocumentRequestFields::decode(payload)?;
         let request_id = word(payload, 68) as i32;
-        let expected = context.document_get_with_options(request_id, &fields.target, &fields.headers, fields.activation, fields.referrer.as_deref(), fields.cache_load)?;
+        let expected = match fields.kind {
+            super::document_start::DocumentKind::Navigation => context.document_get_with_options(request_id, &fields.target, &fields.headers, fields.activation, fields.referrer.as_deref(), fields.cache_load)?,
+            super::document_start::DocumentKind::DownloadResume => context.download_resume(&fields.target, &fields.headers, fields.referrer.as_deref())?,
+        };
         // Mojo assigns a trace nonce and creation timestamp independently for every message.
         if payload[..20] != expected[..20] || payload[24..48] != expected[24..48] || payload[56..] != expected[56..] {
             return Err(protocol("unsupported document factory request or isolation context"));
