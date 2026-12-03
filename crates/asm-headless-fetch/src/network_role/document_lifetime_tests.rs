@@ -472,3 +472,21 @@ fn download_resume_factory_preserves_range_and_fetch_metadata() {
     spoofed_metadata.caller_headers.push((b"Sec-Fetch-User".to_vec(), b"?1".to_vec()));
     assert!(spoofed_metadata.factory_payload(target, &context, super::DocumentTransfer::DownloadRecovery).is_none());
 }
+
+#[test]
+fn full_download_redirect_rebuilds_empty_destination_without_range_or_credentials() {
+    let target = "https://verified.https.test/asset";
+    let context = super::NetworkContextHeaders::default();
+    let mut request = crate::navigation_info_with_defaults(target, context.user_agent.as_bytes(), context.accept_language.as_bytes());
+    request.caller_headers.push((b"Authorization".to_vec(), b"secret".to_vec()));
+    crate::download::DownloadRequest::full().apply(&mut request);
+    let prepared = http1::client::PreparedRequest::new(&request).unwrap();
+    let head = prepared.wire_bytes();
+    assert!(head.windows(b"Sec-Fetch-Dest: empty\r\n".len()).any(|value| value == b"Sec-Fetch-Dest: empty\r\n"));
+    assert!(head.windows(b"Accept-Encoding: identity\r\n".len()).any(|value| value == b"Accept-Encoding: identity\r\n"));
+    for forbidden in [b"Range:".as_slice(), b"If-Range:", b"Authorization:"] {
+        assert!(!head.windows(forbidden.len()).any(|value| value.eq_ignore_ascii_case(forbidden)));
+    }
+    let fields = super::RequestFields::from_info(request, Some(&context));
+    assert!(fields.factory_payload(target, &context, super::DocumentTransfer::DownloadRecovery).is_none());
+}

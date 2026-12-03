@@ -56,6 +56,10 @@ fn main() -> io::Result<()> {
                     command.arg("--bootstrap-anchor");
                     return NetworkRole::spawn_with_trust_anchor(command, anchor);
                 }
+                if std::env::var_os("MANGANESE_RESUME_NATIVE_FACTORY").is_some() {
+                    command.arg("--bootstrap-anchor");
+                    return NetworkRole::spawn_with_trust_anchor(command, include_bytes!("../../data/root.der"));
+                }
                 NetworkRole::spawn(command)
             };
             let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
@@ -190,7 +194,7 @@ fn inspect_h2_request(frame: &str) -> io::Result<()> {
         let mut server = h2::server::handshake(transport).await.map_err(io::Error::other)?;
         let (request, _reply) = server.accept().await.ok_or(io::ErrorKind::UnexpectedEof)?.map_err(io::Error::other)?;
         let mut headers = serde_json_lenient::Map::new();
-        for name in ["range", "if-range", "accept-encoding"] {
+        for name in ["range", "if-range", "accept-encoding", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"] {
             if let Some(value) = request.headers().get(name) {
                 headers.insert(name.to_owned(), serde_json_lenient::Value::String(value.to_str().map_err(io::Error::other)?.to_owned()));
             }
