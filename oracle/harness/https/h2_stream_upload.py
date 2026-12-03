@@ -30,10 +30,12 @@ def check_redirect_and_early_response() -> None:
             raise SystemExit(f'unexpected {status} streamed redirect: error={error}, methods={methods}')
         print(f'{status} streamed POST: {error}, no redirected request')
 
-    for close_after, expected in ((35, 'timeout'), (2, 'net::ERR_CONNECTION_RESET')):
+    for close_after, drain, expected in ((35, False, 'timeout'), (2, False, 'net::ERR_CONNECTION_RESET'),
+                                         (2, True, 'net::ERR_CONNECTION_CLOSED')):
         cases, policy, trust, moment = fixture.sample()
-        cases[0].update(path=PATH, stream_chunks=['first'], stream_pending=True, stream_early_close_secs=close_after)
-        result = fixture.run(cases, policy, trust, label=f'https-h2-stream-early-{close_after}', pinned_time=moment,
+        cases[0].update(path=PATH, stream_chunks=['first'], stream_pending=True,
+                        stream_early_close_secs=close_after, stream_early_drain=drain)
+        result = fixture.run(cases, policy, trust, label=f'https-h2-stream-early-{close_after}-{drain}', pinned_time=moment,
                              http2_cases=('verified',), capture_network=True, bypass_cache=False)
         observed = json.loads(result['output'])
         browser = observed['observed']['verified']
@@ -41,9 +43,10 @@ def check_redirect_and_early_response() -> None:
         actual = 'timeout' if browser.get('timeout') else browser.get('error')
         peer = observed['http2_server']['verified']
         if (actual != expected or 'Network.responseReceived' in methods
-                or not peer.get('early') or peer.get('stream', 0) <= 0 or peer['stream'] % 2 != 1):
+                or not peer.get('early') or peer.get('stream', 0) <= 0 or peer['stream'] % 2 != 1
+                or (drain and peer.get('drained', 0) <= 0)):
             raise SystemExit(f'unexpected early response: browser={browser}, methods={methods}, peer={peer}')
-        print(f'early H2 response with upload pending, peer closes after {close_after}s: {actual}')
+        print(f'early H2 response with upload pending, peer closes after {close_after}s, drained={drain}: {actual}')
 
 
 def main() -> None:

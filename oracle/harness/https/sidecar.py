@@ -308,6 +308,19 @@ def h2_exchange(channel, case):
                     H2SERVER[name] = {'stream': stream, 'early': True}
                     H2FRAMES[name] = bytes(data[:request_end]).hex()
                 time.sleep(case['stream_early_close_secs'])
+                if case['stream_early_drain']:
+                    drained = 0
+                    timeout = channel.request.gettimeout()
+                    channel.request.setblocking(False)
+                    try:
+                        while chunk := channel.request.recv(65536):
+                            drained += len(chunk)
+                    except BlockingIOError:
+                        pass
+                    finally:
+                        channel.request.settimeout(timeout)
+                    with LOCK:
+                        H2SERVER[name]['drained'] = drained
                 return
             if ((case['post_value'] is not None and (not case['same_origin_form'] or not flags & 1))
                     or (case['stream_chunks'] is not None and not flags & 1)):

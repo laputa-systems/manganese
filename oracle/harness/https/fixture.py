@@ -185,6 +185,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
                    'stream_pending': item.get('stream_pending', False),
                    'stream_bootstrap_default': item.get('stream_bootstrap_default', False),
                    'stream_early_close_secs': item.get('stream_early_close_secs'),
+                   'stream_early_drain': item.get('stream_early_drain', False),
                    'chain': f"{item['name']}.chain.pem", 'key': f"{item['name']}.key.pem"} for item in cases],
         'page': b64(page),
         'pinned_time': pinned_time,
