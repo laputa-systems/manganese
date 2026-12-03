@@ -955,6 +955,8 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: hop=one; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
         RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: final=two; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
         RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: fallback=three; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: resource=four; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: forbidden=bad; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
         RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
     ]));
     let role = launch(relay.address());
@@ -984,20 +986,46 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         let unsupported = RequestParameters::Resource { fields, pool_key: None, cookie_policy: None };
         let error = documents.request(target, unsupported, |_| Ok(HeadAction::Read)).await.err().expect("missing policy must be rejected");
         assert!(matches!(error, RequestError::Control(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied));
+        use crate::resource_fetch::{CorsRequest, HopOrigin, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceResponse, ResourceTransport};
+        use cookies::{CookieJar, ResourceCookieContext, ResourceSameSite};
+        use net_policy::cors::CredentialsMode;
+        let jar = std::cell::RefCell::new(CookieJar::in_memory());
+        let context = ResourceCookieContext { same_site: ResourceSameSite::SameSite, partition: None };
+        jar.borrow_mut().set_from_resource(target, "shadow=browser; Path=/", &context).unwrap();
+        let headers = http::HeaderMap::new();
+        let transport = ResourceTransport::Process(&documents);
+        let policy = || ResourceHopPolicy { mode: ResourceMode::SameOrigin, redirect: None, origin: HopOrigin::Unchanged,
+            referrer: "http://forms.test/", referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN,
+            preflights: None, transport_security: None, top_level_site: None };
+        let request = |credentials| CorsRequest { document_url: "http://forms.test/", url: target, method: http::Method::GET, headers: &headers,
+            body: Vec::new(), credentials, cookies: Some(ResourceCookieAccess { jar: &jar, context: context.clone() }) };
+        let response = transport.fetch(request(CredentialsMode::Include), policy(), None, None).await.unwrap();
+        assert!(matches!(response.response, ResourceResponse::Readable(_)));
+        assert_eq!(jar.borrow_mut().resource_header(target, &context), "shadow=browser", "network owner must not mutate the browser jar");
+        {
+            let wire = relay.observations().request_bytes.lock().unwrap();
+            assert!(!wire.windows(b"shadow=browser".len()).any(|part| part == b"shadow=browser"));
+        }
+        let response = transport.fetch(request(CredentialsMode::Omit), policy(), None, None).await.unwrap();
+        assert!(matches!(response.response, ResourceResponse::Readable(_)));
+        {
+            let wire = relay.observations().request_bytes.lock().unwrap();
+            assert!(!wire.windows(b"Cookie:".len()).any(|part| part == b"Cookie:"));
+        }
+        let target = "http://forms.test/after";
         let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
-        let parameters = RequestParameters::Resource { fields, pool_key: None,
-            cookie_policy: Some(super::cookie_persistence::ResourceCookies::Include(super::cookie_persistence::ResourceContext { same_site: true, partition: None })) };
-        let response = documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap();
-        assert_eq!(response.response.status, 200);
+        let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+        assert_eq!(documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap().response.status, 200);
         documents.close();
         worker.await.unwrap();
     }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("process cookie owner timed out"); })));
     drop(executor);
     smol::block_on(cleanup.finish()).unwrap();
     let wire = relay.observations().request_bytes.lock().unwrap();
-    for value in [b"hop=one".as_slice(), b"final=two", b"fallback=three"] {
+    for value in [b"hop=one".as_slice(), b"final=two", b"fallback=three", b"resource=four"] {
         assert!(wire.windows(value.len()).any(|part| part == value));
     }
+    assert!(!wire.windows(b"forbidden=bad".len()).any(|part| part == b"forbidden=bad"));
     drop(wire);
     relay.stop_and_join();
     std::fs::remove_dir_all(root).unwrap();

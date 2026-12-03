@@ -15,6 +15,7 @@ use url::Url;
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
 use crate::event_stream::ResponseStream;
 use crate::network_role::{RequestFields, RequestParameters};
+use crate::network_role::cookie_persistence::{ResourceContext, ResourceCookies};
 use crate::process_documents::ProcessDocuments;
 use crate::transport_security::TransportSecurity;
 
@@ -289,6 +290,7 @@ impl ResourceTransport<'_> {
             method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
         };
         let pool_key = |credentials| policy.top_level_site.map(|site| ResourcePoolKey { top_level_site: site.into(), credentials });
+        let network_cookie_owner = matches!(self, Self::Process(process) if process.uses_cookie_owner());
         if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty() || upload.is_some())
             && !policy.preflights.as_ref().is_some_and(|partition| partition.browser.cache.borrow_mut().allows(
                 &origin, url, partition.site, request.credentials, preflight_request, partition.browser.epoch.elapsed(),
@@ -297,7 +299,7 @@ impl ResourceTransport<'_> {
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
             self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), policy.transport_security,
-                pool_key(ConnectionCredentials::Omitted), None, None, |status, headers| {
+                pool_key(ConnectionCredentials::Omitted), None, None, network_cookie_owner.then_some(ResourceCookies::Omit), |status, headers| {
                 let headers = access_headers(headers, AccessCheck::Preflight)?;
                 let checked = if let Some(partition) = &policy.preflights {
                     partition.browser.cache.borrow_mut().insert(&origin, url, partition.site.clone(), request.credentials,
@@ -326,11 +328,20 @@ impl ResourceTransport<'_> {
             || (request.credentials == CredentialsMode::SameOrigin && !cross_origin);
         let connection_credentials = if include_cookies { ConnectionCredentials::Allowed } else { ConnectionCredentials::Omitted };
         let cookies = request.cookies.as_ref().filter(|_| include_cookies);
-        if let Some(access) = cookies {
+        let cookie_policy = if network_cookie_owner {
+            Some(match cookies {
+                Some(access) => ResourceCookies::Include(ResourceContext {
+                    same_site: access.context.same_site == cookies::ResourceSameSite::SameSite,
+                    partition: access.context.partition.as_ref().map(|key| (key.top_level_site.clone(), key.has_cross_site_ancestor)),
+                }),
+                None => ResourceCookies::Omit,
+            })
+        } else { None };
+        if !network_cookie_owner && let Some(access) = cookies {
             actual.cookie_line = access.jar.borrow_mut().resource_header(url, &access.context).into_bytes();
         }
-        let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, upload, |status, headers| {
-            if let Some(access) = cookies {
+        let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, upload, cookie_policy, |status, headers| {
+            if !network_cookie_owner && let Some(access) = cookies {
                 let mut jar = access.jar.borrow_mut();
                 for (name, field) in headers {
                     if name.eq_ignore_ascii_case(b"set-cookie") && let Ok(line) = std::str::from_utf8(field) {
@@ -375,6 +386,7 @@ impl ResourceTransport<'_> {
         pool_key: Option<ResourcePoolKey>,
         stream: Option<&ResponseStream>,
         upload: Option<&mut (dyn futures_io::AsyncRead + Send + Unpin)>,
+        cookie_policy: Option<ResourceCookies>,
         check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<HeadAction, CorsResourceError>,
     ) -> Result<NetworkResponse, CorsResourceError> {
         let rejection = RefCell::new(None);
@@ -407,15 +419,15 @@ impl ResourceTransport<'_> {
                 };
                 let fields = RequestFields::from_info(info, process.headers.as_ref());
                 let response = match (stream, upload) {
-                    (None, Some(upload)) => Box::pin(process.request_upload(url, fields, pool_key, upload, observe)).await,
+                    (None, Some(upload)) => Box::pin(process.request_upload(url, fields, pool_key, cookie_policy, upload, observe)).await,
                     (Some(_), Some(_)) => return Err(CorsResourceError::InvalidRequest),
                     (Some(stream), None) => {
-                        let parameters = RequestParameters::StreamedResource { fields, pool_key, cookie_policy: None };
+                        let parameters = RequestParameters::StreamedResource { fields, pool_key, cookie_policy };
                         Box::pin(process.request_with_body(url, parameters, None, |head| std::future::ready(observe(head)),
                             |bytes| stream.send(bytes))).await
                             .map_err(|failure| failure.error)
                     }
-                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy: None }, observe)).await,
+                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy }, observe)).await,
                 };
                 response.map(|completed| completed.response).map_err(FetchError::NetworkRole)
             }

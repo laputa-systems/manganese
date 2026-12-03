@@ -25,6 +25,7 @@ pub(crate) struct ProcessDocuments {
     requests: Sender<Request>,
     native: Sender<NativeRequest>,
     controls: Sender<Control>,
+    cookie_owner: bool,
 }
 
 struct NativeRequest {
@@ -88,7 +89,7 @@ impl ProcessDocuments {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, None)))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, controls, cookie_owner: false }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, None)))
     }
 
     #[cfg(test)]
@@ -97,8 +98,10 @@ impl ProcessDocuments {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, Some(store))))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, controls, cookie_owner: true }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, Some(store))))
     }
+
+    pub(crate) fn uses_cookie_owner(&self) -> bool { self.cookie_owner }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
@@ -114,9 +117,10 @@ impl ProcessDocuments {
     }
 
     pub(crate) async fn request_upload(&self, url: &str, fields: crate::network_role::RequestFields,
-        pool_key: Option<crate::resource_fetch::ResourcePoolKey>, upload: &mut (dyn futures_io::AsyncRead + Send + Unpin),
+        pool_key: Option<crate::resource_fetch::ResourcePoolKey>, cookie_policy: Option<crate::network_role::cookie_persistence::ResourceCookies>,
+        upload: &mut (dyn futures_io::AsyncRead + Send + Unpin),
         mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>) -> Result<ProcessResponse, RequestError> {
-        self.request_exchange(url, RequestParameters::ResourceUpload { fields, pool_key, cookie_policy: None }, None,
+        self.request_exchange(url, RequestParameters::ResourceUpload { fields, pool_key, cookie_policy }, None,
             &mut |head| std::future::ready(observe(head)), &mut |_| async { Err(protocol("unexpected streamed response")) }, Some(upload))
             .await.map_err(|failure| failure.error)
     }
