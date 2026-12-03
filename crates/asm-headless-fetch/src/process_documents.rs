@@ -15,6 +15,7 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
 use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, NativeNotice, NavigationParcel};
+use crate::network_role::cookie_persistence::BrowserStore;
 use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
@@ -87,7 +88,16 @@ impl ProcessDocuments {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics)))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, None)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_cookie_store<'a>(executor: &smol::LocalExecutor<'a>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>,
+        store: BrowserStore<'a>) -> (Self, smol::Task<io::Result<()>>) {
+        let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
+        let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
+        let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, Some(store))))
     }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
@@ -187,14 +197,28 @@ impl ProcessDocuments {
     pub(crate) fn close(&self) { self.requests.close(); self.native.close(); self.controls.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
+async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, role: NetworkRole,
+    diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore<'_>>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
+    let initialized = if let Some(owner) = &store {
+        let cancelled = async {
+            let _ = controls.recv().await;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cookie profile startup cancelled"))
+        };
+        smol::future::or(owner.initialize(&socket), cancelled).await
+    } else { Ok(()) };
+    if let Err(error) = initialized {
+        drop(socket);
+        drop(store);
+        let _ = smol::unblock(move || process.terminate()).await;
+        return Err(error);
+    }
     let result = {
         let executor = smol::LocalExecutor::new();
         let (send, replies) = smol::channel::bounded(1);
         let read = executor.spawn(socket.forward(send));
-        let result = executor.run(dispatch(&socket, requests, native, controls, replies, sequence, pid, &diagnostics)).await;
+        let result = executor.run(dispatch(&socket, requests, native, controls, replies, sequence, pid, &diagnostics, store.as_ref())).await;
         drop(read);
         result
     };
@@ -202,10 +226,20 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, con
     let deadline = match result {
         Ok(deadline) => deadline,
         Err(error) => {
+            drop(store);
             let _ = smol::unblock(move || process.terminate()).await;
             return Err(error);
         }
     };
+    let closed = if let Some(owner) = &mut store {
+        let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie profile close timed out")) };
+        smol::future::or(owner.close(), timeout).await
+    } else { Ok(()) };
+    drop(store);
+    if let Err(error) = closed {
+        let _ = smol::unblock(move || process.terminate()).await;
+        return Err(error);
+    }
     let status = wait_for_worker_exit(process, deadline).await?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("network process exited with {status}"))) }
 }
@@ -218,14 +252,16 @@ enum Event {
     Peer(io::Result<Option<ServerMessage>>),
     Cancel(u64),
     Control(Control),
+    Persist(io::Result<()>),
 }
 
 async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
-    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>) -> io::Result<Instant> {
+    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>, store: Option<&BrowserStore<'_>>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
     let mut native_cookies = false;
     let mut navigations = HashMap::<u64, BrowserNavigation>::new();
+    let mut persistence: Option<std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + '_>>> = None;
     loop {
         let queued = async {
             if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
@@ -249,9 +285,17 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 Poll::Pending
             }).await
         };
-        match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
+        let persist = async {
+            match &mut persistence { Some(future) => Event::Persist(future.as_mut().await), None => std::future::pending().await }
+        };
+        match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, smol::future::or(persist, queued)))).await {
+            Event::Persist(result) => { persistence = None; result?; }
             Event::Shutdown | Event::Requested(Err(_)) | Event::Native(Err(_)) => {
                 let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+                if let Some(pending) = persistence.take() {
+                    let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie persistence did not finish")) };
+                    smol::future::or(pending, timeout).await?;
+                }
                 socket.close_writes()?;
                 let drain = async {
                     while replies.recv().await.map_err(|_| service_closed())??.is_some() {}
@@ -263,8 +307,16 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 };
                 return smol::future::or(drain, timeout).await;
             }
-            Event::Requested(Ok(Request { url, parameters, notices, result, document_capture })) => {
+            Event::Requested(Ok(Request { url, mut parameters, notices, result, document_capture })) => {
                 if result.is_closed() { continue; }
+                if store.is_some() && matches!(&parameters,
+                    RequestParameters::Resource { cookie_policy: None, .. } | RequestParameters::StreamedResource { cookie_policy: None, .. }
+                    | RequestParameters::ResourceUpload { cookie_policy: None, .. }) {
+                    let error = io::Error::new(io::ErrorKind::PermissionDenied, "resource cookie policy is required for network ownership");
+                    let _ = result.try_send(Err(error.into()));
+                    continue;
+                }
+                if store.is_some() && let RequestParameters::Document { fields, .. } = &mut parameters { fields.use_cookie_owner(); }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
                 let upload = matches!(&parameters, RequestParameters::ResourceUpload { .. }).then_some(false);
@@ -275,7 +327,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let native = match (&parameters, socket.document_context()) {
                     (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
                         .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
-                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: false, trace: trace.is_some() })),
+                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: store.is_some(), trace: trace.is_some() })),
                     _ => None,
                 };
                 if let Some((payload, companion)) = native {
@@ -288,6 +340,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     waits_for_decision, download, document_capture, trace, native_info: None, upload });
             }
             Event::Native(Ok(request)) => {
+                if store.is_some() { return Err(protocol("standalone native cookie observer conflicts with owner")); }
                 if request.result.is_closed() { continue; }
                 if !native_cookies {
                     socket.send(&ClientMessage::SubscribeNativeCookies).await?;
@@ -378,7 +431,12 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     continue;
                     }
                 }
-                if matches!(message, ServerMessage::CookiePersist { .. }) { return Err(protocol("unsolicited cookie persistence request")); }
+                if let ServerMessage::CookiePersist { sequence, changes } = message {
+                    let store = store.ok_or_else(|| protocol("unsolicited cookie persistence request"))?;
+                    if persistence.is_some() { return Err(protocol("concurrent cookie persistence request")); }
+                    persistence = Some(Box::pin(store.apply(socket, sequence, changes)));
+                    continue;
+                }
                 if let ServerMessage::NativeCookies { loader, target, values } = message {
                     documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
                     continue;

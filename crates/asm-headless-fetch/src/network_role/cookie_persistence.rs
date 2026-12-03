@@ -48,7 +48,7 @@ impl Bootstrap {
         self.bytes = bytes;
         Ok(())
     }
-    pub(super) fn finish(&self) -> io::Result<()> {
+    pub(crate) fn finish(&self) -> io::Result<()> {
         if self.rows != self.expected_rows || self.bytes != self.expected_bytes { return Err(protocol("incomplete cookie startup")); }
         Ok(())
     }
@@ -108,30 +108,28 @@ impl From<&cookies::CookieChange> for Change {
     }
 }
 
-#[cfg(test)]
 enum StoreCommand {
     Load(smol::channel::Sender<io::Result<Vec<CanonicalCookie>>>),
     Apply(Vec<cookies::CookieChange>, smol::channel::Sender<io::Result<()>>),
     Close(smol::channel::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Pause { started: smol::channel::Sender<()>, release: std::sync::mpsc::Receiver<()> },
 }
 
 /// The sole browser-side SQLite owner; commands are bounded and execute in order.
-#[cfg(test)]
 enum JoinTarget {
     Thread(std::thread::JoinHandle<()>),
     Joining(smol::Task<std::thread::Result<()>>),
 }
 
 /// The enclosing browser lifecycle owns and drains this supervisor.
-#[cfg(test)]
 #[derive(Default)]
-pub(super) struct BrowserStoreCleanup {
+pub(crate) struct BrowserStoreCleanup {
     pending: Option<JoinTarget>,
     joining: Option<smol::Task<std::thread::Result<()>>>,
 }
-#[cfg(test)]
 impl BrowserStoreCleanup {
-    pub(super) async fn finish(&mut self) -> io::Result<()> {
+    pub(crate) async fn finish(&mut self) -> io::Result<()> {
         if self.joining.is_none() {
             let Some(target) = self.pending.take() else { return Ok(()); };
             self.joining = Some(match target {
@@ -144,7 +142,6 @@ impl BrowserStoreCleanup {
         joined.map_err(|_| protocol("cookie profile worker panicked"))
     }
 }
-#[cfg(test)]
 impl Drop for BrowserStoreCleanup {
     fn drop(&mut self) {
         // The enclosing browser thread drops the supervisor outside its async executor.
@@ -158,8 +155,7 @@ impl Drop for BrowserStoreCleanup {
     }
 }
 
-#[cfg(test)]
-pub(super) struct BrowserStore<'a> {
+pub(crate) struct BrowserStore<'a> {
     commands: smol::channel::Sender<StoreCommand>,
     thread: Option<std::thread::JoinHandle<()>>,
     close_reply: Option<smol::channel::Receiver<io::Result<()>>>,
@@ -168,16 +164,14 @@ pub(super) struct BrowserStore<'a> {
     cleanup: &'a mut BrowserStoreCleanup,
 }
 /// A startup handle whose readiness wait can be cancelled and retried.
-#[cfg(test)]
-pub(super) struct StartingBrowserStore<'a> {
+pub(crate) struct StartingBrowserStore<'a> {
     commands: Option<smol::channel::Sender<StoreCommand>>,
     opened: smol::channel::Receiver<io::Result<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     cleanup: Option<&'a mut BrowserStoreCleanup>,
 }
-#[cfg(test)]
 impl<'a> StartingBrowserStore<'a> {
-    pub(super) async fn ready(&mut self) -> io::Result<BrowserStore<'a>> {
+    pub(crate) async fn ready(&mut self) -> io::Result<BrowserStore<'a>> {
         self.opened.recv().await.map_err(|_| protocol("cookie profile worker failed to start"))??;
         let commands = self.commands.take().ok_or_else(|| protocol("cookie profile already started"))?;
         let thread = self.thread.take().ok_or_else(|| protocol("cookie profile already started"))?;
@@ -185,7 +179,6 @@ impl<'a> StartingBrowserStore<'a> {
         Ok(BrowserStore { commands, thread: Some(thread), close_reply: None, close_result: None, joining: None, cleanup })
     }
 }
-#[cfg(test)]
 impl Drop for StartingBrowserStore<'_> {
     fn drop(&mut self) {
         if let Some(commands) = self.commands.take() { commands.close(); }
@@ -195,9 +188,8 @@ impl Drop for StartingBrowserStore<'_> {
         }
     }
 }
-#[cfg(test)]
 impl<'a> BrowserStore<'a> {
-    pub(super) fn start(path: std::path::PathBuf, config: profile_cookies::StoreConfig,
+    pub(crate) fn start(path: std::path::PathBuf, config: profile_cookies::StoreConfig,
         cleanup: &'a mut BrowserStoreCleanup) -> io::Result<StartingBrowserStore<'a>> {
         if cleanup.pending.is_some() || cleanup.joining.is_some() { return Err(protocol("previous cookie profile worker is not joined")); }
         let (commands, incoming) = smol::channel::bounded(1);
@@ -224,13 +216,20 @@ impl<'a> BrowserStore<'a> {
                         let _ = reply.try_send(result);
                         return;
                     }
+                    #[cfg(test)]
+                    StoreCommand::Pause { started, release } => {
+                        let _ = started.try_send(());
+                        let _ = release.recv();
+                    }
                 }
             }
             // Fallback cleanup when the browser abandons the owner.
         })?;
         Ok(StartingBrowserStore { commands: Some(commands), opened, thread: Some(thread), cleanup: Some(cleanup) })
     }
-    pub(super) async fn close(&mut self) -> io::Result<()> {
+    #[cfg(test)]
+    pub(crate) fn pause_handle(&self) -> StorePause { StorePause(self.commands.clone()) }
+    pub(crate) async fn close(&mut self) -> io::Result<()> {
         if self.close_reply.is_none() && self.joining.is_none() {
             let (reply, result) = smol::channel::bounded(1);
             self.commands.send(StoreCommand::Close(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
@@ -249,7 +248,7 @@ impl<'a> BrowserStore<'a> {
         joined.map_err(|_| protocol("cookie profile worker panicked"))?;
         self.close_result.take().expect("close has a storage result")
     }
-    pub(super) async fn initialize(&self, socket: &Socket) -> io::Result<()> {
+    pub(crate) async fn initialize(&self, socket: &Socket) -> io::Result<()> {
         let (reply, result) = smol::channel::bounded(1);
         self.commands.send(StoreCommand::Load(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
         let rows = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))??;
@@ -276,7 +275,7 @@ impl<'a> BrowserStore<'a> {
         if !chunk.is_empty() { socket.send(&ClientMessage::CookieOwnerChunk { rows: chunk }).await?; }
         socket.send(&ClientMessage::CookieOwnerReady).await
     }
-    pub(super) async fn apply(&self, socket: &Socket, sequence: u64, changes: Vec<Change>) -> io::Result<()> {
+    pub(crate) async fn apply(&self, socket: &Socket, sequence: u64, changes: Vec<Change>) -> io::Result<()> {
         if changes.len() > 1024 || serde_json_lenient::to_vec(&changes).map_err(io::Error::other)?.len() > MAX_COOKIE_MESSAGE {
             return Err(protocol("cookie persistence batch exceeds limit"));
         }
@@ -294,6 +293,15 @@ impl<'a> BrowserStore<'a> {
     }
 }
 #[cfg(test)]
+pub(crate) struct StorePause(smol::channel::Sender<StoreCommand>);
+#[cfg(test)]
+impl StorePause {
+    pub(crate) async fn pause(&self, release: std::sync::mpsc::Receiver<()>) -> io::Result<smol::channel::Receiver<()>> {
+        let (started, received) = smol::channel::bounded(1);
+        self.0.send(StoreCommand::Pause { started, release }).await.map_err(|_| protocol("cookie profile worker closed"))?;
+        Ok(received)
+    }
+}
 impl Drop for BrowserStore<'_> {
     fn drop(&mut self) {
         self.commands.close();

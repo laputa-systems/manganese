@@ -2,7 +2,7 @@ pub(crate) mod browser_binding;
 #[doc(inline)]
 pub use browser_binding::NativeDocumentLoad;
 mod document_pipe;
-mod cookie_persistence;
+pub(crate) mod cookie_persistence;
 mod histogram;
 mod mojo;
 mod native_service;
@@ -185,6 +185,8 @@ pub(crate) struct RequestFields {
     #[serde(skip_serializing_if = "Option::is_none")]
     accept_language: Option<Vec<u8>>,
     cookie_line: Vec<u8>,
+    #[serde(default)]
+    cookie_owner: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -207,6 +209,7 @@ impl From<RequestCacheLoad> for CacheLoad {
 
 impl RequestFields {
     pub(crate) fn cookie_line(&self) -> &[u8] { &self.cookie_line }
+    pub(crate) fn use_cookie_owner(&mut self) { self.cookie_owner = true; }
 
     pub(crate) fn factory_payload(&self, url: &str, context: &NetworkContextHeaders, transfer: DocumentTransfer) -> Option<Vec<u8>> {
         if self.method != b"GET" || !matches!(&self.upload, RequestBody::None) { return None; }
@@ -234,12 +237,12 @@ impl RequestFields {
             UploadBody::Chunked(chunks) => RequestBody::Chunked(chunks) };
         let user_agent = defaults.is_none_or(|h| user_agent != h.user_agent.as_bytes()).then_some(user_agent);
         let accept_language = defaults.is_none_or(|h| accept_language != h.accept_language.as_bytes()).then_some(accept_language);
-        Self { method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line }
+        Self { method, cache_load: cache_load.into(), upload, caller_headers, referrer, user_agent, accept_language, cookie_line, cookie_owner: false }
     }
 
     fn into_info(self, url: &str, headers: Option<&NetworkContextHeaders>) -> Result<RequestInfo, FetchError> {
         let url = RequestUrl::parse(url).map_err(|_| FetchError::InvalidTarget)?;
-        let Self { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line } = self;
+        let Self { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, cookie_owner: _ } = self;
         let upload = match upload { RequestBody::None => UploadBody::None, RequestBody::Bytes(bytes) => UploadBody::Bytes(bytes),
             RequestBody::Chunked(chunks) => UploadBody::Chunked(chunks) };
         let (agent, language) = NetworkContextHeaders::values(headers);
@@ -685,6 +688,13 @@ impl SocketMessage for ClientMessage {
                 let (expected, send) = socket.cookie_ack.borrow_mut().take().ok_or_else(|| protocol("unsolicited cookie acknowledgement"))?;
                 if *sequence != expected { return Err(protocol("cookie acknowledgement sequence mismatch")); }
                 send.try_send(*committed).map_err(|_| protocol("cookie acknowledgement receiver closed"))
+            }
+            Self::Fetch { parameters: RequestParameters::Document { fields, .. }, .. } if fields.cookie_owner => {
+                if !cfg!(test) || !fields.cookie_line.is_empty()
+                    || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
+                    return Err(protocol("invalid document cookie owner"));
+                }
+                Ok(())
             }
             Self::Fetch { parameters: RequestParameters::Resource { fields, cookie_policy: Some(_), .. }
                 | RequestParameters::StreamedResource { fields, cookie_policy: Some(_), .. }
@@ -1272,6 +1282,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 let cookie_policy = match &parameters {
                     RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. }
                     | RequestParameters::ResourceUpload { cookie_policy, .. } if cfg!(test) => cookie_policy.clone().map(RequestCookies::Resource),
+                    RequestParameters::Document { fields, .. } if cfg!(test) && fields.cookie_owner => Some(RequestCookies::Navigation),
                     _ => None,
                 };
                 if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
@@ -1449,8 +1460,8 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
         };
         match &mut parameters {
             RequestParameters::NativeDocument { fields, .. } => fields.cookie_line = line.into_bytes(),
-            RequestParameters::Resource { fields, .. } | RequestParameters::StreamedResource { fields, .. }
-            | RequestParameters::ResourceUpload { fields, .. } => fields.cookie_line = line.into_bytes(),
+            RequestParameters::Document { fields, .. } | RequestParameters::Resource { fields, .. }
+            | RequestParameters::StreamedResource { fields, .. } | RequestParameters::ResourceUpload { fields, .. } => fields.cookie_line = line.into_bytes(),
             _ => return Err(protocol("invalid request for staged cookie owner")),
         }
     }
