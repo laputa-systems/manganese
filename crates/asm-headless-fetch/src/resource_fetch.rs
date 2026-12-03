@@ -410,12 +410,12 @@ impl ResourceTransport<'_> {
                     (None, Some(upload)) => Box::pin(process.request_upload(url, fields, pool_key, upload, observe)).await,
                     (Some(_), Some(_)) => return Err(CorsResourceError::InvalidRequest),
                     (Some(stream), None) => {
-                        let parameters = RequestParameters::StreamedResource { fields, pool_key };
+                        let parameters = RequestParameters::StreamedResource { fields, pool_key, cookie_policy: None };
                         Box::pin(process.request_with_body(url, parameters, None, |head| std::future::ready(observe(head)),
                             |bytes| stream.send(bytes))).await
                             .map_err(|failure| failure.error)
                     }
-                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key }, observe)).await,
+                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy: None }, observe)).await,
                 };
                 response.map(|completed| completed.response).map_err(FetchError::NetworkRole)
             }

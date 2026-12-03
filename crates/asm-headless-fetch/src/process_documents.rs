@@ -106,7 +106,7 @@ impl ProcessDocuments {
     pub(crate) async fn request_upload(&self, url: &str, fields: crate::network_role::RequestFields,
         pool_key: Option<crate::resource_fetch::ResourcePoolKey>, upload: &mut (dyn futures_io::AsyncRead + Send + Unpin),
         mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>) -> Result<ProcessResponse, RequestError> {
-        self.request_exchange(url, RequestParameters::ResourceUpload { fields, pool_key }, None,
+        self.request_exchange(url, RequestParameters::ResourceUpload { fields, pool_key, cookie_policy: None }, None,
             &mut |head| std::future::ready(observe(head)), &mut |_| async { Err(protocol("unexpected streamed response")) }, Some(upload))
             .await.map_err(|failure| failure.error)
     }
@@ -275,7 +275,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let native = match (&parameters, socket.document_context()) {
                     (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
                         .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
-                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), trace: trace.is_some() })),
+                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: false, trace: trace.is_some() })),
                     _ => None,
                 };
                 if let Some((payload, companion)) = native {
@@ -634,7 +634,7 @@ mod tests {
     }
 
     fn parameters(url: &str) -> RequestParameters {
-        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url), None), pool_key: None }
+        RequestParameters::StreamedResource { fields: RequestFields::from_info(navigation_request_info(url), None), pool_key: None, cookie_policy: None }
     }
 
     #[test]
