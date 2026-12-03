@@ -49,7 +49,7 @@ fn blend(value: u8) -> Option<Blend> {
 /// Decodes and replays the supported subset of Chromium 156's x86-64
 /// `PaintOpBufferSerializer` output. Every operation is decoded before rastering.
 ///
-/// The supported subset is `Save`, `Restore`, integer `ClipRect` intersection,
+/// The supported subset is `Noop`, `Save`, `Restore`, integer `ClipRect` intersection,
 /// solid integer `DrawRect` fills using Src or SrcOver, and transparent Src
 /// `DrawColor` clears. Paint effects, transforms, non-default stroke/HDR settings, fractional geometry,
 /// and unknown operations return an error. The stream must use the ordinary
@@ -71,6 +71,7 @@ pub fn replay_serialized(width: u32, height: u32, bytes: &[u8]) -> Result<Image,
         let op = &bytes[offset..offset + size];
         let unsupported = || ReplayError::Unsupported { offset, op: kind };
         let decoded = match kind {
+            26 if size == 16 => { offset += size; continue; }
             29 if size == 16 => PaintOp::Save,
             27 if size == 16 => PaintOp::Restore,
             2 if size == 32 => {
@@ -83,7 +84,8 @@ pub fn replay_serialized(width: u32, height: u32, bytes: &[u8]) -> Result<Image,
             }
             18 if size == 80 => {
                 let flags = word(op, 28);
-                if flags & !0x1f01 != 0 || float(op, 20) != 0.0 || float(op, 24) != 4.0
+                // Filter quality does not affect a solid fill without a shader or image.
+                if flags & !0x7f01 != 0 || float(op, 20) != 0.0 || float(op, 24) != 4.0
                     || float(op, 32) != -1.0 || [36, 40, 44, 48, 52].iter().any(|index| op[*index] != 0) {
                     return Err(unsupported());
                 }

@@ -122,6 +122,29 @@ fn transparent_destination_matches_premultiplied_source_pixels() {
 }
 
 #[test]
+fn renderer_display_list_wire_matches_composited_page_screenshot() {
+    let wire = include_bytes!("../../../oracle/harness/raster-2d/fixtures/renderer.ccpaint");
+    let screenshot = include_bytes!("../../../oracle/harness/raster-2d/fixtures/renderer.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(screenshot)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((info.width, info.height, info.color_type, info.bit_depth), (16, 16, png::ColorType::Rgb, png::BitDepth::Eight));
+    pixels.truncate(info.buffer_size());
+    let actual = raster_2d::replay_serialized(16, 16, wire).unwrap();
+    for (index, (actual, expected)) in actual.pixels().as_chunks::<4>().0.iter().zip(pixels.as_chunks::<3>().0).enumerate() {
+        assert_eq!(actual, &[expected[0], expected[1], expected[2], 255], "pixel ({}, {})", index % 16, index / 16);
+    }
+    let mut missing_clip = wire.to_vec();
+    missing_clip.drain(0xf0..0x110);
+    assert_ne!(raster_2d::replay_serialized(16, 16, &missing_clip).unwrap().pixels(), actual.pixels());
+    let mut invalid_noop = wire.to_vec();
+    invalid_noop[0x201] = 32;
+    invalid_noop.extend_from_slice(&[0; 16]);
+    assert!(matches!(raster_2d::replay_serialized(16, 16, &invalid_noop),
+        Err(raster_2d::ReplayError::Unsupported { offset: 0x200, op: 26 })));
+}
+
+#[test]
 fn cc_serialized_stream_rejects_corruption_and_unsupported_paints() {
     use raster_2d::{ReplayError, replay_serialized};
     let stream = include_bytes!("../../../oracle/harness/raster-2d/fixtures/clip.ccpaint");
