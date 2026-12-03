@@ -6,6 +6,7 @@ import selectors
 import signal
 import subprocess
 import sys
+import time
 import unittest
 
 
@@ -29,10 +30,16 @@ run_interruptible(run, force_on_second=FORCE)
 
 class WitnessSignalsTest(unittest.TestCase):
     def read_line(self, child: subprocess.Popen[str]) -> str:
+        deadline = time.monotonic() + 5
+        data = bytearray()
         with selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
-            self.assertTrue(selector.select(timeout=5), 'child did not reach the next synchronization point')
-            return child.stdout.readline()
+            while not data.endswith(b'\n'):
+                self.assertTrue(selector.select(timeout=max(0, deadline - time.monotonic())), 'child did not reach the next synchronization point')
+                part = os.read(child.stdout.fileno(), 1)
+                self.assertTrue(part, 'child closed its output before the synchronization point')
+                data.extend(part)
+        return data.decode()
 
     def start_child(self, force: bool) -> subprocess.Popen[str]:
         env = os.environ.copy()
