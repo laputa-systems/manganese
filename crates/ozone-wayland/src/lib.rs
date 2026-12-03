@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 
 use wayland_client::{Connection, Dispatch, EventQueue, NoopIgnore, Proxy, QueueHandle};
 use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +37,13 @@ pub enum Event {
     PopupDone,
     /// A replacement does not release the previous offer; release it after its transfers end.
     Selection { offer: Option<u64>, mime_types: Vec<String> },
-    Key { key: u32, pressed: bool },
+    /// Write the requested bytes and close the destination to finish the transfer.
+    SelectionSend { source: u64, mime_type: String, destination: File },
+    SelectionCancelled { source: u64 },
+    Key { serial: u32, key: u32, pressed: bool },
     /// XKB keymap file and byte length; the file offset is unspecified.
     Keymap { file: File, size: u32 },
-    PointerButton { button: u32, pressed: bool },
+    PointerButton { serial: u32, button: u32, pressed: bool },
     PointerMotion { time: u32, x: f64, y: f64 },
     PointerAxis { time: u32, axis: Axis, value: f64 },
     PointerFrame,
@@ -58,6 +61,8 @@ struct FrameHandler { id: u64, generation: u64 }
 
 struct PendingFrame { surface: Surface, generation: u64 }
 struct PopupHandler;
+
+struct Source { proxy: wl_data_source::WlDataSource, mime_types: Vec<String>, token: u64 }
 
 struct Offer { proxy: wl_data_offer::WlDataOffer, mime_types: Vec<String>, token: u64 }
 
@@ -85,6 +90,8 @@ struct State {
     offers: HashMap<wayland_client::backend::ObjectId, Offer>,
     selection: Option<wayland_client::backend::ObjectId>,
     next_offer: u64,
+    sources: HashMap<wayland_client::backend::ObjectId, Source>,
+    next_source: u64,
 }
 
 impl State {
@@ -138,7 +145,7 @@ pub struct Window {
     _output: Vec<wl_output::WlOutput>,
     _seat: Vec<wl_seat::WlSeat>,
     data_device: wl_data_device::WlDataDevice,
-    _data_device_manager: wl_data_device_manager::WlDataDeviceManager,
+    data_device_manager: wl_data_device_manager::WlDataDeviceManager,
 }
 
 impl Window {
@@ -163,10 +170,33 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
     }
 
     /// Start a transfer into a writable pipe. Tinyland can cancel it when the selection changes.
+    /// Set a selection using an input serial from the focused seat.
+    pub fn set_selection(&mut self, serial: u32, mime_types: Vec<String>) -> Result<u64, Box<dyn Error>> {
+        if self.state.sources.len() >= 32 || mime_types.is_empty() || mime_types.len() > 32 || mime_types.iter().any(|mime| mime.is_empty() || mime.len() > 4096) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid selection source").into());
+        }
+        let token = self.state.next_source.checked_add(1).ok_or_else(|| io::Error::other("selection source token exhausted"))?;
+        let qh = self.queue.handle();
+        let proxy = self.data_device_manager.create_data_source(&qh, Handler);
+        for mime in &mime_types { proxy.offer(mime); }
+        self.data_device.set_selection(Some(&proxy), serial);
+        self.state.next_source = token;
+        self.state.sources.insert(proxy.id().clone(), Source { proxy, mime_types, token });
+        self.queue.flush()?;
+        Ok(token)
+    }
+
+    /// Clear the selection using an input serial from the focused seat.
+    pub fn clear_selection(&mut self, serial: u32) -> Result<(), Box<dyn Error>> {
+        self.data_device.set_selection(None, serial);
+        self.queue.flush()?;
+        Ok(())
+    }
+
     pub fn receive_selection(&mut self, token: u64, mime_type: &str, destination: &File) -> Result<(), Box<dyn Error>> {
         if !destination.metadata()?.file_type().is_fifo() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection destination must be a pipe").into()); }
         let flags = rustix::fs::fcntl_getfl(destination)?;
@@ -315,6 +345,7 @@ impl Drop for Window {
     fn drop(&mut self) {
         self.data_device.release();
         for (_, offer) in self.state.offers.drain() { offer.proxy.destroy(); }
+        for (_, source) in self.state.sources.drain() { source.proxy.destroy(); }
         if let Some(pointer) = self.state.pointer.take() { pointer.release(); }
         if let Some(keyboard) = self.state.keyboard.take() { keyboard.release(); }
         for (_, buffer) in self.state.buffers.drain() { buffer.destroy(); }
@@ -360,6 +391,28 @@ impl Dispatch<wl_data_device::WlDataDevice, State> for Handler {
     wayland_client::event_created_child!(State, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Handler),
     ]);
+}
+impl Dispatch<wl_data_source::WlDataSource, State> for Handler {
+    fn event(&self, state: &mut State, proxy: &wl_data_source::WlDataSource, event: wl_data_source::Event, _: &Connection, _: &QueueHandle<State>) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let destination = File::from(fd);
+                let valid_fd = destination.metadata().is_ok_and(|metadata| metadata.file_type().is_fifo())
+                    && rustix::fs::fcntl_getfl(&destination).is_ok_and(|flags| flags.intersects(rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::RDWR));
+                match state.sources.get(proxy.id()) {
+                    Some(source) if valid_fd && source.mime_types.contains(&mime_type) => state.emit(Event::SelectionSend { source: source.token, mime_type, destination }),
+                    _ => state.invalid_event = true,
+                }
+            }
+            wl_data_source::Event::Cancelled => {
+                if let Some(source) = state.sources.remove(proxy.id()) {
+                    source.proxy.destroy();
+                    state.emit(Event::SelectionCancelled { source: source.token });
+                } else { state.invalid_event = true; }
+            }
+            _ => {}
+        }
+    }
 }
 impl Dispatch<wl_data_offer::WlDataOffer, State> for Handler {
     fn event(&self, state: &mut State, offer: &wl_data_offer::WlDataOffer, event: wl_data_offer::Event, _: &Connection, _: &QueueHandle<State>) {
@@ -416,9 +469,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
                     state.invalid_event = true;
                 }
             },
-            wl_keyboard::Event::Key { key, state: key_state, .. } => match key_state {
-                wl_keyboard::KeyState::Pressed => state.emit(Event::Key { key, pressed: true }),
-                wl_keyboard::KeyState::Released => state.emit(Event::Key { key, pressed: false }),
+            wl_keyboard::Event::Key { serial, key, state: key_state, .. } => match key_state {
+                wl_keyboard::KeyState::Pressed => state.emit(Event::Key { serial, key, pressed: true }),
+                wl_keyboard::KeyState::Released => state.emit(Event::Key { serial, key, pressed: false }),
                 _ => state.invalid_event = true,
             },
             wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => state.emit(Event::KeyboardModifiers { serial, depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group }),
@@ -432,9 +485,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
 impl Dispatch<wl_pointer::WlPointer, State> for Handler {
     fn event(&self, state: &mut State, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &Connection, _: &QueueHandle<State>) {
         match event {
-            wl_pointer::Event::Button { button, state: button_state, .. } => match button_state {
-                wl_pointer::ButtonState::Pressed => state.emit(Event::PointerButton { button, pressed: true }),
-                wl_pointer::ButtonState::Released => state.emit(Event::PointerButton { button, pressed: false }),
+            wl_pointer::Event::Button { serial, button, state: button_state, .. } => match button_state {
+                wl_pointer::ButtonState::Pressed => state.emit(Event::PointerButton { serial, button, pressed: true }),
+                wl_pointer::ButtonState::Released => state.emit(Event::PointerButton { serial, button, pressed: false }),
                 _ => state.invalid_event = true,
             },
             wl_pointer::Event::Axis { time, axis, value } => match axis {
@@ -497,7 +550,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
@@ -505,7 +558,7 @@ mod tests {
 
     #[test]
     fn cancelled_popup_callback_cannot_retire_reused_identifier() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Popup, generation: 1 });
         state.pending_frames.remove(&7);
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 2 });
@@ -517,7 +570,7 @@ mod tests {
 
     #[test]
     fn released_buffer_remains_busy_until_frame_completion() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 1 });
         assert!(state.buffer_busy(7));
         state.pending_frames.remove(&7);
