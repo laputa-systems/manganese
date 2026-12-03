@@ -22,7 +22,7 @@ PATH="$HOME/.cargo/bin:$PATH"
 export PATH
 RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --example peer
 printf '\001\002\003\377\004\005\006\377' > "$output/first"
-printf '\007\010\011\377\012\013\014\377' > "$output/second"
+printf '\007\010\011\377\000\000\000\377' > "$output/second"
 XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$root/target/x86_64-unknown-linux-musl/debug/examples/peer" &
 pid=$!
 for frame in first second; do
@@ -35,7 +35,7 @@ for frame in first second; do
         sleep 0.1
         count=$((count + 1))
     done
-    test -f "$runtime/$frame-observed"
+    if [ ! -f "$runtime/$frame-observed" ]; then od -An -tu1 "$output/frame.rgba"; exit 1; fi
 done
 wait "$pid"
 pid=

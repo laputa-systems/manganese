@@ -20,18 +20,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     if (width, height) != (2, 1) { return Err(format!("unexpected size {width}x{height}").into()); }
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
     file.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
-    for (id, marker) in [(7, "first-observed"), (8, "second-observed")] {
-        if id == 8 {
+    for (marker, buffer_width) in [("first-observed", width), ("second-observed", 1)] {
+        if buffer_width == 1 {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&[9, 8, 7, 255, 12, 11, 10, 255])?;
         }
-        window.submit(id, &file, width, height)?;
-        if window.submit(id, &file, width, height).is_ok() { return Err("busy buffer was accepted".into()); }
+        window.submit(7, &file, buffer_width, height)?;
+        if window.submit(7, &file, buffer_width, height).is_ok() { return Err("busy buffer was accepted".into()); }
         let mut released = false;
         let mut frame = false;
         while !released || !frame {
             match window.next_event()? {
-                Event::Released { id: released_id } if released_id == id => released = true,
+                Event::Released { id: released_id } if released_id == 7 => released = true,
                 Event::Frame { .. } => frame = true,
                 Event::Close => return Err("unexpected close".into()),
                 _ => {}
