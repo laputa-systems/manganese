@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use ozone_wayland::{Axis, Event, PopupPosition, Surface, Window};
+use ozone_wayland::{Axis, AxisSource, Event, PopupPosition, Surface, Window};
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -44,6 +44,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut motion = false;
     let mut wheel = false;
     let mut pointer_frame = false;
+    let mut wheel_source = false;
+    let mut wheel_discrete = false;
     let ack = UnixListener::bind(runtime.join("ack.sock"))?;
     for buffer_width in [width, 1] {
         if buffer_width == 1 {
@@ -66,6 +68,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
+                Event::PointerAxisSource { source: AxisSource::Wheel } => wheel_source = true,
+                Event::PointerAxisDiscrete { axis: Axis::Vertical, steps: -120 } => wheel_discrete = true,
                 Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
             Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => selection = Some(token),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
@@ -80,7 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         stream.read_exact(&mut byte)?;
         if byte != [1] { return Err("invalid frame acknowledgment".into()); }
     }
-    while !key || !key_up || !button || !button_up || !motion || !wheel || !pointer_frame || pointer_serial.is_none() || !keyboard_focus || !keymap || !modifiers || !repeat || selection.is_none() {
+    while !key || !key_up || !button || !button_up || !motion || !wheel || !wheel_source || !wheel_discrete || !pointer_frame || pointer_serial.is_none() || !keyboard_focus || !keymap || !modifiers || !repeat || selection.is_none() {
         match window.next_event()? {
             Event::Key { serial, key: 30, pressed: true } => { key = true; key_serial = Some(serial); },
                 Event::Key { key: 30, pressed: false, .. } => key_up = true,
@@ -89,6 +93,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
+                Event::PointerAxisSource { source: AxisSource::Wheel } => wheel_source = true,
+                Event::PointerAxisDiscrete { axis: Axis::Vertical, steps: -120 } => wheel_discrete = true,
                 Event::PointerEnter { serial, .. } => pointer_serial = Some(serial),
             Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => selection = Some(token),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
