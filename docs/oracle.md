@@ -765,9 +765,10 @@ cancellation reset.
 Run `MANGANESE_FROZEN_CHROME=/path/to/verified/chrome python3 -B
 oracle/harness/event-source/witness.py` for the frozen browser parser and retry
 comparison. It checks the GET headers, events delivered before EOF, the
-reconnect IDs, and invalid, reset and maximum retry values. The assembly
-currently requests identity content coding. Compressed streams and the renderer
-binding remain open.
+reconnect IDs, and invalid, reset and maximum retry values. The compressed
+fixture checks gzip, deflate, Brotli and Zstd before EOF and across reconnects,
+including ambiguous raw deflate and five nested gzip layers. The assembly tests
+both transports and an HTTP/2 stream. The renderer binding remains open.
 
 ### Resource redirects
 

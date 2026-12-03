@@ -249,6 +249,102 @@ fn event_source_closes_an_oversized_record_while_the_origin_is_open() {
     }
 }
 
+fn decode_hex(hex: &str) -> Vec<u8> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty());
+    pairs.iter().map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+}
+
+#[test]
+fn event_source_decodes_native_compressed_events_before_eof() {
+    let rows = include_str!("../../../oracle/harness/event-source/compressed-fixtures.tsv");
+    for row in rows.lines() {
+        let parts: Vec<_> = row.split_ascii_whitespace().collect();
+        let [coding, first, tail] = parts[..] else { panic!("invalid encoded event fixture: {row}"); };
+        let first = decode_hex(first);
+        let tail = decode_hex(tail);
+        for process in [false, true] {
+            let (head_sent, head) = smol::channel::bounded(1);
+            let (release, held) = std::sync::mpsc::sync_channel(1);
+            let (reconnect_seen, reconnected) = smol::channel::bounded(1);
+            let (complete, completion_allowed) = std::sync::mpsc::sync_channel(1);
+            let initial = HttpsOrigin::new(OriginScript::Respond {
+                response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+                closing: Closing::CloseNotify,
+            });
+            let content_encoding = coding.strip_suffix("-raw").unwrap_or(coding);
+            let mut partial = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: {content_encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                first.len() + tail.len()).into_bytes();
+            partial.extend_from_slice(&first);
+            let held_stream = HttpsOrigin::new(OriginScript::DeferredBody { partial, rest: tail.clone(), head_sent, release: held });
+            let stop = HttpsOrigin::new(OriginScript::DeferredResponse {
+                response: b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec(),
+                request_seen: reconnect_seen, release: completion_allowed,
+            });
+            let mut relay = spawn_relay(RelayMode::HttpsConcurrent(vec![initial, held_stream, stop]));
+            let service = event_source_service(&relay, process);
+            let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+            let document = completion(&service, &frame);
+            assert!(document.outcome.is_ok());
+            let stream = event_stream(&service, &frame, &document.loader_id, "/events");
+            assert!(wait_signal(&head), "{coding}, child {process}");
+            assert!(matches!(next_event(&stream), Some(EventSourceEvent::Open)), "{coding}, child {process}");
+            assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { data, last_event_id, .. })
+                if data == "first" && last_event_id == "token"), "{coding}, child {process}");
+            release.send(()).unwrap();
+            assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { data, last_event_id, .. })
+                if data == "second" && last_event_id == "token"), "{coding}, child {process}");
+            assert!(matches!(next_event(&stream), Some(EventSourceEvent::Reconnecting)));
+            assert!(wait_signal(&reconnected));
+            let request = relay.observations().request.lock().unwrap().to_ascii_lowercase();
+            assert!(request.contains("\r\nlast-event-id: token\r\n"), "{coding}, child {process}");
+            assert!(request.contains("\r\naccept-encoding: gzip, deflate, br, zstd\r\n"), "{coding}, child {process}");
+            complete.send(()).unwrap();
+            assert!(matches!(next_event(&stream), Some(EventSourceEvent::Closed(EventSourceClose::HttpStatus(204)))));
+            assert!(next_event(&stream).is_none());
+            finish(&mut probe, "close");
+            drop(service);
+            relay.stop_and_join();
+        }
+    }
+}
+
+#[test]
+fn event_source_decodes_compressed_h2_before_end_stream() {
+    let row = include_str!("../../../oracle/harness/event-source/compressed-fixtures.tsv").lines().next().unwrap();
+    let first = decode_hex(row.split_ascii_whitespace().nth(1).unwrap());
+    for process in [false, true] {
+        let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        }));
+        let mime = b"text/event-stream";
+        let mut headers = vec![0x88, 0x0f, 16, mime.len() as u8];
+        headers.extend_from_slice(mime);
+        headers.extend_from_slice(&[0x0f, 11, 4]);
+        headers.extend_from_slice(b"gzip");
+        let mut frames = vec![0, 0, headers.len() as u8, 1, 4, 0, 0, 0, 1];
+        frames.extend_from_slice(&headers);
+        frames.extend_from_slice(&[0, 0, first.len() as u8, 0, 0, 0, 0, 0, 1]);
+        frames.extend_from_slice(&first);
+        let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+        origin.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(origin)]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://h2.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let stream = event_stream(&service, &frame, &document.loader_id, "/events");
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Open)));
+        assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { data, last_event_id, .. })
+            if data == "first" && last_event_id == "token"));
+        drop(stream);
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
 #[test]
 fn document_resource_uses_the_committed_origin_and_jar() {
     let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccess-Control-Allow-Origin: http://forms.test\r\nAccess-Control-Expose-Headers: X-Visible, Set-Cookie\r\nX-Visible: one\r\nX-Visible: two\r\nX-Hidden: private\r\nSet-Cookie: document=one; Path=/; HttpOnly\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nread";
