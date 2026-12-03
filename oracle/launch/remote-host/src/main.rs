@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut size: Option<Size> = None;
     let mut frame = Vec::new();
     let mut inject_input = env::var_os("MANGANESE_PEER_INPUT").is_some();
+    let mut return_pointer = inject_input;
     while let Some(message) = read_compositor(&mut input, size)? {
         let serial = match message {
             CompositorMessage::Ready { size: s } => { size = Some(s); frame = vec![0; s.pixel_len()]; continue; }
@@ -29,7 +30,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 serial
             }
-            CompositorMessage::Cursor { .. } => continue,
+            CompositorMessage::Cursor { hotspot_x, hotspot_y, width, height, pixels } => {
+                if env::var_os("MANGANESE_PEER_INPUT").is_some() {
+                    if (hotspot_x, hotspot_y, width, height) != (0, 0, 1, 1) && (hotspot_x, hotspot_y, width, height) != (0, 0, 0, 0) { return Err("unexpected cursor geometry".into()); }
+                    fs::write(dir.join("cursor.tmp"), pixels)?;
+                    fs::rename(dir.join("cursor.tmp"), dir.join("cursor.rgba"))?;
+                }
+                continue;
+            },
         };
         match write_host(&mut output, &HostMessage::Presented { serial }).and_then(|()| output.flush()) {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
@@ -42,9 +50,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HostMessage::Key { source: 1, code: 30, pressed: true },
                 HostMessage::Key { source: 1, code: 30, pressed: false },
                 HostMessage::Button { source: 1, button: Button::Left, pressed: false },
+                HostMessage::Wheel { source: 1, horizontal: 0, vertical: 120 },
             ] { write_host(&mut output, &message)?; }
             output.flush()?;
             inject_input = false;
+        }
+        if return_pointer && frame.starts_with(&[9, 8, 7, 255]) {
+            write_host(&mut output, &HostMessage::Pointer { source: 1, x: 0, y: 0 })?;
+            output.flush()?;
+            return_pointer = false;
         }
         let s = size.ok_or("frame before ready")?;
         let mut rgba = frame.clone();

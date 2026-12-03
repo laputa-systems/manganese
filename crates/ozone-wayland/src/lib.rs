@@ -10,6 +10,9 @@ use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis { Horizontal, Vertical }
+
 #[derive(Debug)]
 pub enum Event {
     Configure { width: i32, height: i32 },
@@ -21,10 +24,14 @@ pub enum Event {
     Keymap { file: File, size: u32 },
     PointerButton { button: u32, pressed: bool },
     PointerMotion { time: u32, x: f64, y: f64 },
+    PointerAxis { time: u32, axis: Axis, value: f64 },
+    PointerFrame,
     PointerEnter { serial: u32, x: f64, y: f64 },
     PointerLeave { serial: u32 },
     KeyboardEnter { serial: u32 },
     KeyboardLeave { serial: u32 },
+    KeyboardModifiers { serial: u32, depressed: u32, latched: u32, locked: u32, group: u32 },
+    KeyboardRepeat { rate: i32, delay: i32 },
 }
 
 struct Handler;
@@ -57,8 +64,10 @@ pub struct Window {
     queue: EventQueue<State>,
     state: State,
     globals: Vec<Global>,
+    compositor: wl_compositor::WlCompositor,
     shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
+    cursor: Option<wl_surface::WlSurface>,
     xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
     wm_base: xdg_wm_base::XdgWmBase,
@@ -88,7 +97,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() }, globals, shm, surface, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() }, globals, compositor, shm, surface, cursor: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
@@ -100,6 +109,36 @@ impl Window {
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
             self.queue.blocking_dispatch(&mut self.state)?;
         }
+    }
+
+    /// The caller must keep the backing file unchanged and untruncated until `Released`.
+    pub fn set_cursor(&mut self, serial: u32, id: u64, file: &File, width: i32, height: i32, hotspot: (i32, i32)) -> Result<(), Box<dyn Error>> {
+        let length = width.checked_mul(4).and_then(|stride| stride.checked_mul(height))
+            .filter(|_| width > 0 && height > 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid cursor dimensions"))?;
+        let pointer = self.state.pointer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "pointer unavailable"))?;
+        if self.state.buffers.contains_key(&id) || file.metadata()?.len() < length as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "buffer busy or backing file too short").into());
+        }
+        let qh = self.queue.handle();
+        let cursor = self.cursor.get_or_insert_with(|| self.compositor.create_surface(&qh, NoopIgnore));
+        let pool = self.shm.create_pool(file.as_fd(), length, &qh, NoopIgnore);
+        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &qh, BufferId(id));
+        pool.destroy();
+        pointer.set_cursor(serial, Some(cursor), hotspot.0, hotspot.1);
+        cursor.attach(Some(&buffer), 0, 0);
+        cursor.damage(0, 0, width, height);
+        cursor.commit();
+        self.state.buffers.insert(id, buffer);
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    pub fn hide_cursor(&mut self, serial: u32) -> Result<(), Box<dyn Error>> {
+        let pointer = self.state.pointer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "pointer unavailable"))?;
+        pointer.set_cursor(serial, None, 0, 0);
+        self.queue.flush()?;
+        Ok(())
     }
 
     /// The caller must keep the backing file unchanged and untruncated until `Released`.
@@ -131,6 +170,7 @@ impl Drop for Window {
         self.toplevel.destroy();
         self.xdg_surface.destroy();
         self.surface.destroy();
+        if let Some(cursor) = self.cursor.take() { cursor.destroy(); }
         self.wm_base.destroy();
         let _ = self.queue.flush();
     }
@@ -167,6 +207,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
                 wl_keyboard::KeyState::Released => state.emit(Event::Key { key, pressed: false }),
                 _ => state.invalid_event = true,
             },
+            wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => state.emit(Event::KeyboardModifiers { serial, depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group }),
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.emit(Event::KeyboardRepeat { rate, delay }),
             wl_keyboard::Event::Enter { serial, .. } => state.emit(Event::KeyboardEnter { serial }),
             wl_keyboard::Event::Leave { serial, .. } => state.emit(Event::KeyboardLeave { serial }),
             _ => {}
@@ -181,6 +223,12 @@ impl Dispatch<wl_pointer::WlPointer, State> for Handler {
                 wl_pointer::ButtonState::Released => state.emit(Event::PointerButton { button, pressed: false }),
                 _ => state.invalid_event = true,
             },
+            wl_pointer::Event::Axis { time, axis, value } => match axis {
+                wl_pointer::Axis::HorizontalScroll => state.emit(Event::PointerAxis { time, axis: Axis::Horizontal, value }),
+                wl_pointer::Axis::VerticalScroll => state.emit(Event::PointerAxis { time, axis: Axis::Vertical, value }),
+                _ => state.invalid_event = true,
+            },
+            wl_pointer::Event::Frame => state.emit(Event::PointerFrame),
             wl_pointer::Event::Motion { time, surface_x, surface_y } => state.emit(Event::PointerMotion { time, x: surface_x, y: surface_y }),
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => state.emit(Event::PointerEnter { serial, x: surface_x, y: surface_y }),
             wl_pointer::Event::Leave { serial, .. } => state.emit(Event::PointerLeave { serial }),
