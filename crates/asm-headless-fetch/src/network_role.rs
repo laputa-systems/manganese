@@ -7,6 +7,7 @@ mod histogram;
 mod mojo;
 mod native_service;
 mod upload;
+mod trust_bootstrap;
 pub use native_service::context::NetworkContextHeaders;
 #[doc(inline)]
 pub use native_service::document_loader::{DocumentGet, DocumentLoaderStart};
@@ -64,6 +65,7 @@ pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_ACTIVE_REQUESTS: usize = 32;
 pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const DEFAULT_HTTP_AUTH_SCHEMES: &str = "basic,digest,ntlm,negotiate";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ClientMessage {
@@ -457,7 +459,7 @@ impl NetworkRole {
     /// # Errors
     /// Returns an I/O error if launch, the network greeting or native service setup fails.
     pub fn spawn_with_trust_anchor(command: Command, der: &[u8]) -> io::Result<Self> {
-        Self::spawn_with_http_auth(command, der, "basic,digest,ntlm,negotiate")
+        Self::spawn_with_http_auth(command, der, DEFAULT_HTTP_AUTH_SCHEMES)
     }
 
     /// Binds the native NetworkService and installs the browser's comma-separated AuthSchemes policy.
@@ -473,8 +475,22 @@ impl NetworkRole {
     /// # Errors
     /// Returns an error for invalid header values or if the worker cannot start and acknowledge the context.
     pub fn spawn_with_context(command: Command, der: &[u8], schemes: &str, headers: &NetworkContextHeaders) -> io::Result<Self> {
+        Self::spawn_configured(command, der, schemes, headers)
+    }
+
+    /// Starts a network role with the explicit DER anchor and managed CA certificates.
+    /// An absent authentication policy uses the normal network role defaults.
+    ///
+    /// # Errors
+    /// Rejects an empty or oversized anchor bundle and reports worker startup failures.
+    pub fn spawn_with_managed_ca_certificates(command: Command, anchor: &[u8], managed: &[Vec<u8>], schemes: Option<&str>) -> io::Result<Self> {
+        let bootstrap = trust_bootstrap::encode(anchor, managed)?;
+        Self::spawn_configured(command, &bootstrap, schemes.unwrap_or(DEFAULT_HTTP_AUTH_SCHEMES), &NetworkContextHeaders::default())
+    }
+
+    fn spawn_configured(command: Command, bootstrap: &[u8], schemes: &str, headers: &NetworkContextHeaders) -> io::Result<Self> {
         let create_context = headers.create_message()?;
-        let mut role = Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, der)?)?;
+        let mut role = Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, bootstrap)?)?;
         smol::block_on(smol::future::or(role.socket.bind_network_service(schemes, create_context), async {
             smol::Timer::after(Duration::from_secs(5)).await;
             Err(io::ErrorKind::TimedOut.into())
@@ -1045,9 +1061,12 @@ pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
 /// or a malformed control session.
 pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
     serve_with_bootstrap(relay, || {
-        let (channel, der) = services::Channel::attach_stdin_with_bootstrap()?;
-        let anchor = TrustEntry { kind: TrustKind::Anchor, der, dns_names: Vec::new(), cidrs: Vec::new() };
-        Ok((channel, BrowserTls::new(CertificatePolicy::new(vec![anchor]))))
+        let (channel, bootstrap) = services::Channel::attach_stdin_with_bootstrap()?;
+        let (anchor, managed) = trust_bootstrap::decode(bootstrap)?;
+        let anchors = std::iter::once((TrustKind::Anchor, anchor)).chain(managed.into_iter().map(|der|
+            (TrustKind::AnchorWithEnforcedConstraints, der))).map(|(kind, der)|
+            TrustEntry { kind, der, dns_names: Vec::new(), cidrs: Vec::new() }).collect();
+        Ok((channel, BrowserTls::new(CertificatePolicy::new(anchors))))
     })
 }
 

@@ -1108,6 +1108,13 @@ worker rejects the origin. The ABI trace matches the census for the new
 descriptor receive. The connected socket supplies a null source address
 to `recvmsg`. [Rustix backlog RSTX-4](https://github.com/laputa-systems/rustix/blob/7646fd4b0a47b83a5282bc0f3f699f182b66f76d/TODO.md#rstx-4--p3--receive-ancillary-data-without-requesting-a-peer-address)
 
+The ordinary launcher reads managed `CACertificates` and `AuthSchemes` in
+one ordered scan. The bootstrap keeps the positional DER anchor separate
+from managed roots, whose name constraints the worker enforces. Run
+`python3 -B oracle/harness/https/managed_ca.py /path/to/document_service`
+to compare the ordinary launcher with Hydrogen on two trusted roots, an
+absent root and a leaf outside its root's permitted DNS names.
+
 General transferable mappings and Mojo handle ownership remain under M4.
 
 Run the kernel decision tests with:
