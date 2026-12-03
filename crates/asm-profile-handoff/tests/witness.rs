@@ -508,6 +508,43 @@ fn preference_step2_rust_toggles_saves_and_reopens_the_document() {
     println!("preference step 2: Rust kept {} other keys at mode {mode:o} and reopened the toggled flag twice", original.len());
 }
 
+fn preference_key_changes_allowed(added: &[&String], removed: &[&String], helium: Option<&JsonValue>) -> bool {
+    if !removed.is_empty() || added.iter().any(|key| key.as_str() != "helium") { return false; }
+    if added.is_empty() { return true; }
+    let expected: JsonValue = serde_json_lenient::from_str(r#"{"adblock":{"regional_defaults_initialized":true,"source_overrides":{}}}"#).expect("the regional defaults fixture parses");
+    helium == Some(&expected)
+}
+
+#[test]
+fn preference_key_changes_reject_unknown_additions_and_removals() {
+    let helium = "helium".to_owned();
+    let unexpected = "unexpected".to_owned();
+    let existing = "profile".to_owned();
+    let initialized: JsonValue = serde_json_lenient::from_str(r#"{"adblock":{"regional_defaults_initialized":true,"source_overrides":{}}}"#).unwrap();
+    assert!(preference_key_changes_allowed(&[], &[], None));
+    assert!(preference_key_changes_allowed(&[&helium], &[], Some(&initialized)));
+    assert!(!preference_key_changes_allowed(&[&helium], &[], None));
+    assert!(!preference_key_changes_allowed(&[&unexpected], &[], None));
+    assert!(!preference_key_changes_allowed(&[&helium, &unexpected], &[], Some(&initialized)));
+    assert!(!preference_key_changes_allowed(&[], &[&existing], None));
+}
+
+#[test]
+fn preference_key_changes_replay_browser_initialization() {
+    let before: JsonValue = serde_json_lenient::from_str(r#"{"profile":{}}"#).unwrap();
+    let after: JsonValue = serde_json_lenient::from_str(r#"{"profile":{},"adblock":{"enabled":true},"helium":{"adblock":{"regional_defaults_initialized":true,"source_overrides":{}}}}"#).unwrap();
+    let control: JsonValue = serde_json_lenient::from_str(r#"{"profile":{},"helium":{"adblock":{"regional_defaults_initialized":true,"source_overrides":{}}}}"#).unwrap();
+    let keys: BTreeSet<String> = before.as_object().unwrap().keys().filter(|key| key.as_str() != "adblock").cloned().collect();
+    let result_keys: BTreeSet<String> = after.as_object().unwrap().keys().filter(|key| key.as_str() != "adblock").cloned().collect();
+    let added: Vec<&String> = result_keys.difference(&keys).collect();
+    let removed: Vec<&String> = keys.difference(&result_keys).collect();
+    assert!(!added.is_empty() || !removed.is_empty(), "the previous exact-key assertion rejects this browser output");
+    assert!(preference_key_changes_allowed(&added, &removed, after.get("helium")));
+    assert_eq!(after.get("helium"), control.get("helium"), "the unchanged profile has the same browser initialization");
+    assert_eq!(after.pointer("/adblock/enabled"), Some(&JsonValue::Bool(true)));
+    assert!(control.get("adblock").is_none());
+}
+
 #[test]
 fn preference_step3_frozen_browser_reopens_the_rust_written_preferences() {
     let root = repo_root();
@@ -525,7 +562,7 @@ fn preference_step3_frozen_browser_reopens_the_rust_written_preferences() {
     let added: Vec<&String> = after_keys.difference(&keys).collect();
     let removed: Vec<&String> = keys.difference(&after_keys).collect();
     let changed: Vec<&String> = keys.intersection(&after_keys).filter(|key| before.document().get(*key) != after.document().get(*key)).collect();
-    assert!(added.is_empty() && removed.is_empty(), "Hydrogen kept the key set: added {added:?} removed {removed:?}");
+    assert!(preference_key_changes_allowed(&added, &removed, after.document().get("helium")), "Hydrogen kept every original key and added only its initialized regional defaults: added {added:?} removed {removed:?}");
     println!(
         "preference step 3: Hydrogen reopened the profile and kept adblock={:?}; added {added:?}, removed {removed:?}, rewrote {} of {} other keys as {changed:?}",
         after.adblock(),
