@@ -170,6 +170,12 @@ Use the same peer binaries with `crates/input-xkb/test-peer.sh` to test the
 keyboard consumer. Tinyland supplies its keymap, the A key press and release,
 and the repeat settings. The fixture then applies Shift and Caps Lock modifier
 states to the observed press and checks the uppercase keysym and text.
+The repeat fixture holds the A key until the client receives two repeated
+presses. The client processes the compositor's release before reporting another
+repeat. On the same peer, headed Hydrogen reported an initial KeyA keydown,
+two keydowns with the repeat flag, and a KeyA keyup with the flag cleared.
+Tinyland supplies a 600 ms delay and 25 repeats per second. The timer unit test
+checks those deadlines and cancellation independently of host scheduling.
 
 ## Service-assembly witness: `headless-fetch`
 

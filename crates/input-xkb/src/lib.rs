@@ -24,7 +24,7 @@ use kbvm::xkb::diagnostic::Severity;
 use ozone_wayland::Event;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Transition { Pressed, Released }
+pub enum Transition { Pressed, Repeated, Released }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Composition { None, Pending, Composed, Cancelled }
@@ -126,7 +126,13 @@ impl Keyboard {
                 self.repeat = Some(Repeat { rate: *rate, delay: *delay });
                 Ok(None)
             }
-            Event::Key { key, pressed, .. } => {
+            Event::Key { key, .. } | Event::KeyRepeated { key } => {
+                let transition = match event {
+                    Event::KeyRepeated { .. } => Transition::Repeated,
+                    Event::Key { pressed: false, .. } => Transition::Released,
+                    _ => Transition::Pressed,
+                };
+                let pressed = transition != Transition::Released;
                 let lookup = self.lookup.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "key before keymap"))?;
                 if key.checked_add(8).is_none() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid evdev keycode"));
@@ -138,10 +144,10 @@ impl Keyboard {
                 let repeats = resolved.repeats();
                 for symbol in resolved {
                     keysyms.push(symbol.keysym().0);
-                    if *pressed { if let Some(c) = symbol.char() { text.push(c); } }
+                    if pressed { if let Some(c) = symbol.char() { text.push(c); } }
                 }
                 let mut composition = Composition::None;
-                if *pressed && keysyms.len() == 1 {
+                if pressed && keysyms.len() == 1 {
                     if let Some((table, state)) = &mut self.compose {
                         match table.feed(state, kbvm::Keysym(keysyms[0])) {
                             Some(FeedResult::Pending) => { text.clear(); composition = Composition::Pending; }
@@ -156,7 +162,7 @@ impl Keyboard {
                         }
                     }
                 }
-                Ok(Some(Key { evdev: *key, transition: if *pressed { Transition::Pressed } else { Transition::Released }, keysyms, text, modifiers: self.components.mods.0, remaining_modifiers, group: self.components.group.0, repeats, composition }))
+                Ok(Some(Key { evdev: *key, transition, keysyms, text, modifiers: self.components.mods.0, remaining_modifiers, group: self.components.group.0, repeats, composition }))
             }
             _ => Ok(None),
         }

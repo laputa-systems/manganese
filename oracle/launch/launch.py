@@ -153,7 +153,7 @@ def ensure_compositor() -> Path:
     binary = COMPOSITOR / "tinyland"
     host = COMPOSITOR / "remote-host"
     host_inputs = [LAUNCH / "remote-host/Cargo.toml", LAUNCH / "remote-host/Cargo.lock",
-                   LAUNCH / "remote-host/src/main.rs"]
+                   LAUNCH / "remote-host/src/main.rs", LAUNCH / "remote-host/src/repeat.rs"]
     if binary.is_file() and host.is_file() and all(host.stat().st_mtime_ns >= p.stat().st_mtime_ns for p in host_inputs):
         return host
     COMPOSITOR.mkdir(parents=True, exist_ok=True)

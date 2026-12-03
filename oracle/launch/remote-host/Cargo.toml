@@ -6,4 +6,5 @@ edition = "2021"
 [workspace]
 
 [dependencies]
+rustix = { version = "=1.1.6", features = ["event"] }
 tinyland-remote = { path = "../../../.work/tmp/tinyland-4796621b96537bb78232e3d01ca0e96297216ffd/remote-protocol" }

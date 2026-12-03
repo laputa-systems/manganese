@@ -1,3 +1,5 @@
+mod repeat;
+
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -18,14 +20,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
         Some(UnixListener::bind(runtime.join("dismiss.sock"))?)
     } else { None };
+    let mut repeat = if env::var_os("MANGANESE_PEER_REPEAT").is_some() {
+        let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+        Some(repeat::Peer::bind(&runtime)?)
+    } else { None };
     let mut child = Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdout.take().ok_or("missing stdout")?;
     let mut output = child.stdin.take().ok_or("missing stdin")?;
     let mut size: Option<Size> = None;
     let mut frame = Vec::new();
-    let mut inject_input = input_fixture;
+    let mut inject_input = input_fixture && repeat.is_none();
     let mut popup_input = inject_input;
-    while let Some(message) = read_compositor(&mut input, size)? {
+    loop {
+        if let Some(peer) = &mut repeat { peer.wait_for_compositor(&input, &mut output)?; }
+        let Some(message) = read_compositor(&mut input, size)? else { break };
         let serial = match message {
             CompositorMessage::Ready { size: s } => { size = Some(s); frame = vec![0; s.pixel_len()]; continue; }
             CompositorMessage::Frame { serial, pixels } => { frame = pixels; serial }
@@ -41,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 serial
             }
             CompositorMessage::Cursor { hotspot_x, hotspot_y, width, height, pixels } => {
-                if env::var_os("MANGANESE_PEER_INPUT").is_some() {
+                if input_fixture && repeat.is_none() {
                     if (hotspot_x, hotspot_y, width, height) != (0, 0, 1, 1) && (hotspot_x, hotspot_y, width, height) != (0, 0, 0, 0) { return Err("unexpected cursor geometry".into()); }
                     fs::write(dir.join("cursor.tmp"), pixels)?;
                     fs::rename(dir.join("cursor.tmp"), dir.join("cursor.rgba"))?;
@@ -76,6 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             popup_input = false;
         }
         let s = size.ok_or("frame before ready")?;
+        if let Some(peer) = &mut repeat {
+            if frame.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]) { peer.mapped(s); }
+        }
         let mut rgba = frame.clone();
         for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; }
         fs::write(dir.join("frame.tmp"), &rgba)?;
@@ -110,5 +121,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(output);
     let status = child.wait()?;
+    if status.success() && repeat.is_some_and(|peer| !peer.finished()) { return Err("repeat fixture ended before release".into()); }
     std::process::exit(status.code().unwrap_or(1));
 }
