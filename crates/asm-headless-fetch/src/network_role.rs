@@ -68,6 +68,7 @@ pub(crate) enum ClientMessage {
     StartDocument(Box<native_service::BoundDocument>),
     #[serde(skip)]
     CloseDocument(u64),
+    DocumentCompanion { loader: u64, companion: DocumentCompanion },
     Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
@@ -94,12 +95,23 @@ pub(crate) enum RequestParameters {
     Document { fields: RequestFields, transfer: DocumentTransfer, capture_cache_body: bool },
     Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
     StreamedResource { fields: RequestFields, pool_key: Option<ResourcePoolKey> },
+    #[serde(skip)]
+    NativeDocument { fields: RequestInfo, transfer: DocumentTransfer, capture_cache_body: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DocumentCompanion {
+    pub(crate) id: u64,
+    pub(crate) transfer: DocumentTransfer,
+    pub(crate) capture_cache_body: bool,
+    pub(crate) cookie_line: Vec<u8>,
+    pub(crate) trace: bool,
 }
 
 impl RequestParameters {
-    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::StreamedResource { .. } | Self::Document { .. }) }
-    pub(crate) fn has_stream_credit(&self) -> bool { matches!(self, Self::Document { .. } | Self::StreamedResource { .. }) }
-    pub(crate) fn captures_cache_body(&self) -> bool { matches!(self, Self::Document { capture_cache_body: true, .. }) }
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::StreamedResource { .. } | Self::Document { .. } | Self::NativeDocument { .. }) }
+    pub(crate) fn has_stream_credit(&self) -> bool { matches!(self, Self::Document { .. } | Self::NativeDocument { .. } | Self::StreamedResource { .. }) }
+    pub(crate) fn captures_cache_body(&self) -> bool { matches!(self, Self::Document { capture_cache_body: true, .. } | Self::NativeDocument { capture_cache_body: true, .. }) }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -143,7 +155,7 @@ enum CtComplianceWire {
     DetailsNotAvailable,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RequestFields {
     method: Vec<u8>,
     cache_load: RequestCacheLoad,
@@ -157,10 +169,10 @@ pub(crate) struct RequestFields {
     cookie_line: Vec<u8>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum RequestBody { None, Bytes(Vec<u8>), Chunked(Vec<Vec<u8>>) }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum RequestCacheLoad { Normal, Bypass, Validate }
 
 impl From<CacheLoad> for RequestCacheLoad {
@@ -176,6 +188,20 @@ impl From<RequestCacheLoad> for CacheLoad {
 }
 
 impl RequestFields {
+    pub(crate) fn cookie_line(&self) -> &[u8] { &self.cookie_line }
+
+    pub(crate) fn factory_payload(&self, url: &str, context: &NetworkContextHeaders) -> Option<Vec<u8>> {
+        if self.method != b"GET" || !matches!(&self.upload, RequestBody::None) { return None; }
+        let original = self.clone().into_info(url, Some(context)).ok()?;
+        let payload = context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
+            original.referrer.as_deref(), original.cache_load).ok()?;
+        let mut projected = native_service::document_request::document_get_http_fields(&payload, context).ok()?;
+        projected.cookie_line.clone_from(&original.cookie_line);
+        let original = http1::client::PreparedRequest::new(&original).ok()?;
+        let projected = http1::client::PreparedRequest::new(&projected).ok()?;
+        (original.wire_bytes() == projected.wire_bytes()).then_some(payload)
+    }
+
     pub(crate) fn from_info(info: RequestInfo, defaults: Option<&NetworkContextHeaders>) -> Self {
         let RequestInfo { method, cache_load, upload, caller_headers, referrer, user_agent, accept_language, cookie_line, .. } = info;
         let upload = match upload { UploadBody::None => RequestBody::None, UploadBody::Bytes(bytes) => RequestBody::Bytes(bytes),
@@ -950,6 +976,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     let (native_completed, native_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut native_tasks: HashMap<u64, ActiveNative> = HashMap::new();
+    let mut companions = HashMap::<u64, DocumentCompanion>::new();
     let mut last = 0;
     loop {
         let native_done = async { native_finished.recv().await };
@@ -972,9 +999,53 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         };
         match command {
             None => return Ok(()),
+            Some(ClientMessage::DocumentCompanion { loader, companion }) if companion.id > last => {
+                if companions.len() >= MAX_ACTIVE_REQUESTS || companions.contains_key(&loader) {
+                    return Err(protocol("too many or duplicate document companions"));
+                }
+                last = companion.id;
+                companions.insert(loader, companion);
+            }
             Some(ClientMessage::StartDocument(document)) => {
-                if native_tasks.len() == MAX_ACTIVE_REQUESTS { return Err(protocol("too many native documents")); }
-                let (loader, _) = document.endpoints();
+                let (loader, client) = document.endpoints();
+                if let Some(companion) = companions.remove(&loader) {
+                    let id = companion.id;
+                    if active.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
+                        let peer = ExchangePeer { socket, id, trace: companion.trace };
+                        peer.finish(ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
+                        socket.close_document_route(client, 0).await?;
+                        socket.close_document_route(loader, 0).await?;
+                        continue;
+                    }
+                    let target = document.request.target().to_owned();
+                    let mut fields = document.request.into_fields();
+                    fields.cookie_line = companion.cookie_line;
+                    let parameters = RequestParameters::NativeDocument { fields, transfer: companion.transfer, capture_cache_body: companion.capture_cache_body };
+                    let (cancel, cancelled) = smol::channel::bounded(1);
+                    let (decision, answer) = smol::channel::bounded(1);
+                    let (credits, downloads) = smol::channel::bounded(1);
+                    let completed = completed.clone();
+                    let socket = Rc::clone(socket);
+                    let transport = Rc::clone(&transport);
+                    let task = executor.spawn(async move {
+                        let peer = ExchangePeer { socket: &socket, id, trace: companion.trace };
+                        let result = match peer.mark(WorkerPhase::FactoryStarted).await {
+                            Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads)).await,
+                            Err(error) => Err(error),
+                        };
+                        let closed = async {
+                            socket.close_document_route(client, 0).await?;
+                            socket.close_document_route(loader, 0).await
+                        }.await;
+                        completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
+                        result.and(closed)
+                    });
+                    active.insert(id, ActiveRequest { cancel, decision: Some(decision), credits: Some(credits), task });
+                    continue;
+                }
+                if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(protocol("too many native documents"));
+                }
                 if native_tasks.contains_key(&loader) { return Err(protocol("duplicate native document loader")); }
                 let (cancel, cancelled) = smol::channel::bounded(1);
                 let transport = Rc::clone(&transport);
@@ -1009,7 +1080,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
             }
             Some(ClientMessage::Fetch { id, url, parameters, trace }) if id > last => {
                 last = id;
-                if active.len() == MAX_ACTIVE_REQUESTS {
+                if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
                     let peer = ExchangePeer { socket, id, trace };
                     peer.finish(ServerMessage::Failed { id, code: crate::cdp::ERR_FAILED }).await?;
                 } else {
@@ -1028,7 +1099,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let task = executor.spawn(async move {
                         let peer = ExchangePeer { socket: &socket, id, trace };
                         let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads).await;
-                        let _ = completed.try_send(id);
+                        completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
                         result
                     });
                     active.insert(id, ActiveRequest { cancel, decision, credits, task });
@@ -1206,20 +1277,22 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         return Ok(ProcessResponse { encoded_length: cdp.transport_length().unwrap_or(response.body.len()), response, encoded_body: None });
     }
     let cdp = match &parameters {
-        RequestParameters::Document { transfer, .. } => Cdp::with_transport_body(observe, *transfer, body, answer),
+        RequestParameters::Document { transfer, .. } | RequestParameters::NativeDocument { transfer, .. } => Cdp::with_transport_body(observe, *transfer, body, answer),
         _ => Cdp::with_transport_head(observe),
     };
     if parameters.captures_cache_body() { cdp.capture_cache_body(); }
-    let response = match (parameters, url.starts_with("https://")) {
-        (RequestParameters::Document { fields, .. }, true) => {
-            let info = fields.into_info(url, headers)?;
-            crate::https::https_isolated_document(relay, counter, url, tls, &transport.sessions, &info, &log, &cdp).await.outcome
-        }
-        (RequestParameters::Document { fields, .. }, false) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, fields.into_info(url, headers)?, None, None,
+    let info = match parameters {
+        RequestParameters::Document { fields, .. } => Some(fields.into_info(url, headers)?),
+        RequestParameters::NativeDocument { fields, .. } => Some(fields),
+        RequestParameters::Raw => None,
+        RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } => unreachable!("resource requests use their policy gate"),
+    };
+    let response = match info {
+        Some(info) if url.starts_with("https://") => crate::https::https_isolated_document(relay, counter, url, tls, &transport.sessions, &info, &log, &cdp).await.outcome,
+        Some(info) if crate::canonical_http_target(url) => crate::http_request_through(relay, counter, url, info, None, None,
             &log, &cdp, crate::content_decoding::BodyMode::Document, None).await,
-        (RequestParameters::Document { .. }, false) => Err(FetchError::InvalidTarget),
-        (RequestParameters::Raw, _) => DocumentGet::new(url, headers)?.fetch(relay, counter, tls, deadline, &log, &cdp).await,
-        (RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. }, _) => unreachable!("resource requests use their policy gate"),
+        Some(_) => Err(FetchError::InvalidTarget),
+        None => DocumentGet::new(url, headers)?.fetch(relay, counter, tls, deadline, &log, &cdp).await,
     };
     if response.is_err() { truncated.replace(cdp.take_truncated_body()); }
     let response = response?;

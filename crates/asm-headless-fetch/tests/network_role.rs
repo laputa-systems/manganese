@@ -713,10 +713,10 @@ fn closing_a_cdp_target_cancels_the_childs_document_and_reuses_the_role() {
     assert_eq!(batch.dropped, 0);
     let browser_pid = std::process::id();
     assert_request_trace(&batch.records, 1, &[(browser_pid, "browser.request_submitted"),
-        (worker_pid, "network.request_started"), (browser_pid, "browser.cancel_requested"),
+        (worker_pid, "network.factory_started"), (worker_pid, "network.request_started"), (browser_pid, "browser.cancel_requested"),
         (worker_pid, "network.request_cancelled"), (browser_pid, "browser.request_ended")]);
     assert_request_trace(&batch.records, 2, &[(browser_pid, "browser.request_submitted"),
-        (worker_pid, "network.request_started"), (worker_pid, "network.response_head"),
+        (worker_pid, "network.factory_started"), (worker_pid, "network.request_started"), (worker_pid, "network.response_head"),
         (browser_pid, "browser.response_head"), (worker_pid, "network.request_finished"),
         (browser_pid, "browser.request_ended")]);
 }
