@@ -31,11 +31,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else { None };
     let mut command = Command::new(std::env::current_exe()?);
     command.arg("--network-role");
-    let der = std::fs::read(first)?;
-    let role = match managed_auth_schemes(Path::new("/etc/chromium/policies/managed"))? {
-        Some(schemes) => NetworkRole::spawn_with_http_auth(command, &der, &schemes)?,
-        None => NetworkRole::spawn_with_trust_anchor(command, &der)?,
-    };
+    let directory = Path::new("/etc/chromium/policies/managed");
+    let schemes = managed_auth_schemes(directory)?
+        .unwrap_or_else(|| "basic,digest,ntlm,negotiate".into());
+    let anchor = std::fs::read(first)?;
+    let managed = managed_ca_certificates(directory)?;
+    let role = NetworkRole::spawn_with_managed_ca_certificates(command, &anchor, &managed, &schemes)?;
     let profile = NavigationProfile { directory: "/profile".into(), disk_cache_root: Some("/tmp/cache".into()), adblock_seed, hsts_preloads };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9221));
     let service = if restore { NavigationService::restore_with_profile_and_network_role(address, profile, role)? }
@@ -49,6 +50,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn managed_auth_schemes(directory: &Path) -> io::Result<Option<String>> {
+    Ok(managed_policy_value(directory, "AuthSchemes")?.and_then(|value| value.as_str().map(str::to_owned)))
+}
+
+fn managed_ca_certificates(directory: &Path) -> io::Result<Vec<Vec<u8>>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Some(value) = managed_policy_value(directory, "CACertificates")? else { return Ok(Vec::new()); };
+    let Some(entries) = value.as_array() else { return Ok(Vec::new()); };
+    Ok(entries.iter().filter_map(|value| value.as_str()).filter_map(|value| STANDARD.decode(value).ok())
+        .filter(|der| !der.is_empty()).collect())
+}
+
+fn managed_policy_value(directory: &Path, key: &str) -> io::Result<Option<serde_json_lenient::Value>> {
     use serde::Deserialize;
     use serde_json_lenient::{Deserializer, Value};
     let entries = match std::fs::read_dir(directory) {
@@ -72,7 +85,7 @@ fn managed_auth_schemes(directory: &Path) -> io::Result<Option<String>> {
         json.set_allow_comments(true);
         match Value::deserialize(&mut json).and_then(|value| json.end().map(|()| value)) {
             Ok(Value::Object(values)) => {
-                if let Some(value) = values.get("AuthSchemes") { return Ok(value.as_str().map(str::to_owned)); }
+                if let Some(value) = values.get(key) { return Ok(Some(value.clone())); }
             }
             Ok(_) => eprintln!("{}: expected a policy dictionary", path.display()),
             Err(error) => eprintln!("{}: {error}", path.display()),

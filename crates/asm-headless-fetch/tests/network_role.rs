@@ -496,6 +496,31 @@ fn the_execed_network_role_uses_the_anchor_sent_by_its_parent() {
 }
 
 #[test]
+fn the_execed_network_role_receives_managed_ca_certificates() {
+    use asm_headless_fetch::test_support::Credential;
+
+    for (credential, managed, expected) in [
+        (Credential::Ec, true, true), (Credential::Rsa, true, true), (Credential::Ec, false, false),
+    ] {
+        let mut origin = HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        });
+        origin.credential = credential;
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
+        let anchors = if managed { vec![ROOT.to_vec(), include_bytes!("../data/rsa-root.der").to_vec()] } else { Vec::new() };
+        let mut worker = NetworkRole::spawn_with_managed_ca_certificates(command, include_bytes!("../data/untrusted.der"), &anchors, "basic,digest").unwrap();
+        let result = smol::block_on(worker.fetch("https://verified.https.test/managed", Deadline::after(Duration::from_secs(5)).unwrap()));
+        if expected { assert_eq!(result.unwrap().body, b"ok"); }
+        else { assert!(matches!(result, Err(RequestError::Network(-202))), "{result:?}"); }
+        assert!(worker.close().unwrap().success());
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn network_worker_applies_process_host_policy_before_serving_requests() {
     let field = |status: &str, key: &str| {
         status.lines().find_map(|line| line.strip_prefix(key)).map(str::trim).map(str::to_owned)
