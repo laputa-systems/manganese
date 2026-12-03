@@ -320,8 +320,11 @@ Its `//v8:v8` group has no standalone archive. The source defines
 `//v8:v8_monolith` for a separate configuration with `v8_monolithic=true`,
 `is_component_build=false` and `v8_use_external_startup_data=false`. Use an
 isolated build output to identify its actual inputs and test independent builds.
-Blink's existing core and modules archives also have external dependencies.
-Inventory those at the production renderer link before accepting either archive.
+The pinned production Chrome link names 1,433 loose Blink objects, 151 Blink
+thin archives and seven Blink Rust libraries. The thin archives refer to
+7,760 separate member files. The [Blink input inventory](oracle.md#blink-link-inputs)
+fingerprints all 9,351 files. Identifying which external dependencies the
+embedded renderer needs and reproducing the packaged artifacts remain open.
 
 ### M7 — engine rewrites out of scope
 
