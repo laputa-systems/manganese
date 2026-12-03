@@ -152,7 +152,7 @@ pub enum Batch {
 }
 
 /// A canonical cookie mutation in a single ordered storage transaction.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub enum CookieMutation<'a> {
     /// Insert a canonical cookie.
     Add(&'a CanonicalCookie),
@@ -160,6 +160,12 @@ pub enum CookieMutation<'a> {
     Delete(&'a CanonicalCookie),
     /// Update the last-access time of the matching cookie.
     UpdateAccess(&'a CanonicalCookie),
+}
+
+impl fmt::Debug for CookieMutation<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self { Self::Add(_) => "Add(..)", Self::Delete(_) => "Delete(..)", Self::UpdateAccess(_) => "UpdateAccess(..)" })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
