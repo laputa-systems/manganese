@@ -12,17 +12,20 @@ trap 'rm -r "$runtime" "$output"' EXIT HUP INT TERM
 PATH="$HOME/.cargo/bin:$PATH"
 export PATH
 RUSTC_WRAPPER=kache cargo build --locked --target x86_64-unknown-linux-musl -p ozone-wayland --example peer
-printf '\001\002\003\377\004\005\006\377' > "$output/expected"
+printf '\001\002\003\377\004\005\006\377' > "$output/first"
+printf '\007\010\011\377\012\013\014\377' > "$output/second"
 XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$root/target/x86_64-unknown-linux-musl/debug/examples/peer" &
 pid=$!
-count=0
-while [ "$count" -lt 100 ]; do
-    if cmp -s "$output/expected" "$output/frame.rgba"; then
-        : > "$runtime/observed"
-        break
-    fi
-    sleep 0.1
-    count=$((count + 1))
+for frame in first second; do
+    count=0
+    while [ "$count" -lt 100 ]; do
+        if cmp -s "$output/$frame" "$output/frame.rgba"; then
+            : > "$runtime/$frame-observed"
+            break
+        fi
+        sleep 0.1
+        count=$((count + 1))
+    done
+    test -f "$runtime/$frame-observed"
 done
 wait "$pid"
-test -f "$runtime/observed"

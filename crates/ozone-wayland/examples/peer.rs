@@ -1,7 +1,7 @@
 use std::env;
 use std::error::Error;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use ozone_wayland::{Event, Window};
@@ -20,21 +20,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     if (width, height) != (2, 1) { return Err(format!("unexpected size {width}x{height}").into()); }
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
     file.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
-    window.submit(7, &file, width, height)?;
-    let mut released = false;
-    let mut frame = false;
-    while !released || !frame {
-        match window.next_event()? {
-            Event::Released { id: 7 } => released = true,
-            Event::Frame { .. } => frame = true,
-            Event::Close => return Err("unexpected close".into()),
-            _ => {}
+    for (id, marker) in [(7, "first-observed"), (8, "second-observed")] {
+        if id == 8 {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(&[9, 8, 7, 255, 12, 11, 10, 255])?;
         }
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !runtime.join("observed").exists() {
-        if std::time::Instant::now() >= deadline { return Err("frame was not observed".into()); }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        window.submit(id, &file, width, height)?;
+        if window.submit(id, &file, width, height).is_ok() { return Err("busy buffer was accepted".into()); }
+        let mut released = false;
+        let mut frame = false;
+        while !released || !frame {
+            match window.next_event()? {
+                Event::Released { id: released_id } if released_id == id => released = true,
+                Event::Frame { .. } => frame = true,
+                Event::Close => return Err("unexpected close".into()),
+                _ => {}
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !runtime.join(marker).exists() {
+            if std::time::Instant::now() >= deadline { return Err("frame was not observed".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     Ok(())
 }
