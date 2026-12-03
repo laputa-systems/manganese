@@ -53,6 +53,7 @@
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "services/network/public/mojom/cookie_access_observer.mojom.h"
 #include "services/network/public/mojom/cookie_manager.mojom.h"
+#include "services/network/public/mojom/cookie_manager.mojom-params-data.h"
 #include "services/network/public/mojom/trust_token_access_observer.mojom.h"
 #include "services/network/public/mojom/devtools_observer.mojom.h"
 #include "services/network/public/mojom/device_bound_sessions.mojom.h"
@@ -466,6 +467,34 @@ int main(int argc, char** argv) {
   base::CommandLine::Init(argc, argv);
   base::FeatureList::InitInstance("", "");
   base::ScopedMemoryConsumerRegistry<base::DummyMemoryConsumerRegistry> memory_consumers;
+  if (argc == 2 && std::string_view(argv[1]) == "--dump-cookie-list-reply") {
+    mojo::core::Init();
+    auto cookie = net::CanonicalCookie::Create(GURL("https://example.test/path"),
+        "sample=value; Path=/; Secure; HttpOnly; SameSite=Lax",
+        base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(13300000000000000)), std::nullopt, std::nullopt,
+        net::CookieSourceType::kHTTP, nullptr);
+    if (!cookie) return 1;
+    net::CookieAccessResult access;
+    access.effective_same_site = net::CookieEffectiveSameSite::LAX_MODE;
+    access.is_allowed_to_access_secure_cookies = true;
+    std::vector<net::CookieWithAccessResult> included{{*cookie, access}};
+    std::vector<net::CookieWithAccessResult> excluded;
+    mojo::Message message(0x53615539, mojo::Message::kFlagIsResponse, 0);
+    using Params = network::mojom::internal::CookieManager_GetCookieList_ResponseParams_Data;
+    mojo::internal::MessageFragment<Params> params(message);
+    params.Allocate();
+    const auto& validate = mojo::internal::GetArrayValidator<0, false, nullptr>();
+    mojo::internal::MessageFragment<typename decltype(params->cookies)::BaseType> included_fragment(message);
+    mojo::internal::Serialize<mojo::ArrayDataView<network::mojom::CookieWithAccessResultDataView>>(included, included_fragment, &validate);
+    params->cookies.Set(included_fragment.data());
+    mojo::internal::MessageFragment<typename decltype(params->excluded_cookies)::BaseType> excluded_fragment(message);
+    mojo::internal::Serialize<mojo::ArrayDataView<network::mojom::CookieWithAccessResultDataView>>(excluded, excluded_fragment, &validate);
+    params->excluded_cookies.Set(excluded_fragment.data());
+    message.set_request_id(17);
+    std::cout.write(reinterpret_cast<const char*>(message.data()), message.data_num_bytes()).flush();
+    mojo::core::ShutDown();
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--dump-cookie-list-request") {
     mojo::core::Init();
     CaptureCookieMessage receiver;

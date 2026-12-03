@@ -24,8 +24,14 @@ pub(crate) struct ProcessDocuments {
     pub(crate) headers: Option<NetworkContextHeaders>,
     requests: Sender<Request>,
     native: Sender<NativeRequest>,
+    cookie_queries: Sender<CookieQuery>,
     controls: Sender<Control>,
     cookie_owner: bool,
+}
+
+struct CookieQuery {
+    url: String,
+    result: Sender<io::Result<String>>,
 }
 
 struct NativeRequest {
@@ -53,6 +59,9 @@ struct ActiveRequest<'a> {
     document_capture: Option<DocumentCapture>,
     trace: Option<&'a Collector>,
     native_info: Option<NativeResponseInfo>,
+    cookie_snapshot_changed: bool,
+    expects_cookie_snapshot: bool,
+    observed_head: bool,
     upload: Option<bool>,
 }
 
@@ -88,8 +97,9 @@ impl ProcessDocuments {
         -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
+        let (cookie_queries, cookie_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, native, controls, cookie_owner: false }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, None)))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, cookie_queries, controls, cookie_owner: false }, executor.spawn(serve(requests, native_requests, cookie_requests, receive, role, diagnostics, None)))
     }
 
     #[cfg(test)]
@@ -97,11 +107,19 @@ impl ProcessDocuments {
         store: BrowserStore<'a>) -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
+        let (cookie_queries, cookie_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, native, controls, cookie_owner: true }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics, Some(store))))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, cookie_queries, controls, cookie_owner: true }, executor.spawn(serve(requests, native_requests, cookie_requests, receive, role, diagnostics, Some(store))))
     }
 
     pub(crate) fn uses_cookie_owner(&self) -> bool { self.cookie_owner }
+
+    pub(crate) async fn navigation_cookie_header(&self, url: &str) -> io::Result<String> {
+        if !self.cookie_owner { return Err(protocol("network cookie owner is not active")); }
+        let (result, receive) = smol::channel::bounded(1);
+        self.cookie_queries.send(CookieQuery { url: url.to_owned(), result }).await.map_err(|_| service_closed())?;
+        receive.recv().await.map_err(|_| service_closed())?
+    }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
         -> Result<ProcessResponse, RequestError> {
@@ -198,10 +216,10 @@ impl ProcessDocuments {
         }
     }
 
-    pub(crate) fn close(&self) { self.requests.close(); self.native.close(); self.controls.close(); }
+    pub(crate) fn close(&self) { self.requests.close(); self.native.close(); self.cookie_queries.close(); self.controls.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, role: NetworkRole,
+async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieQuery>, controls: Receiver<Control>, role: NetworkRole,
     diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore<'_>>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
@@ -222,7 +240,7 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, con
         let executor = smol::LocalExecutor::new();
         let (send, replies) = smol::channel::bounded(1);
         let read = executor.spawn(socket.forward(send));
-        let result = executor.run(dispatch(&socket, requests, native, controls, replies, sequence, pid, &diagnostics, store.as_ref())).await;
+        let result = executor.run(dispatch(&socket, requests, native, cookie_queries, controls, replies, sequence, pid, &diagnostics, store.as_ref())).await;
         drop(read);
         result
     };
@@ -251,6 +269,7 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, con
 enum Event {
     Requested(Result<Request, smol::channel::RecvError>),
     Native(Result<NativeRequest, smol::channel::RecvError>),
+    CookieQuery(Result<CookieQuery, smol::channel::RecvError>),
     CancelNative(u64),
     Shutdown,
     Peer(io::Result<Option<ServerMessage>>),
@@ -259,13 +278,23 @@ enum Event {
     Persist(io::Result<()>),
 }
 
-async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
+async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieQuery>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
     mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>, store: Option<&BrowserStore<'_>>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
     let mut native_cookies = false;
     let mut navigations = HashMap::<u64, BrowserNavigation>::new();
     let mut persistence: Option<std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + '_>>> = None;
+    let manager = if store.is_some() {
+        let cancelled = async {
+            let _ = controls.recv().await;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "CookieManager startup cancelled"))
+        };
+        Some(smol::future::or(socket.bind_cookie_manager(), cancelled).await?)
+    } else { None };
+    let mut cookie_sequence = 0u64;
+    let mut cookie_reply_sequence = 0u64;
+    let mut cookie_pending: HashMap<u64, Sender<io::Result<String>>> = HashMap::new();
     loop {
         let queued = async {
             if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
@@ -292,9 +321,13 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
         let persist = async {
             match &mut persistence { Some(future) => Event::Persist(future.as_mut().await), None => std::future::pending().await }
         };
-        match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, smol::future::or(persist, queued)))).await {
+        let cookies = async {
+            if cookie_pending.len() < MAX_ACTIVE_REQUESTS { Event::CookieQuery(cookie_queries.recv().await) }
+            else { std::future::pending().await }
+        };
+        match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, smol::future::or(persist, smol::future::or(cookies, queued))))).await {
             Event::Persist(result) => { persistence = None; result?; }
-            Event::Shutdown | Event::Requested(Err(_)) | Event::Native(Err(_)) => {
+            Event::Shutdown | Event::Requested(Err(_)) | Event::Native(Err(_)) | Event::CookieQuery(Err(_)) => {
                 let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                 if let Some(pending) = persistence.take() {
                     let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie persistence did not finish")) };
@@ -311,6 +344,21 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 };
                 return smol::future::or(drain, timeout).await;
             }
+            Event::CookieQuery(Ok(query)) => {
+                if query.result.is_closed() { continue; }
+                let manager = manager.ok_or_else(|| protocol("network cookie owner is not active"))?;
+                let parsed = url::Url::parse(&query.url).map_err(|_| protocol("invalid navigation cookie URL"))?;
+                let site = net_policy::site::SchemefulSite::of_url(&parsed).ok_or_else(|| protocol("invalid navigation cookie site"))?;
+                let partition = profile_cookies::PartitionKey { top_level_site: format!("{}://{}", site.scheme(), site.host()), has_cross_site_ancestor: false };
+                use crate::network_role::native_service::cookie_list::{CookieListOptions, SameSiteContext, request};
+                let options = CookieListOptions { exclude_http_only: false, update_access_time: false, return_excluded: false,
+                    context: SameSiteContext::Strict, schemeful_context: SameSiteContext::Strict };
+                let id = cookie_sequence.checked_add(1).ok_or_else(|| protocol("cookie query sequence exhausted"))?;
+                let payload = request(&query.url, &options, Some(&partition), id)?;
+                socket.send_cookie_query(manager, cookie_sequence, &payload).await?;
+                cookie_sequence = id;
+                cookie_pending.insert(id, query.result);
+            }
             Event::Requested(Ok(Request { url, mut parameters, notices, result, document_capture })) => {
                 if result.is_closed() { continue; }
                 if store.is_some() && matches!(&parameters,
@@ -323,6 +371,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 if store.is_some() && let RequestParameters::Document { fields, .. } = &mut parameters { fields.use_cookie_owner(); }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
+                let expects_cookie_snapshot = matches!(&parameters, RequestParameters::Document { fields, .. } if store.is_some() && fields.cookie_expectation().is_some());
                 let upload = matches!(&parameters, RequestParameters::ResourceUpload { .. }).then_some(false);
                 let download = if parameters.has_stream_credit() { DownloadState::Available } else { DownloadState::Unsupported };
                 let response = InboundResponse::for_request(&parameters);
@@ -331,7 +380,8 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let native = match (&parameters, socket.document_context()) {
                     (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
                         .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
-                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: store.is_some(), trace: trace.is_some() })),
+                            capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: store.is_some(),
+                            cookie_expectation: fields.cookie_expectation(), trace: trace.is_some() })),
                     _ => None,
                 };
                 if let Some((payload, companion)) = native {
@@ -341,7 +391,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
                 }
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
-                    waits_for_decision, download, document_capture, trace, native_info: None, upload });
+                    waits_for_decision, download, document_capture, trace, native_info: None, cookie_snapshot_changed: false, expects_cookie_snapshot, observed_head: false, upload });
             }
             Event::Native(Ok(request)) => {
                 if store.is_some() { return Err(protocol("standalone native cookie observer conflicts with owner")); }
@@ -399,6 +449,17 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                         InboundParcel::DocumentResponse(pipe) => pipe.routing.sublink,
                         _ => return Err(protocol("unexpected native browser message")),
                     };
+                    if Some(route) == manager {
+                        let InboundParcel::ClientNotification(parcel, bytes) = *parcel else { return Err(protocol("unexpected CookieManager closure")); };
+                        if parcel.parcel_sequence != cookie_reply_sequence { return Err(protocol("unexpected CookieManager response sequence")); }
+                        cookie_reply_sequence = cookie_reply_sequence.checked_add(1).ok_or_else(|| protocol("cookie response sequence exhausted"))?;
+                        if bytes.len() < 32 { return Err(protocol("short CookieManager response")); }
+                        let id = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+                        let result = cookie_pending.remove(&id).ok_or_else(|| protocol("unknown cookie response"))?;
+                        let header = crate::network_role::native_service::cookie_list::response_header(&bytes, id)?;
+                        let _ = result.try_send(Ok(header));
+                        continue;
+                    }
                     if let Some((&loader, navigation)) = navigations.iter_mut().find(|(_, navigation)| navigation.contains(route)) {
                         let id = navigation.id;
                         let request = active.get_mut(&id);
@@ -441,19 +502,37 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     persistence = Some(Box::pin(store.apply(socket, sequence, changes)));
                     continue;
                 }
+                if let ServerMessage::CookieSnapshotChanged { id } = message {
+                    let request = active.get_mut(&id).ok_or_else(|| protocol("unknown cookie snapshot request"))?;
+                    if !request.expects_cookie_snapshot || request.cookie_snapshot_changed || request.native_info.is_some() || request.observed_head {
+                        return Err(protocol("unexpected cookie snapshot change"));
+                    }
+                    request.cookie_snapshot_changed = true;
+                    continue;
+                }
                 if let ServerMessage::NativeCookies { loader, target, values } = message {
                     documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
                     continue;
                 }
                 if let ServerMessage::NativeResponseInfo { id, delivery, auth_preferences, filtered_headers } = message {
                     let request = active.get_mut(&id).ok_or_else(|| protocol("unknown native response information"))?;
-                    if request.native_info.replace(NativeResponseInfo { delivery, auth_preferences, filtered_headers }).is_some() {
+                    if request.cookie_snapshot_changed || request.native_info.replace(NativeResponseInfo { delivery, auth_preferences, filtered_headers }).is_some() {
                         return Err(protocol("duplicate native response information"));
                     }
                     continue;
                 }
                 let id = message.id();
                 let request = active.get_mut(&id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wrong network request ID"))?;
+                if matches!(message, ServerMessage::Failed { code: crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED, .. }) {
+                    return Err(protocol("unmarked cookie snapshot failure"));
+                }
+                if request.cookie_snapshot_changed && !matches!(message, ServerMessage::Trace { .. } | ServerMessage::Failed { code: crate::cdp::ERR_ABORTED, .. })
+                    && !(request.cancelled && matches!(message, ServerMessage::Cancelled { .. })) {
+                    return Err(protocol("invalid cookie snapshot completion"));
+                }
+                if request.cookie_snapshot_changed && matches!(message, ServerMessage::Failed { code: crate::cdp::ERR_ABORTED, .. }) {
+                    message = ServerMessage::Failed { id, code: crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED };
+                }
                 if let ServerMessage::Trace { phase, stamp, .. } = message {
                     let collector = request.trace.ok_or_else(|| protocol("unsolicited network trace"))?;
                     stamp.record(collector, pid, id, phase.name());
@@ -486,6 +565,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 }
                 match request.response.accept(message)? {
                     Progress::Head(response) => {
+                        request.observed_head = true;
                         if matches!(response.delivery, BodyDelivery::Download | BodyDelivery::Resource) {
                             if request.download != DownloadState::Available { return Err(protocol("unexpected streaming response head")); }
                             request.download = DownloadState::Streaming;

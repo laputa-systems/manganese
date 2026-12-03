@@ -36,7 +36,7 @@ impl Repair {
             Self::Sparse(repair) => repair.deliver(base, cdp, fetch).await,
             Self::Truncated(resume) => resume.deliver(base, cdp, fetch).await,
         };
-        if let Err(error) = &result {
+        if let Err(error) = &result && !matches!(error, FetchError::NetworkRole(crate::network_role::RequestError::Network(crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED))) {
             let code = error.net_error().unwrap_or(crate::cdp::ERR_FAILED);
             cdp.loading_failed(&crate::cdp::error_text(code), matches!(error, FetchError::Cancelled));
         }

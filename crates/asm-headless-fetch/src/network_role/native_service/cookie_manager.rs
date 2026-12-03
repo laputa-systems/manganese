@@ -23,36 +23,41 @@ pub(super) fn all_cookies_reply(route: u64, sequence: u64, bytes: &[u8], cookies
     field(&mut reply.payload, 56, 16);
     let entries = array(&mut reply.payload, 64, cookies.len(), 8);
     for (index, cookie) in cookies.iter().enumerate() {
-        let at = object(&mut reply.payload, entries + index * 8, 104);
+        encode_cookie(&mut reply.payload, entries + index * 8, cookie)?;
+        if reply.payload.len() > services::MAX_FRAME_SIZE { return Err(protocol("CookieManager reply exceeds channel capacity")); }
+    }
+    Ok(reply)
+}
+
+pub(super) fn encode_cookie(payload: &mut Vec<u8>, pointer: usize, cookie: &CanonicalCookie) -> io::Result<()> {
+        let at = object(payload, pointer, 104);
         for (offset, value) in [(8, &cookie.name), (16, &cookie.value), (24, &cookie.domain), (32, &cookie.path)] {
-            string(&mut reply.payload, at + offset, value.as_bytes());
+            string(payload, at + offset, value.as_bytes());
         }
         for (offset, value) in [(40, cookie.creation), (48, cookie.expiry), (56, cookie.last_access), (64, cookie.last_update)] {
-            let time = object(&mut reply.payload, at + offset, 16);
-            field(&mut reply.payload, time + 8, value.windows_epoch_micros() as u64);
+            let time = object(payload, at + offset, 16);
+            field(payload, time + 8, value.windows_epoch_micros() as u64);
         }
-        reply.payload[at + 72] = u8::from(cookie.secure) | (u8::from(cookie.http_only) << 1);
-        reply.payload[at + 76..at + 80].copy_from_slice(&(cookie.same_site.to_db() as i32).to_le_bytes());
-        reply.payload[at + 80..at + 84].copy_from_slice(&(cookie.priority.to_db() as i32).to_le_bytes());
-        reply.payload[at + 84..at + 88].copy_from_slice(&(cookie.source_scheme.to_db() as i32).to_le_bytes());
+        payload[at + 72] = u8::from(cookie.secure) | (u8::from(cookie.http_only) << 1);
+        payload[at + 76..at + 80].copy_from_slice(&(cookie.same_site.to_db() as i32).to_le_bytes());
+        payload[at + 80..at + 84].copy_from_slice(&(cookie.priority.to_db() as i32).to_le_bytes());
+        payload[at + 84..at + 88].copy_from_slice(&(cookie.source_scheme.to_db() as i32).to_le_bytes());
         if let Some(partition) = &cookie.partition_key {
             let parsed = url::Url::parse(&partition.top_level_site).map_err(|_| protocol("invalid cookie partition site"))?;
             let origin = net_policy::site::Origin::of(&parsed);
             let site = net_policy::site::SchemefulSite::of(&origin).ok_or_else(|| protocol("invalid cookie partition origin"))?;
-            let key = object(&mut reply.payload, at + 88, 32);
-            reply.payload[key + 24..key + 28].copy_from_slice(&i32::from(partition.has_cross_site_ancestor).to_le_bytes());
-            let schemeful = object(&mut reply.payload, key + 8, 16);
-            let origin = object(&mut reply.payload, schemeful + 8, 40);
-            string(&mut reply.payload, origin + 8, site.scheme().as_bytes());
-            string(&mut reply.payload, origin + 16, site.host().as_bytes());
-            field(&mut reply.payload, origin + 24, u64::from(net_policy::site::default_port(site.scheme())));
+            let key = object(payload, at + 88, 32);
+            payload[key + 24..key + 28].copy_from_slice(&i32::from(partition.has_cross_site_ancestor).to_le_bytes());
+            let schemeful = object(payload, key + 8, 16);
+            let origin = object(payload, schemeful + 8, 40);
+            string(payload, origin + 8, site.scheme().as_bytes());
+            string(payload, origin + 16, site.host().as_bytes());
+            field(payload, origin + 24, u64::from(net_policy::site::default_port(site.scheme())));
         }
-        reply.payload[at + 96..at + 100].copy_from_slice(&cookie.source_port.to_le_bytes());
+        payload[at + 96..at + 100].copy_from_slice(&cookie.source_port.to_le_bytes());
         let source: i32 = match cookie.source_type { SourceType::Http => 0, SourceType::Script => 1, SourceType::Other => 2 };
-        reply.payload[at + 100..at + 104].copy_from_slice(&source.to_le_bytes());
-        if reply.payload.len() > services::MAX_FRAME_SIZE { return Err(protocol("CookieManager reply exceeds channel capacity")); }
-    }
-    Ok(reply)
+        payload[at + 100..at + 104].copy_from_slice(&source.to_le_bytes());
+        Ok(())
 }
 
 #[cfg(test)]

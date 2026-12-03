@@ -285,7 +285,7 @@ fn ordinary_factory_publishes_native_pipe_and_filtered_header_companion() {
         let socket = &role.socket;
         let target = "http://forms.test/ordinary";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
-        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, trace: false };
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let (notice, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
@@ -328,7 +328,7 @@ fn ordinary_factory_redirect_completes_one_hop_after_browser_decision() {
         let socket = &role.socket;
         let target = "http://forms.test/start";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
-        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, trace: false };
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let link = socket.node_link.as_ref().unwrap();
         let Some(InboundParcel::Assembly(bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing redirect companion") };
@@ -405,7 +405,7 @@ fn ordinary_factory_delivers_signed_timestamps_through_native_response() {
         let socket = &role.socket;
         let target = "https://verified.https.test/sct";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
-        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, trace: false };
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), cookie_owner: false, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let (notice, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
@@ -685,6 +685,70 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
 }
 
 #[test]
+fn staged_native_cookie_list_waits_for_durable_access_update() {
+    use super::{InboundParcel, ServerMessage, cookie_persistence::BrowserStore};
+    use super::native_service::cookie_list::{CookieListOptions, SameSiteContext, request};
+    use super::mojo::{wide, word};
+    use profile_cookies::{CookieStore, SessionCookies, StoreConfig, ChromeTime};
+    let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join(format!("worker-cookie-list-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("Cookies");
+    let config = StoreConfig::new(SessionCookies::Restore, None);
+    let mut seed = cookies::StagedCookieJar::from_stored(Vec::new());
+    let pending = seed.set_from_navigation("http://forms.test/", "saved=one; Path=/; Max-Age=3600").unwrap();
+    let cookies::CookieChange::Add(cookie) = &pending.changes()[0] else { panic!("expected persistent cookie") };
+    let mut cookie = cookie.clone();
+    cookie.last_access = ChromeTime::from_windows_epoch_micros(cookie.last_access.windows_epoch_micros() - 120_000_000);
+    let old_access = cookie.last_access;
+    let mut database = CookieStore::open(&path, config.clone()).unwrap();
+    database.apply_atomic(&[profile_cookies::CookieMutation::Add(&cookie)]).unwrap();
+    database.close().unwrap();
+    drop(pending);
+    let mut relay = spawn_relay(RelayMode::Concurrent(Vec::new()));
+    let role = launch(relay.address());
+    let mut cleanup = super::cookie_persistence::BrowserStoreCleanup::default();
+    let mut starting = BrowserStore::start(path.clone(), config.clone(), &mut cleanup).unwrap();
+    let mut store = smol::block_on(starting.ready()).unwrap();
+    drop(starting);
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        store.initialize(socket).await.unwrap();
+        let manager = socket.bind_cookie_manager().await.unwrap();
+        let options = CookieListOptions { exclude_http_only: false, update_access_time: true, return_excluded: true,
+            context: SameSiteContext::Strict, schemeful_context: SameSiteContext::Strict };
+        let payload = request("http://forms.test/path", &options, None, 17).unwrap();
+        let second = request("http://forms.test/path", &options, None, 18).unwrap();
+        {
+            let mut sending = socket.sending.lock().await;
+            socket.write_native_parcel(manager, 0, &mut sending.node, &payload).await.unwrap();
+            socket.write_native_parcel(manager, 1, &mut sending.node, &second).await.unwrap();
+        }
+        let link = socket.node_link.as_ref().unwrap();
+        let InboundParcel::Assembly(bytes) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("cookie reply arrived before persistence") };
+        let ServerMessage::CookiePersist { sequence, changes } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("expected access update") };
+        store.apply(socket, sequence, changes).await.unwrap();
+        let InboundParcel::ClientNotification(parcel, reply) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("expected cookie list") };
+        assert_eq!((parcel.sublink, word(&reply, 16), wide(&reply, 24)), (manager, 2, 17));
+        let included = 64 + wide(&reply, 64) as usize;
+        let excluded = 72 + wide(&reply, 72) as usize;
+        assert_eq!((word(&reply, included + 4), word(&reply, excluded + 4)), (1, 0));
+        assert!(reply.windows(b"saved".len()).any(|value| value == b"saved"));
+        let InboundParcel::ClientNotification(parcel, reply) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("expected second cookie list") };
+        assert_eq!((parcel.sublink, parcel.parcel_sequence, wide(&reply, 24)), (manager, 1, 18));
+    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie list timed out"); }));
+    assert!(role.close().unwrap().success());
+    smol::block_on(store.close()).unwrap();
+    drop(store);
+    smol::block_on(cleanup.finish()).unwrap();
+    let mut database = CookieStore::open(&path, config).unwrap();
+    assert!(database.load().unwrap().cookies[0].last_access > old_access);
+    database.close().unwrap();
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn staged_network_cookie_failed_persistence_never_publishes_head() {
     use super::{ClientMessage, InboundParcel, ServerMessage, cookie_persistence::BrowserStore};
     use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
@@ -879,7 +943,7 @@ fn staged_owner_applies_ordinary_factory_redirect_before_the_next_hop() {
         let target = "http://forms.test/start";
         let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
         let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false,
-            cookie_line: Vec::new(), cookie_owner: true, trace: false };
+            cookie_line: Vec::new(), cookie_owner: true, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let link = socket.node_link.as_ref().unwrap();
         let Some(InboundParcel::Assembly(bytes)) = socket.receive_service_payload(link).await.unwrap() else { panic!("missing persistence request") };
@@ -903,7 +967,7 @@ fn staged_owner_applies_ordinary_factory_redirect_before_the_next_hop() {
         let target = "http://forms.test/next";
         let payload = socket.context_headers.get().unwrap().document_get_message(-2, target).unwrap();
         let companion = DocumentCompanion { id: 2, transfer: DocumentTransfer::Navigation, capture_cache_body: false,
-            cookie_line: Vec::new(), cookie_owner: true, trace: false };
+            cookie_line: Vec::new(), cookie_owner: true, cookie_expectation: None, trace: false };
         let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
         let (notice, events) = smol::channel::bounded(1);
         let (result, completed) = smol::channel::bounded(1);
@@ -972,6 +1036,9 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
                 Ok(HeadAction::Read)
             }).await.unwrap();
             assert_eq!(response.response.status, status);
+            let header = documents.navigation_cookie_header("http://forms.test/next").await.unwrap();
+            assert!(header.contains("hop=one"));
+            assert_eq!(header.contains("final=two"), status == 200);
         }
         let target = "http://forms.test/fallback";
         let mut info = crate::navigation_request_info(target);
@@ -1001,6 +1068,9 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
             body: Vec::new(), credentials, cookies: Some(ResourceCookieAccess { jar: &jar, context: context.clone() }) };
         let response = transport.fetch(request(CredentialsMode::Include), policy(), None, None).await.unwrap();
         assert!(matches!(response.response, ResourceResponse::Readable(_)));
+        let header = documents.navigation_cookie_header("http://forms.test/after").await.unwrap();
+        assert!(header.contains("resource=four"));
+        assert!(!header.contains("shadow=browser"));
         assert_eq!(jar.borrow_mut().resource_header(target, &context), "shadow=browser", "network owner must not mutate the browser jar");
         {
             let wire = relay.observations().request_bytes.lock().unwrap();

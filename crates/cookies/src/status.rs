@@ -55,6 +55,8 @@ pub mod warning {
 }
 
 impl InclusionStatus {
+    /// Chromium exclusion and warning reason bitsets.
+    pub fn reason_bits(&self) -> (u64, u64) { (self.exclusions, self.warnings) }
     pub fn add_exclusion(&mut self, reason: u8) {
         self.exclusions |= 1 << reason;
         self.maybe_clear_same_site_warning();

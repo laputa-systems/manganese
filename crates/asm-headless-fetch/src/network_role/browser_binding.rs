@@ -44,8 +44,7 @@ fn auth_message(schemes: &str) -> io::Result<Vec<u8>> {
 impl Socket {
     pub(crate) fn document_context(&self) -> Option<&super::NetworkContextHeaders> { self.context_headers.get() }
 
-    #[cfg(test)]
-    pub(super) async fn bind_cookie_manager(&self) -> io::Result<u64> {
+    pub(crate) async fn bind_cookie_manager(&self) -> io::Result<u64> {
         let context = self.network_context.ok_or_else(|| protocol("missing native context"))?;
         let link = self.node_link.as_ref().ok_or_else(|| protocol("missing native network link"))?;
         let manager = link.allocate_sublinks(2)?;
@@ -54,6 +53,11 @@ impl Socket {
         let mut sending = self.sending.lock().await;
         self.transfer_receivers(context, 2, &mut sending.node, &payload, &[manager]).await?;
         Ok(manager)
+    }
+
+    pub(crate) async fn send_cookie_query(&self, manager: u64, sequence: u64, payload: &[u8]) -> io::Result<()> {
+        let mut sending = self.sending.lock().await;
+        self.write_native_parcel(manager, sequence, &mut sending.node, payload).await
     }
 
     async fn transfer_receivers(&self, route: u64, sequence: u64, node: &mut u64, payload: &[u8], links: &[u64]) -> io::Result<()> {

@@ -135,6 +135,18 @@ impl StagedCookieJar {
         self.pending(result)
     }
 
+    /// Selects canonical cookies with their inclusion results and stages access updates.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or this operation exceeds its journal bound.
+    pub fn cookie_list(&mut self, url: &url_parser::Url, options: &crate::CookieOptions,
+        partitions: crate::PartitionCollection) -> Result<PendingCookieOperation<'_, crate::CookieList>, StagedCookieError> {
+        self.begin()?;
+        self.jar.refresh_time();
+        let result = self.jar.jar.get(url, options, partitions);
+        self.pending(result)
+    }
+
     /// Applies a resource response cookie using the browser-authorized context.
     ///
     /// # Errors

@@ -121,7 +121,7 @@ impl CookieJar {
         Some(self.jar.set(cookie, &url, &context.options(ContextType::SameSiteLax)))
     }
 
-    fn refresh_time(&mut self) {
+    pub(crate) fn refresh_time(&mut self) {
         let now = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros();
         self.jar.advance(now.saturating_sub(self.jar.now()));
     }
