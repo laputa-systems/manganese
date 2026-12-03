@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -19,6 +20,69 @@ impl Drop for Probe {
         if let Err(error) = self.0.kill() { eprintln!("could not stop CDP probe: {error}"); }
         if let Err(error) = self.0.wait() { eprintln!("could not reap CDP probe: {error}"); }
     }
+}
+
+// Owns the watchdog and its renderer as one process group, including unwinding.
+struct BlinkProcess {
+    child: Child,
+    finished: bool,
+}
+
+impl BlinkProcess {
+    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+        command.process_group(0).spawn().map(|child| Self { child, finished: false })
+    }
+
+    fn finish(&mut self) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+        let mut output = Vec::new();
+        self.child.stdout.take().expect("the witness has stdout").take(1025).read_to_end(&mut output)?;
+        if output.len() > 1024 { return Err(std::io::Error::other("Blink witness output exceeds 1024 bytes")); }
+        let status = self.child.wait()?;
+        self.finished = true;
+        Ok((status, output))
+    }
+}
+
+impl Drop for BlinkProcess {
+    fn drop(&mut self) {
+        if self.finished { return; }
+        let group = i32::try_from(self.child.id()).expect("Linux process IDs fit in i32");
+        // SAFETY: spawn created a process group whose ID is the child PID.
+        if unsafe { libc::kill(-group, libc::SIGKILL) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) { eprintln!("could not stop Blink process group: {error}"); }
+        }
+        if let Err(error) = self.child.wait() { eprintln!("could not reap Blink watchdog: {error}"); }
+    }
+}
+
+#[test]
+fn blink_process_cleans_up_after_early_write_failure() {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
+    let mut command = Command::new("sh");
+    command.args(["-c", "exec 0<&-; sleep 60 </dev/null & printf '%s\\n' \"$!\"; wait"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut process = BlinkProcess::spawn(&mut command).unwrap();
+    let pid = i32::try_from(process.child.id()).unwrap();
+    let mut descendant = String::new();
+    BufReader::new(process.child.stdout.as_mut().unwrap()).read_line(&mut descendant).unwrap();
+    let descendant: i32 = descendant.trim().parse().unwrap();
+    // SAFETY: pidfd_open takes a process ID and zero flags; the returned descriptor is newly owned.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, descendant, 0) };
+    assert!(descriptor >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: pidfd_open succeeded and transferred a unique descriptor.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(descriptor as i32) };
+    assert_eq!(process.child.stdin.take().unwrap().write_all(b"response").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    drop(process);
+    // SAFETY: signal 0 only checks the already-reaped watchdog's existence.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    let mut pollfd = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: pollfd points to one initialized poll descriptor for a live pidfd.
+    assert_eq!(unsafe { libc::poll(&raw mut pollfd, 1, 2000) }, 1, "renderer descendant did not exit");
+    assert_ne!(pollfd.revents & libc::POLLIN, 0);
 }
 
 fn create(service: &NavigationService, url: &str, mode: &str) -> (Probe, String) {
@@ -834,6 +898,66 @@ fn event_source_decodes_compressed_h2_before_end_stream() {
         assert!(matches!(next_event(&stream), Some(EventSourceEvent::Message { data, last_event_id, .. })
             if data == "first" && last_event_id == "token"));
         drop(stream);
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn navigation_completion_carries_the_final_redirect_url_and_response() {
+    let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
+    let final_page = RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfinal".to_vec() };
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![redirect, final_page]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let (mut probe, frame) = page(&service, "http://forms.test/start");
+    let document = completion(&service, &frame);
+    assert_eq!(document.final_url, "http://forms.test/final");
+    assert!(!format!("{document:?}").contains("forms.test"));
+    let response = document.outcome.unwrap();
+    assert_eq!(response.body, b"final");
+    assert!(response.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"content-type") && value == b"text/html"));
+    finish(&mut probe, "close");
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+#[ignore = "requires the retained Blink reference executable and pinned data"]
+fn completed_navigation_reaches_blink() {
+    asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
+    let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink reference executable");
+    let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
+    let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
+    let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
+    let observations: Vec<_> = oracle.lines().collect();
+    assert_eq!(observations.len(), 8, "two Hydrogen observations");
+    for (index, html) in [include_str!("../../../oracle/harness/blink-embed/pages/first.html"),
+                          include_str!("../../../oracle/harness/blink-embed/pages/second.html")].into_iter().enumerate() {
+        let expected = observations[index * 4..index * 4 + 4].join("\n");
+        let url = observations[index * 4];
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html);
+        let page_mode = RelayMode::Capture { response: response.into_bytes() };
+        let (origin_url, mode) = if index == 0 {
+            let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /first\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
+            (url.strip_suffix("/first").unwrap().to_owned() + "/redirect", RelayMode::Concurrent(vec![redirect, page_mode]))
+        } else { (url.to_owned(), page_mode) };
+        let mut relay = spawn_relay(mode);
+        let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+        let (mut probe, frame) = page(&service, &origin_url);
+        let document = completion(&service, &frame);
+        let response = document.outcome.unwrap();
+        let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+            .map(|(_, value)| std::str::from_utf8(value).unwrap()).expect("response content type");
+        let mut command = Command::new("timeout");
+        command.args(["-k", "5", "30"]).arg(&executable).arg(&icu).arg(&snapshot)
+            .arg("--navigation").arg(&document.final_url).arg(mime)
+            .stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut process = BlinkProcess::spawn(&mut command).expect("the Blink witness starts");
+        process.child.stdin.take().unwrap().write_all(&response.body).unwrap();
+        let (status, output) = process.finish().unwrap();
+        assert!(status.success(), "Blink navigation failed: {status}");
+        assert_eq!(output, expected.as_bytes());
         finish(&mut probe, "close");
         drop(service);
         relay.stop_and_join();

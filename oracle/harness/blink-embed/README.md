@@ -56,3 +56,29 @@ Rust standard library conflicts with the campaign toolchain's standard library,
 so the reference uses a no-std Rust entry object and Chromium's runtime. The
 approved per-object inventory and offline Cargo integration remain open. The standalone child memory
 coordinator still needs a browser-owned memory policy service.
+
+To compare the document-service handoff with Hydrogen, first build the reference
+above and capture Hydrogen's two ordinary navigations. Set `HYDROGEN_CHROME` to
+the verified Hydrogen executable and `BLINK_OUTPUT` to the reference output.
+Run from the repository root:
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+python3 -B oracle/harness/blink-embed/hydrogen.py \
+  --browser "$HYDROGEN_CHROME" --scratch "$TMPDIR" --output "$TMPDIR/blink-hydrogen.txt"
+export MANGANESE_BLINK_HOST="$BLINK_OUTPUT/blink-host"
+export MANGANESE_BLINK_ICU="$BLINK_OUTPUT/icudtl.dat"
+export MANGANESE_BLINK_SNAPSHOT="$BLINK_OUTPUT/snapshot_blob.bin"
+export MANGANESE_BLINK_ORACLE="$TMPDIR/blink-hydrogen.txt"
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document completed_navigation_reaches_blink -- --exact --ignored
+```
+
+The test triggers navigation through the existing document service, then passes
+its completed response URL, content type and bytes to the Rust reference host.
+The first navigation redirects. Blink's document URL, base URL, text and element
+bounds are compared with the Hydrogen capture. The reference accepts UTF-8 HTML
+bodies shorter than 64 KiB and starts a fresh Blink process for each response.
+This harness handoff is not connected to the ordinary product launcher, does not
+exercise same-frame replacement, and does not resolve the Cargo runtime or GLib
+closure described above.
