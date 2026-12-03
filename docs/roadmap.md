@@ -279,7 +279,7 @@ The worker returns Chromium's broker denial errno for ungranted access checks, s
 | `sandbox` | D04, D06, D08, D09 | Seccomp-BPF policy accepted by its decisions per syscall, argument class and architecture, plus broker outcomes and negative controls; byte-identical programs are an optional witness |
 | `linux-abi` | B04, B08 | Inside the frozen ABI census (contract 10) |
 | `process-model` | B05, B06, B07, C01, C05 | |
-| `ozone-wayland` | J01, J02, J03, J09 | The pinned Tinyland peer presents two pixel-checked buffers, releases them, and exercises seat input, scroll and cursor lifetime. [Peer command and observations](oracle.md#wayland-client-and-seat) Tinyland also witnessed one popup placement, outside-click dismissal, remapping and keyboard focus returning after a second toplevel closed. General positioning, clipboard, input interpretation and headed browser integration remain open. |
+| `ozone-wayland` | J01, J02, J03, J09 | The pinned Tinyland peer checks buffer presentation and release, seat input, scroll, cursor lifetime, popup placement and dismissal, toplevel focus and reads from two successive clipboard selections. Clipboard writes, drag and drop, general positioning, input interpretation and headed browser integration remain open. [Peer command and observations](oracle.md#wayland-client-and-seat) |
 | `input` | J04, J07 | kbvm |
 | `process-host` (*asm*) | U04 | Launches sandboxed browser, renderer, GPU, network and utility roles with shared memory and IPC, and shuts down cleanly; contract 4.2 witness and negative controls; `make abi-check A=process-host` shows every observed syscall, flag combination, ioctl and `madvise` advice inside the frozen census (contract 10). The same assembly on the appliance kernel is N8 |
 

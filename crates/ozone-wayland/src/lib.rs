@@ -167,6 +167,10 @@ impl Window {
     }
 
     /// Start a transfer into a writable pipe. Tinyland can cancel it when the selection changes.
+    ///
+    /// # Errors
+    /// Returns an error if the pipe cannot be inspected or written, the token is stale,
+    /// the offer lacks the requested MIME type, or the Wayland request cannot be flushed.
     pub fn receive_selection(&mut self, token: u64, mime_type: &str, destination: &File) -> Result<(), Box<dyn Error>> {
         if !destination.metadata()?.file_type().is_fifo() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection destination must be a pipe").into()); }
         let flags = rustix::fs::fcntl_getfl(destination)?;
@@ -180,6 +184,10 @@ impl Window {
     }
 
     /// Release a no-longer-current offer after its transfers have finished.
+    ///
+    /// # Errors
+    /// Returns an error if the token is unknown, its offer is still current,
+    /// or the destroy request cannot be flushed.
     pub fn release_selection(&mut self, token: u64) -> Result<(), Box<dyn Error>> {
         let id = self.state.offers.iter().find_map(|(id, offer)| (offer.token == token).then_some(id.clone()))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection offer missing"))?;

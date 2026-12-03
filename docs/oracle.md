@@ -158,7 +158,10 @@ The peer checks the pixels of two successive buffers and their release and frame
 The remote host sends pointer and keyboard input through Tinyland. The client observes
 the XKB keymap, focus, modifiers, repeat settings, key and button transitions, pointer
 motion and scroll. The observer checks cursor pixels and hotspot, then waits for the
-cursor to disappear. The integrated client at `3ddc5ab` passed these checks.
+cursor to disappear. The peer also opens and dismisses an xdg popup, remaps it and
+checks keyboard focus after a second toplevel closes. To exercise clipboard reads,
+the remote host replaces a UTF-8 text selection. The client reads both selections
+through pipes, rejects a read-only destination and rejects the superseded offer.
 
 ## Service-assembly witness: `headless-fetch`
 
