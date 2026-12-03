@@ -7,6 +7,8 @@ pub(super) mod factory;
 pub(super) mod document_request;
 pub(super) mod document_response;
 pub(super) mod cookie_manager;
+#[cfg(test)]
+mod cookie_list;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
