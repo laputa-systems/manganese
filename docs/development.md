@@ -32,7 +32,9 @@ make check lint
 
 `scripts/artifact fetch NAME` downloads a frozen artifact listed in `oracle/frozen/artifacts.lock` by digest into `$MANGANESE_STORE` (default `~/.local/share/manganese/store`) and verifies it, then prints its store path. `make artifact-selftest` exercises fetch against a `file://` blob base: a good blob is stored, a corrupted or truncated blob and a name missing from the lock are rejected, and a corrupted store entry is replaced. Publishing (`scripts/artifact publish REPOSITORY:TAG FILE...`) needs `oras`, the `stuff` CLI and its credentials, and access to the registry's private endpoint; a host without them keeps new artifacts in the local store.
 
-`crates/cert-verify` consumes webpki as a git revision, so a fresh host needs one `cargo fetch` before its first offline build.
+The certificate verifier and 2D rasterizer use Git revisions of webpki and
+tiny-skia. Run `cargo fetch --locked` once when preparing a fresh host for
+offline builds.
 
 ## Optional access
 

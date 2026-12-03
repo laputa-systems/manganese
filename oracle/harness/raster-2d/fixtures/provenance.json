@@ -1,0 +1,11 @@
+{
+  "browser": "Chromium 156.0.8078.79",
+  "frozen_archive_sha256": "0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7",
+  "skia_revision": "aa789d9bd566b9865add4070dc6777b3266c64e9",
+  "source_capture_series_sha256": "089df5777ac1867ec40d4e7548257211804d60d7e48264d8a65f743000d88100",
+  "source_builder_image_sha256": "6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02",
+  "page_capture": "LayerTree.makeSnapshot, snapshotCommandLog, replaySnapshot",
+  "source_trace": "PictureLayer::GetPicture -> DisplayItemList::Raster -> PaintOpBuffer::Playback",
+  "wire_capture": "PaintOpBufferSerializer applied to manually constructed operations corresponding to clip.html; not a renderer byte capture",
+  "source_raster": "The same constructed cc PaintOpBuffer replayed by pinned Skia"
+}
