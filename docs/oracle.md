@@ -171,6 +171,23 @@ sourced Copy transfers and source-less motion, local drop, cancellation outside 
 origin client, and exclusion of another client. The pinned compositor cancels both
 drag types. The compositor pin remains unchanged.
 
+`oracle/harness/wayland-drag/headed.py` drives a draggable element in headed
+Hydrogen with Tinyland pointer input. The pinned compositor cancels Chromium's
+Wayland data source after `start_drag`; the page sees `dragstart` and `dragend`
+without a drop. With producer `d54fc33`, the target sees `dragenter`, `dragover`
+and `drop` with the original text. The same-client trace has no Wayland offer
+receive, so the payload path is not established as an external transfer. Both
+traces show Chromium starting a native Wayland drag.
+
+Run the witness with the verified Hydrogen executable, a Tinyland executable,
+the rebuilt remote host and a short absolute scratch path. Use `--expect cancel`
+for the pinned compositor and `--expect drop` for the repaired producer:
+
+```sh
+python3 -B oracle/harness/wayland-drag/headed.py --browser "$HYDROGEN_CHROME" \
+  --tinyland "$TINYLAND" --host "$REMOTE_HOST" --scratch "$SCRATCH" --expect "$EXPECT"
+```
+
 Use the same peer binaries with `crates/input-xkb/test-peer.sh` to test the
 keyboard consumer. Tinyland supplies its keymap, the A key press and release,
 and the repeat settings. The fixture then applies Shift and Caps Lock modifier
