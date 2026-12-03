@@ -1,0 +1,1 @@
+{"events": [{"type": "keydown", "key": "a", "code": "KeyA", "repeat": false}, {"type": "keydown", "key": "a", "code": "KeyA", "repeat": true}, {"type": "keydown", "key": "a", "code": "KeyA", "repeat": true}, {"type": "keyup", "key": "a", "code": "KeyA", "repeat": false}]}
