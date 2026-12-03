@@ -136,6 +136,12 @@ impl CookieJar {
         self.jar.all(self.jar.now())
     }
 
+    /// Selects canonical cookies under the supplied Chromium cookie options.
+    pub fn cookie_list(&mut self, url: &Url, options: &CookieOptions, partitions: PartitionCollection) -> crate::CookieList {
+        self.refresh_time();
+        self.jar.get(url, options, partitions)
+    }
+
     /// Discards the in-memory list and reloads the persistent store.
     pub fn reopen(&mut self) -> usize {
         self.jar.reopen()

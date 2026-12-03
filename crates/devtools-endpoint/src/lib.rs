@@ -5,6 +5,7 @@ pub mod cbor;
 pub mod cdp;
 pub mod compression;
 pub mod connection;
+pub mod cookie_access;
 pub mod dispatchable;
 mod document_body;
 mod downloads;

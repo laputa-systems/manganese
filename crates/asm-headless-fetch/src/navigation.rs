@@ -75,6 +75,45 @@ impl TransportConfig {
 }
 
 impl PageNetwork {
+    async fn debugger_cookies(&self, page_url: &str, urls: &[String]) -> io::Result<Vec<devtools_endpoint::cookie_access::CookieDetails>> {
+        use cookies::{ContextType, CookieOptions, PartitionCollection};
+        use profile_cookies::{Priority, SameSite, SourceScheme};
+        let page_site = url::Url::parse(page_url).ok().and_then(|url| net_policy::site::SchemefulSite::of_url(&url));
+        let mut unique = std::collections::BTreeMap::new();
+        for url in urls {
+            let Ok(parsed) = url::Url::parse(url) else { continue; };
+            let destination = net_policy::site::SchemefulSite::of_url(&parsed);
+            let partition = page_site.as_ref().map(|top| profile_cookies::PartitionKey {
+                top_level_site: format!("{}://{}", top.scheme(), top.host()), has_cross_site_ancestor: destination.as_ref() != Some(top),
+            });
+            let cookies = match &self.transport {
+                Transport::Process(process) if process.uses_cookie_owner() => process.cookie_list(url, partition.clone()).await?,
+                _ => {
+                    let options = CookieOptions { exclude_httponly: false, return_excluded_cookies: false, update_access_time: false, context: ContextType::SameSiteStrict };
+                    let collection = partition.map_or(PartitionCollection::Empty, |key| PartitionCollection::One(Some(key)));
+                    self.cookies.borrow_mut().cookie_list(&parsed, &options, collection).0.into_iter().map(|(cookie, _)| cookie).collect()
+                }
+            };
+            for cookie in cookies {
+                let key = (cookie.name.clone(), cookie.domain.clone(), cookie.path.clone(), cookie.secure, cookie.partition_key.clone());
+                unique.insert(key, cookie);
+            }
+        }
+        Ok(unique.into_values().map(|cookie| {
+            let expiry = cookie.expiry.windows_epoch_micros();
+            devtools_endpoint::cookie_access::CookieDetails {
+                name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path,
+                expires: if expiry == 0 { -1.0 } else { expiry.saturating_sub(11_644_473_600_000_000) as f64 / 1_000_000.0 },
+                http_only: cookie.http_only, secure: cookie.secure, session: expiry == 0,
+                same_site: match cookie.same_site { SameSite::Unspecified => None, SameSite::NoRestriction => Some("None"), SameSite::Lax => Some("Lax"), SameSite::Strict => Some("Strict") },
+                priority: match cookie.priority { Priority::Low => "Low", Priority::Medium => "Medium", Priority::High => "High" },
+                source_scheme: match cookie.source_scheme { SourceScheme::Unset => "Unset", SourceScheme::NonSecure => "NonSecure", SourceScheme::Secure => "Secure" },
+                source_port: cookie.source_port,
+                partition: cookie.partition_key.map(|key| (key.top_level_site, key.has_cross_site_ancestor)),
+            }
+        }).collect())
+    }
+
     fn network_owns_cookies(&self) -> bool {
         matches!(&self.transport, Transport::Process(process) if process.uses_cookie_owner())
     }
@@ -290,6 +329,16 @@ impl PageNetwork {
         for value in values {
             if let Ok(line) = std::str::from_utf8(value) { jar.set_from_navigation(url, line); }
         }
+    }
+}
+
+async fn serve_cookie_queries(requests: devtools_endpoint::cookie_access::CookieQueries, network: Rc<PageNetwork>) {
+    while let Some(query) = requests.recv().await {
+        let result = smol::future::or(network.debugger_cookies(query.page_url(), query.urls()), async {
+            query.wait_closed().await;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cookie query target closed"))
+        }).await.map_err(|_| ());
+        query.complete(result);
     }
 }
 
@@ -593,6 +642,7 @@ impl NavigationService {
         let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), registry)?;
         let clears = endpoint.register_cache_owner()?;
         let storage_requests = endpoint.register_local_storage()?;
+        let cookie_requests = endpoint.register_cookie_owner()?;
         let storage_profile = profile.as_ref().map(|profile| profile.directory.clone());
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
@@ -671,6 +721,7 @@ impl NavigationService {
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default(),
                 #[cfg(test)] cookie_dispatch_gate: RefCell::new(None) });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
+            let cookie_worker = executor.spawn(serve_cookie_queries(cookie_requests, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
                 let network = Rc::clone(&network);
                 executor.spawn(async move { writer.run(&network.transport_security).await })
@@ -684,6 +735,7 @@ impl NavigationService {
                 consume(receiver, resume_jobs, stopped, Rc::clone(&network), results, &executor).await;
                 storage_stop.close();
                 resource_worker.cancel().await;
+                cookie_worker.cancel().await;
                 if let Some(worker) = checkpoint_worker { worker.cancel().await; }
                 if let Transport::Process(process) = &network.transport { process.close(); }
                 network.transport_security.close();
@@ -1407,6 +1459,7 @@ mod cookie_cache_tests {
             .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
         let role = NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap();
         let endpoint = Endpoint::start("127.0.0.1:0".parse().unwrap(), launch::config(), launch::random_registry()).unwrap();
+        let cookie_requests = endpoint.register_cookie_owner().unwrap();
         let executor = Rc::new(smol::LocalExecutor::new());
         smol::block_on(executor.run(smol::future::or(async {
             let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
@@ -1414,11 +1467,12 @@ mod cookie_cache_tests {
             let (lifetime, _closed) = smol::channel::bounded(1);
             let downloads = crate::download::DownloadContext::new(root.clone(), publisher.clone(), None, None, lifetime);
             let cache = Rc::new(crate::document_cache::DocumentCache::new(None));
-            let network = PageNetwork { executor: std::rc::Weak::new(), transport: Transport::Process(documents), publisher,
+            let network = Rc::new(PageNetwork { executor: std::rc::Weak::new(), transport: Transport::Process(documents), publisher,
                 cookies: RefCell::new(cookies::CookieJar::in_memory()), credentials: Rc::default(), cache: Rc::clone(&cache),
                 filters: None, cookie_settings: net_policy::CookieSettings::new(), preflights: BrowserPreflights::new(),
                 transport_security: TransportSecurity::default(), https_upgrades: HttpAllowance::default(), downloads,
-                cookie_dispatch_gate: RefCell::new(None) };
+                cookie_dispatch_gate: RefCell::new(None) });
+            let cookie_worker = executor.spawn(serve_cookie_queries(cookie_requests, Rc::clone(&network)));
             let target = "http://forms.test/vary";
             for expected in [b"one".as_slice(), b"two", b"two"] {
                 let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&cache)), cache_load: http1::request::CacheLoad::Normal,
@@ -1430,6 +1484,35 @@ mod cookie_cache_tests {
             assert!(network.cookies.borrow_mut().navigation_header(target).is_empty());
             let Transport::Process(documents) = &network.transport else { unreachable!() };
             assert_eq!(documents.navigation_cookie_header(target).await.unwrap(), "variant=b");
+            let address = endpoint.local_addr();
+            let reply = smol::unblock(move || {
+                use std::io::{Read, Write};
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                write!(stream, "GET /devtools/page/{} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", launch::PAGE_ID).unwrap();
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") { let mut byte = [0]; stream.read_exact(&mut byte).unwrap(); response.push(byte[0]); }
+                assert!(response.starts_with(b"HTTP/1.1 101"));
+                let command = br#"{"id":7,"method":"Network.getCookies","params":{"urls":["http://forms.test/"]}}"#;
+                let mask = [1, 2, 3, 4];
+                let mut frame = vec![0x81, 0x80 | command.len() as u8];
+                frame.extend_from_slice(&mask);
+                frame.extend(command.iter().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
+                stream.write_all(&frame).unwrap();
+                let mut head = [0; 2]; stream.read_exact(&mut head).unwrap();
+                let length = if head[1] == 126 { let mut size = [0; 2]; stream.read_exact(&mut size).unwrap(); u16::from_be_bytes(size) as usize } else { head[1] as usize };
+                let mut body = vec![0; length]; stream.read_exact(&mut body).unwrap();
+                serde_json_lenient::from_slice::<serde_json_lenient::Value>(&body).unwrap()
+            }).await;
+            assert_eq!(reply["result"]["cookies"][0]["name"], "variant");
+            assert_eq!(reply["result"]["cookies"][0]["value"], "b");
+            assert_eq!(reply["result"]["cookies"][0]["domain"], "forms.test");
+            assert_eq!(reply["result"]["cookies"][0]["path"], "/");
+            assert_eq!(reply["result"]["cookies"][0]["priority"], "Medium");
+            assert_eq!(reply["result"]["cookies"][0]["sourceScheme"], "NonSecure");
+            assert_eq!(reply["result"]["cookies"][0]["sourcePort"], 80);
+            assert_eq!(reply["result"]["cookies"][0]["httpOnly"], false);
+            assert_eq!(reply["result"]["cookies"][0]["session"], false);
             let (entered, entered_receive) = smol::channel::bounded(1);
             let (resume, resume_receive) = smol::channel::bounded(1);
             network.cookie_dispatch_gate.replace(Some((entered, resume_receive)));
@@ -1492,6 +1575,7 @@ mod cookie_cache_tests {
             assert!(!relay.observations().request_bytes.lock().unwrap().windows(b"fallback-never-sent".len()).any(|part| part == b"fallback-never-sent"));
             documents.close();
             worker.await.unwrap();
+            cookie_worker.cancel().await;
         }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie Vary test timed out"); })));
         drop(executor);
         smol::block_on(cleanup.finish()).unwrap();

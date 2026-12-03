@@ -4,7 +4,7 @@
 //! This module is not yet connected to the worker's native dispatcher.
 
 use std::io;
-use profile_cookies::PartitionKey;
+use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
 
 use super::super::mojo::{array, field, message, notification, object, string, wide, word};
 use super::protocol;
@@ -102,12 +102,25 @@ pub(in crate::network_role) fn reply(route: u64, sequence: u64, request: &[u8], 
 }
 
 /// Extracts the ordered Cookie header value from a validated manager response.
-pub(crate) fn response_header(bytes: &[u8], request_id: u64) -> io::Result<String> {
+#[cfg(test)]
+fn response_header(bytes: &[u8], request_id: u64) -> io::Result<String> {
+    let cookies = response_cookies(bytes, request_id)?;
+    let mut header = String::new();
+    for cookie in cookies {
+        if !header.is_empty() { header.push_str("; "); }
+        if !cookie.name.is_empty() { header.push_str(&cookie.name); header.push('='); }
+        header.push_str(&cookie.value);
+    }
+    Ok(header)
+}
+
+/// Decodes included canonical cookies from a validated manager response.
+pub(crate) fn response_cookies(bytes: &[u8], request_id: u64) -> io::Result<Vec<CanonicalCookie>> {
     if bytes.len() < 80 || !message(bytes, GET_COOKIE_LIST, 2, bytes.len()) || wide(bytes, 24) != request_id || wide(bytes, 56) != 24 {
         return Err(protocol("invalid GetCookieList response"));
     }
     let mut objects = super::Objects { bytes, next: 80 };
-    let mut header = String::new();
+    let mut cookies = Vec::new();
     for (pointer, included) in [(64, true), (72, false)] {
         let (entries, count) = objects.array(pointer, 8)?;
         for index in 0..count {
@@ -115,21 +128,29 @@ pub(crate) fn response_header(bytes: &[u8], request_id: u64) -> io::Result<Strin
             let cookie = objects.structure(entry + 8, 104)?;
             let name = text(bytes, &mut objects, cookie + 8)?;
             let value = text(bytes, &mut objects, cookie + 16)?;
-            let _domain = text(bytes, &mut objects, cookie + 24)?;
-            let _path = text(bytes, &mut objects, cookie + 32)?;
-            for offset in [40, 48, 56, 64] { objects.structure(cookie + offset, 16)?; }
+            let domain = text(bytes, &mut objects, cookie + 24)?;
+            let path = text(bytes, &mut objects, cookie + 32)?;
+            let mut times = [ChromeTime::from_windows_epoch_micros(0); 4];
+            for (time, offset) in times.iter_mut().zip([40, 48, 56, 64]) {
+                let at = objects.structure(cookie + offset, 16)?;
+                *time = ChromeTime::from_windows_epoch_micros(wide(bytes, at + 8) as i64);
+            }
             if bytes[cookie + 72] & !3 != 0 || !(-1..=2).contains(&(word(bytes, cookie + 76) as i32))
                 || word(bytes, cookie + 80) > 2 || word(bytes, cookie + 84) > 2 || word(bytes, cookie + 100) > 2 {
                 return Err(protocol("invalid canonical cookie response"));
             }
-            if wide(bytes, cookie + 88) != 0 {
+            let partition_key = if wide(bytes, cookie + 88) != 0 {
                 let key = objects.structure(cookie + 88, 32)?;
                 if wide(bytes, key + 16) != 0 || word(bytes, key + 24) > 1 { return Err(protocol("unsupported cookie response partition")); }
                 let site = objects.structure(key + 8, 16)?;
                 let origin = objects.structure(site + 8, 40)?;
-                text(bytes, &mut objects, origin + 8)?;
-                text(bytes, &mut objects, origin + 16)?;
-            }
+                let scheme = text(bytes, &mut objects, origin + 8)?;
+                let host = text(bytes, &mut objects, origin + 16)?;
+                if wide(bytes, origin + 24) != u64::from(net_policy::site::default_port(&scheme)) || wide(bytes, origin + 32) != 0 {
+                    return Err(protocol("invalid cookie response origin"));
+                }
+                Some(PartitionKey { top_level_site: format!("{scheme}://{host}"), has_cross_site_ancestor: word(bytes, key + 24) != 0 })
+            } else { None };
             let access = objects.structure(entry + 16, 32)?;
             if word(bytes, access + 8) > 4 || !(-1..=1).contains(&(word(bytes, access + 12) as i32))
                 || !(-1..=1).contains(&(word(bytes, access + 16) as i32)) || bytes[access + 20] > 1 {
@@ -143,14 +164,18 @@ pub(crate) fn response_header(bytes: &[u8], request_id: u64) -> io::Result<Strin
                 if wide(bytes, exclusion + 8) != 0 || name.contains(['\r', '\n', ';', '=']) || value.contains(['\r', '\n', ';']) {
                     return Err(protocol("invalid included cookie response"));
                 }
-                if !header.is_empty() { header.push_str("; "); }
-                if !name.is_empty() { header.push_str(&name); header.push('='); }
-                header.push_str(&value);
+                let source = match word(bytes, cookie + 100) { 0 => SourceType::Http, 1 => SourceType::Script, _ => SourceType::Other };
+                cookies.push(CanonicalCookie { name, value, domain, path, creation: times[0], expiry: times[1], last_access: times[2], last_update: times[3],
+                    secure: bytes[cookie + 72] & 1 != 0, http_only: bytes[cookie + 72] & 2 != 0,
+                    same_site: SameSite::from_db(i64::from(word(bytes, cookie + 76) as i32)),
+                    priority: Priority::from_db(i64::from(word(bytes, cookie + 80))).expect("validated cookie priority"),
+                    source_scheme: SourceScheme::from_db(i64::from(word(bytes, cookie + 84))),
+                    source_port: word(bytes, cookie + 96) as i32, source_type: source, partition_key });
             }
         }
     }
     if objects.next != bytes.len() { return Err(protocol("trailing cookie response data")); }
-    Ok(header)
+    Ok(cookies)
 }
 
 #[derive(Clone, Copy)]

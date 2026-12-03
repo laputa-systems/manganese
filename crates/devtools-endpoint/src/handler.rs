@@ -76,6 +76,8 @@ pub(crate) struct SessionSink {
     cache_disabled: AtomicBool,
     extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     active: AtomicBool,
+    closed: Sender<()>,
+    closed_receiver: Receiver<()>,
     session_id: Option<String>,
     attachment_count: Option<Arc<AtomicUsize>>,
     attachment_target: Option<(String, Weak<Mutex<Registry>>)>,
@@ -121,6 +123,7 @@ impl SessionSink {
             (active, changed)
         };
         self.fetch.lock().expect("fetch session state is not poisoned").disable();
+        self.closed.close();
         self.network.lock().expect("session network state is not poisoned").take();
         if changed && let Some((target, registry)) = &self.attachment_target && let Some(registry) = registry.upgrade() {
             registry.lock().expect("no code panics while holding the registry").publish_changed(target);
@@ -129,6 +132,7 @@ impl SessionSink {
     }
 
     pub(crate) fn session_id(&self) -> Option<&str> { self.session_id.as_deref() }
+    pub(crate) fn closed(&self) -> Receiver<()> { self.closed_receiver.clone() }
 
     pub(crate) fn page_enabled(&self) -> bool { self.page_enabled.load(Ordering::SeqCst) }
 
@@ -191,6 +195,7 @@ pub struct Handler {
     download_items: Mutex<crate::downloads::DownloadItems>,
     pub(crate) local_storage: std::sync::OnceLock<Sender<crate::local_storage::LocalStorageCommand>>,
     pub(crate) cache_clear: std::sync::OnceLock<Sender<crate::endpoint::CacheClear>>,
+    pub(crate) cookie_queries: std::sync::OnceLock<Sender<crate::cookie_access::CookieQuery>>,
     auto: Mutex<Vec<AutoSubscription>>,
 }
 
@@ -218,7 +223,7 @@ impl Handler {
     }
 
     pub(crate) fn with_navigation(config: Config, registry: Registry, address: SocketAddr, navigation: Option<NavigationSender>) -> Self {
-        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Arc::new(Mutex::new(Vec::new())), download: Mutex::default(), download_items: Mutex::default(), local_storage: Default::default(), cache_clear: Default::default(), navigation, fetch_id: std::sync::atomic::AtomicU64::new(1), auto: Mutex::new(Vec::new()) }
+        Self { config, registry: Arc::new(Mutex::new(registry)), address, sessions: Arc::new(Mutex::new(Vec::new())), download: Mutex::default(), download_items: Mutex::default(), local_storage: Default::default(), cache_clear: Default::default(), cookie_queries: Default::default(), navigation, fetch_id: std::sync::atomic::AtomicU64::new(1), auto: Mutex::new(Vec::new()) }
     }
 
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -229,6 +234,7 @@ impl Handler {
     /// wake channel the connection waits on.
     pub(crate) fn open_session(&self, session: Session) -> (Arc<SessionSink>, Receiver<()>) {
         let (wake, waking) = smol::channel::bounded(1);
+        let (closed, closed_receiver) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network: Mutex::new(None),
             fetch: Mutex::default(),
@@ -236,6 +242,7 @@ impl Handler {
             cache_disabled: AtomicBool::new(false),
             extra_headers: Mutex::default(),
             active: AtomicBool::new(true),
+            closed, closed_receiver,
             session_id: None,
             attachment_count: None,
             attachment_target: None,
@@ -264,9 +271,11 @@ impl Handler {
         }).expect("the identifier source provides unique session ids");
         let changed = count.fetch_add(1, Ordering::SeqCst) == 0;
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
+        let (closed, closed_receiver) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
             network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
+            closed, closed_receiver,
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
             attachments: Mutex::new(HashMap::new()),
         });

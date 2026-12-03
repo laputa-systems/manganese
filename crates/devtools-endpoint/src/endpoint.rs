@@ -669,6 +669,13 @@ impl Endpoint {
         Ok(CacheEvictions(receiver))
     }
 
+    /// Connects debugger cookie queries to the browser's cookie authority.
+    pub fn register_cookie_owner(&self) -> io::Result<crate::cookie_access::CookieQueries> {
+        let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);
+        self.handler.cookie_queries.set(sender).map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "cookie owner already registered"))?;
+        Ok(crate::cookie_access::CookieQueries::new(receiver))
+    }
+
     /// Returns a publisher that does not keep the endpoint alive.
     pub fn event_publisher(&self) -> EventPublisher {
         EventPublisher(Arc::downgrade(&self.handler))
