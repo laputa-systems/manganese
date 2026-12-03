@@ -611,14 +611,24 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("Cookies");
     let config = StoreConfig::new(SessionCookies::Restore, None);
+    // More than one bootstrap chunk, on another site so these do not affect the witness request.
+    let mut seed_store = CookieStore::open(&path, config.clone()).unwrap();
+    let mut seed = cookies::StagedCookieJar::from_stored(Vec::new());
+    for index in 0..130 {
+        let value = format!("seed{index}=1; Path=/; Max-Age=3600");
+        let pending = seed.set_from_navigation("http://other.test/", &value).unwrap();
+        let changes: Vec<_> = pending.changes().iter().map(cookies::CookieChange::as_mutation).collect();
+        seed_store.apply_atomic(&changes).unwrap();
+        pending.acknowledge_persisted();
+    }
+    seed_store.close().unwrap();
     let mut relay = spawn_relay(RelayMode::Concurrent(vec![
         RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: saved=one; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
         RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
     ]));
     for iteration in 0..2 {
         let role = launch(relay.address());
-        let store = CookieStore::open(&path, config.clone()).unwrap();
-        let mut store = BrowserStore::new(store);
+        let store = BrowserStore::open(path.clone(), config.clone()).unwrap();
         smol::block_on(smol::future::or(async {
             let socket = &role.socket;
             store.initialize(socket).await.unwrap();
@@ -651,7 +661,7 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
             assert_eq!(commits, usize::from(iteration == 0));
         }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("staged cookie worker timed out"); }));
         assert!(role.close().unwrap().success());
-        drop(store);
+        smol::block_on(store.close()).unwrap();
     }
     let wire = relay.observations().request_bytes.lock().unwrap();
     assert!(wire.windows(b"Cookie: saved=one\r\n".len()).any(|line| line == b"Cookie: saved=one\r\n"));
@@ -669,7 +679,7 @@ fn staged_network_cookie_failed_persistence_never_publishes_head() {
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("Cookies");
     let config = StoreConfig::new(SessionCookies::Restore, None);
-    let mut store = BrowserStore::new(CookieStore::open(&path, config.clone()).unwrap());
+    let store = BrowserStore::open(path.clone(), config.clone()).unwrap();
     let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: saved=one; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
     let role = launch(relay.address());
     smol::block_on(smol::future::or(async {
@@ -685,7 +695,7 @@ fn staged_network_cookie_failed_persistence_never_publishes_head() {
         assert!(matches!(socket.receive_service_payload(link).await, Ok(None) | Err(_)), "a failed commit must not publish a head");
     }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie failure did not close worker"); }));
     assert!(!role.close().unwrap().success());
-    drop(store);
+    smol::block_on(store.close()).unwrap();
     let mut reopened = CookieStore::open(&path, config).unwrap();
     assert!(reopened.load().unwrap().cookies.is_empty());
     reopened.close().unwrap();

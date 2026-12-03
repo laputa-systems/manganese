@@ -8,6 +8,8 @@ use super::{ClientMessage, ServerMessage, Socket, protocol};
 
 // The bound applies to the encoded message, including JSON escaping and metadata.
 const MAX_COOKIE_MESSAGE: usize = 4 * 1024 * 1024;
+pub(super) const MAX_STARTUP_MESSAGE: usize = 64 * 1024;
+pub(super) const MAX_STARTUP_ROWS: usize = 128;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct CookieRow {
@@ -55,16 +57,87 @@ impl From<&cookies::CookieChange> for Change {
 }
 
 #[cfg(test)]
-pub(super) struct BrowserStore { store: profile_cookies::CookieStore }
+enum StoreCommand {
+    Load(smol::channel::Sender<io::Result<Vec<CanonicalCookie>>>),
+    Apply(Vec<cookies::CookieChange>, smol::channel::Sender<io::Result<()>>),
+    Close(smol::channel::Sender<io::Result<()>>),
+}
+
+/// The sole browser-side SQLite owner; commands are bounded and execute in order.
+#[cfg(test)]
+pub(super) struct BrowserStore {
+    commands: smol::channel::Sender<StoreCommand>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 #[cfg(test)]
 impl BrowserStore {
-    pub(super) fn new(store: profile_cookies::CookieStore) -> Self { Self { store } }
-    pub(super) async fn initialize(&mut self, socket: &Socket) -> io::Result<()> {
-        let rows = self.store.load().map_err(io::Error::other)?.cookies;
-        let message = ClientMessage::CookieOwnerStart { rows: rows.iter().map(CookieRow::from).collect() };
-        send_bounded(socket, &message).await
+    pub(super) fn open(path: std::path::PathBuf, config: profile_cookies::StoreConfig) -> io::Result<Self> {
+        let (commands, incoming) = smol::channel::bounded(1);
+        let (ready, opened) = std::sync::mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("cookie-profile".into()).spawn(move || {
+            let mut store = match profile_cookies::CookieStore::open(&path, config) {
+                Ok(store) => { let _ = ready.send(Ok(())); store }
+                Err(error) => { let _ = ready.send(Err(io::Error::other(error))); return; }
+            };
+            while let Ok(command) = incoming.recv_blocking() {
+                match command {
+                    StoreCommand::Load(reply) => {
+                        let result = store.load().map(|loaded| loaded.cookies).map_err(io::Error::other);
+                        // A cancelled browser request may no longer need the result.
+                        let _ = reply.try_send(result);
+                    }
+                    StoreCommand::Apply(changes, reply) => {
+                        let mutations: Vec<_> = changes.iter().map(cookies::CookieChange::as_mutation).collect();
+                        let result = store.apply_atomic(&mutations).map_err(io::Error::other);
+                        let _ = reply.try_send(result);
+                    }
+                    StoreCommand::Close(reply) => {
+                        let result = store.close().map(|_| ()).map_err(io::Error::other);
+                        let _ = reply.try_send(result);
+                        return;
+                    }
+                }
+            }
+            // Fallback cleanup when the browser abandons the owner.
+        })?;
+        match opened.recv() {
+            Ok(Ok(())) => Ok(Self { commands, thread: Some(thread) }),
+            Ok(Err(error)) => { let _ = thread.join(); Err(error) }
+            Err(_) => { let _ = thread.join(); Err(protocol("cookie profile worker failed to start")) }
+        }
     }
-    pub(super) async fn apply(&mut self, socket: &Socket, sequence: u64, changes: Vec<Change>) -> io::Result<()> {
+    pub(super) async fn close(mut self) -> io::Result<()> {
+        let (reply, result) = smol::channel::bounded(1);
+        self.commands.send(StoreCommand::Close(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
+        let closed = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))?;
+        self.commands.close();
+        let thread = self.thread.take().ok_or_else(|| protocol("cookie profile worker already joined"))?;
+        let joined = smol::unblock(move || thread.join()).await;
+        joined.map_err(|_| protocol("cookie profile worker panicked"))?;
+        closed
+    }
+    pub(super) async fn initialize(&self, socket: &Socket) -> io::Result<()> {
+        let (reply, result) = smol::channel::bounded(1);
+        self.commands.send(StoreCommand::Load(reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
+        let rows = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))??;
+        socket.send(&ClientMessage::CookieOwnerStart).await?;
+        let mut chunk = Vec::new();
+        let mut size = 64;
+        for cookie in &rows {
+            let row = CookieRow::from(cookie);
+            let length = serde_json_lenient::to_vec(&row).map_err(io::Error::other)?.len() + 1;
+            if length + 64 > MAX_STARTUP_MESSAGE { return Err(protocol("cookie startup row exceeds limit")); }
+            if size + length > MAX_STARTUP_MESSAGE || chunk.len() == MAX_STARTUP_ROWS {
+                socket.send(&ClientMessage::CookieOwnerChunk { rows: std::mem::take(&mut chunk) }).await?;
+                size = 64;
+            }
+            size += length;
+            chunk.push(row);
+        }
+        if !chunk.is_empty() { socket.send(&ClientMessage::CookieOwnerChunk { rows: chunk }).await?; }
+        socket.send(&ClientMessage::CookieOwnerReady).await
+    }
+    pub(super) async fn apply(&self, socket: &Socket, sequence: u64, changes: Vec<Change>) -> io::Result<()> {
         if changes.len() > 1024 || serde_json_lenient::to_vec(&changes).map_err(io::Error::other)?.len() > MAX_COOKIE_MESSAGE {
             return Err(protocol("cookie persistence batch exceeds limit"));
         }
@@ -75,9 +148,17 @@ impl BrowserStore {
                 Change::UpdateAccess(row) => cookies::CookieChange::UpdateAccess(row.try_into()?) };
             owned.push(item);
         }
-        let mutations: Vec<_> = owned.iter().map(cookies::CookieChange::as_mutation).collect();
-        let committed = self.store.apply_atomic(&mutations).is_ok();
+        let (reply, result) = smol::channel::bounded(1);
+        self.commands.send(StoreCommand::Apply(owned, reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
+        let committed = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))?.is_ok();
         socket.send(&ClientMessage::CookieOwnerAck { sequence, committed }).await
+    }
+}
+#[cfg(test)]
+impl Drop for BrowserStore {
+    fn drop(&mut self) {
+        self.commands.close();
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
     }
 }
 
@@ -95,10 +176,9 @@ enum Operation {
 pub(super) struct Owner { send: smol::channel::Sender<Operation> }
 pub(super) struct Actor { jar: cookies::StagedCookieJar, receive: smol::channel::Receiver<Operation> }
 impl Owner {
-    pub(super) fn new(rows: Vec<CookieRow>) -> io::Result<(Self, Actor)> {
-        let rows = rows.into_iter().map(CanonicalCookie::try_from).collect::<io::Result<Vec<_>>>()?;
+    pub(super) fn new(rows: Vec<CanonicalCookie>) -> (Self, Actor) {
         let (send, receive) = smol::channel::bounded(super::MAX_ACTIVE_REQUESTS);
-        Ok((Self { send }, Actor { jar: cookies::StagedCookieJar::from_stored(rows), receive }))
+        (Self { send }, Actor { jar: cookies::StagedCookieJar::from_stored(rows), receive })
     }
     pub(super) async fn header(&self, url: &str) -> io::Result<String> {
         let (reply, result) = smol::channel::bounded(1);
