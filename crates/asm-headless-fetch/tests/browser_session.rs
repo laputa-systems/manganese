@@ -374,7 +374,7 @@ fn restored_selected_tab_is_observable_and_saved_across_hydrogen() {
 
 #[test]
 #[ignore = "requires complex session profiles captured from the pinned Hydrogen browser"]
-fn refuses_complex_session_restore_before_opening_the_profile() {
+fn accepts_hydrogen_multiple_windows_without_rewriting_the_session() {
     let root = std::path::PathBuf::from(std::env::var_os("MANGANESE_SESSION_CAPTURE_ROOT").expect("captured Hydrogen profiles"));
     for mode in ["windows"] {
         let profile = root.join(mode);
@@ -384,11 +384,10 @@ fn refuses_complex_session_restore_before_opening_the_profile() {
             (entry.file_name(), std::fs::read(entry.path()).unwrap())
         }).collect();
         before.sort_by(|left, right| left.0.cmp(&right.0));
-        let config = NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
-        let error = NavigationService::restore_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)),
-            SocketAddr::from(([127, 0, 0, 1], 1)), Arc::new(ConnectionCounter::default()), fixture_tls, config)
-            .expect_err("unsupported session structure must not be flattened");
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{mode}: {error}");
+        let lease = profile_sessions::SessionLease::open(&profile).expect("the captured windows are supported");
+        assert_eq!(lease.tabs().iter().map(|tab| tab.window_id).collect::<std::collections::BTreeSet<_>>().len(), 2);
+        assert!(lease.active_window().is_some_and(|window| lease.tabs().iter().any(|tab| tab.window_id == window)));
+        drop(lease);
         let mut after: Vec<_> = std::fs::read_dir(sessions).unwrap().map(|entry| {
             let entry = entry.unwrap();
             (entry.file_name(), std::fs::read(entry.path()).unwrap())
@@ -405,7 +404,7 @@ fn ordinary_profile_shutdown_preserves_prior_session_after_multiple_navigations(
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("ordinary-session-{}-{label}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let profile = root.join("profile");
-        let saved = profile_sessions::RestoredTab { url: "https://previous.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let saved = profile_sessions::RestoredTab { window_id: 1, url: "https://previous.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         profile_sessions::write(&profile, &[saved]).unwrap();
         let directory = profile.join("Default/Sessions");
         let before: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| {
@@ -440,11 +439,65 @@ fn ordinary_profile_shutdown_preserves_prior_session_after_multiple_navigations(
 }
 
 #[test]
+fn ordinary_restore_preserves_multiple_windows_through_target_changes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("session-windows-roundtrip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let profile = root.join("profile");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/window_roundtrip.py");
+    let mut probe = SessionProbe(Command::new("python3").arg("-B").arg(script)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("the window probe starts"));
+    let mut input = probe.0.stdin.take().unwrap();
+    let mut output = BufReader::new(probe.0.stdout.take().unwrap()).lines();
+    let port: u16 = output.next().unwrap().unwrap().parse().unwrap();
+    let mut relay = spawn_relay(RelayMode::Forward(SocketAddr::from(([127, 0, 0, 1], port))));
+    let config = || NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    if let Some(browser) = std::env::var_os("MANGANESE_FROZEN_BROWSER") {
+        let seed = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/window_hydrogen_seed.py");
+        let output = Command::new("python3").arg("-B").arg(seed).arg(browser).arg(&profile).output()
+            .expect("the frozen Hydrogen profile seed runs");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    let service = NavigationService::restore_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config()).unwrap();
+    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "closed-create");
+    service.wait_for_shutdown().unwrap();
+
+    let service = NavigationService::restore_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config()).unwrap();
+    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "closed-restore");
+    service.wait_for_shutdown().unwrap();
+
+    let lease = profile_sessions::SessionLease::open(&profile).unwrap();
+    let mut windows = std::collections::BTreeMap::<i32, Vec<&str>>::new();
+    for tab in lease.tabs() { windows.entry(tab.window_id).or_default().push(tab.url.rsplit('/').next().unwrap_or_default()); }
+    assert_eq!(windows.values().cloned().collect::<Vec<_>>(), [vec!["A"], vec!["C", "D2", "E"]]);
+    assert_eq!(lease.selected_windows().get(windows.keys().next().unwrap()), Some(&0));
+    assert_eq!(lease.selected_windows().get(windows.keys().nth(1).unwrap()), Some(&2));
+    assert_eq!(lease.active_window(), windows.keys().nth(1).copied());
+    drop(lease);
+    assert!(probe.0.wait().unwrap().success());
+    if let Some(browser) = std::env::var_os("MANGANESE_FROZEN_BROWSER") {
+        let handoff = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/window_hydrogen_reopen.py");
+        let origin = format!("http://127.0.0.1:{port}");
+        let output = Command::new("python3").arg("-B").arg(handoff).arg(browser).arg(&profile).arg(origin).output()
+            .expect("the frozen Hydrogen handoff probe runs");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+    relay.stop_and_join();
+    if std::env::var_os("MANGANESE_KEEP_SESSION_PROFILE").is_none() {
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn restore_mode_excludes_a_second_browser_for_the_same_profile() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("restore-exclusive-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let profile = root.join("profile");
-    let tab = profile_sessions::RestoredTab { url: "about:blank".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+    let tab = profile_sessions::RestoredTab { window_id: 1, url: "about:blank".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
     profile_sessions::write(&profile, &[tab.clone()]).unwrap();
     let start = || {
         let config = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };

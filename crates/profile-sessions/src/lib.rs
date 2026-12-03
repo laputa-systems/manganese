@@ -10,8 +10,45 @@ const MAX_SESSION_HISTORY_ENTRIES: usize = 50;
 /// A tab recovered from a Chromium session command log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredTab {
+    /// Chromium session window identifier containing this tab.
+    pub window_id: i32,
     pub url: String,
     pub namespace: String,
+}
+
+/// Persisted Chromium bounds and show state for a browser window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    show_state: i32,
+}
+
+impl WindowBounds {
+    /// Constructs validated Chromium window bounds and show state.
+    ///
+    /// # Errors
+    /// Rejects nonpositive dimensions and unknown show states.
+    pub fn new(left: i32, top: i32, width: i32, height: i32, show_state: i32) -> io::Result<Self> {
+        if width <= 0 || height <= 0 || !(0..=5).contains(&show_state) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "invalid Chromium window bounds"));
+        }
+        Ok(Self { left, top, width, height, show_state })
+    }
+
+    pub fn left(self) -> i32 { self.left }
+    pub fn top(self) -> i32 { self.top }
+    pub fn width(self) -> i32 { self.width }
+    pub fn height(self) -> i32 { self.height }
+    pub fn show_state(self) -> i32 { self.show_state }
+
+    /// Chromium's headless default cascade position for the one-based window ordinal.
+    pub fn default_for_ordinal(ordinal: usize) -> Self {
+        let offset = i32::try_from(ordinal.saturating_add(1)).unwrap_or(i32::MAX / 10).saturating_mul(10);
+        Self { left: offset, top: offset, width: 780, height: 580, show_state: 1 }
+    }
 }
 
 #[derive(Default)]
@@ -74,12 +111,14 @@ pub fn decode(data: &[u8]) -> io::Result<Vec<RestoredTab>> {
     Ok(replay(data)?.0.into_iter().map(|entry| entry.tab).collect())
 }
 
-fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
+fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>, Option<i32>, BTreeMap<i32, usize>, BTreeMap<i32, WindowBounds>)> {
     if data.get(..8) != Some(b"SNSS\x03\0\0\0") { return Err(invalid()); }
     let mut cursor = 8;
     let mut tabs = BTreeMap::<i32, Tab>::new();
     let mut selected_windows = BTreeMap::<i32, i32>::new();
+    let mut window_bounds = BTreeMap::<i32, WindowBounds>::new();
     let mut marked = false;
+    let mut active_window = None;
     let mut max_id = 1_i32;
     while cursor < data.len() {
         let size = u16::from_le_bytes(data.get(cursor..cursor + 2).ok_or_else(invalid)?.try_into().map_err(|_| invalid())?) as usize;
@@ -89,7 +128,14 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
         let (&id, payload) = record.split_first().ok_or_else(invalid)?;
         cursor = end;
         match id {
-            0 => { exact(payload, 8)?; let window = int(payload, 0)?; let tab = int(payload, 4)?; max_id = max_id.max(window).max(tab); tabs.entry(tab).or_default().window = Some(window); }
+            0 => {
+                exact(payload, 8)?;
+                let window = int(payload, 0)?;
+                let tab = int(payload, 4)?;
+                if window <= 0 || tab <= 0 { return Err(invalid()); }
+                max_id = max_id.max(window).max(tab);
+                tabs.entry(tab).or_default().window = Some(window);
+            }
             2 => { exact(payload, 8)?; tabs.entry(int(payload, 0)?).or_default().order = int(payload, 4)?; }
             6 => {
                 let body = pickle(payload)?;
@@ -106,8 +152,24 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
             7 => { exact(payload, 8)?; let index = int(payload, 4)?; if index < 0 { return Err(invalid()); } tabs.entry(int(payload, 0)?).or_default().selected = index; }
             8 => { exact(payload, 8)?; selected_windows.insert(int(payload, 0)?, int(payload, 4)?); }
             9 => { exact(payload, 8)?; max_id = max_id.max(int(payload, 0)?); }
+            14 => {
+                exact(payload, 24)?;
+                let window = int(payload, 0)?;
+                if window <= 0 { return Err(invalid()); }
+                let bounds = WindowBounds::new(int(payload, 4)?, int(payload, 8)?, int(payload, 12)?, int(payload, 16)?, int(payload, 20)?)?;
+                max_id = max_id.max(window);
+                window_bounds.insert(window, bounds);
+            }
+            20 => { exact(payload, 4)?; let window = int(payload, 0)?; if window < 0 { return Err(invalid()); } active_window = Some(window); }
             16 => { exact(payload, 16)?; tabs.remove(&int(payload, 0)?); }
-            17 => { exact(payload, 16)?; let window = int(payload, 0)?; tabs.retain(|_, tab| tab.window != Some(window)); }
+            17 => {
+                exact(payload, 16)?;
+                let window = int(payload, 0)?;
+                tabs.retain(|_, tab| tab.window != Some(window));
+                selected_windows.remove(&window);
+                window_bounds.remove(&window);
+                if active_window == Some(window) { active_window = None; }
+            }
             19 => {
                 let body = pickle(payload)?;
                 let tab = int(body, 0)?;
@@ -142,15 +204,10 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
     }
     if !marked { return Err(invalid()); }
     let mut restored = Vec::new();
-    let mut windows = std::collections::BTreeSet::new();
     let mut namespaces = std::collections::BTreeSet::new();
     for (id, tab) in tabs {
         let Some(window) = tab.window else { continue };
         if tab.navigations.is_empty() { continue; }
-        windows.insert(window);
-        if windows.len() > 1 {
-            return Err(io::Error::new(ErrorKind::Unsupported, "multiple windows are unsupported"));
-        }
         if tab.navigations.len() > MAX_SESSION_HISTORY_ENTRIES {
             return Err(io::Error::new(ErrorKind::Unsupported, "session history exceeds Chromium's supported limit"));
         }
@@ -159,21 +216,35 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
         let (&selected, url) = tab.navigations.range(tab.selected..).next().or_else(|| tab.navigations.last_key_value()).ok_or_else(invalid)?;
         let last_index = *tab.navigations.last_key_value().ok_or_else(invalid)?.0;
         restored.push(ReplayedTab { id, window, order: tab.order, last: last_index,
-            retained_indices: tab.navigations.range(..=selected).map(|(index, _)| *index).collect(), tab: RestoredTab { url: url.clone(), namespace } });
+            retained_indices: tab.navigations.range(..=selected).map(|(index, _)| *index).collect(), tab: RestoredTab { window_id: window, url: url.clone(), namespace } });
     }
-    restored.sort_by_key(|entry| entry.order);
-    for (index, tab) in restored.iter().enumerate() {
-        if tab.order != i32::try_from(index).map_err(|_| invalid())? {
+    restored.sort_by_key(|entry| (entry.window, entry.order));
+    let mut window_indices = BTreeMap::<i32, usize>::new();
+    for tab in &restored {
+        let index = window_indices.entry(tab.window).or_default();
+        if tab.order != i32::try_from(*index).map_err(|_| invalid())? {
             return Err(io::Error::new(ErrorKind::Unsupported, "noncontiguous session tab order is unsupported"));
         }
+        *index += 1;
     }
-    let selected = if let Some(first) = restored.first() {
-        let index = selected_windows.get(&first.window).copied().unwrap_or(0);
-        let index = usize::try_from(index).map_err(|_| invalid())?;
-        if index >= restored.len() { return Err(io::Error::new(ErrorKind::Unsupported, "selected session tab is out of range")); }
-        Some(index)
-    } else { None };
-    Ok((restored, max_id, selected))
+    let mut selections = BTreeMap::new();
+    for (ordinal, (window, count)) in window_indices.into_iter().enumerate() {
+        let selected = selected_windows.get(&window).copied().unwrap_or(0);
+        let selected = usize::try_from(selected).map_err(|_| invalid())?;
+        if selected >= count { return Err(io::Error::new(ErrorKind::Unsupported, "selected session tab is out of range")); }
+        selections.insert(window, selected);
+        window_bounds.entry(window).or_insert_with(|| WindowBounds::default_for_ordinal(ordinal));
+    }
+    window_bounds.retain(|window, _| selections.contains_key(window));
+    if selected_windows.keys().any(|window| !selections.contains_key(window)) {
+        return Err(io::Error::new(ErrorKind::Unsupported, "selected session window is empty"));
+    }
+    let active = active_window.filter(|window| selections.contains_key(window)).or_else(|| restored.first().map(|entry| entry.window));
+    let selected = active.and_then(|window| {
+        let first = restored.iter().position(|entry| entry.window == window)?;
+        Some(first + selections.get(&window)?)
+    });
+    Ok((restored, max_id, selected, active, selections, window_bounds))
 }
 
 /// Opens the latest Chromium session file in a profile.
@@ -224,6 +295,10 @@ pub struct SessionLease {
     expected: Option<(PathBuf, Vec<u8>)>,
     tabs: Vec<RestoredTab>,
     selected: Option<usize>,
+    active_window: Option<i32>,
+    selected_windows: BTreeMap<i32, usize>,
+    window_bounds: BTreeMap<i32, WindowBounds>,
+    max_id: i32,
     _lock: std::fs::File,
 }
 
@@ -240,11 +315,11 @@ impl SessionLease {
             .open(default.join(".manganese-session-lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
         if snapshot(profile)? != expected { return Err(io::Error::new(ErrorKind::AlreadyExists, "session changed while acquiring restore lease")); }
-        let (tabs, selected) = match &expected {
-            Some((_, bytes)) => { let (tabs, _, selected) = replay(bytes)?; (tabs.into_iter().map(|entry| entry.tab).collect(), selected) }
-            None => (Vec::new(), None),
+        let (tabs, max_id, selected, active_window, selected_windows, window_bounds) = match &expected {
+            Some((_, bytes)) => { let (tabs, max_id, selected, active, selections, bounds) = replay(bytes)?; (tabs.into_iter().map(|entry| entry.tab).collect(), max_id, selected, active, selections, bounds) }
+            None => (Vec::new(), 1, None, None, BTreeMap::new(), BTreeMap::new()),
         };
-        Ok(Self { profile: profile.to_owned(), expected, tabs, selected, _lock: lock })
+        Ok(Self { profile: profile.to_owned(), expected, tabs, selected, active_window, selected_windows, window_bounds, max_id, _lock: lock })
     }
 
     /// The tabs selected from the session present when this lease was acquired.
@@ -252,6 +327,18 @@ impl SessionLease {
 
     /// Index of the selected tab in [`Self::tabs`], or `None` for an empty session.
     pub fn selected_index(&self) -> Option<usize> { self.selected }
+
+    /// The active Chromium window identifier from the restored session.
+    pub fn active_window(&self) -> Option<i32> { self.active_window }
+
+    /// Selected tab index for each restored Chromium window.
+    pub fn selected_windows(&self) -> &BTreeMap<i32, usize> { &self.selected_windows }
+
+    /// Greatest identifier found in the source session log.
+    pub fn max_id(&self) -> i32 { self.max_id }
+
+    /// Persisted geometry for each restored window.
+    pub fn window_bounds(&self) -> &BTreeMap<i32, WindowBounds> { &self.window_bounds }
 
     /// Saves tabs only if the selected session is still unchanged.
     ///
@@ -267,7 +354,8 @@ impl SessionLease {
     /// # Errors
     /// Rejects a changed session or an unavailable profile.
     pub fn save_updates(&self, tabs: &[SessionUpdate]) -> io::Result<()> {
-        let selected = self.selected.and_then(|index| self.tabs.get(index)).and_then(|old| tabs.iter().position(|item| item.tab.namespace == old.namespace))
+        let old = self.selected.and_then(|index| self.tabs.get(index));
+        let selected = old.and_then(|tab| tabs.iter().position(|item| item.tab.namespace == tab.namespace))
             .or_else(|| (!tabs.is_empty()).then_some(0));
         self.save_updates_with_selection(tabs, selected)
     }
@@ -278,10 +366,58 @@ impl SessionLease {
     /// Rejects invalid selection, a changed session, or an unavailable profile.
     pub fn save_updates_with_selection(&self, tabs: &[SessionUpdate], selected: Option<usize>) -> io::Result<()> {
         if selected.is_some_and(|index| index >= tabs.len()) || selected.is_none() != tabs.is_empty() { return Err(invalid()); }
+        let mut counts = BTreeMap::<i32, usize>::new();
+        let mut previously_selected = std::collections::BTreeSet::new();
+        for tab in &self.tabs {
+            let index = counts.entry(tab.window_id).or_default();
+            if self.selected_windows.get(&tab.window_id) == Some(index) { previously_selected.insert(&tab.namespace); }
+            *index += 1;
+        }
+        counts.clear();
+        let active = selected.map(|index| tabs[index].tab.window_id);
+        let mut selected_windows = BTreeMap::new();
+        for (index, item) in tabs.iter().enumerate() {
+            let window = item.tab.window_id;
+            let local_index = counts.entry(window).or_default();
+            let selection = selected_windows.entry(window).or_insert(0);
+            if Some(index) == selected || (Some(window) != active && previously_selected.contains(&item.tab.namespace)) {
+                *selection = *local_index;
+            }
+            *local_index += 1;
+        }
+        self.save_updates_with_window_state(tabs, &selected_windows, active)
+    }
+
+    /// Saves tabs while preserving per-window tab selection and the active window.
+    ///
+    /// # Errors
+    /// Rejects invalid selection, a changed session, or an unavailable profile.
+    pub fn save_updates_with_window_state(&self, tabs: &[SessionUpdate], selected: &BTreeMap<i32, usize>, active: Option<i32>) -> io::Result<()> {
+        let windows: Vec<_> = tabs.iter().map(|item| item.tab.window_id).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let mut bounds: BTreeMap<_, _> = windows.iter().filter_map(|window| self.window_bounds.get(window).map(|bounds| (*window, *bounds))).collect();
+        for (ordinal, window) in windows.into_iter().enumerate() {
+            bounds.entry(window).or_insert_with(|| WindowBounds::default_for_ordinal(ordinal));
+        }
+        self.save_updates_with_session_state(tabs, selected, active, &bounds)
+    }
+
+    /// Saves tabs, per-window selection, active window, and persisted geometry.
+    ///
+    /// # Errors
+    /// Rejects invalid window state, a changed session, or unavailable profile storage.
+    pub fn save_updates_with_session_state(&self, tabs: &[SessionUpdate], selected: &BTreeMap<i32, usize>, active: Option<i32>, bounds: &BTreeMap<i32, WindowBounds>) -> io::Result<()> {
+        let mut counts = BTreeMap::<i32, usize>::new();
+        for item in tabs { *counts.entry(item.tab.window_id).or_default() += 1; }
+        if selected.len() != counts.len() || selected.iter().any(|(window, index)| counts.get(window).is_none_or(|count| index >= count))
+            || active.is_none() != tabs.is_empty() || active.is_some_and(|window| !counts.contains_key(&window))
+            || bounds.keys().any(|window| !counts.contains_key(window)) || counts.keys().any(|window| !bounds.contains_key(window))
+            || bounds.values().any(|bounds| bounds.width <= 0 || bounds.height <= 0 || !(0..=5).contains(&bounds.show_state)) {
+            return Err(invalid());
+        }
         if snapshot(&self.profile)? != self.expected {
             return Err(io::Error::new(ErrorKind::AlreadyExists, "session changed while the browser was running"));
         }
-        write_snapshot(&self.profile, &self.expected, tabs, selected)
+        write_snapshot(&self.profile, &self.expected, tabs, selected, active, bounds)
     }
 }
 
@@ -312,23 +448,79 @@ mod tests {
     #[test]
     fn selected_tab_is_preserved_and_changes_without_reordering() {
         let tabs = vec![
-            RestoredTab { url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() },
-            RestoredTab { url: "http://second.test/".into(), namespace: "00000000_0000_0000_0000_000000000002".into() },
+            RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() },
+            RestoredTab { window_id: 1, url: "http://second.test/".into(), namespace: "00000000_0000_0000_0000_000000000002".into() },
         ];
         let mut log = encode(&tabs).unwrap();
         record(&mut log, 8, &pair(1, 0));
-        let (restored, _, selected) = replay(&log).unwrap();
+        let (restored, _, selected, _, _, _) = replay(&log).unwrap();
         assert_eq!(selected, Some(0));
         assert_eq!(restored.iter().map(|entry| &entry.tab).collect::<Vec<_>>(), tabs.iter().collect::<Vec<_>>());
         let updates: Vec<_> = tabs.iter().cloned().map(|tab| SessionUpdate { tab, navigations: Vec::new() }).collect();
         let log = update_log(log, &updates, Some(1)).unwrap();
-        let (restored, _, selected) = replay(&log).unwrap();
+        let (restored, _, selected, _, _, _) = replay(&log).unwrap();
         assert_eq!(selected, Some(1));
         assert_eq!(restored.iter().map(|entry| &entry.tab).collect::<Vec<_>>(), tabs.iter().collect::<Vec<_>>());
         let log = update_log(log, &[updates[1].clone()], Some(0)).unwrap();
-        let (restored, _, selected) = replay(&log).unwrap();
+        let (restored, _, selected, _, _, _) = replay(&log).unwrap();
         assert_eq!(selected, Some(0));
         assert_eq!(restored[0].tab, tabs[1]);
+    }
+
+    #[test]
+    fn window_membership_local_selection_and_active_window_survive_reopen() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mk = |window_id, url: &str, suffix: &str| SessionUpdate {
+            tab: RestoredTab { window_id, url: url.into(), namespace: format!("00000000_0000_4000_8000_{suffix}") },
+            navigations: Vec::new(),
+        };
+        let tabs = vec![mk(1, "http://a.test/", "000000000001"), mk(1, "http://b.test/", "000000000002"),
+            mk(7, "http://c.test/", "000000000003"), mk(7, "http://d.test/", "000000000004")];
+        let lease = SessionLease::open(&root).unwrap();
+        let bounds = BTreeMap::from([
+            (1, WindowBounds::new(10, 10, 780, 580, 1).unwrap()),
+            (7, WindowBounds::new(20, 20, 900, 700, 3).unwrap()),
+        ]);
+        lease.save_updates_with_session_state(&tabs, &BTreeMap::from([(1, 0), (7, 1)]), Some(7), &bounds).unwrap();
+        assert_marker_is_terminal(&snapshot(&root).unwrap().unwrap().1);
+        drop(lease);
+        let restored = SessionLease::open(&root).unwrap();
+        assert_eq!(restored.tabs().iter().map(|tab| tab.window_id).collect::<Vec<_>>(), [1, 1, 7, 7]);
+        assert_eq!(restored.selected_index(), Some(3));
+        assert_eq!(restored.selected_windows(), &BTreeMap::from([(1, 0), (7, 1)]));
+        assert_eq!(restored.active_window(), Some(7));
+        assert_eq!(restored.window_bounds(), &bounds);
+        let mut next = vec![mk(1, "http://b.test/", "000000000002"), mk(7, "http://c.test/", "000000000003")];
+        let mut d = mk(7, "http://d2.test/", "000000000004");
+        d.navigations = vec!["http://d.test/".into(), "http://d2.test/".into()];
+        next.push(d);
+        next.push(mk(7, "http://e.test/", "000000000005"));
+        restored.save_updates_with_window_state(&next, &BTreeMap::from([(1, 0), (7, 2)]), Some(7)).unwrap();
+        assert_marker_is_terminal(&snapshot(&root).unwrap().unwrap().1);
+        drop(restored);
+        let restored = SessionLease::open(&root).unwrap();
+        assert_eq!(restored.tabs().iter().map(|tab| tab.window_id).collect::<Vec<_>>(), [1, 7, 7, 7]);
+        assert_eq!(restored.tabs().iter().map(|tab| tab.url.as_str()).collect::<Vec<_>>(), ["http://b.test/", "http://c.test/", "http://d2.test/", "http://e.test/"]);
+        assert_eq!(restored.selected_windows(), &BTreeMap::from([(1, 0), (7, 2)]));
+        assert_eq!(restored.active_window(), Some(7));
+        assert_eq!(restored.window_bounds(), &bounds);
+        restored.save_updates_with_window_state(&next[..1], &BTreeMap::from([(1, 0)]), Some(1)).unwrap();
+        assert_marker_is_terminal(&snapshot(&root).unwrap().unwrap().1);
+        drop(restored);
+        let reopened = SessionLease::open(&root).unwrap();
+        assert_eq!(reopened.tabs(), &[next[0].tab.clone()]);
+        assert_eq!(reopened.active_window(), Some(1));
+        assert_eq!(reopened.selected_windows(), &BTreeMap::from([(1, 0)]));
+        assert_eq!(reopened.window_bounds().keys().copied().collect::<Vec<_>>(), [1]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn assert_marker_is_terminal(bytes: &[u8]) {
+        assert!(bytes.ends_with(&[1, 0, 255]));
+        assert_eq!(bytes.windows(3).filter(|window| *window == [1, 0, 255]).count(), 1);
     }
 
     #[test]
@@ -359,11 +551,11 @@ mod tests {
 
     #[test]
     fn unsupported_tab_selection_and_order_are_rejected() {
-        let tab = RestoredTab { url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() };
+        let tab = RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() };
         let mut log = encode(&[tab]).unwrap();
         record(&mut log, 8, &pair(1, 1));
         assert_eq!(decode(&log).unwrap_err().kind(), ErrorKind::Unsupported);
-        let mut log = encode(&[RestoredTab { url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() }]).unwrap();
+        let mut log = encode(&[RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() }]).unwrap();
         record(&mut log, 2, &pair(2, 1));
         assert_eq!(decode(&log).unwrap_err().kind(), ErrorKind::Unsupported);
         let mut log = encode(&[]).unwrap();
@@ -377,7 +569,7 @@ mod tests {
             .join(format!("session-selected-invalid-{}", std::process::id()));
         let directory = root.join("Default/Sessions");
         std::fs::create_dir_all(&directory).unwrap();
-        let tab = RestoredTab { url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() };
+        let tab = RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "00000000_0000_0000_0000_000000000001".into() };
         let mut bytes = encode(&[tab]).unwrap();
         record(&mut bytes, 8, &pair(1, 1));
         let path = directory.join("Session_1");
@@ -465,11 +657,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
             .join(format!("session-lease-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let tab = RestoredTab { url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let tab = RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         write(&root, &[tab.clone()]).unwrap();
         let lease = SessionLease::open(&root).unwrap();
         assert_eq!(SessionLease::open(&root).err().unwrap().kind(), ErrorKind::WouldBlock);
-        let other = RestoredTab { url: "http://newer.test/".into(), namespace: "22222222_2222_4222_8222_222222222222".into() };
+        let other = RestoredTab { window_id: 1, url: "http://newer.test/".into(), namespace: "22222222_2222_4222_8222_222222222222".into() };
         let (path, original) = read_log(&root).unwrap().unwrap();
         std::fs::write(&path, encode(&[other.clone()]).unwrap()).unwrap();
         assert_eq!(lease.save(&[tab.clone()]).unwrap_err().kind(), ErrorKind::AlreadyExists);
@@ -485,12 +677,12 @@ mod tests {
     }
     #[test]
     fn restores_an_empty_session_and_appends_navigations() {
-        let tab = RestoredTab { url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let tab = RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         let empty = encode(&[]).unwrap();
         let created = update_log(empty.clone(), &[SessionUpdate { tab: tab.clone(), navigations: vec![tab.url.clone()] }], Some(0)).unwrap();
         assert!(created.starts_with(&empty));
         assert_eq!(decode(&created).unwrap(), vec![tab.clone()]);
-        let next = RestoredTab { url: "http://second.test/".into(), ..tab.clone() };
+        let next = RestoredTab { window_id: 1, url: "http://second.test/".into(), ..tab.clone() };
         let updated = update_log(created.clone(), &[SessionUpdate { tab: next.clone(), navigations: vec![tab.url, next.url.clone()] }], Some(0)).unwrap();
         assert!(updated.starts_with(&created));
         assert_eq!(decode(&updated).unwrap(), vec![next]);
@@ -498,9 +690,9 @@ mod tests {
     }
     #[test]
     fn saves_the_last_fifty_browser_initiated_navigations() {
-        let first = RestoredTab { url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let first = RestoredTab { window_id: 1, url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         let sequence: Vec<_> = (0..140).map(|i| format!("http://example.test/{i}")).collect();
-        let last = RestoredTab { url: sequence.last().unwrap().clone(), ..first.clone() };
+        let last = RestoredTab { window_id: 1, url: sequence.last().unwrap().clone(), ..first.clone() };
         for prior in [0, 49] {
             let mut log = if prior == 0 { encode(&[]).unwrap() } else { encode(&[first.clone()]).unwrap() };
             for i in 1..prior { append_navigation(&mut log, 2, i as i32, &sequence[i]).unwrap(); }
@@ -516,13 +708,13 @@ mod tests {
     }
     #[test]
     fn partially_evicts_sparse_history_without_losing_retained_entries() {
-        let first = RestoredTab { url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let first = RestoredTab { window_id: 1, url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         let mut log = encode(&[first.clone()]).unwrap();
         for index in 1..50 {
             append_navigation(&mut log, 2, index * 2, &format!("http://example.test/{index}")).unwrap();
         }
         let urls: Vec<_> = (50..53).map(|index| format!("http://example.test/{index}")).collect();
-        let tab = RestoredTab { url: urls.last().unwrap().clone(), ..first };
+        let tab = RestoredTab { window_id: 1, url: urls.last().unwrap().clone(), ..first };
         let saved = update_log(log, &[SessionUpdate { tab, navigations: urls }], Some(0)).unwrap();
         let entries = replay(&saved).unwrap().0;
         assert_eq!(entries[0].retained_indices.len(), 50);
@@ -534,7 +726,7 @@ mod tests {
     }
     #[test]
     fn rejects_negative_navigation_indices() {
-        let tab = RestoredTab { url: "http://example.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let tab = RestoredTab { window_id: 1, url: "http://example.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         for kind in [5, 7] {
             let mut log = encode(&[tab.clone()]).unwrap();
             append_record(&mut log, kind, &pair(2, -1)).unwrap();
@@ -546,11 +738,11 @@ mod tests {
     }
     #[test]
     fn navigation_from_an_earlier_history_entry_replaces_forward_history() {
-        let original = RestoredTab { url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let original = RestoredTab { window_id: 1, url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         let mut log = encode(&[original.clone()]).unwrap();
         append_navigation(&mut log, 2, 1, "http://second.test/").unwrap();
         append_record(&mut log, 7, &pair(2, 0)).unwrap();
-        let next = RestoredTab { url: "http://third.test/".into(), ..original.clone() };
+        let next = RestoredTab { window_id: 1, url: "http://third.test/".into(), ..original.clone() };
         let branched = update_log(log, &[SessionUpdate { tab: next.clone(), navigations: vec![original.url.clone(), next.url.clone()] }], Some(0)).unwrap();
         assert_eq!(decode(&branched).unwrap(), vec![next]);
         let mut back = branched;
@@ -561,19 +753,19 @@ mod tests {
 
     #[test]
     fn pruning_renumbers_sparse_navigation_indices_and_preserves_selection() {
-        let tab = RestoredTab { url: "http://example.test/a".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let tab = RestoredTab { window_id: 1, url: "http://example.test/a".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         let mut log = encode(&[tab]).unwrap();
         for index in [3, 4, 7] { append_navigation(&mut log, 2, index, &format!("http://example.test/{index}")).unwrap(); }
         let mut middle = pair(2, 2);
         append_int(&mut middle, 3);
         append_record(&mut log, 24, &middle).unwrap();
-        let (restored, _, _) = replay(&log).unwrap();
+        let (restored, _, _, _, _, _) = replay(&log).unwrap();
         assert_eq!((*restored[0].retained_indices.last().unwrap(), restored[0].last), (4, 4));
         assert_eq!(restored[0].tab.url, "http://example.test/7");
         append_record(&mut log, 11, &pair(2, 1)).unwrap();
         append_navigation(&mut log, 2, 4, "http://example.test/new").unwrap();
         append_record(&mut log, 5, &pair(2, 4)).unwrap();
-        let (restored, _, _) = replay(&log).unwrap();
+        let (restored, _, _, _, _, _) = replay(&log).unwrap();
         assert_eq!((*restored[0].retained_indices.last().unwrap(), restored[0].last), (3, 3));
         assert_eq!(restored[0].tab.url, "http://example.test/7");
         for (index, count) in [(-1, 1), (0, 0), (i32::MAX, 1)] {
@@ -597,7 +789,7 @@ mod tests {
         closed[..4].copy_from_slice(&2_i32.to_le_bytes());
         record(&mut log, 16, &closed);
         record(&mut log, 255, &[]);
-        let expected = vec![RestoredTab { url: "http://two.test/".into(), namespace: namespace.into() }];
+        let expected = vec![RestoredTab { window_id: 8, url: "http://two.test/".into(), namespace: namespace.into() }];
         assert_eq!(decode(&log).unwrap(), expected);
         assert_eq!(decode(&encode(&expected).unwrap()).unwrap(), expected);
         log.pop();
@@ -611,6 +803,11 @@ fn append_record(log: &mut Vec<u8>, id: u8, payload: &[u8]) -> io::Result<()> {
     log.push(id);
     log.extend_from_slice(payload);
     Ok(())
+}
+fn append_window_bounds(log: &mut Vec<u8>, window: i32, bounds: &WindowBounds) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(24);
+    for value in [window, bounds.left, bounds.top, bounds.width, bounds.height, bounds.show_state] { append_int(&mut payload, value); }
+    append_record(log, 14, &payload)
 }
 fn append_int(bytes: &mut Vec<u8>, value: i32) { bytes.extend_from_slice(&value.to_le_bytes()); }
 fn append_string(bytes: &mut Vec<u8>, value: &str) -> io::Result<()> {
@@ -634,12 +831,23 @@ pub fn encode(tabs: &[RestoredTab]) -> io::Result<Vec<u8>> {
     let mut log = b"SNSS\x03\0\0\0".to_vec();
     append_record(&mut log, 9, &[1, 0, 0, 0, 0, 0, 0, 0])?;
     let mut namespaces = std::collections::BTreeSet::new();
-    for (index, tab) in tabs.iter().enumerate() {
+    let mut orders = BTreeMap::<i32, i32>::new();
+    let mut next_id = tabs.iter().map(|tab| tab.window_id).max().unwrap_or(1).max(1);
+    for tab in tabs {
         if !namespaces.insert(&tab.namespace) { return Err(invalid()); }
-        let id = i32::try_from(index + 2).map_err(|_| invalid())?;
-        let order = i32::try_from(index).map_err(|_| invalid())?;
-        append_tab(&mut log, 1, id, order, tab)?;
+        next_id = next_id.checked_add(1).ok_or_else(invalid)?;
+        let id = next_id;
+        if tab.window_id <= 0 { return Err(invalid()); }
+        let order = orders.entry(tab.window_id).or_default();
+        append_tab(&mut log, tab.window_id, id, *order, tab)?;
+        *order += 1;
     }
+    for (ordinal, (window, _)) in orders.into_iter().enumerate() {
+        if window != 1 { append_record(&mut log, 9, &[window.to_le_bytes(), 0_i32.to_le_bytes()].concat())?; }
+        append_record(&mut log, 8, &[window.to_le_bytes(), 0_i32.to_le_bytes()].concat())?;
+        append_window_bounds(&mut log, window, &WindowBounds::default_for_ordinal(ordinal))?;
+    }
+    if let Some(window) = tabs.first().map(|tab| tab.window_id) { append_record(&mut log, 20, &window.to_le_bytes())?; }
     append_record(&mut log, 255, &[])?;
     Ok(log)
 }
@@ -658,10 +866,6 @@ fn append_tab(log: &mut Vec<u8>, window: i32, id: i32, order: i32, tab: &Restore
     append_int(&mut association, id);
     append_string(&mut association, &tab.namespace)?;
     pickle_command(log, 19, association)?;
-    pair.clear();
-    append_int(&mut pair, id);
-    append_int(&mut pair, 0);
-    append_record(log, 7, &pair)?;
     let mut navigation = Vec::new();
     append_int(&mut navigation, id);
     append_int(&mut navigation, 0);
@@ -669,7 +873,11 @@ fn append_tab(log: &mut Vec<u8>, window: i32, id: i32, order: i32, tab: &Restore
     append_string(&mut navigation, "")?;
     append_string(&mut navigation, "")?;
     append_int(&mut navigation, 0);
-    pickle_command(log, 6, navigation)
+    pickle_command(log, 6, navigation)?;
+    pair.clear();
+    append_int(&mut pair, id);
+    append_int(&mut pair, 0);
+    append_record(log, 7, &pair)
 }
 
 fn append_navigation(log: &mut Vec<u8>, id: i32, index: i32, url: &str) -> io::Result<()> {
@@ -719,24 +927,38 @@ fn append_history(log: &mut Vec<u8>, id: i32, retained: &[i32], last: i32,
     Ok(())
 }
 
-fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_index: Option<usize>) -> io::Result<Vec<u8>> {
-    let (previous, mut next_id, _) = replay(&log)?;
+#[cfg(test)]
+fn update_log(log: Vec<u8>, tabs: &[SessionUpdate], selected_index: Option<usize>) -> io::Result<Vec<u8>> {
+    let window = tabs.first().map_or(1, |item| item.tab.window_id);
+    let selected = selected_index.map(|index| BTreeMap::from([(window, index)] )).unwrap_or_default();
+    let active = selected_index.map(|_| window);
+    let bounds: BTreeMap<_, _> = tabs.iter().map(|item| item.tab.window_id).collect::<std::collections::BTreeSet<_>>().into_iter()
+        .enumerate().map(|(ordinal, window)| (window, WindowBounds::default_for_ordinal(ordinal))).collect();
+    update_log_state(log, tabs, &selected, active, &bounds)
+}
+
+fn update_log_state(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_windows: &BTreeMap<i32, usize>, active_window: Option<i32>,
+                    window_bounds: &BTreeMap<i32, WindowBounds>) -> io::Result<Vec<u8>> {
+    let (previous, mut next_id, _, _, _, _) = replay(&log)?;
     if previous.is_empty() && tabs.is_empty() { return Ok(log); }
-    let window = match previous.first() {
-        Some(entry) => entry.window,
-        None => {
-            next_id = next_id.checked_add(1).ok_or_else(invalid)?;
-            let mut payload = Vec::new();
-            append_int(&mut payload, next_id);
-            append_int(&mut payload, 0);
-            append_record(&mut log, 9, &payload)?;
-            next_id
-        }
-    };
+    remove_markers(&mut log)?;
     let mut seen = std::collections::BTreeSet::new();
     for update in tabs {
-        if !valid_namespace(&update.tab.namespace) || !seen.insert(&update.tab.namespace) { return Err(invalid()); }
+        if !valid_namespace(&update.tab.namespace) || update.tab.window_id <= 0 || !seen.insert(&update.tab.namespace) { return Err(invalid()); }
     }
+    let mut window_counts = BTreeMap::<i32, usize>::new();
+    for item in tabs { *window_counts.entry(item.tab.window_id).or_default() += 1; }
+    if selected_windows.len() != window_counts.len() || selected_windows.iter().any(|(window, index)| window_counts.get(window).is_none_or(|count| index >= count))
+        || active_window.is_none() != tabs.is_empty() || active_window.is_some_and(|window| !window_counts.contains_key(&window)) { return Err(invalid()); }
+    if window_bounds.len() != window_counts.len() || window_bounds.keys().any(|window| !window_counts.contains_key(window)) { return Err(invalid()); }
+    let old_windows: std::collections::BTreeSet<_> = previous.iter().map(|entry| entry.window).collect();
+    for window in window_counts.keys().filter(|window| !old_windows.contains(window)) {
+        let mut payload = Vec::new();
+        append_int(&mut payload, *window);
+        append_int(&mut payload, 0);
+        append_record(&mut log, 9, &payload)?;
+    }
+    next_id = next_id.max(window_counts.keys().copied().max().unwrap_or(0));
     for entry in &previous {
         match tabs.iter().find(|update| update.tab.namespace == entry.tab.namespace) {
             Some(update) => {
@@ -756,27 +978,63 @@ fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_index: Option<u
         if previous.iter().any(|entry| entry.tab.namespace == update.tab.namespace) { continue; }
         next_id = next_id.checked_add(1).ok_or_else(invalid)?;
         let initial = update.navigations.first().unwrap_or(&update.tab.url);
-        let first = RestoredTab { url: initial.clone(), namespace: update.tab.namespace.clone() };
-        append_tab(&mut log, window, next_id, i32::try_from(order).map_err(|_| invalid())?, &first)?;
+        let first = RestoredTab { window_id: update.tab.window_id, url: initial.clone(), namespace: update.tab.namespace.clone() };
+        let order = tabs[..order].iter().filter(|item| item.tab.window_id == update.tab.window_id).count();
+        append_tab(&mut log, update.tab.window_id, next_id, i32::try_from(order).map_err(|_| invalid())?, &first)?;
         append_history(&mut log, next_id, &[0], 0, initial,
             update.navigations.get(1..).unwrap_or_default(), &update.tab.url)?;
     }
-    for (order, update) in tabs.iter().enumerate() {
+    let mut orders = BTreeMap::<i32, i32>::new();
+    for update in tabs {
+        let order = orders.entry(update.tab.window_id).or_default();
         if let Some(entry) = previous.iter().find(|entry| entry.tab.namespace == update.tab.namespace) {
+            if entry.window != update.tab.window_id {
+                append_record(&mut log, 0, &[update.tab.window_id.to_le_bytes(), entry.id.to_le_bytes()].concat())?;
+            }
             let mut position = Vec::new();
             append_int(&mut position, entry.id);
-            append_int(&mut position, i32::try_from(order).map_err(|_| invalid())?);
+            append_int(&mut position, *order);
             append_record(&mut log, 2, &position)?;
         }
+        *order += 1;
     }
-    if let Some(index) = selected_index {
+    for window in old_windows.iter().filter(|window| !window_counts.contains_key(window)) {
+        let mut closed = [0; 16];
+        closed[..4].copy_from_slice(&window.to_le_bytes());
+        append_record(&mut log, 17, &closed)?;
+    }
+    for (window, index) in selected_windows {
         let mut selected = Vec::new();
-        append_int(&mut selected, window);
-        append_int(&mut selected, i32::try_from(index).map_err(|_| invalid())?);
+        append_int(&mut selected, *window);
+        append_int(&mut selected, i32::try_from(*index).map_err(|_| invalid())?);
         append_record(&mut log, 8, &selected)?;
-        if previous.is_empty() { append_record(&mut log, 20, &window.to_le_bytes())?; }
     }
+    for (window, bounds) in window_bounds { append_window_bounds(&mut log, *window, bounds)?; }
+    if let Some(window) = active_window { append_record(&mut log, 20, &window.to_le_bytes())?; }
+    append_record(&mut log, 255, &[])?;
     Ok(log)
+}
+
+fn remove_markers(log: &mut Vec<u8>) -> io::Result<()> {
+    if log.get(..8) != Some(b"SNSS\x03\0\0\0") { return Err(invalid()); }
+    let mut output = log[..8].to_vec();
+    let mut cursor = 8;
+    let mut found = false;
+    while cursor < log.len() {
+        let size = u16::from_le_bytes(log.get(cursor..cursor + 2).ok_or_else(invalid)?.try_into().map_err(|_| invalid())?) as usize;
+        let end = cursor.checked_add(2).and_then(|offset| offset.checked_add(size)).ok_or_else(invalid)?;
+        let record = log.get(cursor + 2..end).ok_or_else(invalid)?;
+        if record.first() == Some(&255) {
+            if record.len() != 1 { return Err(invalid()); }
+            found = true;
+        } else {
+            output.extend_from_slice(&log[cursor..end]);
+        }
+        cursor = end;
+    }
+    if !found { return Err(invalid()); }
+    *log = output;
+    Ok(())
 }
 
 /// Writes a clean tab session to the Chromium profile.
@@ -787,12 +1045,13 @@ pub fn write(profile: &Path, tabs: &[RestoredTab]) -> io::Result<()> {
     SessionLease::open(profile)?.save(tabs)
 }
 
-fn write_snapshot(profile: &Path, expected: &Option<(PathBuf, Vec<u8>)>, tabs: &[SessionUpdate], selected: Option<usize>) -> io::Result<()> {
+fn write_snapshot(profile: &Path, expected: &Option<(PathBuf, Vec<u8>)>, tabs: &[SessionUpdate], selected: &BTreeMap<i32, usize>, active: Option<i32>,
+                  bounds: &BTreeMap<i32, WindowBounds>) -> io::Result<()> {
     let log = match expected {
-        Some((_, bytes)) => update_log(bytes.clone(), tabs, selected)?,
+        Some((_, bytes)) => update_log_state(bytes.clone(), tabs, selected, active, bounds)?,
         None => {
             let empty = encode(&[])?;
-            update_log(empty, tabs, selected)?
+            update_log_state(empty, tabs, selected, active, bounds)?
         }
     };
     let directory = profile.join("Default/Sessions");

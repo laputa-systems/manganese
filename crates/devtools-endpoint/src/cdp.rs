@@ -452,6 +452,13 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
             let id = string_field(values, 0).unwrap_or_default();
             if registry.activate(id) { Ok("{}".to_owned()) } else { Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())) }
         }),
+        "Browser.getWindowForTarget" => with_params(call_id, params, &[Field { name: "targetId", kind: FieldKind::String, optional: true }], |values| {
+            let id = string_field(values, 0).or(current_target).ok_or_else(|| (-32000, "No web contents in the target".to_owned()))?;
+            let Some(target) = registry.get(id) else { return Err((-32000, "No target with given id".to_owned())); };
+            let bounds = registry.window_bounds(target.window_id()).unwrap_or_else(|| profile_sessions::WindowBounds::default_for_ordinal(0));
+            let state = match bounds.show_state() { 2 => "minimized", 3 => "maximized", 4 => "normal", 5 => "fullscreen", _ => "normal" };
+            Ok(format!("{{\"windowId\":{},\"bounds\":{{\"left\":{},\"top\":{},\"width\":{},\"height\":{},\"windowState\":\"{}\"}}}}", target.window_id(), bounds.left(), bounds.top(), bounds.width(), bounds.height(), state))
+        }),
         "Target.closeTarget" => with_params(call_id, params, &target_id_field(), |values| {
             let id = string_field(values, 0).unwrap_or_default();
             if registry.close(id) { Ok("{\"success\":true}".to_owned()) } else { Err((INVALID_PARAMS, TARGET_NOT_FOUND.to_owned())) }
@@ -470,9 +477,14 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
                 }
             }
         }),
-        "Target.createTarget" => with_params(call_id, params, &[Field { name: "url", kind: FieldKind::String, optional: false }], |values| {
+        "Target.createTarget" => with_params(call_id, params, &[
+            Field { name: "url", kind: FieldKind::String, optional: false },
+            Field { name: "newWindow", kind: FieldKind::Bool, optional: true },
+        ], |values| {
             let url = Url::parse(string_field(values, 0).unwrap_or_default()).map_or_else(|_| "about:blank".to_owned(), String::from);
-            let target = registry.create(&url);
+            let target = if values[1] == Some(FieldValue::Bool(true)) {
+                registry.create_window(&url).ok_or_else(|| (INVALID_PARAMS, "Window identifier space exhausted".to_owned()))?
+            } else { registry.create(&url) };
             let mut out = String::from("{\"targetId\":");
             protocol_string(&target.id, &mut out);
             out.push('}');
@@ -784,5 +796,32 @@ mod tests {
         assert!(ask(r#"{"id":1,"method":"Target.getTargets"}"#).contains(r#""targetId":"T1","type":"page""#));
         assert_eq!(ask(r#"{"id":1,"method":"Target.activateTarget","params":{"targetId":"T1"}}"#), r#"{"id":1,"result":{}}"#);
         assert_eq!(ask(r#"{"id":1,"method":"Target.closeTarget","params":{"targetId":"nope"}}"#), r#"{"id":1,"error":{"code":-32602,"message":"No target with given id found"}}"#);
+    }
+
+    #[test]
+    fn create_target_new_window_and_window_lookup_preserve_ownership() {
+        let mut registry = registry();
+        let reply = handle_message(br#"{"id":1,"method":"Target.createTarget","params":{"url":"about:blank","newWindow":true}}"#, &mut registry, &identity());
+        let reply = String::from_utf8(reply.reply).unwrap();
+        let target_id = reply.split("\"targetId\":\"").nth(1).unwrap().split('"').next().unwrap();
+        assert_eq!(registry.get(target_id).unwrap().window_id(), 2);
+        assert_eq!(registry.active_window(), 2);
+        let command = format!(r#"{{"id":2,"method":"Browser.getWindowForTarget","params":{{"targetId":"{target_id}"}}}}"#);
+        let reply = handle_message(command.as_bytes(), &mut registry, &identity());
+        assert!(String::from_utf8(reply.reply).unwrap().contains(r#""windowId":2,"bounds":{"left":20,"top":20,"width":780,"height":580"#));
+        let activate = format!(r#"{{"id":3,"method":"Target.activateTarget","params":{{"targetId":"T1"}}}}"#);
+        handle_message(activate.as_bytes(), &mut registry, &identity());
+        assert_eq!(registry.active_window(), 1);
+    }
+
+    #[test]
+    fn window_lookup_defaults_to_attached_target_and_reports_chromium_errors() {
+        let mut registry = registry();
+        let attached = handle_scoped_message(br#"{"id":1,"method":"Browser.getWindowForTarget"}"#, &mut registry, &identity(), true, Some("T1"));
+        assert!(String::from_utf8(attached.reply).unwrap().contains(r#""windowId":1"#));
+        let unscoped = handle_message(br#"{"id":1,"method":"Browser.getWindowForTarget"}"#, &mut registry, &identity());
+        assert_eq!(String::from_utf8(unscoped.reply).unwrap(), r#"{"id":1,"error":{"code":-32000,"message":"No web contents in the target"}}"#);
+        let missing = handle_message(br#"{"id":1,"method":"Browser.getWindowForTarget","params":{"targetId":"missing"}}"#, &mut registry, &identity());
+        assert_eq!(String::from_utf8(missing.reply).unwrap(), r#"{"id":1,"error":{"code":-32000,"message":"No target with given id"}}"#);
     }
 }
