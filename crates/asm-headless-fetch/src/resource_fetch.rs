@@ -182,7 +182,7 @@ pub async fn fetch_cors_resource(
         Err(cancelled(deadline).await)
     };
     let transport = ResourceTransport::Local { relay, counter, tls, sessions: None };
-    let hop = smol::future::or(cancel, transport.fetch(request, policy, None)).await?;
+    let hop = smol::future::or(cancel, transport.fetch(request, policy, None, None)).await?;
     match hop.response {
         ResourceResponse::Readable(response) => Ok(response),
         ResourceResponse::Opaque | ResourceResponse::OpaqueRedirect => unreachable!("CORS returns a readable response or an error"),
@@ -243,6 +243,7 @@ pub(crate) enum ResourceTransport<'a> {
 impl ResourceTransport<'_> {
     pub(crate) async fn fetch(
         &self, mut request: CorsRequest<'_>, policy: ResourceHopPolicy<'_>, stream: Option<&ResponseStream>,
+        upload: Option<&mut (dyn futures_io::AsyncRead + Send + Unpin)>,
     ) -> Result<ResourceHop, CorsResourceError> {
         let mode = policy.mode;
         let document = Url::parse(request.document_url).map_err(|_| CorsResourceError::InvalidRequest)?;
@@ -253,7 +254,8 @@ impl ResourceTransport<'_> {
         request.method = normalized_method(request.method);
         if !matches!(document.scheme(), "http" | "https") || !destination.username().is_empty() || destination.password().is_some()
             || forbidden_method(request.method.as_str().as_bytes())
-            || (matches!(request.method, Method::GET | Method::HEAD) && !request.body.is_empty())
+            || (matches!(request.method, Method::GET | Method::HEAD) && (!request.body.is_empty() || upload.is_some()))
+            || (upload.is_some() && (target.scheme() != Scheme::Https || mode == ResourceMode::NoCors))
             || request.headers.iter().any(|(name, value)| forbidden_header(name.as_str(), value.as_bytes())) {
             return Err(CorsResourceError::InvalidRequest);
         }
@@ -287,7 +289,7 @@ impl ResourceTransport<'_> {
             method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
         };
         let pool_key = |credentials| policy.top_level_site.map(|site| ResourcePoolKey { top_level_site: site.into(), credentials });
-        if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty())
+        if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty() || upload.is_some())
             && !policy.preflights.as_ref().is_some_and(|partition| partition.browser.cache.borrow_mut().allows(
                 &origin, url, partition.site, request.credentials, preflight_request, partition.browser.epoch.elapsed(),
             )) {
@@ -295,7 +297,7 @@ impl ResourceTransport<'_> {
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
             self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), policy.transport_security,
-                pool_key(ConnectionCredentials::Omitted), None, |status, headers| {
+                pool_key(ConnectionCredentials::Omitted), None, None, |status, headers| {
                 let headers = access_headers(headers, AccessCheck::Preflight)?;
                 let checked = if let Some(partition) = &policy.preflights {
                     partition.browser.cache.borrow_mut().insert(&origin, url, partition.site.clone(), request.credentials,
@@ -312,8 +314,8 @@ impl ResourceTransport<'_> {
             headers.push((b"Accept".to_vec(), b"*/*".to_vec()));
         }
         if (cross_origin && mode == ResourceMode::Cors) || !matches!(request.method, Method::GET | Method::HEAD) { headers.push(origin_header); }
-        let upload = if request.body.is_empty() { UploadBody::None } else { UploadBody::Bytes(request.body) };
-        let mut actual = request_info(&request.method, headers, upload);
+        let buffered = if request.body.is_empty() { UploadBody::None } else { UploadBody::Bytes(request.body) };
+        let mut actual = request_info(&request.method, headers, buffered);
         if let Some(stream) = stream {
             actual.cache_load = CacheLoad::BypassCache;
             if !stream.last_event_id.is_empty() {
@@ -327,7 +329,7 @@ impl ResourceTransport<'_> {
         if let Some(access) = cookies {
             actual.cookie_line = access.jar.borrow_mut().resource_header(url, &access.context).into_bytes();
         }
-        let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, |status, headers| {
+        let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, upload, |status, headers| {
             if let Some(access) = cookies {
                 let mut jar = access.jar.borrow_mut();
                 for (name, field) in headers {
@@ -372,6 +374,7 @@ impl ResourceTransport<'_> {
         transport_security: Option<&TransportSecurity>,
         pool_key: Option<ResourcePoolKey>,
         stream: Option<&ResponseStream>,
+        upload: Option<&mut (dyn futures_io::AsyncRead + Send + Unpin)>,
         check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<HeadAction, CorsResourceError>,
     ) -> Result<NetworkResponse, CorsResourceError> {
         let rejection = RefCell::new(None);
@@ -390,7 +393,10 @@ impl ResourceTransport<'_> {
                 match info.url.scheme() {
                     Scheme::Http => crate::http_request_through(*relay, counter, url, info, None, None, &NetLog::disabled(),
                         &cdp, crate::content_decoding::BodyMode::Document, Some(&decide)).await,
-                    Scheme::Https => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide, &cdp).await,
+                    Scheme::Https => match upload {
+                        Some(upload) => crate::https::https_streamed_resource(*relay, counter, url, &info, upload, tls, &decide, &cdp).await,
+                        None => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide, &cdp).await,
+                    },
                 }
             }
             Self::Process(process) => {
@@ -400,14 +406,16 @@ impl ResourceTransport<'_> {
                     Ok(gate(head.status, &fields))
                 };
                 let fields = RequestFields::from_info(info, process.headers.as_ref());
-                let response = match stream {
-                    Some(stream) => {
+                let response = match (stream, upload) {
+                    (None, Some(upload)) => Box::pin(process.request_upload(url, fields, pool_key, upload, observe)).await,
+                    (Some(_), Some(_)) => return Err(CorsResourceError::InvalidRequest),
+                    (Some(stream), None) => {
                         let parameters = RequestParameters::StreamedResource { fields, pool_key, cookie_policy: None };
                         Box::pin(process.request_with_body(url, parameters, None, |head| std::future::ready(observe(head)),
                             |bytes| stream.send(bytes))).await
                             .map_err(|failure| failure.error)
                     }
-                    None => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy: None }, observe)).await,
+                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy: None }, observe)).await,
                 };
                 response.map(|completed| completed.response).map_err(FetchError::NetworkRole)
             }

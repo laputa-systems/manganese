@@ -305,6 +305,26 @@ impl Drop for NavigationReceiver {
     }
 }
 
+/// A page and its persisted session state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPage {
+    /// The current page URL.
+    pub url: String,
+    /// The tab's persisted storage namespace.
+    pub namespace: String,
+    /// Navigations committed since restoration.
+    pub navigations: Vec<String>,
+}
+
+/// Pages in creation order and the selected page's index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPages {
+    /// Open pages in creation order.
+    pub pages: Vec<SessionPage>,
+    /// The selected page's index, or `None` if no pages remain.
+    pub selected_index: Option<usize>,
+}
+
 /// A running DevTools endpoint: an HTTP and WebSocket listener answering from a target registry.
 /// Dropping it stops the listener and drops every open connection.
 pub struct Endpoint {
@@ -504,34 +524,37 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
                 smol::future::or(read, woken).await
             }
         };
-        let outcome = match arrival {
+        let mut outcome = match arrival {
             Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => return,
             Arrival::Read(Ok(read)) => connection.receive(&handler, &buffer[..read]),
             Arrival::Wake => connection.deliver(),
         };
-        let mut written = 0;
-        let mut write_failed = false;
-        while written < outcome.send.len() {
-            let arrival = match connection.wake() {
-                None => Arrival::Read(stream.write(&outcome.send[written..]).await),
-                Some(wake) => smol::future::or(
-                    async { Arrival::Read(stream.write(&outcome.send[written..]).await) },
-                    async { let _ = wake.recv().await; Arrival::Wake },
-                ).await,
-            };
-            match arrival {
-                Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => { write_failed = true; break; },
-                Arrival::Read(Ok(count)) => written += count,
-                Arrival::Wake if connection.has_overflowed() => { write_failed = true; break; },
-                Arrival::Wake => {}
+        loop {
+            let mut written = 0;
+            let mut write_failed = false;
+            let mut woken = false;
+            while written < outcome.send.len() {
+                let arrival = match connection.wake() {
+                    None => Arrival::Read(stream.write(&outcome.send[written..]).await),
+                    Some(wake) => smol::future::or(
+                        async { Arrival::Read(stream.write(&outcome.send[written..]).await) },
+                        async { let _ = wake.recv().await; Arrival::Wake },
+                    ).await,
+                };
+                match arrival {
+                    Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => { write_failed = true; break; },
+                    Arrival::Read(Ok(count)) => written += count,
+                    Arrival::Wake if connection.has_overflowed() => { write_failed = true; break; },
+                    Arrival::Wake => woken = true,
+                }
             }
-        }
-        if connection.browser_close == BrowserClose::Requested && let Some(stop) = &shutdown {
-            stop.close();
-            return;
-        }
-        if write_failed || outcome.close {
-            return;
+            if connection.browser_close == BrowserClose::Requested && let Some(stop) = &shutdown {
+                stop.close();
+                return;
+            }
+            if write_failed || outcome.close { return; }
+            if !woken { break; }
+            outcome = connection.deliver();
         }
     }
 }
@@ -605,6 +628,31 @@ impl Endpoint {
         if target.is_closed() { return None; }
         let replaced = page.lifecycle.document_lifetime(loader_id)?;
         Some(CommittedDocument { url: page.url.clone(), replaced, target })
+    }
+
+    /// Starts navigation for pages restored in the initial registry.
+    ///
+    /// # Errors
+    /// Fails when the bounded navigation consumer cannot accept a page.
+    pub fn navigate_initial_pages(&self) -> io::Result<()> {
+        if self.handler.admit_initial_pages() { Ok(()) }
+        else { Err(io::Error::other("could not admit restored page")) }
+    }
+
+    /// Returns live pages in creation order and the index of the most recently activated page.
+    ///
+    /// # Errors
+    /// Rejects a page whose restore-session navigation sequence exceeded the supported bound.
+    pub fn session_pages(&self) -> io::Result<SessionPages> {
+        let registry = self.handler.registry();
+        let selected = registry.by_activity().into_iter().find(|target| target.kind == crate::registry::TargetKind::Page).map(|target| target.id.clone());
+        let targets: Vec<_> = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).collect();
+        let selected_index = selected.and_then(|id| targets.iter().position(|target| target.id == id));
+        let pages = targets.into_iter().map(|target| {
+            let navigations = target.session_navigations().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
+            Ok(SessionPage { url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations: navigations.to_vec() })
+        }).collect::<io::Result<Vec<_>>>()?;
+        Ok(SessionPages { pages, selected_index })
     }
 
     /// Connects the browser's local storage owner to bounded debugger requests.

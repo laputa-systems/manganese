@@ -35,7 +35,7 @@ RUSTC_WRAPPER=kache cargo build --locked --offline --target x86_64-unknown-linux
 child=$!
 wait "$child"
 child=
-MANGANESE_PEER_INPUT=1 XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/xkb_peer" &
+MANGANESE_PEER_INPUT=1 MANGANESE_PEER_REPEAT=1 XDG_RUNTIME_DIR=$runtime timeout 20 "$remote_host" "$output" "$tinyland" --remote --width 2 --height 1 --socket wayland-test -- "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/xkb_peer" &
 child=$!
 wait "$child"
 child=

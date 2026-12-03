@@ -13,6 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut keyboard = Keyboard::default();
     let mut submitted = false;
     let mut pressed = false;
+    let mut repeated = 0;
     let mut released = false;
     while !pressed || !released {
         let event = window.next_event()?;
@@ -21,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut pixels = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("xkb-pixels"))?;
                 pixels.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
                 window.submit(1, &pixels, *width, *height)?;
+                UnixStream::connect(runtime.join("repeat-ready.sock"))?.write_all(&[1])?;
                 submitted = true;
             }
         }
@@ -39,7 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         check_compose(&runtime, &event)?;
                         pressed = true;
                     },
-                    Transition::Released if key.text.is_empty() => released = true,
+                    Transition::Repeated if pressed && key.text == "a" => {
+                        repeated += 1;
+                        if repeated == 2 { UnixStream::connect(runtime.join("repeat.sock"))?.write_all(&[1])?; }
+                    }
+                    Transition::Released if repeated >= 2 && key.text.is_empty() => released = true,
                     _ => return Err(format!("unexpected transition {key:?}").into()),
                 }
             }

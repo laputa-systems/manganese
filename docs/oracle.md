@@ -145,6 +145,29 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+## Blink link inputs
+
+Run the inventory against the prepared production output from the repository root.
+
+```sh
+mkdir -p .work/tmp
+docker run --rm --read-only --network none --memory 384m --cpus 1 \
+  --mount type=volume,src=manganese-oracle-work-amd64,dst=/source,readonly \
+  --mount "type=bind,src=$PWD/oracle/probes/engine/blink_inputs.py,dst=/blink_inputs.py,readonly" \
+  --workdir /source/out/chromium-wayland-release --entrypoint python3 \
+  sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \
+  /blink_inputs.py > .work/tmp/blink-inputs.json
+sha256sum .work/tmp/blink-inputs.json
+```
+
+The manifest records the production link rule and GN argument file digests,
+the ordered inputs under `obj/third_party/blink/`, and the member names in
+each thin archive. Every named file has a SHA-256 digest, including each
+object stored outside a thin archive. The inventory from the pinned output
+has digest `925ef27ae02d34b788eb33352b05fde2d3a8290020410d2f3ccd3749095b7ceb`.
+Skia, V8 and other inputs outside the Blink directory need separate accounting
+at the embedded renderer link.
+
 ## Wayland client and seat
 
 Run the client against the pinned Tinyland compositor and the input fixture on the campaign host.
@@ -166,10 +189,40 @@ For a client-owned selection, a second client requests text and checks the bytes
 written by the owner. Clearing the selection delivers cancellation to the owner.
 The pointer fixture also checks the source and discrete steps of a wheel event.
 
+The drag fixture uses a separately built Tinyland producer at `d54fc33`. It checks
+sourced Copy transfers and source-less motion, local drop, cancellation outside the
+origin client, and exclusion of another client. The pinned compositor cancels both
+drag types. The compositor pin remains unchanged.
+
+`oracle/harness/wayland-drag/headed.py` drives a draggable element in headed
+Hydrogen with Tinyland pointer input. The pinned compositor cancels Chromium's
+Wayland data source after `start_drag`; the page sees `dragstart` and `dragend`
+without a drop. With producer `d54fc33`, the target sees `dragenter`, `dragover`
+and `drop` with the original text. The same-client trace has no Wayland offer
+receive, so the payload path is not established as an external transfer. Both
+traces show Chromium starting a native Wayland drag.
+
+Run the witness with the verified Hydrogen executable, a Tinyland executable,
+the rebuilt remote host and a short absolute scratch path. Use `--expect cancel`
+for the pinned compositor and `--expect drop` for the repaired producer:
+
+```sh
+python3 -B oracle/harness/wayland-drag/headed.py --browser "$HYDROGEN_CHROME" \
+  --tinyland "$TINYLAND" --host "$REMOTE_HOST" --scratch "$SCRATCH" --expect "$EXPECT"
+```
+
 Use the same peer binaries with `crates/input-xkb/test-peer.sh` to test the
 keyboard consumer. Tinyland supplies its keymap, the A key press and release,
 and the repeat settings. The fixture then applies Shift and Caps Lock modifier
 states to the observed press and checks the uppercase keysym and text.
+The repeat fixture holds the A key until the client receives two repeated
+presses. The client processes the compositor's release before reporting another
+repeat. On the same peer, headed Hydrogen reported an initial KeyA keydown,
+two keydowns with the repeat flag, and a KeyA keyup with the flag cleared.
+Run `oracle/harness/input-xkb/repeat.py` with the verified Hydrogen executable,
+pinned Tinyland, repeat-capable remote host and a short scratch directory to
+capture the DOM events. Tinyland supplies a 600 ms delay and 25 repeats per second. The timer unit test
+checks those deadlines and cancellation independently of host scheduling.
 
 ## Service-assembly witness: `headless-fetch`
 
@@ -2046,8 +2099,8 @@ before publishing events to enabled sessions at the same origin. An unchanged se
 a missing removal emit no event. The browser matches Hydrogen's key order by maintaining
 mutation order over the pinned hash table and rebuilding it from encoded keys when it
 opens the database. Both transports pass the 34-case DevTools witness. A separate service
-restart reads back the exact lone surrogates written through DevTools. Session Storage,
-partitioned areas and renderer bindings remain open.
+restart reads back the exact lone surrogates written through DevTools. Partitioned
+areas and renderer bindings remain open.
 [DOM Storage witness](../oracle/harness/dom-storage/witness.py)
 
 ```sh
@@ -2057,7 +2110,63 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery devtools_local_storage_reopens_persistent_values_after_browser_restart
 ```
 
-The owner makes no change to `crates/leveldb`. It consumes the public `leveldb::open_db`,
+With `--restore-last-session`, the document service reads the latest
+`Default/Sessions/Session_*` log and the corresponding tab namespaces in
+the profile's Session Storage database. On clean shutdown it preserves the
+existing commands and appends supported changes. An ordinary launch preserves
+the prior session log. Use the profile with one browser at a time. Manganese
+restore clients coordinate with an advisory lock and detect changes to the
+saved log. Hydrogen uses its own profile ownership mechanism.
+
+To reproduce the live handoff, point `MANGANESE_FROZEN_BROWSER` at the verified
+Hydrogen executable and run the following test. Set `MANGANESE_SESSION_SCRATCH`
+to a directory on the filesystem under test. The fixture starts with both a
+populated session and a valid empty session, reopens each in Manganese twice,
+and checks the restored URL, UTF-16 storage and back navigation in Hydrogen.
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session restored_session_storage_crosses_the_hydrogen_boundary -- --ignored --exact
+```
+
+The `restored_selected_tab_is_observable_and_saved_across_hydrogen` test
+uses the same command with `--ignored --exact`. Hydrogen selects the first
+of two loaded tabs. Manganese restores both in order, activates the second
+and closes. Hydrogen reopens with the second tab visible.
+
+Run `dom_storage_quota_matches_the_frozen_browser_in_both_transports`
+in the same test binary without `--ignored` for the per-area quota comparison.
+Keys and values count two bytes per UTF-16 code unit. At the 10 MiB limit,
+CDP reports success for an oversized replacement and emits no change event.
+Both transports preserve the previous value and accept a write after shrinking
+the entry. The reference page separately verifies the JavaScript exception.
+
+The live comparison covered a single window and clean shutdown on a tmpfs
+profile, with both local and process-backed network services. The session
+reader also applies Chromium's front, back and range navigation prune
+commands. On a new navigation after Back, the writer appends a range prune
+before the new entry. To compare the saved history, set
+`MANGANESE_FROZEN_BROWSER` and run:
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p profile-sessions \
+  --test hydrogen hydrogen_restores_replaced_forward_history -- --ignored --exact
+```
+
+Hydrogen saves a tab with forward history. Manganese branches from its selected
+entry. After restart, Hydrogen's `Page.getNavigationHistory` returns the original
+page and the new current page in order. The ordinary musl document launcher
+also passed this comparison using an HTTP origin. Run `history.py BROWSER PROFILE
+capture http://127.0.0.1:PORT/` against a local HTML server. Mount that profile
+at `/profile`, start the launcher with `--restore-last-session` and forward its
+SOCKS requests to the server. Once the restored document commits, enable
+`Network` on its target, navigate to `/third`, wait for `Network.loadingFinished`
+and close the browser. Run the same script with `verify` in place of `capture`.
+The launcher requested `/first` and `/third`, in order, and Hydrogen reopened
+the latter with the former as its previous history entry. Multiple windows and eviction when
+appending past the 50-entry limit remain open.
+
+The Local Storage owner consumes the public `leveldb::open_db`,
 `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
 ReadOptions, WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
 `DB::flush_background_work`, `DB::close` and iterator methods. The IndexedDB store added one
@@ -2369,7 +2478,7 @@ The crate reads the whole document into the accepted JSON stack and refuses file
   Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
   Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
   `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
-  LevelDB stores (Session Storage, `shared_proto_db`, Sync Data, Site Characteristics,
+  LevelDB stores (`shared_proto_db`, Sync Data, Site Characteristics,
   BudgetDatabase and the commerce databases) have no consumer yet.
 - The golden-box corpus/scoreboard for `profile-format` is still open.
 

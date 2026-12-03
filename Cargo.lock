@@ -210,6 +210,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayref"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,6 +264,7 @@ dependencies = [
  "profile-history",
  "profile-local-storage",
  "profile-preferences",
+ "profile-sessions",
  "runtime",
  "rustix",
  "rustls",
@@ -2790,6 +2797,9 @@ dependencies = [
 [[package]]
 name = "profile-sessions"
 version = "0.1.0"
+dependencies = [
+ "leveldb",
+]
 
 [[package]]
 name = "prost"
@@ -2965,6 +2975,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
 dependencies = [
  "rustversion",
+]
+
+[[package]]
+name = "raster-2d"
+version = "0.1.0"
+dependencies = [
+ "png 0.18.1",
+ "serde_json",
+ "tiny-skia",
 ]
 
 [[package]]
@@ -3515,6 +3534,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "strict-num"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731"
+
+[[package]]
 name = "structured-data"
 version = "0.1.0"
 dependencies = [
@@ -3663,6 +3688,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tiny-skia"
+version = "0.11.4"
+source = "git+https://github.com/laputa-systems/tiny-skia?rev=1675bdf5863c3276ad280dc51f5c82e769cdb73c#1675bdf5863c3276ad280dc51f5c82e769cdb73c"
+dependencies = [
+ "arrayref",
+ "arrayvec",
+ "bytemuck",
+ "cfg-if",
+ "log",
+ "tiny-skia-path",
+]
+
+[[package]]
+name = "tiny-skia-path"
+version = "0.11.4"
+source = "git+https://github.com/laputa-systems/tiny-skia?rev=1675bdf5863c3276ad280dc51f5c82e769cdb73c#1675bdf5863c3276ad280dc51f5c82e769cdb73c"
+dependencies = [
+ "arrayref",
+ "bytemuck",
+ "strict-num",
 ]
 
 [[package]]

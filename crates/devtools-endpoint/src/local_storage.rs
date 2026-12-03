@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use smol::channel::Receiver;
 use crate::cdp::Answer;
+use crate::json::protocol_utf16;
 use crate::dispatchable::{Dispatchable, Field, FieldKind, FieldValue, deserialize_params};
 use crate::handler::{Handler, Session, SessionSink};
 use crate::registry::Registry;
@@ -58,6 +59,7 @@ pub struct LocalStorageCommand {
     origin: String,
     is_local: bool,
     target_id: String,
+    namespace: String,
     operation: LocalStorageOperation,
     id: i32,
     sink: Weak<SessionSink>,
@@ -73,6 +75,8 @@ impl LocalStorageCommand {
     pub fn storage_origin(&self) -> &str { &self.origin }
     /// Whether the operation addresses local storage.
     pub fn is_local(&self) -> bool { self.is_local }
+    /// The target's persistent session-storage namespace.
+    pub fn session_namespace(&self) -> &str { &self.namespace }
     /// The lifetime of the target owning a session storage namespace.
     pub fn target_lifetime(&self) -> crate::endpoint::TargetLifetime { crate::endpoint::TargetLifetime::new(self.target_closed.clone()) }
     /// The requested operation.
@@ -135,16 +139,11 @@ fn error(id: i32, code: i32, message: &str, data: Option<&str>) -> Vec<u8> {
     out.push_str("}}");
     out.into_bytes()
 }
-fn utf16(value: &[u16], out: &mut String) {
-    out.push('"');
-    for unit in value { write!(out, "\\u{unit:04x}").expect("writing to a string succeeds"); }
-    out.push('"');
-}
 fn items_reply(id: i32, items: &[(Vec<u16>, Vec<u16>)]) -> Vec<u8> {
     let mut result = String::from("{\"entries\":[");
     for (index, (name, value)) in items.iter().enumerate() {
         if index > 0 { result.push(','); }
-        result.push('['); utf16(name, &mut result); result.push(','); utf16(value, &mut result); result.push(']');
+        result.push('['); protocol_utf16(name, &mut result); result.push(','); protocol_utf16(value, &mut result); result.push(']');
     }
     result.push_str("]}");
     reply(id, &result)
@@ -162,9 +161,9 @@ fn event_message(origin: &str, is_local: bool, event: &LocalStorageEvent) -> Vec
     crate::json::protocol_string(&format!("{origin}/"), &mut out);
     write!(out, ",\"isLocalStorage\":{is_local}}}").expect("writing to a string succeeds");
     match event {
-        LocalStorageEvent::Added { name, value } => { out.push_str(",\"key\":"); utf16(name, &mut out); out.push_str(",\"newValue\":"); utf16(value, &mut out); }
-        LocalStorageEvent::Updated { name, old_value, value } => { out.push_str(",\"key\":"); utf16(name, &mut out); out.push_str(",\"oldValue\":"); utf16(old_value, &mut out); out.push_str(",\"newValue\":"); utf16(value, &mut out); }
-        LocalStorageEvent::Removed { name } => { out.push_str(",\"key\":"); utf16(name, &mut out); }
+        LocalStorageEvent::Added { name, value } => { out.push_str(",\"key\":"); protocol_utf16(name, &mut out); out.push_str(",\"newValue\":"); protocol_utf16(value, &mut out); }
+        LocalStorageEvent::Updated { name, old_value, value } => { out.push_str(",\"key\":"); protocol_utf16(name, &mut out); out.push_str(",\"oldValue\":"); protocol_utf16(old_value, &mut out); out.push_str(",\"newValue\":"); protocol_utf16(value, &mut out); }
+        LocalStorageEvent::Removed { name } => { out.push_str(",\"key\":"); protocol_utf16(name, &mut out); }
         LocalStorageEvent::Cleared => {}
     }
     out.push_str("}}");
@@ -272,7 +271,7 @@ impl Handler {
             b"DOMStorage.removeDOMStorageItem" => LocalStorageOperation::Remove { name: match &values[1] { Some(FieldValue::Utf16(name)) => name.clone(), _ => unreachable!() } },
             _ => LocalStorageOperation::Set { name: match &values[1] { Some(FieldValue::Utf16(name)) => name.clone(), _ => unreachable!() }, value: match &values[2] { Some(FieldValue::Utf16(value)) => value.clone(), _ => unreachable!() } },
         };
-        let request = LocalStorageCommand { origin: actual_origin.expect("a selected origin"), is_local, target_id: target_id.clone(), operation, id, sink: Arc::downgrade(sink), registry: Arc::downgrade(&self.registry), sessions: Arc::downgrade(&self.sessions), target_closed: target.closed(), document_replaced, answered: false };
+        let request = LocalStorageCommand { origin: actual_origin.expect("a selected origin"), is_local, target_id: target_id.clone(), namespace: target.session_namespace().to_owned(), operation, id, sink: Arc::downgrade(sink), registry: Arc::downgrade(&self.registry), sessions: Arc::downgrade(&self.sessions), target_closed: target.closed(), document_replaced, answered: false };
         drop(registry);
         drop(sender.try_send(request));
         answer(Vec::new())
@@ -324,6 +323,18 @@ mod tests {
         assert!(other.take_pending().is_empty());
         let wrong = r#"{"id":3,"method":"DOMStorage.getDOMStorageItems","params":{"storageId":{"securityOrigin":"http://b.test","isLocalStorage":true}}}"#;
         assert!(String::from_utf8(request(&handler, "a", &first, wrong)).unwrap().contains(FRAME_MISSING));
+    }
+
+    #[test]
+    fn storage_replies_and_events_preserve_hydrogen_wire_spelling() {
+        let key: Vec<_> = "ascii".encode_utf16().collect();
+        let mut value: Vec<_> = "az\"\\/\n\u{7f}é😀".encode_utf16().collect();
+        value.push(0xd800);
+        let quoted = concat!(r#""az\"\\/\n"#, "\u{7f}", r#"\u00e9\ud83d\ude00\ud800""#);
+        let items = items_reply(7, &[(key.clone(), value.clone())]);
+        assert_eq!(items, format!(r#"{{"id":7,"result":{{"entries":[["ascii",{quoted}]]}}}}"#).as_bytes());
+        let event = event_message("http://a.test", false, &LocalStorageEvent::Added { name: key, value });
+        assert!(String::from_utf8(event).unwrap().ends_with(&format!(r#","key":"ascii","newValue":{quoted}}}}}"#)));
     }
 
     #[test]

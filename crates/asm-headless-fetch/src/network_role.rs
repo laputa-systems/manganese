@@ -6,6 +6,7 @@ pub(crate) mod cookie_persistence;
 mod histogram;
 mod mojo;
 mod native_service;
+mod upload;
 pub use native_service::context::NetworkContextHeaders;
 #[doc(inline)]
 pub use native_service::document_loader::{DocumentGet, DocumentLoaderStart};
@@ -80,6 +81,7 @@ pub(crate) enum ClientMessage {
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
     DownloadCredit { id: u64 },
+    UploadData { id: u64, chunk: Result<Vec<u8>, String> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +95,7 @@ pub(crate) enum ServerMessage {
     Data { id: u64, bytes: Vec<u8> },
     CacheBodyData { id: u64, bytes: Vec<u8> },
     DownloadData { id: u64, bytes: Vec<u8> },
+    UploadNeeded { id: u64 },
     Trace { id: u64, phase: WorkerPhase, stamp: Stamp },
     Finished { id: u64, encoded_length: usize },
     Failed { id: u64, code: i32 },
@@ -105,6 +108,7 @@ pub(crate) enum RequestParameters {
     Document { fields: RequestFields, transfer: DocumentTransfer, capture_cache_body: bool },
     Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
     StreamedResource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
+    ResourceUpload { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
     #[serde(skip)]
     NativeDocument { fields: RequestInfo, transfer: DocumentTransfer, capture_cache_body: bool },
 }
@@ -121,7 +125,7 @@ pub(crate) struct DocumentCompanion {
 }
 
 impl RequestParameters {
-    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::StreamedResource { .. } | Self::Document { .. } | Self::NativeDocument { .. }) }
+    pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::ResourceUpload { .. } | Self::StreamedResource { .. } | Self::Document { .. } | Self::NativeDocument { .. }) }
     pub(crate) fn has_stream_credit(&self) -> bool { matches!(self, Self::Document { .. } | Self::NativeDocument { .. } | Self::StreamedResource { .. }) }
     pub(crate) fn captures_cache_body(&self) -> bool { matches!(self, Self::Document { capture_cache_body: true, .. } | Self::NativeDocument { capture_cache_body: true, .. }) }
 }
@@ -303,7 +307,7 @@ impl ServerMessage {
         match self {
             Self::Native(_) | Self::NativeCookies { .. } | Self::CookiePersist { .. } => unreachable!("native messages are routed by endpoint"),
             Self::NativeResponseInfo { id, .. } | Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
-            | Self::Trace { id, .. } | Self::Finished { id, .. }
+            | Self::Trace { id, .. } | Self::UploadNeeded { id } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
         }
     }
@@ -677,7 +681,8 @@ impl SocketMessage for ClientMessage {
                 Ok(())
             }
             Self::Fetch { parameters: RequestParameters::Resource { fields, cookie_policy: Some(_), .. }
-                | RequestParameters::StreamedResource { fields, cookie_policy: Some(_), .. }, .. } => {
+                | RequestParameters::StreamedResource { fields, cookie_policy: Some(_), .. }
+                | RequestParameters::ResourceUpload { fields, cookie_policy: Some(_), .. }, .. } => {
                 if !cfg!(test) || !fields.cookie_line.is_empty() || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
                     return Err(protocol("invalid resource cookie owner"));
                 }
@@ -1110,6 +1115,7 @@ struct ActiveRequest {
     cancel: smol::channel::Sender<()>,
     decision: Option<smol::channel::Sender<HeadAction>>,
     credits: Option<smol::channel::Sender<()>>,
+    upload: Option<(smol::channel::Sender<Result<Vec<u8>, String>>, Rc<std::cell::Cell<bool>>)>,
     task: smol::Task<io::Result<()>>,
 }
 
@@ -1197,14 +1203,14 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     let task = executor.spawn(async move {
                         let peer = ExchangePeer { socket: &socket, id, trace: companion.trace };
                         let result = match peer.mark(WorkerPhase::FactoryStarted).await {
-                            Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads),
+                            Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads), None,
                                 Some(document_pipe::OneHop::new(&socket, loader, client, &target, transport.relay, cancelled.clone())), cookie_policy).await,
                             Err(error) => Err(error),
                         };
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
                         result
                     });
-                    active.insert(id, ActiveRequest { cancel, decision: Some(decision), credits: Some(credits), task });
+                    active.insert(id, ActiveRequest { cancel, decision: Some(decision), credits: Some(credits), upload: None, task });
                     continue;
                 }
                 if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
@@ -1242,10 +1248,21 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                     }
                 }
             }
+            Some(ClientMessage::UploadData { id, chunk }) if id <= last => {
+                if let Some(request) = active.get(&id) {
+                    let (upload, waiting) = request.upload.as_ref().ok_or_else(|| protocol("unexpected upload data"))?;
+                    if !waiting.replace(false) { return Err(protocol("unsolicited upload data")); }
+                    if chunk.as_ref().is_ok_and(|bytes| bytes.len() > BODY_FRAME) { return Err(protocol("upload chunk exceeds limit")); }
+                    if matches!(upload.try_send(chunk), Err(smol::channel::TrySendError::Full(_))) {
+                        return Err(protocol("unsolicited upload data"));
+                    }
+                }
+            }
             Some(ClientMessage::Fetch { id, url, parameters, trace }) if id > last => {
                 last = id;
                 let cookie_policy = match &parameters {
-                    RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. } if cfg!(test) => cookie_policy.clone().map(RequestCookies::Resource),
+                    RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. }
+                    | RequestParameters::ResourceUpload { cookie_policy, .. } if cfg!(test) => cookie_policy.clone().map(RequestCookies::Resource),
                     RequestParameters::Document { fields, .. } if cfg!(test) && fields.cookie_owner => Some(RequestCookies::Navigation),
                     _ => None,
                 };
@@ -1262,16 +1279,21 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         let (credits, downloads) = smol::channel::bounded(1);
                         (Some(credits), Some(downloads))
                     } else { (None, None) };
+                    let (upload, reader) = if matches!(&parameters, RequestParameters::ResourceUpload { .. }) {
+                        let (reader, demand, upload) = upload::UploadReader::new();
+                        let waiting = Rc::new(std::cell::Cell::new(false));
+                        (Some((upload, Rc::clone(&waiting))), Some((reader, demand, waiting)))
+                    } else { (None, None) };
                     let completed = completed.clone();
                     let socket = Rc::clone(socket);
                     let transport = Rc::clone(&transport);
                     let task = executor.spawn(async move {
                         let peer = ExchangePeer { socket: &socket, id, trace };
-                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads, None, cookie_policy).await;
+                        let result = run_request(&peer, &url, parameters, &transport, &cancelled, answer, downloads, reader, None, cookie_policy).await;
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
                         result
                     });
-                    active.insert(id, ActiveRequest { cancel, decision, credits, task });
+                    active.insert(id, ActiveRequest { cancel, decision, credits, upload, task });
                 }
             }
             Some(_) => return Err(protocol("unexpected network command")),
@@ -1323,13 +1345,13 @@ impl ExchangePeer<'_> {
 
 async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
-    downloads: Option<smol::channel::Receiver<()>>, mut native: Option<document_pipe::OneHop<'_>>,
-    cookie_policy: Option<RequestCookies>) -> io::Result<()> {
+    downloads: Option<smol::channel::Receiver<()>>, upload: Option<(upload::UploadReader, smol::channel::Receiver<()>, Rc<std::cell::Cell<bool>>)>,
+    mut native: Option<document_pipe::OneHop<'_>>, cookie_policy: Option<RequestCookies>) -> io::Result<()> {
     let id = peer.id;
     peer.mark(WorkerPhase::Started).await?;
     let truncated = RefCell::new(None);
     let payload_length = std::cell::Cell::new(0);
-    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, &truncated, &mut native, &payload_length, cookie_policy).await {
+    let result = match execute(peer, url, parameters, transport, cancelled, answer, downloads, upload, &truncated, &mut native, &payload_length, cookie_policy).await {
         Ok(Some(response)) => response,
         Ok(None) => return finish_exchange(peer, native, ServerMessage::Cancelled { id }, crate::cdp::ERR_ABORTED, 0, 0).await,
         Err(error) if error.kind() == io::ErrorKind::Unsupported && native.is_some() => {
@@ -1374,6 +1396,7 @@ enum Exchange {
     Cancelled,
     Head(TransportHead),
     BodyData(OutgoingChunk),
+    UploadNeeded,
     Finished(Result<ProcessResponse, FetchError>),
 }
 
@@ -1395,7 +1418,8 @@ async fn apply_request_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, R
 
 async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
-    downloads: Option<smol::channel::Receiver<()>>, truncated: &RefCell<Option<Vec<u8>>>, native: &mut Option<document_pipe::OneHop<'_>>, payload_length: &std::cell::Cell<u64>,
+    downloads: Option<smol::channel::Receiver<()>>, upload: Option<(upload::UploadReader, smol::channel::Receiver<()>, Rc<std::cell::Cell<bool>>)>,
+    truncated: &RefCell<Option<Vec<u8>>>, native: &mut Option<document_pipe::OneHop<'_>>, payload_length: &std::cell::Cell<u64>,
     cookie_policy: Option<RequestCookies>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
@@ -1417,11 +1441,13 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
         };
         match &mut parameters {
             RequestParameters::NativeDocument { fields, .. } => fields.cookie_line = line.into_bytes(),
-            RequestParameters::Document { fields, .. } | RequestParameters::Resource { fields, .. } | RequestParameters::StreamedResource { fields, .. } => fields.cookie_line = line.into_bytes(),
+            RequestParameters::Document { fields, .. } | RequestParameters::Resource { fields, .. }
+            | RequestParameters::StreamedResource { fields, .. } | RequestParameters::ResourceUpload { fields, .. } => fields.cookie_line = line.into_bytes(),
             _ => return Err(protocol("invalid request for staged cookie owner")),
         }
     }
-    let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated, native_observer, payload_length));
+    let (mut reader, demand, waiting) = match upload { Some((reader, demand, waiting)) => (Some(reader), Some(demand), Some(waiting)), None => (None, None, None) };
+    let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated, native_observer, payload_length, reader.as_mut()));
     let mut reported = false;
     loop {
         let control = async { let _ = cancelled.recv().await; Exchange::Cancelled };
@@ -1434,8 +1460,16 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
             if let Ok(chunk) = chunks.recv().await { return Exchange::BodyData(chunk); }
             std::future::pending().await
         };
-        match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
+        let upload = async {
+            if let Some(demand) = &demand && demand.recv().await.is_ok() { return Exchange::UploadNeeded; }
+            std::future::pending().await
+        };
+        match smol::future::or(control, smol::future::or(head, smol::future::or(upload, smol::future::or(chunk, finished)))).await {
             Exchange::Cancelled => return Ok(None),
+            Exchange::UploadNeeded => {
+                if waiting.as_ref().expect("upload demand has state").replace(true) { return Err(protocol("duplicate upload demand")); }
+                peer.socket.send(&ServerMessage::UploadNeeded { id: peer.id }).await?;
+            }
             Exchange::Head(response) => {
                 apply_request_cookies(&owner, url, &response.head).await?;
                 if let Some(native) = native.as_mut() {
@@ -1470,7 +1504,6 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
             }
             Exchange::Finished(result) => {
                 if !reported && let Ok(response) = heads.try_recv() {
-                    apply_request_cookies(&owner, url, &response.head).await?;
                     if let Some(native) = native.as_mut() {
                         peer.mark(WorkerPhase::ResponseHead).await?;
                         let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
@@ -1488,15 +1521,17 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
 async fn document(transport: &ChildTransport, url: &str, parameters: RequestParameters, headers: Option<&NetworkContextHeaders>,
     deadline: runtime::Deadline, observe: smol::channel::Sender<TransportHead>,
     answer: Option<smol::channel::Receiver<HeadAction>>, body: smol::channel::Sender<OutgoingChunk>,
-    truncated: &RefCell<Option<Vec<u8>>>, native_head: Option<smol::channel::Sender<crate::cdp::NativeDocumentHead>>, payload_length: &std::cell::Cell<u64>) -> Result<ProcessResponse, FetchError> {
+    truncated: &RefCell<Option<Vec<u8>>>, native_head: Option<smol::channel::Sender<crate::cdp::NativeDocumentHead>>, payload_length: &std::cell::Cell<u64>,
+    upload: Option<&mut upload::UploadReader>) -> Result<ProcessResponse, FetchError> {
     let log = NetLog::disabled();
     let relay = transport.relay;
     let counter = Arc::clone(&transport.counter);
     let tls = &transport.tls;
-    if let RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } = parameters {
+    if let RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } | RequestParameters::ResourceUpload { .. } = parameters {
         let (fields, pool_key, streaming) = match parameters {
             RequestParameters::Resource { fields, pool_key, .. } => (fields, pool_key, false),
             RequestParameters::StreamedResource { fields, pool_key, .. } => (fields, pool_key, true),
+            RequestParameters::ResourceUpload { fields, pool_key, .. } => (fields, pool_key, false),
             _ => unreachable!(),
         };
         let cdp = if streaming { Cdp::with_resource_transport(body) } else { Cdp::disabled() };
@@ -1511,7 +1546,10 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         let info = fields.into_info(url, headers)?;
         let response = if url.starts_with("https://") {
             let pool = pool_key.as_ref().map(|key| (&transport.sessions, key));
-            crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate, &cdp).await
+            match upload {
+                Some(upload) => crate::https::https_streamed_resource(relay, counter, url, &info, upload, tls, &gate, &cdp).await,
+                None => crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate, &cdp).await,
+            }
         } else {
             crate::http_request_through(relay, counter, url, info, None, None, &log, &cdp,
                 crate::content_decoding::BodyMode::Document, Some(&gate)).await
@@ -1528,7 +1566,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         RequestParameters::Document { fields, .. } => Some(fields.into_info(url, headers)?),
         RequestParameters::NativeDocument { fields, .. } => Some(fields),
         RequestParameters::Raw => None,
-        RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } => unreachable!("resource requests use their policy gate"),
+        RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } | RequestParameters::ResourceUpload { .. } => unreachable!("resource requests use their policy gate"),
     };
     let response = match info {
         Some(info) if url.starts_with("https://") => crate::https::https_isolated_document(relay, counter, url, tls, &transport.sessions, &info, &log, &cdp).await.outcome,

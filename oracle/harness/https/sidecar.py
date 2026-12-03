@@ -41,6 +41,7 @@ H2_GOAWAY_REASONS = {'goaway': 0, 'goaway_protocol': 1, 'goaway_http1_required':
 FORCED = {case['name']: [] for case in CONFIG['cases']}
 NETWORK = {}
 H2_RESPONSE_SEEN = {case['name']: threading.Event() for case in CONFIG['cases'] if case['h2_after_headers']}
+EARLY_RESPONSE_SENT = {case['name']: threading.Event() for case in CONFIG['cases'] if case['stream_early_close_secs'] == 2}
 PENDING_NAVIGATION = threading.Event()
 LOCK = threading.Lock()
 
@@ -301,6 +302,59 @@ def h2_exchange(channel, case):
             request_end = offset + 9 + length
             with LOCK:
                 FIRST_HEADERS.setdefault(name, bytes(data[offset:request_end]).hex())
+            if case['stream_early_close_secs'] is not None and case['stream_chunks'] is not None and not flags & 1:
+                block = b'\x88\x00\x0econtent-length\x015'
+                channel.send(h2_frame(1, 4, stream, block) + h2_frame(0, 1, stream, b'early'))
+                if name in EARLY_RESPONSE_SENT:
+                    EARLY_RESPONSE_SENT[name].set()
+                with LOCK:
+                    H2SERVER[name] = {'stream': stream, 'early': True}
+                    H2FRAMES[name] = bytes(data[:request_end]).hex()
+                time.sleep(case['stream_early_close_secs'])
+                if case['stream_early_close_secs'] == 2:
+                    drained = 0
+                    timeout = channel.request.gettimeout()
+                    channel.request.setblocking(False)
+                    try:
+                        prior = bytearray(data[request_end:])
+                        try:
+                            while chunk := channel.tls.read(65536):
+                                prior.extend(chunk)
+                        except ssl.SSLWantReadError:
+                            pass
+                        encrypted = channel.request.recv(65536, socket.MSG_PEEK)
+                        channel.incoming.write(encrypted)
+                        plaintext = bytearray()
+                        try:
+                            while chunk := channel.tls.read(65536):
+                                plaintext.extend(chunk)
+                        except ssl.SSLWantReadError:
+                            pass
+                        def upload_data(frames):
+                            upload = bytearray()
+                            while len(frames) >= 9:
+                                end = 9 + int.from_bytes(frames[:3], 'big')
+                                if len(frames) < end:
+                                    break
+                                if frames[3] == 0 and int.from_bytes(frames[5:9], 'big') == stream:
+                                    upload.extend(frames[9:end])
+                                del frames[:end]
+                            if frames:
+                                raise ValueError('partial H2 frame in upload observation')
+                            return upload
+                        prior_upload = upload_data(prior)
+                        upload = upload_data(plaintext)
+                        if case['stream_early_drain']:
+                            try:
+                                while chunk := channel.request.recv(65536):
+                                    drained += len(chunk)
+                            except BlockingIOError:
+                                pass
+                    finally:
+                        channel.request.settimeout(timeout)
+                    with LOCK:
+                        H2SERVER[name].update(peeked=len(encrypted), upload=upload.hex(), prior_upload=prior_upload.hex(), drained=drained)
+                return
             if ((case['post_value'] is not None and (not case['same_origin_form'] or not flags & 1))
                     or (case['stream_chunks'] is not None and not flags & 1)):
                 upload = bytearray()
@@ -347,7 +401,7 @@ def h2_exchange(channel, case):
                 channel.send(h2_frame(3, 0, stream, struct.pack('>I', reason)))
                 channel.request.shutdown(socket.SHUT_WR)
                 return
-            if case['h2_response'] is None:
+            if case['h2_response'] is None or (case['stream_bootstrap_default'] and flags & 1):
                 body = b'<link rel="icon" href="data:,">' if CONFIG['observe_idle_shutdown'] or case['same_origin_form'] else b''
                 content_length = str(len(body)).encode('ascii')
                 block = (b'\x88\x00\x0econtent-length' + bytes([len(content_length)]) + content_length
@@ -366,7 +420,8 @@ def h2_exchange(channel, case):
                     channel.send(frame)
                     frames.append(frame)
             with LOCK:
-                H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
+                if not H2SERVER.get(name, {}).get('early'):
+                    H2SERVER[name] = {'stream': stream, 'frames': [frame.hex() for frame in frames]}
             offset = request_end
             if (case['stream_chunks'] is not None or case['same_origin_form']) and flags & 1:
                 continue
@@ -569,7 +624,8 @@ class Socks(socketserver.BaseRequestHandler):
             return
 
 
-def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None, same_origin_form: bool = False,
+def observe(client, page, url, events=None, *, post_value=None, stream_chunks=None, stream_pending=False, same_origin_form: bool = False,
+            early_response_sent: threading.Event | None = None,
             response_seen: threading.Event | None = None):
     requests, results = set(), {}
     deadline = time.monotonic() + 30
@@ -579,13 +635,18 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
         client.wait_event('Page.loadEventFired', session=page)
         expression = f'''(() => {{
             const chunks = {json.dumps(stream_chunks)};
+            const pending = {json.dumps(stream_pending)};
+            const gated = {json.dumps(early_response_sent is not None)};
+            const release = new Promise(resolve => {{ window.releaseUpload = resolve; }});
             const encoder = new TextEncoder();
             const body = new ReadableStream({{
                 async pull(controller) {{
+                    if (gated) await release;
                     if (chunks.length === 0) {{
                         controller.close();
                     }} else {{
                         controller.enqueue(encoder.encode(chunks.shift()));
+                        if (pending) await new Promise(() => {{}});
                         await new Promise(resolve => setTimeout(resolve, 0));
                     }}
                 }}
@@ -598,6 +659,10 @@ def observe(client, page, url, events=None, *, post_value=None, stream_chunks=No
         reply = client.send('Runtime.evaluate', {'expression': expression}, session=page)
         if 'exceptionDetails' in reply:
             raise RuntimeError(f'streamed fetch failed: {reply["exceptionDetails"]}')
+        if early_response_sent is not None:
+            if not early_response_sent.wait(5):
+                raise RuntimeError('early response was not sent before releasing the upload')
+            client.send('Runtime.evaluate', {'expression': 'window.releaseUpload()'}, session=page)
     elif same_origin_form:
         client.send('Page.enable', session=page)
         client.send('Page.navigate', {'url': url + '?bootstrap'}, session=page)
@@ -726,7 +791,8 @@ try:
         events = [] if CONFIG.get('capture_network') else None
         observed[case['name']] = {'started': int(time.time()), **observe(
             client, page, f"https://{case['host']}{case['path']}", events,
-            post_value=case['post_value'], stream_chunks=case['stream_chunks'],
+            post_value=case['post_value'], stream_chunks=case['stream_chunks'], stream_pending=case['stream_pending'],
+            early_response_sent=EARLY_RESPONSE_SENT.get(case['name']),
             same_origin_form=case['same_origin_form'],
             response_seen=H2_RESPONSE_SEEN.get(case['name']))}
         if events is not None:
