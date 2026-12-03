@@ -14,6 +14,7 @@ from threading import Thread
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 from cdp import Cdp
+from witness_signals import run_interruptible
 
 
 class Page(BaseHTTPRequestHandler):
@@ -42,14 +43,19 @@ def start(browser: Path, profile: Path, restore: bool) -> tuple[subprocess.Popen
     child = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         deadline = time.monotonic() + 30
-        while not active.exists():
+        while True:
+            try:
+                address = active.read_text().splitlines()
+            except FileNotFoundError:
+                address = []
+            if len(address) == 2 and address[0].isdigit() and address[1].startswith('/devtools/browser/'):
+                return child, Cdp(f'ws://127.0.0.1:{address[0]}{address[1]}')
             if child.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError('browser did not start')
             time.sleep(.05)
-        port, path = active.read_text().splitlines()[:2]
-        return child, Cdp(f'ws://127.0.0.1:{port}{path}')
     except BaseException:
-        os.killpg(child.pid, signal.SIGKILL)
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
         child.wait()
         raise
 
@@ -153,4 +159,4 @@ def main() -> None:
 
 
 if __name__ == '__main__':
-    main()
+    run_interruptible(main)
