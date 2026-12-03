@@ -8,7 +8,7 @@ use super::document_request::CREATE_LOADER_AND_START;
 use super::protocol;
 use crate::network_role::mojo::{array, field, notification, object, string};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DocumentKind { Navigation, DownloadResume }
 
 fn url(bytes: &mut Vec<u8>, pointer: usize, value: &str) {
