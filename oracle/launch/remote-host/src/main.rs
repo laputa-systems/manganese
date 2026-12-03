@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(UnixListener::bind(runtime.join("drag.sock"))?)
     } else { None };
     let mut drag_step = 0;
-    let mut local_drag = if drag_mode.as_deref() == Some(std::ffi::OsStr::new("local")) {
+    let mut local_drag = if drag_mode.as_deref().is_some_and(|mode| mode == "local" || mode == "browser") {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
         Some(local_drag::Peer::bind(&runtime)?)
     } else { None };
@@ -103,6 +103,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             popup_input = false;
         }
         let s = size.ok_or("frame before ready")?;
+        if let Some(peer) = &mut local_drag {
+            let browser = drag_mode.as_deref() == Some(std::ffi::OsStr::new("browser"));
+            let pixel = (384 * s.width() as usize + 256) * 4;
+            if (browser && frame.get(pixel..pixel + 3) == Some(&[136, 102, 85])) ||
+                (!browser && frame.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0])) { peer.mapped(); }
+        }
         if let Some(peer) = &mut repeat {
             if frame.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]) { peer.mapped(s); }
         }
