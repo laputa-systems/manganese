@@ -504,34 +504,37 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
                 smol::future::or(read, woken).await
             }
         };
-        let outcome = match arrival {
+        let mut outcome = match arrival {
             Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => return,
             Arrival::Read(Ok(read)) => connection.receive(&handler, &buffer[..read]),
             Arrival::Wake => connection.deliver(),
         };
-        let mut written = 0;
-        let mut write_failed = false;
-        while written < outcome.send.len() {
-            let arrival = match connection.wake() {
-                None => Arrival::Read(stream.write(&outcome.send[written..]).await),
-                Some(wake) => smol::future::or(
-                    async { Arrival::Read(stream.write(&outcome.send[written..]).await) },
-                    async { let _ = wake.recv().await; Arrival::Wake },
-                ).await,
-            };
-            match arrival {
-                Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => { write_failed = true; break; },
-                Arrival::Read(Ok(count)) => written += count,
-                Arrival::Wake if connection.has_overflowed() => { write_failed = true; break; },
-                Arrival::Wake => {}
+        loop {
+            let mut written = 0;
+            let mut write_failed = false;
+            let mut woken = false;
+            while written < outcome.send.len() {
+                let arrival = match connection.wake() {
+                    None => Arrival::Read(stream.write(&outcome.send[written..]).await),
+                    Some(wake) => smol::future::or(
+                        async { Arrival::Read(stream.write(&outcome.send[written..]).await) },
+                        async { let _ = wake.recv().await; Arrival::Wake },
+                    ).await,
+                };
+                match arrival {
+                    Arrival::Read(Ok(0)) | Arrival::Read(Err(_)) => { write_failed = true; break; },
+                    Arrival::Read(Ok(count)) => written += count,
+                    Arrival::Wake if connection.has_overflowed() => { write_failed = true; break; },
+                    Arrival::Wake => woken = true,
+                }
             }
-        }
-        if connection.browser_close == BrowserClose::Requested && let Some(stop) = &shutdown {
-            stop.close();
-            return;
-        }
-        if write_failed || outcome.close {
-            return;
+            if connection.browser_close == BrowserClose::Requested && let Some(stop) = &shutdown {
+                stop.close();
+                return;
+            }
+            if write_failed || outcome.close { return; }
+            if !woken { break; }
+            outcome = connection.deliver();
         }
     }
 }
