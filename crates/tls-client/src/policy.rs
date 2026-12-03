@@ -29,10 +29,7 @@ pub(crate) const CIPHER_SUITES: [CipherSuite; 15] = [
     CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
 ];
 
-pub(crate) const VERIFY_SCHEMES: [SignatureScheme; 11] = [
-    SignatureScheme::ML_DSA_44,
-    SignatureScheme::ML_DSA_65,
-    SignatureScheme::ML_DSA_87,
+pub(crate) const VERIFY_SCHEMES: [SignatureScheme; 8] = [
     SignatureScheme::ECDSA_NISTP256_SHA256,
     SignatureScheme::RSA_PSS_SHA256,
     SignatureScheme::RSA_PKCS1_SHA256,
