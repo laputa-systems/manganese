@@ -29,9 +29,6 @@ fn handshake_algorithm(scheme: SignatureScheme, version: Version) -> Option<(Sig
         SignatureScheme::RSA_PKCS1_SHA256 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha256), HandshakeKey::Any),
         SignatureScheme::RSA_PKCS1_SHA384 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha384), HandshakeKey::Any),
         SignatureScheme::RSA_PKCS1_SHA512 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha512), HandshakeKey::Any),
-        SignatureScheme::ML_DSA_44 => (SignatureAlgorithm::MlDsa44, HandshakeKey::Any),
-        SignatureScheme::ML_DSA_65 => (SignatureAlgorithm::MlDsa65, HandshakeKey::Any),
-        SignatureScheme::ML_DSA_87 => (SignatureAlgorithm::MlDsa87, HandshakeKey::Any),
         _ => return None,
     })
 }
