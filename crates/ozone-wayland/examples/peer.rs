@@ -168,6 +168,38 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    let socket = runtime.join(env::var_os("WAYLAND_DISPLAY").ok_or("missing display")?);
+    let mut second = Window::connect(UnixStream::connect(socket)?)?;
+    loop {
+        if let Event::Configure { width: 2, height: 1 } = second.next_event()? { break; }
+    }
+    let mut second_file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("second"))?;
+    second_file.write_all(&[31, 32, 33, 255])?;
+    second.submit(11, &second_file, 1, 1)?;
+    let mut shown = false;
+    let mut released = false;
+    let mut focused = false;
+    while !shown || !released || !focused {
+        match second.next_event()? {
+            Event::Frame { surface: Surface::Toplevel, id: 11, .. } => shown = true,
+            Event::Released { id: 11 } => released = true,
+            Event::KeyboardEnter { surface: Surface::Toplevel, .. } => focused = true,
+            _ => {}
+        }
+    }
+    let (mut stream, _) = ack.accept()?;
+    stream.read_exact(&mut byte)?;
+    if byte != [1] { return Err("invalid second toplevel acknowledgment".into()); }
+    loop {
+        if let Event::KeyboardLeave { surface: Surface::Toplevel, .. } = window.next_event()? { break; }
+    }
+    drop(second);
+    let (mut stream, _) = ack.accept()?;
+    stream.read_exact(&mut byte)?;
+    if byte != [1] { return Err("invalid focus restore acknowledgment".into()); }
+    loop {
+        if let Event::KeyboardEnter { surface: Surface::Toplevel, .. } = window.next_event()? { break; }
+    }
     Ok(())
 }
 

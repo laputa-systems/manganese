@@ -41,7 +41,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         reader.next()?;
     }
     UnixStream::connect(runtime.join("ack.sock"))?.write_all(&[1])?;
-    for expected in [[22, 21, 20, 255, 0, 0, 0, 255], [7, 8, 9, 255, 0, 0, 0, 255]] {
+    for expected in [[22, 21, 20, 255, 0, 0, 0, 255], [7, 8, 9, 255, 0, 0, 0, 255], [33, 32, 31, 255, 0, 0, 0, 255], [7, 8, 9, 255, 0, 0, 0, 255]] {
         loop {
             if fs::read(output.join("frame.rgba"))? == expected { break; }
             reader.next()?;
