@@ -6,7 +6,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use crate::handler::SessionSink;
 
-const MAX_SESSION_NAVIGATIONS: usize = 50;
+const MAX_PENDING_SESSION_NAVIGATIONS: usize = 128;
+const MAX_PENDING_SESSION_URL_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiscoveryFilter(pub Vec<(Option<String>, bool)>);
@@ -59,6 +60,7 @@ pub struct Target {
     session_namespace: String,
     session_navigations: Vec<String>,
     session_navigation_overflow: bool,
+    session_navigation_bytes: usize,
     closed: smol::channel::Receiver<()>,
     close: smol::channel::Sender<()>,
     pub(crate) attachments: Arc<AtomicUsize>,
@@ -69,7 +71,7 @@ impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: Vec::new(), session_navigation_overflow: false, close, closed,
+        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: Vec::new(), session_navigation_overflow: false, session_navigation_bytes: 0, close, closed,
             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
     }
 
@@ -195,8 +197,11 @@ impl Registry {
         let changed = target.url != url;
         target.url = url.to_owned();
         if session_history {
-            if target.session_navigations.len() < MAX_SESSION_NAVIGATIONS { target.session_navigations.push(url.to_owned()); }
-            else { target.session_navigation_overflow = true; }
+            let bytes = target.session_navigation_bytes.checked_add(url.len());
+            if target.session_navigations.len() < MAX_PENDING_SESSION_NAVIGATIONS && bytes.is_some_and(|size| size <= MAX_PENDING_SESSION_URL_BYTES) {
+                target.session_navigation_bytes = bytes.expect("the checked byte count exists");
+                target.session_navigations.push(url.to_owned());
+            } else { target.session_navigation_overflow = true; }
         }
         target.verified_chain = chain;
         if changed { self.publish_changed(id); }
@@ -373,7 +378,7 @@ mod tests {
         let mut registry = launch();
         registry.enable_session_history();
         let lifetime = registry.get("1").unwrap().closed();
-        for index in 0..=MAX_SESSION_NAVIGATIONS {
+        for index in 0..=MAX_PENDING_SESSION_NAVIGATIONS {
             assert!(registry.commit_navigation("1", &lifetime, &format!("https://example.test/{index}"), None));
         }
         assert!(registry.get("1").unwrap().session_navigations().is_none());

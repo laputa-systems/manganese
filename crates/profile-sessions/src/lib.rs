@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+const MAX_SESSION_HISTORY_ENTRIES: usize = 50;
+
 /// A tab recovered from a Chromium session command log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoredTab {
@@ -19,6 +21,16 @@ struct Tab {
     selected: i32,
     namespace: Option<String>,
     navigations: BTreeMap<i32, String>,
+}
+
+struct ReplayedTab {
+    id: i32,
+    window: i32,
+    order: i32,
+    selected: i32,
+    last: i32,
+    count: usize,
+    tab: RestoredTab,
 }
 
 fn valid_namespace(namespace: &str) -> bool {
@@ -60,10 +72,10 @@ fn exact(data: &[u8], length: usize) -> io::Result<()> {
 /// # Errors
 /// Rejects invalid headers, truncated records, and unsupported navigation pruning.
 pub fn decode(data: &[u8]) -> io::Result<Vec<RestoredTab>> {
-    Ok(replay(data)?.0.into_iter().map(|(_, _, _, _, _, tab)| tab).collect())
+    Ok(replay(data)?.0.into_iter().map(|entry| entry.tab).collect())
 }
 
-fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, i32, i32, RestoredTab)>, i32)> {
+fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32)> {
     if data.get(..8) != Some(b"SNSS\x03\0\0\0") { return Err(invalid()); }
     let mut cursor = 8;
     let mut tabs = BTreeMap::<i32, Tab>::new();
@@ -118,14 +130,18 @@ fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, i32, i32, RestoredTab)
         if windows.len() > 1 {
             return Err(io::Error::new(ErrorKind::Unsupported, "multiple windows are unsupported"));
         }
+        if tab.navigations.len() > MAX_SESSION_HISTORY_ENTRIES {
+            return Err(io::Error::new(ErrorKind::Unsupported, "session history exceeds Chromium's supported limit"));
+        }
         let namespace = tab.namespace.ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "tab has no session namespace"))?;
         if !namespaces.insert(namespace.clone()) { return Err(invalid()); }
         let (_, url) = tab.navigations.range(tab.selected..).next().or_else(|| tab.navigations.last_key_value()).ok_or_else(invalid)?;
         let last_index = *tab.navigations.last_key_value().ok_or_else(invalid)?.0;
-        restored.push((tab.order, id, window, tab.selected, last_index, RestoredTab { url: url.clone(), namespace }));
+        restored.push(ReplayedTab { id, window, order: tab.order, selected: tab.selected, last: last_index,
+            count: tab.navigations.len(), tab: RestoredTab { url: url.clone(), namespace } });
     }
-    restored.sort_by_key(|(order, _, _, _, _, _)| *order);
-    Ok((restored.into_iter().map(|(order, id, window, selected, last, tab)| (id, window, order, selected, last, tab)).collect(), max_id))
+    restored.sort_by_key(|entry| entry.order);
+    Ok((restored, max_id))
 }
 
 /// Opens the latest Chromium session file in a profile.
@@ -302,7 +318,19 @@ mod tests {
         let updated = update_log(created.clone(), &[SessionUpdate { tab: next.clone(), navigations: vec![tab.url, next.url.clone()] }]).unwrap();
         assert!(updated.starts_with(&created));
         assert_eq!(decode(&updated).unwrap(), vec![next]);
-        assert_eq!(replay(&updated).unwrap().0[0].4, 1);
+        assert_eq!(replay(&updated).unwrap().0[0].last, 1);
+    }
+    #[test]
+    fn rejects_new_navigations_that_would_prune_existing_history() {
+        let first = RestoredTab { url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let mut log = encode(&[first.clone()]).unwrap();
+        for index in 1..49 { append_navigation(&mut log, 2, index, &format!("http://example.test/{index}")).unwrap(); }
+        let selected = RestoredTab { url: "http://example.test/48".into(), ..first.clone() };
+        let one = RestoredTab { url: "http://example.test/49".into(), ..first.clone() };
+        let two = RestoredTab { url: "http://example.test/50".into(), ..first };
+        assert!(update_log(log.clone(), &[SessionUpdate { tab: one.clone(), navigations: vec![selected.url.clone(), one.url] }]).is_ok());
+        let error = update_log(log, &[SessionUpdate { tab: two.clone(), navigations: vec![selected.url, "http://example.test/49".into(), two.url] }]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
     #[test]
     fn navigation_from_an_earlier_history_entry_is_rejected() {
@@ -421,7 +449,7 @@ fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate]) -> io::Result<Vec<u8>> {
     let (previous, mut next_id) = replay(&log)?;
     if previous.is_empty() && tabs.is_empty() { return Ok(log); }
     let window = match previous.first() {
-        Some((_, window, _, _, _, _)) => *window,
+        Some(entry) => entry.window,
         None => {
             next_id = next_id.checked_add(1).ok_or_else(invalid)?;
             let mut payload = Vec::new();
@@ -435,37 +463,45 @@ fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate]) -> io::Result<Vec<u8>> {
     for update in tabs {
         if !valid_namespace(&update.tab.namespace) || !seen.insert(&update.tab.namespace) { return Err(invalid()); }
     }
-    for (id, _, _, selected, last, old) in &previous {
-        match tabs.iter().find(|update| update.tab.namespace == old.namespace) {
+    for entry in &previous {
+        match tabs.iter().find(|update| update.tab.namespace == entry.tab.namespace) {
             Some(update) => {
-                let mut index = *last;
-                let mut current = old.url.as_str();
+                let mut index = entry.last;
+                let mut current = entry.tab.url.as_str();
                 let mut urls = update.navigations.iter();
-                if urls.clone().next().is_some_and(|url| url == &old.url) { urls.next(); }
-                if selected != last && (urls.len() > 0 || update.tab.url != old.url) {
+                if urls.clone().next().is_some_and(|url| url == &entry.tab.url) { urls.next(); }
+                let final_extra = usize::from(urls.clone().last().map_or(current, String::as_str) != update.tab.url);
+                if entry.count.checked_add(urls.len()).and_then(|count| count.checked_add(final_extra)).is_none_or(|count| count > MAX_SESSION_HISTORY_ENTRIES) {
+                    return Err(io::Error::new(ErrorKind::Unsupported, "session history limit would prune existing entries"));
+                }
+                if entry.selected != entry.last && (urls.len() > 0 || update.tab.url != entry.tab.url) {
                     return Err(io::Error::new(ErrorKind::Unsupported, "navigation from a nonfinal history entry is unsupported"));
                 }
                 for url in urls {
                     index = index.checked_add(1).ok_or_else(invalid)?;
-                    append_navigation(&mut log, *id, index, url)?;
+                    append_navigation(&mut log, entry.id, index, url)?;
                     current = url;
                 }
                 if current != update.tab.url {
                     index = index.checked_add(1).ok_or_else(invalid)?;
-                    append_navigation(&mut log, *id, index, &update.tab.url)?;
+                    append_navigation(&mut log, entry.id, index, &update.tab.url)?;
                 }
             }
             None => {
                 let mut closed = vec![0; 16];
-                closed[..4].copy_from_slice(&id.to_le_bytes());
+                closed[..4].copy_from_slice(&entry.id.to_le_bytes());
                 append_record(&mut log, 16, &closed)?;
             }
         }
     }
     for (order, update) in tabs.iter().enumerate() {
-        if previous.iter().any(|(_, _, _, _, _, old)| old.namespace == update.tab.namespace) { continue; }
+        if previous.iter().any(|entry| entry.tab.namespace == update.tab.namespace) { continue; }
         next_id = next_id.checked_add(1).ok_or_else(invalid)?;
         let initial = update.navigations.first().unwrap_or(&update.tab.url);
+        let final_extra = usize::from(update.navigations.last().unwrap_or(initial) != &update.tab.url);
+        if update.navigations.len().max(1).checked_add(final_extra).is_none_or(|count| count > MAX_SESSION_HISTORY_ENTRIES) {
+            return Err(io::Error::new(ErrorKind::Unsupported, "session history limit would prune existing entries"));
+        }
         let first = RestoredTab { url: initial.clone(), namespace: update.tab.namespace.clone() };
         append_tab(&mut log, window, next_id, i32::try_from(order).map_err(|_| invalid())?, &first)?;
         let mut index = 0_i32;
