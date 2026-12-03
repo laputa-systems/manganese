@@ -19,7 +19,7 @@ from witness_signals import run_interruptible
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, epilog='Example: capacity.py /path/to/chrome /path/to/document_service. Ctrl-C stops the witness and removes its scratch profile.')
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Example: capacity.py /path/to/chrome /path/to/document_service. Ctrl-C stops the witness, removes its scratch profile and exits by SIGINT (130 in a shell). Further interrupts are ignored during cleanup.')
     parser.add_argument('browser', type=Path, help='pinned Hydrogen executable')
     parser.add_argument('launcher', type=Path, help='ordinary musl document_service executable')
     args = parser.parse_args()
