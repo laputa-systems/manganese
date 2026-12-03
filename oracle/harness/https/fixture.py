@@ -77,6 +77,16 @@ def b64(data):
     return base64.b64encode(data).decode()
 
 
+def install_policy(session, policy, policy_dir=POLICY_DIR, policy_file=POLICY_FILE):
+    contents = json.dumps(policy).encode()
+    encoded = b64(contents)
+    path = f'{policy_dir}/{policy_file}'
+    receipt = session.root(f'mkdir -p {policy_dir} && echo {encoded} | base64 -d > {path} && chmod 644 {path} && sha256sum < {path}',
+                           timeout=30)
+    if receipt.split()[:1] != [hashlib.sha256(contents).hexdigest()]:
+        raise RuntimeError('the reference browser container did not confirm installation of its managed certificate policy')
+
+
 def enterprise_policy(root_der, constrained=(), hints=(), distrusted=()):
     policy = {'CACertificates': [b64(root_der)]}
     if constrained:
@@ -188,13 +198,7 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
     session = launch.open_session(run_dir, archive)
     browser = None
     try:
-        contents = json.dumps(policy).encode()
-        encoded = b64(contents)
-        path = f'{policy_dir}/{policy_file}'
-        receipt = session.root(f'mkdir -p {policy_dir} && echo {encoded} | base64 -d > {path} && chmod 644 {path} && sha256sum < {path}',
-                               timeout=30)
-        if receipt.split()[:1] != [hashlib.sha256(contents).hexdigest()]:
-            raise RuntimeError('the reference browser container did not confirm installation of its managed certificate policy')
+        install_policy(session, policy, policy_dir, policy_file)
         _, browser = session.start_browser('headless', extra=extra)
         command = ['python3', '-B', '/https-fixture/sidecar.py', json.dumps(config)]
         mounts = {ROOT / 'oracle/harness/https': '/https-fixture:ro', files: '/fixture:ro'}

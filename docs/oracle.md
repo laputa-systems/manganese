@@ -422,6 +422,14 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery an_encoded_h2_document_keeps_its_verified_chain_after_restart
 ```
 
+Run `python3 -B oracle/harness/http-cache-tls/appliance_lifetime.py "$BROWSER_ROOT" "$DOCUMENT_SERVICE"`
+to check the appliance mount lifetime. The writer and reader run inside the appliance
+container. Each of the four Hydrogen/Manganese pairings returned the exact HTTPS
+document with one origin request across two browser launches. Replacing the
+container retained the profile, mounted a fresh `/tmp` and produced a second
+origin request. The witness checks that `/tmp/cache` is populated and resides
+on a different device from the profile. This case uses HTTP/1.1.
+
 The frozen sparse-range witness starts with a 206, reopens the range on disk, and
 fetches a disjoint range. An overlapping request fetches only its missing interval
 with `If-Range`. A full GET validates the contiguous cached prefix with `If-None-Match`

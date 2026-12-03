@@ -237,8 +237,9 @@ resulting `capture` directories. Create the trusted captures with the [TLS
 restart witness](oracle.md#document-downloads).
 
 **Remaining M3 service work.** Keep Session Storage, partitioning, quota and
-eviction with the storage service. Keep the remaining cache recovery and
-standard native `/tmp/cache` lifetime checks with HTTP cache. Keep upload
+eviction with the storage service. The appliance cache lifetime witness covers
+one cacheable HTTPS document across browser and container restarts in all four
+Hydrogen/Manganese pairings. General cache recovery and eviction remain open. Keep upload
 service APIs and remaining download transfer cases with downloads.
 Keep the EventSource renderer binding, remaining network policy,
 authentication and TLS cases, and the missing Web Crypto operations with
