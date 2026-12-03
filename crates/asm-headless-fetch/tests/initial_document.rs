@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,16 +85,22 @@ fn blink_process_cleans_up_after_early_write_failure() {
     assert_ne!(pollfd.revents & libc::POLLIN, 0);
 }
 
-fn create(service: &NavigationService, url: &str, mode: &str) -> (Probe, String) {
+fn create_retained(service: &NavigationService, url: &str, mode: &str) -> (Probe, String, BufReader<ChildStdout>) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/initial_navigation.py");
     let address = format!("http://{}", service.endpoint().local_addr());
     let child = Command::new("python3").arg("-B").arg(script).args([&address, url, mode])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the appliance CDP client starts");
     let mut probe = Probe(child);
+    let mut output = BufReader::new(probe.0.stdout.take().unwrap());
     let mut target = String::new();
-    BufReader::new(probe.0.stdout.take().unwrap()).read_line(&mut target).expect("the client returned a target");
+    output.read_line(&mut target).expect("the client returned a target");
     assert!(!target.trim().is_empty(), "the client created a target");
-    (probe, target.trim().to_owned())
+    (probe, target.trim().to_owned(), output)
+}
+
+fn create(service: &NavigationService, url: &str, mode: &str) -> (Probe, String) {
+    let (probe, target, _output) = create_retained(service, url, mode);
+    (probe, target)
 }
 
 fn page(service: &NavigationService, url: &str) -> (Probe, String) { create(service, url, "attach") }
@@ -962,6 +968,69 @@ fn completed_navigation_reaches_blink() {
         drop(service);
         relay.stop_and_join();
     }
+}
+
+#[test]
+#[ignore = "requires the retained Blink session executable and pinned data"]
+fn consecutive_navigations_reach_one_blink_frame() {
+    asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
+    let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink session executable");
+    let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
+    let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
+    let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
+    let observations: Vec<_> = oracle.lines().collect();
+    assert_eq!(observations.len(), 8, "two Hydrogen observations");
+    let pages = [include_str!("../../../oracle/harness/blink-embed/pages/first.html"),
+                 include_str!("../../../oracle/harness/blink-embed/pages/second.html")];
+    let response = |html: &str| RelayMode::Capture { response: format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).into_bytes() };
+    let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /first\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![redirect, response(pages[0]), response(pages[1])]));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let first_url = observations[0].strip_suffix("/first").unwrap().to_owned() + "/redirect";
+    let (mut probe, frame, mut probe_output) = create_retained(&service, &first_url, "attach");
+    let mut command = Command::new("timeout");
+    command.args(["-k", "5", "60"]).arg(&executable).arg(&icu).arg(&snapshot).arg("--session")
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut process = BlinkProcess::spawn(&mut command).expect("the Blink session starts");
+    let mut previous_loader = None;
+    for index in 0..2 {
+        if index == 1 {
+            let input = probe.0.stdin.as_mut().unwrap();
+            writeln!(input, "navigate-to {}", observations[4]).unwrap();
+            input.flush().unwrap();
+            let mut reply = String::new();
+            probe_output.read_line(&mut reply).unwrap();
+            assert_eq!(reply.trim(), "navigated");
+        }
+        let document = completion(&service, &frame);
+        assert_eq!(document.frame_id, frame);
+        if let Some(previous) = previous_loader.as_ref() { assert_ne!(&document.loader_id, previous); }
+        previous_loader = Some(document.loader_id);
+        let response = document.outcome.unwrap();
+        let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+            .map(|(_, value)| value.as_slice()).expect("response content type");
+        let fields = [document.final_url.as_bytes(), mime, response.body.as_slice()];
+        let input = process.child.stdin.as_mut().unwrap();
+        for field in fields { input.write_all(&u32::try_from(field.len()).unwrap().to_le_bytes()).unwrap(); }
+        for field in fields { input.write_all(field).unwrap(); }
+        input.flush().unwrap();
+        let output = process.child.stdout.as_mut().unwrap();
+        let mut length = [0; 4];
+        output.read_exact(&mut length).unwrap();
+        let length = u32::from_le_bytes(length) as usize;
+        assert!((1..=1024).contains(&length), "invalid Blink result length: {length}");
+        let mut result = vec![0; length];
+        output.read_exact(&mut result).unwrap();
+        assert_eq!(result, observations[index * 4..index * 4 + 4].join("\n").as_bytes());
+    }
+    drop(process.child.stdin.take());
+    let (status, output) = process.finish().unwrap();
+    assert!(status.success(), "Blink session failed: {status}");
+    assert!(output.is_empty(), "unexpected trailing Blink output");
+    finish(&mut probe, "close");
+    drop(service);
+    relay.stop_and_join();
 }
 
 #[test]

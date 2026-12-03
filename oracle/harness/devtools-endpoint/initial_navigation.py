@@ -22,6 +22,14 @@ def create(endpoint: str, url: str, attach: bool) -> None:
             target = client.send('Target.createTarget', {'url': url})['targetId']
         print(target, flush=True)
         action = input()
+        while action.startswith('navigate-to '):
+            if session is None:
+                raise ValueError('navigation needs an attached session')
+            reply = client.send('Page.navigate', {'url': action.removeprefix('navigate-to ')}, session=session)
+            if reply.get('errorText'):
+                raise ValueError(f'navigation failed: {reply}')
+            print('navigated', flush=True)
+            action = input()
         if action == 'inspect':
             info = client.send('Target.getTargetInfo', {'targetId': target})['targetInfo']
             if info['targetId'] != target or info['url'] != url:

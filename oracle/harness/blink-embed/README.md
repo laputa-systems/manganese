@@ -72,13 +72,17 @@ export MANGANESE_BLINK_SNAPSHOT="$BLINK_OUTPUT/snapshot_blob.bin"
 export MANGANESE_BLINK_ORACLE="$TMPDIR/blink-hydrogen.txt"
 cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test initial_document completed_navigation_reaches_blink -- --exact --ignored
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test initial_document consecutive_navigations_reach_one_blink_frame -- --exact --ignored
 ```
 
 The test triggers navigation through the existing document service, then passes
 its completed response URL, content type and bytes to the Rust reference host.
 The first navigation redirects. Blink's document URL, base URL, text and element
-bounds are compared with the Hydrogen capture. The reference accepts UTF-8 HTML
-bodies shorter than 64 KiB and starts a fresh Blink process for each response.
-This harness handoff is not connected to the ordinary product launcher, does not
-exercise same-frame replacement, and does not resolve the Cargo runtime or GLib
-closure described above.
+bounds are compared with the Hydrogen capture. The first test starts a fresh
+Blink process for each response. The session test sends both completions to the
+same frame, waiting for each result before starting the next navigation. It checks
+that both completions name the same frame and have different loader IDs. The
+reference accepts UTF-8 HTML bodies shorter than 64 KiB. This harness handoff is
+not connected to the ordinary product launcher and does not resolve the Cargo
+runtime or GLib closure described above.
