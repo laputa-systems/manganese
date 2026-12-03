@@ -32,6 +32,10 @@ pub struct PopupPosition {
 #[derive(Debug)]
 pub enum Event {
     Configure { width: i32, height: i32 },
+    OutputGeometry { name: u32, x: i32, y: i32, physical_width: i32, physical_height: i32, subpixel: wl_output::Subpixel, make: String, model: String, transform: wl_output::Transform },
+    OutputMode { name: u32, width: i32, height: i32, refresh_millihz: i32, current: bool, preferred: bool },
+    OutputScale { name: u32, scale: i32 },
+    OutputDone { name: u32 },
     Frame { surface: Surface, id: u64, time: u32 },
     FrameCancelled { surface: Surface, id: u64 },
     Released { id: u64 },
@@ -62,6 +66,7 @@ pub enum Event {
 }
 
 struct Handler;
+struct OutputHandler { name: u32 }
 struct BufferId(u64);
 struct FrameHandler { id: u64, generation: u64 }
 
@@ -164,7 +169,7 @@ impl Window {
         let compositor: wl_compositor::WlCompositor = registry.bind_singleton(1..=4, &qh, NoopIgnore)?;
         let shm = registry.bind_singleton(1..=1, &qh, NoopIgnore)?;
         let wm_base: xdg_wm_base::XdgWmBase = registry.bind_singleton(1..=1, &qh, Handler)?;
-        let output = registry.bind_all(1..=2, &qh, |_| NoopIgnore)?;
+        let output = registry.bind_all(2..=2, &qh, |global| OutputHandler { name: global.name })?;
         let seat = registry.bind_all(3..=5, &qh, |_| Handler)?;
         if output.is_empty() || seat.len() != 1 {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Wayland output missing or seat count unsupported").into());
@@ -384,6 +389,26 @@ impl Drop for Window {
     }
 }
 
+impl Dispatch<wl_output::WlOutput, State> for OutputHandler {
+    fn event(&self, state: &mut State, _: &wl_output::WlOutput, event: wl_output::Event, _: &Connection, _: &QueueHandle<State>) {
+        match event {
+            wl_output::Event::Geometry { x, y, physical_width, physical_height, subpixel, make, model, transform } => {
+                if physical_width < 0 || physical_height < 0 || make.len() > 4096 || model.len() > 4096 { state.invalid_event = true; }
+                else { state.emit(Event::OutputGeometry { name: self.name, x, y, physical_width, physical_height, subpixel, make, model, transform }); }
+            }
+            wl_output::Event::Mode { flags, width, height, refresh } => {
+                if width <= 0 || height <= 0 || refresh < 0 { state.invalid_event = true; }
+                else { state.emit(Event::OutputMode { name: self.name, width, height, refresh_millihz: refresh, current: flags.contains(wl_output::Mode::Current), preferred: flags.contains(wl_output::Mode::Preferred) }); }
+            }
+            wl_output::Event::Scale { factor } => {
+                if factor <= 0 { state.invalid_event = true; }
+                else { state.emit(Event::OutputScale { name: self.name, scale: factor }); }
+            }
+            wl_output::Event::Done => state.emit(Event::OutputDone { name: self.name }),
+            _ => {}
+        }
+    }
+}
 impl Dispatch<wl_data_device::WlDataDevice, State> for Handler {
     fn event(&self, state: &mut State, _: &wl_data_device::WlDataDevice, event: wl_data_device::Event, _: &Connection, _: &QueueHandle<State>) {
         match event {
