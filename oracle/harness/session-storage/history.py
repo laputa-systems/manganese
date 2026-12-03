@@ -11,8 +11,10 @@ from witness_signals import run_interruptible
 
 
 def main() -> None:
-    browser, profile, mode = sys.argv[1:]
-    base = "data:text/html,"
+    if len(sys.argv) not in (4, 5) or sys.argv[3] not in ("capture", "verify"):
+        raise SystemExit("usage: history.py BROWSER PROFILE {capture,verify} [URL_PREFIX]")
+    browser, profile, mode = sys.argv[1:4]
+    base = sys.argv[4] if len(sys.argv) == 5 else "data:text/html,"
     first, second, third = (base + name for name in ("first", "second", "third"))
     process, client = start(Path(browser), Path(profile), mode == "verify")
     try:
@@ -26,11 +28,17 @@ def main() -> None:
             history = client.send("Page.getNavigationHistory", session=page)
             prior, = [entry for entry in history["entries"] if entry["url"] == first]
             client.send("Page.navigateToHistoryEntry", {"entryId": prior["id"]}, session=page)
-            client.wait_event("Page.loadEventFired", session=page)
-            history = client.send("Page.getNavigationHistory", session=page)
+            deadline = time.monotonic() + 15
+            while True:
+                history = client.send("Page.getNavigationHistory", session=page)
+                if history["entries"][history["currentIndex"]]["id"] == prior["id"]:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Back did not select the prior entry: {history}")
+                time.sleep(.05)
             urls = [entry["url"] for entry in history["entries"]]
             assert urls[history["currentIndex"]:] == [first, second], urls
-        elif mode == "verify":
+        else:
             deadline = time.monotonic() + 15
             while True:
                 targets = client.send("Target.getTargets")["targetInfos"]
@@ -45,8 +53,6 @@ def main() -> None:
             urls = [entry["url"] for entry in history["entries"]]
             assert urls[-2:] == [first, third] and second not in urls, urls
             assert history["currentIndex"] == len(urls) - 1, history
-        else:
-            raise ValueError(mode)
         client.send("Browser.close")
         if process.wait(timeout=15) != 0:
             raise RuntimeError("Hydrogen did not close cleanly")

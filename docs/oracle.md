@@ -2155,7 +2155,15 @@ cargo test --locked --offline --target x86_64-unknown-linux-musl -p profile-sess
 
 Hydrogen saves a tab with forward history. Manganese branches from its selected
 entry. After restart, Hydrogen's `Page.getNavigationHistory` returns the original
-page and the new current page in order. Multiple windows and eviction when
+page and the new current page in order. The ordinary musl document launcher
+also passed this comparison using an HTTP origin. Run `history.py BROWSER PROFILE
+capture http://127.0.0.1:PORT/` against a local HTML server. Mount that profile
+at `/profile`, start the launcher with `--restore-last-session` and forward its
+SOCKS requests to the server. Once the restored document commits, enable
+`Network` on its target, navigate to `/third`, wait for `Network.loadingFinished`
+and close the browser. Run the same script with `verify` in place of `capture`.
+The launcher requested `/first` and `/third`, in order, and Hydrogen reopened
+the latter with the former as its previous history entry. Multiple windows and eviction when
 appending past the 50-entry limit remain open.
 
 The Local Storage owner consumes the public `leveldb::open_db`,
