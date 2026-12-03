@@ -1,6 +1,7 @@
 """Link the Rust/V8 smoke against pinned production Chromium objects, for early evidence only."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import shlex
@@ -22,6 +23,17 @@ def main() -> None:
     output = args.output.resolve()
     if output.is_relative_to(out) or output.exists():
         parser.error('output must be a new directory outside the GN output')
+    expected = {
+        'args.gn': 'decfbfc4c83745b54a702f1bb39a2c9565dd4d768c815f4ba7426a651c2963ba',
+        'obj/v8/regexp_fuzzer.ninja': '8bd269fc80bd451b30435a1218521bb99398f3a974b4364ba856395f5babb563',
+        'obj/chrome/chrome_initial.ninja': 'aa9c208592fe365b6ff45a8d9adfc49c4a05539f3550fce4612e32b2a55da987',
+        'snapshot_blob.bin': '29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e',
+    }
+    for relative, digest in expected.items():
+        with (out / relative).open('rb') as stream:
+            actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if actual != digest:
+            raise ValueError(f'pinned production input differs: {relative}: {actual}')
     snapshot = (out / 'snapshot_blob.bin').resolve(strict=True)
     configuration = (out / 'args.gn').read_text().splitlines()
     if 'is_musl = true' not in configuration or 'is_component_build = false' not in configuration:
