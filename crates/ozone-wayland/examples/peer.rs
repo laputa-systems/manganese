@@ -14,8 +14,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     names.sort_unstable();
     let expected = ["wl_compositor", "wl_data_device_manager", "wl_output", "wl_seat", "wl_shm", "wl_subcompositor", "xdg_wm_base"];
     if names != expected { return Err(format!("unexpected globals {names:?}").into()); }
+    let mut keyboard_focus = false;
     let (width, height) = loop {
-        if let Event::Configure { width, height } = window.next_event()? { break (width, height); }
+        match window.next_event()? {
+            Event::Configure { width, height } => break (width, height),
+            Event::KeyboardEnter { .. } => keyboard_focus = true,
+            _ => {}
+        }
     };
     if (width, height) != (2, 1) { return Err(format!("unexpected size {width}x{height}").into()); }
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
@@ -24,6 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut key_up = false;
     let mut button = false;
     let mut button_up = false;
+    let mut motion = false;
     let ack = UnixListener::bind(runtime.join("ack.sock"))?;
     for buffer_width in [width, 1] {
         if buffer_width == 1 {
@@ -43,6 +49,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::Key { key: 30, pressed: false } => key_up = true,
                 Event::PointerButton { button: 0x110, pressed: true } => button = true,
                 Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
+                Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
+                Event::KeyboardEnter { .. } => keyboard_focus = true,
                 _ => {}
             }
         }
@@ -51,12 +59,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         stream.read_exact(&mut byte)?;
         if byte != [1] { return Err("invalid frame acknowledgment".into()); }
     }
-    while !key || !key_up || !button || !button_up {
+    while !key || !key_up || !button || !button_up || !motion || !keyboard_focus {
         match window.next_event()? {
             Event::Key { key: 30, pressed: true } => key = true,
                 Event::Key { key: 30, pressed: false } => key_up = true,
             Event::PointerButton { button: 0x110, pressed: true } => button = true,
                 Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
+                Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
+                Event::KeyboardEnter { .. } => keyboard_focus = true,
             Event::Close => return Err("unexpected close".into()),
             _ => {}
         }

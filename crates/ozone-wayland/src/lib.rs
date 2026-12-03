@@ -10,7 +10,7 @@ use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Event {
     Configure { width: i32, height: i32 },
     Frame { time: u32 },
@@ -18,6 +18,11 @@ pub enum Event {
     Close,
     Key { key: u32, pressed: bool },
     PointerButton { button: u32, pressed: bool },
+    PointerMotion { time: u32, x: f64, y: f64 },
+    PointerEnter { serial: u32, x: f64, y: f64 },
+    PointerLeave { serial: u32 },
+    KeyboardEnter { serial: u32 },
+    KeyboardLeave { serial: u32 },
 }
 
 struct Handler;
@@ -147,23 +152,30 @@ impl Dispatch<wl_seat::WlSeat, State> for Handler {
 }
 impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
     fn event(&self, state: &mut State, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<State>) {
-        if let wl_keyboard::Event::Key { key, state: key_state, .. } = event {
-            match key_state {
+        match event {
+            wl_keyboard::Event::Key { key, state: key_state, .. } => match key_state {
                 wl_keyboard::KeyState::Pressed => state.emit(Event::Key { key, pressed: true }),
                 wl_keyboard::KeyState::Released => state.emit(Event::Key { key, pressed: false }),
                 _ => state.invalid_event = true,
-            }
+            },
+            wl_keyboard::Event::Enter { serial, .. } => state.emit(Event::KeyboardEnter { serial }),
+            wl_keyboard::Event::Leave { serial, .. } => state.emit(Event::KeyboardLeave { serial }),
+            _ => {}
         }
     }
 }
 impl Dispatch<wl_pointer::WlPointer, State> for Handler {
     fn event(&self, state: &mut State, _: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &Connection, _: &QueueHandle<State>) {
-        if let wl_pointer::Event::Button { button, state: button_state, .. } = event {
-            match button_state {
+        match event {
+            wl_pointer::Event::Button { button, state: button_state, .. } => match button_state {
                 wl_pointer::ButtonState::Pressed => state.emit(Event::PointerButton { button, pressed: true }),
                 wl_pointer::ButtonState::Released => state.emit(Event::PointerButton { button, pressed: false }),
                 _ => state.invalid_event = true,
-            }
+            },
+            wl_pointer::Event::Motion { time, surface_x, surface_y } => state.emit(Event::PointerMotion { time, x: surface_x, y: surface_y }),
+            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => state.emit(Event::PointerEnter { serial, x: surface_x, y: surface_y }),
+            wl_pointer::Event::Leave { serial, .. } => state.emit(Event::PointerLeave { serial }),
+            _ => {}
         }
     }
 }
