@@ -1,18 +1,18 @@
 version 2
 box sqlite
-revision 55c22b8685f158442f1d2ac4876a37e14292a4cf
+revision 16c2f6358ad9140154245210211c6314ba329ffb
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:862769c2c4cfda4ed9726292bf6c906ad6ed6985b0a97588fa42a3f2e1a7b485
 corpus sha256:ef6c9fcd063458abc722ac9ca865d020c4bf0493f22a42f24b779d5e74ce0a8b seen 398 holdout 260
 oracle .work/tmp/sqlite/oracle sha256:1c2a592f6f28edb947f0315a92d8f5044f1731625bfab40606f8ec8a73a51ac7
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/sqlite sha256:9a7a1fb32272a82d262d594b66e798f00910628157fc3782c2d2320c41790eb2
-dependencies cargo-lock sha256:9d335906d0c648cb635754c14534bb718a12dda0dd96ac1fb53de838e55d3524 tree sha256:c3aafedf1544897dfc09c5f593df5de842f3cd743da9e272395e4ce416aea795
-snapshot vendor/turso tree 76524fb105e699487054b7385ff846f60b47968d
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/sqlite sha256:e3f6b3305c500bdaa236a1b3bb8458e3aab2929b2e5fb5f402db14c862e4e5d4
+dependencies cargo-lock sha256:c8a052ba64f9c4ed406a5e515229dd7fbb013b28d5735c391598c2640f012792 tree sha256:f02ce3bd76781e93186714b0e64d821552fd319a9fd8ad727818a2ef02f8db39
+snapshot vendor/turso tree 506d49c1f5ebf251938668792928afbacb825509
 run seen exit 0 items 398 398
 run holdout exit 0 items 260 260
-run fuzz exit 0 seed 1 requested 20000 completed 20000
+run fuzz exit 0 seed 1796329478209305064 requested 20000 completed 20000
 run anchor make sqlite-anchor exit 0
 level source-harness met
 level frozen-browser met: make sqlite-anchor
