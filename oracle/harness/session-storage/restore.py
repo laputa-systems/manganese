@@ -65,10 +65,12 @@ def start(browser: Path, profile: Path, restore: bool) -> tuple[subprocess.Popen
 def observe(browser: Path, profile: Path, mode: str, origin: str, capture: Path | None) -> dict:
     process, client = start(browser, profile, False)
     try:
-        page = client.page()
-        client.send('Page.enable', session=page)
-        client.send('Page.navigate', {'url': origin + '/'}, session=page)
-        client.wait_event('Page.loadEventFired', session=page)
+        page = client.page(origin + '/')
+        deadline = time.monotonic() + 15
+        while client.evaluate(page, 'location.origin') != origin:
+            if time.monotonic() >= deadline:
+                raise RuntimeError('the initial page did not load')
+            time.sleep(.05)
         value = client.evaluate(page, "sessionStorage.setItem('name', 'value'); sessionStorage.getItem('name')")
         assert value == 'value'
         child_target = client.send('Target.createTarget', {'url': 'about:blank'}, session=page)['targetId']
@@ -93,6 +95,19 @@ def observe(browser: Path, profile: Path, mode: str, origin: str, capture: Path 
             popup = popup_reply['result'].get('value')
             print(json.dumps({'mode': mode, 'popup': popup}), flush=True)
             assert popup == {'before': 'value', 'parent': 'value'}
+        if mode == 'history':
+            client.send('Page.enable', session=page)
+            client.send('Page.navigate', {'url': origin + '/second'}, session=page)
+            client.wait_event('Page.loadEventFired', session=page)
+        if mode == 'windows':
+            result = client.send('Runtime.evaluate', {'userGesture': True, 'returnByValue': True,
+                'expression': "window.open('/', '_blank', 'popup,width=400,height=300') !== null"}, session=page)
+            assert result['result']['value'] is True
+            deadline = time.monotonic() + 15
+            while len([item for item in client.send('Target.getTargets')['targetInfos'] if item['type'] == 'page' and item['url'].startswith(origin)]) < 2:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('the popup did not load')
+                time.sleep(.05)
         if mode == 'abrupt-flushed':
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
@@ -101,7 +116,7 @@ def observe(browser: Path, profile: Path, mode: str, origin: str, capture: Path 
                 time.sleep(.05)
             else:
                 raise RuntimeError('session log was not persisted')
-        if mode == 'clean':
+        if mode in ('clean', 'history', 'windows'):
             client.send('Browser.close')
             exit_code = process.wait(timeout=15)
             assert exit_code == 0
@@ -144,7 +159,7 @@ def observe(browser: Path, profile: Path, mode: str, origin: str, capture: Path 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('browser', type=Path)
-    parser.add_argument('modes', nargs='*', choices=('clean', 'abrupt', 'abrupt-flushed'))
+    parser.add_argument('modes', nargs='*', choices=('clean', 'history', 'windows', 'abrupt', 'abrupt-flushed'))
     parser.add_argument('--capture', type=Path)
     args = parser.parse_args()
     browser = args.browser.resolve()

@@ -2046,8 +2046,8 @@ before publishing events to enabled sessions at the same origin. An unchanged se
 a missing removal emit no event. The browser matches Hydrogen's key order by maintaining
 mutation order over the pinned hash table and rebuilding it from encoded keys when it
 opens the database. Both transports pass the 34-case DevTools witness. A separate service
-restart reads back the exact lone surrogates written through DevTools. Session Storage,
-partitioned areas and renderer bindings remain open.
+restart reads back the exact lone surrogates written through DevTools. Partitioned
+areas and renderer bindings remain open.
 [DOM Storage witness](../oracle/harness/dom-storage/witness.py)
 
 ```sh
@@ -2057,7 +2057,31 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test cdp_delivery devtools_local_storage_reopens_persistent_values_after_browser_restart
 ```
 
-The owner makes no change to `crates/leveldb`. It consumes the public `leveldb::open_db`,
+With `--restore-last-session`, the document service reads the latest
+`Default/Sessions/Session_*` log and the corresponding tab namespaces in
+the profile's Session Storage database. On clean shutdown it preserves the
+existing commands and appends supported changes. An ordinary launch preserves
+the prior session log. Use the profile with one browser at a time. Manganese
+restore clients coordinate with an advisory lock and detect changes to the
+saved log. Hydrogen uses its own profile ownership mechanism.
+
+To reproduce the live handoff, point `MANGANESE_FROZEN_BROWSER` at the verified
+Hydrogen executable and run the following test. Set `MANGANESE_SESSION_SCRATCH`
+to a directory on the filesystem under test. The fixture starts with both a
+populated session and a valid empty session, reopens each in Manganese twice,
+and checks the restored URL, UTF-16 storage and back navigation in Hydrogen.
+
+```sh
+cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session restored_session_storage_crosses_the_hydrogen_boundary -- --ignored --exact
+```
+
+The live comparison covered a single window and clean shutdown on a tmpfs
+profile, with both local and process-backed network services. Multiple
+windows, history pruning and navigation from a nonfinal history entry require
+additional session support.
+
+The Local Storage owner consumes the public `leveldb::open_db`,
 `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
 ReadOptions, WriteBatch, LdbIterator}` and the existing `DB::get_with_options`, `DB::write`,
 `DB::flush_background_work`, `DB::close` and iterator methods. The IndexedDB store added one
@@ -2369,7 +2393,7 @@ The crate reads the whole document into the accepted JSON stack and refuses file
   Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
   Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
   `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
-  LevelDB stores (Session Storage, `shared_proto_db`, Sync Data, Site Characteristics,
+  LevelDB stores (`shared_proto_db`, Sync Data, Site Characteristics,
   BudgetDatabase and the commerce databases) have no consumer yet.
 - The golden-box corpus/scoreboard for `profile-format` is still open.
 

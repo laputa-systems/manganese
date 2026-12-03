@@ -58,6 +58,7 @@ pub struct LocalStorageCommand {
     origin: String,
     is_local: bool,
     target_id: String,
+    namespace: String,
     operation: LocalStorageOperation,
     id: i32,
     sink: Weak<SessionSink>,
@@ -73,6 +74,8 @@ impl LocalStorageCommand {
     pub fn storage_origin(&self) -> &str { &self.origin }
     /// Whether the operation addresses local storage.
     pub fn is_local(&self) -> bool { self.is_local }
+    /// The target's persistent session-storage namespace.
+    pub fn session_namespace(&self) -> &str { &self.namespace }
     /// The lifetime of the target owning a session storage namespace.
     pub fn target_lifetime(&self) -> crate::endpoint::TargetLifetime { crate::endpoint::TargetLifetime::new(self.target_closed.clone()) }
     /// The requested operation.
@@ -272,7 +275,7 @@ impl Handler {
             b"DOMStorage.removeDOMStorageItem" => LocalStorageOperation::Remove { name: match &values[1] { Some(FieldValue::Utf16(name)) => name.clone(), _ => unreachable!() } },
             _ => LocalStorageOperation::Set { name: match &values[1] { Some(FieldValue::Utf16(name)) => name.clone(), _ => unreachable!() }, value: match &values[2] { Some(FieldValue::Utf16(value)) => value.clone(), _ => unreachable!() } },
         };
-        let request = LocalStorageCommand { origin: actual_origin.expect("a selected origin"), is_local, target_id: target_id.clone(), operation, id, sink: Arc::downgrade(sink), registry: Arc::downgrade(&self.registry), sessions: Arc::downgrade(&self.sessions), target_closed: target.closed(), document_replaced, answered: false };
+        let request = LocalStorageCommand { origin: actual_origin.expect("a selected origin"), is_local, target_id: target_id.clone(), namespace: target.session_namespace().to_owned(), operation, id, sink: Arc::downgrade(sink), registry: Arc::downgrade(&self.registry), sessions: Arc::downgrade(&self.sessions), target_closed: target.closed(), document_replaced, answered: false };
         drop(registry);
         drop(sender.try_send(request));
         answer(Vec::new())

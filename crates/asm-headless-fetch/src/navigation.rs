@@ -389,6 +389,7 @@ struct ResumeJob {
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
+    session_lease: Option<profile_sessions::SessionLease>,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     resources: Sender<ResourceJob>,
     resumes: Sender<ResumeJob>,
@@ -474,10 +475,44 @@ impl NavigationService {
         Self::start_for_profile(address, TransportConfig::local(relay, counter, tls), Some(NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None }), downloads)
     }
 
+    /// Starts a profile-backed browser and restores tabs from its last clean session.
+    /// Other browsers must not use the profile concurrently.
+    ///
+    /// # Errors
+    /// Rejects unreadable or unsupported session records and startup failures.
+    pub fn restore_with_profile_storage(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: NavigationProfile) -> io::Result<Self> {
+        Self::start_for_profile_with_restore(address, TransportConfig::local(relay, counter, tls), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(), true)
+    }
+
+    /// Starts the process-backed browser and restores tabs from its last clean session.
+    /// Other browsers must not use the profile concurrently.
+    ///
+    /// # Errors
+    /// Rejects unreadable or unsupported session records and startup failures.
+    pub fn restore_with_profile_and_network_role(address: SocketAddr, profile: NavigationProfile, role: NetworkRole) -> io::Result<Self> {
+        Self::start_for_profile_with_restore(address, TransportConfig::Process(role), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(), true)
+    }
+
     fn start_for_profile(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
+        Self::start_for_profile_with_restore(address, transport, profile, downloads, false)
+    }
+
+    fn start_for_profile_with_restore(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf, restore: bool) -> io::Result<Self> {
+        let session_lease = if restore {
+            let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
+            Some(profile_sessions::SessionLease::open(&profile.directory)?)
+        } else { None };
+        let mut registry = launch::random_registry();
+        if restore { registry.enable_session_history(); }
+        let restored = session_lease.as_ref().map_or_else(Vec::new, |lease| lease.tabs().to_vec());
+        let has_restored = !restored.is_empty();
+        if has_restored {
+            registry.close(launch::PAGE_ID);
+            for tab in restored { registry.restore(&tab.url, tab.namespace); }
+        }
         let network_diagnostics = matches!(transport, TransportConfig::Process(_)).then(|| Arc::new(OnceLock::new()));
         let diagnostics = network_diagnostics.clone();
-        let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), launch::random_registry())?;
+        let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), registry)?;
         let clears = endpoint.register_cache_owner()?;
         let storage_requests = endpoint.register_local_storage()?;
         let storage_profile = profile.as_ref().map(|profile| profile.directory.clone());
@@ -589,7 +624,12 @@ impl NavigationService {
             let _ = worker.join();
             return Err(error);
         }
-        Ok(Self { endpoint, completed, resources, resumes, network_diagnostics, stop: Some(stop), worker: Some(worker) })
+        if has_restored && let Err(error) = endpoint.navigate_initial_pages() {
+            stop.close();
+            let _ = worker.join();
+            return Err(error);
+        }
+        Ok(Self { endpoint, session_lease, completed, resources, resumes, network_diagnostics, stop: Some(stop), worker: Some(worker) })
     }
 
     /// Collects future requests in a bounded local trace shared by the browser and network processes.
@@ -654,7 +694,14 @@ impl NavigationService {
     /// Waits for browser shutdown and queued TransportSecurity writes, joins the document worker and releases the listener and sockets.
     pub fn wait_for_shutdown(mut self) -> io::Result<()> {
         self.worker.take().expect("the navigation service owns its worker").join()
-            .map_err(|_| io::Error::other("navigation worker failed during shutdown"))?
+            .map_err(|_| io::Error::other("navigation worker failed during shutdown"))??;
+        if let Some(lease) = &self.session_lease {
+            let tabs: Vec<_> = self.endpoint.session_pages()?.into_iter().map(|(url, namespace, navigations)| profile_sessions::SessionUpdate {
+                tab: profile_sessions::RestoredTab { url, namespace }, navigations,
+            }).collect();
+            lease.save_updates(&tabs)?;
+        }
+        Ok(())
     }
 
     /// Takes the most recent completion for `frame_id`.

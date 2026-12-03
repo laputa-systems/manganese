@@ -258,6 +258,7 @@ dependencies = [
  "profile-history",
  "profile-local-storage",
  "profile-preferences",
+ "profile-sessions",
  "runtime",
  "rustix",
  "rustls",
@@ -2790,6 +2791,9 @@ dependencies = [
 [[package]]
 name = "profile-sessions"
 version = "0.1.0"
+dependencies = [
+ "leveldb",
+]
 
 [[package]]
 name = "prost"
