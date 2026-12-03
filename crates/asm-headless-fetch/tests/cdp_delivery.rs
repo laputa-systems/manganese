@@ -17,6 +17,51 @@ const WITNESS_URL: &str = "https://verified.https.test/witness";
 const GZIP_DOCUMENT: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xb3\x51\x4c\xc9\x4f\x2e\xa9\x2c\x48\x55\xc8\x28\xc9\xcd\xb1\xb3\x29\xc9\x2c\xc9\x49\xb5\x4b\x49\x4d\xce\x4f\x49\x4d\xb1\xd1\x87\x70\x6d\x0a\xec\x92\xf2\x53\x2a\x15\x72\x13\x8b\xb2\x53\x8b\x6c\xf4\x0b\xec\x00\xca\x7c\xa1\xec\x37\x00\x00\x00";
 
 #[test]
+fn network_get_cookies_reads_the_navigation_cookie_authority() {
+    for process in [false, true] {
+        let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: contract_profile=persisted; Max-Age=86400; Path=/; HttpOnly; SameSite=Lax\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = if process {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+            command.arg("--network-role").arg(relay.address().to_string());
+            NavigationService::start_with_network_role(address, NetworkRole::spawn(command).unwrap()).unwrap()
+        } else { NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap() };
+        let target = format!("/devtools/page/{}", launch::PAGE_ID);
+        let mut page = Client::open(service.endpoint().local_addr(), &target);
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"http://forms.test/profile"}}"#);
+        assert!(page.read_text().contains(r#""id":1,"result""#));
+        assert_eq!(completion(&service).outcome.unwrap().status, 200);
+        let reference: serde_json_lenient::Value = serde_json_lenient::from_str(include_str!("../../../oracle/harness/cookie-manager/fixtures/get-cookies.json")).unwrap();
+        for (label, command) in [
+            ("explicit", br#"{"id":2,"method":"Network.getCookies","params":{"urls":["http://forms.test/"]}}"#.as_slice()),
+            ("default", br#"{"id":3,"method":"Network.getCookies"}"#.as_slice()),
+            ("empty", br#"{"id":4,"method":"Network.getCookies","params":{"urls":[]}}"#.as_slice()),
+            ("other", br#"{"id":5,"method":"Network.getCookies","params":{"urls":["http://other.test/"]}}"#.as_slice()),
+        ] {
+            page.send_text(command);
+            let reply: serde_json_lenient::Value = serde_json_lenient::from_str(&page.read_text()).unwrap();
+            let mut observed = reply["result"].clone();
+            for cookie in observed["cookies"].as_array_mut().unwrap() {
+                let expiry = cookie["expires"].as_f64().unwrap();
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+                assert!((expiry - now - 86400.0).abs() < 60.0);
+                cookie["expires"] = "<clock>".into();
+            }
+            assert_eq!(observed, reference[label], "{label}, process={process}");
+        }
+        page.send_text(br#"{"id":6,"method":"Network.getCookies","params":{"urls":["http://forms.test/","http://forms.test/"]}}"#);
+        let duplicate: serde_json_lenient::Value = serde_json_lenient::from_str(&page.read_text()).unwrap();
+        assert_eq!(duplicate["result"]["cookies"].as_array().unwrap().len(), 1);
+        page.send_text(br#"{"id":7,"method":"Network.getCookies","params":{"urls":[4]}}"#);
+        let invalid: serde_json_lenient::Value = serde_json_lenient::from_str(&page.read_text()).unwrap();
+        assert_eq!(invalid["error"]["code"], -32602);
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn fetch_pause_requires_the_owning_session_before_socks_egress() {
     for process in [false, true] {
         let mut relay = spawn_relay(RelayMode::Capture { response: PAGE.to_vec() });

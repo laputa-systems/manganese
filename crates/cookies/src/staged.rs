@@ -142,8 +142,7 @@ impl StagedCookieJar {
     pub fn cookie_list(&mut self, url: &url_parser::Url, options: &crate::CookieOptions,
         partitions: crate::PartitionCollection) -> Result<PendingCookieOperation<'_, crate::CookieList>, StagedCookieError> {
         self.begin()?;
-        self.jar.refresh_time();
-        let result = self.jar.jar.get(url, options, partitions);
+        let result = self.jar.cookie_list(url, options, partitions);
         self.pending(result)
     }
 

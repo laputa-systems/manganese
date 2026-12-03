@@ -31,7 +31,8 @@ pub(crate) struct ProcessDocuments {
 
 struct CookieQuery {
     url: String,
-    result: Sender<io::Result<String>>,
+    partition: Option<profile_cookies::PartitionKey>,
+    result: Sender<io::Result<Vec<profile_cookies::CanonicalCookie>>>,
 }
 
 struct NativeRequest {
@@ -115,9 +116,23 @@ impl ProcessDocuments {
     pub(crate) fn uses_cookie_owner(&self) -> bool { self.cookie_owner }
 
     pub(crate) async fn navigation_cookie_header(&self, url: &str) -> io::Result<String> {
+        let parsed = url::Url::parse(url).map_err(|_| protocol("invalid navigation cookie URL"))?;
+        let site = net_policy::site::SchemefulSite::of_url(&parsed).ok_or_else(|| protocol("invalid navigation cookie site"))?;
+        let partition = profile_cookies::PartitionKey { top_level_site: format!("{}://{}", site.scheme(), site.host()), has_cross_site_ancestor: false };
+        let cookies = self.cookie_list(url, Some(partition)).await?;
+        let mut header = String::new();
+        for cookie in cookies {
+            if !header.is_empty() { header.push_str("; "); }
+            if !cookie.name.is_empty() { header.push_str(&cookie.name); header.push('='); }
+            header.push_str(&cookie.value);
+        }
+        Ok(header)
+    }
+
+    pub(crate) async fn cookie_list(&self, url: &str, partition: Option<profile_cookies::PartitionKey>) -> io::Result<Vec<profile_cookies::CanonicalCookie>> {
         if !self.cookie_owner { return Err(protocol("network cookie owner is not active")); }
         let (result, receive) = smol::channel::bounded(1);
-        self.cookie_queries.send(CookieQuery { url: url.to_owned(), result }).await.map_err(|_| service_closed())?;
+        self.cookie_queries.send(CookieQuery { url: url.to_owned(), partition, result }).await.map_err(|_| service_closed())?;
         receive.recv().await.map_err(|_| service_closed())?
     }
 
@@ -294,7 +309,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
     } else { None };
     let mut cookie_sequence = 0u64;
     let mut cookie_reply_sequence = 0u64;
-    let mut cookie_pending: HashMap<u64, Sender<io::Result<String>>> = HashMap::new();
+    let mut cookie_pending: HashMap<u64, Sender<io::Result<Vec<profile_cookies::CanonicalCookie>>>> = HashMap::new();
     loop {
         let queued = async {
             if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
@@ -347,14 +362,11 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             Event::CookieQuery(Ok(query)) => {
                 if query.result.is_closed() { continue; }
                 let manager = manager.ok_or_else(|| protocol("network cookie owner is not active"))?;
-                let parsed = url::Url::parse(&query.url).map_err(|_| protocol("invalid navigation cookie URL"))?;
-                let site = net_policy::site::SchemefulSite::of_url(&parsed).ok_or_else(|| protocol("invalid navigation cookie site"))?;
-                let partition = profile_cookies::PartitionKey { top_level_site: format!("{}://{}", site.scheme(), site.host()), has_cross_site_ancestor: false };
                 use crate::network_role::native_service::cookie_list::{CookieListOptions, SameSiteContext, request};
                 let options = CookieListOptions { exclude_http_only: false, update_access_time: false, return_excluded: false,
                     context: SameSiteContext::Strict, schemeful_context: SameSiteContext::Strict };
                 let id = cookie_sequence.checked_add(1).ok_or_else(|| protocol("cookie query sequence exhausted"))?;
-                let payload = request(&query.url, &options, Some(&partition), id)?;
+                let payload = request(&query.url, &options, query.partition.as_ref(), id)?;
                 socket.send_cookie_query(manager, cookie_sequence, &payload).await?;
                 cookie_sequence = id;
                 cookie_pending.insert(id, query.result);
@@ -456,8 +468,8 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                         if bytes.len() < 32 { return Err(protocol("short CookieManager response")); }
                         let id = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
                         let result = cookie_pending.remove(&id).ok_or_else(|| protocol("unknown cookie response"))?;
-                        let header = crate::network_role::native_service::cookie_list::response_header(&bytes, id)?;
-                        let _ = result.try_send(Ok(header));
+                        let cookies = crate::network_role::native_service::cookie_list::response_cookies(&bytes, id)?;
+                        let _ = result.try_send(Ok(cookies));
                         continue;
                     }
                     if let Some((&loader, navigation)) = navigations.iter_mut().find(|(_, navigation)| navigation.contains(route)) {

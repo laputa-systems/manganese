@@ -1,0 +1,46 @@
+{
+  "default": {
+    "cookies": [
+      {
+        "domain": "forms.test",
+        "expires": "<clock>",
+        "httpOnly": true,
+        "name": "contract_profile",
+        "path": "/",
+        "priority": "Medium",
+        "sameSite": "Lax",
+        "secure": false,
+        "session": false,
+        "size": 25,
+        "sourcePort": 80,
+        "sourceScheme": "NonSecure",
+        "value": "persisted"
+      }
+    ]
+  },
+  "empty": {
+    "cookies": []
+  },
+  "explicit": {
+    "cookies": [
+      {
+        "domain": "forms.test",
+        "expires": "<clock>",
+        "httpOnly": true,
+        "name": "contract_profile",
+        "path": "/",
+        "priority": "Medium",
+        "sameSite": "Lax",
+        "secure": false,
+        "session": false,
+        "size": 25,
+        "sourcePort": 80,
+        "sourceScheme": "NonSecure",
+        "value": "persisted"
+      }
+    ]
+  },
+  "other": {
+    "cookies": []
+  }
+}
