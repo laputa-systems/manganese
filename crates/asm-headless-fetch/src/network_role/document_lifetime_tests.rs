@@ -938,3 +938,63 @@ fn staged_owner_applies_ordinary_factory_redirect_before_the_next_hop() {
     relay.stop_and_join();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn process_documents_uses_staged_owner_for_ordinary_redirects() {
+    use super::{DocumentTransfer, RequestFields, RequestParameters, cookie_persistence::{BrowserStore, BrowserStoreCleanup}};
+    use crate::resource_fetch::HeadAction;
+    use profile_cookies::{SessionCookies, StoreConfig};
+    let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join(format!("process-cookie-owner-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut cleanup = BrowserStoreCleanup::default();
+    let mut starting = BrowserStore::start(root.join("Cookies"), StoreConfig::new(SessionCookies::Restore, None), &mut cleanup).unwrap();
+    let store = smol::block_on(starting.ready()).unwrap();
+    drop(starting);
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+        RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: hop=one; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: final=two; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: fallback=three; Path=/; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+    ]));
+    let role = launch(relay.address());
+    let executor = smol::LocalExecutor::new();
+    smol::block_on(executor.run(smol::future::or(async {
+        let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
+        for (target, status) in [("http://forms.test/start", 302), ("http://forms.test/next", 200)] {
+            let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
+            let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+            let response = documents.request(target, parameters, |head| {
+                assert_eq!(head.head.status, status);
+                assert!(head.head.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")));
+                Ok(HeadAction::Read)
+            }).await.unwrap();
+            assert_eq!(response.response.status, status);
+        }
+        let target = "http://forms.test/fallback";
+        let mut info = crate::navigation_request_info(target);
+        info.method = b"POST".to_vec();
+        let fields = RequestFields::from_info(info, documents.headers.as_ref());
+        assert!(fields.factory_payload(target, documents.headers.as_ref().unwrap(), DocumentTransfer::Navigation).is_none());
+        let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+        let response = documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap();
+        assert_eq!(response.response.status, 200);
+        let target = "http://forms.test/resource";
+        let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
+        let parameters = RequestParameters::Resource { fields, pool_key: None,
+            cookie_policy: Some(super::cookie_persistence::ResourceCookies::Include(super::cookie_persistence::ResourceContext { same_site: true, partition: None })) };
+        let response = documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap();
+        assert_eq!(response.response.status, 200);
+        documents.close();
+        worker.await.unwrap();
+    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("process cookie owner timed out"); })));
+    drop(executor);
+    smol::block_on(cleanup.finish()).unwrap();
+    let wire = relay.observations().request_bytes.lock().unwrap();
+    for value in [b"hop=one".as_slice(), b"final=two", b"fallback=three"] {
+        assert!(wire.windows(value.len()).any(|part| part == value));
+    }
+    drop(wire);
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
