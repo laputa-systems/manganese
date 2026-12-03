@@ -1,3 +1,7 @@
+#[path = "support/download.rs"]
+mod download;
+use download::run_document_download_probe;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -518,36 +522,18 @@ fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
 
 #[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
-    run_document_download_probe("local", |address, relay, downloads| {
+    run_document_download_probe("local", 0, |address, relay, downloads| {
         NavigationService::start_with_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, downloads).unwrap()
     });
 }
 
 #[test]
 fn the_network_process_streams_downloads_and_recovers_interrupted_responses() {
-    run_document_download_probe("process", |address, relay, downloads| {
+    run_document_download_probe("process", 0, |address, relay, downloads| {
         NavigationService::start_with_network_role_and_download_directory(address, network_witness_role(relay.address()), downloads).unwrap()
     });
 }
 
-fn run_document_download_probe(name: &str, start: impl FnOnce(SocketAddr, &asm_headless_fetch::test_support::Relay, std::path::PathBuf) -> NavigationService) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("document-downloads-{name}-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_download.py");
-    let mut peer = Command::new("python3").arg("-B").arg(probe).arg(&root)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut origin = String::new();
-    BufReader::new(peer.stdout.take().unwrap()).read_line(&mut origin).unwrap();
-    let mut relay = spawn_relay(RelayMode::Forward(origin.trim().parse().unwrap()));
-    let service = start(SocketAddr::from(([127, 0, 0, 1], 0)), &relay, root.clone());
-    writeln!(peer.stdin.take().unwrap(), "http://{}", service.endpoint().local_addr()).unwrap();
-    assert!(peer.wait().unwrap().success(), "the appliance client should observe the downloaded files and their terminal events");
-    drop(service);
-    relay.stop_and_join();
-    assert_eq!(relay.counter().active(), 0);
-    std::fs::remove_dir_all(root).unwrap();
-}
 
 #[test]
 fn a_reopened_browser_recognizes_the_guid_of_its_completed_download() {
