@@ -112,8 +112,8 @@ pub(super) fn strong_tag(headers: &http1::response_headers::HttpResponseHeaders)
     Some(tag)
 }
 
-pub(super) fn lookup(cache: &Rc<DocumentCache>, key: String, scheme: Scheme, range: ByteRange, info: &mut RequestInfo,
-    request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
+pub(super) fn lookup<'a>(cache: &Rc<DocumentCache>, key: String, scheme: Scheme, range: ByteRange, info: &mut RequestInfo,
+    request: &mut PreparedRequest, cdp: &'a Cdp) -> Lookup<'a> {
     let Some(disk) = &cache.disk else { return Lookup::Fetch(None); };
     let time = now();
     if info.cache_load == CacheLoad::Normal
@@ -139,7 +139,7 @@ pub(super) fn lookup(cache: &Rc<DocumentCache>, key: String, scheme: Scheme, ran
     }
     Lookup::Fetch(Some(Pending(PendingWrite::Sparse(Write {
         cache: Rc::clone(cache), key, scheme, range, time, generation: cache.disk_generation.get(), request: request.clone(),
-    }))))
+    }), Some(cdp.defer_cache_publication()))))
 }
 
 struct Delivery {
@@ -162,7 +162,7 @@ pub(crate) struct Repair {
     view: View,
 }
 
-pub(super) fn lookup_complete(cache: &Rc<DocumentCache>, key: &str, scheme: Scheme, request: &PreparedRequest, cdp: &Cdp) -> Option<Lookup> {
+pub(super) fn lookup_complete(cache: &Rc<DocumentCache>, key: &str, scheme: Scheme, request: &PreparedRequest, cdp: &Cdp) -> Option<Lookup<'static>> {
     let disk = cache.disk.as_ref()?;
     let entity = Entity::load(disk, key, scheme)?;
     if entity.size > MAX_ENTRY_BYTES as u64 || !entity.policy.fresh_for(|name| request.header(name), now()) { return None; }

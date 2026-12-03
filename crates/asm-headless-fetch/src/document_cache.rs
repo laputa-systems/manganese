@@ -241,14 +241,14 @@ fn document_key(url: &str) -> Option<(String, Scheme)> {
     Some((format!("1/0/_dk_{site} {site} {resource}"), scheme))
 }
 
-pub(crate) enum Lookup {
+pub(crate) enum Lookup<'a> {
     Hit(NetworkResponse),
     Reading(SharedRead),
-    Fetch(Option<Pending>),
+    Fetch(Option<Pending<'a>>),
     Repair(Repair),
 }
 
-pub(crate) struct Pending(PendingWrite);
+pub(crate) struct Pending<'a>(PendingWrite, Option<crate::cdp::CachePublication<'a>>);
 
 enum PendingWrite {
     Complete(PendingDocument),
@@ -262,7 +262,7 @@ struct PendingDocument {
     scheme: Scheme,
 }
 
-pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut RequestInfo, request: &mut PreparedRequest, cdp: &Cdp) -> Lookup {
+pub(crate) async fn lookup<'a>(cache: Option<&Rc<DocumentCache>>, url: &str, info: &mut RequestInfo, request: &mut PreparedRequest, cdp: &'a Cdp) -> Lookup<'a> {
     let Some(cache) = cache else { return Lookup::Fetch(None); };
     let Some((key, scheme)) = document_key(url) else { return Lookup::Fetch(None); };
     if key.len() > MAX_ENTRY_BYTES { return Lookup::Fetch(None); }
@@ -341,19 +341,22 @@ pub(crate) async fn lookup(cache: Option<&Rc<DocumentCache>>, url: &str, info: &
     let slot = Rc::new(RefCell::new(Entry { key, document: previous, headers_ready, flight: Rc::downgrade(flight) }));
     entries.push_back(Rc::clone(&slot));
     evict(&mut entries);
-    Lookup::Fetch(Some(Pending(PendingWrite::Complete(PendingDocument { cache: Rc::clone(cache), slot, flight: Rc::clone(flight), scheme }))))
+    Lookup::Fetch(Some(Pending(PendingWrite::Complete(PendingDocument { cache: Rc::clone(cache), slot, flight: Rc::clone(flight), scheme }),
+        cache.disk.as_ref().map(|_| cdp.defer_cache_publication()))))
 }
 
-impl Pending {
+impl Pending<'_> {
     pub(crate) fn writes_disk(&self) -> bool {
         matches!(&self.0, PendingWrite::Complete(document) if document.cache.disk.is_some())
     }
 
     pub(crate) fn finish(self, response: NetworkResponse, encoded: Option<Vec<u8>>, cdp: &Cdp) -> NetworkResponse {
-        match self.0 {
+        let response = match self.0 {
             PendingWrite::Complete(write) => write.finish(response, encoded, cdp),
             PendingWrite::Sparse(write) => write.finish(response, cdp.take_response_identity()),
-        }
+        };
+        if let Some(publication) = self.1 { publication.finish(); }
+        response
     }
 
     pub(crate) fn store_truncated(self, body: Vec<u8>) {

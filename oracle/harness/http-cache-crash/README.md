@@ -22,3 +22,24 @@ without reaching the origin.
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session disk_cache_recovers_after_browser_death_in_both_transports
 ```
+
+To exercise the interval between writing the staging file and renaming it into
+place, run the completed-response case with a delayed rename on Linux. The
+browser and its worker run under the same trace. Each restart must report a
+disk hit, the original 262,144 bytes and a single origin GET across both runs.
+
+```sh
+scratch=$(mktemp -d "$PWD/.work/tmp/cache-rename.XXXXXXXX")
+export WITNESS="$PWD/.work/tmp/target/x86_64-unknown-linux-musl/debug/network-role-witness"
+cat > "$scratch/slow-cache" <<'SH'
+#!/bin/sh
+exec strace -qq -f -o "$TRACE" -e trace=rename,renameat,renameat2 \
+  -e inject=rename,renameat,renameat2:delay_enter=2s "$WITNESS" "$@"
+SH
+chmod +x "$scratch/slow-cache"
+mkdir "$scratch/local" "$scratch/process"
+TRACE="$scratch/local.trace" python3 -B oracle/harness/http-cache-crash/witness.py \
+  "$scratch/local" --candidate "$scratch/slow-cache" --complete
+TRACE="$scratch/process.trace" python3 -B oracle/harness/http-cache-crash/witness.py \
+  "$scratch/process" --candidate "$scratch/slow-cache" --complete --separate-process
+```

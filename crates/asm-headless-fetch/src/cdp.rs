@@ -58,8 +58,33 @@ struct NavigationEvents {
     detached: Cell<bool>,
     flight: std::rc::Rc<crate::document_cache::Flight>,
     validation: RefCell<Validation>,
+    cache_completion: Cell<CacheCompletion>,
     failure_deferred: Cell<bool>,
     deferred_failure: RefCell<Option<(String, bool)>>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum CacheCompletion {
+    #[default]
+    Immediate,
+    Waiting,
+    Finished(usize),
+}
+
+pub(crate) struct CachePublication<'a>(&'a Cdp);
+
+impl CachePublication<'_> {
+    pub(crate) fn finish(self) {
+        if let Some(nav) = &self.0.navigation && let CacheCompletion::Finished(length) = nav.cache_completion.take() {
+            self.0.publish_terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{length}"));
+        }
+    }
+}
+
+impl Drop for CachePublication<'_> {
+    fn drop(&mut self) {
+        if let Some(nav) = &self.0.navigation { nav.cache_completion.take(); }
+    }
 }
 
 #[derive(Debug)]
@@ -228,7 +253,7 @@ impl Cdp {
     }
 
     pub(crate) fn with_navigation(response_head: smol::channel::Sender<ResponseHead>, frame_id: String, loader_id: String, publish: impl Fn(&str) + 'static) -> Self {
-        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
+        Self { response_head: Some(response_head), navigation: Some(NavigationEvents { frame_id, loader_id, publish: Box::new(publish), terminal: Cell::new(false), detached: Cell::default(), flight: Default::default(), validation: RefCell::default(), cache_completion: Cell::default(), failure_deferred: Cell::default(), deferred_failure: RefCell::default() }), ..Self::enabled() }
     }
 
     pub(crate) fn with_transport_head(transport_head: smol::channel::Sender<TransportHead>) -> Self {
@@ -745,9 +770,18 @@ impl Cdp {
         self.loading_finished(encoded_length);
     }
 
+    pub(crate) fn defer_cache_publication(&self) -> CachePublication<'_> {
+        if let Some(nav) = &self.navigation { nav.cache_completion.set(CacheCompletion::Waiting); }
+        CachePublication(self)
+    }
+
     pub fn loading_finished(&self, encoded_data_length: usize) {
         if self.navigation.as_ref().is_some_and(|nav| nav.detached.get()) { return; }
         self.terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{encoded_data_length}"));
+        if let Some(nav) = &self.navigation && matches!(nav.cache_completion.get(), CacheCompletion::Waiting | CacheCompletion::Finished(_)) {
+            nav.cache_completion.set(CacheCompletion::Finished(encoded_data_length));
+            return;
+        }
         self.publish_terminal("Network.loadingFinished", &format!(",\"encodedDataLength\":{encoded_data_length}"));
     }
 
@@ -943,6 +977,22 @@ mod tests {
             let normalized = cdp.render();
             assert!(normalized.last().expect("the transport terminates").contains(if body_failed { "net::ERR_CONNECTION_RESET" } else { "Network.loadingFinished" }));
         }
+    }
+
+    #[test]
+    fn cache_writer_releases_the_live_terminal_after_finishing() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = events.clone();
+        let (head, _received) = smol::channel::bounded(1);
+        let cdp = super::Cdp::with_navigation(head, "frame".into(), "loader".into(), move |event| sink.borrow_mut().push(event.to_owned()));
+        cdp.navigation_request_will_be_sent("GET", "http://cache.test/", &[], None);
+        let publication = cdp.defer_cache_publication();
+        cdp.body_finished(42, &[], b"body");
+        assert_eq!(events.borrow().len(), 1);
+        publication.finish();
+        let events = events.borrow();
+        assert_eq!(events.len(), 2);
+        assert!(events[1].contains("Network.loadingFinished") && events[1].contains(r#""encodedDataLength":42"#));
     }
 
     #[test]

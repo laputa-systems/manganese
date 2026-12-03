@@ -29,7 +29,7 @@ pub(crate) struct Resume {
     tag: Vec<u8>,
 }
 
-pub(super) fn lookup(cache: &Rc<DocumentCache>, key: &str, scheme: Scheme, request: &PreparedRequest) -> Option<Lookup> {
+pub(super) fn lookup(cache: &Rc<DocumentCache>, key: &str, scheme: Scheme, request: &PreparedRequest) -> Option<Lookup<'static>> {
     let disk = cache.disk.as_ref()?;
     let streams = disk.read(key).ok()??;
     let policy = match scheme {
