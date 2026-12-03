@@ -1,0 +1,92 @@
+Branch	Revision	Approx. Git object bytes beyond accepted main	Recommendation and reason
+archive/manganese-auto-attach-stash	043fc45fe43d98dfcdfdd96e0111071e803ba3bb	417	Keep exact recovery reference.
+archive/manganese-review-c47ce88	c47ce88e2ae1e1ca6076b6a429164d1cdd8f5b1e	315	Keep exact recovery reference.
+campaign/appliance-cache	c8e4178555f7e79f7f05965cf0107a957cf557ec	0	Held by accepted main. Local reference may retire.
+campaign/blink-embed	d7d90a38fc2c7d1412639c6b69972c631e977857	192	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/blink-no-glib	bc9f351d219baf828f935a96cea1995e3773fbc4	463	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/blink-script-host	1e9b45fdd9c2d86aa816abdd2a53682e43344955	0	Held by accepted main. Local reference may retire.
+campaign/cache-completion	30f13b58760b8295566272ad45df7cfc6c3ae877	0	Held by accepted main. Local reference may retire.
+campaign/cookie-bootstrap-bounds	16c2f6358ad9140154245210211c6314ba329ffb	655	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/https-restart	19be610144433b51cd251818c2341241ad6de095	257	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/hydrogen-drag	db66525ac23d639c8f0e946560bd7a8851be1ace	0	Held by accepted main. Local reference may retire.
+campaign/integrate-close	4d8520becfc58b0e54be967db3bb745300fff798	0	Held by accepted main. Local reference may retire.
+campaign/integrate-cookie	c45b17a02de978677fad29fd8cbc59e5a214a662	1447	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/managed-ca-abi	fa3c1756f86d68c28ab638ae1261671019701b0d	0	Held by accepted main. Local reference may retire.
+campaign/native-consumer	f04d85b6c4dce1d96ecfc779a7e195d1dc26c3f9	257	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/native-cookie-observer	cea02726a9a257660591afffec2e395967b454de	0	Held by accepted main. Local reference may retire.
+campaign/native-cookie-owner	40222e5202901cd58045f7bd986cfb07a6d4f599	397	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/native-producer	496b6072a341d5661c2127950bd41d6d142d2c81	0	Held by accepted main. Local reference may retire.
+campaign/native-range	05cc5e2b198d32fb0e138bc95a5678b818040662	0	Held by accepted main. Local reference may retire.
+campaign/profile-handoff-fix	82767dcaf8df7a033ee407bceb89f8150ea0ee35	0	Held by accepted main. Local reference may retire.
+campaign/raster-2d	b9d7737264e98efe298d9870c9c17e7d0c0f2335	1714	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/renderer-lifetime	31e4b2f2470bd4f97ac38327770e58a82b37dc89	0	Held by accepted main. Local reference may retire.
+campaign/session-storage	e2974bb1e516a119d74ed9b4c5b27fc6748e2e24	0	Held by accepted main. Local reference may retire.
+campaign/session-windows	2b3b5c9073bb88def74b253e98dceba2041f1fb7	618	Keep the campaign snapshot. Its integrated acceptance is incomplete or superseded.
+campaign/storage-wire	cbe5368a7962db8266fc8e8a0b70301b4dea72f1	0	Held by accepted main. Local reference may retire.
+campaign/upload-stream	42035244af45f6c24d35dd8e7a89e8a222a12e97	0	Held by accepted main. Local reference may retire.
+campaign/v8-archive-prep	c30217a6357480c5dd2a1588f4bcb981f5716271	0	Held by accepted main. Local reference may retire.
+campaign/v8-embed-smoke	7f5fb4df3fb210eed8ba078a9d468a58e5bc1ced	0	Held by accepted main. Local reference may retire.
+campaign/wayland-client	a477b4913cc1319c48904b845fa441271c70ca6b	0	Held by accepted main. Local reference may retire.
+campaign/wayland-local-drag	87e437630cff3a6e58ab9d5f3fb2bb5c9d6de0a3	0	Held by accepted main. Local reference may retire.
+lane/cache-crash-witness	3d130bd490d894c937a319de63696254bab2ad7f	108	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/cdp-delivery	b1831e5993f757c2a989d5af840bea62616dbf49	0	Held by accepted main. Local reference may retire.
+lane/cdp-network	e8a5692c68c8c901323d0959cdd2a2ff6960131b	0	Held by accepted main. Local reference may retire.
+lane/cookies	66abcb6d09fc4e267a5870e8be54dd430326ddf6	0	Held by accepted main. Local reference may retire.
+lane/encoded-disk-cache	61dc815315ed21258b9fbb73fca63fa8c9501e11	107	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/event-source-compressed-native	1590a65c21330fa576bc04f283f6fd5cefd59ed5	107	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/fetch	0e14469c9f980e392a0e318007cbdc0d745c9622	0	Held by accepted main. Local reference may retire.
+lane/h2-order	e9c4cdbda3085030011c2d328505ffb6b83c6537	0	Held by accepted main. Local reference may retire.
+lane/http-cache	9732bd99b712a98acd69dbae5081cd0ec18f4c76	0	Held by accepted main. Local reference may retire.
+lane/https-disk-witness	a6cbf4a11fc3cb7158ebe2d044e95468e53e5f4b	250	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/https-h2-cache-witness	b9c55a9914cfc06eea7c024aa402cf60fba7f529	105	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/https-sparse-witness	851c32fd58161512a7d156e15d1c4e49381640a7	24	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/indexeddb-scope-recovery	1872e968e3a92bd5406020a94f6ada498dfef82e	328	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/local-storage-enumeration	05ee14ddd916d2ac86919fc61b2a27a3a6b4926b	298	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/local-storage-key-order-independent	7a083c8fdbb86a0b2bd7d2f8d1412d8fa7c2b957	109	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/m4-network-process-host	178e06d61dd0337a77030e4e250573999993100c	112	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/native-request-lifetime	c04dc0fd607c4a3a269d4c97c4b107c511e52fa2	266	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/net-policy	ddc3020d20cf56e37a02d064475e61e1fd5530c7	0	Held by accepted main. Local reference may retire.
+lane/network-extra-headers	90f6eac1201f11a07a251853010d68c17454f765	107	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/network-stream-content-endpoint	4fe0f6eafc88798cd198c5fb0d9d7420e638d6e0	107	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/profile-local-storage	64739816f36f47119212448c72c4c9982f4a73ee	108	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/r1d-cancel	05ffbe210048e8f8ee4ff37435136b588b41e5dc	0	Held by accepted main. Local reference may retire.
+lane/r1d-events	20308beebe5075030395be2a1900db893a98a028	0	Held by accepted main. Local reference may retire.
+lane/r1d-wire	b35d98111807f25601f374b37f87bda729535074	0	Held by accepted main. Local reference may retire.
+lane/resource-redirect-head	6dbefb8ab55911def54cf405efde901c13ee3e3d	109	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/resource-redirect-native	cd5b5b0ed9bee584606f1d0a97502a9d2d706747	108	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/socks-live-anchor	1aa7db78411bed04c642420d9390c63dc555066e	109	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/sparse-cache-witness	798b6a59f251f2a5c92076bbb6575579925206a3	107	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/sqlite-divergences	083028f082bc3825df017a716977197b45460d49	0	Held by accepted main. Local reference may retire.
+lane/stacked-cache-witness	a6f4cfabbaa15b4e3773803d6d59ea581539b311	110	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/tls-resumption-evidence	ade9392e14596fc4ca90819efc8c667dc33d3e1d	108	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/tls-rsa	432516d601568594ca677aa0d9b7fbe7a1d59328	0	Held by accepted main. Local reference may retire.
+lane/tls-suites	c7571609a5483b4c190e6097dcfefbf23aee8fa6	0	Held by accepted main. Local reference may retire.
+lane/truncated-cache-witness	4272d8e119cf077a0f5004efeb8de26868fda1ea	108	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/vary-disk-witness	9975cd3a7b54c1cb4254959e7dcebbede48d5979	110	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/web-crypto-generate	ee0035bb2da00c39718776b22298ba9e140a042c	106	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/web-crypto-jwk	0d692b710ead11af31afb3661530c27e7154414a	109	Keep historical implementation or oracle for the named requirement. Compare the patch with main before reuse.
+lane/websocket-deflate	4bce1815880ec5b02bb2dbf6b961f9d53f54604e	0	Held by accepted main. Local reference may retire.
+main	e84f36377b727ae57f221cd132ca5a1bf1b91e91	190	Keep default branch and its vacation handoff.
+parked/event-source-compression-20261202	51ab771814aecef07e95ddc05fc9f5bfbafcf056	367	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/https-download-restart-native	abb37d3721f5fcd36ac402a1bddaa5e6c96b6ce8	252	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/resource-stream-ipc	8aabc8ccb56e863554c04bc4bb55a9cbb48e2144	507	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/vacation-adblock-methods	d7152eade25cbe9b59f700a674474a363261dc58	590	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/combined-http-auth	5f5543cdfbeb5a3b9b15d8bf414904f680396170	107	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/dom-storage-endpoint	a32f81b1ebc09f7505afb1ab7715125b77b7a68b	217	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/dom-storage-witness	5b44ed9f40496c62efd3c748b8dced655074eb20	107	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/download-appliance-abrupt	1097589d3aa35654261125cad8474f0197001761	24	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/download-complete-hash	2483da63b71d253fd8e818661f1cb3a910ebff4d	109	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/download-history-cancel	bb1129a7f78573f0add8963922a15b085196d4a5	111	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/download-profile-context	b21e309aa39350c8574bd977ba3461778b8aafcf	112	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/download-redirect-resume	5a05b6a975034aac55675ffd635612d225baa132	106	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/download-restart-witness	0dca960bdaf919a91ca9e37e93996d53e1c4a137	431	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/encoded-partial-cache-candidate	6cb04618e372bbbef368320385368e9a1b23ed6c	24	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/encoded-partial-cache-witness	c511dc8f64c2939fde6a0b62f1345d58d61c5f9c	108	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/event-source-stream	02c4a4f872c1f829b42daf284ed4adf3062bab79	107	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/https-truncated-witness	2e7d900d552a5a9ed74a8da1259994a24d7fc2e6	104	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/network-stream-content-witness	40d800fa33fb9e5d104a24a549c9131926b51663	106	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/profile-downloads	52241c66b0a2a82c809ddfb5cda923ff9e0ce39f	113	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/web-crypto-aes-modes	7068ca67df67c7f96e929104a137e707e690da13	110	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/web-crypto-hmac-import-length	ccb91dbfcbe1385d83d3f6325aec912c871e2ec8	108	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+parked/winddown-20261202/web-crypto-pbkdf2	388090e349ac754abcc15471ca58abbfee56bc6f	24	Keep parked comparison. Requalify on current main if the owning requirement reopens.
+resume/native-request	6548345e14c85fb18746fc456614ca00adf79a71	0	Held by accepted main. Local reference may retire.

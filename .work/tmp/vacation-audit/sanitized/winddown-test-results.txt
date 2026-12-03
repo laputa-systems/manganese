@@ -1,0 +1,5 @@
+Selected result lines from separate earlier winddown lane logs; these are historical observations.
+winddown-lane-evidence-20261202/download-history-cancel/tmp/history-native-test.log
+test shutdown_cancel_row_matches_the_frozen_browser ... ok
+winddown-lane-evidence-20261202/download-profile-context/tmp/context-native.log
+test rust_receipt_context_survives_frozen_browser_reopen ... ok

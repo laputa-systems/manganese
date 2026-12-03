@@ -1,0 +1,48 @@
+production link: 19438 objects, 2113 archives
+native shared libraries: ['libglib-2.0.so.0', 'libc.musl-x86_64.so.1']
+reference is not qualified for the appliance musl-only library contract
+blink phase: command line
+blink phase: ICU and snapshot
+blink phase: feature list and thread pool
+blink phase: platform and scheduler
+blink phase: initialization
+blink phase: create view
+blink phase: create frame
+blink phase: commit navigation
+blink phase: inspect document
+blink phase: close view
+Blink DOM text: Blink document
+blink phase: command line
+blink phase: ICU and snapshot
+blink phase: feature list and thread pool
+blink phase: platform and scheduler
+blink phase: initialization
+blink phase: create view
+blink phase: create frame
+blink phase: commit navigation
+blink phase: inspect document
+blink phase: close view
+Blink DOM text: JS mutation λ
+blink phase: command line
+blink phase: ICU and snapshot
+blink phase: feature list and thread pool
+blink phase: platform and scheduler
+blink phase: initialization
+blink phase: create view
+blink phase: create frame
+blink phase: commit navigation
+blink phase: inspect document
+blink phase: close view
+Blink DOM text: Blink document
+blink phase: command line
+blink phase: ICU and snapshot
+blink phase: feature list and thread pool
+blink phase: platform and scheduler
+blink phase: initialization
+blink phase: create view
+blink phase: create frame
+blink phase: commit navigation
+blink phase: inspect document
+blink phase: close view
+Blink DOM text: JS mutation λ
+exploratory Blink document witness passed: /lane/.work/tmp/blink-nav-runtime2/blink-host

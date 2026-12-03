@@ -1,0 +1,6 @@
+Selected result lines from the earlier primary scratch SQLite run. These do not describe the current cookie-bootstrap acceptance.
+lane=seen items=395 passed=395
+lane=holdout items=260 passed=260
+fuzz box=sqlite seed=1 cases=20000
+fuzz passed 20000 cases seed=1 elapsed=963.93s
+fuzz driver completed 20000 cases seed=1
