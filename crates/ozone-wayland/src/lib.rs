@@ -3,11 +3,12 @@ use std::error::Error;
 use std::fs::File;
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 
-use wayland_client::{Connection, Dispatch, EventQueue, NoopIgnore, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, NoopIgnore, Proxy, QueueHandle};
 use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
-use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub enum Event {
     Close,
     PopupConfigure { x: i32, y: i32, width: i32, height: i32 },
     PopupDone,
+    /// A replacement does not release the previous offer; release it after its transfers end.
+    Selection { offer: Option<u64>, mime_types: Vec<String> },
     Key { key: u32, pressed: bool },
     /// XKB keymap file and byte length; the file offset is unspecified.
     Keymap { file: File, size: u32 },
@@ -56,6 +59,8 @@ struct FrameHandler { id: u64, generation: u64 }
 struct PendingFrame { surface: Surface, generation: u64 }
 struct PopupHandler;
 
+struct Offer { proxy: wl_data_offer::WlDataOffer, mime_types: Vec<String>, token: u64 }
+
 struct Popup {
     surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
@@ -77,6 +82,9 @@ struct State {
     buffers: HashMap<u64, wl_buffer::WlBuffer>,
     pending_frames: HashMap<u64, PendingFrame>,
     next_frame_generation: u64,
+    offers: HashMap<wayland_client::backend::ObjectId, Offer>,
+    selection: Option<wayland_client::backend::ObjectId>,
+    next_offer: u64,
 }
 
 impl State {
@@ -129,6 +137,7 @@ pub struct Window {
     wm_base: xdg_wm_base::XdgWmBase,
     _output: Vec<wl_output::WlOutput>,
     _seat: Vec<wl_seat::WlSeat>,
+    data_device: wl_data_device::WlDataDevice,
     _data_device_manager: wl_data_device_manager::WlDataDeviceManager,
 }
 
@@ -147,20 +156,44 @@ impl Window {
         if output.is_empty() || seat.len() != 1 {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Wayland output missing or seat count unsupported").into());
         }
-        let data_device_manager = registry.bind_singleton(1..=3, &qh, NoopIgnore)?;
+        let data_device_manager: wl_data_device_manager::WlDataDeviceManager = registry.bind_singleton(2..=3, &qh, NoopIgnore)?;
+        let data_device = data_device_manager.get_data_device(&seat[0], &qh, Handler);
         let surface = compositor.create_surface(&qh, NoopIgnore);
         let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, Handler);
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, _data_device_manager: data_device_manager })
+    }
+
+    /// Start a transfer into a writable pipe. Tinyland can cancel it when the selection changes.
+    pub fn receive_selection(&mut self, token: u64, mime_type: &str, destination: &File) -> Result<(), Box<dyn Error>> {
+        if !destination.metadata()?.file_type().is_fifo() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection destination must be a pipe").into()); }
+        let flags = rustix::fs::fcntl_getfl(destination)?;
+        if !flags.intersects(rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::RDWR) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection destination is not writable").into()); }
+        let id = self.state.selection.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no current selection"))?;
+        let offer = self.state.offers.get(id).filter(|offer| offer.token == token).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection offer is no longer current"))?;
+        if !offer.mime_types.iter().any(|value| value == mime_type) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection MIME type unavailable").into()); }
+        offer.proxy.receive(mime_type, destination.as_fd());
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    /// Release a no-longer-current offer after its transfers have finished.
+    pub fn release_selection(&mut self, token: u64) -> Result<(), Box<dyn Error>> {
+        let id = self.state.offers.iter().find_map(|(id, offer)| (offer.token == token).then_some(id.clone()))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selection offer missing"))?;
+        if self.state.selection.as_ref() == Some(&id) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection is still current").into()); }
+        if let Some(offer) = self.state.offers.remove(&id) { offer.proxy.destroy(); }
+        self.queue.flush()?;
+        Ok(())
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
 
     pub fn next_event(&mut self) -> Result<Event, Box<dyn Error>> {
         loop {
-            if self.state.invalid_event { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Wayland input state").into()); }
+            if self.state.invalid_event { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Wayland event").into()); }
             if self.state.overflowed { return Err(io::Error::other("Wayland event queue overflow").into()); }
             if let Some(event) = self.state.events.pop_front() { return Ok(event); }
             self.queue.blocking_dispatch(&mut self.state)?;
@@ -280,6 +313,8 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        self.data_device.release();
+        for (_, offer) in self.state.offers.drain() { offer.proxy.destroy(); }
         if let Some(pointer) = self.state.pointer.take() { pointer.release(); }
         if let Some(keyboard) = self.state.keyboard.take() { keyboard.release(); }
         for (_, buffer) in self.state.buffers.drain() { buffer.destroy(); }
@@ -297,6 +332,45 @@ impl Drop for Window {
     }
 }
 
+impl Dispatch<wl_data_device::WlDataDevice, State> for Handler {
+    fn event(&self, state: &mut State, _: &wl_data_device::WlDataDevice, event: wl_data_device::Event, _: &Connection, _: &QueueHandle<State>) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                if state.offers.len() >= 32 { id.destroy(); state.invalid_event = true; }
+                else if let Some(token) = state.next_offer.checked_add(1) {
+                    state.next_offer = token;
+                    state.offers.insert(id.id().clone(), Offer { proxy: id, mime_types: Vec::new(), token });
+                } else { id.destroy(); state.invalid_event = true; }
+            }
+            wl_data_device::Event::Selection { id } => {
+                state.selection = id.map(|offer| offer.id().clone());
+                let (offer, mime_types) = match state.selection.as_ref() {
+                    Some(id) => match state.offers.get(id) {
+                        Some(offer) => (Some(offer.token), offer.mime_types.clone()),
+                        None => { state.invalid_event = true; return; }
+                    },
+                    None => (None, Vec::new()),
+                };
+                state.emit(Event::Selection { offer, mime_types });
+            }
+            wl_data_device::Event::Enter { .. } | wl_data_device::Event::Motion { .. } | wl_data_device::Event::Drop | wl_data_device::Event::Leave => state.invalid_event = true,
+            _ => {}
+        }
+    }
+    wayland_client::event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Handler),
+    ]);
+}
+impl Dispatch<wl_data_offer::WlDataOffer, State> for Handler {
+    fn event(&self, state: &mut State, offer: &wl_data_offer::WlDataOffer, event: wl_data_offer::Event, _: &Connection, _: &QueueHandle<State>) {
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            match state.offers.get_mut(&offer.id()) {
+                Some(offer) if offer.mime_types.len() < 32 && mime_type.len() <= 4096 => offer.mime_types.push(mime_type),
+                _ => state.invalid_event = true,
+            }
+        }
+    }
+}
 impl Dispatch<xdg_popup::XdgPopup, State> for PopupHandler {
     fn event(&self, state: &mut State, _: &xdg_popup::XdgPopup, event: xdg_popup::Event, _: &Connection, _: &QueueHandle<State>) {
         match event {
@@ -423,7 +497,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
@@ -431,7 +505,7 @@ mod tests {
 
     #[test]
     fn cancelled_popup_callback_cannot_retire_reused_identifier() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Popup, generation: 1 });
         state.pending_frames.remove(&7);
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 2 });
@@ -443,7 +517,7 @@ mod tests {
 
     #[test]
     fn released_buffer_remains_busy_until_frame_completion() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0 };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 1 });
         assert!(state.buffer_busy(7));
         state.pending_frames.remove(&7);

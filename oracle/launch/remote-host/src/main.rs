@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HostMessage::Key { source: 1, code: 30, pressed: false },
                 HostMessage::Button { source: 1, button: Button::Left, pressed: false },
                 HostMessage::Wheel { source: 1, horizontal: 0, vertical: 120 },
+                HostMessage::Clipboard { source: 1, text: "peer clipboard".into() },
             ] { write_host(&mut output, &message)?; }
             output.flush()?;
             inject_input = false;
@@ -101,6 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut byte = [0];
                 ready.read_exact(&mut byte)?;
                 if byte != [1] { return Err("invalid pointer synchronization".into()); }
+                write_host(&mut output, &HostMessage::Clipboard { source: 1, text: "next clipboard".into() })?;
                 write_host(&mut output, &HostMessage::Pointer { source: 1, x: 0, y: 0 })?;
                 output.flush()?;
             }
