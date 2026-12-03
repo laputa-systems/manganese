@@ -526,6 +526,15 @@ impl Handler {
         json_response(200, Some(&self.descriptor(&target, host)), b"")
     }
 
+    pub(crate) fn admit_initial_pages(&self) -> bool {
+        let mut registry = self.registry();
+        let pages: Vec<_> = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).cloned().collect();
+        for target in pages {
+            if !self.admit_target(&mut registry, &target) { return false; }
+        }
+        true
+    }
+
     fn admit_target(&self, registry: &mut Registry, target: &Target) -> bool {
         if let Some(sender) = &self.navigation
             && (target.url.starts_with("http://") || target.url.starts_with("https://"))

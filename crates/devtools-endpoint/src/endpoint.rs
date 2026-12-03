@@ -607,6 +607,29 @@ impl Endpoint {
         Some(CommittedDocument { url: page.url.clone(), replaced, target })
     }
 
+    /// Starts navigation for pages restored in the initial registry.
+    ///
+    /// # Errors
+    /// Fails when the bounded navigation consumer cannot accept a page.
+    pub fn navigate_initial_pages(&self) -> io::Result<()> {
+        if self.handler.admit_initial_pages() { Ok(()) }
+        else { Err(io::Error::other("could not admit restored page")) }
+    }
+
+    /// Returns live pages and their session-storage namespaces in creation order.
+    pub fn session_pages(&self) -> io::Result<Vec<(String, String)>> {
+        let registry = self.handler.registry();
+        let pages = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page);
+        let mut result = Vec::new();
+        for target in pages {
+            if target.has_session_history() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "session navigation history is unsupported"));
+            }
+            result.push((target.url.clone(), target.session_namespace().to_owned()));
+        }
+        Ok(result)
+    }
+
     /// Connects the browser's local storage owner to bounded debugger requests.
     pub fn register_local_storage(&self) -> io::Result<crate::local_storage::LocalStorageRequests> {
         let (sender, receiver) = smol::channel::bounded(NAVIGATION_CAPACITY);

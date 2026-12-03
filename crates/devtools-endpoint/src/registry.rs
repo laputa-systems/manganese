@@ -54,6 +54,8 @@ pub struct Target {
     pub description: String,
     pub(crate) lifecycle: crate::lifecycle::Lifecycle,
     activity: u64,
+    session_namespace: String,
+    session_navigations: usize,
     closed: smol::channel::Receiver<()>,
     close: smol::channel::Sender<()>,
     pub(crate) attachments: Arc<AtomicUsize>,
@@ -64,9 +66,13 @@ impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, close, closed,
+        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: 0, close, closed,
             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
     }
+
+    /// The persistent namespace associated with this tab.
+    pub fn session_namespace(&self) -> &str { &self.session_namespace }
+    pub(crate) fn has_session_history(&self) -> bool { self.session_navigations > 1 }
 
     pub(crate) fn closed(&self) -> smol::channel::Receiver<()> { self.closed.clone() }
     pub(crate) fn is_attached(&self) -> bool { self.attachments.load(Ordering::SeqCst) != 0 }
@@ -178,6 +184,7 @@ impl Registry {
         }
         let changed = target.url != url;
         target.url = url.to_owned();
+        target.session_navigations += 1;
         target.verified_chain = chain;
         if changed { self.publish_changed(id); }
         true
@@ -205,6 +212,14 @@ impl Registry {
         target.activity = self.clock;
         self.targets.push(target.clone());
         target
+    }
+
+    /// Creates a page with its previously persisted storage namespace.
+    pub fn restore(&mut self, url: &str, namespace: String) -> Target {
+        let target = self.create(url);
+        let entry = self.get_mut(&target.id).expect("the restored target was created");
+        entry.session_namespace = namespace;
+        entry.clone()
     }
 
     pub fn activate(&mut self, id: &str) -> bool {
