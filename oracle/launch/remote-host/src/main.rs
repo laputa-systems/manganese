@@ -1,4 +1,5 @@
 mod repeat;
+mod local_drag;
 
 use std::env;
 use std::fs;
@@ -26,6 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(UnixListener::bind(runtime.join("drag.sock"))?)
     } else { None };
     let mut drag_step = 0;
+    let mut local_drag = if drag_mode.as_deref() == Some(std::ffi::OsStr::new("local")) {
+        let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+        Some(local_drag::Peer::bind(&runtime)?)
+    } else { None };
     let mut repeat = if env::var_os("MANGANESE_PEER_REPEAT").is_some() {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
         Some(repeat::Peer::bind(&runtime)?)
@@ -40,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut popup_input = inject_input;
     loop {
         if let Some(peer) = &mut repeat { peer.wait_for_compositor(&input, &mut output)?; }
+        if let Some(peer) = &mut local_drag { peer.wait_for_compositor(&input, &mut output)?; }
         let Some(message) = read_compositor(&mut input, size)? else { break };
         let serial = match message {
             CompositorMessage::Ready { size: s } => { size = Some(s); frame = vec![0; s.pixel_len()]; continue; }

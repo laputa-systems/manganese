@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let source = window.start_drag(serial, vec!["text/plain;charset=utf-8".into()], Some(DragIcon { buffer_id: 2, file: &icon, size: (1, 1) }))?;
     let (offer, serial) = loop {
         match window.next_event()? {
-            Event::DragEnter { serial, surface: Surface::Toplevel, offer, mime_types, .. } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => break (offer, serial),
+            Event::DragEnter { serial, surface: Surface::Toplevel, offer: Some(offer), mime_types, .. } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => break (offer, serial),
             Event::DragCancelled { source: id } if id == source => return Err("compositor cancelled drag before target entry".into()),
             Event::DragLeave => return Err("compositor left drag before target entry".into()),
             Event::Close => return Err("window closed during drag".into()),

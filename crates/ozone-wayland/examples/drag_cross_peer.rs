@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     signal(&runtime, 1)?;
     let (offer, serial) = loop {
         match target.next_event()? {
-            Event::DragEnter { serial, surface: Surface::Toplevel, offer, mime_types, .. } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => break (offer, serial),
+            Event::DragEnter { serial, surface: Surface::Toplevel, offer: Some(offer), mime_types, .. } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => break (offer, serial),
             Event::Close => return Err("target closed during drag".into()),
             _ => {}
         }
