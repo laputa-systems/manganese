@@ -1710,6 +1710,17 @@ trace had 106 network ABI entries, all in the frozen census. The ordinary cookie
 comparison still used the assembly navigation path. The separate external-fault
 trace and appliance-kernel qualification retain their own limits.
 
+At `8a5cd45`, the adapted launcher had SHA-256
+`7fcd0cf2ec5e762138204893b1fdf717d227417f15438b7068b1aecb72380a48`.
+It matched the ordinary redirected-cookie comparison and passed the native
+request, shutdown and four signal checks. The request trace matched all 106
+network ABI entries. Ordinary navigation still used assembly requests at this
+revision. Run the library test
+`network_role::document_lifetime_tests::native_factory_reuses_worker_after_cancellation_and_success`
+to exercise concurrent cancellation and repeated native loads with six shared
+router blocks available. The test holds the HTTPS sibling’s body until the
+stalled HTTP peer observes closure.
+
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
 dispositions it replaced. For a user-generated fault signal, it restores the
