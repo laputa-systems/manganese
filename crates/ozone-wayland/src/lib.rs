@@ -25,6 +25,8 @@ pub enum Event {
     PointerLeave { serial: u32 },
     KeyboardEnter { serial: u32 },
     KeyboardLeave { serial: u32 },
+    KeyboardModifiers { serial: u32, depressed: u32, latched: u32, locked: u32, group: u32 },
+    KeyboardRepeat { rate: i32, delay: i32 },
 }
 
 struct Handler;
@@ -167,6 +169,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
                 wl_keyboard::KeyState::Released => state.emit(Event::Key { key, pressed: false }),
                 _ => state.invalid_event = true,
             },
+            wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => state.emit(Event::KeyboardModifiers { serial, depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group }),
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.emit(Event::KeyboardRepeat { rate, delay }),
             wl_keyboard::Event::Enter { serial, .. } => state.emit(Event::KeyboardEnter { serial }),
             wl_keyboard::Event::Leave { serial, .. } => state.emit(Event::KeyboardLeave { serial }),
             _ => {}

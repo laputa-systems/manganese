@@ -15,11 +15,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let expected = ["wl_compositor", "wl_data_device_manager", "wl_output", "wl_seat", "wl_shm", "wl_subcompositor", "xdg_wm_base"];
     if names != expected { return Err(format!("unexpected globals {names:?}").into()); }
     let mut keyboard_focus = false;
+    let mut modifiers = false;
+    let mut repeat = false;
     let mut keymap = false;
     let (width, height) = loop {
         match window.next_event()? {
             Event::Configure { width, height } => break (width, height),
             Event::KeyboardEnter { .. } => keyboard_focus = true,
+            Event::KeyboardModifiers { .. } => modifiers = true,
+            Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
             Event::Keymap { file, size } => { check_keymap(file, size)?; keymap = true; },
             _ => {}
         }
@@ -53,6 +57,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::KeyboardEnter { .. } => keyboard_focus = true,
+            Event::KeyboardModifiers { .. } => modifiers = true,
+            Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
             Event::Keymap { file, size } => { check_keymap(file, size)?; keymap = true; },
                 _ => {}
             }
@@ -62,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         stream.read_exact(&mut byte)?;
         if byte != [1] { return Err("invalid frame acknowledgment".into()); }
     }
-    while !key || !key_up || !button || !button_up || !motion || !keyboard_focus || !keymap {
+    while !key || !key_up || !button || !button_up || !motion || !keyboard_focus || !keymap || !modifiers || !repeat {
         match window.next_event()? {
             Event::Key { key: 30, pressed: true } => key = true,
                 Event::Key { key: 30, pressed: false } => key_up = true,
@@ -70,6 +76,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::KeyboardEnter { .. } => keyboard_focus = true,
+            Event::KeyboardModifiers { .. } => modifiers = true,
+            Event::KeyboardRepeat { rate: 25, delay: 600 } => repeat = true,
             Event::Keymap { file, size } => { check_keymap(file, size)?; keymap = true; },
             Event::Close => return Err("unexpected close".into()),
             _ => {}
