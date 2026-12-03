@@ -8,6 +8,9 @@ use super::document_request::CREATE_LOADER_AND_START;
 use super::protocol;
 use crate::network_role::mojo::{array, field, notification, object, string};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DocumentKind { Navigation, DownloadResume }
+
 fn url(bytes: &mut Vec<u8>, pointer: usize, value: &str) {
     let address = object(bytes, pointer, 16);
     string(bytes, address + 8, value.as_bytes());
@@ -56,6 +59,16 @@ impl NetworkContextHeaders {
 
     pub(crate) fn document_get_with_options(&self, request_id: i32, target: &str, fields: &[(Vec<u8>, Vec<u8>)],
         activation: crate::UserActivation, referrer: Option<&str>, cache_load: http1::request::CacheLoad) -> io::Result<Vec<u8>> {
+        self.document_get_encoded(request_id, target, fields, activation, referrer, cache_load, DocumentKind::Navigation)
+    }
+
+    pub(crate) fn download_resume(&self, target: &str, fields: &[(Vec<u8>, Vec<u8>)], referrer: Option<&str>) -> io::Result<Vec<u8>> {
+        self.document_get_encoded(0, target, fields, crate::UserActivation::Inactive, referrer, http1::request::CacheLoad::Normal, DocumentKind::DownloadResume)
+    }
+
+    fn document_get_encoded(&self, request_id: i32, target: &str, fields: &[(Vec<u8>, Vec<u8>)],
+        activation: crate::UserActivation, referrer: Option<&str>, cache_load: http1::request::CacheLoad, kind: DocumentKind) -> io::Result<Vec<u8>> {
+        let resume = kind == DocumentKind::DownloadResume;
         if target.len().saturating_mul(2).saturating_add(self.user_agent.len()) > services::MAX_FRAME_SIZE {
             return Err(protocol("document request exceeds channel capacity"));
         }
@@ -85,18 +98,20 @@ impl NetworkContextHeaders {
         let Origin::Tuple { scheme, host, port } = principal else { return Err(protocol("invalid document origin")); };
         let variable_bytes = target.len() * 2 + self.user_agent.len() + 2 * host.len() + 2 * site.host().len();
         if variable_bytes > services::MAX_FRAME_SIZE { return Err(protocol("document request exceeds channel capacity")); }
+        // The resume form follows Chromium's download::CreateResourceRequest and
+        // ResourceDownloader::Start; the navigation form follows the captured factory call.
         let mut bytes = notification(CREATE_LOADER_AND_START, 104);
         field(&mut bytes, 56, 48);
         bytes[68..72].copy_from_slice(&request_id.to_le_bytes());
-        field(&mut bytes, 72, 1 | 2 | 8);
+        field(&mut bytes, 72, if resume { 1 | 2 } else { 1 | 2 | 8 });
         field(&mut bytes, 88, 1);
         let r = object(&mut bytes, 80, 304);
         string(&mut bytes, r + 8, b"GET");
         url(&mut bytes, r + 16, target);
         site_for_cookies(&mut bytes, r + 24, &site);
-        field(&mut bytes, r + 32, 0x0001_000a_0243);
-        let chain = array(&mut bytes, r + 48, 1, 8);
-        url(&mut bytes, chain, target);
+        field(&mut bytes, r + 32, if resume { 0x0003_0008_0203 } else { 0x0001_000a_0243 });
+        let chain = array(&mut bytes, r + 48, usize::from(!resume), 8);
+        if !resume { url(&mut bytes, chain, target); }
         url(&mut bytes, r + 64, referrer.unwrap_or(""));
         headers(&mut bytes, r + 72, fields);
         headers(&mut bytes, r + 80, &[]);
@@ -105,13 +120,13 @@ impl NetworkContextHeaders {
             http1::request::CacheLoad::ValidateCache => 1,
             http1::request::CacheLoad::BypassCache => 2,
         };
-        field(&mut bytes, r + 88, 0x8100 | cache_flags);
-        field(&mut bytes, r + 96, 5);
+        field(&mut bytes, r + 88, if resume { 0x10 } else { 0x8100 | cache_flags });
+        field(&mut bytes, r + 96, if resume { 1 } else { 5 });
         field(&mut bytes, r + 104, 4 | (2 << 32));
-        field(&mut bytes, r + 112, 2 | (3 << 32));
+        if !resume { field(&mut bytes, r + 112, 2 | (3 << 32)); }
         string(&mut bytes, r + 120, b"");
         array(&mut bytes, r + 128, 0, 8);
-        field(&mut bytes, r + 144, 0x0800_0001);
+        if !resume { field(&mut bytes, r + 144, 0x0800_0001); }
         field(&mut bytes, r + 200, 3 << 32);
         let trusted = object(&mut bytes, r + 208, 104);
         bytes[trusted + 16] = u8::from(activation == crate::UserActivation::Active) << 1;
@@ -125,7 +140,7 @@ impl NetworkContextHeaders {
         field(&mut bytes, isolation + 48, 1);
         object(&mut bytes, r + 280, 8);
         let annotation = object(&mut bytes, 96, 16);
-        field(&mut bytes, annotation + 8, 0x03c3_ec56);
+        field(&mut bytes, annotation + 8, if resume { 0x021b_de16 } else { 0x03c3_ec56 });
         if bytes.len() > services::MAX_FRAME_SIZE { return Err(protocol("document request exceeds channel capacity")); }
         Ok(bytes)
     }

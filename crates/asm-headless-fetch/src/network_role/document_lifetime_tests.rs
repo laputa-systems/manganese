@@ -436,3 +436,39 @@ fn ordinary_factory_delivers_signed_timestamps_through_native_response() {
     assert!(role.close().unwrap().success());
     relay.stop_and_join();
 }
+
+#[test]
+fn download_resume_factory_preserves_range_and_fetch_metadata() {
+    use super::{NetworkContextHeaders, RequestFields};
+
+    let target = "https://verified.https.test/attachment";
+    let context = NetworkContextHeaders::default();
+    let mut request = crate::navigation_info_with_defaults(target, context.user_agent.as_bytes(), context.accept_language.as_bytes());
+    request.caller_headers = vec![
+        (b"Range".to_vec(), b"bytes=131072-".to_vec()),
+        (b"If-Range".to_vec(), b"\"download-restart\"".to_vec()),
+        (b"Accept-Encoding".to_vec(), b"identity".to_vec()),
+        (b"Sec-Fetch-Site".to_vec(), b"none".to_vec()),
+        (b"Sec-Fetch-Mode".to_vec(), b"navigate".to_vec()),
+        (b"Sec-Fetch-Dest".to_vec(), b"empty".to_vec()),
+    ];
+    let expected = http1::client::PreparedRequest::new(&request).unwrap();
+    let fields = RequestFields::from_info(request, Some(&context));
+    let payload = fields.factory_payload(target, &context, super::DocumentTransfer::DownloadRecovery).expect("the resume request uses the native factory");
+    if let Some(path) = std::env::var_os("MANGANESE_RESUME_REQUEST_REFERENCE") {
+        let reference = std::fs::read(path).unwrap();
+        let annotation = 96 + u64::from_le_bytes(payload[96..104].try_into().unwrap()) as usize;
+        assert_eq!(&payload[104..annotation], reference);
+    }
+    let projected = super::document_get_http_fields(&payload, &context).unwrap();
+    let wire = http1::client::PreparedRequest::new(&projected).unwrap();
+    assert_eq!(wire.wire_bytes(), expected.wire_bytes());
+
+    assert!(fields.factory_payload(target, &context, super::DocumentTransfer::Navigation).is_none());
+    let mut missing_validator = fields.clone();
+    missing_validator.caller_headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"If-Range"));
+    assert!(missing_validator.factory_payload(target, &context, super::DocumentTransfer::DownloadRecovery).is_none());
+    let mut spoofed_metadata = fields.clone();
+    spoofed_metadata.caller_headers.push((b"Sec-Fetch-User".to_vec(), b"?1".to_vec()));
+    assert!(spoofed_metadata.factory_payload(target, &context, super::DocumentTransfer::DownloadRecovery).is_none());
+}

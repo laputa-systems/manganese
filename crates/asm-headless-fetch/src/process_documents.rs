@@ -240,7 +240,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 let trace = diagnostics.get();
                 if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
                 let native = match (&parameters, socket.document_context()) {
-                    (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context)
+                    (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
                         .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
                             capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), trace: trace.is_some() })),
                     _ => None,
