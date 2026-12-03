@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "base/containers/span.h"
@@ -12,6 +13,7 @@
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkCanvas.h"
 #include "third_party/skia/include/core/SkColor.h"
+#include "third_party/skia/include/core/SkImageInfo.h"
 #include "third_party/skia/include/core/SkMatrix.h"
 #include "third_party/skia/include/core/SkRect.h"
 
@@ -37,16 +39,17 @@ bool Write(const char* path, const std::vector<uint8_t>& bytes) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3) return 2;
+  if (argc != 3 && (argc != 4 || std::strcmp(argv[3], "transparent") != 0)) return 2;
+  const bool transparent = argc == 4;
   cc::PaintOpBuffer buffer;
   buffer.push<cc::DrawColorOp>(SkColors::kTransparent, SkBlendMode::kSrc);
   cc::PaintFlags flags;
   flags.setAntiAlias(true);
   flags.setColor(SkColors::kWhite);
   flags.setBlendMode(SkBlendMode::kSrc);
-  buffer.push<cc::DrawRectOp>(SkRect::MakeLTRB(0, 0, 16, 16), flags);
+  if (!transparent) buffer.push<cc::DrawRectOp>(SkRect::MakeLTRB(0, 0, 16, 16), flags);
   flags.setBlendMode(SkBlendMode::kSrcOver);
-  buffer.push<cc::DrawRectOp>(SkRect::MakeLTRB(0, 0, 16, 16), flags);
+  if (!transparent) buffer.push<cc::DrawRectOp>(SkRect::MakeLTRB(0, 0, 16, 16), flags);
   buffer.push<cc::SaveOp>();
   buffer.push<cc::ClipRectOp>(SkRect::MakeLTRB(2, 2, 11, 11), SkClipOp::kIntersect, true);
   flags.setColor(SkColor4f{1, 0, 0, 0.5f});
@@ -66,11 +69,8 @@ int main(int argc, char** argv) {
   bitmap.eraseARGB(0, 0, 0, 0);
   SkCanvas canvas(bitmap);
   buffer.Playback(&canvas);
-  std::vector<uint8_t> pixels;
-  for (int y = 0; y < 16; ++y) for (int x = 0; x < 16; ++x) {
-    SkColor color = bitmap.getColor(x, y);
-    pixels.insert(pixels.end(), {static_cast<uint8_t>(SkColorGetR(color)), static_cast<uint8_t>(SkColorGetG(color)),
-                                 static_cast<uint8_t>(SkColorGetB(color)), static_cast<uint8_t>(SkColorGetA(color))});
-  }
+  const auto info = SkImageInfo::Make(16, 16, kRGBA_8888_SkColorType, kPremul_SkAlphaType);
+  std::vector<uint8_t> pixels(info.computeMinByteSize());
+  if (!bitmap.readPixels(info, pixels.data(), info.minRowBytes(), 0, 0)) return 1;
   return Write(argv[2], pixels) ? 0 : 1;
 }
