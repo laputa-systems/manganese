@@ -1372,6 +1372,43 @@ fn profile_adblock_toggle_controls_the_connection_for_a_document() {
 }
 
 #[test]
+fn adblock_rewrites_only_eligible_methods_at_the_network_boundary() {
+    let root = std::env::temp_dir().join(format!("adblock-rewrite-{}", std::process::id()));
+    let profile = root.join("profile");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(profile.join("Default")).unwrap();
+    std::fs::create_dir_all(seed.join("assets/filters")).unwrap();
+    std::fs::write(seed.join("assets/assets.json"), br#"{"test":{"content":"filters","contentURL":"assets/filters/test.txt"}}"#).unwrap();
+    std::fs::write(seed.join("assets/filters/test.txt"), "*$removeparam=tracking").unwrap();
+    std::fs::write(seed.join("resources.json"), b"[]").unwrap();
+    let mut preferences = profile_preferences::Preferences::load(&profile).unwrap();
+    preferences.set_adblock(true).unwrap();
+    preferences.save().unwrap();
+    let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() });
+    let service = NavigationService::start_with_profile_storage(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(),
+        Arc::clone(relay.counter()), fixture_tls, NavigationProfile { directory: profile, disk_cache_root: None,
+            adblock_seed: Some(seed), hsts_preloads: None }).unwrap();
+    let url = "http://forms.test/document?tracking=1&keep=2";
+    let (mut probe, frame) = page(&service, url);
+    let document = completion(&service, &frame);
+    assert!(document.outcome.is_ok());
+    assert_eq!(document.final_url, url);
+    assert!(relay.observations().request_bytes.lock().unwrap().starts_with(b"GET /document?keep=2 "));
+    for (method, query) in [("GET", "keep=2"), ("HEAD", "keep=2"), ("OPTIONS", "keep=2"),
+                            ("POST", "tracking=1&keep=2"), ("PUT", "tracking=1&keep=2"), ("DELETE", "tracking=1&keep=2")] {
+        let mut request = resource_request(&frame, &document.loader_id, "http://forms.test/api?tracking=1&keep=2", ResourceMode::SameOrigin);
+        request.method = http::Method::from_bytes(method.as_bytes()).unwrap();
+        let result = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap()));
+        assert!(matches!(result, Ok(ResourceResponse::Readable(_))), "{method}: {result:?}");
+        assert!(relay.observations().request_bytes.lock().unwrap().starts_with(format!("{method} /api?{query} ").as_bytes()), "{method}");
+    }
+    finish(&mut probe, "close");
+    drop(service);
+    relay.stop_and_join();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "requires the extracted, verified Hydrogen filter bundle in MANGANESE_ADBLOCK_SEED"]
 fn hydrogen_seed_controls_live_document_egress() {
     let seed = std::env::var_os("MANGANESE_ADBLOCK_SEED").expect("set the verified filter bundle directory");

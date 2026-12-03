@@ -1003,7 +1003,8 @@ impl PageNetwork {
             if let Some(decision) = self.filters.as_ref().and_then(|filters| filters.resource(destination.as_str(), document.url(), request.method.as_str()))
                 && !decision.exception {
                 if decision.blocked { return Err(DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::BlockedByClient))); }
-                if let Some(rewritten) = decision.rewritten_url.as_deref().and_then(|url| url::Url::parse(url).ok())
+                if matches!(request.method, http::Method::GET | http::Method::HEAD | http::Method::OPTIONS)
+                    && let Some(rewritten) = decision.rewritten_url.as_deref().and_then(|url| url::Url::parse(url).ok())
                     && rewritten.origin() == destination.origin() {
                     destination = rewritten;
                 }
