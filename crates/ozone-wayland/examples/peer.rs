@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("pixels"))?;
     file.write_all(&[3, 2, 1, 255, 6, 5, 4, 255])?;
     let mut key = false;
+    let mut key_serial = None;
     let mut key_up = false;
     let mut button = false;
     let mut button_up = false;
@@ -58,10 +59,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 Event::Released { id: released_id } if released_id == 7 => released = true,
                 Event::Frame { surface: Surface::Toplevel, id: 7, .. } => frame = true,
                 Event::Close => return Err("unexpected close".into()),
-                Event::Key { key: 30, pressed: true } => key = true,
-                Event::Key { key: 30, pressed: false } => key_up = true,
-                Event::PointerButton { button: 0x110, pressed: true } => button = true,
-                Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
+                Event::Key { serial, key: 30, pressed: true } => { key = true; key_serial = Some(serial); },
+                Event::Key { key: 30, pressed: false, .. } => key_up = true,
+                Event::PointerButton { button: 0x110, pressed: true, .. } => button = true,
+                Event::PointerButton { button: 0x110, pressed: false, .. } => button_up = true,
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
@@ -81,10 +82,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     while !key || !key_up || !button || !button_up || !motion || !wheel || !pointer_frame || pointer_serial.is_none() || !keyboard_focus || !keymap || !modifiers || !repeat || selection.is_none() {
         match window.next_event()? {
-            Event::Key { key: 30, pressed: true } => key = true,
-                Event::Key { key: 30, pressed: false } => key_up = true,
-            Event::PointerButton { button: 0x110, pressed: true } => button = true,
-                Event::PointerButton { button: 0x110, pressed: false } => button_up = true,
+            Event::Key { serial, key: 30, pressed: true } => { key = true; key_serial = Some(serial); },
+                Event::Key { key: 30, pressed: false, .. } => key_up = true,
+            Event::PointerButton { button: 0x110, pressed: true, .. } => button = true,
+                Event::PointerButton { button: 0x110, pressed: false, .. } => button_up = true,
                 Event::PointerMotion { x, y, .. } if x == 1.0 && y == 0.0 => motion = true,
                 Event::PointerAxis { axis: Axis::Vertical, value, .. } if value != 0.0 => wheel = true,
                 Event::PointerFrame if wheel => pointer_frame = true,
@@ -164,8 +165,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             Event::Released { id: 9 } => popup_released = true,
             Event::Frame { surface: Surface::Popup, id: 9, .. } => popup_frame = true,
             Event::PointerEnter { surface: Surface::Popup, .. } => popup_focused = true,
-            Event::PointerButton { button: 0x111, pressed: true } if popup_focused => popup_press = true,
-            Event::PointerButton { button: 0x111, pressed: false } if popup_focused => popup_release = true,
+            Event::PointerButton { button: 0x111, pressed: true, .. } if popup_focused => popup_press = true,
+            Event::PointerButton { button: 0x111, pressed: false, .. } if popup_focused => popup_release = true,
             Event::PopupDone => return Err("popup dismissed before presentation".into()),
             _ => {}
         }
@@ -210,6 +211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    let source = window.set_selection(key_serial.ok_or("missing input serial")?, vec!["text/plain;charset=utf-8".into()])?;
     let socket = runtime.join(env::var_os("WAYLAND_DISPLAY").ok_or("missing display")?);
     let mut second = Window::connect(UnixStream::connect(socket)?)?;
     loop {
@@ -221,20 +223,42 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut shown = false;
     let mut released = false;
     let mut focused = None;
-    while !shown || !released || focused.is_none() {
+    let mut second_selection = None;
+    while !shown || !released || focused.is_none() || second_selection.is_none() {
         match second.next_event()? {
             Event::Frame { surface: Surface::Toplevel, id: 11, .. } => shown = true,
             Event::Released { id: 11 } => released = true,
             Event::KeyboardEnter { surface: Surface::Toplevel, serial } => focused = Some(serial),
+            Event::Selection { offer: Some(token), mime_types } if mime_types.iter().any(|mime| mime == "text/plain;charset=utf-8") => second_selection = Some(token),
             _ => {}
         }
     }
+    let (clipboard, destination) = rustix::pipe::pipe()?;
+    let mut clipboard = std::fs::File::from(clipboard);
+    let destination = std::fs::File::from(destination);
+    second.receive_selection(second_selection.ok_or("missing client selection")?, "text/plain;charset=utf-8", &destination)?;
+    drop(destination);
+    let mut primary_left = false;
+    loop {
+        match window.next_event()? {
+            Event::SelectionSend { source: current, mime_type, mut destination } => {
+                if current != source || mime_type != "text/plain;charset=utf-8" { return Err("unexpected client selection request".into()); }
+                destination.write_all(b"client clipboard")?;
+                break;
+            }
+            Event::KeyboardLeave { surface: Surface::Toplevel, serial } if Some(serial) == focused => primary_left = true,
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    clipboard.read_to_string(&mut text)?;
+    if text != "client clipboard" { return Err("unexpected client clipboard text".into()); }
     let (mut stream, _) = ack.accept()?;
     stream.read_exact(&mut byte)?;
     if byte != [1] { return Err("invalid second toplevel acknowledgment".into()); }
-    loop {
+    while !primary_left {
         if let Event::KeyboardLeave { surface: Surface::Toplevel, serial } = window.next_event()? {
-            if Some(serial) == focused { break; }
+            if Some(serial) == focused { primary_left = true; }
         }
     }
     drop(second);
@@ -243,6 +267,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     if byte != [1] { return Err("invalid focus restore acknowledgment".into()); }
     loop {
         if let Event::KeyboardEnter { surface: Surface::Toplevel, .. } = window.next_event()? { break; }
+    }
+    window.clear_selection(key_serial.ok_or("missing input serial")?)?;
+    let mut cancelled = false;
+    let mut cleared = false;
+    while !cancelled || !cleared {
+        match window.next_event()? {
+            Event::SelectionCancelled { source: current } if current == source => cancelled = true,
+            Event::Selection { offer: None, .. } => cleared = true,
+            _ => {}
+        }
     }
     Ok(())
 }
