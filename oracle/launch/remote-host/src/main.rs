@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use tinyland_remote::{read_compositor, write_host, Button, CompositorMessage, HostMessage, Size};
 
@@ -18,12 +18,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
         Some(UnixListener::bind(runtime.join("dismiss.sock"))?)
     } else { None };
+    let drag_mode = env::var_os("MANGANESE_DRAG_WITNESS");
+    let drag_control = if drag_mode.as_deref() == Some(std::ffi::OsStr::new("positive")) {
+        let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+        Some(UnixListener::bind(runtime.join("drag.sock"))?)
+    } else { None };
+    let mut drag_step = 0;
     let mut child = Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdout.take().ok_or("missing stdout")?;
     let mut output = child.stdin.take().ok_or("missing stdin")?;
     let mut size: Option<Size> = None;
     let mut frame = Vec::new();
     let mut inject_input = input_fixture;
+    let mut inject_drag = drag_mode.is_some();
     let mut popup_input = inject_input;
     while let Some(message) = read_compositor(&mut input, size)? {
         let serial = match message {
@@ -53,6 +60,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
             result => result?,
         }
+        if inject_drag && frame.starts_with(&[42, 43, 44, 255]) {
+            write_host(&mut output, &HostMessage::Pointer { source: 1, x: 0, y: 0 })?;
+            write_host(&mut output, &HostMessage::Button { source: 1, button: Button::Left, pressed: true })?;
+            output.flush()?;
+            inject_drag = false;
+        }
         if inject_input && frame.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]) {
             for message in [
                 HostMessage::Pointer { source: 1, x: 1, y: 0 },
@@ -81,6 +94,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(dir.join("frame.tmp"), &rgba)?;
         fs::rename(dir.join("frame.tmp"), dir.join("frame.rgba"))?;
         fs::write(dir.join("frame-size"), format!("{} {}\n", s.width(), s.height()))?;
+        if let Some(listener) = drag_control.as_ref() {
+            if drag_step == 0 && frame.starts_with(&[42, 43, 44, 255]) {
+                let (mut ready, _) = listener.accept()?;
+                let mut byte = [0];
+                ready.read_exact(&mut byte)?;
+                if byte != [1] { return Err("invalid drag motion synchronization".into()); }
+                write_host(&mut output, &HostMessage::Pointer { source: 1, x: 1, y: 0 })?;
+                output.flush()?;
+                drag_step = 1;
+            } else if drag_step == 1 && frame.len() >= 8 && frame[4..8] == [50, 51, 52, 255] {
+                let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+                UnixStream::connect(runtime.join("icon.sock"))?.write_all(&[1])?;
+                let (mut ready, _) = listener.accept()?;
+                let mut byte = [0];
+                ready.read_exact(&mut byte)?;
+                if byte != [2] { return Err("invalid drag drop synchronization".into()); }
+                write_host(&mut output, &HostMessage::Button { source: 1, button: Button::Left, pressed: false })?;
+                output.flush()?;
+                drag_step = 2;
+            } else if drag_step == 2 && frame == [42, 43, 44, 255, 42, 43, 44, 255] {
+                let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+                UnixStream::connect(runtime.join("icon.sock"))?.write_all(&[2])?;
+                drag_step = 3;
+            }
+        }
         if frame.starts_with(&[20, 21, 22, 255]) {
             if let Some(listener) = dismiss_popup.take() {
                 let (mut ready, _) = listener.accept()?;
