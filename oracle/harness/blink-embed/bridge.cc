@@ -1,0 +1,129 @@
+#include <memory>
+#include <cstring>
+#include <cstdio>
+#include <string>
+#include <utility>
+
+#include "base/at_exit.h"
+#include "base/command_line.h"
+#include "base/containers/span.h"
+#include "base/feature_list.h"
+#include "base/i18n/icu_util.h"
+#include "base/message_loop/message_pump.h"
+#include "base/run_loop.h"
+#include "base/task/thread_pool/thread_pool_instance.h"
+#include "base/threading/thread.h"
+#include "components/viz/common/surfaces/frame_sink_id.h"
+#include "content/child/memory_coordinator/child_memory_coordinator.h"
+#include "gin/v8_initializer.h"
+#include "mojo/core/embedder/embedder.h"
+#include "mojo/public/cpp/bindings/binder_map.h"
+#include "third_party/blink/public/platform/platform.h"
+#include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
+#include "third_party/blink/public/platform/scheduler/web_thread_scheduler.h"
+#include "third_party/blink/public/platform/web_policy_container.h"
+#include "third_party/blink/public/platform/web_runtime_features.h"
+#include "third_party/blink/public/mojom/page/prerender_page_param.mojom.h"
+#include "third_party/blink/public/web/blink.h"
+#include "third_party/blink/public/web/web_document.h"
+#include "third_party/blink/public/web/web_element.h"
+#include "third_party/blink/public/web/web_frame_widget.h"
+#include "third_party/blink/public/web/web_local_frame.h"
+#include "third_party/blink/public/web/web_local_frame_client.h"
+#include "third_party/blink/public/web/web_navigation_control.h"
+#include "third_party/blink/public/web/web_navigation_params.h"
+#include "third_party/blink/public/web/web_non_composited_widget_client.h"
+#include "third_party/blink/public/web/web_settings.h"
+#include "third_party/blink/public/web/web_view.h"
+#include "url/gurl.h"
+
+namespace {
+class WidgetClient final : public blink::WebNonCompositedWidgetClient {
+ public:
+  void ScheduleNonCompositedAnimation() override { pending_ = true; }
+  bool TakePending() { return std::exchange(pending_, false); }
+ private:
+  bool pending_ = false;
+};
+
+class BridgePlatform final : public blink::Platform {
+ public:
+  explicit BridgePlatform(scoped_refptr<base::SingleThreadTaskRunner> io) : io_(std::move(io)) {}
+  scoped_refptr<base::SingleThreadTaskRunner> GetIOTaskRunner() const override { return io_; }
+ private:
+  scoped_refptr<base::SingleThreadTaskRunner> io_;
+};
+
+class FrameClient final : public blink::WebLocalFrameClient {
+ public:
+  void BindToFrame(blink::WebNavigationControl* control) override { control_ = control; }
+  blink::WebNavigationControl* control() const { return control_; }
+ private:
+  blink::WebNavigationControl* control_ = nullptr;
+};
+}
+
+extern "C" int manganese_blink_document(char* output, size_t capacity) {
+  std::fprintf(stderr, "blink phase: command line\n");
+  base::AtExitManager at_exit;
+  base::CommandLine::Init(0, nullptr);
+  std::fprintf(stderr, "blink phase: ICU and snapshot\n");
+  if (!base::i18n::InitializeICU()) return -2;
+  gin::V8Initializer::LoadV8Snapshot();
+  std::fprintf(stderr, "blink phase: feature list and thread pool\n");
+  base::FeatureList::InitInstance("", "");
+  base::ThreadPoolInstance::CreateAndStartWithDefaultParams("manganese-blink");
+  mojo::core::Init();
+  base::Thread io_thread("manganese-blink-io");
+  base::Thread::Options io_options;
+  io_options.message_pump_type = base::MessagePumpType::IO;
+  if (!io_thread.StartWithOptions(std::move(io_options))) return -3;
+  std::fprintf(stderr, "blink phase: platform and scheduler\n");
+  blink::Platform::InitializeBlink();
+  auto scheduler = blink::scheduler::WebThreadScheduler::CreateMainThreadScheduler(
+      base::MessagePump::Create(base::MessagePumpType::DEFAULT));
+  BridgePlatform platform(io_thread.task_runner());
+  mojo::BinderMap binders;
+  blink::WebRuntimeFeatures::InitializeMojoJSPermissions();
+  std::fprintf(stderr, "blink phase: initialization\n");
+  blink::Initialize(&platform, &binders, scheduler.get());
+  content::ChildMemoryCoordinator memory_coordinator;
+  std::fprintf(stderr, "blink phase: create view\n");
+  auto agent = scheduler->CreateWebAgentGroupScheduler();
+  auto* view = blink::WebView::Create(nullptr, false, nullptr, std::nullopt, false, true,
+      nullptr, {}, *agent, {}, std::nullopt, base::UnguessableToken::Create(), nullptr, 0, 0);
+  view->GetSettings()->SetJavaScriptEnabled(false);
+  std::fprintf(stderr, "blink phase: create frame\n");
+  FrameClient client;
+  auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},
+      blink::LocalFrameToken(), blink::DocumentToken(), blink::InitiatorStateToken(),
+      std::make_unique<blink::WebPolicyContainer>());
+  WidgetClient widget_client;
+  auto* widget = frame->InitializeFrameWidget({}, {}, {}, {}, viz::FrameSinkId(1, 1));
+  widget->InitializeNonCompositing(&widget_client);
+  view->DidAttachLocalMainFrame();
+  widget->Resize(gfx::Size(640, 480));
+  auto params = std::make_unique<blink::WebNavigationParams>();
+  params->url = blink::WebURL(GURL("https://example.test/"));
+  params->http_status_code = 200;
+  params->policy_container = std::make_unique<blink::WebPolicyContainer>();
+  constexpr char html[] = "<!doctype html><p id='proof'>Blink document</p>";
+  blink::WebNavigationParams::FillStaticResponse(params.get(), blink::WebString::FromUtf8("text/html"),
+      blink::WebString::FromUtf8("UTF-8"), base::span(html).first<sizeof(html) - 1>());
+  std::fprintf(stderr, "blink phase: commit navigation\n");
+  client.control()->CommitNavigation(std::move(params), nullptr);
+  base::RunLoop().RunUntilIdle();
+  if (widget_client.TakePending()) widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
+  std::fprintf(stderr, "blink phase: inspect document\n");
+  auto node = frame->GetDocument().GetElementById(blink::WebString::FromUtf8("proof"));
+  const std::string text = node.IsNull() ? std::string() : node.TextContent().Utf8();
+  const bool fits = text.size() <= capacity;
+  if (fits) std::memcpy(output, text.data(), text.size());
+  std::fprintf(stderr, "blink phase: close view\n");
+  view->Close();
+  base::RunLoop().RunUntilIdle();
+  agent.reset();
+  scheduler->Shutdown();
+  io_thread.Stop();
+  return fits ? static_cast<int>(text.size()) : -1;
+}
