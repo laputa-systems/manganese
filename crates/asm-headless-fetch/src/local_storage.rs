@@ -1,5 +1,6 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::io;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use devtools_endpoint::local_storage::{LocalStorageError, LocalStorageEvent, LocalStorageOperation, LocalStorageOutcome, LocalStorageRequests};
@@ -12,12 +13,36 @@ struct BrowserStorage {
 
 pub(crate) async fn serve(requests: LocalStorageRequests, stopped: smol::channel::Receiver<()>, profile: Option<PathBuf>) -> io::Result<()> {
     let mut storage = None;
+    let mut sessions: Vec<(devtools_endpoint::endpoint::TargetLifetime, Option<BrowserStorage>)> = Vec::new();
     loop {
-        let command = smol::future::or(async { let _ = stopped.recv().await; None }, requests.recv()).await;
-        let Some(command) = command else { break; };
+        sessions.retain(|(lifetime, _)| !lifetime.is_closed());
+        let closed = async {
+            let mut waits: Vec<_> = sessions.iter().map(|(lifetime, _)| {
+                let lifetime = lifetime.clone();
+                Box::pin(async move { lifetime.wait_closed().await; })
+            }).collect();
+            std::future::poll_fn(|cx| {
+                for wait in &mut waits {
+                    if wait.as_mut().poll(cx).is_ready() { return std::task::Poll::Ready(()); }
+                }
+                std::task::Poll::Pending
+            }).await;
+        };
+        let next = smol::future::or(async { let _ = stopped.recv().await; None },
+            smol::future::or(async { closed.await; Some(None) }, async { requests.recv().await.map(Some) })).await;
+        let Some(next) = next else { break; };
+        let Some(command) = next else { continue; };
         let result = if command.is_current() {
-            execute(&mut storage, profile.as_deref(), command.storage_origin(), command.operation()).map_err(|error| {
-                eprintln!("serving profile Local Storage: {error}");
+            let (owner, profile) = if command.is_local() { (&mut storage, profile.as_deref()) } else {
+                let lifetime = command.target_lifetime();
+                let index = match sessions.iter().position(|(existing, _)| existing.same_target(&lifetime)) {
+                    Some(index) => index,
+                    None => { sessions.push((lifetime, None)); sessions.len() - 1 }
+                };
+                (&mut sessions[index].1, None)
+            };
+            execute(owner, profile, command.storage_origin(), command.operation()).map_err(|error| {
+                eprintln!("serving DOM storage: {error}");
                 LocalStorageError::Unavailable
             })
         } else { Err(LocalStorageError::TargetGone) };

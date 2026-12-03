@@ -170,6 +170,11 @@ impl Drop for CacheClear {
 pub struct TargetLifetime(Receiver<()>);
 
 impl TargetLifetime {
+    pub(crate) fn new(closed: Receiver<()>) -> Self { Self(closed) }
+
+    /// Whether two lifetimes belong to the same page target.
+    pub fn same_target(&self, other: &Self) -> bool { self.0.same_channel(&other.0) }
+
     /// Waits until the target is closed.
     pub async fn wait_closed(&self) { let _ = self.0.recv().await; }
 

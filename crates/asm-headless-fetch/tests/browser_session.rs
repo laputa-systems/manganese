@@ -251,7 +251,7 @@ fn document_content_streams_while_the_origin_connection_is_open() {
 
 #[test]
 fn local_storage_commands_resolve_the_committed_origin_and_broadcast_to_it() {
-    run_origin_fixture("dom-storage/witness.py", &["--local-only"], &[0, 1, 0], 34);
+    run_origin_fixture("dom-storage/witness.py", &[], &[0, 1, 0, 1, 0, 0], 48);
 }
 
 fn run_origin_fixture(script: &str, arguments: &[&str], routes: &[usize], expected_observations: usize) {
