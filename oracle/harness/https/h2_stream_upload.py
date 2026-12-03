@@ -44,7 +44,8 @@ def check_redirect_and_early_response() -> None:
         peer = observed['http2_server']['verified']
         if (actual != expected or 'Network.responseReceived' in methods
                 or not peer.get('early') or peer.get('stream', 0) <= 0 or peer['stream'] % 2 != 1
-                or (close_after == 2 and (peer.get('peeked', 0) <= 0 or peer.get('upload') != b'first'.hex()))
+                or (close_after == 2 and (peer.get('peeked', 0) <= 0 or peer.get('upload') != b'first'.hex()
+                                         or peer.get('prior_upload') != ''))
                 or (drain and peer.get('drained', 0) < peer.get('peeked', 0))):
             raise SystemExit(f'unexpected early response: browser={browser}, methods={methods}, peer={peer}')
         print(f'early H2 response with upload pending, peer closes after {close_after}s, drained={drain}: {actual}')
