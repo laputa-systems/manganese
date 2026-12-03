@@ -51,6 +51,11 @@ impl NetworkContextHeaders {
 
     pub(in crate::network_role) fn document_get_with_fields(&self, request_id: i32, target: &str, fields: &[(Vec<u8>, Vec<u8>)],
         activation: crate::UserActivation) -> io::Result<Vec<u8>> {
+        self.document_get_with_options(request_id, target, fields, activation, None, http1::request::CacheLoad::Normal)
+    }
+
+    pub(crate) fn document_get_with_options(&self, request_id: i32, target: &str, fields: &[(Vec<u8>, Vec<u8>)],
+        activation: crate::UserActivation, referrer: Option<&str>, cache_load: http1::request::CacheLoad) -> io::Result<Vec<u8>> {
         if target.len().saturating_mul(2).saturating_add(self.user_agent.len()) > services::MAX_FRAME_SIZE {
             return Err(protocol("document request exceeds channel capacity"));
         }
@@ -67,6 +72,13 @@ impl NetworkContextHeaders {
         let parsed = url::Url::parse(target).map_err(|_| protocol("invalid document target"))?;
         if parsed.as_str() != target || parsed.fragment().is_some() {
             return Err(protocol("expected a canonical document request URL without fragment"));
+        }
+        if let Some(referrer) = referrer {
+            if referrer.len() > services::MAX_FRAME_SIZE { return Err(protocol("document referrer exceeds channel capacity")); }
+            let parsed = url::Url::parse(referrer).map_err(|_| protocol("invalid document referrer"))?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.as_str() != referrer || parsed.fragment().is_some() {
+                return Err(protocol("invalid document referrer"));
+            }
         }
         let principal = Origin::of(&parsed);
         let site = SchemefulSite::of(&principal).ok_or_else(|| protocol("invalid document site"))?;
@@ -85,10 +97,15 @@ impl NetworkContextHeaders {
         field(&mut bytes, r + 32, 0x0001_000a_0243);
         let chain = array(&mut bytes, r + 48, 1, 8);
         url(&mut bytes, chain, target);
-        url(&mut bytes, r + 64, "");
+        url(&mut bytes, r + 64, referrer.unwrap_or(""));
         headers(&mut bytes, r + 72, fields);
         headers(&mut bytes, r + 80, &[]);
-        field(&mut bytes, r + 88, 0x8100);
+        let cache_flags = match cache_load {
+            http1::request::CacheLoad::Normal => 0,
+            http1::request::CacheLoad::ValidateCache => 1,
+            http1::request::CacheLoad::BypassCache => 2,
+        };
+        field(&mut bytes, r + 88, 0x8100 | cache_flags);
         field(&mut bytes, r + 96, 5);
         field(&mut bytes, r + 104, 4 | (2 << 32));
         field(&mut bytes, r + 112, 2 | (3 << 32));

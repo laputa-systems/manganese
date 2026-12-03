@@ -14,13 +14,23 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
     Socket, TransportHead, wait_for_worker_exit};
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
+use crate::network_role::browser_binding::{BrowserNative, NativeNotice};
+use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
 
 pub(crate) struct ProcessDocuments {
     pub(crate) headers: Option<NetworkContextHeaders>,
     requests: Sender<Request>,
+    native: Sender<NativeRequest>,
     controls: Sender<Control>,
+}
+
+struct NativeRequest {
+    target: String,
+    payload: Vec<u8>,
+    notices: Sender<NativeNotice>,
+    result: Sender<Result<(DocumentResponseMetadata, Vec<u8>), RequestError>>,
 }
 
 struct Request {
@@ -58,14 +68,16 @@ enum Notice {
 enum Control {
     Decide { id: u64, action: HeadAction },
     DownloadCredit { id: u64 },
+    NativeFollow { loader: u64 },
 }
 
 impl ProcessDocuments {
     pub(crate) fn start(executor: &smol::LocalExecutor<'_>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>)
         -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
+        let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (controls, receive) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
-        (Self { headers: role.context_headers().cloned(), requests: send, controls }, executor.spawn(serve(requests, receive, role, diagnostics)))
+        (Self { headers: role.context_headers().cloned(), requests: send, native, controls }, executor.spawn(serve(requests, native_requests, receive, role, diagnostics)))
     }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
@@ -107,17 +119,39 @@ impl ProcessDocuments {
         }
     }
 
-    pub(crate) fn close(&self) { self.requests.close(); }
+    pub(crate) async fn native_document(&self, target: &str, payload: Vec<u8>, mut redirect: impl FnMut(&DocumentRedirect) -> std::ops::ControlFlow<()>,
+        observe: impl FnOnce(&DocumentResponseMetadata)) -> Result<(DocumentResponseMetadata, Vec<u8>), RequestError> {
+        let (send, notices) = smol::channel::bounded(2);
+        let (result, completed) = smol::channel::bounded(1);
+        self.native.send(NativeRequest { target: target.into(), payload, notices: send, result }).await.map_err(|_| service_closed())?;
+        let mut observe = Some(observe);
+        loop {
+            let notice = smol::future::or(async { Ok(notices.recv().await) }, async { Err(completed.recv().await) }).await;
+            match notice {
+                Ok(Ok(NativeNotice::Redirect(loader, hop))) => {
+                    if redirect(&hop).is_break() { return Err(RequestError::Cancelled); }
+                    self.controls.send(Control::NativeFollow { loader }).await.map_err(|_| service_closed())?;
+                }
+                Ok(Ok(NativeNotice::Head(head))) => {
+                    if let Some(observe) = observe.take() { observe(&head); }
+                }
+                Ok(Err(_)) => return completed.recv().await.map_err(|_| service_closed())?,
+                Err(result) => return result.map_err(|_| service_closed())?,
+            }
+        }
+    }
+
+    pub(crate) fn close(&self) { self.requests.close(); self.native.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
+async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
     let result = {
         let executor = smol::LocalExecutor::new();
         let (send, replies) = smol::channel::bounded(1);
         let read = executor.spawn(socket.forward(send));
-        let result = executor.run(dispatch(&socket, requests, controls, replies, sequence, pid, &diagnostics)).await;
+        let result = executor.run(dispatch(&socket, requests, native, controls, replies, sequence, pid, &diagnostics)).await;
         drop(read);
         result
     };
@@ -135,17 +169,22 @@ async fn serve(requests: Receiver<Request>, controls: Receiver<Control>, role: N
 
 enum Event {
     Requested(Result<Request, smol::channel::RecvError>),
+    Native(Result<NativeRequest, smol::channel::RecvError>),
+    CancelNative(u64),
     Peer(io::Result<Option<ServerMessage>>),
     Cancel(u64),
     Control(Control),
 }
 
-async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
+async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
     mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
+    let mut documents = HashMap::<u64, BrowserNative>::new();
     loop {
         let queued = async {
-            if active.len() < MAX_ACTIVE_REQUESTS { Event::Requested(requests.recv().await) }
+            if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
+                smol::future::or(async { Event::Requested(requests.recv().await) }, async { Event::Native(native.recv().await) }).await
+            }
             else { std::future::pending().await }
         };
         let reply = async { Event::Peer(replies.recv().await.unwrap_or_else(|_| Err(service_closed()))) };
@@ -155,16 +194,17 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
         };
         let cancel = async {
             let mut waits: Vec<_> = active.iter().filter(|(_, request)| !request.cancelled)
-                .map(|(&id, request)| (id, Box::pin(request.result.closed()))).collect();
+                .map(|(&id, request)| (Event::Cancel(id), Box::pin(request.result.closed()) as std::pin::Pin<Box<dyn Future<Output = ()>>>))
+                .chain(documents.iter().filter(|(_, doc)| !doc.loader_closed).map(|(&id, doc)| (Event::CancelNative(id), Box::pin(doc.result.closed()) as std::pin::Pin<Box<dyn Future<Output = ()>>>))).collect();
             std::future::poll_fn(|cx| {
-                for (id, closed) in &mut waits {
-                    if closed.as_mut().poll(cx).is_ready() { return Poll::Ready(Event::Cancel(*id)); }
+                for index in 0..waits.len() {
+                    if waits[index].1.as_mut().poll(cx).is_ready() { return Poll::Ready(waits.swap_remove(index).0); }
                 }
                 Poll::Pending
             }).await
         };
         match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
-            Event::Requested(Err(_)) => {
+            Event::Requested(Err(_)) | Event::Native(Err(_)) => {
                 let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                 socket.close_writes()?;
                 let drain = async {
@@ -189,6 +229,17 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
                 active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
                     waits_for_decision, download, document_capture, trace });
             }
+            Event::Native(Ok(request)) => {
+                if request.result.is_closed() { continue; }
+                let (loader, client) = socket.start_document_payload(&request.payload).await?;
+                documents.insert(loader, BrowserNative::new(loader, client, request.target, request.notices, request.result));
+            }
+            Event::CancelNative(loader) => {
+                documents.get_mut(&loader).expect("active native request").cancel(socket).await?;
+            }
+            Event::Control(Control::NativeFollow { loader }) => {
+                if let Some(doc) = documents.get_mut(&loader) && !doc.loader_closed { doc.follow(socket).await?; }
+            }
             Event::Cancel(id) => {
                 let request = active.get_mut(&id).expect("only active requests can be cancelled");
                 request.cancelled = true;
@@ -211,6 +262,20 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, controls: Receiv
             }
             Event::Peer(reply) => {
                 let message = reply?.ok_or_else(service_closed)?;
+                if let ServerMessage::Native(parcel) = message {
+                    let route = match &*parcel {
+                        InboundParcel::Closed(close) => close.sublink,
+                        InboundParcel::ClientNotification(parcel, _) => parcel.sublink,
+                        InboundParcel::DocumentResponse(pipe) => pipe.routing.sublink,
+                        _ => return Err(protocol("unexpected native browser message")),
+                    };
+                    let document = documents.values_mut().find(|doc| doc.contains(route)).ok_or_else(|| protocol("unknown native document route"))?;
+                    if document.accept(socket, *parcel).await? {
+                        let loader = document.loader;
+                        documents.remove(&loader).expect("completed native request").finish(socket).await?;
+                    }
+                    continue;
+                }
                 let id = message.id();
                 let request = active.get_mut(&id).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "wrong network request ID"))?;
                 if let ServerMessage::Trace { phase, stamp, .. } = message {

@@ -306,6 +306,10 @@ pub(crate) struct BoundDocument {
 
 impl BoundDocument {
     pub(super) fn endpoints(&self) -> (u64, u64) { (self.loader.central, self.client.central) }
+
+    pub(super) fn allocations(&self) -> [(u64, u64, u32); 2] {
+        [(&self.loader), (&self.client)].map(|route| (route.central, route.decaying, route.state.offset()))
+    }
 }
 
 impl NetworkBinding {

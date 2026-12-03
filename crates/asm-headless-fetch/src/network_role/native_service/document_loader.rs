@@ -96,7 +96,7 @@ impl DocumentLoaderStart {
         }
         let fields = super::document_request::DocumentRequestFields::decode(payload)?;
         let request_id = word(payload, 68) as i32;
-        let expected = context.document_get_with_fields(request_id, &fields.target, &fields.headers, fields.activation)?;
+        let expected = context.document_get_with_options(request_id, &fields.target, &fields.headers, fields.activation, fields.referrer.as_deref(), fields.cache_load)?;
         // Mojo assigns a trace nonce and creation timestamp independently for every message.
         if payload[..20] != expected[..20] || payload[24..48] != expected[24..48] || payload[56..] != expected[56..] {
             return Err(protocol("unsupported document factory request or isolation context"));
@@ -181,5 +181,26 @@ mod tests {
         if let RouterTransfer::Bypassed { outgoing, .. } = &mut endpoints[1] { *outgoing = 1; }
         assert!(DocumentLoaderStart::decode(&message, endpoints, &context).is_err());
         assert!(DocumentLoaderStart::decode(&message, Vec::new(), &context).is_err());
+    }
+
+    #[test]
+    fn factory_request_preserves_navigation_referrer_and_cache_load() {
+        let context = NetworkContextHeaders::default();
+        let target = "https://example.com/page";
+        let referrer = "https://origin.test/source?q=1";
+        for (cache, expected) in [(http1::request::CacheLoad::Normal, None),
+            (http1::request::CacheLoad::ValidateCache, Some(b"max-age=0".as_slice())),
+            (http1::request::CacheLoad::BypassCache, Some(b"no-cache".as_slice()))] {
+            let message = context.document_get_with_options(-7, target, &[], crate::UserActivation::Active, Some(referrer), cache).unwrap();
+            let start = DocumentLoaderStart::decode(&message, endpoints(), &context).unwrap();
+            let request = http1::client::PreparedRequest::new(&start.request.fields).unwrap();
+            assert_eq!(request.header(b"Referer"), Some(referrer.as_bytes()));
+            assert_eq!(request.header(b"Cache-Control"), expected);
+        }
+        assert!(context.document_get_with_options(-7, target, &[], crate::UserActivation::Active,
+            Some("https://origin.test/source#fragment"), http1::request::CacheLoad::Normal).is_err());
+        let mut invalid = context.document_get_message(-7, target).unwrap();
+        invalid[104 + 88] |= 3;
+        assert!(DocumentLoaderStart::decode(&invalid, endpoints(), &context).is_err());
     }
 }

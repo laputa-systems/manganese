@@ -59,7 +59,7 @@ pub(super) fn header_table(objects: &mut Objects<'_>, field: usize) -> io::Resul
 /// binding. This projection does not validate the request for dispatch.
 ///
 /// # Errors
-/// Rejects malformed HTTP fields and unsupported navigation, cache, body or referrer settings.
+/// Rejects malformed HTTP fields and unsupported navigation, cache or body settings.
 pub fn document_get_http_fields(payload: &[u8], context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
     DocumentRequestFields::decode(payload)?.into_request_info(context)
 }
@@ -68,12 +68,17 @@ pub(super) struct DocumentRequestFields {
     pub target: String,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub activation: crate::UserActivation,
+    pub referrer: Option<String>,
+    pub cache_load: http1::request::CacheLoad,
 }
 
 impl DocumentRequestFields {
     pub fn into_request_info(self, context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
-        Ok(crate::navigation_info_from_headers(RequestUrl::parse(&self.target).map_err(|_| invalid())?,
-            context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.activation, self.headers))
+        let mut info = crate::navigation_info_from_headers(RequestUrl::parse(&self.target).map_err(|_| invalid())?,
+            context.user_agent.as_bytes(), context.accept_language.as_bytes(), self.activation, self.headers);
+        info.referrer = self.referrer;
+        info.cache_load = self.cache_load;
+        Ok(info)
     }
 
     pub fn decode(payload: &[u8]) -> io::Result<Self> {
@@ -83,16 +88,29 @@ impl DocumentRequestFields {
         }
         let request = 104;
         if wide(payload, request + 40) != 0 || wide(payload, request + 56) != 0 || wide(payload, request + 136) != 0
-            || word(payload, request + 88) & !0x8100 != 0 || word(payload, request + 92) != 0
+            || word(payload, request + 88) & !0x8103 != 0 || word(payload, request + 92) != 0
             || word(payload, request + 104) != 4 || word(payload, request + 116) != 3 || payload[request + 33] & 2 == 0 {
             return Err(protocol("unsupported document GET fields"));
         }
         let mut method = Objects { bytes: payload, next: request + 304 };
+        let cache_load = match word(payload, request + 88) & 3 {
+            0 => http1::request::CacheLoad::Normal,
+            1 => http1::request::CacheLoad::ValidateCache,
+            2 => http1::request::CacheLoad::BypassCache,
+            _ => return Err(protocol("conflicting document cache flags")),
+        };
         if method.string(request + 8)? != "GET" { return Err(protocol("expected a document GET")); }
         let mut objects = RequestObjects { payload, end: method.next };
         let url = objects.url(request + 16)?;
         if !crate::canonical_http_target(&url) && !crate::https::canonical_https_target(&url) { return Err(invalid()); }
-        if !objects.url(request + 64)?.is_empty() { return Err(protocol("unsupported document referrer")); }
+        let referrer = objects.url(request + 64)?;
+        if !referrer.is_empty() {
+            let parsed = url::Url::parse(&referrer).map_err(|_| invalid())?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.as_str() != referrer || parsed.fragment().is_some() {
+                return Err(invalid());
+            }
+        }
+        let referrer = (!referrer.is_empty()).then_some(referrer);
         let headers = objects.headers(request + 72)?;
         if !objects.headers(request + 80)?.is_empty() { return Err(protocol("unsupported CORS-exempt request headers")); }
         let trusted = request + 208;
@@ -102,7 +120,7 @@ impl DocumentRequestFields {
             let params = objects.structure(trusted, 104)?;
             if payload[params + 16] & 2 != 0 { activation = crate::UserActivation::Active; }
         }
-        Ok(Self { target: url, headers, activation })
+        Ok(Self { target: url, headers, activation, referrer, cache_load })
     }
 }
 

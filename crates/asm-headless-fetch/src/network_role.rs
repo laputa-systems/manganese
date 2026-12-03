@@ -1,4 +1,4 @@
-mod browser_binding;
+pub(crate) mod browser_binding;
 #[doc(inline)]
 pub use browser_binding::NativeDocumentLoad;
 mod document_pipe;
@@ -66,6 +66,8 @@ const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub(crate) enum ClientMessage {
     #[serde(skip)]
     StartDocument(Box<native_service::BoundDocument>),
+    #[serde(skip)]
+    CloseDocument(u64),
     Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
     Cancel { id: u64 },
     Decide { id: u64, action: HeadAction },
@@ -74,6 +76,8 @@ pub(crate) enum ClientMessage {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ServerMessage {
+    #[serde(skip)]
+    Native(Box<InboundParcel>),
     Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
     CacheBodyData { id: u64, bytes: Vec<u8> },
@@ -248,6 +252,7 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
+            Self::Native(_) => unreachable!("native parcels are routed by endpoint"),
             Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
             | Self::Trace { id, .. } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
@@ -564,14 +569,22 @@ pub(crate) trait SocketMessage: DeserializeOwned {
     }
 }
 
-impl SocketMessage for ServerMessage {}
+impl SocketMessage for ServerMessage {
+    fn decode(parcel: InboundParcel) -> io::Result<Self> {
+        match parcel {
+            InboundParcel::Assembly(bytes) => serde_json_lenient::from_slice(&bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause)),
+            parcel => Ok(Self::Native(Box::new(parcel))),
+        }
+    }
+}
 
 impl SocketMessage for ClientMessage {
     fn decode(parcel: InboundParcel) -> io::Result<Self> {
         match parcel {
             InboundParcel::Assembly(bytes) => serde_json_lenient::from_slice(&bytes).map_err(|cause| io::Error::new(io::ErrorKind::InvalidData, cause)),
             InboundParcel::Document(document) => Ok(Self::StartDocument(document)),
-            InboundParcel::ClientNotification(..) | InboundParcel::DocumentResponse(_) | InboundParcel::Closed(_) => Err(protocol("unexpected document callback in worker")),
+            InboundParcel::Closed(close) => Ok(Self::CloseDocument(close.sublink)),
+            InboundParcel::ClientNotification(..) | InboundParcel::DocumentResponse(_) => Err(protocol("unexpected document callback in worker")),
         }
     }
 }
@@ -583,6 +596,15 @@ struct InboundPortals {
     network: native_service::NetworkBinding,
     native_routes: std::collections::HashSet<u64>,
     native_blocks: std::collections::HashSet<u32>,
+    document_routes: HashMap<u64, DocumentEndpoint>,
+}
+
+#[derive(Debug)]
+struct DocumentEndpoint {
+    loader: u64,
+    decaying: u64,
+    offset: u32,
+    incoming: u64,
 }
 
 #[derive(Debug)]
@@ -593,10 +615,11 @@ pub(crate) struct Socket {
     sending: smol::lock::Mutex<Sequences>,
     auth_preferences: std::sync::Mutex<AuthPreferences>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
-    redirect_decision: RefCell<Option<document_pipe::RedirectDecision>>,
-    pipe_reader: RefCell<Option<document_pipe::PipeReaderUpdates>>,
+    redirect_decision: RefCell<HashMap<u64, document_pipe::RedirectDecision>>,
+    pipe_reader: RefCell<HashMap<u64, document_pipe::PipeReaderUpdates>>,
     document_factory: Option<u64>,
-    browser_routes: HashMap<u64, services::RouterState>,
+    browser_routes: RefCell<HashMap<u64, services::RouterState>>,
+    factory_sequence: std::cell::Cell<u64>,
 }
 
 fn advance(sequence: &mut u64) -> io::Result<()> {
@@ -609,7 +632,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, browser_routes: HashMap::new() })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -681,6 +704,22 @@ impl Socket {
                 if self.document_factory.is_some() {
                     advance(&mut inbound.sequences.node)?;
                     return Ok(Some(InboundParcel::Closed(close)));
+                }
+                if let Some(route) = inbound.document_routes.remove(&close.sublink) {
+                    if route.incoming != close.sequence_length { return Err(protocol("document endpoint closed with invalid sequence")); }
+                    inbound.native_routes.remove(&close.sublink);
+                    inbound.native_routes.remove(&route.decaying);
+                    inbound.native_blocks.remove(&route.offset);
+                    advance(&mut inbound.sequences.node)?;
+                    if route.loader == close.sublink { return Ok(Some(InboundParcel::Closed(close))); }
+                    continue;
+                }
+                if let Some(reader) = self.pipe_reader.borrow_mut().remove(&close.sublink) {
+                    if !reader.retired || reader.outstanding != 0 || reader.sequence != close.sequence_length {
+                        return Err(protocol("document reader closed with pending updates"));
+                    }
+                    advance(&mut inbound.sequences.node)?;
+                    continue;
                 }
                 let offset = inbound.network.close_factory_receiver(close)?;
                 if !inbound.native_blocks.remove(&offset) { return Err(protocol("missing factory router block")); }
@@ -765,27 +804,35 @@ impl Socket {
                 };
                 if !inbound.native_routes.insert(sublink) { return Err(protocol("duplicate transferred sublink")); }
             }
-            if let Some(reader) = &mut *self.pipe_reader.borrow_mut() && parcel.sublink == reader.route {
+            let mut readers = self.pipe_reader.borrow_mut();
+            if let Some(reader) = readers.get_mut(&parcel.sublink) {
                 if !routers.is_empty() || parcel.parcel_sequence != reader.sequence { return Err(protocol("invalid document pipe reader sequence")); }
                 let update = bytes.as_slice().try_into().map_err(|_| protocol("invalid document pipe read size"))?;
                 reader.ack(update)?;
                 advance(&mut reader.sequence)?;
                 continue;
             }
-            if self.redirect_decision.borrow().as_ref().is_some_and(|pending| pending.loader == parcel.sublink) {
-                let pending = self.redirect_decision.take().expect("the document loader owns the pending decision");
+            drop(readers);
+            if let Some(pending) = self.redirect_decision.borrow_mut().remove(&parcel.sublink) {
                 if !routers.is_empty() || parcel.parcel_sequence != pending.sequence {
                     return Err(protocol("unexpected redirect decision sequence"));
                 }
                 pending.apply(&bytes)?;
+                let route = inbound.document_routes.get_mut(&parcel.sublink).ok_or_else(|| protocol("redirect on closed loader"))?;
+                advance(&mut route.incoming)?;
                 continue;
             }
-            if self.document_factory.is_some() && self.browser_routes.contains_key(&parcel.sublink) && routers.is_empty() {
+            if self.document_factory.is_some() && routers.is_empty() {
                 return Ok(Some(InboundParcel::ClientNotification(parcel, bytes)));
             }
             if inbound.network.document_factory(parcel.sublink) && bytes.get(12..16) == Some(&native_service::document_request::CREATE_LOADER_AND_START.to_le_bytes()) {
                 let context = self.context_headers.get().ok_or_else(|| protocol("missing document context"))?;
                 let start = inbound.network.start_document(parcel, &bytes, routers, link, context)?;
+                let (loader, _) = start.endpoints();
+                let allocations = start.allocations();
+                for (central, decaying, offset) in allocations {
+                    inbound.document_routes.insert(central, DocumentEndpoint { loader, decaying, offset, incoming: 0 });
+                }
                 return Ok(Some(InboundParcel::Document(Box::new(start))));
             }
             let reply = if inbound.network.accepts(parcel.sublink, &bytes) && inbound.histogram.is_some() {
@@ -892,23 +939,28 @@ struct ActiveRequest {
     task: smol::Task<io::Result<()>>,
 }
 
+struct ActiveNative {
+    cancel: smol::channel::Sender<()>,
+    task: smol::Task<io::Result<()>>,
+}
+
 async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Socket>,
     input: smol::channel::Receiver<io::Result<Option<ClientMessage>>>, transport: Rc<ChildTransport>) -> io::Result<()> {
     let (completed, finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
-    let mut native_task: Option<smol::Task<io::Result<()>>> = None;
+    let (native_completed, native_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+    let mut native_tasks: HashMap<u64, ActiveNative> = HashMap::new();
     let mut last = 0;
     loop {
-        let native_done = async {
-            match &mut native_task {
-                Some(task) => task.await,
-                None => std::future::pending().await,
-            }
-        };
+        let native_done = async { native_finished.recv().await };
         let incoming = smol::future::or(async { Err(finished.recv().await) }, async { Ok(input.recv().await) });
         let next = match smol::future::or(async { Ok(incoming.await) }, async { Err(native_done.await) }).await {
             Ok(next) => next,
-            Err(done) => { done?; native_task = None; continue; }
+            Err(done) => {
+                let loader = done.map_err(|_| protocol("native completion queue closed"))?;
+                native_tasks.remove(&loader).ok_or_else(|| protocol("unknown native completion"))?.task.await?;
+                continue;
+            }
         };
         let command = match next {
             Ok(command) => command.map_err(|_| io::ErrorKind::UnexpectedEof)??,
@@ -921,10 +973,22 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         match command {
             None => return Ok(()),
             Some(ClientMessage::StartDocument(document)) => {
-                if native_task.is_some() { return Err(protocol("another native document is active")); }
+                if native_tasks.len() == MAX_ACTIVE_REQUESTS { return Err(protocol("too many native documents")); }
+                let (loader, _) = document.endpoints();
+                if native_tasks.contains_key(&loader) { return Err(protocol("duplicate native document loader")); }
+                let (cancel, cancelled) = smol::channel::bounded(1);
                 let transport = Rc::clone(&transport);
                 let socket = Rc::clone(socket);
-                native_task = Some(executor.spawn(document_pipe::dispatch(document, socket, transport)));
+                let completed = native_completed.clone();
+                let task = executor.spawn(async move {
+                    let result = document_pipe::dispatch(document, socket, transport, cancelled).await;
+                    let _ = completed.send(loader).await;
+                    result
+                });
+                native_tasks.insert(loader, ActiveNative { cancel, task });
+            }
+            Some(ClientMessage::CloseDocument(loader)) => {
+                if let Some(request) = native_tasks.get(&loader) { request.cancel.close(); }
             }
             Some(ClientMessage::Cancel { id }) if id <= last => {
                 if let Some(request) = active.get(&id) { let _ = request.cancel.try_send(()); }
@@ -1164,3 +1228,6 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
 }
 
 fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
+
+#[cfg(test)]
+mod document_lifetime_tests;

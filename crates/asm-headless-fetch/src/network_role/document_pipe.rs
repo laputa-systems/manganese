@@ -14,10 +14,10 @@ use crate::content_decoding::{Coding, InflateDecoder, codings};
 
 #[derive(Debug)]
 pub(super) struct PipeReaderUpdates {
-    pub(super) route: u64,
     pub(super) sequence: u64,
-    outstanding: u32,
+    pub(super) outstanding: u32,
     freed: u32,
+    pub(super) retired: bool,
     space: smol::channel::Sender<()>,
     _state: services::RouterState,
 }
@@ -31,6 +31,7 @@ impl PipeReaderUpdates {
         let _ = self.space.try_send(());
         Ok(())
     }
+
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +70,6 @@ impl Socket {
 
 #[derive(Debug)]
 pub(super) struct RedirectDecision {
-    pub(super) loader: u64,
     pub(super) sequence: u64,
     follow: smol::channel::Sender<document_redirect::HeaderUpdates>,
 }
@@ -105,6 +105,7 @@ struct DocumentPipe<'a> {
     route: u64,
     sequence: u64,
     decoded: u64,
+    cancelled: smol::channel::Receiver<()>,
 }
 
 impl DocumentPipe<'_> {
@@ -112,7 +113,7 @@ impl DocumentPipe<'_> {
         while !bytes.is_empty() {
             let count = {
                 let mut reader = self.socket.pipe_reader.borrow_mut();
-                let reader = reader.as_mut().expect("the active document owns its pipe");
+                let reader = reader.get_mut(&self.route).expect("the active document owns its pipe");
                 let freed = std::mem::take(&mut reader.freed);
                 if freed > 0 { self.producer.consumer_update(freed.to_le_bytes())?; }
                 let count = self.producer.write(bytes);
@@ -120,7 +121,9 @@ impl DocumentPipe<'_> {
                 count
             };
             if count == 0 {
-                self.freed.recv().await.map_err(|_| protocol("document pipe reader closed"))?;
+                let resumed = smol::future::or(async { let _ = self.cancelled.recv().await; false },
+                    async { self.freed.recv().await.is_ok() }).await;
+                if !resumed { return Err(io::ErrorKind::Interrupted.into()); }
                 continue;
             }
             {
@@ -137,7 +140,7 @@ impl DocumentPipe<'_> {
 
 async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAddr, start: document_response::ResponseTime, https: bool,
     heads: smol::channel::Receiver<NativeDocumentHead>,
-    chunks: smol::channel::Receiver<OutgoingChunk>) -> Result<Published, DeliveryError> {
+    chunks: smol::channel::Receiver<OutgoingChunk>, cancelled: smol::channel::Receiver<()>) -> Result<Published, DeliveryError> {
     let mut published = Published { encoded: 0, decoded: 0, header_bytes: 0, body_route: None };
     let Ok(head) = heads.recv().await else { return Ok(published); };
     if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps) {
@@ -154,8 +157,10 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
     let payload = document_response::response_message(&head, relay, start, document_response::ResponseTime::now())?;
     let (producer, route, state) = socket.publish_pipe(client, &payload).await?;
     let (space, freed) = smol::channel::bounded(1);
-    socket.pipe_reader.replace(Some(PipeReaderUpdates { route, sequence: 0, outstanding: 0, freed: 0, space, _state: state }));
-    let mut pipe = DocumentPipe { socket, producer, freed, route, sequence: 0, decoded: 0 };
+    if socket.pipe_reader.borrow_mut().insert(route, PipeReaderUpdates { sequence: 0, outstanding: 0, freed: 0, retired: false, space, _state: state }).is_some() {
+        return Err(protocol("duplicate document pipe route").into());
+    }
+    let mut pipe = DocumentPipe { socket, producer, freed, route, sequence: 0, decoded: 0, cancelled };
     let mut failure = None;
     'body: while let Ok(chunk) = chunks.recv().await {
         published.encoded += chunk.bytes.len() as u64;
@@ -170,11 +175,19 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
                     failure = Some(crate::cdp::ERR_FAILED);
                     break 'body;
                 }
-                pipe.write(&output[..count]).await?;
+                if let Err(error) = pipe.write(&output[..count]).await {
+                    if error.kind() != io::ErrorKind::Interrupted { return Err(error.into()); }
+                    failure = Some(crate::cdp::ERR_ABORTED);
+                    break 'body;
+                }
                 if bytes.is_empty() && count < output.len() { break; }
             }
         } else {
-            pipe.write(&chunk.bytes).await?;
+            if let Err(error) = pipe.write(&chunk.bytes).await {
+                if error.kind() != io::ErrorKind::Interrupted { return Err(error.into()); }
+                failure = Some(crate::cdp::ERR_ABORTED);
+                break 'body;
+            }
         }
         let _ = chunk.sent.try_send(());
     }
@@ -184,7 +197,7 @@ async fn publish(socket: &Socket, client: ClientRoute, relay: std::net::SocketAd
     Ok(published)
 }
 
-pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, transport: Rc<ChildTransport>) -> io::Result<()> {
+pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, transport: Rc<ChildTransport>, cancelled: smol::channel::Receiver<()>) -> io::Result<()> {
     let (loader, client) = document.endpoints();
     let mut request = document.request;
     let mut redirects = 0;
@@ -197,12 +210,13 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
         let https = request.is_https();
         let fetch = async {
             let cdp = Cdp::native_document(head, body);
-            let result = request.fetch(transport.relay, Arc::clone(&transport.counter), &transport.tls,
-                deadline, &NetLog::disabled(), &cdp).await;
+            let result = smol::future::or(async { let _ = cancelled.recv().await; Err(crate::FetchError::Cancelled) },
+                request.fetch(transport.relay, Arc::clone(&transport.counter), &transport.tls,
+                    deadline, &NetLog::disabled(), &cdp)).await;
             Ok((result, cdp.transport_length()))
         };
         let route = ClientRoute { sublink: client, sequence: redirects };
-        let outcome = smol::future::try_zip(fetch, publish(&socket, route, transport.relay, start, https, heads, chunks)).await;
+        let outcome = smol::future::try_zip(fetch, publish(&socket, route, transport.relay, start, https, heads, chunks, cancelled.clone())).await;
         match outcome {
             Ok(((result, length), published)) => {
                 let error = match result {
@@ -224,12 +238,18 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
                 policy = document_redirect::policy(&head.headers, policy);
                 let callback = document_redirect::callback(&target, policy, &head, transport.relay, start)?;
                 let (follow, decision) = smol::channel::bounded(1);
-                socket.redirect_decision.replace(Some(RedirectDecision { loader, sequence: redirects, follow }));
+                if socket.redirect_decision.borrow_mut().insert(loader, RedirectDecision { sequence: redirects, follow }).is_some() {
+                    return Err(protocol("duplicate document redirect decision"));
+                }
                 {
                     let mut sending = socket.sending.lock().await;
                     socket.write_native_parcel(client, redirects, &mut sending.node, &callback).await?;
                 }
-                let updates = decision.recv().await.map_err(|_| protocol("missing document follow decision"))?;
+                let updates = smol::future::or(async { let _ = cancelled.recv().await; None }, async { decision.recv().await.ok() }).await;
+                let Some(updates) = updates else {
+                    socket.redirect_decision.borrow_mut().remove(&loader);
+                    break (redirects + 1, None, document_completion::finished(crate::cdp::ERR_ABORTED, 0, 0, 0));
+                };
                 request = request.follow(target, updates)?;
                 redirects += 1;
             }
@@ -245,6 +265,10 @@ pub(super) async fn dispatch(document: Box<BoundDocument>, socket: Rc<Socket>, t
         let close = services::parcel::RouteClosed { node_sequence: sending.node, sublink, sequence_length };
         (&socket.stream).write_all(&close.frame()).await?;
         advance(&mut sending.node)?;
+    }
+    if let Some((route, _)) = body_route {
+        let mut readers = socket.pipe_reader.borrow_mut();
+        if let Some(reader) = readers.get_mut(&route) { reader.retired = true; }
     }
     Ok(())
 }
