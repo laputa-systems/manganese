@@ -115,6 +115,8 @@ pub(crate) struct DocumentCompanion {
     pub(crate) transfer: DocumentTransfer,
     pub(crate) capture_cache_body: bool,
     pub(crate) cookie_line: Vec<u8>,
+    #[serde(default)]
+    pub(crate) cookie_owner: bool,
     pub(crate) trace: bool,
 }
 
@@ -671,6 +673,13 @@ impl SocketMessage for ClientMessage {
                 }
                 Ok(())
             }
+            Self::DocumentCompanion { companion, .. } if companion.cookie_owner => {
+                if !cfg!(test) || !companion.cookie_line.is_empty()
+                    || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
+                    return Err(protocol("invalid document cookie owner"));
+                }
+                Ok(())
+            }
             Self::SubscribeNativeCookies | Self::DocumentCompanion { .. } | Self::Fetch { .. } => socket.worker_cookies.borrow_mut().browser_owned(),
             Self::StartDocument(_) => socket.worker_cookies.borrow_mut().begin_native_document(),
             _ => Ok(()),
@@ -1165,6 +1174,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         continue;
                     }
                     let target = document.request.target().to_owned();
+                    let cookie_policy = companion.cookie_owner.then_some(RequestCookies::Navigation);
                     let mut fields = document.request.into_fields();
                     fields.cookie_line = companion.cookie_line;
                     let parameters = RequestParameters::NativeDocument { fields, transfer: companion.transfer, capture_cache_body: companion.capture_cache_body };
@@ -1178,7 +1188,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                         let peer = ExchangePeer { socket: &socket, id, trace: companion.trace };
                         let result = match peer.mark(WorkerPhase::FactoryStarted).await {
                             Ok(()) => run_request(&peer, &target, parameters, &transport, &cancelled, Some(answer), Some(downloads),
-                                Some(document_pipe::OneHop::new(&socket, loader, client, &target, transport.relay, cancelled.clone())), None).await,
+                                Some(document_pipe::OneHop::new(&socket, loader, client, &target, transport.relay, cancelled.clone())), cookie_policy).await,
                             Err(error) => Err(error),
                         };
                         completed.send(id).await.map_err(|_| protocol("completion queue closed"))?;
@@ -1225,7 +1235,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
             Some(ClientMessage::Fetch { id, url, parameters, trace }) if id > last => {
                 last = id;
                 let cookie_policy = match &parameters {
-                    RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. } if cfg!(test) => cookie_policy.clone(),
+                    RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. } if cfg!(test) => cookie_policy.clone().map(RequestCookies::Resource),
                     _ => None,
                 };
                 if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {
@@ -1303,7 +1313,7 @@ impl ExchangePeer<'_> {
 async fn run_request(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
     downloads: Option<smol::channel::Receiver<()>>, mut native: Option<document_pipe::OneHop<'_>>,
-    cookie_policy: Option<cookie_persistence::ResourceCookies>) -> io::Result<()> {
+    cookie_policy: Option<RequestCookies>) -> io::Result<()> {
     let id = peer.id;
     peer.mark(WorkerPhase::Started).await?;
     let truncated = RefCell::new(None);
@@ -1356,12 +1366,18 @@ enum Exchange {
     Finished(Result<ProcessResponse, FetchError>),
 }
 
-async fn apply_resource_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, cookie_persistence::ResourceContext)>,
+enum RequestCookies { Navigation, Resource(cookie_persistence::ResourceCookies) }
+
+async fn apply_request_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, RequestCookies)>,
     url: &str, head: &NetworkHead) -> io::Result<()> {
-    if let Some((owner, context)) = owner {
+    if let Some((owner, policy)) = owner {
         let values = head.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
             .filter_map(|(_, value)| std::str::from_utf8(value).ok().map(str::to_owned)).collect();
-        owner.resource_receive(url, context.clone(), values).await?;
+        match policy {
+            RequestCookies::Navigation => owner.receive(url, values).await?,
+            RequestCookies::Resource(cookie_persistence::ResourceCookies::Include(context)) => owner.resource_receive(url, context.clone(), values).await?,
+            RequestCookies::Resource(cookie_persistence::ResourceCookies::Omit) => unreachable!("omitted cookies have no owner"),
+        }
     }
     Ok(())
 }
@@ -1369,26 +1385,30 @@ async fn apply_resource_cookies(owner: &Option<(Arc<cookie_persistence::Owner>, 
 async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParameters, transport: &ChildTransport,
     cancelled: &smol::channel::Receiver<()>, answer: Option<smol::channel::Receiver<HeadAction>>,
     downloads: Option<smol::channel::Receiver<()>>, truncated: &RefCell<Option<Vec<u8>>>, native: &mut Option<document_pipe::OneHop<'_>>, payload_length: &std::cell::Cell<u64>,
-    cookie_policy: Option<cookie_persistence::ResourceCookies>)
+    cookie_policy: Option<RequestCookies>)
     -> io::Result<Option<Result<ProcessResponse, FetchError>>> {
     let (_hold, deadline) = runtime::Deadline::controlled();
     let (observe, heads) = smol::channel::bounded(1);
     let (body, chunks) = smol::channel::bounded(1);
     let (native_head, native_heads) = smol::channel::bounded(1);
     let native_observer = native.as_ref().map(|_| native_head);
-    let owner = match (&*peer.socket.worker_cookies.borrow(), &cookie_policy) {
-        (WorkerCookies::Staged(owner), Some(cookie_persistence::ResourceCookies::Include(context))) => Some((Arc::clone(owner), context.clone())),
-        (WorkerCookies::Staged(_), Some(cookie_persistence::ResourceCookies::Omit)) | (_, None) => None,
-        (_, Some(_)) => return Err(protocol("resource cookie owner is absent")),
+    let owner = match (&*peer.socket.worker_cookies.borrow(), cookie_policy) {
+        (WorkerCookies::Staged(_), Some(RequestCookies::Resource(cookie_persistence::ResourceCookies::Omit))) | (_, None) => None,
+        (WorkerCookies::Staged(owner), Some(policy)) => Some((Arc::clone(owner), policy)),
+        (_, Some(_)) => return Err(protocol("request cookie owner is absent")),
     };
     let mut parameters = parameters;
-    if let Some((owner, context)) = &owner {
-        let line = owner.resource_header(url, context.clone()).await?;
-        let fields = match &mut parameters {
-            RequestParameters::Resource { fields, .. } | RequestParameters::StreamedResource { fields, .. } => fields,
-            _ => return Err(protocol("invalid staged resource request")),
+    if let Some((owner, policy)) = &owner {
+        let line = match policy {
+            RequestCookies::Navigation => owner.header(url).await?,
+            RequestCookies::Resource(cookie_persistence::ResourceCookies::Include(context)) => owner.resource_header(url, context.clone()).await?,
+            RequestCookies::Resource(cookie_persistence::ResourceCookies::Omit) => unreachable!("omitted cookies have no owner"),
         };
-        fields.cookie_line = line.into_bytes();
+        match &mut parameters {
+            RequestParameters::NativeDocument { fields, .. } => fields.cookie_line = line.into_bytes(),
+            RequestParameters::Resource { fields, .. } | RequestParameters::StreamedResource { fields, .. } => fields.cookie_line = line.into_bytes(),
+            _ => return Err(protocol("invalid request for staged cookie owner")),
+        }
     }
     let mut request = pin!(document(transport, url, parameters, peer.socket.context_headers.get(), deadline, observe, answer, body, truncated, native_observer, payload_length));
     let mut reported = false;
@@ -1406,7 +1426,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
         match smol::future::or(control, smol::future::or(head, smol::future::or(chunk, finished))).await {
             Exchange::Cancelled => return Ok(None),
             Exchange::Head(response) => {
-                apply_resource_cookies(&owner, url, &response.head).await?;
+                apply_request_cookies(&owner, url, &response.head).await?;
                 if let Some(native) = native.as_mut() {
                     peer.mark(WorkerPhase::ResponseHead).await?;
                     let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
@@ -1439,7 +1459,7 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
             }
             Exchange::Finished(result) => {
                 if !reported && let Ok(response) = heads.try_recv() {
-                    apply_resource_cookies(&owner, url, &response.head).await?;
+                    apply_request_cookies(&owner, url, &response.head).await?;
                     if let Some(native) = native.as_mut() {
                         peer.mark(WorkerPhase::ResponseHead).await?;
                         let raw = native_heads.recv().await.map_err(|_| protocol("missing raw native response"))?;
