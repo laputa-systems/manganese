@@ -14,10 +14,16 @@ fn native_child() {
     crate::network_role::serve_with_inherited_trust_anchor(relay).unwrap();
 }
 
+fn launch(address: std::net::SocketAddr) -> NetworkRole {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+        .env("MANGANESE_RESOURCE_TEST_RELAY", address.to_string());
+    NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap()
+}
+
 #[test]
 fn native_factory_reuses_worker_after_cancellation_and_success() {
     use std::ops::ControlFlow;
-    use crate::test_support::ROOT;
 
     let (seen, request_seen) = smol::channel::bounded(1);
     let (release, held) = std::sync::mpsc::sync_channel(1);
@@ -31,10 +37,7 @@ fn native_factory_reuses_worker_after_cancellation_and_success() {
         rest: b"k".to_vec(), head_sent, release: gate,
     }));
     let mut relay = spawn_relay(RelayMode::Concurrent(vec![RelayMode::Stall { request_seen: seen, release: held, observed }, sibling, redirect, RelayMode::RejectConnect, reply()]));
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
-        .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
-    let role = NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap();
+    let role = launch(relay.address());
     let link = role.socket.node_link.as_ref().unwrap();
     let mut reservations = Vec::new();
     loop {
@@ -76,5 +79,45 @@ fn native_factory_reuses_worker_after_cancellation_and_success() {
         documents.close();
         worker.await.unwrap();
     }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("native factory failed to drain"); })));
+    relay.stop_and_join();
+}
+
+
+#[test]
+fn shutdown_reaps_a_worker_with_every_document_slot_occupied() {
+    use super::MAX_ACTIVE_REQUESTS;
+    use std::ops::ControlFlow;
+    use std::rc::Rc;
+
+    let (seen, greetings) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+    let (observed, closed) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
+    let mut gates = Vec::new();
+    let tunnels = (0..MAX_ACTIVE_REQUESTS).map(|_| {
+        let (gate, release) = std::sync::mpsc::sync_channel(1);
+        gates.push(gate);
+        RelayMode::Stall { request_seen: seen.clone(), release, observed: observed.clone() }
+    }).collect();
+    let mut relay = spawn_relay(RelayMode::Concurrent(tunnels));
+    let role = launch(relay.address());
+    let executor = smol::LocalExecutor::new();
+    smol::block_on(executor.run(smol::future::or(async {
+        let (documents, worker) = ProcessDocuments::start(&executor, role, Arc::default());
+        let documents = Rc::new(documents);
+        let mut tasks = Vec::new();
+        for index in 0..MAX_ACTIVE_REQUESTS {
+            let documents = Rc::clone(&documents);
+            tasks.push(executor.spawn(async move {
+                let url = format!("http://target{index}.test/stalled");
+                let payload = documents.headers.as_ref().unwrap().document_get_message(-1, &url).unwrap();
+                documents.native_document(&url, payload, |_| ControlFlow::Continue(()), |_| {}).await
+            }));
+        }
+        for _ in 0..MAX_ACTIVE_REQUESTS { greetings.recv().await.unwrap(); }
+        documents.close();
+        worker.await.unwrap();
+        drop(gates);
+        for task in tasks { assert!(matches!(task.await, Err(RequestError::Control(_)))); }
+        for _ in 0..MAX_ACTIVE_REQUESTS { closed.recv().await.unwrap(); }
+    }, async { smol::Timer::after(Duration::from_secs(12)).await; panic!("a full native worker failed to shut down"); })));
     relay.stop_and_join();
 }

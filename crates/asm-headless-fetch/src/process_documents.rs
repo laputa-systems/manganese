@@ -141,7 +141,7 @@ impl ProcessDocuments {
         }
     }
 
-    pub(crate) fn close(&self) { self.requests.close(); self.native.close(); }
+    pub(crate) fn close(&self) { self.requests.close(); self.native.close(); self.controls.close(); }
 }
 
 async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, controls: Receiver<Control>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>) -> io::Result<()> {
@@ -171,6 +171,7 @@ enum Event {
     Requested(Result<Request, smol::channel::RecvError>),
     Native(Result<NativeRequest, smol::channel::RecvError>),
     CancelNative(u64),
+    Shutdown,
     Peer(io::Result<Option<ServerMessage>>),
     Cancel(u64),
     Control(Control),
@@ -190,7 +191,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
         let reply = async { Event::Peer(replies.recv().await.unwrap_or_else(|_| Err(service_closed()))) };
         let control = async {
             if let Ok(control) = controls.recv().await { Event::Control(control) }
-            else { std::future::pending().await }
+            else { Event::Shutdown }
         };
         let cancel = async {
             let mut waits: Vec<_> = active.iter().filter(|(_, request)| !request.cancelled)
@@ -204,7 +205,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             }).await
         };
         match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, queued))).await {
-            Event::Requested(Err(_)) | Event::Native(Err(_)) => {
+            Event::Shutdown | Event::Requested(Err(_)) | Event::Native(Err(_)) => {
                 let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
                 socket.close_writes()?;
                 let drain = async {
