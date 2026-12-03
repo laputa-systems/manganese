@@ -2170,8 +2170,18 @@ SOCKS requests to the server. Once the restored document commits, enable
 `Network` on its target, navigate to `/third`, wait for `Network.loadingFinished`
 and close the browser. Run the same script with `verify` in place of `capture`.
 The launcher requested `/first` and `/third`, in order, and Hydrogen reopened
-the latter with the former as its previous history entry. Multiple windows and eviction when
-appending past the 50-entry limit remain open.
+the latter with the former as its previous history entry. Multiple windows remain open.
+
+The capacity witness drives 140 ordinary document navigations after restoring a
+Hydrogen profile, then checks every retained entry and the selected index in
+Hydrogen. Run it in an isolated network namespace, with a short `TMPDIR` under
+the repository's `.work/tmp`, and pass the verified browser and musl launcher:
+
+```sh
+unshare -Urn sh -c 'ip link set lo up; exec python3 -B oracle/harness/session-storage/capacity.py "$1" "$2"' sh "$MANGANESE_FROZEN_BROWSER" "$MANGANESE_LAUNCHER"
+```
+
+The comparison retained `/90` through `/139` in order and selected `/139`.
 
 The Local Storage owner consumes the public `leveldb::open_db`,
 `leveldb::ChromiumOptions`, `leveldb::engine::{DB,

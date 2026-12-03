@@ -197,8 +197,11 @@ impl Registry {
         let changed = target.url != url;
         target.url = url.to_owned();
         if session_history {
+            if target.session_navigations.len() == MAX_PENDING_SESSION_NAVIGATIONS {
+                target.session_navigation_bytes -= target.session_navigations.remove(0).len();
+            }
             let bytes = target.session_navigation_bytes.checked_add(url.len());
-            if target.session_navigations.len() < MAX_PENDING_SESSION_NAVIGATIONS && bytes.is_some_and(|size| size <= MAX_PENDING_SESSION_URL_BYTES) {
+            if bytes.is_some_and(|size| size <= MAX_PENDING_SESSION_URL_BYTES) {
                 target.session_navigation_bytes = bytes.expect("the checked byte count exists");
                 target.session_navigations.push(url.to_owned());
             } else { target.session_navigation_overflow = true; }
@@ -374,13 +377,17 @@ mod tests {
     }
 
     #[test]
-    fn restore_history_overflow_fails_instead_of_discarding_navigations() {
+    fn restore_history_retains_recent_commits_and_rejects_excessive_url_bytes() {
         let mut registry = launch();
         registry.enable_session_history();
         let lifetime = registry.get("1").unwrap().closed();
         for index in 0..=MAX_PENDING_SESSION_NAVIGATIONS {
             assert!(registry.commit_navigation("1", &lifetime, &format!("https://example.test/{index}"), None));
         }
+        let urls = registry.get("1").unwrap().session_navigations().unwrap();
+        assert_eq!(urls.len(), MAX_PENDING_SESSION_NAVIGATIONS);
+        assert_eq!(urls[0], "https://example.test/1");
+        assert!(registry.commit_navigation("1", &lifetime, &"x".repeat(MAX_PENDING_SESSION_URL_BYTES + 1), None));
         assert!(registry.get("1").unwrap().session_navigations().is_none());
     }
 

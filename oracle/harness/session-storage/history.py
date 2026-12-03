@@ -11,12 +11,12 @@ from witness_signals import run_interruptible
 
 
 def main() -> None:
-    if len(sys.argv) not in (4, 5) or sys.argv[3] not in ("capture", "verify"):
-        raise SystemExit("usage: history.py BROWSER PROFILE {capture,verify} [URL_PREFIX]")
+    if len(sys.argv) not in (4, 5) or sys.argv[3] not in ("capture", "verify", "verify-capacity"):
+        raise SystemExit("usage: history.py BROWSER PROFILE {capture,verify,verify-capacity} [URL_PREFIX]")
     browser, profile, mode = sys.argv[1:4]
     base = sys.argv[4] if len(sys.argv) == 5 else "data:text/html,"
     first, second, third = (base + name for name in ("first", "second", "third"))
-    process, client = start(Path(browser), Path(profile), mode == "verify")
+    process, client = start(Path(browser), Path(profile), mode != "capture")
     try:
         if mode == "capture":
             page = client.page()
@@ -42,7 +42,8 @@ def main() -> None:
             deadline = time.monotonic() + 15
             while True:
                 targets = client.send("Target.getTargets")["targetInfos"]
-                target = next((item for item in targets if item["type"] == "page" and item["url"] == third), None)
+                expected = base + "139" if mode == "verify-capacity" else third
+                target = next((item for item in targets if item["type"] == "page" and item["url"] == expected), None)
                 if target is not None:
                     break
                 if time.monotonic() >= deadline:
@@ -51,7 +52,10 @@ def main() -> None:
             page = client.send("Target.attachToTarget", {"targetId": target["targetId"], "flatten": True})["sessionId"]
             history = client.send("Page.getNavigationHistory", session=page)
             urls = [entry["url"] for entry in history["entries"]]
-            assert urls[-2:] == [first, third] and second not in urls, urls
+            if mode == "verify-capacity":
+                assert urls == [base + str(index) for index in range(90, 140)], urls
+            else:
+                assert urls[-2:] == [first, third] and second not in urls, urls
             assert history["currentIndex"] == len(urls) - 1, history
         client.send("Browser.close")
         if process.wait(timeout=15) != 0:
