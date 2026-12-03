@@ -42,6 +42,7 @@
 
 using HostObserver = int (*)(void*, uint32_t, const char*, size_t);
 extern "C" int manganese_blink_host_observe(void*, uint32_t, const char*, size_t);
+extern "C" int manganese_blink_lifecycle(void*, uint32_t, const char*, size_t);
 extern "C" int manganese_blink_script_probe(blink::WebLocalFrame*,
     blink::scheduler::WebAgentGroupScheduler*, HostObserver, void*);
 
@@ -66,8 +67,21 @@ class FrameClient final : public blink::WebLocalFrameClient {
  public:
   void BindToFrame(blink::WebNavigationControl* control) override { control_ = control; }
   blink::WebNavigationControl* control() const { return control_; }
+  void SetFrame(blink::WebLocalFrame* frame) { frame_ = frame; }
+  void BeginLifecycle(void* state) { lifecycle_ = state; lifecycle_ok_ = true; }
+  bool EndLifecycle() { lifecycle_ = nullptr; return lifecycle_ok_; }
+  void DidDispatchDOMContentLoadedEvent() override { Notify(1); }
+  void DidFinishLoad() override { Notify(2); }
  private:
+  void Notify(uint32_t kind) {
+    if (!lifecycle_) return;
+    const std::string url = frame_->GetDocument().Url().GetString().Utf8();
+    if (manganese_blink_lifecycle(lifecycle_, kind, url.data(), url.size())) lifecycle_ok_ = false;
+  }
   blink::WebNavigationControl* control_ = nullptr;
+  blink::WebLocalFrame* frame_ = nullptr;
+  void* lifecycle_ = nullptr;
+  bool lifecycle_ok_ = true;
 };
 }
 
@@ -85,11 +99,12 @@ struct LiveFrame {
   blink::WebFrameWidget* widget;
   WidgetClient& widget_client;
   blink::scheduler::WebAgentGroupScheduler* agent;
+  FrameClient& client;
 };
 }
 
 extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navigation,
-    void* capture, char* output, size_t capacity) {
+    void* capture, void* lifecycle, char* output, size_t capacity) {
   auto& live = *static_cast<LiveFrame*>(handle);
   auto params = std::make_unique<blink::WebNavigationParams>();
   params->url = blink::WebURL(GURL(navigation ? navigation->url : "https://example.test/"));
@@ -102,6 +117,7 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
       blink::WebString::FromUtf8(navigation ? navigation->mime : "text/html"),
       blink::WebString::FromUtf8("UTF-8"), body);
   std::fprintf(stderr, "blink phase: commit navigation\n");
+  live.client.BeginLifecycle(lifecycle);
   live.control->CommitNavigation(std::move(params), nullptr);
   base::RunLoop().RunUntilIdle();
   if (live.widget_client.TakePending()) live.widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
@@ -119,9 +135,10 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
         std::to_string(rect.x()) + " " + std::to_string(rect.y()) + " " +
         std::to_string(rect.width()) + " " + std::to_string(rect.height());
   }
+  const bool lifecycle_ok = live.client.EndLifecycle();
   const bool fits = !node.IsNull() && result.size() <= capacity;
   if (fits) std::memcpy(output, result.data(), result.size());
-  return fits && !script_result ? static_cast<int>(result.size()) : -1;
+  return fits && !script_result && lifecycle_ok ? static_cast<int>(result.size()) : -1;
 }
 
 using FrameDriver = int (*)(void*, void*);
@@ -164,12 +181,13 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},
       blink::LocalFrameToken(), blink::DocumentToken(), blink::InitiatorStateToken(),
       std::make_unique<blink::WebPolicyContainer>());
+  client.SetFrame(frame);
   WidgetClient widget_client;
   auto* widget = frame->InitializeFrameWidget({}, {}, {}, {}, viz::FrameSinkId(1, 1));
   widget->InitializeNonCompositing(&widget_client);
   view->DidAttachLocalMainFrame();
   widget->Resize(gfx::Size(640, 480));
-  LiveFrame live{frame, client.control(), widget, widget_client, agent.get()};
+  LiveFrame live{frame, client.control(), widget, widget_client, agent.get(), client};
   const int status = drive(host, &live);
   std::fprintf(stderr, "blink phase: close view\n");
   view->Close();

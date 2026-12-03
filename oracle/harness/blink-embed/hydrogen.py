@@ -44,6 +44,7 @@ def main():
     parser.add_argument('--browser', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--lifecycle-output', type=Path, help='write loader-associated lifecycle event order')
     args = parser.parse_args()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
     thread = threading.Thread(target=server.serve_forever)
@@ -54,10 +55,21 @@ def main():
             try:
                 page = client.page()
                 client.send('Page.enable', session=page)
+                if args.lifecycle_output:
+                    client.send('Page.setLifecycleEventsEnabled', {'enabled': True}, session=page)
                 results = []
+                lifecycle = []
                 for path in ('/redirect', '/second'):
-                    client.send('Page.navigate', {'url': f'http://127.0.0.1:{server.server_port}{path}'}, session=page)
-                    client.wait_event('Page.loadEventFired', session=page, timeout=15)
+                    navigation = client.send('Page.navigate', {'url': f'http://127.0.0.1:{server.server_port}{path}'}, session=page)
+                    if args.lifecycle_output:
+                        observed = []
+                        while 'load' not in observed:
+                            event = client.wait_event('Page.lifecycleEvent', session=page, timeout=15)
+                            if event.get('frameId') == navigation['frameId'] and event.get('loaderId') == navigation['loaderId'] and event.get('name') in ('DOMContentLoaded', 'load'):
+                                observed.append(event['name'])
+                        lifecycle.append(','.join(observed))
+                    else:
+                        client.wait_event('Page.loadEventFired', session=page, timeout=15)
                     result = client.evaluate(page, """(() => {
                       const node = document.getElementById('proof');
                       const r = node.getBoundingClientRect();
@@ -75,6 +87,14 @@ def main():
                     with os.fdopen(descriptor, 'w') as output:
                         output.write('\n'.join(results) + '\n')
                     os.replace(temporary, args.output)
+                    if args.lifecycle_output:
+                        lifecycle_fd, lifecycle_temp = tempfile.mkstemp(prefix='.blink-lifecycle-', dir=args.lifecycle_output.parent)
+                        try:
+                            with os.fdopen(lifecycle_fd, 'w') as output:
+                                output.write('\n'.join(lifecycle) + '\n')
+                            os.replace(lifecycle_temp, args.lifecycle_output)
+                        finally:
+                            Path(lifecycle_temp).unlink(missing_ok=True)
                 finally:
                     Path(temporary).unlink(missing_ok=True)
             finally:

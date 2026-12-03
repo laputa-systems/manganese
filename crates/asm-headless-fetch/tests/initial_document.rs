@@ -980,6 +980,9 @@ fn consecutive_navigations_reach_one_blink_frame() {
     let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
     let observations: Vec<_> = oracle.lines().collect();
     assert_eq!(observations.len(), 8, "two Hydrogen observations");
+    let lifecycle = std::env::var_os("MANGANESE_BLINK_LIFECYCLE").map(|path| std::fs::read_to_string(path).unwrap());
+    let lifecycle_events: Vec<_> = lifecycle.as_deref().map(str::lines).into_iter().flatten().collect();
+    assert!(lifecycle.is_none() || lifecycle_events.len() == 2, "two Hydrogen lifecycle observations");
     let pages = [include_str!("../../../oracle/harness/blink-embed/pages/first.html"),
                  include_str!("../../../oracle/harness/blink-embed/pages/second.html")];
     let response = |html: &str| RelayMode::Capture { response: format!(
@@ -990,7 +993,7 @@ fn consecutive_navigations_reach_one_blink_frame() {
     let first_url = observations[0].strip_suffix("/first").unwrap().to_owned() + "/redirect";
     let (mut probe, frame, mut probe_output) = create_retained(&service, &first_url, "attach");
     let mut command = Command::new("timeout");
-    command.args(["-k", "5", "60"]).arg(&executable).arg(&icu).arg(&snapshot).arg("--session")
+    command.args(["-k", "5", "60"]).arg(&executable).arg(&icu).arg(&snapshot).arg(if lifecycle.is_some() { "--session-events" } else { "--session" })
         .stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut process = BlinkProcess::spawn(&mut command).expect("the Blink session starts");
     let mut previous_loader = None;
@@ -1022,7 +1025,9 @@ fn consecutive_navigations_reach_one_blink_frame() {
         assert!((1..=1024).contains(&length), "invalid Blink result length: {length}");
         let mut result = vec![0; length];
         output.read_exact(&mut result).unwrap();
-        assert_eq!(result, observations[index * 4..index * 4 + 4].join("\n").as_bytes());
+        let mut expected = observations[index * 4..index * 4 + 4].join("\n");
+        if lifecycle.is_some() { expected.push('\n'); expected.push_str(lifecycle_events[index]); }
+        assert_eq!(result, expected.as_bytes());
     }
     drop(process.child.stdin.take());
     let (status, output) = process.finish().unwrap();
