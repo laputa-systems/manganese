@@ -703,7 +703,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
         && matches!(origin.script, OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. }
             | OriginScript::H2Reset { .. } | OriginScript::H2GoAway { .. } | OriginScript::H2Eof)
     {
-        server.write(&wire).expect("the origin sends initial SETTINGS");
+        if server.write(&wire).is_err() { return; }
         wire.clear();
         let Some(body) = receive_h2_upload(server, &mut buffer, stream) else { return };
         observations.h2.request_bodies.lock().expect("request bodies lock").push(body);
@@ -799,6 +799,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     let mut headers = Vec::new();
     hpack_status_ok(&mut headers);
     hpack_header(&mut headers, 31, b"text/plain");
+    if matches!(origin.script, OriginScript::H2ReadUpload(_)) { hpack_header(&mut headers, 20, b"*"); }
     wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream, &headers));
     match &origin.script {
         OriginScript::H2Respond { body, .. } | OriginScript::H2Idle(body) | OriginScript::H2ReadUpload(body)
