@@ -1,9 +1,11 @@
 """Observe session storage across pinned browser shutdown and startup."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,7 +62,7 @@ def start(browser: Path, profile: Path, restore: bool) -> tuple[subprocess.Popen
         raise
 
 
-def observe(browser: Path, profile: Path, mode: str, origin: str) -> dict:
+def observe(browser: Path, profile: Path, mode: str, origin: str, capture: Path | None) -> dict:
     process, client = start(browser, profile, False)
     try:
         page = client.page()
@@ -111,6 +113,8 @@ def observe(browser: Path, profile: Path, mode: str, origin: str) -> dict:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+    if capture is not None:
+        shutil.copytree(profile, capture / mode)
     files = sorted(str(path.relative_to(profile)) for path in profile.rglob('*') if path.is_file() and ('Session' in str(path.relative_to(profile))))
     process, client = start(browser, profile, True)
     try:
@@ -129,7 +133,7 @@ def observe(browser: Path, profile: Path, mode: str, origin: str) -> dict:
         process.wait(timeout=15)
         if mode == 'clean':
             assert values == ['value'], values
-        return {'mode': mode, 'files': files, 'restored_values': values}
+        return {'mode': mode, 'origin': origin, 'files': files, 'restored_values': values}
     finally:
         client.close()
         if process.poll() is None:
@@ -138,9 +142,12 @@ def observe(browser: Path, profile: Path, mode: str, origin: str) -> dict:
 
 
 def main() -> None:
-    if len(sys.argv) < 2 or any(mode not in ('clean', 'abrupt', 'abrupt-flushed') for mode in sys.argv[2:]):
-        raise SystemExit('usage: restore.py BROWSER [clean|abrupt|abrupt-flushed ...]')
-    browser = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('browser', type=Path)
+    parser.add_argument('modes', nargs='*', choices=('clean', 'abrupt', 'abrupt-flushed'))
+    parser.add_argument('--capture', type=Path)
+    args = parser.parse_args()
+    browser = args.browser.resolve()
     (ROOT / '.work/tmp').mkdir(parents=True, exist_ok=True)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
     thread = Thread(target=server.serve_forever)
@@ -148,10 +155,10 @@ def main() -> None:
     try:
         origin = f'http://127.0.0.1:{server.server_port}'
         with tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp') as directory:
-            for mode in (sys.argv[2:] or ['clean', 'abrupt', 'abrupt-flushed']):
+            for mode in (args.modes or ['clean', 'abrupt', 'abrupt-flushed']):
                 profile = Path(directory) / mode
                 profile.mkdir()
-                print(json.dumps(observe(browser, profile, mode, origin)), flush=True)
+                print(json.dumps(observe(browser, profile, mode, origin, args.capture)), flush=True)
     finally:
         server.shutdown()
         thread.join()
