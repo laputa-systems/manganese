@@ -353,3 +353,86 @@ fn ordinary_factory_redirect_completes_one_hop_after_browser_decision() {
     assert!(role.close().unwrap().success());
     relay.stop_and_join();
 }
+
+#[test]
+fn native_worker_delivers_tls_signed_timestamp_from_real_handshake() {
+    use crate::https::test_support::{Closing, HttpsOrigin, OriginScript, Presented, SCT_ROOT};
+
+    let mut origin = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    origin.presented = Presented::SignedTimestamp;
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+        .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
+    let role = NetworkRole::spawn_with_trust_anchor(command, SCT_ROOT).unwrap();
+    smol::block_on(smol::future::or(async {
+        let load = role.start_native_document(-1, "https://verified.https.test/sct").await.unwrap();
+        let (head, body) = load.receive(|_| {}).await.unwrap();
+        let tls = head.tls.unwrap();
+        assert_eq!(tls.signed_certificate_timestamps.len(), 1);
+        let sct = &tls.signed_certificate_timestamps[0];
+        assert_eq!(sct.log_id, [0x5a; 32]);
+        assert_eq!(sct.timestamp_unix_micros, 1_234_000);
+        assert_eq!(sct.signature, b"x");
+        assert_eq!(sct.origin, tls_client::SctOrigin::Embedded);
+        assert_eq!(sct.status, tls_client::SctStatus::LogUnknown);
+        assert_eq!(body, b"ok");
+    }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("SCT native worker timed out"); }));
+    relay.stop_and_join();
+}
+
+#[test]
+fn ordinary_factory_delivers_signed_timestamps_through_native_response() {
+    use super::{ClientMessage, DocumentCompanion, DocumentTransfer, InboundParcel, ServerMessage};
+    use super::browser_binding::{BrowserNative, NativeNotice};
+    use crate::https::test_support::{Closing, HttpsOrigin, OriginScript, Presented, SCT_ROOT};
+    use crate::resource_fetch::HeadAction;
+
+    let mut origin = HttpsOrigin::new(OriginScript::Respond {
+        response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+        closing: Closing::CloseNotify,
+    });
+    origin.presented = Presented::SignedTimestamp;
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+        .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
+    let role = NetworkRole::spawn_with_trust_anchor(command, SCT_ROOT).unwrap();
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        let target = "https://verified.https.test/sct";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-1, target).unwrap();
+        let companion = DocumentCompanion { id: 1, transfer: DocumentTransfer::Navigation, capture_cache_body: false, cookie_line: Vec::new(), trace: false };
+        let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await.unwrap();
+        let (notice, events) = smol::channel::bounded(1);
+        let (result, completed) = smol::channel::bounded(1);
+        let mut request = BrowserNative::new(loader, client, target.into(), notice, result, false);
+        let link = socket.node_link.as_ref().unwrap();
+        let mut companion_seen = false;
+        loop {
+            let parcel = socket.receive_service_payload(link).await.unwrap().unwrap();
+            if let InboundParcel::Assembly(bytes) = parcel {
+                let ServerMessage::NativeResponseInfo { id: 1, .. } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("unexpected SCT companion") };
+                companion_seen = true;
+                continue;
+            }
+            if request.accept(socket, parcel).await.unwrap() { break; }
+            if let Ok(NativeNotice::Head(head, _)) = events.try_recv() {
+                assert!(companion_seen);
+                let timestamps = head.tls.unwrap().signed_certificate_timestamps;
+                assert_eq!(timestamps.len(), 1);
+                assert_eq!(timestamps[0].status, tls_client::SctStatus::LogUnknown);
+                assert_eq!(timestamps[0].origin, tls_client::SctOrigin::Embedded);
+                assert_eq!(timestamps[0].log_id, [0x5a; 32]);
+                socket.send(&ClientMessage::Decide { id: 1, action: HeadAction::Read }).await.unwrap();
+            }
+        }
+        request.finish(socket).await.unwrap();
+        assert_eq!(completed.recv().await.unwrap().unwrap().1, b"ok");
+    }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("ordinary SCT native worker timed out"); }));
+    assert!(role.close().unwrap().success());
+    relay.stop_and_join();
+}

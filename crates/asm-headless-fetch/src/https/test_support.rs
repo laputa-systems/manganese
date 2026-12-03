@@ -19,6 +19,8 @@ use crate::{TRIGGER_ELAPSED, make_request};
 
 pub const HTTPS_URL: &str = "https://verified.https.test/witness";
 pub const ROOT: &[u8] = include_bytes!("../../data/root.der");
+pub const SCT_ROOT: &[u8] = include_bytes!("../../data/sct-root.der");
+const SCT_LEAF: &[u8] = include_bytes!("../../data/sct-leaf.der");
 const LEAF: &[u8] = include_bytes!("../../data/leaf.der");
 const EXPIRED: &[u8] = include_bytes!("../../data/expired.der");
 const UNTRUSTED: &[u8] = include_bytes!("../../data/untrusted.der");
@@ -44,6 +46,7 @@ pub enum Presented {
     Verified,
     Expired,
     Untrusted,
+    SignedTimestamp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +82,7 @@ impl Presented {
             Presented::Verified => LEAF,
             Presented::Expired => EXPIRED,
             Presented::Untrusted => UNTRUSTED,
+            Presented::SignedTimestamp => SCT_LEAF,
         }
     }
 }

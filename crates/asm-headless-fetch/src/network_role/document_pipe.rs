@@ -152,7 +152,7 @@ async fn publish(socket: &Socket, observe: bool, loader: u64, target: &str, clie
     chunks: smol::channel::Receiver<OutgoingChunk>, cancelled: smol::channel::Receiver<()>) -> Result<Published, DeliveryError> {
     let mut published = Published { encoded: 0, decoded: 0, header_bytes: 0, body_route: None };
     let Ok(head) = heads.recv().await else { return Ok(published); };
-    if https != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps) {
+    if https != head.session.is_some() {
         return Err(DeliveryError::UnsupportedResponse);
     }
     if head.headers.is_redirect() { return Err(DeliveryError::Redirect(head)); }
@@ -310,7 +310,7 @@ impl<'a> OneHop<'a> {
 
     pub(super) async fn head(&mut self, id: u64, mut info: super::TransportHead, head: NativeDocumentHead) -> io::Result<()> {
         if self.head { return Err(protocol("duplicate native response head")); }
-        if self.target.starts_with("https://") != head.session.is_some() || head.session.as_ref().is_some_and(|session| session.has_signed_timestamps) {
+        if self.target.starts_with("https://") != head.session.is_some() {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "unsupported native response security information"));
         }
         if info.head.status == 401 {

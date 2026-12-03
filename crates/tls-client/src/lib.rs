@@ -21,7 +21,8 @@ use rustls::enums::ApplicationProtocol;
 use rustls::pki_types::{DnsName, ServerName};
 use rustls::ClientConfig;
 
-pub use cert_verify::{CtCompliance, TrustEntry, TrustKind};
+#[doc(inline)]
+pub use cert_verify::{CtCompliance, SctHashAlgorithm, SctOrigin, SctSignatureAlgorithm, SctStatus, SignedCertificateTimestamp, TrustEntry, TrustKind};
 pub use net_error::NetError;
 pub use stream::{NextProto, SessionInfo, TlsFailure, TlsStream};
 pub use verifier::{CertificateFailure, CertificatePolicy};

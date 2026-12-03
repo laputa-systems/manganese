@@ -36,6 +36,7 @@ pub struct DocumentTlsInfo {
     pub connection_status: u32,
     pub handshake: DocumentHandshake,
     pub certificate_transparency: tls_client::CtCompliance,
+    pub signed_certificate_timestamps: Vec<tls_client::SignedCertificateTimestamp>,
 }
 
 /// Handshake type carried by the network service's SSLInfo.
@@ -84,6 +85,27 @@ fn write_chain(bytes: &mut Vec<u8>, pointer: usize, chain: &[Vec<u8>]) -> io::Re
     Ok(())
 }
 
+fn write_sct(bytes: &mut Vec<u8>, pointer: usize, sct: &tls_client::SignedCertificateTimestamp) -> io::Result<()> {
+    let entry = object(bytes, pointer, 24);
+    let status = match sct.status { tls_client::SctStatus::LogUnknown => 0, tls_client::SctStatus::InvalidSignature => 1,
+        tls_client::SctStatus::Ok => 2, tls_client::SctStatus::InvalidTimestamp => 3 };
+    field(bytes, entry + 16, status);
+    let timestamp = object(bytes, entry + 8, 56);
+    let origin = match sct.origin { tls_client::SctOrigin::Embedded => 0, tls_client::SctOrigin::Tls => 1, tls_client::SctOrigin::Ocsp => 2 };
+    field(bytes, timestamp + 8, origin << 32);
+    string(bytes, timestamp + 16, &sct.log_id);
+    if sct.timestamp_unix_micros < 0 { return Err(protocol("SCT timestamp precedes the Unix epoch")); }
+    let micros = i128::from(sct.timestamp_unix_micros) + 11_644_473_600_000_000i128;
+    let micros = i64::try_from(micros).map_err(|_| protocol("SCT timestamp exceeds Mojo time"))?;
+    scalar(bytes, timestamp + 24, micros as u64);
+    string(bytes, timestamp + 32, &sct.extensions);
+    let signature = object(bytes, timestamp + 40, 24);
+    field(bytes, signature + 8, u64::from(sct.hash_algorithm as u8) | (u64::from(sct.signature_algorithm as u8) << 32));
+    string(bytes, signature + 16, &sct.signature);
+    string(bytes, timestamp + 48, sct.log_description.as_bytes());
+    Ok(())
+}
+
 fn write_ssl_info(bytes: &mut Vec<u8>, pointer: usize, session: &tls_client::SessionInfo) -> io::Result<()> {
     let ssl = object(bytes, pointer, 64);
     write_chain(bytes, ssl + 8, &session.verified_chain)?;
@@ -103,7 +125,8 @@ fn write_ssl_info(bytes: &mut Vec<u8>, pointer: usize, session: &tls_client::Ses
         let hash = object(bytes, entries + i * 8, 16);
         string(bytes, hash + 8, digest);
     }
-    array(bytes, ssl + 56, 0, 8);
+    let timestamps = array(bytes, ssl + 56, session.signed_certificate_timestamps.len(), 8);
+    for (i, timestamp) in session.signed_certificate_timestamps.iter().enumerate() { write_sct(bytes, timestamps + i * 8, timestamp)?; }
     Ok(())
 }
 
@@ -197,6 +220,35 @@ fn certificate_chain(objects: &mut Objects<'_>, pointer: usize) -> io::Result<Op
     Ok(Some(chain))
 }
 
+fn read_sct(objects: &mut Objects<'_>, pointer: usize) -> io::Result<tls_client::SignedCertificateTimestamp> {
+    let entry = objects.structure(pointer, 24)?;
+    let status = match word(objects.bytes, entry + 16) { 0 => tls_client::SctStatus::LogUnknown, 1 => tls_client::SctStatus::InvalidSignature,
+        2 => tls_client::SctStatus::Ok, 3 => tls_client::SctStatus::InvalidTimestamp, _ => return Err(protocol("invalid SCT verification status")) };
+    if word(objects.bytes, entry + 20) != 0 { return Err(protocol("invalid SCT status padding")); }
+    let timestamp = objects.structure(entry + 8, 56)?;
+    if word(objects.bytes, timestamp + 8) != 0 { return Err(protocol("invalid SCT version")); }
+    let origin = match word(objects.bytes, timestamp + 12) { 0 => tls_client::SctOrigin::Embedded, 1 => tls_client::SctOrigin::Tls,
+        2 => tls_client::SctOrigin::Ocsp, _ => return Err(protocol("invalid SCT origin")) };
+    let (at, size) = objects.array(timestamp + 16, 1)?;
+    let log_id = objects.bytes[at..at + size].try_into().map_err(|_| protocol("invalid SCT log ID"))?;
+    let time = objects.structure(timestamp + 24, 16)?;
+    let micros = wide(objects.bytes, time + 8) as i64;
+    let unix_micros = micros.checked_sub(11_644_473_600_000_000).filter(|value| *value >= 0)
+        .ok_or_else(|| protocol("invalid SCT timestamp"))?;
+    let (at, size) = objects.array(timestamp + 32, 1)?;
+    let extensions = objects.bytes[at..at + size].to_vec();
+    let signature = objects.structure(timestamp + 40, 24)?;
+    let hash_algorithm = word(objects.bytes, signature + 8);
+    let signature_algorithm = word(objects.bytes, signature + 12);
+    if hash_algorithm > 6 || signature_algorithm > 3 { return Err(protocol("invalid SCT signature algorithm")); }
+    let (at, size) = objects.array(signature + 16, 1)?;
+    let signature = objects.bytes[at..at + size].to_vec();
+    let log_description = objects.string(timestamp + 48)?;
+    Ok(tls_client::SignedCertificateTimestamp { log_id, timestamp_unix_micros: unix_micros, extensions,
+        hash_algorithm: tls_client::SctHashAlgorithm::from_code(hash_algorithm as u8).ok_or_else(|| protocol("invalid SCT hash algorithm"))?,
+        signature_algorithm: tls_client::SctSignatureAlgorithm::from_code(signature_algorithm as u8).ok_or_else(|| protocol("invalid SCT signature algorithm"))?, signature, origin, log_description, status })
+}
+
 impl DocumentTlsInfo {
     fn decode(objects: &mut Objects<'_>, pointer: usize) -> io::Result<Self> {
         let ssl = objects.structure(pointer, 64)?;
@@ -209,6 +261,9 @@ impl DocumentTlsInfo {
             let (at, size) = objects.array(hash + 8, 1)?;
             public_key_hashes.push(objects.bytes[at..at + size].try_into().map_err(|_| protocol("invalid document public key hash size"))?);
         }
+        let (entries, count) = objects.array(ssl + 56, 8)?;
+        let mut signed_certificate_timestamps = Vec::with_capacity(count);
+        for i in 0..count { signed_certificate_timestamps.push(read_sct(objects, entries + i * 8)?); }
         let handshake = match word(objects.bytes, ssl + 40) {
             0 => DocumentHandshake::Unknown, 1 => DocumentHandshake::Resumed, 2 => DocumentHandshake::Full,
             _ => return Err(protocol("invalid document handshake type")),
@@ -223,7 +278,7 @@ impl DocumentTlsInfo {
         Ok(Self { verified_chain, peer_chain, public_key_hashes, cert_status: word(objects.bytes, ssl + 24),
             is_issued_by_known_root: objects.bytes[ssl + 36] & 1 != 0,
             key_exchange_group: algorithms as u16, peer_signature_algorithm: (algorithms >> 16) as u16,
-            connection_status: word(objects.bytes, ssl + 32), handshake, certificate_transparency })
+            connection_status: word(objects.bytes, ssl + 32), handshake, certificate_transparency, signed_certificate_timestamps })
     }
 }
 
@@ -273,6 +328,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sct_wire_round_trips_chromium_dispositions_and_origins() {
+        let mut sct = tls_client::SignedCertificateTimestamp { log_id: [0x5a; 32], timestamp_unix_micros: 1_234_000,
+            extensions: Vec::new(), hash_algorithm: tls_client::SctHashAlgorithm::Sha256, signature_algorithm: tls_client::SctSignatureAlgorithm::Ecdsa, signature: b"x".to_vec(),
+            origin: tls_client::SctOrigin::Tls, log_description: String::new(), status: tls_client::SctStatus::LogUnknown };
+        if let Ok(reference) = std::env::var("MANGANESE_SCT_REFERENCE") {
+            let fields: Vec<_> = reference.split(' ').collect();
+            assert_eq!(fields.len(), 10);
+            let hex = |text: &str| text.as_bytes().chunks_exact(2).map(|pair| {
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+            }).collect::<Vec<_>>();
+            let origin = match fields[7] { "0" => tls_client::SctOrigin::Embedded, "1" => tls_client::SctOrigin::Tls,
+                "2" => tls_client::SctOrigin::Ocsp, _ => panic!("invalid reference SCT origin") };
+            let status = match fields[9] { "1" => tls_client::SctStatus::LogUnknown, "4" => tls_client::SctStatus::InvalidSignature,
+                "3" => tls_client::SctStatus::Ok, "5" => tls_client::SctStatus::InvalidTimestamp, _ => panic!("invalid reference SCT status") };
+            let reference = tls_client::SignedCertificateTimestamp { log_id: hex(fields[1]).try_into().unwrap(), timestamp_unix_micros: fields[2].parse().unwrap(),
+                extensions: hex(fields[3]), hash_algorithm: tls_client::SctHashAlgorithm::from_code(fields[4].parse::<u8>().unwrap()).unwrap(),
+                signature_algorithm: tls_client::SctSignatureAlgorithm::from_code(fields[5].parse::<u8>().unwrap()).unwrap(),
+                signature: hex(fields[6]), origin, log_description: String::from_utf8(hex(fields[8])).unwrap(), status };
+            let mut bytes = vec![0; 8];
+            write_sct(&mut bytes, 0, &reference).unwrap();
+            let wire: String = bytes[8..].iter().map(|byte| format!("{byte:02x}")).collect();
+            println!("reference-sct-wire {wire}");
+        }
+        for (status, origin) in [(tls_client::SctStatus::LogUnknown, tls_client::SctOrigin::Tls),
+            (tls_client::SctStatus::InvalidSignature, tls_client::SctOrigin::Embedded),
+            (tls_client::SctStatus::Ok, tls_client::SctOrigin::Ocsp),
+            (tls_client::SctStatus::InvalidTimestamp, tls_client::SctOrigin::Embedded)] {
+            sct.status = status;
+            sct.origin = origin;
+            let mut bytes = vec![0; 8];
+            write_sct(&mut bytes, 0, &sct).unwrap();
+            if status == tls_client::SctStatus::LogUnknown {
+                let hex: String = bytes[8..].iter().map(|byte| format!("{byte:02x}")).collect();
+                println!("sct-wire {hex}");
+            }
+            let mut objects = Objects { bytes: &bytes, next: 8 };
+            assert_eq!(read_sct(&mut objects, 0).unwrap(), sct);
+            let mut invalid = bytes.clone();
+            invalid[24] = 4;
+            assert!(read_sct(&mut Objects { bytes: &invalid, next: 8 }, 0).is_err());
+        }
+    }
+
+    #[test]
     fn frozen_h2_document_exposes_the_negotiated_session_and_distinct_certificate_paths() {
         use graviola::hashing::{Hash, Sha256};
 
@@ -302,7 +401,7 @@ mod tests {
         let head = 64 + wide(payload, 64) as usize;
         let ssl = head + 200 + wide(payload, head + 200) as usize;
         let session = tls_client::SessionInfo { verified_chain: verified, peer_chain: peer, public_key_hashes: tls.public_key_hashes,
-            cert_status: 0, is_issued_by_known_root: false, has_signed_timestamps: false,
+            cert_status: 0, is_issued_by_known_root: false, signed_certificate_timestamps: Vec::new(),
             certificate_transparency: tls.certificate_transparency, version: 0x0304, cipher_suite: 0x1302,
             key_exchange_group: Some(4588), peer_signature_algorithm: Some(2052), resumed: false, alpn: Some(tls_client::NextProto::Http2) };
         let mut encoded = vec![0; 8];
