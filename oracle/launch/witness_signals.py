@@ -14,10 +14,10 @@ class Interrupted(BaseException):
         self.signum = signum
 
 
-def run_interruptible(run: Callable[[], None]) -> None:
+def run_interruptible(run: Callable[[], None], *, force_on_second: bool = False) -> None:
     def interrupt(signum: int, _frame: FrameType | None) -> None:
         for sig in _INTERRUPT_SIGNALS:
-            signal.signal(sig, signal.SIG_IGN)
+            signal.signal(sig, signal.SIG_DFL if force_on_second else signal.SIG_IGN)
         raise Interrupted(signum)
 
     for sig in _INTERRUPT_SIGNALS:
