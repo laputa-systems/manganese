@@ -10,13 +10,15 @@ use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Event {
     Configure { width: i32, height: i32 },
     Frame { time: u32 },
     Released { id: u64 },
     Close,
     Key { key: u32, pressed: bool },
+    /// XKB keymap file and byte length; the file offset is unspecified.
+    Keymap { file: File, size: u32 },
     PointerButton { button: u32, pressed: bool },
     PointerMotion { time: u32, x: f64, y: f64 },
     PointerEnter { serial: u32, x: f64, y: f64 },
@@ -153,6 +155,13 @@ impl Dispatch<wl_seat::WlSeat, State> for Handler {
 impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
     fn event(&self, state: &mut State, _: &wl_keyboard::WlKeyboard, event: wl_keyboard::Event, _: &Connection, _: &QueueHandle<State>) {
         match event {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                if format == wl_keyboard::KeymapFormat::XkbV1 && size > 0 && size <= 16 * 1024 * 1024 {
+                    state.emit(Event::Keymap { file: File::from(fd), size });
+                } else {
+                    state.invalid_event = true;
+                }
+            },
             wl_keyboard::Event::Key { key, state: key_state, .. } => match key_state {
                 wl_keyboard::KeyState::Pressed => state.emit(Event::Key { key, pressed: true }),
                 wl_keyboard::KeyState::Released => state.emit(Event::Key { key, pressed: false }),
