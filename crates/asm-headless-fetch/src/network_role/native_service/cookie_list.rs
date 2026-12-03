@@ -170,18 +170,19 @@ mod tests {
 
     #[test]
     fn request_matches_pinned_chromium_proxy() {
-        let Some(path) = std::env::var_os("MANGANESE_COOKIE_LIST_REFERENCE") else { return; };
-        let mut reference = std::fs::read(path).unwrap();
+        let reference = match std::env::var_os("MANGANESE_COOKIE_LIST_REFERENCE") {
+            Some(path) => std::fs::read(path).unwrap(),
+            None => include_bytes!("../../../../../oracle/harness/cookie-manager/fixtures/get-cookie-list.mojo").to_vec(),
+        };
         let options = CookieListOptions { exclude_http_only: false, update_access_time: true, return_excluded: true,
             context: SameSiteContext::Lax, schemeful_context: SameSiteContext::CrossSite };
         let partition = PartitionKey { top_level_site: "https://example.test".into(), has_cross_site_ancestor: true };
-        let mut actual = request("https://example.test/path", &options, Some(&partition), 0).unwrap();
-        // The sender assigns the trace nonce and may sample a creation timestamp.
-        actual[20..24].fill(0);
-        reference[20..24].fill(0);
-        actual[48..56].fill(0);
-        reference[48..56].fill(0);
-        assert_eq!(actual, reference);
+        let actual = request("https://example.test/path", &options, Some(&partition), 0).unwrap();
+        assert_eq!(actual.len(), reference.len());
+        // Chromium chooses a trace nonce and occasionally samples a creation timestamp.
+        assert_eq!(actual[..20], reference[..20]);
+        assert_eq!(actual[24..48], reference[24..48]);
+        assert_eq!(actual[56..], reference[56..]);
     }
 
     #[test]

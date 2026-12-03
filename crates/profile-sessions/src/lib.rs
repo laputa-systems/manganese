@@ -27,9 +27,8 @@ struct ReplayedTab {
     id: i32,
     window: i32,
     order: i32,
-    selected: i32,
     last: i32,
-    retained_through_selection: usize,
+    retained_indices: Vec<i32>,
     tab: RestoredTab,
 }
 
@@ -96,6 +95,7 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
                 let body = pickle(payload)?;
                 let tab = int(body, 0)?;
                 let index = int(body, 4)?;
+                if index < 0 { return Err(invalid()); }
                 let url = string(body, 8)?;
                 let title = string_end(body, 8, 1)?;
                 let state = string_end(body, title, 2)?;
@@ -103,7 +103,7 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
                 int(body, transition)?;
                 tabs.entry(tab).or_default().navigations.insert(index, url);
             }
-            7 => { exact(payload, 8)?; tabs.entry(int(payload, 0)?).or_default().selected = int(payload, 4)?; }
+            7 => { exact(payload, 8)?; let index = int(payload, 4)?; if index < 0 { return Err(invalid()); } tabs.entry(int(payload, 0)?).or_default().selected = index; }
             8 => { exact(payload, 8)?; selected_windows.insert(int(payload, 0)?, int(payload, 4)?); }
             9 => { exact(payload, 8)?; max_id = max_id.max(int(payload, 0)?); }
             16 => { exact(payload, 16)?; tabs.remove(&int(payload, 0)?); }
@@ -119,7 +119,9 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
             5 => {
                 exact(payload, 8)?;
                 let tab = tabs.entry(int(payload, 0)?).or_default();
-                tab.navigations.split_off(&int(payload, 4)?);
+                let index = int(payload, 4)?;
+                if index < 0 { return Err(invalid()); }
+                tab.navigations.split_off(&index);
             }
             11 | 24 => {
                 exact(payload, if id == 11 { 8 } else { 12 })?;
@@ -156,8 +158,8 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32, Option<usize>)> {
         if !namespaces.insert(namespace.clone()) { return Err(invalid()); }
         let (&selected, url) = tab.navigations.range(tab.selected..).next().or_else(|| tab.navigations.last_key_value()).ok_or_else(invalid)?;
         let last_index = *tab.navigations.last_key_value().ok_or_else(invalid)?.0;
-        restored.push(ReplayedTab { id, window, order: tab.order, selected, last: last_index,
-            retained_through_selection: tab.navigations.range(..=selected).count(), tab: RestoredTab { url: url.clone(), namespace } });
+        restored.push(ReplayedTab { id, window, order: tab.order, last: last_index,
+            retained_indices: tab.navigations.range(..=selected).map(|(index, _)| *index).collect(), tab: RestoredTab { url: url.clone(), namespace } });
     }
     restored.sort_by_key(|entry| entry.order);
     for (index, tab) in restored.iter().enumerate() {
@@ -495,16 +497,52 @@ mod tests {
         assert_eq!(replay(&updated).unwrap().0[0].last, 1);
     }
     #[test]
-    fn rejects_new_navigations_that_would_prune_existing_history() {
+    fn saves_the_last_fifty_browser_initiated_navigations() {
+        let first = RestoredTab { url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let sequence: Vec<_> = (0..140).map(|i| format!("http://example.test/{i}")).collect();
+        let last = RestoredTab { url: sequence.last().unwrap().clone(), ..first.clone() };
+        for prior in [0, 49] {
+            let mut log = if prior == 0 { encode(&[]).unwrap() } else { encode(&[first.clone()]).unwrap() };
+            for i in 1..prior { append_navigation(&mut log, 2, i as i32, &sequence[i]).unwrap(); }
+            let saved = update_log(log, &[SessionUpdate { tab: last.clone(), navigations: sequence[prior.saturating_sub(1)..].to_vec() }], Some(0)).unwrap();
+            let entries = replay(&saved).unwrap().0;
+            assert_eq!(entries[0].retained_indices.len(), 50);
+            for (index, expected) in sequence[90..].iter().enumerate() {
+                let mut selected = saved.clone();
+                append_record(&mut selected, 7, &pair(entries[0].id, index as i32)).unwrap();
+                assert_eq!(decode(&selected).unwrap()[0].url, *expected);
+            }
+        }
+    }
+    #[test]
+    fn partially_evicts_sparse_history_without_losing_retained_entries() {
         let first = RestoredTab { url: "http://example.test/0".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
         let mut log = encode(&[first.clone()]).unwrap();
-        for index in 1..49 { append_navigation(&mut log, 2, index, &format!("http://example.test/{index}")).unwrap(); }
-        let selected = RestoredTab { url: "http://example.test/48".into(), ..first.clone() };
-        let one = RestoredTab { url: "http://example.test/49".into(), ..first.clone() };
-        let two = RestoredTab { url: "http://example.test/50".into(), ..first };
-        assert!(update_log(log.clone(), &[SessionUpdate { tab: one.clone(), navigations: vec![selected.url.clone(), one.url] }], Some(0)).is_ok());
-        let error = update_log(log, &[SessionUpdate { tab: two.clone(), navigations: vec![selected.url, "http://example.test/49".into(), two.url] }], Some(0)).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        for index in 1..50 {
+            append_navigation(&mut log, 2, index * 2, &format!("http://example.test/{index}")).unwrap();
+        }
+        let urls: Vec<_> = (50..53).map(|index| format!("http://example.test/{index}")).collect();
+        let tab = RestoredTab { url: urls.last().unwrap().clone(), ..first };
+        let saved = update_log(log, &[SessionUpdate { tab, navigations: urls }], Some(0)).unwrap();
+        let entries = replay(&saved).unwrap().0;
+        assert_eq!(entries[0].retained_indices.len(), 50);
+        for (index, &record_index) in entries[0].retained_indices.iter().enumerate() {
+            let mut selected = saved.clone();
+            append_record(&mut selected, 7, &pair(2, record_index)).unwrap();
+            assert_eq!(decode(&selected).unwrap()[0].url, format!("http://example.test/{}", index + 3));
+        }
+    }
+    #[test]
+    fn rejects_negative_navigation_indices() {
+        let tab = RestoredTab { url: "http://example.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        for kind in [5, 7] {
+            let mut log = encode(&[tab.clone()]).unwrap();
+            append_record(&mut log, kind, &pair(2, -1)).unwrap();
+            assert_eq!(decode(&log).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        let mut log = encode(&[tab]).unwrap();
+        append_navigation(&mut log, 2, -1, "http://example.test/bad").unwrap();
+        assert_eq!(decode(&log).unwrap_err().kind(), ErrorKind::InvalidData);
     }
     #[test]
     fn navigation_from_an_earlier_history_entry_replaces_forward_history() {
@@ -530,13 +568,13 @@ mod tests {
         append_int(&mut middle, 3);
         append_record(&mut log, 24, &middle).unwrap();
         let (restored, _, _) = replay(&log).unwrap();
-        assert_eq!((restored[0].selected, restored[0].last), (4, 4));
+        assert_eq!((*restored[0].retained_indices.last().unwrap(), restored[0].last), (4, 4));
         assert_eq!(restored[0].tab.url, "http://example.test/7");
         append_record(&mut log, 11, &pair(2, 1)).unwrap();
         append_navigation(&mut log, 2, 4, "http://example.test/new").unwrap();
         append_record(&mut log, 5, &pair(2, 4)).unwrap();
         let (restored, _, _) = replay(&log).unwrap();
-        assert_eq!((restored[0].selected, restored[0].last), (3, 3));
+        assert_eq!((*restored[0].retained_indices.last().unwrap(), restored[0].last), (3, 3));
         assert_eq!(restored[0].tab.url, "http://example.test/7");
         for (index, count) in [(-1, 1), (0, 0), (i32::MAX, 1)] {
             let mut malformed = log.clone();
@@ -649,6 +687,38 @@ fn append_navigation(log: &mut Vec<u8>, id: i32, index: i32, url: &str) -> io::R
     append_record(log, 7, &selected)
 }
 
+fn append_prune(log: &mut Vec<u8>, id: i32, first: i32, count: i32) -> io::Result<()> {
+    let mut payload = Vec::new();
+    for value in [id, first, count] { append_int(&mut payload, value); }
+    append_record(log, 24, &payload)
+}
+
+fn append_history(log: &mut Vec<u8>, id: i32, retained: &[i32], last: i32,
+                  current_url: &str, urls: &[String], final_url: &str) -> io::Result<()> {
+    let extra = (urls.last().map_or(current_url, String::as_str) != final_url).then_some(final_url);
+    let added = urls.len().checked_add(usize::from(extra.is_some())).ok_or_else(invalid)?;
+    if added == 0 { return Ok(()); }
+
+    let mut index = *retained.last().ok_or_else(invalid)?;
+    if index < last {
+        let first = index.checked_add(1).ok_or_else(invalid)?;
+        let end = last.checked_add(1).ok_or_else(invalid)?;
+        append_prune(log, id, first, end.checked_sub(first).ok_or_else(invalid)?)?;
+    }
+    let keep_old = MAX_SESSION_HISTORY_ENTRIES.saturating_sub(added);
+    let evicted = retained.len().saturating_sub(keep_old);
+    if evicted > 0 {
+        let end = retained[evicted - 1].checked_add(1).ok_or_else(invalid)?;
+        append_prune(log, id, 0, end)?;
+        index = index.checked_sub(end).ok_or_else(invalid)?;
+    }
+    for url in urls.iter().map(String::as_str).chain(extra).skip(added.saturating_sub(MAX_SESSION_HISTORY_ENTRIES)) {
+        index = index.checked_add(1).ok_or_else(invalid)?;
+        append_navigation(log, id, index, url)?;
+    }
+    Ok(())
+}
+
 fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_index: Option<usize>) -> io::Result<Vec<u8>> {
     let (previous, mut next_id, _) = replay(&log)?;
     if previous.is_empty() && tabs.is_empty() { return Ok(log); }
@@ -670,33 +740,10 @@ fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_index: Option<u
     for entry in &previous {
         match tabs.iter().find(|update| update.tab.namespace == entry.tab.namespace) {
             Some(update) => {
-                let mut index = entry.last;
-                let mut current = entry.tab.url.as_str();
-                let mut urls = update.navigations.iter();
-                if urls.clone().next().is_some_and(|url| url == &entry.tab.url) { urls.next(); }
-                let final_extra = usize::from(urls.clone().last().map_or(current, String::as_str) != update.tab.url);
-                if entry.retained_through_selection.checked_add(urls.len()).and_then(|count| count.checked_add(final_extra)).is_none_or(|count| count > MAX_SESSION_HISTORY_ENTRIES) {
-                    return Err(io::Error::new(ErrorKind::Unsupported, "session history limit would prune existing entries"));
-                }
-                if entry.selected != entry.last && (urls.len() > 0 || update.tab.url != entry.tab.url) {
-                    let end = entry.last.checked_add(1).ok_or_else(invalid)?;
-                    let first = entry.selected.checked_add(1).ok_or_else(invalid)?;
-                    let mut prune = Vec::new();
-                    append_int(&mut prune, entry.id);
-                    append_int(&mut prune, first);
-                    append_int(&mut prune, end.checked_sub(first).ok_or_else(invalid)?);
-                    append_record(&mut log, 24, &prune)?;
-                    index = entry.selected;
-                }
-                for url in urls {
-                    index = index.checked_add(1).ok_or_else(invalid)?;
-                    append_navigation(&mut log, entry.id, index, url)?;
-                    current = url;
-                }
-                if current != update.tab.url {
-                    index = index.checked_add(1).ok_or_else(invalid)?;
-                    append_navigation(&mut log, entry.id, index, &update.tab.url)?;
-                }
+                let mut urls = update.navigations.as_slice();
+                if urls.first() == Some(&entry.tab.url) { urls = &urls[1..]; }
+                append_history(&mut log, entry.id, &entry.retained_indices, entry.last,
+                    &entry.tab.url, urls, &update.tab.url)?;
             }
             None => {
                 let mut closed = vec![0; 16];
@@ -709,23 +756,10 @@ fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_index: Option<u
         if previous.iter().any(|entry| entry.tab.namespace == update.tab.namespace) { continue; }
         next_id = next_id.checked_add(1).ok_or_else(invalid)?;
         let initial = update.navigations.first().unwrap_or(&update.tab.url);
-        let final_extra = usize::from(update.navigations.last().unwrap_or(initial) != &update.tab.url);
-        if update.navigations.len().max(1).checked_add(final_extra).is_none_or(|count| count > MAX_SESSION_HISTORY_ENTRIES) {
-            return Err(io::Error::new(ErrorKind::Unsupported, "session history limit would prune existing entries"));
-        }
         let first = RestoredTab { url: initial.clone(), namespace: update.tab.namespace.clone() };
         append_tab(&mut log, window, next_id, i32::try_from(order).map_err(|_| invalid())?, &first)?;
-        let mut index = 0_i32;
-        let mut current = initial.as_str();
-        for url in update.navigations.iter().skip(1) {
-            index = index.checked_add(1).ok_or_else(invalid)?;
-            append_navigation(&mut log, next_id, index, url)?;
-            current = url;
-        }
-        if current != update.tab.url {
-            index = index.checked_add(1).ok_or_else(invalid)?;
-            append_navigation(&mut log, next_id, index, &update.tab.url)?;
-        }
+        append_history(&mut log, next_id, &[0], 0, initial,
+            update.navigations.get(1..).unwrap_or_default(), &update.tab.url)?;
     }
     for (order, update) in tabs.iter().enumerate() {
         if let Some(entry) = previous.iter().find(|entry| entry.tab.namespace == update.tab.namespace) {

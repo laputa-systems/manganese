@@ -145,6 +145,23 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+### CookieManager request encoding
+
+The generated Chromium 156 `CookieManagerProxy` sends a 400-byte
+`GetCookieList` request for the explicit URL, partition and SameSite options
+in the cert-verify harness. The ordinary Rust test compares the complete
+message except for the per-process trace nonce (bytes 20–23) and the sampled
+creation timestamp in the version 3 Mojo header (bytes 48–55).
+To repeat the comparison against a fresh proxy capture, run:
+
+```sh
+make cert-verify-harness
+.work/tmp/cert-verify/oracle --dump-cookie-list-request > .work/tmp/cookie-list-request.mojo
+MANGANESE_COOKIE_LIST_REFERENCE="$PWD/.work/tmp/cookie-list-request.mojo" \
+  cargo test --locked --offline --target x86_64-unknown-linux-musl \
+  -p asm-headless-fetch --lib request_matches_pinned_chromium_proxy
+```
+
 ## Blink link inputs
 
 Run the inventory against the prepared production output from the repository root.
@@ -167,6 +184,42 @@ object stored outside a thin archive. The inventory from the pinned output
 has digest `925ef27ae02d34b788eb33352b05fde2d3a8290020410d2f3ccd3749095b7ceb`.
 Skia, V8 and other inputs outside the Blink directory need separate accounting
 at the embedded renderer link.
+
+### Static Expat for the renderer reference
+
+The renderer link pulls Skia’s JPEG metadata decoder through its paint preview
+code. Skia reads XMP metadata with `SkDOM` and `SkXMLParser`. The reference
+executable imports eleven Expat functions, including `XML_SetHashSalt16Bytes`.
+Its other native runtime dependency beyond musl is GLib. Chromium's
+`base::CurrentThread` links the GLib message pump in this configuration.
+
+Build the static Expat candidate with the pinned Chromium builder. The recipe
+checks the four translation units, included files and MIT license from
+Chromium's Expat revision `a851869e111c06fbcdc89edf639abf5fc2b6deba`.
+It uses a fresh output directory and verifies the archive digest before
+publishing it there.
+
+```sh
+mkdir -p .work/tmp
+output=$(mktemp -d "$PWD/.work/tmp/expat.XXXXXXXX")
+docker run --rm --pull=never --read-only --network none --memory 384m --cpus 1 \
+  --user "$(id -u):$(id -g)" \
+  --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly \
+  --mount "type=bind,src=$PWD/oracle/harness/blink-embed,dst=/recipe,readonly" \
+  --mount "type=bind,src=$output,dst=/output" --entrypoint sh \
+  sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \
+  /recipe/static-expat.sh
+sha256sum "$output/libexpat.a"
+```
+
+Two builds produced `974dbf03a9239ad4e92372cbc34629fd6abaafd7e95b725f7d1798384b1b1c4b`.
+The pinned Skia objects parsed a nested XML element and decoded its attribute
+with both the builder’s shared Expat and this archive. The static Skia witness
+loaded only musl. Linking the same archive into the full renderer reference
+removed its shared Expat dependency. That executable loaded GLib and musl and
+created a Blink view and frame. Document commit and release qualification
+remain open. Chromium’s GN graph with `use_glib = false` selects the Linux
+epoll message pump. A linked renderer under that configuration remains open.
 
 ## Wayland client and seat
 
@@ -1107,6 +1160,13 @@ The network-role test supplies an unrelated anchor and verifies that the
 worker rejects the origin. The ABI trace matches the census for the new
 descriptor receive. The connected socket supplies a null source address
 to `recvmsg`. [Rustix backlog RSTX-4](https://github.com/laputa-systems/rustix/blob/7646fd4b0a47b83a5282bc0f3f699f182b66f76d/TODO.md#rstx-4--p3--receive-ancillary-data-without-requesting-a-peer-address)
+
+The ordinary launcher reads managed `CACertificates` and `AuthSchemes` in
+one ordered scan. The bootstrap keeps the positional DER anchor separate
+from managed roots, whose name constraints the worker enforces. Run
+`python3 -B oracle/harness/https/managed_ca.py /path/to/document_service`
+to compare the ordinary launcher with Hydrogen on two trusted roots, an
+absent root and a leaf outside its root's permitted DNS names.
 
 General transferable mappings and Mojo handle ownership remain under M4.
 
@@ -2163,8 +2223,18 @@ SOCKS requests to the server. Once the restored document commits, enable
 `Network` on its target, navigate to `/third`, wait for `Network.loadingFinished`
 and close the browser. Run the same script with `verify` in place of `capture`.
 The launcher requested `/first` and `/third`, in order, and Hydrogen reopened
-the latter with the former as its previous history entry. Multiple windows and eviction when
-appending past the 50-entry limit remain open.
+the latter with the former as its previous history entry. Multiple windows remain open.
+
+The capacity witness drives 140 ordinary document navigations after restoring a
+Hydrogen profile, then checks every retained entry and the selected index in
+Hydrogen. Run it in an isolated network namespace, with a short `TMPDIR` under
+the repository's `.work/tmp`, and pass the verified browser and musl launcher:
+
+```sh
+unshare -Urn sh -c 'ip link set lo up; exec python3 -B oracle/harness/session-storage/capacity.py "$1" "$2"' sh "$MANGANESE_FROZEN_BROWSER" "$MANGANESE_LAUNCHER"
+```
+
+The comparison retained `/90` through `/139` in order and selected `/139`.
 
 The Local Storage owner consumes the public `leveldb::open_db`,
 `leveldb::ChromiumOptions`, `leveldb::engine::{DB,
