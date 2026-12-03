@@ -141,6 +141,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (mut stream, _) = ack.accept()?;
     stream.read_exact(&mut byte)?;
     if byte != [1] { return Err("invalid popup acknowledgment".into()); }
+    UnixStream::connect(runtime.join("dismiss.sock"))?.write_all(&[1])?;
+    loop {
+        if let Event::PopupDone = window.next_event()? { break; }
+    }
+    if window.submit_popup(9, &popup, 1, 1).is_ok() { return Err("dismissed popup accepted a frame".into()); }
     window.close_popup()?;
     let (mut stream, _) = ack.accept()?;
     stream.read_exact(&mut byte)?;

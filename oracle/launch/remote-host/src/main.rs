@@ -14,6 +14,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
         Some(UnixListener::bind(runtime.join("return.sock"))?)
     } else { None };
+    let mut dismiss_popup = if input_fixture {
+        let runtime = std::path::PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
+        Some(UnixListener::bind(runtime.join("dismiss.sock"))?)
+    } else { None };
     let mut child = Command::new(command).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdout.take().ok_or("missing stdout")?;
     let mut output = child.stdin.take().ok_or("missing stdin")?;
@@ -76,6 +80,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(dir.join("frame.tmp"), &rgba)?;
         fs::rename(dir.join("frame.tmp"), dir.join("frame.rgba"))?;
         fs::write(dir.join("frame-size"), format!("{} {}\n", s.width(), s.height()))?;
+        if frame.starts_with(&[20, 21, 22, 255]) {
+            if let Some(listener) = dismiss_popup.take() {
+                let (mut ready, _) = listener.accept()?;
+                let mut byte = [0];
+                ready.read_exact(&mut byte)?;
+                if byte != [1] { return Err("invalid popup synchronization".into()); }
+                for message in [
+                    HostMessage::Pointer { source: 1, x: 1, y: 0 },
+                    HostMessage::Button { source: 1, button: Button::Left, pressed: true },
+                    HostMessage::Button { source: 1, button: Button::Left, pressed: false },
+                    HostMessage::Pointer { source: 1, x: 0, y: 0 },
+                ] { write_host(&mut output, &message)?; }
+                output.flush()?;
+            }
+        }
         if frame.starts_with(&[9, 8, 7, 255]) {
             if let Some(listener) = return_pointer.take() {
                 let (mut ready, _) = listener.accept()?;
