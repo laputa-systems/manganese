@@ -2473,6 +2473,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "profile-sessions"
+version = "0.1.0"
+
+[[package]]
 name = "prost"
 version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
