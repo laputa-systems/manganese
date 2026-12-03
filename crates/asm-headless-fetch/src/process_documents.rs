@@ -119,20 +119,24 @@ impl ProcessDocuments {
         }
     }
 
-    pub(crate) async fn native_document(&self, target: &str, payload: Vec<u8>, mut redirect: impl FnMut(&DocumentRedirect) -> std::ops::ControlFlow<()>,
+    pub(crate) async fn native_document(&self, target: &str, payload: Vec<u8>, mut observe_cookies: impl FnMut(&str, &[Vec<u8>]), mut redirect: impl FnMut(&DocumentRedirect) -> std::ops::ControlFlow<()>,
         observe: impl FnOnce(&DocumentResponseMetadata)) -> Result<(DocumentResponseMetadata, Vec<u8>), RequestError> {
         let (send, notices) = smol::channel::bounded(2);
         let (result, completed) = smol::channel::bounded(1);
         self.native.send(NativeRequest { target: target.into(), payload, notices: send, result }).await.map_err(|_| service_closed())?;
         let mut observe = Some(observe);
+        let mut response_url = target.to_owned();
         loop {
             let notice = smol::future::or(async { Ok(notices.recv().await) }, async { Err(completed.recv().await) }).await;
             match notice {
-                Ok(Ok(NativeNotice::Redirect(loader, hop))) => {
+                Ok(Ok(NativeNotice::Redirect(loader, hop, cookies))) => {
+                    observe_cookies(&response_url, &cookies);
+                    response_url.clone_from(&hop.destination);
                     if redirect(&hop).is_break() { return Err(RequestError::Cancelled); }
                     self.controls.send(Control::NativeFollow { loader }).await.map_err(|_| service_closed())?;
                 }
-                Ok(Ok(NativeNotice::Head(head))) => {
+                Ok(Ok(NativeNotice::Head(head, cookies))) => {
+                    observe_cookies(&response_url, &cookies);
                     if let Some(observe) = observe.take() { observe(&head); }
                 }
                 Ok(Err(_)) => return completed.recv().await.map_err(|_| service_closed())?,
@@ -180,6 +184,7 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
     mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
+    let mut native_cookies = false;
     loop {
         let queued = async {
             if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
@@ -231,8 +236,12 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             }
             Event::Native(Ok(request)) => {
                 if request.result.is_closed() { continue; }
+                if !native_cookies {
+                    socket.send(&ClientMessage::SubscribeNativeCookies).await?;
+                    native_cookies = true;
+                }
                 let (loader, client) = socket.start_document_payload(&request.payload).await?;
-                documents.insert(loader, BrowserNative::new(loader, client, request.target, request.notices, request.result));
+                documents.insert(loader, BrowserNative::new(loader, client, request.target, request.notices, request.result, true));
             }
             Event::CancelNative(loader) => {
                 documents.get_mut(&loader).expect("active native request").cancel(socket).await?;
@@ -274,6 +283,10 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                         let loader = document.loader;
                         documents.remove(&loader).expect("completed native request").finish(socket).await?;
                     }
+                    continue;
+                }
+                if let ServerMessage::NativeCookies { loader, target, values } = message {
+                    documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
                     continue;
                 }
                 let id = message.id();

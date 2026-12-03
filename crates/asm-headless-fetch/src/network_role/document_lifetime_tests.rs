@@ -50,7 +50,7 @@ fn native_factory_reuses_worker_after_cancellation_and_success() {
         let (documents, worker) = ProcessDocuments::start(&executor, role, Arc::default());
         let url = "http://forms.test/native";
         let payload = documents.headers.as_ref().unwrap().document_get_message(-1, url).unwrap();
-        let fetch = || documents.native_document(url, payload.clone(), |_| ControlFlow::Continue(()),
+        let fetch = || documents.native_document(url, payload.clone(), |_, _| {}, |_| ControlFlow::Continue(()),
             |head| assert_eq!(head.headers.status_line(), b"HTTP/1.1 200 OK"));
         let mut stalled = Box::pin(fetch());
         smol::future::or(async { request_seen.recv().await.unwrap(); }, async {
@@ -59,7 +59,7 @@ fn native_factory_reuses_worker_after_cancellation_and_success() {
         let sibling_url = "https://verified.https.test/sibling";
         let sibling_payload = documents.headers.as_ref().unwrap().document_get_message(-2, sibling_url).unwrap();
         let (head, received) = smol::channel::bounded(1);
-        let sibling = documents.native_document(sibling_url, sibling_payload, |_| ControlFlow::Continue(()), |_| head.try_send(()).unwrap());
+        let sibling = documents.native_document(sibling_url, sibling_payload, |_, _| {}, |_| ControlFlow::Continue(()), |_| head.try_send(()).unwrap());
         let cancel = async {
             received.recv().await.unwrap();
             drop(stalled);
@@ -69,12 +69,124 @@ fn native_factory_reuses_worker_after_cancellation_and_success() {
         };
         let (result, ()) = smol::future::zip(sibling, cancel).await;
         assert_eq!(result.unwrap().1, b"ok");
-        let rejected = documents.native_document(url, payload.clone(), |_| ControlFlow::Break(()), |_| panic!("redirect was followed")).await;
+        let rejected = documents.native_document(url, payload.clone(), |_, _| {}, |_| ControlFlow::Break(()), |_| panic!("redirect was followed")).await;
         assert!(matches!(rejected, Err(RequestError::Cancelled)));
         assert!(matches!(fetch().await, Err(RequestError::Network(_))));
         assert_eq!(fetch().await.unwrap().1, b"ok");
         documents.close();
         worker.await.unwrap();
     }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("native factory failed to drain"); })));
+    relay.stop_and_join();
+}
+
+#[test]
+fn native_worker_observes_cookies_before_each_filtered_response() {
+    use super::{InboundParcel, ServerMessage};
+    use super::browser_binding::{BrowserNative, NativeNotice};
+
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+        RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: first=1; Path=/\r\nSet-Cookie: second=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: final=3\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+    ]));
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+        .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
+    let role = NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap();
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        let target = "http://forms.test/start";
+        let payload = socket.context_headers.get().unwrap().document_get_message(-55, target).unwrap();
+        socket.send(&super::ClientMessage::SubscribeNativeCookies).await.unwrap();
+        let (loader, client) = socket.start_document_payload(&payload).await.unwrap();
+        let (notice, events) = smol::channel::bounded(2);
+        let (result, completed) = smol::channel::bounded(1);
+        let mut request = BrowserNative::new(loader, client, target.into(), notice, result, true);
+        let mut observed = Vec::new();
+        let link = socket.node_link.as_ref().unwrap();
+        loop {
+            let parcel = socket.receive_service_payload(link).await.unwrap().unwrap();
+            if let InboundParcel::Assembly(bytes) = parcel {
+                let ServerMessage::NativeCookies { loader: route, target, values } = serde_json_lenient::from_slice(&bytes).unwrap() else { panic!("unexpected companion message") };
+                observed.push((target.clone(), values.clone()));
+                request.observe_cookies(route, &target, values).unwrap();
+                continue;
+            }
+            if request.accept(socket, parcel).await.unwrap() { break; }
+            if let Ok(notice) = events.try_recv() {
+                match notice {
+                    NativeNotice::Redirect(_, hop, cookies) => {
+                        assert_eq!(observed.len(), 1);
+                        assert_eq!(cookies, vec![b"first=1; Path=/".to_vec(), b"second=2".to_vec()]);
+                        assert!(hop.response.headers.enumerate_header(b"set-cookie").next().is_none());
+                        request.follow(socket).await.unwrap();
+                    }
+                    NativeNotice::Head(head, cookies) => {
+                        assert_eq!(observed.len(), 2);
+                        assert_eq!(cookies, vec![b"final=3".to_vec()]);
+                        assert!(head.headers.enumerate_header(b"set-cookie").next().is_none());
+                    }
+                }
+            }
+        }
+        request.finish(socket).await.unwrap();
+        assert_eq!(completed.recv().await.unwrap().unwrap().1, b"ok");
+        assert_eq!(observed.iter().map(|(target, _)| target.as_str()).collect::<Vec<_>>(), [target, "http://forms.test/next"]);
+    }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("native cookie observations timed out"); }));
+    assert!(role.close().unwrap().success());
+    relay.stop_and_join();
+}
+
+#[test]
+fn native_process_delivers_cookie_observations_before_navigation_callbacks() {
+    use std::cell::RefCell;
+    use std::ops::ControlFlow;
+    use profile_cookies::{SessionCookies, StoreConfig};
+
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+        RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: hop=1; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() },
+        RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nSet-Cookie: final=2; Path=/next; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() },
+    ]));
+    let directory = std::env::temp_dir().join(format!("manganese-native-cookies-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let config = StoreConfig::new(SessionCookies::Discard, None);
+    let jar = RefCell::new(cookies::CookieJar::open(&directory, config.clone()).unwrap());
+    let seen = RefCell::new(Vec::new());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+        .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
+    let role = NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap();
+    let executor = smol::LocalExecutor::new();
+    smol::block_on(executor.run(smol::future::or(async {
+        let (documents, worker) = ProcessDocuments::start(&executor, role, Arc::default());
+        let target = "http://forms.test/start";
+        let payload = documents.headers.as_ref().unwrap().document_get_message(-56, target).unwrap();
+        let response = documents.native_document(target, payload, |url, values| {
+            seen.borrow_mut().push((url.to_owned(), values.to_vec()));
+            for value in values {
+                assert!(jar.borrow_mut().set_from_navigation(url, std::str::from_utf8(value).unwrap()).unwrap().status.is_include());
+            }
+        }, |hop| {
+            assert_eq!(jar.borrow_mut().navigation_header(&hop.destination), "hop=1");
+            assert!(hop.response.headers.enumerate_header(b"set-cookie").next().is_none());
+            ControlFlow::Continue(())
+        }, |head| {
+            assert_eq!(jar.borrow_mut().navigation_header("http://forms.test/next"), "final=2; hop=1");
+            assert!(head.headers.enumerate_header(b"set-cookie").next().is_none());
+        }).await.unwrap();
+        assert_eq!(response.1, b"ok");
+        documents.close();
+        worker.await.unwrap();
+    }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("cookie observation timed out"); })));
+    assert_eq!(*seen.borrow(), vec![
+        ("http://forms.test/start".into(), vec![b"hop=1; Path=/; Max-Age=3600".to_vec()]),
+        ("http://forms.test/next".into(), vec![b"final=2; Path=/next; Max-Age=3600".to_vec()]),
+    ]);
+    drop(jar);
+    let mut reopened = cookies::CookieJar::open(&directory, config).unwrap();
+    assert_eq!(reopened.navigation_header("http://forms.test/next"), "final=2; hop=1");
+    assert_eq!(reopened.navigation_header("http://forms.test/other"), "hop=1");
+    assert_eq!(reopened.navigation_header("http://other.test/next"), "");
+    drop(reopened);
+    std::fs::remove_dir_all(directory).unwrap();
     relay.stop_and_join();
 }
