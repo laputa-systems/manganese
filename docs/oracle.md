@@ -145,6 +145,23 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+### CookieManager request encoding
+
+The generated Chromium 156 `CookieManagerProxy` sends a 400-byte
+`GetCookieList` request for the explicit URL, partition and SameSite options
+in the cert-verify harness. The ordinary Rust test compares the complete
+message except for the per-process trace nonce (bytes 20–23) and the sampled
+creation timestamp in the version 3 Mojo header (bytes 48–55).
+To repeat the comparison against a fresh proxy capture, run:
+
+```sh
+make cert-verify-harness
+.work/tmp/cert-verify/oracle --dump-cookie-list-request > .work/tmp/cookie-list-request.mojo
+MANGANESE_COOKIE_LIST_REFERENCE="$PWD/.work/tmp/cookie-list-request.mojo" \
+  cargo test --locked --offline --target x86_64-unknown-linux-musl \
+  -p asm-headless-fetch --lib request_matches_pinned_chromium_proxy
+```
+
 ## Blink link inputs
 
 Run the inventory against the prepared production output from the repository root.

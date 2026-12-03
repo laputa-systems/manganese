@@ -13,6 +13,7 @@
 #include "base/at_exit.h"
 #include "base/command_line.h"
 #include "base/feature_list.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory_coordinator/dummy_memory_consumer_registry.h"
 #include "base/memory_coordinator/memory_consumer_registry.h"
 #include "base/strings/string_number_conversions.h"
@@ -46,6 +47,8 @@
 #include "net/cert/x509_certificate.h"
 #include "net/cert/x509_util.h"
 #include "net/cookies/canonical_cookie.h"
+#include "net/cookies/cookie_options.h"
+#include "net/cookies/cookie_partition_key_collection.h"
 #include "net/log/net_log_with_source.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "services/network/public/mojom/cookie_access_observer.mojom.h"
@@ -59,6 +62,18 @@
 #include "third_party/boringssl/src/pki/parsed_certificate.h"
 
 namespace {
+
+class CaptureCookieMessage : public mojo::MessageReceiverWithResponder {
+ public:
+  bool PrefersSerializedMessages() override { return true; }
+  bool Accept(mojo::Message*) override { return false; }
+  bool AcceptWithResponder(mojo::Message* message,
+                           std::unique_ptr<mojo::MessageReceiver>) override {
+    std::cout.write(reinterpret_cast<const char*>(message->data()),
+                    message->data_num_bytes()).flush();
+    return true;
+  }
+};
 
 base::Time g_now;
 bool g_sct_detail = false;
@@ -451,6 +466,23 @@ int main(int argc, char** argv) {
   base::CommandLine::Init(argc, argv);
   base::FeatureList::InitInstance("", "");
   base::ScopedMemoryConsumerRegistry<base::DummyMemoryConsumerRegistry> memory_consumers;
+  if (argc == 2 && std::string_view(argv[1]) == "--dump-cookie-list-request") {
+    mojo::core::Init();
+    CaptureCookieMessage receiver;
+    network::mojom::CookieManagerProxy proxy(&receiver);
+    net::CookieOptions options;
+    options.set_include_httponly();
+    options.set_update_access_time();
+    options.set_return_excluded_cookies();
+    using Context = net::CookieOptions::SameSiteCookieContext;
+    options.set_same_site_cookie_context(Context(Context::ContextType::SAME_SITE_LAX,
+                                                Context::ContextType::CROSS_SITE));
+    net::CookiePartitionKeyCollection partition(
+        net::CookiePartitionKey::FromURLForTesting(GURL("https://top.example.test/")));
+    proxy.GetCookieList(GURL("https://example.test/path"), options, partition, base::DoNothing());
+    mojo::core::ShutDown();
+    return 0;
+  }
   if (argc == 2 && (std::string_view(argv[1]) == "--dump-canonical-cookie" || std::string_view(argv[1]) == "--dump-partitioned-cookie")) {
     mojo::core::Init();
     const bool partitioned = std::string_view(argv[1]) == "--dump-partitioned-cookie";
