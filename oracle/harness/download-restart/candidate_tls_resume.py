@@ -110,7 +110,8 @@ def run(binary: str, mode: str, source: Path, root: Path, *, trusted: bool) -> N
     connections = [json.loads(line) for line in (fixture / 'connections.jsonl').read_text().splitlines()]
     if connections != [{'host': tls.HOST, 'port': 443, 'alpn': protocol}]:
         raise ValueError(f'expected one negotiated {protocol} connection: {connections}')
-    headers = {'range': f'bytes={peer.PREFIX}-', 'if-range': '"download-restart"', 'accept-encoding': 'identity'}
+    headers = {'range': f'bytes={peer.PREFIX}-', 'if-range': '"download-restart"', 'accept-encoding': 'identity',
+               'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'empty'}
     if len(observed) != 1 or observed[0]['method'] != 'GET' or observed[0]['path'] != '/attachment' or any(
         observed[0]['headers'].get(name) != value for name, value in headers.items()
     ):

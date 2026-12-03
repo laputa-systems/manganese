@@ -612,6 +612,9 @@ fn downloads_reopen_after_sigkill_and_cancel_on_browser_close() {
             assert_eq!(saved.checkpoint.received_bytes, 131072);
             rejected.close().unwrap();
         }
+        let mut rejected = profile_downloads::DownloadStore::open(&directory.join("resume-redirect-cross/profile")).unwrap();
+        assert_eq!(rejected.records().unwrap().len(), 1, "{mode} lost the cross-origin redirect checkpoint");
+        rejected.close().unwrap();
     }
     std::fs::remove_dir_all(root).unwrap();
 }
