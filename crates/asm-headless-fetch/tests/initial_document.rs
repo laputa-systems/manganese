@@ -325,7 +325,8 @@ fn document_streamed_upload_source_failure_does_not_stop_other_requests() {
         assert!(document.outcome.is_ok());
         let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
         let result = smol::block_on(service.fetch_document_resource_streamed(request, Failed, Deadline::after(Duration::from_secs(10)).unwrap()));
-        assert!(result.is_err());
+        let expected = if process { Some(-2) } else { None };
+        assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if error.net_error() == expected), "{result:?}");
         let request = resource_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
         let result = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(10)).unwrap()));
         assert!(matches!(result, Ok(ResourceResponse::Readable(response)) if response.body == b"after"));
@@ -402,10 +403,43 @@ fn closed_peer_ends_a_stalled_streamed_upload() {
         assert!(document.outcome.is_ok());
         let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
         let result = smol::block_on(service.fetch_document_resource_streamed(request, Stalled, Deadline::after(Duration::from_secs(3)).unwrap()));
-        assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if !matches!(error, FetchError::Cancelled)), "{result:?}");
+        assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if error.net_error() == Some(-101)), "{result:?}");
         finish(&mut probe, "close");
         drop(service);
         relay.stop_and_join();
+    }
+}
+
+#[test]
+fn h2_resets_keep_their_codes_for_a_stalled_upload() {
+    struct Stalled;
+    impl futures_io::AsyncRead for Stalled {
+        fn poll_read(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, _: &mut [u8]) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+    for process in [false, true] {
+        for (script, expected) in [(OriginScript::H2TerminateUpload { code: Some(8) }, -337),
+                                   (OriginScript::H2TerminateUpload { code: Some(7) }, -351),
+                                   (OriginScript::H2TerminateUpload { code: None }, -100)] {
+            let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+                response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+                closing: Closing::CloseNotify,
+            }));
+            let mut origin = HttpsOrigin::new(script);
+            origin.alpn = vec![b"h2".to_vec()];
+            let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(origin)]));
+            let service = event_source_service(&relay, process);
+            let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+            let document = completion(&service, &frame);
+            assert!(document.outcome.is_ok());
+            let request = upload_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
+            let result = smol::block_on(service.fetch_document_resource_streamed(request, Stalled, Deadline::after(Duration::from_secs(3)).unwrap()));
+            assert!(matches!(result, Err(DocumentResourceError::Fetch(CorsResourceError::Network(ref error))) if error.net_error() == Some(expected)), "{result:?}");
+            finish(&mut probe, "close");
+            drop(service);
+            relay.stop_and_join();
+        }
     }
 }
 

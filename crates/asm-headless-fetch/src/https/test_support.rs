@@ -124,6 +124,8 @@ pub enum OriginScript {
     H2WireClose(Vec<u8>),
     /// Sends final frames while keeping the upload connection open.
     H2WireHeld { frames: Vec<u8>, sent: AsyncSender<()> },
+    /// Resets or closes before consuming an open upload.
+    H2TerminateUpload { code: Option<u32> },
     /// Holds one response while a second stream redirects on the same connection.
     H2ParallelRedirect { head_sent: AsyncSender<()> },
     /// Reads the complete request body before writing an H2 response.
@@ -590,7 +592,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
     }
     match &origin.script {
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2WireClose(_) | OriginScript::H2WireHeld { .. } | OriginScript::H2ParallelRedirect { .. } | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => {
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2WireClose(_) | OriginScript::H2WireHeld { .. } | OriginScript::H2TerminateUpload { .. } | OriginScript::H2ParallelRedirect { .. } | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => {
             serve_h2(&mut server, origin, observations, stop);
             return;
         }
@@ -651,7 +653,7 @@ pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observation
         }
         OriginScript::Answer(_) | OriginScript::StallHandshake { .. } => unreachable!("answered before the server handshake"),
         OriginScript::H2Respond { .. } | OriginScript::H2Idle(_) | OriginScript::H2Stall { .. }
-        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2WireClose(_) | OriginScript::H2WireHeld { .. } | OriginScript::H2ParallelRedirect { .. } | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
+        | OriginScript::H2Reset { .. } | OriginScript::H2Eof | OriginScript::H2WireResponse(_) | OriginScript::H2WireClose(_) | OriginScript::H2WireHeld { .. } | OriginScript::H2TerminateUpload { .. } | OriginScript::H2ParallelRedirect { .. } | OriginScript::H2ReadUpload(_) | OriginScript::H2Refuse { .. } | OriginScript::H2GoAway { .. } => unreachable!("the HTTP/2 origin served the tunnel"),
     }
 }
 
@@ -774,6 +776,10 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
         }
     }
     let fails_before_headers = match origin.script {
+        OriginScript::H2TerminateUpload { code } => {
+            if let Some(code) = code { wire.extend_from_slice(&h2_frame(H2_FRAME_RESET, 0, stream, &code.to_be_bytes())); }
+            true
+        }
         OriginScript::H2Reset { code } => {
             wire.extend_from_slice(&h2_frame(H2_FRAME_RESET, 0, stream, &code.to_be_bytes()));
             true
