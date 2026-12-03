@@ -998,3 +998,44 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
     relay.stop_and_join();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn process_cookie_store_stalls_do_not_prevent_worker_shutdown() {
+    use super::{DocumentTransfer, RequestFields, RequestParameters, cookie_persistence::{BrowserStore, BrowserStoreCleanup}};
+    use crate::resource_fetch::HeadAction;
+    use profile_cookies::{SessionCookies, StoreConfig};
+    for during_startup in [true, false] {
+        let root = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("process-cookie-stall-{}-{during_startup}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cleanup = BrowserStoreCleanup::default();
+        let mut starting = BrowserStore::start(root.join("Cookies"), StoreConfig::new(SessionCookies::Restore, None), &mut cleanup).unwrap();
+        let store = smol::block_on(starting.ready()).unwrap();
+        drop(starting);
+        let pause = store.pause_handle();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let mut blocked = Some(blocked);
+        if during_startup { smol::block_on(pause.pause(blocked.take().unwrap())).unwrap().recv_blocking().unwrap(); }
+        let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
+        let role = launch(relay.address());
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(smol::future::or(async {
+            let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
+            if !during_startup {
+                let target = "http://forms.test/ready";
+                let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
+                let parameters = RequestParameters::Document { fields, transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+                assert_eq!(documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap().response.status, 200);
+                pause.pause(blocked.take().unwrap()).await.unwrap().recv().await.unwrap();
+            }
+            documents.close();
+            let error = worker.await.unwrap_err();
+            assert_eq!(error.kind(), if during_startup { std::io::ErrorKind::Interrupted } else { std::io::ErrorKind::TimedOut });
+        }, async { smol::Timer::after(Duration::from_secs(15)).await; panic!("stalled profile prevented worker shutdown"); })));
+        drop(executor);
+        release.send(()).unwrap();
+        smol::block_on(cleanup.finish()).unwrap();
+        relay.stop_and_join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

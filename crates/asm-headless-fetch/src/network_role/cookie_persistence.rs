@@ -112,6 +112,8 @@ enum StoreCommand {
     Load(smol::channel::Sender<io::Result<Vec<CanonicalCookie>>>),
     Apply(Vec<cookies::CookieChange>, smol::channel::Sender<io::Result<()>>),
     Close(smol::channel::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Pause { started: smol::channel::Sender<()>, release: std::sync::mpsc::Receiver<()> },
 }
 
 /// The sole browser-side SQLite owner; commands are bounded and execute in order.
@@ -214,12 +216,19 @@ impl<'a> BrowserStore<'a> {
                         let _ = reply.try_send(result);
                         return;
                     }
+                    #[cfg(test)]
+                    StoreCommand::Pause { started, release } => {
+                        let _ = started.try_send(());
+                        let _ = release.recv();
+                    }
                 }
             }
             // Fallback cleanup when the browser abandons the owner.
         })?;
         Ok(StartingBrowserStore { commands: Some(commands), opened, thread: Some(thread), cleanup: Some(cleanup) })
     }
+    #[cfg(test)]
+    pub(crate) fn pause_handle(&self) -> StorePause { StorePause(self.commands.clone()) }
     pub(crate) async fn close(&mut self) -> io::Result<()> {
         if self.close_reply.is_none() && self.joining.is_none() {
             let (reply, result) = smol::channel::bounded(1);
@@ -281,6 +290,16 @@ impl<'a> BrowserStore<'a> {
         self.commands.send(StoreCommand::Apply(owned, reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
         let committed = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))?.is_ok();
         socket.send(&ClientMessage::CookieOwnerAck { sequence, committed }).await
+    }
+}
+#[cfg(test)]
+pub(crate) struct StorePause(smol::channel::Sender<StoreCommand>);
+#[cfg(test)]
+impl StorePause {
+    pub(crate) async fn pause(&self, release: std::sync::mpsc::Receiver<()>) -> io::Result<smol::channel::Receiver<()>> {
+        let (started, received) = smol::channel::bounded(1);
+        self.0.send(StoreCommand::Pause { started, release }).await.map_err(|_| protocol("cookie profile worker closed"))?;
+        Ok(received)
     }
 }
 impl Drop for BrowserStore<'_> {

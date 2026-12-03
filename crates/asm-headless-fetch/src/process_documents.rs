@@ -169,7 +169,13 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, con
     diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore<'_>>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
-    let initialized = if let Some(owner) = &store { owner.initialize(&socket).await } else { Ok(()) };
+    let initialized = if let Some(owner) = &store {
+        let cancelled = async {
+            let _ = controls.recv().await;
+            Err(io::Error::new(io::ErrorKind::Interrupted, "cookie profile startup cancelled"))
+        };
+        smol::future::or(owner.initialize(&socket), cancelled).await
+    } else { Ok(()) };
     if let Err(error) = initialized {
         drop(socket);
         drop(store);
@@ -193,7 +199,10 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, con
             return Err(error);
         }
     };
-    let closed = if let Some(owner) = &mut store { owner.close().await } else { Ok(()) };
+    let closed = if let Some(owner) = &mut store {
+        let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie profile close timed out")) };
+        smol::future::or(owner.close(), timeout).await
+    } else { Ok(()) };
     drop(store);
     if let Err(error) = closed {
         let _ = smol::unblock(move || process.terminate()).await;
@@ -268,6 +277,12 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             }
             Event::Requested(Ok(Request { url, mut parameters, notices, result, document_capture })) => {
                 if result.is_closed() { continue; }
+                if store.is_some() && matches!(&parameters,
+                    RequestParameters::Resource { cookie_policy: None, .. } | RequestParameters::StreamedResource { cookie_policy: None, .. }) {
+                    let error = io::Error::new(io::ErrorKind::PermissionDenied, "resource cookie policy is required for network ownership");
+                    let _ = result.try_send(Err(error.into()));
+                    continue;
+                }
                 if store.is_some() && let RequestParameters::Document { fields, .. } = &mut parameters { fields.use_cookie_owner(); }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
