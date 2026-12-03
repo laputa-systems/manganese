@@ -10,6 +10,9 @@ use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis { Horizontal, Vertical }
+
 #[derive(Debug)]
 pub enum Event {
     Configure { width: i32, height: i32 },
@@ -21,6 +24,8 @@ pub enum Event {
     Keymap { file: File, size: u32 },
     PointerButton { button: u32, pressed: bool },
     PointerMotion { time: u32, x: f64, y: f64 },
+    PointerAxis { time: u32, axis: Axis, value: f64 },
+    PointerFrame,
     PointerEnter { serial: u32, x: f64, y: f64 },
     PointerLeave { serial: u32 },
     KeyboardEnter { serial: u32 },
@@ -185,6 +190,12 @@ impl Dispatch<wl_pointer::WlPointer, State> for Handler {
                 wl_pointer::ButtonState::Released => state.emit(Event::PointerButton { button, pressed: false }),
                 _ => state.invalid_event = true,
             },
+            wl_pointer::Event::Axis { time, axis, value } => match axis {
+                wl_pointer::Axis::HorizontalScroll => state.emit(Event::PointerAxis { time, axis: Axis::Horizontal, value }),
+                wl_pointer::Axis::VerticalScroll => state.emit(Event::PointerAxis { time, axis: Axis::Vertical, value }),
+                _ => state.invalid_event = true,
+            },
+            wl_pointer::Event::Frame => state.emit(Event::PointerFrame),
             wl_pointer::Event::Motion { time, surface_x, surface_y } => state.emit(Event::PointerMotion { time, x: surface_x, y: surface_y }),
             wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => state.emit(Event::PointerEnter { serial, x: surface_x, y: surface_y }),
             wl_pointer::Event::Leave { serial, .. } => state.emit(Event::PointerLeave { serial }),

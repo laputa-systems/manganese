@@ -42,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 HostMessage::Key { source: 1, code: 30, pressed: true },
                 HostMessage::Key { source: 1, code: 30, pressed: false },
                 HostMessage::Button { source: 1, button: Button::Left, pressed: false },
+                HostMessage::Wheel { source: 1, horizontal: 0, vertical: 120 },
             ] { write_host(&mut output, &message)?; }
             output.flush()?;
             inject_input = false;
