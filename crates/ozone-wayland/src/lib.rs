@@ -8,10 +8,22 @@ use std::os::unix::net::UnixStream;
 use wayland_client::{Connection, Dispatch, EventQueue, NoopIgnore, QueueHandle};
 use wayland_client::globals::{Global, GlobalList, GlobalListHandler};
 use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_data_device_manager, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis { Horizontal, Vertical }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface { Toplevel, Popup }
+
+#[derive(Debug)]
+pub struct PopupPosition {
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    pub anchor: xdg_positioner::Anchor,
+    pub gravity: xdg_positioner::Gravity,
+    pub constraints: xdg_positioner::ConstraintAdjustment,
+}
 
 #[derive(Debug)]
 pub enum Event {
@@ -19,6 +31,8 @@ pub enum Event {
     Frame { time: u32 },
     Released { id: u64 },
     Close,
+    PopupConfigure { x: i32, y: i32, width: i32, height: i32 },
+    PopupDone,
     Key { key: u32, pressed: bool },
     /// XKB keymap file and byte length; the file offset is unspecified.
     Keymap { file: File, size: u32 },
@@ -26,16 +40,23 @@ pub enum Event {
     PointerMotion { time: u32, x: f64, y: f64 },
     PointerAxis { time: u32, axis: Axis, value: f64 },
     PointerFrame,
-    PointerEnter { serial: u32, x: f64, y: f64 },
-    PointerLeave { serial: u32 },
-    KeyboardEnter { serial: u32 },
-    KeyboardLeave { serial: u32 },
+    PointerEnter { surface: Surface, serial: u32, x: f64, y: f64 },
+    PointerLeave { surface: Surface, serial: u32 },
+    KeyboardEnter { surface: Surface, serial: u32 },
+    KeyboardLeave { surface: Surface, serial: u32 },
     KeyboardModifiers { serial: u32, depressed: u32, latched: u32, locked: u32, group: u32 },
     KeyboardRepeat { rate: i32, delay: i32 },
 }
 
 struct Handler;
 struct BufferId(u64);
+struct PopupHandler;
+
+struct Popup {
+    surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    role: xdg_popup::XdgPopup,
+}
 
 struct State {
     events: VecDeque<Event>,
@@ -45,10 +66,20 @@ struct State {
     invalid_event: bool,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    toplevel_surface: Option<wl_surface::WlSurface>,
+    popup_surface: Option<wl_surface::WlSurface>,
+    popup_geometry: (i32, i32, i32, i32),
+    popup_configured: bool,
     buffers: HashMap<u64, wl_buffer::WlBuffer>,
 }
 
 impl State {
+    fn surface(&mut self, surface: &wl_surface::WlSurface) -> Option<Surface> {
+        if self.toplevel_surface.as_ref() == Some(surface) { Some(Surface::Toplevel) }
+        else if self.popup_surface.as_ref() == Some(surface) { Some(Surface::Popup) }
+        else { self.invalid_event = true; None }
+    }
+
     fn emit(&mut self, event: Event) {
         if self.events.len() == 256 {
             self.overflowed = true;
@@ -68,6 +99,7 @@ pub struct Window {
     shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
     cursor: Option<wl_surface::WlSurface>,
+    popup: Option<Popup>,
     xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
     wm_base: xdg_wm_base::XdgWmBase,
@@ -97,7 +129,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() }, globals, compositor, shm, surface, cursor: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new() }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
@@ -113,24 +145,66 @@ impl Window {
 
     /// The caller must keep the backing file unchanged and untruncated until `Released`.
     pub fn set_cursor(&mut self, serial: u32, id: u64, file: &File, width: i32, height: i32, hotspot: (i32, i32)) -> Result<(), Box<dyn Error>> {
-        let length = width.checked_mul(4).and_then(|stride| stride.checked_mul(height))
-            .filter(|_| width > 0 && height > 0)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid cursor dimensions"))?;
         let pointer = self.state.pointer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "pointer unavailable"))?;
-        if self.state.buffers.contains_key(&id) || file.metadata()?.len() < length as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "buffer busy or backing file too short").into());
-        }
+        let buffer = self.create_buffer(id, file, width, height)?;
         let qh = self.queue.handle();
         let cursor = self.cursor.get_or_insert_with(|| self.compositor.create_surface(&qh, NoopIgnore));
-        let pool = self.shm.create_pool(file.as_fd(), length, &qh, NoopIgnore);
-        let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &qh, BufferId(id));
-        pool.destroy();
         pointer.set_cursor(serial, Some(cursor), hotspot.0, hotspot.1);
         cursor.attach(Some(&buffer), 0, 0);
         cursor.damage(0, 0, width, height);
         cursor.commit();
         self.state.buffers.insert(id, buffer);
         self.queue.flush()?;
+        Ok(())
+    }
+
+    pub fn create_popup(&mut self, placement: PopupPosition) -> Result<(), Box<dyn Error>> {
+        let (width, height) = placement.size;
+        let anchor = placement.anchor_rect;
+        if self.popup.is_some() || !self.state.configured || width <= 0 || height <= 0 || anchor.2 <= 0 || anchor.3 <= 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid popup state or geometry").into());
+        }
+        let qh = self.queue.handle();
+        let positioner = self.wm_base.create_positioner(&qh, NoopIgnore);
+        positioner.set_size(width, height);
+        positioner.set_anchor_rect(anchor.0, anchor.1, anchor.2, anchor.3);
+        positioner.set_anchor(placement.anchor);
+        positioner.set_gravity(placement.gravity);
+        positioner.set_constraint_adjustment(placement.constraints);
+        let surface = self.compositor.create_surface(&qh, NoopIgnore);
+        let xdg_surface = self.wm_base.get_xdg_surface(&surface, &qh, PopupHandler);
+        let role = xdg_surface.get_popup(Some(&self.xdg_surface), &positioner, &qh, PopupHandler);
+        positioner.destroy();
+        surface.commit();
+        self.state.popup_configured = false;
+        self.state.popup_surface = Some(surface.clone());
+        self.popup = Some(Popup { surface, xdg_surface, role });
+        Ok(())
+    }
+
+    pub fn close_popup(&mut self) -> Result<(), Box<dyn Error>> {
+        if let Some(popup) = self.popup.take() {
+            popup.role.destroy();
+            popup.xdg_surface.destroy();
+            popup.surface.destroy();
+            self.state.popup_configured = false;
+            self.queue.roundtrip(&mut self.state)?;
+            self.state.popup_surface = None;
+        }
+        Ok(())
+    }
+
+    /// The caller must keep the backing file unchanged and untruncated until `Released`.
+    pub fn submit_popup(&mut self, id: u64, file: &File, width: i32, height: i32) -> Result<(), Box<dyn Error>> {
+        let popup = self.popup.as_ref().filter(|_| self.state.popup_configured)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "popup not configured"))?;
+        let buffer = self.create_buffer(id, file, width, height)?;
+        let qh = self.queue.handle();
+        popup.surface.attach(Some(&buffer), 0, 0);
+        popup.surface.damage(0, 0, width, height);
+        popup.surface.frame(&qh, Handler);
+        popup.surface.commit();
+        self.state.buffers.insert(id, buffer);
         Ok(())
     }
 
@@ -141,18 +215,27 @@ impl Window {
         Ok(())
     }
 
-    /// The caller must keep the backing file unchanged and untruncated until `Released`.
-    pub fn submit(&mut self, id: u64, file: &File, width: i32, height: i32) -> Result<(), Box<dyn Error>> {
+    fn create_buffer(&self, id: u64, file: &File, width: i32, height: i32) -> Result<wl_buffer::WlBuffer, Box<dyn Error>> {
         let length = width.checked_mul(4).and_then(|stride| stride.checked_mul(height))
             .filter(|_| width > 0 && height > 0)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid buffer dimensions"))?;
-        if !self.state.configured || self.state.buffers.contains_key(&id) || file.metadata()?.len() < length as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "surface unconfigured, buffer busy, or backing file too short").into());
+        if self.state.buffers.contains_key(&id) || file.metadata()?.len() < length as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "buffer busy or backing file too short").into());
         }
         let qh = self.queue.handle();
         let pool = self.shm.create_pool(file.as_fd(), length, &qh, NoopIgnore);
         let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, &qh, BufferId(id));
         pool.destroy();
+        Ok(buffer)
+    }
+
+    /// The caller must keep the backing file unchanged and untruncated until `Released`.
+    pub fn submit(&mut self, id: u64, file: &File, width: i32, height: i32) -> Result<(), Box<dyn Error>> {
+        if !self.state.configured {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "surface unconfigured").into());
+        }
+        let buffer = self.create_buffer(id, file, width, height)?;
+        let qh = self.queue.handle();
         self.surface.attach(Some(&buffer), 0, 0);
         self.surface.damage(0, 0, width, height);
         self.surface.frame(&qh, Handler);
@@ -167,6 +250,11 @@ impl Drop for Window {
         if let Some(pointer) = self.state.pointer.take() { pointer.release(); }
         if let Some(keyboard) = self.state.keyboard.take() { keyboard.release(); }
         for (_, buffer) in self.state.buffers.drain() { buffer.destroy(); }
+        if let Some(popup) = self.popup.take() {
+            popup.role.destroy();
+            popup.xdg_surface.destroy();
+            popup.surface.destroy();
+        }
         self.toplevel.destroy();
         self.xdg_surface.destroy();
         self.surface.destroy();
@@ -176,6 +264,25 @@ impl Drop for Window {
     }
 }
 
+impl Dispatch<xdg_popup::XdgPopup, State> for PopupHandler {
+    fn event(&self, state: &mut State, _: &xdg_popup::XdgPopup, event: xdg_popup::Event, _: &Connection, _: &QueueHandle<State>) {
+        match event {
+            xdg_popup::Event::Configure { x, y, width, height } => state.popup_geometry = (x, y, width, height),
+            xdg_popup::Event::PopupDone => { state.popup_configured = false; state.emit(Event::PopupDone); },
+            _ => {}
+        }
+    }
+}
+impl Dispatch<xdg_surface::XdgSurface, State> for PopupHandler {
+    fn event(&self, state: &mut State, proxy: &xdg_surface::XdgSurface, event: xdg_surface::Event, _: &Connection, _: &QueueHandle<State>) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            proxy.ack_configure(serial);
+            state.popup_configured = true;
+            let (x, y, width, height) = state.popup_geometry;
+            state.emit(Event::PopupConfigure { x, y, width, height });
+        }
+    }
+}
 impl Dispatch<wl_seat::WlSeat, State> for Handler {
     fn event(&self, state: &mut State, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &Connection, qh: &QueueHandle<State>) {
         if let wl_seat::Event::Capabilities { capabilities } = event {
@@ -209,8 +316,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, State> for Handler {
             },
             wl_keyboard::Event::Modifiers { serial, mods_depressed, mods_latched, mods_locked, group } => state.emit(Event::KeyboardModifiers { serial, depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group }),
             wl_keyboard::Event::RepeatInfo { rate, delay } => state.emit(Event::KeyboardRepeat { rate, delay }),
-            wl_keyboard::Event::Enter { serial, .. } => state.emit(Event::KeyboardEnter { serial }),
-            wl_keyboard::Event::Leave { serial, .. } => state.emit(Event::KeyboardLeave { serial }),
+            wl_keyboard::Event::Enter { serial, surface, .. } => { if let Some(surface) = state.surface(&surface) { state.emit(Event::KeyboardEnter { surface, serial }); } },
+            wl_keyboard::Event::Leave { serial, surface } => { if let Some(surface) = state.surface(&surface) { state.emit(Event::KeyboardLeave { surface, serial }); } },
             _ => {}
         }
     }
@@ -230,8 +337,8 @@ impl Dispatch<wl_pointer::WlPointer, State> for Handler {
             },
             wl_pointer::Event::Frame => state.emit(Event::PointerFrame),
             wl_pointer::Event::Motion { time, surface_x, surface_y } => state.emit(Event::PointerMotion { time, x: surface_x, y: surface_y }),
-            wl_pointer::Event::Enter { serial, surface_x, surface_y, .. } => state.emit(Event::PointerEnter { serial, x: surface_x, y: surface_y }),
-            wl_pointer::Event::Leave { serial, .. } => state.emit(Event::PointerLeave { serial }),
+            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => { if let Some(surface) = state.surface(&surface) { state.emit(Event::PointerEnter { surface, serial, x: surface_x, y: surface_y }); } },
+            wl_pointer::Event::Leave { serial, surface } => { if let Some(surface) = state.surface(&surface) { state.emit(Event::PointerLeave { surface, serial }); } },
             _ => {}
         }
     }
@@ -279,7 +386,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, buffers: HashMap::new() };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new() };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);

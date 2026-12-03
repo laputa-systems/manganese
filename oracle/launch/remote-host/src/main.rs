@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut frame = Vec::new();
     let mut inject_input = env::var_os("MANGANESE_PEER_INPUT").is_some();
     let mut return_pointer = inject_input;
+    let mut popup_input = inject_input;
     while let Some(message) = read_compositor(&mut input, size)? {
         let serial = match message {
             CompositorMessage::Ready { size: s } => { size = Some(s); frame = vec![0; s.pixel_len()]; continue; }
@@ -59,6 +60,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_host(&mut output, &HostMessage::Pointer { source: 1, x: 0, y: 0 })?;
             output.flush()?;
             return_pointer = false;
+        }
+        if popup_input && frame.starts_with(&[20, 21, 22, 255]) {
+            for message in [
+                HostMessage::Pointer { source: 1, x: 0, y: 0 },
+                HostMessage::Button { source: 1, button: Button::Right, pressed: true },
+                HostMessage::Button { source: 1, button: Button::Right, pressed: false },
+            ] { write_host(&mut output, &message)?; }
+            output.flush()?;
+            popup_input = false;
         }
         let s = size.ok_or("frame before ready")?;
         let mut rgba = frame.clone();

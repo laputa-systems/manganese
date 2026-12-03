@@ -4,7 +4,8 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use ozone_wayland::{Axis, Event, Window};
+use ozone_wayland::{Axis, Event, PopupPosition, Surface, Window};
+use wayland_protocols::xdg::shell::client::xdg_positioner;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let runtime = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").ok_or("missing runtime directory")?);
@@ -110,7 +111,52 @@ fn main() -> Result<(), Box<dyn Error>> {
     loop {
         if let Event::Released { id: 8 } = window.next_event()? { break; }
     }
+    window.create_popup(popup_position())?;
+    loop {
+        if let Event::PopupConfigure { x, y, width, height } = window.next_event()? {
+            if (x, y, width, height) != (0, 0, 1, 1) { return Err("unexpected popup placement".into()); }
+            break;
+        }
+    }
+    let mut popup = OpenOptions::new().read(true).write(true).create_new(true).open(runtime.join("popup"))?;
+    popup.write_all(&[20, 21, 22, 255])?;
+    window.submit_popup(9, &popup, 1, 1)?;
+    let mut popup_released = false;
+    let mut popup_frame = false;
+    let mut popup_focused = false;
+    let mut popup_press = false;
+    let mut popup_release = false;
+    while !popup_released || !popup_frame || !popup_focused || !popup_press || !popup_release {
+        match window.next_event()? {
+            Event::Released { id: 9 } => popup_released = true,
+            Event::Frame { .. } => popup_frame = true,
+            Event::PointerEnter { surface: Surface::Popup, .. } => popup_focused = true,
+            Event::PointerButton { button: 0x111, pressed: true } if popup_focused => popup_press = true,
+            Event::PointerButton { button: 0x111, pressed: false } if popup_focused => popup_release = true,
+            Event::PopupDone => return Err("popup dismissed before presentation".into()),
+            _ => {}
+        }
+    }
+    let (mut stream, _) = ack.accept()?;
+    stream.read_exact(&mut byte)?;
+    if byte != [1] { return Err("invalid popup acknowledgment".into()); }
+    window.close_popup()?;
+    let (mut stream, _) = ack.accept()?;
+    stream.read_exact(&mut byte)?;
+    if byte != [1] { return Err("invalid popup close acknowledgment".into()); }
+    loop {
+        if let Event::PointerEnter { surface: Surface::Toplevel, .. } = window.next_event()? { break; }
+    }
+    window.create_popup(popup_position())?;
+    loop {
+        if let Event::PopupConfigure { x: 0, y: 0, width: 1, height: 1 } = window.next_event()? { break; }
+    }
+    window.close_popup()?;
     Ok(())
+}
+
+fn popup_position() -> PopupPosition {
+    PopupPosition { size: (1, 1), anchor_rect: (1, 0, 1, 1), anchor: xdg_positioner::Anchor::TopLeft, gravity: xdg_positioner::Gravity::BottomLeft, constraints: xdg_positioner::ConstraintAdjustment::empty() }
 }
 
 fn check_keymap(mut file: std::fs::File, size: u32) -> Result<(), Box<dyn Error>> {
