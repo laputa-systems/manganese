@@ -149,29 +149,38 @@ fn replay(data: &[u8]) -> io::Result<(Vec<ReplayedTab>, i32)> {
 /// # Errors
 /// Returns an error when the directory or selected log cannot be read or decoded.
 pub fn read(profile: &Path) -> io::Result<Vec<RestoredTab>> {
-    decode(&read_log(profile)?.1)
+    let (_, bytes) = read_log(profile)?.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no Chromium session log"))?;
+    decode(&bytes)
 }
 
-fn read_log(profile: &Path) -> io::Result<(PathBuf, Vec<u8>)> {
+fn read_log(profile: &Path) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
     let directory = profile.join("Default/Sessions");
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => match std::fs::symlink_metadata(&directory) {
+            Ok(_) => return Err(error),
+            Err(missing) if missing.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(other) => return Err(other),
+        },
+        Err(error) => return Err(error),
+    };
     let mut newest = None;
-    for entry in std::fs::read_dir(directory)? {
+    for entry in entries {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
         let Some(suffix) = name.strip_prefix("Session_") else { continue };
         let Ok(timestamp) = suffix.parse::<u64>() else { continue };
         if newest.as_ref().is_none_or(|(previous, _)| timestamp > *previous) { newest = Some((timestamp, path)); }
     }
-    let (_, path) = newest.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no Chromium session log"))?;
+    let Some((_, path)) = newest else { return Ok(None) };
     let bytes = std::fs::read(&path)?;
-    Ok((path, bytes))
+    Ok(Some((path, bytes)))
 }
 
 fn snapshot(profile: &Path) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
-    match read_log(profile) {
-        Ok((path, bytes)) => { decode(&bytes)?; Ok(Some((path, bytes))) }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    match read_log(profile)? {
+        Some((path, bytes)) => { decode(&bytes)?; Ok(Some((path, bytes))) }
+        None => Ok(None),
     }
 }
 
@@ -251,6 +260,43 @@ mod tests {
         [(body.len() as u32).to_le_bytes().as_slice(), &body].concat()
     }
     #[test]
+    fn dangling_latest_session_is_an_error_and_never_replaced() {
+        use std::os::unix::fs::symlink;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-dangling-{}", std::process::id()));
+        let directory = root.join("Default/Sessions");
+        std::fs::create_dir_all(&directory).unwrap();
+        let prior = directory.join("Session_1");
+        let bytes = encode(&[]).unwrap();
+        std::fs::write(&prior, &bytes).unwrap();
+        let dangling = directory.join("Session_2");
+        symlink("missing", &dangling).unwrap();
+        assert_eq!(SessionLease::open(&root).err().expect("the newest session is unavailable").kind(), ErrorKind::NotFound);
+        assert_eq!(write(&root, &[]).unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&prior).unwrap(), bytes);
+        assert_eq!(std::fs::read_link(&dangling).unwrap(), Path::new("missing"));
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        assert!(!root.join("Default/.manganese-session-lock").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_session_directory_and_empty_directory_are_distinct_from_a_dangling_directory() {
+        use std::os::unix::fs::symlink;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-directory-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Default")).unwrap();
+        assert!(snapshot(&root).unwrap().is_none());
+        let directory = root.join("Default/Sessions");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(snapshot(&root).unwrap().is_none());
+        std::fs::remove_dir(&directory).unwrap();
+        symlink("missing", &directory).unwrap();
+        assert_eq!(snapshot(&root).unwrap_err().kind(), ErrorKind::NotFound);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_temporary_creation_preserves_the_existing_file() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
             .join(format!("session-log-collision-{}", std::process::id()));
@@ -294,7 +340,7 @@ mod tests {
         let lease = SessionLease::open(&root).unwrap();
         assert_eq!(SessionLease::open(&root).err().unwrap().kind(), ErrorKind::WouldBlock);
         let other = RestoredTab { url: "http://newer.test/".into(), namespace: "22222222_2222_4222_8222_222222222222".into() };
-        let (path, original) = read_log(&root).unwrap();
+        let (path, original) = read_log(&root).unwrap().unwrap();
         std::fs::write(&path, encode(&[other.clone()]).unwrap()).unwrap();
         assert_eq!(lease.save(&[tab.clone()]).unwrap_err().kind(), ErrorKind::AlreadyExists);
         assert_eq!(read(&root).unwrap(), vec![other.clone()]);
