@@ -89,7 +89,15 @@ def main() -> None:
         try:
             client = Cdp.connect_when_ready(deadline_seconds=25)
             try:
-                target = next(t for t in client.send('Target.getTargets')['targetInfos'] if t['url'] == base + 'first')
+                deadline = time.monotonic() + 20
+                while True:
+                    targets = client.send('Target.getTargets')['targetInfos']
+                    target = next((t for t in targets if t['url'] == base + 'first'), None)
+                    if target is not None:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f'restored target did not appear: {targets}')
+                    time.sleep(.05)
                 session = client.send('Target.attachToTarget', {'targetId': target['targetId'], 'flatten': True})['sessionId']
                 deadline = time.monotonic() + 20
                 while True:
