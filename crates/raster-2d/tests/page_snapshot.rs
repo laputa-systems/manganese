@@ -127,3 +127,40 @@ fn cc_serialized_stream_rejects_corruption_and_unsupported_paints() {
     fractional[0xf0 + 56..0xf0 + 60].copy_from_slice(&0.5_f32.to_le_bytes());
     assert!(matches!(replay_serialized(16, 16, &fractional), Err(ReplayError::Unsupported { offset: 0xf0, op: 18 })));
 }
+
+#[test]
+fn renderer_display_items_correspond_to_the_replayed_page_operations() {
+    let trace: Value = serde_json::from_str(include_str!("../../../oracle/harness/raster-2d/fixtures/renderer-display-items.json")).unwrap();
+    assert_eq!(trace["layer_rect"], serde_json::json!([0, 0, 16, 16]));
+    let mut commands = Vec::new();
+    let items = trace["items"].as_array().unwrap();
+    let names: Vec<_> = items.iter().map(|item| item["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["DrawRecordOp", "DrawRecordOp", "SaveOp", "ClipRectOp", "DrawRecordOp", "DrawRecordOp", "RestoreOp", "NoopOp"]);
+    for item in items {
+        match item["name"].as_str().unwrap() {
+            "DrawRecordOp" => {
+                let nested = item["commands"].as_array().unwrap();
+                assert_eq!(nested.len(), 1);
+                assert_eq!(nested[0]["method"], "drawRect");
+                commands.push(nested[0].clone());
+            }
+            "SaveOp" => commands.push(serde_json::json!({"method":"save"})),
+            "RestoreOp" => commands.push(serde_json::json!({"method":"restore"})),
+            "ClipRectOp" => {
+                let nested = item["commands"].as_array().unwrap();
+                assert_eq!(nested.len(), 3);
+                assert_eq!((nested[0]["method"].as_str(), nested[1]["method"].as_str(), nested[2]["method"].as_str()),
+                    (Some("save"), Some("clipRect"), Some("restore")));
+                commands.push(nested[1].clone());
+            }
+            "NoopOp" => {}
+            name => panic!("unexpected renderer operation {name}"),
+        }
+    }
+    let image = include_bytes!("../../../oracle/harness/raster-2d/fixtures/clip.png");
+    let trace_json = serde_json::json!({"width":16,"height":16,"commands":commands}).to_string();
+    let (renderer_ops, expected) = snapshot(&trace_json, image, true);
+    let (picture_ops, _) = snapshot(include_str!("../../../oracle/harness/raster-2d/fixtures/clip.json"), image, true);
+    assert_eq!(renderer_ops, picture_ops);
+    assert_eq!(replay(16, 16, &renderer_ops).unwrap().pixels(), expected);
+}
