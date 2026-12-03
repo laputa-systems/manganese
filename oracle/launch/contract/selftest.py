@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,23 @@ def evidence():
 
 
 class NegativeControls(unittest.TestCase):
+    def test_replacing_a_running_peer(self):
+        scratch = contract.launch.ROOT / '.work/tmp'
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            peer = Path(directory) / 'cat'
+            contract.launch.install_executable(Path('/bin/cat'), peer)
+            with subprocess.Popen([peer], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as running:
+                try:
+                    replacement = Path(directory) / 'replacement'
+                    replacement.write_text('#!/bin/sh\necho replacement\n')
+                    contract.launch.install_executable(replacement, peer)
+                    self.assertEqual(subprocess.check_output([peer]), b'replacement\n')
+                    self.assertEqual(running.communicate(b'original', timeout=5)[0], b'original')
+                finally:
+                    if running.poll() is None:
+                        running.kill()
+
     def test_client_workloads(self):
         good = {name:{workload:{'status':'ok', 'evidence':{'observed':True}} for workload in checks.WORKLOADS} for name in checks.CLIENTS}
         self.assertTrue(checks.client_workloads(good))

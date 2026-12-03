@@ -141,6 +141,14 @@ def ensure_abi_image() -> None:
              "-f", str(directory / "Dockerfile"), str(directory)])
 
 
+def install_executable(source: Path, destination: Path) -> None:
+    with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        shutil.copyfile(source, staged)
+        staged.chmod(0o755)
+        staged.replace(destination)
+
+
 def ensure_compositor() -> Path:
     binary = COMPOSITOR / "tinyland"
     host = COMPOSITOR / "remote-host"
@@ -160,12 +168,10 @@ def ensure_compositor() -> Path:
     cargo = str(Path.home() / ".cargo/bin/cargo")
     checked([cargo, "+nightly-2026-11-09", "build", "--locked", "--target", "x86_64-unknown-linux-musl", "-p", "tinyland"],
             cwd=TINYLAND_SOURCE, env=environment)
-    shutil.copyfile(ROOT / ".work/tmp/tinyland-target/x86_64-unknown-linux-musl/debug/tinyland", binary)
-    binary.chmod(0o755)
+    install_executable(ROOT / ".work/tmp/tinyland-target/x86_64-unknown-linux-musl/debug/tinyland", binary)
     checked([cargo, "+nightly-2026-11-09", "build", "--locked", "--target", "x86_64-unknown-linux-musl", "--manifest-path",
              str(LAUNCH / "remote-host/Cargo.toml")], env=environment)
-    shutil.copyfile(ROOT / ".work/tmp/tinyland-target/x86_64-unknown-linux-musl/debug/manganese-remote-host", host)
-    host.chmod(0o755)
+    install_executable(ROOT / ".work/tmp/tinyland-target/x86_64-unknown-linux-musl/debug/manganese-remote-host", host)
     return host
 
 
