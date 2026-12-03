@@ -101,30 +101,78 @@ pub(in crate::network_role) fn reply(route: u64, sequence: u64, request: &[u8], 
     Ok(reply)
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(in crate::network_role) enum SameSiteContext { CrossSite, LaxMethodUnsafe, Lax, Strict }
+/// Extracts the ordered Cookie header value from a validated manager response.
+pub(crate) fn response_header(bytes: &[u8], request_id: u64) -> io::Result<String> {
+    if bytes.len() < 80 || !message(bytes, GET_COOKIE_LIST, 2, bytes.len()) || wide(bytes, 24) != request_id || wide(bytes, 56) != 24 {
+        return Err(protocol("invalid GetCookieList response"));
+    }
+    let mut objects = super::Objects { bytes, next: 80 };
+    let mut header = String::new();
+    for (pointer, included) in [(64, true), (72, false)] {
+        let (entries, count) = objects.array(pointer, 8)?;
+        for index in 0..count {
+            let entry = objects.structure(entries + index * 8, 24)?;
+            let cookie = objects.structure(entry + 8, 104)?;
+            let name = text(bytes, &mut objects, cookie + 8)?;
+            let value = text(bytes, &mut objects, cookie + 16)?;
+            let _domain = text(bytes, &mut objects, cookie + 24)?;
+            let _path = text(bytes, &mut objects, cookie + 32)?;
+            for offset in [40, 48, 56, 64] { objects.structure(cookie + offset, 16)?; }
+            if bytes[cookie + 72] & !3 != 0 || !(-1..=2).contains(&(word(bytes, cookie + 76) as i32))
+                || word(bytes, cookie + 80) > 2 || word(bytes, cookie + 84) > 2 || word(bytes, cookie + 100) > 2 {
+                return Err(protocol("invalid canonical cookie response"));
+            }
+            if wide(bytes, cookie + 88) != 0 {
+                let key = objects.structure(cookie + 88, 32)?;
+                if wide(bytes, key + 16) != 0 || word(bytes, key + 24) > 1 { return Err(protocol("unsupported cookie response partition")); }
+                let site = objects.structure(key + 8, 16)?;
+                let origin = objects.structure(site + 8, 40)?;
+                text(bytes, &mut objects, origin + 8)?;
+                text(bytes, &mut objects, origin + 16)?;
+            }
+            let access = objects.structure(entry + 16, 32)?;
+            if word(bytes, access + 8) > 4 || !(-1..=1).contains(&(word(bytes, access + 12) as i32))
+                || !(-1..=1).contains(&(word(bytes, access + 16) as i32)) || bytes[access + 20] > 1 {
+                return Err(protocol("invalid cookie access response"));
+            }
+            let status = objects.structure(access + 24, 32)?;
+            if word(bytes, status + 24) > 6 { return Err(protocol("invalid cookie exemption reason")); }
+            let exclusion = objects.structure(status + 8, 16)?;
+            objects.structure(status + 16, 16)?;
+            if included {
+                if wide(bytes, exclusion + 8) != 0 || name.contains(['\r', '\n', ';', '=']) || value.contains(['\r', '\n', ';']) {
+                    return Err(protocol("invalid included cookie response"));
+                }
+                if !header.is_empty() { header.push_str("; "); }
+                if !name.is_empty() { header.push_str(&name); header.push('='); }
+                header.push_str(&value);
+            }
+        }
+    }
+    if objects.next != bytes.len() { return Err(protocol("trailing cookie response data")); }
+    Ok(header)
+}
 
-#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum SameSiteContext { CrossSite, LaxMethodUnsafe, Lax, Strict }
+
 impl SameSiteContext {
     const fn value(self) -> i32 {
         match self { Self::CrossSite => 0, Self::LaxMethodUnsafe => 1, Self::Lax => 2, Self::Strict => 3 }
     }
 }
 
-#[cfg(test)]
-pub(in crate::network_role) struct CookieListOptions {
-    pub(in crate::network_role) exclude_http_only: bool,
-    pub(in crate::network_role) update_access_time: bool,
-    pub(in crate::network_role) return_excluded: bool,
-    pub(in crate::network_role) context: SameSiteContext,
-    pub(in crate::network_role) schemeful_context: SameSiteContext,
+pub(crate) struct CookieListOptions {
+    pub(crate) exclude_http_only: bool,
+    pub(crate) update_access_time: bool,
+    pub(crate) return_excluded: bool,
+    pub(crate) context: SameSiteContext,
+    pub(crate) schemeful_context: SameSiteContext,
 }
 
 /// Encodes a single request with no partition key or one explicit partition key.
 /// This supports no nonce or all-partitions collection.
-#[cfg(test)]
-pub(in crate::network_role) fn request(url: &str, options: &CookieListOptions, partition: Option<&PartitionKey>, request_id: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn request(url: &str, options: &CookieListOptions, partition: Option<&PartitionKey>, request_id: u64) -> io::Result<Vec<u8>> {
     if url.len() > MAX_URL_CHARS || url::Url::parse(url).is_err() { return Err(protocol("invalid CookieManager URL")); }
     let mut bytes = notification(GET_COOKIE_LIST, 88);
     bytes[16..20].copy_from_slice(&1u32.to_le_bytes());
@@ -206,6 +254,11 @@ mod tests {
             context: SameSiteContext::Lax, schemeful_context: SameSiteContext::CrossSite };
         let request = request("https://example.test/path", &options, None, 17).unwrap();
         let mut actual = reply(1, 0, &request, &(vec![(cookie, access)], Vec::new())).unwrap().payload;
+        assert_eq!(response_header(&reference, 17).unwrap(), "sample=value");
+        assert!(response_header(&reference, 18).is_err());
+        let mut malformed = reference.clone();
+        malformed[64..72].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(response_header(&malformed, 17).is_err());
         actual[20..24].fill(0);
         reference[20..24].fill(0);
         actual[48..56].fill(0);

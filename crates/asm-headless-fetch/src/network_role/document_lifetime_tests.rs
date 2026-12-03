@@ -1036,6 +1036,9 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
                 Ok(HeadAction::Read)
             }).await.unwrap();
             assert_eq!(response.response.status, status);
+            let header = documents.navigation_cookie_header("http://forms.test/next").await.unwrap();
+            assert!(header.contains("hop=one"));
+            assert_eq!(header.contains("final=two"), status == 200);
         }
         let target = "http://forms.test/fallback";
         let mut info = crate::navigation_request_info(target);
@@ -1065,6 +1068,9 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
             body: Vec::new(), credentials, cookies: Some(ResourceCookieAccess { jar: &jar, context: context.clone() }) };
         let response = transport.fetch(request(CredentialsMode::Include), policy(), None, None).await.unwrap();
         assert!(matches!(response.response, ResourceResponse::Readable(_)));
+        let header = documents.navigation_cookie_header("http://forms.test/after").await.unwrap();
+        assert!(header.contains("resource=four"));
+        assert!(!header.contains("shadow=browser"));
         assert_eq!(jar.borrow_mut().resource_header(target, &context), "shadow=browser", "network owner must not mutate the browser jar");
         {
             let wire = relay.observations().request_bytes.lock().unwrap();

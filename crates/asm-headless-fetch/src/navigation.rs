@@ -73,6 +73,15 @@ impl TransportConfig {
 }
 
 impl PageNetwork {
+    fn network_owns_cookies(&self) -> bool {
+        matches!(&self.transport, Transport::Process(process) if process.uses_cookie_owner())
+    }
+
+    fn local_navigation_cookie_header(&self, url: &str) -> Vec<u8> {
+        if self.network_owns_cookies() { Vec::new() }
+        else { self.cookies.borrow_mut().navigation_header(url).into_bytes() }
+    }
+
     async fn resume_download(&self, guid: &str) -> Result<(), crate::DownloadResumeError> {
         let prepared = self.downloads.prepare_resume(guid).await?;
         let crate::download::PreparedResume::Fetch { url, request, download } = prepared else { return Ok(()); };
@@ -91,7 +100,7 @@ impl PageNetwork {
         let log = NetLog::disabled();
         for attempt in 0..MAX_DOCUMENT_REQUESTS {
             let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
-                download: Some(request), cookie_line: self.cookies.borrow_mut().navigation_header(&url).into_bytes(),
+                download: Some(request), cookie_line: self.local_navigation_cookie_header(&url),
                 referrer: None, authorization: None, extra_headers: Vec::new() };
             let mut cdp = Cdp::disabled();
             cdp.receive_downloads(Rc::clone(download));
@@ -136,7 +145,7 @@ impl PageNetwork {
         self.save_cookies(url, original.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
             .map(|(_, value)| value.as_slice()));
         let retry = crate::DocumentHeaders { download: None, cache: None, cache_load, referrer, authorization: Some(authorization),
-            cookie_line: self.cookies.borrow_mut().navigation_header(url).into_bytes(), extra_headers };
+            cookie_line: self.local_navigation_cookie_header(url), extra_headers };
         self.transport_request(url, retry, log, cdp).await
     }
 
@@ -159,6 +168,9 @@ impl PageNetwork {
     async fn process_request(&self, url: &str, mut headers: crate::DocumentHeaders, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         let Transport::Process(process) = &self.transport else { unreachable!("process requests use the process transport"); };
         if !crate::canonical_http_target(url) && !crate::https::canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
+        if process.uses_cookie_owner() {
+            headers.cookie_line = process.navigation_cookie_header(url).await.map_err(|error| FetchError::NetworkRole(error.into()))?.into_bytes();
+        }
         let transfer = if headers.download.is_some() { DocumentTransfer::DownloadRecovery } else { DocumentTransfer::Navigation };
         let (agent, language) = crate::network_role::NetworkContextHeaders::values(process.headers.as_ref());
         let mut expected = crate::navigation_info_with_defaults(url, agent.as_bytes(), language.as_bytes());
@@ -234,6 +246,7 @@ impl PageNetwork {
     }
 
     fn save_cookies<'a>(&self, url: &str, values: impl Iterator<Item = &'a [u8]>) {
+        if self.network_owns_cookies() { return; }
         let mut jar = self.cookies.borrow_mut();
         for value in values {
             if let Ok(line) = std::str::from_utf8(value) { jar.set_from_navigation(url, line); }
@@ -1122,7 +1135,7 @@ async fn navigate(
             *source = fetch::referrer::compute(*policy, source, &url);
         }
         let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&network.cache)), cache_load,
-            cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(), extra_headers: extra_headers.clone(),
+            cookie_line: network.local_navigation_cookie_header(&url), extra_headers: extra_headers.clone(),
             referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())), authorization: None };
         let (mut cdp, head_rx) = watch_navigation(&network.publisher, &frame_id, &loader_id);
         cdp.capture_document(capture.clone());
@@ -1247,7 +1260,7 @@ async fn navigate(
             let Some(recovery) = download.recovery(reason) else { break; };
             if attempt == MAX_DOWNLOAD_RETRIES { break; }
             let headers = crate::DocumentHeaders { cache: None, cache_load: http1::request::CacheLoad::Normal,
-                download: Some(recovery), cookie_line: network.cookies.borrow_mut().navigation_header(&url).into_bytes(),
+                download: Some(recovery), cookie_line: network.local_navigation_cookie_header(&url),
                 referrer: referrer.as_ref().and_then(|(source, _)| (!source.is_empty()).then(|| source.clone())), authorization: None, extra_headers: Vec::new() };
             let mut cdp = Cdp::disabled();
             cdp.receive_downloads(Rc::clone(&download));
@@ -1322,4 +1335,61 @@ fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, ur
         error_text: aborted.then(|| crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: head.is_download,
     });
     true
+}
+
+#[cfg(test)]
+mod cookie_cache_tests {
+    use super::*;
+    use crate::network_role::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
+    use crate::test_support::{RelayMode, spawn_relay};
+    use profile_cookies::{SessionCookies, StoreConfig};
+
+    #[test]
+    fn staged_owner_drives_cookie_vary_miss_then_hit() {
+        let root = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("cookie-vary-owner-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cleanup = BrowserStoreCleanup::default();
+        let mut starting = BrowserStore::start(root.join("Cookies"), StoreConfig::new(SessionCookies::Restore, None), &mut cleanup).unwrap();
+        let store = smol::block_on(starting.ready()).unwrap();
+        drop(starting);
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nSet-Cookie: variant=b; Path=/; Max-Age=3600\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\nConnection: close\r\n\r\none".to_vec() },
+            RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nVary: Cookie\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo".to_vec() },
+        ]));
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--ignored", "--exact", "network_role::document_lifetime_tests::native_child", "--nocapture"])
+            .env("MANGANESE_RESOURCE_TEST_RELAY", relay.address().to_string());
+        let role = NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap();
+        let endpoint = Endpoint::start("127.0.0.1:0".parse().unwrap(), launch::config(), launch::random_registry()).unwrap();
+        let executor = Rc::new(smol::LocalExecutor::new());
+        smol::block_on(executor.run(smol::future::or(async {
+            let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
+            let publisher = endpoint.event_publisher();
+            let (lifetime, _closed) = smol::channel::bounded(1);
+            let downloads = crate::download::DownloadContext::new(root.clone(), publisher.clone(), None, None, lifetime);
+            let cache = Rc::new(crate::document_cache::DocumentCache::new(None));
+            let network = PageNetwork { executor: std::rc::Weak::new(), transport: Transport::Process(documents), publisher,
+                cookies: RefCell::new(cookies::CookieJar::in_memory()), credentials: Rc::default(), cache: Rc::clone(&cache),
+                filters: None, cookie_settings: net_policy::CookieSettings::new(), preflights: BrowserPreflights::new(),
+                transport_security: TransportSecurity::default(), https_upgrades: HttpAllowance::default(), downloads };
+            let target = "http://forms.test/vary";
+            for expected in [b"one".as_slice(), b"two", b"two"] {
+                let headers = crate::DocumentHeaders { download: None, cache: Some(Rc::clone(&cache)), cache_load: http1::request::CacheLoad::Normal,
+                    cookie_line: network.local_navigation_cookie_header(target), extra_headers: Vec::new(), referrer: None, authorization: None };
+                let (cdp, _heads) = watch_navigation(&network.publisher, "frame", "loader");
+                let response = network.request(target, headers, &NetLog::disabled(), &cdp).await.unwrap();
+                assert_eq!(response.body, expected);
+            }
+            assert!(network.cookies.borrow_mut().navigation_header(target).is_empty());
+            let Transport::Process(documents) = &network.transport else { unreachable!() };
+            assert_eq!(documents.navigation_cookie_header(target).await.unwrap(), "variant=b");
+            documents.close();
+            worker.await.unwrap();
+        }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie Vary test timed out"); })));
+        drop(executor);
+        smol::block_on(cleanup.finish()).unwrap();
+        relay.stop_and_join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

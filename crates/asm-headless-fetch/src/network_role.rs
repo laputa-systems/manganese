@@ -5,7 +5,7 @@ mod document_pipe;
 pub(crate) mod cookie_persistence;
 mod histogram;
 mod mojo;
-mod native_service;
+pub(crate) mod native_service;
 mod upload;
 mod trust_bootstrap;
 pub use native_service::context::NetworkContextHeaders;
@@ -211,7 +211,10 @@ impl From<RequestCacheLoad> for CacheLoad {
 
 impl RequestFields {
     pub(crate) fn cookie_line(&self) -> &[u8] { &self.cookie_line }
-    pub(crate) fn use_cookie_owner(&mut self) { self.cookie_owner = true; }
+    pub(crate) fn use_cookie_owner(&mut self) {
+        self.cookie_owner = true;
+        self.cookie_line.clear();
+    }
 
     pub(crate) fn factory_payload(&self, url: &str, context: &NetworkContextHeaders, transfer: DocumentTransfer) -> Option<Vec<u8>> {
         if self.method != b"GET" || !matches!(&self.upload, RequestBody::None) { return None; }
