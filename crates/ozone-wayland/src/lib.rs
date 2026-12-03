@@ -51,7 +51,9 @@ pub enum Event {
 
 struct Handler;
 struct BufferId(u64);
-struct FrameHandler { surface: Surface, id: u64 }
+struct FrameHandler { id: u64, generation: u64 }
+
+struct PendingFrame { surface: Surface, generation: u64 }
 struct PopupHandler;
 
 struct Popup {
@@ -73,10 +75,25 @@ struct State {
     popup_geometry: (i32, i32, i32, i32),
     popup_configured: bool,
     buffers: HashMap<u64, wl_buffer::WlBuffer>,
-    pending_frames: HashMap<u64, Surface>,
+    pending_frames: HashMap<u64, PendingFrame>,
+    next_frame_generation: u64,
 }
 
 impl State {
+    fn next_frame(&mut self) -> Result<u64, io::Error> {
+        let generation = self.next_frame_generation.checked_add(1).ok_or_else(|| io::Error::other("frame generation exhausted"))?;
+        self.next_frame_generation = generation;
+        Ok(generation)
+    }
+
+    fn finish_frame(&mut self, id: u64, generation: u64) -> Option<Surface> {
+        if self.pending_frames.get(&id).is_some_and(|frame| frame.generation == generation) {
+            self.pending_frames.remove(&id).map(|frame| frame.surface)
+        } else {
+            None
+        }
+    }
+
     fn buffer_busy(&self, id: u64) -> bool {
         self.buffers.contains_key(&id) || self.pending_frames.contains_key(&id)
     }
@@ -136,7 +153,7 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new() }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, _data_device_manager: data_device_manager })
     }
 
     pub fn globals(&self) -> &[Global] { &self.globals }
@@ -197,7 +214,7 @@ impl Window {
             self.state.popup_configured = false;
             self.queue.roundtrip(&mut self.state)?;
             self.state.popup_surface = None;
-            let cancelled: Vec<_> = self.state.pending_frames.iter().filter_map(|(&id, &surface)| (surface == Surface::Popup).then_some(id)).collect();
+            let cancelled: Vec<_> = self.state.pending_frames.iter().filter_map(|(&id, frame)| (frame.surface == Surface::Popup).then_some(id)).collect();
             for id in cancelled {
                 self.state.pending_frames.remove(&id);
                 self.state.emit(Event::FrameCancelled { surface: Surface::Popup, id });
@@ -208,14 +225,15 @@ impl Window {
 
     /// The caller must keep the backing file unchanged and untruncated until `Released`.
     pub fn submit_popup(&mut self, id: u64, file: &File, width: i32, height: i32) -> Result<(), Box<dyn Error>> {
+        let generation = self.state.next_frame()?;
         let popup = self.popup.as_ref().filter(|_| self.state.popup_configured)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "popup not configured"))?;
         let buffer = self.create_buffer(id, file, width, height)?;
         let qh = self.queue.handle();
         popup.surface.attach(Some(&buffer), 0, 0);
         popup.surface.damage(0, 0, width, height);
-        popup.surface.frame(&qh, FrameHandler { surface: Surface::Popup, id });
-        self.state.pending_frames.insert(id, Surface::Popup);
+        popup.surface.frame(&qh, FrameHandler { id, generation });
+        self.state.pending_frames.insert(id, PendingFrame { surface: Surface::Popup, generation });
         popup.surface.commit();
         self.state.buffers.insert(id, buffer);
         Ok(())
@@ -247,12 +265,13 @@ impl Window {
         if !self.state.configured {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "surface unconfigured").into());
         }
+        let generation = self.state.next_frame()?;
         let buffer = self.create_buffer(id, file, width, height)?;
         let qh = self.queue.handle();
         self.surface.attach(Some(&buffer), 0, 0);
         self.surface.damage(0, 0, width, height);
-        self.surface.frame(&qh, FrameHandler { surface: Surface::Toplevel, id });
-        self.state.pending_frames.insert(id, Surface::Toplevel);
+        self.surface.frame(&qh, FrameHandler { id, generation });
+        self.state.pending_frames.insert(id, PendingFrame { surface: Surface::Toplevel, generation });
         self.surface.commit();
         self.state.buffers.insert(id, buffer);
         Ok(())
@@ -383,8 +402,9 @@ impl Dispatch<xdg_surface::XdgSurface, State> for Handler {
 impl Dispatch<wl_callback::WlCallback, State> for FrameHandler {
     fn event(&self, state: &mut State, _: &wl_callback::WlCallback, event: wl_callback::Event, _: &Connection, _: &QueueHandle<State>) {
         if let wl_callback::Event::Done { callback_data } = event {
-            state.pending_frames.remove(&self.id);
-            state.emit(Event::Frame { surface: self.surface, id: self.id, time: callback_data });
+            if let Some(surface) = state.finish_frame(self.id, self.generation) {
+                state.emit(Event::Frame { surface, id: self.id, time: callback_data });
+            }
         }
     }
 }
@@ -403,16 +423,28 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new() };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
     }
 
     #[test]
+    fn cancelled_popup_callback_cannot_retire_reused_identifier() {
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 };
+        state.pending_frames.insert(7, PendingFrame { surface: Surface::Popup, generation: 1 });
+        state.pending_frames.remove(&7);
+        state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 2 });
+        assert_eq!(state.finish_frame(7, 1), None);
+        assert!(state.buffer_busy(7));
+        assert_eq!(state.finish_frame(7, 2), Some(Surface::Toplevel));
+        assert!(!state.buffer_busy(7));
+    }
+
+    #[test]
     fn released_buffer_remains_busy_until_frame_completion() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new() };
-        state.pending_frames.insert(7, Surface::Toplevel);
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0 };
+        state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 1 });
         assert!(state.buffer_busy(7));
         state.pending_frames.remove(&7);
         assert!(!state.buffer_busy(7));

@@ -168,6 +168,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => {}
         }
     }
+    window.submit(10, &file, 1, 1)?;
+    let mut finished = false;
+    let mut released = false;
+    while !finished || !released {
+        match window.next_event()? {
+            Event::Frame { surface: Surface::Toplevel, id: 10, .. } => finished = true,
+            Event::Released { id: 10 } => released = true,
+            _ => {}
+        }
+    }
     let socket = runtime.join(env::var_os("WAYLAND_DISPLAY").ok_or("missing display")?);
     let mut second = Window::connect(UnixStream::connect(socket)?)?;
     loop {
@@ -178,12 +188,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     second.submit(11, &second_file, 1, 1)?;
     let mut shown = false;
     let mut released = false;
-    let mut focused = false;
-    while !shown || !released || !focused {
+    let mut focused = None;
+    while !shown || !released || focused.is_none() {
         match second.next_event()? {
             Event::Frame { surface: Surface::Toplevel, id: 11, .. } => shown = true,
             Event::Released { id: 11 } => released = true,
-            Event::KeyboardEnter { surface: Surface::Toplevel, .. } => focused = true,
+            Event::KeyboardEnter { surface: Surface::Toplevel, serial } => focused = Some(serial),
             _ => {}
         }
     }
@@ -191,7 +201,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     stream.read_exact(&mut byte)?;
     if byte != [1] { return Err("invalid second toplevel acknowledgment".into()); }
     loop {
-        if let Event::KeyboardLeave { surface: Surface::Toplevel, .. } = window.next_event()? { break; }
+        if let Event::KeyboardLeave { surface: Surface::Toplevel, serial } = window.next_event()? {
+            if Some(serial) == focused { break; }
+        }
     }
     drop(second);
     let (mut stream, _) = ack.accept()?;
