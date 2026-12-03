@@ -5,9 +5,11 @@ set -eu
 output=$1
 case "$output" in /*) ;; *) printf 'output directory must be absolute\n' >&2; exit 2 ;; esac
 [ -d "$output" ] || { printf 'output directory does not exist\n' >&2; exit 2; }
-[ ! -e "$output/clip.ccpaint" ] && [ ! -e "$output/clip.rgba" ] || {
+for file in clip.ccpaint clip.rgba transparent.ccpaint transparent.rgba; do
+  [ ! -e "$output/$file" ] || {
     printf 'output directory already contains raster oracle files\n' >&2; exit 2;
-}
+  }
+done
 here=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 exec docker run --rm --network=none --memory=4g --memory-swap=4g --cpus=1 \
     --tmpfs /tmp:rw,exec,size=4g \

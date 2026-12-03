@@ -113,6 +113,18 @@ fn cc_serialized_page_operations_match_source_and_frozen_pixels() {
 }
 
 #[test]
+fn transparent_destination_matches_premultiplied_source_pixels() {
+    let stream = include_bytes!("../../../oracle/harness/raster-2d/fixtures/transparent.ccpaint");
+    let expected = include_bytes!("../../../oracle/harness/raster-2d/fixtures/transparent.rgba");
+    let image = raster_2d::replay_serialized(16, 16, stream).unwrap();
+    assert_eq!(image.pixels(), expected);
+    let pixel = |x: usize, y: usize| &expected[(y * 16 + x) * 4..][..4];
+    assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
+    assert_eq!(pixel(2, 3), [128, 0, 0, 128]);
+    assert_eq!(pixel(5, 6), [64, 0, 128, 192]);
+}
+
+#[test]
 fn cc_serialized_stream_rejects_corruption_and_unsupported_paints() {
     use raster_2d::{ReplayError, replay_serialized};
     let stream = include_bytes!("../../../oracle/harness/raster-2d/fixtures/clip.ccpaint");
