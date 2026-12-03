@@ -20,6 +20,14 @@ pub enum AxisSource { Wheel, Finger, Continuous, WheelTilt }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface { Toplevel, Popup }
 
+/// Keep the icon file unchanged and untruncated until its buffer is released.
+#[derive(Debug)]
+pub struct DragIcon<'a> {
+    pub buffer_id: u64,
+    pub file: &'a File,
+    pub size: (i32, i32),
+}
+
 #[derive(Debug)]
 pub struct PopupPosition {
     pub size: (i32, i32),
@@ -47,6 +55,14 @@ pub enum Event {
     /// Write the requested bytes and close the destination to finish the transfer.
     SelectionSend { source: u64, mime_type: String, destination: File },
     SelectionCancelled { source: u64 },
+    DragCancelled { source: u64 },
+    DragDropPerformed { source: u64 },
+    DragFinished { source: u64 },
+    DragSend { source: u64, mime_type: String, destination: File },
+    DragEnter { serial: u32, surface: Surface, x: f64, y: f64, offer: u64, mime_types: Vec<String> },
+    DragMotion { time: u32, x: f64, y: f64 },
+    DragLeave,
+    DragDrop,
     Key { serial: u32, key: u32, pressed: bool },
     /// XKB keymap file and byte length; the file offset is unspecified.
     Keymap { file: File, size: u32 },
@@ -73,7 +89,10 @@ struct FrameHandler { id: u64, generation: u64 }
 struct PendingFrame { surface: Surface, generation: u64 }
 struct PopupHandler;
 
-struct Source { proxy: wl_data_source::WlDataSource, mime_types: Vec<String>, token: u64 }
+#[derive(Clone, Copy)]
+enum SourceKind { Selection, Drag }
+
+struct Source { proxy: wl_data_source::WlDataSource, mime_types: Vec<String>, token: u64, kind: SourceKind }
 
 struct Offer { proxy: wl_data_offer::WlDataOffer, mime_types: Vec<String>, token: u64 }
 
@@ -103,6 +122,9 @@ struct State {
     next_offer: u64,
     sources: HashMap<wayland_client::backend::ObjectId, Source>,
     next_source: u64,
+    drag_active: bool,
+    drag_offer: Option<wayland_client::backend::ObjectId>,
+    drop_offer: Option<wayland_client::backend::ObjectId>,
 }
 
 impl State {
@@ -149,6 +171,7 @@ pub struct Window {
     shm: wl_shm::WlShm,
     surface: wl_surface::WlSurface,
     cursor: Option<wl_surface::WlSurface>,
+    drag_icon: Option<wl_surface::WlSurface>,
     popup: Option<Popup>,
     xdg_surface: xdg_surface::XdgSurface,
     toplevel: xdg_toplevel::XdgToplevel,
@@ -181,10 +204,9 @@ impl Window {
         let toplevel = xdg_surface.get_toplevel(&qh, Handler);
         toplevel.set_maximized();
         surface.commit();
-        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 }, globals, compositor, shm, surface: surface.clone(), cursor: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
+        Ok(Self { queue, state: State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: Some(surface.clone()), popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None }, globals, compositor, shm, surface: surface.clone(), cursor: None, drag_icon: None, popup: None, xdg_surface, toplevel, wm_base, _output: output, _seat: seat, data_device, data_device_manager })
     }
 
-    /// Start a transfer into a writable pipe. Tinyland can cancel it when the selection changes.
     /// Set a selection using an input serial from the focused seat.
     pub fn set_selection(&mut self, serial: u32, mime_types: Vec<String>) -> Result<u64, Box<dyn Error>> {
         if self.state.sources.len() >= 32 || mime_types.is_empty() || mime_types.len() > 32 || mime_types.iter().any(|mime| mime.is_empty() || mime.len() > 4096) {
@@ -196,9 +218,71 @@ impl Window {
         for mime in &mime_types { proxy.offer(mime); }
         self.data_device.set_selection(Some(&proxy), serial);
         self.state.next_source = token;
-        self.state.sources.insert(proxy.id().clone(), Source { proxy, mime_types, token });
+        self.state.sources.insert(proxy.id().clone(), Source { proxy, mime_types, token, kind: SourceKind::Selection });
         self.queue.flush()?;
         Ok(token)
+    }
+
+    /// Start a Copy drag using the serial from the active pointer-button grab.
+    pub fn start_drag(&mut self, serial: u32, mime_types: Vec<String>, icon: Option<DragIcon<'_>>) -> Result<u64, Box<dyn Error>> {
+        if self.state.drag_active || self.state.sources.len() >= 32 || mime_types.is_empty() || mime_types.len() > 32 || mime_types.iter().any(|mime| mime.is_empty() || mime.len() > 4096) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid drag source").into());
+        }
+        let token = self.state.next_source.checked_add(1).ok_or_else(|| io::Error::other("source token exhausted"))?;
+        let icon_buffer = match &icon {
+            Some(icon) => Some(self.create_buffer(icon.buffer_id, icon.file, icon.size.0, icon.size.1)?),
+            None => None,
+        };
+        let qh = self.queue.handle();
+        let proxy = self.data_device_manager.create_data_source(&qh, Handler);
+        for mime in &mime_types { proxy.offer(mime); }
+        proxy.set_actions(wl_data_device_manager::DndAction::Copy);
+        let icon_surface = icon.as_ref().map(|_| self.drag_icon.get_or_insert_with(|| self.compositor.create_surface(&qh, NoopIgnore)).clone());
+        self.data_device.start_drag(Some(&proxy), &self.surface, icon_surface.as_ref(), serial);
+        if let (Some(icon), Some(surface), Some(buffer)) = (icon, icon_surface, icon_buffer) {
+            surface.attach(Some(&buffer), 0, 0);
+            surface.damage(0, 0, icon.size.0, icon.size.1);
+            surface.commit();
+            self.state.buffers.insert(icon.buffer_id, buffer);
+        }
+        self.state.next_source = token;
+        self.state.sources.insert(proxy.id().clone(), Source { proxy, mime_types, token, kind: SourceKind::Drag });
+        self.state.drag_active = true;
+        self.queue.flush()?;
+        Ok(token)
+    }
+
+    pub fn accept_drag(&mut self, token: u64, serial: u32, mime_type: &str) -> Result<(), Box<dyn Error>> {
+        let id = self.state.drag_offer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no drag offer"))?;
+        let offer = self.state.offers.get(id).filter(|offer| offer.token == token).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "drag offer no longer current"))?;
+        if !offer.mime_types.iter().any(|value| value == mime_type) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "drag MIME type unavailable").into()); }
+        offer.proxy.accept(serial, Some(mime_type));
+        offer.proxy.set_actions(wl_data_device_manager::DndAction::Copy, wl_data_device_manager::DndAction::Copy);
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    pub fn receive_drag(&mut self, token: u64, mime_type: &str, destination: &File) -> Result<(), Box<dyn Error>> {
+        if !destination.metadata()?.file_type().is_fifo() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "drag destination must be a pipe").into()); }
+        let flags = rustix::fs::fcntl_getfl(destination)?;
+        if !flags.intersects(rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::RDWR) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "drag destination is not writable").into()); }
+        let id = self.state.drop_offer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no dropped offer"))?;
+        let offer = self.state.offers.get(id).filter(|offer| offer.token == token).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "dropped offer missing"))?;
+        if !offer.mime_types.iter().any(|value| value == mime_type) { return Err(io::Error::new(io::ErrorKind::InvalidInput, "drag MIME type unavailable").into()); }
+        offer.proxy.receive(mime_type, destination.as_fd());
+        self.queue.flush()?;
+        Ok(())
+    }
+
+    pub fn finish_drag(&mut self, token: u64) -> Result<(), Box<dyn Error>> {
+        let id = self.state.drop_offer.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no dropped offer"))?;
+        let offer = self.state.offers.get(id).filter(|offer| offer.token == token).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "dropped offer missing"))?;
+        offer.proxy.finish();
+        let id = id.clone();
+        self.state.drop_offer = None;
+        if let Some(offer) = self.state.offers.remove(&id) { offer.proxy.destroy(); }
+        self.queue.flush()?;
+        Ok(())
     }
 
     /// Clear the selection using an input serial from the focused seat.
@@ -208,6 +292,7 @@ impl Window {
         Ok(())
     }
 
+    /// Start a transfer into a writable pipe. Tinyland can cancel it when the selection changes.
     pub fn receive_selection(&mut self, token: u64, mime_type: &str, destination: &File) -> Result<(), Box<dyn Error>> {
         if !destination.metadata()?.file_type().is_fifo() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "selection destination must be a pipe").into()); }
         let flags = rustix::fs::fcntl_getfl(destination)?;
@@ -369,6 +454,7 @@ impl Drop for Window {
         self.xdg_surface.destroy();
         self.surface.destroy();
         if let Some(cursor) = self.cursor.take() { cursor.destroy(); }
+        if let Some(icon) = self.drag_icon.take() { icon.destroy(); }
         self.wm_base.destroy();
         let _ = self.queue.flush();
     }
@@ -415,7 +501,34 @@ impl Dispatch<wl_data_device::WlDataDevice, State> for Handler {
                 };
                 state.emit(Event::Selection { offer, mime_types });
             }
-            wl_data_device::Event::Enter { .. } | wl_data_device::Event::Motion { .. } | wl_data_device::Event::Drop | wl_data_device::Event::Leave => state.invalid_event = true,
+            wl_data_device::Event::Enter { serial, surface, x, y, id } => {
+                if state.drag_offer.is_some() { state.invalid_event = true; return; }
+                let Some(surface) = state.surface(&surface) else { return };
+                let Some(id) = id.map(|offer| offer.id().clone()) else { state.invalid_event = true; return };
+                let Some(offer) = state.offers.get(&id) else { state.invalid_event = true; return };
+                let token = offer.token;
+                let mime_types = offer.mime_types.clone();
+                state.drag_offer = Some(id);
+                state.emit(Event::DragEnter { serial, surface, x, y, offer: token, mime_types });
+            }
+            wl_data_device::Event::Motion { time, x, y } => {
+                if state.drag_offer.is_none() { state.invalid_event = true; }
+                else { state.emit(Event::DragMotion { time, x, y }); }
+            },
+            wl_data_device::Event::Drop => {
+                if state.drop_offer.is_some() { state.invalid_event = true; return; }
+                state.drop_offer = state.drag_offer.clone();
+                if state.drop_offer.is_none() { state.invalid_event = true; }
+                else { state.emit(Event::DragDrop); }
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(id) = state.drag_offer.take() {
+                    if state.drop_offer.as_ref() != Some(&id) {
+                        if let Some(offer) = state.offers.remove(&id) { offer.proxy.destroy(); }
+                    }
+                }
+                state.emit(Event::DragLeave);
+            },
             _ => {}
         }
     }
@@ -431,14 +544,33 @@ impl Dispatch<wl_data_source::WlDataSource, State> for Handler {
                 let valid_fd = destination.metadata().is_ok_and(|metadata| metadata.file_type().is_fifo())
                     && rustix::fs::fcntl_getfl(&destination).is_ok_and(|flags| flags.intersects(rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::RDWR));
                 match state.sources.get(proxy.id()) {
-                    Some(source) if valid_fd && source.mime_types.contains(&mime_type) => state.emit(Event::SelectionSend { source: source.token, mime_type, destination }),
+                    Some(source) if valid_fd && source.mime_types.contains(&mime_type) => match source.kind {
+                        SourceKind::Selection => state.emit(Event::SelectionSend { source: source.token, mime_type, destination }),
+                        SourceKind::Drag => state.emit(Event::DragSend { source: source.token, mime_type, destination }),
+                    },
                     _ => state.invalid_event = true,
                 }
             }
             wl_data_source::Event::Cancelled => {
                 if let Some(source) = state.sources.remove(proxy.id()) {
                     source.proxy.destroy();
-                    state.emit(Event::SelectionCancelled { source: source.token });
+                    match source.kind {
+                        SourceKind::Selection => state.emit(Event::SelectionCancelled { source: source.token }),
+                        SourceKind::Drag => { state.drag_active = false; state.emit(Event::DragCancelled { source: source.token }); },
+                    }
+                } else { state.invalid_event = true; }
+            }
+            wl_data_source::Event::DndDropPerformed => {
+                match state.sources.get(proxy.id()) {
+                    Some(source) if matches!(source.kind, SourceKind::Drag) => state.emit(Event::DragDropPerformed { source: source.token }),
+                    _ => state.invalid_event = true,
+                }
+            }
+            wl_data_source::Event::DndFinished => {
+                if let Some(source) = state.sources.remove(proxy.id()) {
+                    source.proxy.destroy();
+                    state.drag_active = false;
+                    state.emit(Event::DragFinished { source: source.token });
                 } else { state.invalid_event = true; }
             }
             _ => {}
@@ -598,7 +730,7 @@ mod tests {
 
     #[test]
     fn event_flood_fails_at_a_bounded_queue() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
         for _ in 0..257 { state.emit(Event::Close); }
         assert!(state.overflowed);
         assert_eq!(state.events.len(), 256);
@@ -606,7 +738,7 @@ mod tests {
 
     #[test]
     fn cancelled_popup_callback_cannot_retire_reused_identifier() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Popup, generation: 1 });
         state.pending_frames.remove(&7);
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 2 });
@@ -618,7 +750,7 @@ mod tests {
 
     #[test]
     fn released_buffer_remains_busy_until_frame_completion() {
-        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0 };
+        let mut state = State { events: VecDeque::new(), size: (0, 0), configured: false, overflowed: false, invalid_event: false, keyboard: None, pointer: None, toplevel_surface: None, popup_surface: None, popup_geometry: (0, 0, 0, 0), popup_configured: false, buffers: HashMap::new(), pending_frames: HashMap::new(), next_frame_generation: 0, offers: HashMap::new(), selection: None, next_offer: 0, sources: HashMap::new(), next_source: 0, drag_active: false, drag_offer: None, drop_offer: None };
         state.pending_frames.insert(7, PendingFrame { surface: Surface::Toplevel, generation: 1 });
         assert!(state.buffer_busy(7));
         state.pending_frames.remove(&7);
