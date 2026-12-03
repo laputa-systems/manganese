@@ -1775,8 +1775,25 @@ passed, including the ordinary download witness, which checks the published
 files, progress, cancellation, retries and native pipe reads. The request
 and ordinary cancellation traces observed 106 and 107 network ABI entries
 respectively, all within the frozen census. The adapted `network_role`
-suite passed all 32 tests. SCT-bearing HTTPS responses still require the
-native SSLInfo timestamp list and verification statuses.
+suite passed all 32 tests. This revision returned an error on an ordinary
+response from a fixture certificate with embedded timestamps.
+
+At `f58313d`, native SSLInfo carries complete signed certificate timestamp
+entries and verification dispositions. The adapted launcher's SHA-256 was
+`42759bb277fc37574f733fcf3db17671187008348330bac33093dd6fadd98381`.
+The seventh `--bodies` case uses a locally trusted leaf with the timestamp
+list from the public certificate fixture. The previous launcher returned
+`net::ERR_FAILED`. This launcher matched Hydrogen on all seven bodies,
+the five cookie requests and HTTP/2 idle shutdown. All four launcher and
+32 network-role tests passed. The two network ABI witnesses reported 106
+and 107 entries with zero outside the frozen census.
+
+The verifier comparison under `oracle/harness/cert-verify/sct_detail.py`
+compares entry fields and disposition with the pinned Chromium verifier
+and the Mojo representation with its generated serializer. Thirteen cases
+passed, including the pinned default that ignores OCSP-supplied timestamps.
+The final certificate holdout passed all 812 cases. The 1,484 seen cases
+passed before the OCSP correction and contain no OCSP input.
 
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the

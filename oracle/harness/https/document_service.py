@@ -127,6 +127,8 @@ def document(raw, case):
 def response_body_cases():
     import gzip
     import fixture
+    from cases import embedded_sct_list, pem_blocks
+    from pki import octets
 
     cases, policy, trust, moment = fixture.sample()
     template = cases.pop()
@@ -138,11 +140,17 @@ def response_body_cases():
         ('plain', 'text/plain; charset=windows-1252', b'caf\xe9 \x80'),
         ('image', 'image/png', b'\x89PNG\r\n\x1a\n'),
         ('empty', 'text/plain', b''),
+        ('embedded-sct', 'text/plain', b'document with certificate timestamps'),
     ]
     for name, mime, payload in payloads:
         host = f'{name}.body.test'
+        extensions = []
+        if name == 'embedded-sct':
+            public_chain = fixture.ROOT / 'oracle/harness/cert-verify/fixtures/ct-public-chain.pem'
+            timestamps, _, _ = embedded_sct_list(pem_blocks(public_chain)[0])
+            extensions.append(fixture.extension('1.3.6.1.4.1.11129.2.4.2', octets(timestamps)))
         leaf = fixture.issue(host, template['key'], intermediate, names=[('dns', host)],
-                             nb=moment - fixture.DAY, na=moment + fixture.DAY)
+                             nb=moment - fixture.DAY, na=moment + fixture.DAY, extensions=extensions)
         head = f'HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n'.encode()
         if name == 'gzip':
             head += b'Content-Encoding: gzip\r\n'
@@ -226,8 +234,12 @@ def main() -> None:
     if bodies:
         for case in cases:
             name = case['name']
-            want = reference['observed'][name]['body']
-            got = raw['observed'][name]['body']
+            want = reference['observed'][name].get('body')
+            if want is None:
+                raise ValueError(f"{name}: reference returned {reference['observed'][name].get('error')} without a body")
+            got = raw['observed'][name].get('body')
+            if got is None:
+                raise ValueError(f"{name}: candidate returned {raw['observed'][name].get('error')} without a body")
             if got != want:
                 raise ValueError(f'{name}: expected {want}, received {got}')
             print(f'{name}: matching response body and base64 flag')
