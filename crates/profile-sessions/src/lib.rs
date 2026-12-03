@@ -3,7 +3,7 @@ pub use storage::SessionStorage;
 
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A tab recovered from a Chromium session command log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,15 +44,26 @@ fn string(data: &[u8], offset: usize) -> io::Result<String> {
     String::from_utf8(data.get(start..end).ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())
 }
 
+fn string_end(data: &[u8], offset: usize, unit_bytes: usize) -> io::Result<usize> {
+    let length = usize::try_from(int(data, offset)?).map_err(|_| invalid())?.checked_mul(unit_bytes).ok_or_else(invalid)?;
+    let aligned = length.checked_add(3).ok_or_else(invalid)? & !3;
+    let end = offset.checked_add(4).and_then(|start| start.checked_add(aligned)).ok_or_else(invalid)?;
+    if end > data.len() { return Err(invalid()); }
+    Ok(end)
+}
+fn exact(data: &[u8], length: usize) -> io::Result<()> {
+    if data.len() == length { Ok(()) } else { Err(invalid()) }
+}
+
 /// Replays a cleartext Chromium session command log.
 ///
 /// # Errors
 /// Rejects invalid headers, truncated records, and unsupported navigation pruning.
 pub fn decode(data: &[u8]) -> io::Result<Vec<RestoredTab>> {
-    Ok(replay(data)?.0.into_iter().map(|(_, _, _, tab)| tab).collect())
+    Ok(replay(data)?.0.into_iter().map(|(_, _, _, _, _, tab)| tab).collect())
 }
 
-fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, RestoredTab)>, i32)> {
+fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, i32, i32, RestoredTab)>, i32)> {
     if data.get(..8) != Some(b"SNSS\x03\0\0\0") { return Err(invalid()); }
     let mut cursor = 8;
     let mut tabs = BTreeMap::<i32, Tab>::new();
@@ -66,18 +77,23 @@ fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, RestoredTab)>, i32)> {
         let (&id, payload) = record.split_first().ok_or_else(invalid)?;
         cursor = end;
         match id {
-            0 => { let window = int(payload, 0)?; let tab = int(payload, 4)?; max_id = max_id.max(window).max(tab); tabs.entry(tab).or_default().window = Some(window); }
-            2 => { tabs.entry(int(payload, 0)?).or_default().order = int(payload, 4)?; }
+            0 => { exact(payload, 8)?; let window = int(payload, 0)?; let tab = int(payload, 4)?; max_id = max_id.max(window).max(tab); tabs.entry(tab).or_default().window = Some(window); }
+            2 => { exact(payload, 8)?; tabs.entry(int(payload, 0)?).or_default().order = int(payload, 4)?; }
             6 => {
                 let body = pickle(payload)?;
                 let tab = int(body, 0)?;
                 let index = int(body, 4)?;
                 let url = string(body, 8)?;
+                let title = string_end(body, 8, 1)?;
+                let state = string_end(body, title, 2)?;
+                let transition = string_end(body, state, 1)?;
+                int(body, transition)?;
                 tabs.entry(tab).or_default().navigations.insert(index, url);
             }
-            7 => { tabs.entry(int(payload, 0)?).or_default().selected = int(payload, 4)?; }
-            16 => { tabs.remove(&int(payload, 0)?); }
-            17 => { let window = int(payload, 0)?; tabs.retain(|_, tab| tab.window != Some(window)); }
+            7 => { exact(payload, 8)?; tabs.entry(int(payload, 0)?).or_default().selected = int(payload, 4)?; }
+            9 => { exact(payload, 8)?; max_id = max_id.max(int(payload, 0)?); }
+            16 => { exact(payload, 16)?; tabs.remove(&int(payload, 0)?); }
+            17 => { exact(payload, 16)?; let window = int(payload, 0)?; tabs.retain(|_, tab| tab.window != Some(window)); }
             19 => {
                 let body = pickle(payload)?;
                 let tab = int(body, 0)?;
@@ -87,7 +103,7 @@ fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, RestoredTab)>, i32)> {
                 tabs.entry(tab).or_default().namespace = Some(namespace);
             }
             5 | 11 | 24 => return Err(io::Error::new(ErrorKind::Unsupported, "session navigation pruning is unsupported")),
-            255 => marked = true,
+            255 => { exact(payload, 0)?; marked = true; },
             _ => {}
         }
     }
@@ -99,16 +115,17 @@ fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, RestoredTab)>, i32)> {
         let Some(window) = tab.window else { continue };
         if tab.navigations.is_empty() { continue; }
         windows.insert(window);
-        if windows.len() > 1 || tab.navigations.len() > 1 {
-            return Err(io::Error::new(ErrorKind::Unsupported, "multiple windows or navigation history are unsupported"));
+        if windows.len() > 1 {
+            return Err(io::Error::new(ErrorKind::Unsupported, "multiple windows are unsupported"));
         }
         let namespace = tab.namespace.ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "tab has no session namespace"))?;
         if !namespaces.insert(namespace.clone()) { return Err(invalid()); }
         let (_, url) = tab.navigations.range(tab.selected..).next().or_else(|| tab.navigations.last_key_value()).ok_or_else(invalid)?;
-        restored.push((tab.order, id, window, RestoredTab { url: url.clone(), namespace }));
+        let last_index = *tab.navigations.last_key_value().ok_or_else(invalid)?.0;
+        restored.push((tab.order, id, window, tab.selected, last_index, RestoredTab { url: url.clone(), namespace }));
     }
-    restored.sort_by_key(|(order, _, _, _)| *order);
-    Ok((restored.into_iter().map(|(order, id, window, tab)| (id, window, order, tab)).collect(), max_id))
+    restored.sort_by_key(|(order, _, _, _, _, _)| *order);
+    Ok((restored.into_iter().map(|(order, id, window, selected, last, tab)| (id, window, order, selected, last, tab)).collect(), max_id))
 }
 
 /// Opens the latest Chromium session file in a profile.
@@ -116,10 +133,10 @@ fn replay(data: &[u8]) -> io::Result<(Vec<(i32, i32, i32, RestoredTab)>, i32)> {
 /// # Errors
 /// Returns an error when the directory or selected log cannot be read or decoded.
 pub fn read(profile: &Path) -> io::Result<Vec<RestoredTab>> {
-    decode(&read_log(profile)?)
+    decode(&read_log(profile)?.1)
 }
 
-fn read_log(profile: &Path) -> io::Result<Vec<u8>> {
+fn read_log(profile: &Path) -> io::Result<(PathBuf, Vec<u8>)> {
     let directory = profile.join("Default/Sessions");
     let mut newest = None;
     for entry in std::fs::read_dir(directory)? {
@@ -130,7 +147,74 @@ fn read_log(profile: &Path) -> io::Result<Vec<u8>> {
         if newest.as_ref().is_none_or(|(previous, _)| timestamp > *previous) { newest = Some((timestamp, path)); }
     }
     let (_, path) = newest.ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no Chromium session log"))?;
-    std::fs::read(path)
+    let bytes = std::fs::read(&path)?;
+    Ok((path, bytes))
+}
+
+fn snapshot(profile: &Path) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
+    match read_log(profile) {
+        Ok((path, bytes)) => { decode(&bytes)?; Ok(Some((path, bytes))) }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// An exclusive Manganese restore session bound to the log seen at startup.
+/// The advisory lock serializes Manganese writers; other browsers must not use the profile concurrently.
+/// Snapshot checks reject observed external changes but cannot make other browsers honor the lock.
+pub struct SessionLease {
+    profile: PathBuf,
+    expected: Option<(PathBuf, Vec<u8>)>,
+    tabs: Vec<RestoredTab>,
+    _lock: std::fs::File,
+}
+
+impl SessionLease {
+    /// Acquires the restore lease and reads the latest supported session.
+    ///
+    /// # Errors
+    /// Rejects unsupported sessions, concurrent leases, and profile I/O errors.
+    pub fn open(profile: &Path) -> io::Result<Self> {
+        let expected = snapshot(profile)?;
+        let default = profile.join("Default");
+        std::fs::create_dir_all(&default)?;
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(default.join(".manganese-session-lock"))?;
+        lock.try_lock().map_err(io::Error::from)?;
+        if snapshot(profile)? != expected { return Err(io::Error::new(ErrorKind::AlreadyExists, "session changed while acquiring restore lease")); }
+        let tabs = match &expected { Some((_, bytes)) => decode(bytes)?, None => Vec::new() };
+        Ok(Self { profile: profile.to_owned(), expected, tabs, _lock: lock })
+    }
+
+    /// The tabs selected from the session present when this lease was acquired.
+    pub fn tabs(&self) -> &[RestoredTab] { &self.tabs }
+
+    /// Saves tabs only if the selected session is still unchanged.
+    ///
+    /// # Errors
+    /// Rejects a changed session or an unavailable profile.
+    pub fn save(&self, tabs: &[RestoredTab]) -> io::Result<()> {
+        let changes: Vec<_> = tabs.iter().cloned().map(|tab| SessionUpdate { tab, navigations: Vec::new() }).collect();
+        self.save_updates(&changes)
+    }
+
+    /// Saves committed navigation sequences without discarding prior history.
+    ///
+    /// # Errors
+    /// Rejects a changed session or an unavailable profile.
+    pub fn save_updates(&self, tabs: &[SessionUpdate]) -> io::Result<()> {
+        if snapshot(&self.profile)? != self.expected {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, "session changed while the browser was running"));
+        }
+        write_snapshot(&self.profile, &self.expected, tabs)
+    }
+}
+
+/// A tab's current state and navigations committed since the restore began.
+#[derive(Debug, Clone)]
+pub struct SessionUpdate {
+    pub tab: RestoredTab,
+    pub navigations: Vec<String>,
 }
 
 #[cfg(test)]
@@ -151,16 +235,97 @@ mod tests {
         [(body.len() as u32).to_le_bytes().as_slice(), &body].concat()
     }
     #[test]
+    fn failed_temporary_creation_preserves_the_existing_file() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-log-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let temporary = directory.join(".Session_42.tmp");
+        std::fs::write(&temporary, b"another writer").unwrap();
+        assert_eq!(write_at(&directory, 42, b"candidate").unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"another writer");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn concurrent_destination_is_never_replaced() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-log-destination-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("Session_42");
+        std::fs::write(&destination, b"another session").unwrap();
+        assert_eq!(write_at(&directory, 42, b"candidate").unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"another session");
+        assert!(!directory.join(".Session_42.tmp").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn rejected_publication_cleans_its_temporary_file() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-log-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let result = write_at_checked(&directory, 42, b"candidate", || Err(io::Error::new(ErrorKind::AlreadyExists, "session changed")));
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert!(!directory.join(".Session_42.tmp").exists());
+        assert!(!directory.join("Session_42").exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn restore_lease_excludes_another_writer_and_refuses_a_newer_session() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("session-lease-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tab = RestoredTab { url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        write(&root, &[tab.clone()]).unwrap();
+        let lease = SessionLease::open(&root).unwrap();
+        assert_eq!(SessionLease::open(&root).err().unwrap().kind(), ErrorKind::WouldBlock);
+        let other = RestoredTab { url: "http://newer.test/".into(), namespace: "22222222_2222_4222_8222_222222222222".into() };
+        let (path, original) = read_log(&root).unwrap();
+        std::fs::write(&path, encode(&[other.clone()]).unwrap()).unwrap();
+        assert_eq!(lease.save(&[tab.clone()]).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(read(&root).unwrap(), vec![other.clone()]);
+        std::fs::write(path, original).unwrap();
+        let directory = root.join("Default/Sessions");
+        write_at(&directory, u64::MAX as u128, &encode(&[other.clone()]).unwrap()).unwrap();
+        assert_eq!(lease.save(&[tab]).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(read(&root).unwrap(), vec![other]);
+        drop(lease);
+        assert!(SessionLease::open(&root).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn restores_an_empty_session_and_appends_navigations() {
+        let tab = RestoredTab { url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let empty = encode(&[]).unwrap();
+        let created = update_log(empty.clone(), &[SessionUpdate { tab: tab.clone(), navigations: vec![tab.url.clone()] }]).unwrap();
+        assert!(created.starts_with(&empty));
+        assert_eq!(decode(&created).unwrap(), vec![tab.clone()]);
+        let next = RestoredTab { url: "http://second.test/".into(), ..tab.clone() };
+        let updated = update_log(created.clone(), &[SessionUpdate { tab: next.clone(), navigations: vec![tab.url, next.url.clone()] }]).unwrap();
+        assert!(updated.starts_with(&created));
+        assert_eq!(decode(&updated).unwrap(), vec![next]);
+        assert_eq!(replay(&updated).unwrap().0[0].4, 1);
+    }
+    #[test]
+    fn navigation_from_an_earlier_history_entry_is_rejected() {
+        let original = RestoredTab { url: "http://first.test/".into(), namespace: "11111111_1111_4111_8111_111111111111".into() };
+        let mut log = encode(&[original.clone()]).unwrap();
+        append_navigation(&mut log, 2, 1, "http://second.test/").unwrap();
+        append_record(&mut log, 7, &pair(2, 0)).unwrap();
+        let next = RestoredTab { url: "http://third.test/".into(), ..original.clone() };
+        let error = update_log(log, &[SessionUpdate { tab: next, navigations: vec![original.url, "http://third.test/".into()] }]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+    }
+    #[test]
     fn replays_navigation_and_namespace_and_excludes_closed_tabs() {
         let mut log = b"SNSS\x03\0\0\0".to_vec();
         let namespace = "1841bc88_e4bd_4a45_b447_7f4c8720c6b2";
         for tab in [1, 2] {
             record(&mut log, 0, &pair(8, tab));
             record(&mut log, 19, &pickled(&[tab], namespace));
-            record(&mut log, 6, &pickled(&[tab, 0], "http://two.test/"));
-            record(&mut log, 7, &pair(tab, 0));
+            append_navigation(&mut log, tab, 0, "http://two.test/").unwrap();
         }
-        record(&mut log, 16, &pair(2, 0));
+        let mut closed = vec![0; 16];
+        closed[..4].copy_from_slice(&2_i32.to_le_bytes());
+        record(&mut log, 16, &closed);
         record(&mut log, 255, &[]);
         let expected = vec![RestoredTab { url: "http://two.test/".into(), namespace: namespace.into() }];
         assert_eq!(decode(&log).unwrap(), expected);
@@ -237,19 +402,59 @@ fn append_tab(log: &mut Vec<u8>, window: i32, id: i32, order: i32, tab: &Restore
     pickle_command(log, 6, navigation)
 }
 
-fn update_log(mut log: Vec<u8>, tabs: &[RestoredTab]) -> io::Result<Vec<u8>> {
+fn append_navigation(log: &mut Vec<u8>, id: i32, index: i32, url: &str) -> io::Result<()> {
+    let mut navigation = Vec::new();
+    append_int(&mut navigation, id);
+    append_int(&mut navigation, index);
+    append_string(&mut navigation, url)?;
+    append_string(&mut navigation, "")?;
+    append_string(&mut navigation, "")?;
+    append_int(&mut navigation, 0);
+    pickle_command(log, 6, navigation)?;
+    let mut selected = Vec::new();
+    append_int(&mut selected, id);
+    append_int(&mut selected, index);
+    append_record(log, 7, &selected)
+}
+
+fn update_log(mut log: Vec<u8>, tabs: &[SessionUpdate]) -> io::Result<Vec<u8>> {
     let (previous, mut next_id) = replay(&log)?;
-    let Some(window) = previous.first().map(|(_, window, _, _)| *window) else {
-        return Err(io::Error::new(ErrorKind::Unsupported, "restoring an empty session is unsupported"));
+    if previous.is_empty() && tabs.is_empty() { return Ok(log); }
+    let window = match previous.first() {
+        Some((_, window, _, _, _, _)) => *window,
+        None => {
+            next_id = next_id.checked_add(1).ok_or_else(invalid)?;
+            let mut payload = Vec::new();
+            append_int(&mut payload, next_id);
+            append_int(&mut payload, 0);
+            append_record(&mut log, 9, &payload)?;
+            next_id
+        }
     };
     let mut seen = std::collections::BTreeSet::new();
-    for tab in tabs {
-        if !valid_namespace(&tab.namespace) || !seen.insert(&tab.namespace) { return Err(invalid()); }
+    for update in tabs {
+        if !valid_namespace(&update.tab.namespace) || !seen.insert(&update.tab.namespace) { return Err(invalid()); }
     }
-    for (id, _, _, old) in &previous {
-        match tabs.iter().find(|tab| tab.namespace == old.namespace) {
-            Some(tab) if tab.url == old.url => {}
-            Some(_) => return Err(io::Error::new(ErrorKind::Unsupported, "changing restored navigation is unsupported")),
+    for (id, _, _, selected, last, old) in &previous {
+        match tabs.iter().find(|update| update.tab.namespace == old.namespace) {
+            Some(update) => {
+                let mut index = *last;
+                let mut current = old.url.as_str();
+                let mut urls = update.navigations.iter();
+                if urls.clone().next().is_some_and(|url| url == &old.url) { urls.next(); }
+                if selected != last && (urls.len() > 0 || update.tab.url != old.url) {
+                    return Err(io::Error::new(ErrorKind::Unsupported, "navigation from a nonfinal history entry is unsupported"));
+                }
+                for url in urls {
+                    index = index.checked_add(1).ok_or_else(invalid)?;
+                    append_navigation(&mut log, *id, index, url)?;
+                    current = url;
+                }
+                if current != update.tab.url {
+                    index = index.checked_add(1).ok_or_else(invalid)?;
+                    append_navigation(&mut log, *id, index, &update.tab.url)?;
+                }
+            }
             None => {
                 let mut closed = vec![0; 16];
                 closed[..4].copy_from_slice(&id.to_le_bytes());
@@ -257,10 +462,30 @@ fn update_log(mut log: Vec<u8>, tabs: &[RestoredTab]) -> io::Result<Vec<u8>> {
             }
         }
     }
-    for (order, tab) in tabs.iter().enumerate() {
-        if previous.iter().any(|(_, _, _, old)| old.namespace == tab.namespace) { continue; }
+    for (order, update) in tabs.iter().enumerate() {
+        if previous.iter().any(|(_, _, _, _, _, old)| old.namespace == update.tab.namespace) { continue; }
         next_id = next_id.checked_add(1).ok_or_else(invalid)?;
-        append_tab(&mut log, window, next_id, i32::try_from(order).map_err(|_| invalid())?, tab)?;
+        let initial = update.navigations.first().unwrap_or(&update.tab.url);
+        let first = RestoredTab { url: initial.clone(), namespace: update.tab.namespace.clone() };
+        append_tab(&mut log, window, next_id, i32::try_from(order).map_err(|_| invalid())?, &first)?;
+        let mut index = 0_i32;
+        let mut current = initial.as_str();
+        for url in update.navigations.iter().skip(1) {
+            index = index.checked_add(1).ok_or_else(invalid)?;
+            append_navigation(&mut log, next_id, index, url)?;
+            current = url;
+        }
+        if current != update.tab.url {
+            index = index.checked_add(1).ok_or_else(invalid)?;
+            append_navigation(&mut log, next_id, index, &update.tab.url)?;
+        }
+    }
+    if previous.is_empty() && !tabs.is_empty() {
+        let mut selected = Vec::new();
+        append_int(&mut selected, window);
+        append_int(&mut selected, 0);
+        append_record(&mut log, 8, &selected)?;
+        append_record(&mut log, 20, &window.to_le_bytes())?;
     }
     Ok(log)
 }
@@ -270,32 +495,56 @@ fn update_log(mut log: Vec<u8>, tabs: &[RestoredTab]) -> io::Result<Vec<u8>> {
 /// # Errors
 /// Returns an error when the log cannot be encoded or durably written.
 pub fn write(profile: &Path, tabs: &[RestoredTab]) -> io::Result<()> {
-    use std::io::Write;
-    let log = match read_log(profile) {
-        Ok(previous) => update_log(previous, tabs)?,
-        Err(error) if error.kind() == ErrorKind::NotFound => encode(tabs)?,
-        Err(error) => return Err(error),
+    SessionLease::open(profile)?.save(tabs)
+}
+
+fn write_snapshot(profile: &Path, expected: &Option<(PathBuf, Vec<u8>)>, tabs: &[SessionUpdate]) -> io::Result<()> {
+    let log = match expected {
+        Some((_, bytes)) => update_log(bytes.clone(), tabs)?,
+        None => {
+            let empty = encode(&[])?;
+            update_log(empty, tabs)?
+        }
     };
     let directory = profile.join("Default/Sessions");
     std::fs::create_dir_all(&directory)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
-    let mut timestamp = now.as_micros().checked_add(11_644_473_600_000_000).ok_or_else(invalid)?;
+    let mut timestamp = u64::try_from(now.as_micros().checked_add(11_644_473_600_000_000).ok_or_else(invalid)?).map_err(|_| invalid())?;
     for entry in std::fs::read_dir(&directory)? {
         let name = entry?.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(previous) = name.strip_prefix("Session_").and_then(|value| value.parse::<u128>().ok()) else { continue };
+        let Some(previous) = name.strip_prefix("Session_").and_then(|value| value.parse::<u64>().ok()) else { continue };
         timestamp = timestamp.max(previous.checked_add(1).ok_or_else(invalid)?);
     }
+    write_at_checked(&directory, u128::from(timestamp), &log, || {
+        if &snapshot(profile)? != expected {
+            return Err(io::Error::new(ErrorKind::AlreadyExists, "session changed before publication"));
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+fn write_at(directory: &Path, timestamp: u128, log: &[u8]) -> io::Result<()> {
+    write_at_checked(directory, timestamp, log, || Ok(()))
+}
+
+fn write_at_checked(directory: &Path, timestamp: u128, log: &[u8], check: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    use std::io::Write;
     let destination = directory.join(format!("Session_{timestamp}"));
     let temporary = directory.join(format!(".Session_{timestamp}.tmp"));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+    let mut temporary_owned = true;
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        file.write_all(&log)?;
+        file.write_all(log)?;
         file.sync_all()?;
-        std::fs::rename(&temporary, &destination)?;
+        check()?;
+        std::fs::hard_link(&temporary, &destination)?;
+        std::fs::remove_file(&temporary)?;
+        temporary_owned = false;
         std::fs::File::open(&directory)?.sync_all()
     })();
-    if result.is_err() && let Err(error) = std::fs::remove_file(&temporary) && error.kind() != ErrorKind::NotFound {
+    if result.is_err() && temporary_owned && let Err(error) = std::fs::remove_file(&temporary) && error.kind() != ErrorKind::NotFound {
         eprintln!("could not remove session log temporary file: {error}");
     }
     result

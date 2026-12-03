@@ -616,18 +616,16 @@ impl Endpoint {
         else { Err(io::Error::other("could not admit restored page")) }
     }
 
-    /// Returns live pages and their session-storage namespaces in creation order.
-    pub fn session_pages(&self) -> io::Result<Vec<(String, String)>> {
+    /// Returns live pages, their namespaces, and their committed navigations in creation order.
+    ///
+    /// # Errors
+    /// Rejects a page whose restore-session navigation sequence exceeded the supported bound.
+    pub fn session_pages(&self) -> io::Result<Vec<(String, String, Vec<String>)>> {
         let registry = self.handler.registry();
-        let pages = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page);
-        let mut result = Vec::new();
-        for target in pages {
-            if target.has_session_history() {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "session navigation history is unsupported"));
-            }
-            result.push((target.url.clone(), target.session_namespace().to_owned()));
-        }
-        Ok(result)
+        registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).map(|target| {
+            let navigations = target.session_navigations().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
+            Ok((target.url.clone(), target.session_namespace().to_owned(), navigations.to_vec()))
+        }).collect()
     }
 
     /// Connects the browser's local storage owner to bounded debugger requests.

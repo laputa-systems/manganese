@@ -90,10 +90,10 @@ fn hydrogen_restores_a_rust_mutation() {
 }
 
 #[test]
-#[ignore = "requires history and window profiles captured from the pinned Hydrogen browser"]
-fn refuses_to_flatten_hydrogen_history_or_windows() {
+#[ignore = "requires window profiles captured from the pinned Hydrogen browser"]
+fn refuses_to_flatten_hydrogen_windows() {
     let root = PathBuf::from(std::env::var_os("MANGANESE_SESSION_CAPTURE_ROOT").expect("captured Hydrogen profiles"));
-    for mode in ["history", "windows"] {
+    for mode in ["windows"] {
         let profile = root.join(mode);
         let directory = profile.join("Default/Sessions");
         let mut before: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| {

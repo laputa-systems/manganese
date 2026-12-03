@@ -389,7 +389,7 @@ struct ResumeJob {
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
-    session_profile: Option<PathBuf>,
+    session_lease: Option<profile_sessions::SessionLease>,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     resources: Sender<ResourceJob>,
     resumes: Sender<ResumeJob>,
@@ -476,6 +476,7 @@ impl NavigationService {
     }
 
     /// Starts a profile-backed browser and restores tabs from its last clean session.
+    /// Other browsers must not use the profile concurrently.
     ///
     /// # Errors
     /// Rejects unreadable or unsupported session records and startup failures.
@@ -484,6 +485,7 @@ impl NavigationService {
     }
 
     /// Starts the process-backed browser and restores tabs from its last clean session.
+    /// Other browsers must not use the profile concurrently.
     ///
     /// # Errors
     /// Rejects unreadable or unsupported session records and startup failures.
@@ -496,16 +498,13 @@ impl NavigationService {
     }
 
     fn start_for_profile_with_restore(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf, restore: bool) -> io::Result<Self> {
-        let session_profile = profile.as_ref().map(|profile| profile.directory.clone());
+        let session_lease = if restore {
+            let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
+            Some(profile_sessions::SessionLease::open(&profile.directory)?)
+        } else { None };
         let mut registry = launch::random_registry();
-        let restored = if restore {
-            let profile = session_profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
-            match profile_sessions::read(profile) {
-                Ok(tabs) => tabs,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-                Err(error) => return Err(error),
-            }
-        } else { Vec::new() };
+        if restore { registry.enable_session_history(); }
+        let restored = session_lease.as_ref().map_or_else(Vec::new, |lease| lease.tabs().to_vec());
         let has_restored = !restored.is_empty();
         if has_restored {
             registry.close(launch::PAGE_ID);
@@ -630,7 +629,7 @@ impl NavigationService {
             let _ = worker.join();
             return Err(error);
         }
-        Ok(Self { endpoint, session_profile, completed, resources, resumes, network_diagnostics, stop: Some(stop), worker: Some(worker) })
+        Ok(Self { endpoint, session_lease, completed, resources, resumes, network_diagnostics, stop: Some(stop), worker: Some(worker) })
     }
 
     /// Collects future requests in a bounded local trace shared by the browser and network processes.
@@ -696,9 +695,11 @@ impl NavigationService {
     pub fn wait_for_shutdown(mut self) -> io::Result<()> {
         self.worker.take().expect("the navigation service owns its worker").join()
             .map_err(|_| io::Error::other("navigation worker failed during shutdown"))??;
-        if let Some(profile) = &self.session_profile {
-            let tabs: Vec<_> = self.endpoint.session_pages()?.into_iter().map(|(url, namespace)| profile_sessions::RestoredTab { url, namespace }).collect();
-            profile_sessions::write(profile, &tabs)?;
+        if let Some(lease) = &self.session_lease {
+            let tabs: Vec<_> = self.endpoint.session_pages()?.into_iter().map(|(url, namespace, navigations)| profile_sessions::SessionUpdate {
+                tab: profile_sessions::RestoredTab { url, namespace }, navigations,
+            }).collect();
+            lease.save_updates(&tabs)?;
         }
         Ok(())
     }
