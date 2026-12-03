@@ -70,6 +70,23 @@ def verify_trace(path: Path, browser: int, worker: int) -> None:
         raise ValueError('the trace has no complete request shared by both processes')
 
 
+def verify_native_delivery(path: Path, expected: list[tuple[str, ...]]) -> None:
+    requests: dict[int, list[str]] = {}
+    for event in json.loads(path.read_bytes()):
+        request = event['args']['request']
+        name = event['name']
+        if name == 'browser.request_submitted':
+            if request in requests:
+                raise ValueError(f'duplicate request submission {request}')
+            requests[request] = []
+        elif name in ('network.factory_started', 'browser.native_response_head',
+                      'browser.native_redirect', 'browser.native_body_read'):
+            requests[request].append(name)
+    received = [tuple(events) for events in requests.values()]
+    if received != expected:
+        raise ValueError(f'native document delivery: expected {expected}, received {received}')
+
+
 def document(raw, case):
     import fixture
     from network import navigation, normalize
@@ -214,6 +231,11 @@ def main() -> None:
             if got != want:
                 raise ValueError(f'{name}: expected {want}, received {got}')
             print(f'{name}: matching response body and base64 flag')
+        if trace_args:
+            response = ('network.factory_started', 'browser.native_response_head')
+            expected = [response + ('browser.native_body_read',) if reference['observed'][case['name']]['body']['body']
+                        else response for case in cases]
+            verify_native_delivery(trace_dir / 'events.json', expected)
         return
     if cookies:
         host = cases[0]['host']
@@ -228,14 +250,10 @@ def main() -> None:
                     or not any(headers.get('X-Document') == 'visible' for headers in fields)):
                 raise ValueError(f'{name}: unexpected document cookie visibility in Network events')
         if trace_args:
-            events = json.loads((trace_dir / 'events.json').read_text())
-            def request_ids(name: str) -> list[int]:
-                return sorted(event['args']['request'] for event in events if event['name'] == name)
-            submitted = request_ids('browser.request_submitted')
-            admitted = request_ids('network.factory_started')
-            if len(admitted) != len(expected) or len(set(submitted)) != len(expected) or submitted != admitted:
-                raise ValueError(f'expected one native factory start per cookie request: submitted={submitted}, admitted={admitted}')
-            print(f'The native factory admitted all {len(admitted)} ordinary cookie requests.')
+            redirect = ('network.factory_started', 'browser.native_redirect')
+            body = ('network.factory_started', 'browser.native_response_head', 'browser.native_body_read')
+            verify_native_delivery(trace_dir / 'events.json', [redirect, redirect, body, redirect, body])
+            print('The browser consumed three native redirect callbacks and two native document bodies.')
         print('Both peers received the scoped and HttpOnly cookies on matching requests and no cookies at the separate origin.')
         return
     differences = []

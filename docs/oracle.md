@@ -1743,6 +1743,25 @@ shutdown failed and the response-body fixture's shutdown probe stalled
 before launching Python. The latter reproduced CTRS-228. The cause of
 the Hydrogen idle failure is still unknown.
 
+At `b01f25e`, the adapted launcher SHA-256 was
+`68af89a19bcd2838a24d5d127028ba4ea4aece912c6001b8286a222af61b4005`.
+Run the three comparisons separately with `MANGANESE_NETWORK_TRACE=1`
+and `--candidate` set to that build. The `--cookies` trace showed three
+URLLoaderClient redirect callbacks and two response heads followed by native
+pipe reads. Both peers saw matching cookies. All six `--bodies` cases matched
+Hydrogen, including an empty response with a native head and no pipe read.
+The `--idle` peers acknowledged the HTTP/2 PING and closed the connection
+on browser shutdown.
+
+Run the four ignored `network_launcher` tests serially in the loopback fixture
+namespace with `MANGANESE_LAUNCHER` set to the same executable. All four
+passed, including the ordinary download witness, which checks the published
+files, progress, cancellation, retries and native pipe reads. The request
+and ordinary cancellation traces observed 106 and 107 network ABI entries
+respectively, all within the frozen census. The adapted `network_role`
+suite passed all 32 tests. SCT-bearing HTTPS responses still require the
+native SSLInfo timestamp list and verification statuses.
+
 The adapted runtime resets SIGBUS and SIGSEGV at image startup, installs
 alternate-stack handlers with Linux `SA_EXPOSE_TAGBITS`, and retains the
 dispositions it replaced. For a user-generated fault signal, it restores the
