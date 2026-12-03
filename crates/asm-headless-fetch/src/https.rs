@@ -271,6 +271,32 @@ fn h2_net_error(error: &h2_client::Error) -> Option<i32> {
     }
 }
 
+fn is_peer_reset(kind: io::ErrorKind) -> bool {
+    matches!(kind, io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)
+}
+
+fn closed_upload_error(early_ok: bool, peer_reset: bool) -> FetchError {
+    if early_ok && peer_reset {
+        FetchError::Http1(SendError::Net(http1::net_error::NetError::ConnectionReset))
+    } else {
+        FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed))
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    #[test]
+    fn disconnected_transport_is_not_assumed_to_be_a_peer_reset() {
+        assert!(super::is_peer_reset(std::io::ErrorKind::ConnectionReset));
+        assert!(super::is_peer_reset(std::io::ErrorKind::BrokenPipe));
+        assert!(!super::is_peer_reset(std::io::ErrorKind::NotConnected));
+        assert!(!super::is_peer_reset(std::io::ErrorKind::UnexpectedEof));
+        assert_eq!(super::closed_upload_error(true, true).net_error(), Some(-101));
+        assert_eq!(super::closed_upload_error(true, false).net_error(), Some(-100));
+        assert_eq!(super::closed_upload_error(false, true).net_error(), Some(-100));
+    }
+}
+
 impl From<SendError<HttpsDialError>> for FetchError {
     fn from(error: SendError<HttpsDialError>) -> Self {
         FetchError::Http1(error)
@@ -317,6 +343,7 @@ struct DocumentSession {
     client: h2_client::Client,
     driver: smol::Task<()>,
     closed: smol::channel::Receiver<()>,
+    reset: Rc<Cell<bool>>,
     security: SessionSecurity,
 }
 
@@ -1049,12 +1076,19 @@ impl HttpsExchange<'_, '_> {
                             }
                         };
                         let (closed_tx, closed) = smol::channel::bounded(1);
-                        let drive = async move { let _ = connection.await; drop(closed_tx); };
+                        let reset = Rc::new(Cell::new(false));
+                        let driver_reset = Rc::clone(&reset);
+                        let drive = async move {
+                            if let Err(error) = connection.await {
+                                driver_reset.set(error.transport().is_some_and(|error| is_peer_reset(error.kind())));
+                            }
+                            drop(closed_tx);
+                        };
                         let driver = match &pool {
                             Some((pool, _)) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
                             None => executor.spawn(drive),
                         };
-                        let session = Rc::new(DocumentSession { client, driver, closed, security });
+                        let session = Rc::new(DocumentSession { client, driver, closed, reset, security });
                         if let Some((_, origin)) = &pool { origin.http2.replace(Some(Rc::clone(&session))); }
                         Dialed::Http2(session)
                     }
@@ -1153,7 +1187,7 @@ impl HttpsExchange<'_, '_> {
                     if let HttpsRequest::StreamingResource { upload, .. } = kind {
                         let head = h2_navigation_builder(info, request, url).body(()).map_err(|_| FetchError::InvalidTarget)?;
                         let mut streamed = HttpsStreamedRequest { head, body: &mut **upload };
-                        return match send_h2_streamed(client, &mut streamed, &session.closed, log, h2_session_id).await {
+                        return match send_h2_streamed(client, &mut streamed, &session.closed, &session.reset, log, h2_session_id).await {
                             Ok((response, stream_id)) => {
                                 let accepted = streamed.head.headers().get(http::header::ACCEPT_ENCODING).map_or(&[][..], http::HeaderValue::as_bytes);
                                 complete_h2_response(response, accepted, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await
@@ -1162,7 +1196,7 @@ impl HttpsExchange<'_, '_> {
                         };
                     }
                     if let HttpsRequest::Streamed(streamed) = kind {
-                        return match send_h2_streamed(client, streamed, &session.closed, log, h2_session_id).await {
+                        return match send_h2_streamed(client, streamed, &session.closed, &session.reset, log, h2_session_id).await {
                             Ok((response, stream_id)) => {
                                 let accepted = streamed.head.headers().get(http::header::ACCEPT_ENCODING).map_or(&[][..], http::HeaderValue::as_bytes);
                                 complete_h2_response(response, accepted, stream_id, h2_session_id, log, cdp, body_mode, head_gate).await
@@ -1326,6 +1360,7 @@ async fn send_h2_streamed(
     client: &h2_client::Client,
     streamed: &mut HttpsStreamedRequest<'_>,
     closed: &smol::channel::Receiver<()>,
+    reset: &Cell<bool>,
     log: &NetLog,
     session_id: usize,
 ) -> Result<(h2_client::Response, u32), FetchError> {
@@ -1333,6 +1368,7 @@ async fn send_h2_streamed(
     let (pending, mut upload) = client.start_streaming_request(streamed.head.clone(), priority).await.map_err(FetchError::Http2)?;
     let stream_id = pending.stream_id();
     crate::netlog::h2_request_sent(log, session_id, &streamed.head, priority.wire_weight(), stream_id, H2RequestEnd::Data);
+    let early_ok = Cell::new(false);
 
     let send = async {
         let mut buffer = [0; 16_384];
@@ -1342,7 +1378,8 @@ async fn send_h2_streamed(
                     .map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Read(error)))
             }, async {
                 let _ = closed.recv().await;
-                Err(FetchError::StreamedUpload(StreamingUploadFailure::Send(h2_client::UploadError::Closed)))
+                // The streaming oracle observes a reset when an early 200 is followed by an abrupt peer close.
+                Err(closed_upload_error(early_ok.get(), reset.get()))
             }).await?;
             if count == 0 {
                 break;
@@ -1352,7 +1389,11 @@ async fn send_h2_streamed(
         }
         upload.finish().map_err(|error| FetchError::StreamedUpload(StreamingUploadFailure::Send(error)))
     };
-    let head = async { pending.response().await.map_err(FetchError::Http2) };
-    let ((), response) = smol::future::try_zip(send, head).await?;
+    let head = async {
+        let response = pending.response().await.map_err(FetchError::Http2)?;
+        early_ok.set(response.status() == http::StatusCode::OK);
+        Ok::<_, FetchError>(response)
+    };
+    let (response, ()) = smol::future::try_zip(head, send).await?;
     Ok((response, stream_id))
 }
