@@ -1,0 +1,2 @@
+{"area": "local", "boundary": "accepted", "over": "unchanged", "events": ["DOMStorage.domStorageItemUpdated", "DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemRemoved", "DOMStorage.domStorageItemsCleared"]}
+{"area": "session", "boundary": "accepted", "over": "unchanged", "events": ["DOMStorage.domStorageItemUpdated", "DOMStorage.domStorageItemAdded", "DOMStorage.domStorageItemRemoved", "DOMStorage.domStorageItemsCleared"]}

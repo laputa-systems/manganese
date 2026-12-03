@@ -265,6 +265,11 @@ fn local_storage_commands_resolve_the_committed_origin_and_broadcast_to_it() {
 }
 
 #[test]
+fn dom_storage_quota_matches_the_frozen_browser_in_both_transports() {
+    run_origin_fixture("dom-storage/quota.py", &[], &[0], 2);
+}
+
+#[test]
 #[ignore = "requires the pinned Hydrogen browser"]
 fn restored_session_storage_crosses_the_hydrogen_boundary() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen browser");

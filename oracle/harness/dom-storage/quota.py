@@ -1,0 +1,73 @@
+"""Compare CDP storage quota admission with the pinned browser."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import witness
+
+
+def exercise(client: witness.Cdp, origins: list[str], _local_only: bool = False, candidate: bool = False) -> None:
+    expected = [json.loads(line) for line in Path(__file__).with_name('quota-hydrogen.jsonl').read_text().splitlines()]
+    page = client.page()
+    if candidate:
+        client.send('Network.enable', session=page)
+        client.send('Page.navigate', {'url': origins[0] + '/'}, session=page)
+        client.wait_event('Network.loadingFinished', session=page)
+    else:
+        client.send('Page.enable', session=page)
+        client.send('Page.navigate', {'url': origins[0] + '/'}, session=page)
+        client.wait_event('Page.loadEventFired', session=page)
+    client.send('DOMStorage.enable', session=page)
+    for local in (True, False):
+        sid = {'securityOrigin': origins[0], 'isLocalStorage': local}
+        def call(method: str, **params: object) -> dict:
+            return client.send('DOMStorage.' + method, {'storageId': sid, **params}, session=page)
+        def barrier() -> None:
+            if candidate:
+                client.send('Target.getTargetInfo', session=page)
+            else:
+                client.evaluate(page, '0')
+        result = call('setDOMStorageItem', key='😀', value='x' * (5242880 - 2))
+        assert result == {}
+        client.wait_event('DOMStorage.domStorageItemAdded', session=page, timeout=10)
+        barrier()
+        assert not [e for e in client.events if str(e.get('method', '')).startswith('DOMStorage.')]
+        client.events.clear()
+        result = call('setDOMStorageItem', key='z', value='')
+        assert result == {}
+        result = call('setDOMStorageItem', key='😀', value='x' * (5242880 - 1))
+        assert result == {}
+        barrier()
+        assert not [e for e in client.events if str(e.get('method', '')).startswith('DOMStorage.')]
+        entries = call('getDOMStorageItems')['entries']
+        assert entries == [['😀', 'x' * (5242880 - 2)]]
+        result = call('setDOMStorageItem', key='😀', value='short')
+        assert result == {}
+        result = call('setDOMStorageItem', key='z', value='ok')
+        assert result == {}
+        result = call('removeDOMStorageItem', key='z')
+        assert result == {}
+        result = call('clear')
+        assert result == {}
+        events = ['DOMStorage.domStorageItemUpdated', 'DOMStorage.domStorageItemAdded', 'DOMStorage.domStorageItemRemoved', 'DOMStorage.domStorageItemsCleared']
+        for event in events:
+            client.wait_event(event, session=page, timeout=10)
+        barrier()
+        assert not [e for e in client.events if str(e.get('method', '')).startswith('DOMStorage.')]
+        entries = call('getDOMStorageItems')['entries']
+        assert entries == []
+        client.events.clear()
+        observation = {'area': 'local' if local else 'session', 'boundary': 'accepted', 'over': 'unchanged', 'events': events}
+        assert observation == expected[0 if local else 1]
+        print(json.dumps(observation), flush=True)
+
+
+witness.exercise = exercise
+if __name__ == '__main__':
+    scratch = os.environ.get('MANGANESE_QUOTA_SCRATCH')
+    if scratch:
+        witness.ROOT = Path(scratch)
+    witness.main()

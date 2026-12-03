@@ -11,6 +11,19 @@ struct BrowserStorage {
     areas: HashMap<StorageKey, KeyOrder>,
 }
 
+fn quota_allows<'a>(items: impl Iterator<Item = (&'a [u16], &'a [u16])>, name: &[u16], value: &[u16]) -> bool {
+    const QUOTA_UNITS: usize = 10 * 1024 * 1024 / 2;
+    let mut used = 0usize;
+    let mut old_size = 0usize;
+    for (key, old_value) in items {
+        let size = key.len().saturating_add(old_value.len());
+        used = used.saturating_add(size);
+        if key == name { old_size = size; }
+    }
+    let new_size = name.len().saturating_add(value.len());
+    new_size <= QUOTA_UNITS && (new_size <= old_size || used.saturating_sub(old_size).saturating_add(new_size) <= QUOTA_UNITS)
+}
+
 pub(crate) async fn serve(requests: LocalStorageRequests, stopped: smol::channel::Receiver<()>, profile: Option<PathBuf>) -> io::Result<()> {
     let mut storage = None;
     let mut persisted: Option<profile_sessions::SessionStorage> = None;
@@ -103,6 +116,10 @@ fn execute(storage: &mut Option<BrowserStorage>, profile: Option<&Path>, origin:
             let value = DomString(value.clone());
             let previous = database.get(&area, &name)?;
             if previous.as_ref() == Some(&value) { return Ok(LocalStorageOutcome::Mutation(None)); }
+            let items = database.entries(&area)?;
+            if !quota_allows(items.iter().map(|(key, value)| (key.0.as_slice(), value.0.as_slice())), &name.0, &value.0) {
+                return Ok(LocalStorageOutcome::Mutation(None));
+            }
             database.set(&area, &name, &value)?;
             order.insert(&name);
             match previous {
@@ -149,6 +166,9 @@ fn execute_session(storage: &mut Option<profile_sessions::SessionStorage>, memor
             if items.iter().find(|(key, _)| key == name).is_some_and(|(_, old)| old == value) {
                 return Ok(LocalStorageOutcome::Mutation(None));
             }
+            if !quota_allows(items.iter().map(|(key, value)| (key.as_slice(), value.as_slice())), name, value) {
+                return Ok(LocalStorageOutcome::Mutation(None));
+            }
             storage.set(namespace, origin, name, Some(value))?;
         }
         LocalStorageOperation::Remove { name } => {
@@ -161,4 +181,54 @@ fn execute_session(storage: &mut Option<profile_sessions::SessionStorage>, memor
         }
     }
     execute(memory, None, origin, request).map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{execute, execute_session};
+    use devtools_endpoint::local_storage::{LocalStorageOperation, LocalStorageOutcome};
+
+    struct Profile(std::path::PathBuf);
+    impl Drop for Profile {
+        fn drop(&mut self) { std::fs::remove_dir_all(&self.0).expect("remove quota test profile"); }
+    }
+
+    #[test]
+    fn rejected_quota_writes_do_not_reappear_after_profile_reopen() {
+        let path = std::env::temp_dir().join(format!("storage-quota-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let profile = Profile(path);
+        let origin = "https://quota.test";
+        let namespace = "1841bc88_e4bd_4a45_b447_7f4c8720c6b2";
+        let key = vec![0xd83d, 0xde00];
+        let exact = vec![b'x' as u16; 5 * 1024 * 1024 - 2];
+        let set = LocalStorageOperation::Set { name: key.clone(), value: exact.clone() };
+        let rejected = LocalStorageOperation::Set { name: vec![b'z' as u16], value: vec![] };
+        let mut local = None;
+        assert!(matches!(execute(&mut local, Some(&profile.0), origin, &set).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        assert!(matches!(execute(&mut local, Some(&profile.0), origin, &rejected).unwrap(), LocalStorageOutcome::Mutation(None)));
+        assert!(matches!(execute(&mut local, Some(&profile.0), "https://other.test", &rejected).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        drop(local);
+        let mut local = None;
+        let LocalStorageOutcome::Items(items) = execute(&mut local, Some(&profile.0), origin, &LocalStorageOperation::GetItems).unwrap() else { panic!("expected items") };
+        assert_eq!(items, vec![(key.clone(), exact.clone())]);
+        let shrink = LocalStorageOperation::Set { name: key.clone(), value: vec![b'x' as u16] };
+        assert!(matches!(execute(&mut local, Some(&profile.0), origin, &shrink).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        assert!(matches!(execute(&mut local, Some(&profile.0), origin, &rejected).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        drop(local);
+
+        let mut persisted = None;
+        let mut memory = None;
+        assert!(matches!(execute_session(&mut persisted, &mut memory, &profile.0, namespace, origin, &set).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        assert!(matches!(execute_session(&mut persisted, &mut memory, &profile.0, namespace, origin, &rejected).unwrap(), LocalStorageOutcome::Mutation(None)));
+        assert!(matches!(execute_session(&mut persisted, &mut memory, &profile.0, namespace, "https://other.test", &rejected).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        drop(persisted);
+        drop(memory);
+        let mut persisted = None;
+        let mut memory = None;
+        let LocalStorageOutcome::Items(items) = execute_session(&mut persisted, &mut memory, &profile.0, namespace, origin, &LocalStorageOperation::GetItems).unwrap() else { panic!("expected items") };
+        assert_eq!(items, vec![(key, exact)]);
+        assert!(matches!(execute_session(&mut persisted, &mut memory, &profile.0, namespace, origin, &shrink).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+        assert!(matches!(execute_session(&mut persisted, &mut memory, &profile.0, namespace, origin, &rejected).unwrap(), LocalStorageOutcome::Mutation(Some(_))));
+    }
 }
