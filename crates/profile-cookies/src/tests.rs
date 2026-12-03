@@ -5,7 +5,7 @@ use crate::chrome_time::ChromeTime;
 use crate::cookie::{CanonicalCookie, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
 use crate::cookie_crypto::CookieCrypto;
 use crate::cookie_crypto;
-use crate::cookie_store::{Batch, CommitProblem, CookieStore, LoadProblem, SessionCookies, StoreConfig, StoreError};
+use crate::cookie_store::{Batch, CommitProblem, CookieMutation, CookieStore, LoadProblem, SessionCookies, StoreConfig, StoreError};
 use crate::cookie_store;
 use sqlite::database::{Database, DatabaseOptions};
 use sqlite::sql_value::SqlValue;
@@ -274,6 +274,48 @@ fn a_commit_applies_each_operation_inside_one_transaction_and_reports_failures()
     let (loaded, _) = reload(&path, SessionCookies::Restore);
     let values: Vec<(&str, &str, i64)> = loaded.iter().map(|cookie| (cookie.name.as_str(), cookie.value.as_str(), cookie.last_access.windows_epoch_micros())).collect();
     assert_eq!(values, vec![("existing", "existing-value", CREATION + 1), ("fresh", "fresh-value", CREATION + DAY)]);
+}
+
+#[test]
+fn atomic_cookie_mutations_rollback_the_whole_batch_on_failure() {
+    let path = scratch("atomic-cookie-mutations");
+    let original = cookie("existing", "profile.test");
+    write(&path, std::slice::from_ref(&original));
+    let mut store = CookieStore::open(&path, config(SessionCookies::Restore)).expect("opens");
+    let replacement = { let mut value = original.clone(); value.value = "replacement".into(); value };
+    let fresh = cookie("fresh", "profile.test");
+    let failed = [CookieMutation::Delete(&original), CookieMutation::Add(&replacement),
+        CookieMutation::Add(&fresh), CookieMutation::Add(&fresh)];
+    assert!(matches!(store.apply_atomic(&failed), Err(StoreError::Transaction)));
+    assert!(matches!(store.apply_atomic(&[CookieMutation::Add(&fresh)]), Err(StoreError::Open)));
+    assert!(matches!(store.add(&fresh), Err(StoreError::Open)));
+    store.close().expect("closes");
+    let (loaded, _) = reload(&path, SessionCookies::Restore);
+    assert_eq!(loaded, [original.clone()], "a duplicate insert must not publish any partial batch");
+
+    let mut store = CookieStore::open(&path, config(SessionCookies::Restore)).expect("reopens");
+    store.apply_atomic(&[CookieMutation::Delete(&original), CookieMutation::Add(&replacement), CookieMutation::Add(&fresh)])
+        .expect("the ordered replacement and insert commit");
+    store.close().expect("closes");
+    let (loaded, _) = reload(&path, SessionCookies::Restore);
+    assert_eq!(loaded, [replacement, fresh]);
+}
+
+#[test]
+fn atomic_cookie_mutations_do_not_overtake_queued_store_operations() {
+    let path = scratch("atomic-cookie-pending");
+    let mut store = CookieStore::open(&path, config(SessionCookies::Restore)).expect("opens");
+    let pending = cookie("pending", "profile.test");
+    let newer = cookie("newer", "profile.test");
+    store.add(&pending).expect("queues the earlier operation");
+    assert!(matches!(store.apply_atomic(&[CookieMutation::Add(&newer)]), Err(StoreError::Step(_))));
+    assert_eq!(store.queued_operations(), 1);
+    store.flush().expect("flushes the original operation");
+    store.apply_atomic(&[CookieMutation::Add(&newer)]).expect("the later batch commits after flush");
+    store.close().expect("closes");
+    let (loaded, _) = reload(&path, SessionCookies::Restore);
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded.contains(&pending) && loaded.contains(&newer));
 }
 
 #[test]
