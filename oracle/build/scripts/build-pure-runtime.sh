@@ -23,7 +23,12 @@ jobs=${PURE_RUNTIME_JOBS:-$(nproc)}
 rm -rf "$prefix" "$build"
 mkdir -p "$prefix" "$build"
 
-apk add --no-cache make=4.4.1-r4 meson=1.11.1-r0
+curl -fsSL "https://mirror.17166969.xyz/current/alpine/keys/stuff-078fd572.rsa.pub" -o /etc/apk/keys/stuff-078fd572.rsa.pub
+printf '%s  %s\n' "720a05ea4b6dbac75d19bb8fd9540e5083a429f0023aeb2bb08f19f97a1eb8dd" /etc/apk/keys/stuff-078fd572.rsa.pub | sha256sum -c -
+apk add --no-cache \
+    --repository=https://mirror.17166969.xyz/current/alpine/v3.24/main \
+    --repository=https://mirror.17166969.xyz/current/alpine/v3.24/community \
+    make=4.4.1-r4 meson=1.11.1-r0
 
 export CC=/opt/chromium-llvm/bin/clang
 export CXX=/opt/chromium-llvm/bin/clang++
