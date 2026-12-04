@@ -28,6 +28,8 @@ make check lint
 
 `make check` verifies that the frozen tree, evidence, requirements and appliance contract are byte-identical to their manifests with no unlisted files, that the artifact lock is well formed, and that every relative documentation link resolves. It also checks that the frozen verifier runs on this host's Python, and that the oracle builder's pinned base image pulls and runs under Docker. The equivalence probe's self-test (`oracle/probes/equivalence/selftest.py`) must pass. Finally, a probe program built through kache for `x86_64-unknown-linux-musl` must link as a musl-dynamic PIE and run both directly and through `/lib/ld-musl-x86_64.so.1`. `make lint` runs shellcheck on the scripts.
 
+GitHub Actions runs `make lint` and `make test-ci` on pull requests and pushes to `main`. `make test-ci` runs the Rust tests of `cert-verify` and `tls-client`, the consumers of the owned webpki and rustls forks, so a fork refresh has a downstream canary. The full `make check` needs the Alpine campaign host and stays local.
+
 ## Artifacts
 
 `scripts/artifact fetch NAME` downloads a frozen artifact listed in `oracle/frozen/artifacts.lock` by digest into `$MANGANESE_STORE` (default `~/.local/share/manganese/store`) and verifies it, then prints its store path. `make artifact-selftest` exercises fetch against a `file://` blob base: a good blob is stored, a corrupted or truncated blob and a name missing from the lock are rejected, and a corrupted store entry is replaced. Publishing (`scripts/artifact publish REPOSITORY:TAG FILE...`) needs `oras`, the `stuff` CLI and its credentials, and access to the registry's private endpoint; a host without them keeps new artifacts in the local store.

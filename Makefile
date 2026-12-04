@@ -21,6 +21,10 @@ lint:
 .PHONY: test
 test: check
 
+.PHONY: test-ci
+test-ci:
+	cargo test --locked -p cert-verify -p tls-client
+
 .PHONY: artifact-selftest
 artifact-selftest:
 	sh scripts/artifact-selftest
