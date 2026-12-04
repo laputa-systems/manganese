@@ -1,6 +1,29 @@
 {
   "schema": 1,
   "tools": {
+    "git": {
+      "assets": {
+        "aarch64-apple-darwin": {
+          "name": "git-2.56.0-aarch64-apple-darwin.tar.xz",
+          "sha256": "6680820aa552fef036da99682bfcde9f71729b539b28477265119ea3d210ce26",
+          "size": 3104780
+        },
+        "aarch64-unknown-linux-musl": {
+          "name": "git-2.56.0-aarch64-unknown-linux-musl.tar.xz",
+          "sha256": "eee3a2cd638cab80d6a9a8ae4c33ec2faf7af78a498f3b88c8b98d54b140900b",
+          "size": 3767444
+        },
+        "x86_64-unknown-linux-musl": {
+          "name": "git-2.56.0-x86_64-unknown-linux-musl.tar.xz",
+          "sha256": "7482a9349ba0c41481113cb7e75fd98999ab20f968ed669a5dc8e4d2caad5ab0",
+          "size": 4289732
+        }
+      },
+      "product": "git",
+      "repository": "laputa-systems/git-build",
+      "tag": "release-3211f58f3c8a4128570080a811b9e1167eeffcfd",
+      "version": "2.56.0"
+    },
     "kache": {
       "assets": {
         "aarch64-apple-darwin": {

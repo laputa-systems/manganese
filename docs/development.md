@@ -11,7 +11,7 @@ sh scripts/setup-dev
 make check lint
 ```
 
-`scripts/setup-dev` is idempotent. It installs the packages below, starts Docker (through OpenRC when the host runs it, otherwise `dockerd` directly), installs the pinned Rust toolchain from `rust-toolchain.toml` through rustup, and installs kache from a pinned release after checking its SHA-256. It refuses any distribution other than Alpine. When it starts `dockerd` itself on an overlay-backed root, as inside a container, it uses the `vfs` storage driver, which is correct but slow and disk-hungry for the oracle builder image. Add `~/.cargo/bin` to `PATH` afterwards.
+`scripts/setup-dev` is idempotent. It installs the packages below, starts Docker (through OpenRC when the host runs it, otherwise `dockerd` directly), installs the pinned Rust toolchain from `rust-toolchain.toml` through rustup, and installs kache from a pinned release after checking its SHA-256, and installs git from the owned git-build release pinned in `.github/tools.lock.json` through `bootstrap/buildlib-run`, linking it into `~/.cargo/bin`. It refuses any distribution other than Alpine. When it starts `dockerd` itself on an overlay-backed root, as inside a container, it uses the `vfs` storage driver, which is correct but slow and disk-hungry for the oracle builder image. Add `~/.cargo/bin` to `PATH` afterwards.
 
 | Package | Consumer |
 |---|---|
@@ -20,7 +20,7 @@ make check lint
 | `docker`, `docker-cli-buildx` | The oracle builder image, the launch harness and container workloads |
 | `build-base`, `mold` | Linking Rust executables as musl-dynamic PIEs (`.cargo/config.toml`); GCC's static `libgcc_eh.a` supplies the unwinder through the alias `scripts/setup-dev` installs in `/usr/local/lib/manganese/static-unwind` |
 | `rustup` | The pinned nightly toolchain and its `x86_64-unknown-linux-musl` target |
-| `curl`, `ca-certificates`, `git`, `tar`, `xz` | Fetching pinned inputs and artifacts |
+| `curl`, `ca-certificates`, `tar`, `xz` | Fetching pinned inputs and artifacts, and the buildlib bootstrap shim |
 | `make`, `shellcheck` | `make check lint` |
 | `openssl` | The controlled `s_server` peer that terminates the static-RSA GCM suites in `crates/asm-headless-fetch/tests/tls_suites.rs` |
 

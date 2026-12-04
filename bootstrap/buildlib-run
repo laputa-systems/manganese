@@ -1,0 +1,130 @@
+#!/bin/sh
+set -eu
+
+fail() { printf 'buildlib-run: %s\n' "$*" >&2; exit 1; }
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+system=$(uname -s)
+machine=$(uname -m)
+loader=''
+case "$system:$machine" in
+    Darwin:arm64) target=aarch64-apple-darwin ;;
+    Linux:x86_64) target=x86_64-unknown-linux-musl; loader=/lib/ld-musl-x86_64.so.1 ;;
+    Linux:aarch64|Linux:arm64) target=aarch64-unknown-linux-musl; loader=/lib/ld-musl-aarch64.so.1 ;;
+    *) fail "unsupported host: $system $machine" ;;
+esac
+if [ "$system" = Darwin ]; then
+    # python-build's macOS CPython records minos 27.0 and segfaults silently on older macOS.
+    macos=$(sw_vers -productVersion 2>/dev/null) || fail 'cannot read the macOS version from sw_vers'
+    case "${macos%%.*}" in ''|*[!0-9]*) fail "cannot parse macOS version: $macos" ;; esac
+    [ "${macos%%.*}" -ge 27 ] || fail "macOS $macos is too old: python-build's CPython requires macOS 27 or newer"
+fi
+python_url='' python_size='' python_sha='' wheel_url='' wheel_sha=''
+while read -r kind a b c d extra; do
+    [ -z "${extra:-}" ] || fail 'invalid lock record'
+    case "$kind" in
+        release) ;;
+        wheel) [ -z "$wheel_url" ] || fail 'duplicate wheel'; wheel_url=$a; wheel_sha=$b ;;
+        python) if [ "$a" = "$target" ]; then
+            [ -z "$python_url" ] || fail 'duplicate python target'; python_url=$b; python_size=$c; python_sha=$d
+        fi ;;
+        *) fail "invalid lock record: $kind" ;;
+    esac
+done < "$script_dir/python.lock"
+for url in "$python_url" "$wheel_url"; do
+    case "$url" in https://*) ;; *) fail 'lock URLs must use https' ;; esac
+done
+case "$python_size" in ''|*[!0-9]*) fail 'invalid archive size' ;; esac
+for digest in "$python_sha" "$wheel_sha"; do
+    [ "${#digest}" -eq 64 ] || fail 'invalid sha256'
+    case "$digest" in *[!0-9a-f]*) fail 'invalid sha256' ;; esac
+done
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256() { sha256sum "$1"; }
+elif command -v shasum >/dev/null 2>&1; then
+    sha256() { shasum -a 256 "$1"; }
+else
+    fail 'install sha256sum or shasum'
+fi
+hash() {
+    output=$(sha256 "$1") || return
+    printf '%s\n' "$output" | cut -d ' ' -f 1
+}
+cache=${BUILDLIB_CACHE:-${XDG_CACHE_HOME:-${HOME:?HOME is required}/.cache}/laputa-buildlib}
+mkdir -p "$cache"
+cache=$(CDPATH='' cd -- "$cache" && pwd)
+tmp=$(mktemp -d "$cache/.buildlib-run.XXXXXXXX")
+lock=''
+cleanup() { [ -z "$lock" ] || rm -f "$lock"; rm -rf "$tmp"; }
+trap cleanup 0
+trap 'exit 1' HUP INT TERM
+acquire() {
+    lock_path=$cache/.$1.lock
+    tries=0
+    # The shell's noclobber open is O_EXCL. mkdir is not exclusive under every
+    # coreutils: uutils 0.10.0 on Ubuntu 26.04 lets concurrent callers succeed.
+    until (set -C; : > "$lock_path") 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 120 ] || fail 'timed out waiting for cache lock'
+        sleep 1
+    done
+    lock=$lock_path
+}
+release() { rm -f "$lock"; lock=''; }
+download() {
+    curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' -o "$tmp/download" "$1"
+    if [ -n "$2" ]; then
+        actual_size=$(wc -c < "$tmp/download" | tr -d ' ')
+        [ "$actual_size" = "$2" ] || fail "archive size mismatch: $actual_size != $2"
+    fi
+    actual_sha=$(hash "$tmp/download") || fail 'sha256 mismatch'
+    [ "$actual_sha" = "$3" ] || fail 'sha256 mismatch'
+}
+if [ -n "$loader" ] && [ ! -x "$loader" ]; then
+    fail "missing $loader; install musl >= 1.2.5 (Ubuntu 26.04+: apt-get install musl)"
+fi
+acquire "$python_sha"
+root=$cache/$python_sha
+if [ ! -d "$root" ]; then
+    download "$python_url" "$python_size" "$python_sha"
+    mkdir "$tmp/install"
+    tar -xJf "$tmp/download" -C "$tmp/install"
+    [ -f "$tmp/install/python/bin/python3.15" ] || fail 'archive lacks python/bin/python3.15'
+    mv "$tmp/install" "$root"
+fi
+python=$root/python/bin/python3.15
+if [ ! -f "$root/.smoke-ok" ]; then
+    if ! (unset PYTHONPATH PYTHONHOME; "$python" -c 'import sys') 2> "$tmp/smoke.err"; then
+        cat "$tmp/smoke.err" >&2
+        case "$(cat "$tmp/smoke.err")" in
+            *'Error relocating'*|*'symbol not found'*)
+                [ -z "$loader" ] || "$loader" 2>&1 || :
+                fail 'system musl too old: need >= 1.2.5' ;;
+        esac
+        fail 'python-build smoke failed'
+    fi
+    : > "$root/.smoke-ok"
+fi
+release
+if [ -n "${BUILDLIB_SRC:-}" ]; then
+    [ -f "$BUILDLIB_SRC/buildlib/__init__.py" ] || fail "BUILDLIB_SRC has no buildlib package: $BUILDLIB_SRC"
+    buildlib_path=$BUILDLIB_SRC
+else
+    acquire "$wheel_sha"
+    wheel_dir=$cache/$wheel_sha
+    buildlib_path=$wheel_dir/buildlib.whl
+    actual_sha=''
+    if [ -f "$buildlib_path" ]; then
+        actual_sha=$(hash "$buildlib_path") || actual_sha=''
+    fi
+    if [ "$actual_sha" != "$wheel_sha" ]; then
+        download "$wheel_url" '' "$wheel_sha"
+        mkdir -p "$wheel_dir"
+        mv "$tmp/download" "$buildlib_path"
+    fi
+    release
+fi
+rm -rf "$tmp"
+trap - 0 HUP INT TERM
+[ "${1:-}" != -- ] || shift
+PYTHONPATH=$buildlib_path${PYTHONPATH:+:$PYTHONPATH}; export PYTHONPATH
+exec "$python" "$@"
