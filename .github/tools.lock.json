@@ -1,6 +1,29 @@
 {
   "schema": 1,
   "tools": {
+    "cpython": {
+      "assets": {
+        "aarch64-apple-darwin": {
+          "name": "cpython-3.15.1-aarch64-apple-darwin.tar.xz",
+          "sha256": "1afacadb4e010e824a78cbe6fa289f84ec0ffdffef228d5234a1704cbfc706f1",
+          "size": 7363232
+        },
+        "aarch64-unknown-linux-musl": {
+          "name": "cpython-3.15.1-aarch64-unknown-linux-musl.tar.xz",
+          "sha256": "440a1906b979b16eff521811d77f54f146ff427d1e1f8c99497a73d8f4a0f94d",
+          "size": 8403972
+        },
+        "x86_64-unknown-linux-musl": {
+          "name": "cpython-3.15.1-x86_64-unknown-linux-musl.tar.xz",
+          "sha256": "cd45df116216a278a3a3e9cbb3e5f3be21f90dc8834729800fe9846d7b920c52",
+          "size": 9298056
+        }
+      },
+      "product": "cpython",
+      "repository": "laputa-systems/python-build",
+      "tag": "release-eba18a204a0a33a6470be0469390eb7ff3583eeb",
+      "version": "3.15.1"
+    },
     "git": {
       "assets": {
         "aarch64-apple-darwin": {

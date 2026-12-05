@@ -17,7 +17,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle' / 'launch'))
+sys.path.insert(0, str(ROOT / 'oracle' / 'harness' / 'cert-verify'))
 from cdp import Cdp
+import pki
 
 HOST = 'resumption.tls.test'
 
@@ -116,14 +118,13 @@ def browser(chrome: Path, profile: Path, spki: str):
 
 
 def generate(directory: Path) -> tuple[Path, Path, str]:
-    key = directory / 'key.pem'
+    key = pki.Key('rsa', 'resumption')
+    now = int(time.time())
+    certificate = pki.certificate(pki.cn(HOST), key, not_before=now - 3600, not_after=now + 2 * 86400,
+                                  extensions=(pki.san(('dns', HOST)),))
     cert = directory / 'cert.pem'
-    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2',
-                    '-keyout', str(key), '-out', str(cert), '-subj', f'/CN={HOST}',
-                    '-addext', f'subjectAltName=DNS:{HOST}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-    public_pem = subprocess.run(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'], capture_output=True, check=True).stdout
-    public_der = subprocess.run(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=public_pem, capture_output=True, check=True).stdout
-    return cert, key, base64.b64encode(hashlib.sha256(public_der).digest()).decode('ascii')
+    cert.write_text(pki.pem_encode(certificate.der, 'CERTIFICATE'))
+    return cert, key.path, base64.b64encode(hashlib.sha256(key.public).digest()).decode('ascii')
 
 
 def observe(client: Cdp) -> list[dict[str, object]]:
@@ -150,6 +151,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--chrome', required=True, type=Path)
     args = parser.parse_args()
+    if not ssl.OPENSSL_VERSION.startswith('Rustls '):
+        raise SystemExit(f'run this with the owned Rustls Python (python3.15 from scripts/setup-dev), not {ssl.OPENSSL_VERSION}')
     scratch = ROOT / '.work' / 'tmp'
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='tls-resumption-', dir=scratch) as directory:

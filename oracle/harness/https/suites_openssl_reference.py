@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Observe the frozen Chromium's outcome for each cipher suite it advertises.
+"""OpenSSL reference lane: the frozen Chromium's outcome for each cipher suite it advertises.
 
 The browser navigates through the shared HTTPS fixture's SOCKS5 sidecar; the sidecar forces one
 advertised suite per case with OpenSSL s_server (``-tls1_2 -cipher`` or ``-tls1_3 -ciphersuites``)
 and records the browser's error and the securityDetails it reports. The fixture PKI is the same one
-``witness.py`` uses. This is measurement, not acceptance: a refused suite is recorded, not failed.
+``witness.py`` uses. This is measurement against an OpenSSL peer, not acceptance: a refused suite
+is recorded, not failed. It runs only as ``make https-suites-openssl-reference``, in a sidecar image
+that installs OpenSSL for the purpose, and no ordinary lane starts it.
 """
 
 import json
@@ -15,7 +17,10 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/harness/https'))
 import fixture
+import launch
 from pki import Key
+
+REFERENCE_IMAGE = 'manganese-openssl-reference:1'
 
 DAY = 86400
 
@@ -59,15 +64,30 @@ def cases():
     for code, name, version, cipher, credential in SUITES:
         leaf, key = leaves[credential]
         built.append({'name': name, 'host': host(code), 'chain': [leaf, intermediate], 'key': key,
-                      'force': {'version': version, 'cipher': cipher}})
+                      'force': {'version': version, 'cipher': cipher, 'command': command(version, cipher),
+                                'chain_arguments': ['-cert_chain', '{chain}']}})
     return built, fixture.enterprise_policy(root.der), fixture.trust_entries(root.der)
+
+
+def command(version, cipher):
+    base = ['openssl', 's_server', '-accept', '127.0.0.1:{port}', '-cert', '{leaf}', '-key', '{key}', '-www', '-naccept', '1',
+            '-alpn', 'http/1.1', '-state']
+    if version == 'tls1.3':
+        return base + ['-tls1_3', '-ciphersuites', cipher]
+    return base + ['-tls1_2', '-cipher', cipher + ':@SECLEVEL=0']
+
+
+def ensure_reference_image():
+    if subprocess.run(['docker', 'image', 'inspect', REFERENCE_IMAGE], capture_output=True).returncode == 0:
+        return
+    subprocess.run(['docker', 'build', '-q', '--build-arg', f'BASE_IMAGE={launch.BASE_IMAGE}', '-t', REFERENCE_IMAGE, '-f',
+                    str(ROOT / 'oracle/harness/https/openssl-reference.Dockerfile'), str(ROOT / 'oracle/launch')], check=True)
 
 
 def main():
     built, policy, trust = cases()
-    tag = subprocess.run(['sh', str(ROOT / 'oracle/source-oracle'), 'image-tag'], capture_output=True, check=True,
-                         text=True).stdout.strip()
-    result = fixture.run(built, policy, trust, oracle=None, label='https-suites', sidecar_image=tag)
+    ensure_reference_image()
+    result = fixture.run(built, policy, trust, oracle=None, label='https-suites-openssl-reference', sidecar_image=REFERENCE_IMAGE)
     raw = json.loads(result['output'])
     codes = {name: code for code, name, *_ in SUITES}
     matrix = []

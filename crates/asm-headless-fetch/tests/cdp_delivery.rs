@@ -323,7 +323,7 @@ impl Drop for ResumptionPeer {
 
 #[test]
 fn resumed_document_uses_the_authenticated_session_identity() {
-    for (version, version_label) in [("-tls1_2", "TLS 1.2"), ("-tls1_3", "TLS 1.3")] {
+    for (version, version_label) in [("1.2", "TLS 1.2"), ("1.3", "TLS 1.3")] {
         check_document_resumption(version, version_label, |endpoint, relay| {
             NavigationService::start(endpoint, relay.address(), Arc::clone(relay.counter()), rsa_fixture_tls).unwrap()
         });
@@ -339,9 +339,13 @@ fn check_document_resumption(version: &str, version_label: &str, start: impl FnO
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
-    let child = Command::new("openssl").args(["s_server", "-accept", &address.to_string(), "-certform", "DER", "-cert", data.join("rsa-leaf.der").to_str().unwrap(), "-keyform", "DER", "-key", data.join("rsa-leaf.key.der").to_str().unwrap(), version, "-www", "-quiet"])
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("the TLS peer starts");
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let data = manifest.join("data");
+    let python = std::env::var("TLS_INTEROP_PYTHON").unwrap_or_else(|_| "python3.15".to_owned());
+    let child = Command::new(python)
+        .args(["-I", manifest.join("tests/support/rustls_peer.py").to_str().unwrap(), "--port", &address.port().to_string()])
+        .args(["--cert", data.join("rsa-leaf.der").to_str().unwrap(), "--key", data.join("rsa-leaf.key.der").to_str().unwrap(), "--tls-version", version])
+        .stdin(Stdio::null()).stdout(Stdio::null()).spawn().expect("the owned Rustls Python starts");
     let _peer = ResumptionPeer(child);
     let started = std::time::Instant::now();
     while TcpStream::connect(address).is_err() {

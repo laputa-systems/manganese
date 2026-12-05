@@ -1,11 +1,13 @@
+import base64
 import calendar
 import hashlib
 import ipaddress
 import os
 import pathlib
-import subprocess
-import tempfile
+import secrets
 import time
+
+import pki_crypto as signing
 
 HASHES = {'md5': hashlib.md5, 'sha1': hashlib.sha1, 'sha256': hashlib.sha256, 'sha384': hashlib.sha384, 'sha512': hashlib.sha512}
 DIGEST_INFO = {
@@ -138,12 +140,62 @@ def cn(text):
 
 
 KEY_DIR = pathlib.Path(__file__).resolve().parent / 'keys'
-SCRATCH = pathlib.Path(os.environ.get('TMPDIR', '/tmp')) / 'cert-verify-signing'
-CURVE_NAMES = {'P-224': 'secp224r1', 'P-256': 'prime256v1', 'P-384': 'secp384r1', 'P-521': 'secp521r1'}
+CURVE_OIDS = {'P-224': '1.3.132.0.33', 'P-256': '1.2.840.10045.3.1.7', 'P-384': '1.3.132.0.34', 'P-521': '1.3.132.0.35'}
+RSA_ENCRYPTION = '1.2.840.113549.1.1.1'
+EC_PUBLIC_KEY = '1.2.840.10045.2.1'
+ED25519 = '1.3.101.112'
 
 
-def openssl(*args, data=None):
-    return subprocess.run(['openssl', *args], input=data, stdout=subprocess.PIPE, check=True).stdout
+def parse_tlv(data, offset=0):
+    first = data[offset + 1]
+    if first & 0x80:
+        count = first & 0x7f
+        size = int.from_bytes(data[offset + 2:offset + 2 + count], 'big')
+        start = offset + 2 + count
+    else:
+        size = first
+        start = offset + 2
+    if start + size > len(data):
+        raise ValueError('truncated DER')
+    return data[offset], data[start:start + size], start + size
+
+
+def parse_children(content):
+    items = []
+    offset = 0
+    while offset < len(content):
+        tag, body, offset = parse_tlv(content, offset)
+        items.append((tag, body))
+    return items
+
+
+def pem_decode(text):
+    lines = [line for line in text.splitlines() if line and not line.startswith('-----')]
+    return base64.b64decode(''.join(lines))
+
+
+def pem_encode(der, label='PRIVATE KEY'):
+    body = base64.b64encode(der).decode()
+    wrapped = '\n'.join(body[index:index + 64] for index in range(0, len(body), 64))
+    return f'-----BEGIN {label}-----\n{wrapped}\n-----END {label}-----\n'
+
+
+def pkcs8(algorithm, private):
+    return seq(integer(0), algorithm, octets(private))
+
+
+def generate_pkcs8(kind, bits, curve, exponent):
+    if kind == 'rsa':
+        parameters = signing.rsa_generate(bits, exponent)
+        return pkcs8(seq(oid(RSA_ENCRYPTION), null()), seq(integer(0), *(integer(value) for value in parameters)))
+    if kind == 'ec':
+        group = signing.CURVES[curve]
+        private = signing.ec_generate(group)
+        x, y = signing.ec_public(group, private)
+        point = b'\x04' + x.to_bytes(group.size, 'big') + y.to_bytes(group.size, 'big')
+        body = seq(integer(1), octets(private.to_bytes(group.size, 'big')), explicit(1, bitstring(point)))
+        return pkcs8(seq(oid(EC_PUBLIC_KEY), oid(CURVE_OIDS[curve])), body)
+    return pkcs8(seq(oid(ED25519)), octets(secrets.token_bytes(32)))
 
 
 class Key:
@@ -153,16 +205,30 @@ class Key:
         self.path = KEY_DIR / f'{label}-{suffix}.pem'
         if not self.path.exists():
             KEY_DIR.mkdir(exist_ok=True)
-            if kind == 'rsa':
-                pem = openssl('genpkey', '-quiet', '-algorithm', 'RSA', '-pkeyopt', f'rsa_keygen_bits:{bits}', '-pkeyopt', f'rsa_keygen_pubexp:{exponent}')
-            elif kind == 'ec':
-                pem = openssl('genpkey', '-quiet', '-algorithm', 'EC', '-pkeyopt', f'ec_paramgen_curve:{CURVE_NAMES[curve]}', '-pkeyopt', 'ec_param_enc:named_curve')
-            else:
-                pem = openssl('genpkey', '-quiet', '-algorithm', 'ED25519')
             staged = self.path.with_suffix('.tmp')
-            staged.write_bytes(pem)
+            staged.write_text(pem_encode(generate_pkcs8(kind, bits, curve, exponent)))
             os.replace(staged, self.path)
-        self.public = openssl('pkey', '-in', str(self.path), '-pubout', '-outform', 'DER')
+        self.load(pem_decode(self.path.read_text()))
+
+    def load(self, der):
+        children = parse_children(parse_tlv(der)[1])
+        identifier = parse_children(children[1][1])
+        private_body = children[2][1]
+        if self.kind == 'rsa':
+            fields = [int.from_bytes(content, 'big') for _, content in parse_children(parse_tlv(private_body)[1])]
+            self.modulus, self.exponent, self.private_exponent = fields[1:4]
+            self.public = seq(seq(oid(RSA_ENCRYPTION), null()), bitstring(seq(integer(self.modulus), integer(self.exponent))))
+        elif self.kind == 'ec':
+            self.group = signing.CURVES[self.curve]
+            if identifier[1][1] != oid_body(CURVE_OIDS[self.curve]):
+                raise ValueError(f'{self.path} is not a {self.curve} key')
+            self.scalar = int.from_bytes(parse_children(parse_tlv(private_body)[1])[1][1], 'big')
+            x, y = signing.ec_public(self.group, self.scalar)
+            point = b'\x04' + x.to_bytes(self.group.size, 'big') + y.to_bytes(self.group.size, 'big')
+            self.public = seq(seq(oid(EC_PUBLIC_KEY), oid(CURVE_OIDS[self.curve])), bitstring(point))
+        else:
+            self.seed = parse_tlv(private_body)[1]
+            self.public = seq(seq(oid(ED25519)), bitstring(signing.ed25519_public(self.seed)))
 
     def spki(self, algorithm=None):
         if algorithm is None:
@@ -175,14 +241,14 @@ class Key:
         return (self.bits + 7) // 8
 
     def raw_rsa(self, block):
-        return openssl('pkeyutl', '-decrypt', '-inkey', str(self.path), '-pkeyopt', 'rsa_padding_mode:none', data=block)
+        return signing.rsa_private(self.modulus, self.private_exponent, block)
 
     def sign_pkcs1(self, digest_name, message):
-        if digest_name == 'md5':
-            digest = DIGEST_INFO['md5'] + hashlib.md5(message).digest()
-            size = self.modulus_size()
-            return self.raw_rsa(b'\x00\x01' + b'\xff' * (size - len(digest) - 3) + b'\x00' + digest)
-        return openssl('dgst', '-' + digest_name, '-sign', str(self.path), data=message)
+        digest = DIGEST_INFO[digest_name] + HASHES[digest_name](message).digest()
+        size = self.modulus_size()
+        if len(digest) + 11 > size:
+            raise ValueError(f'{digest_name} does not fit a {self.bits}-bit RSA key')
+        return self.raw_rsa(b'\x00\x01' + b'\xff' * (size - len(digest) - 3) + b'\x00' + digest)
 
     def sign_pss(self, digest_name, message, salt_length, mgf_digest=None):
         hasher = HASHES[digest_name]
@@ -199,14 +265,11 @@ class Key:
         return self.raw_rsa(b'\0' * (self.modulus_size() - len(block)) + block)
 
     def sign_ecdsa(self, digest_name, message):
-        return openssl('dgst', '-' + digest_name, '-sigopt', 'nonce-type:1', '-sign', str(self.path), data=message)
+        r, s = signing.ecdsa_sign(self.group, self.scalar, HASHES[digest_name](message).digest(), digest_name)
+        return seq(integer(r), integer(s))
 
     def sign_ed25519(self, message):
-        SCRATCH.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=SCRATCH) as staged:
-            staged.write(message)
-            staged.flush()
-            return openssl('pkeyutl', '-sign', '-rawin', '-inkey', str(self.path), '-in', staged.name)
+        return signing.ed25519_sign(self.seed, message)
 
 
 def mgf1(seed, size, hasher):
