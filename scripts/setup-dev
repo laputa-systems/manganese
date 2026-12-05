@@ -30,7 +30,7 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 # Consumers of each package are listed in docs/development.md.
 as_root apk add --no-cache \
     bash build-base ca-certificates curl docker docker-cli-buildx llvm make mold \
-    openssl python3 rustup shellcheck tar xz
+    python3 rustup shellcheck tar xz
 
 docker_ready() { docker info >/dev/null 2>&1; }
 if ! docker_ready; then
@@ -76,6 +76,10 @@ git_bin=$(cd "$root" && sh bootstrap/buildlib-run -m buildlib tools install git 
 [ -x "$git_bin/git" ] || fail "buildlib installed no git in $git_bin"
 mkdir -p "$cargo_bin"
 ln -sf "$git_bin/git" "$cargo_bin/git"
+
+cpython_bin=$(cd "$root" && sh bootstrap/buildlib-run -m buildlib tools install cpython --lock .github/tools.lock.json)
+[ -x "$cpython_bin/python3.15" ] || fail "buildlib installed no python3.15 in $cpython_bin"
+ln -sf "$cpython_bin/python3.15" "$cargo_bin/python3.15"
 
 kache_release=release-4fa9cb64a488daccde6cb203491f2e335a458647
 kache_want=$(printf '%s\n' "$kache_release" | sed 's/^release-//')

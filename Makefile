@@ -24,6 +24,17 @@ test: check
 .PHONY: test-ci
 test-ci:
 	cargo test --locked -p cert-verify -p tls-client
+	python3 -B oracle/harness/cert-verify/selftest.py
+
+.PHONY: openssl-reference
+openssl-reference:
+	command -v openssl >/dev/null || { echo "openssl-reference needs an explicitly installed openssl" >&2; exit 1; }
+	mkdir -p .work/tmp
+	TMPDIR=$(CURDIR)/.work/tmp CARGO_TARGET_DIR=$(CURDIR)/.work/tmp/target RUSTC_WRAPPER=kache cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test openssl_reference -- --ignored
+
+.PHONY: https-suites-openssl-reference
+https-suites-openssl-reference:
+	python3 -B oracle/harness/https/suites_openssl_reference.py
 
 .PHONY: artifact-selftest
 artifact-selftest:

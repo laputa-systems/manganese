@@ -74,21 +74,17 @@ def split_chain(path, name):
 
 
 def forced_server(case):
-    """An OpenSSL s_server that can select one advertised suite, on a free loopback port."""
+    """The case's forced-suite peer, started from its command template on a free loopback port."""
     force = case['force']
     probe = socket.socket()
     probe.bind(('127.0.0.1', 0))
     port = probe.getsockname()[1]
     probe.close()
     leaf, chain = split_chain(pathlib.Path(f"/fixture/{case['chain']}"), f"{case['name']}-{port}")
-    command = ['openssl', 's_server', '-accept', f'127.0.0.1:{port}', '-cert', str(leaf),
-               '-key', f"/fixture/{case['key']}", '-www', '-naccept', '1', '-alpn', 'http/1.1', '-state']
+    values = {'port': port, 'leaf': leaf, 'chain': chain, 'key': f"/fixture/{case['key']}"}
+    command = [part.format(**values) for part in force['command']]
     if chain.read_text():
-        command += ['-cert_chain', str(chain)]
-    if force['version'] == 'tls1.3':
-        command += ['-tls1_3', '-ciphersuites', force['cipher']]
-    else:
-        command += ['-tls1_2', '-cipher', force['cipher'] + ':@SECLEVEL=0']
+        command += [part.format(**values) for part in force['chain_arguments']]
     return port, subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
 
@@ -113,8 +109,9 @@ def bridge(left, right):
 
 
 def serve_forced(case, client):
-    if shutil.which('openssl') is None:
-        raise RuntimeError('openssl s_server is not installed in the sidecar image')
+    program = case['force']['command'][0]
+    if shutil.which(program) is None:
+        raise RuntimeError(f'{program} is not installed in the sidecar image')
     port, server = forced_server(case)
     upstream = None
     try:

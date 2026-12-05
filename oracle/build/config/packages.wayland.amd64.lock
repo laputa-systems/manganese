@@ -1,7 +1,7 @@
 {
   "architecture": "amd64",
   "base_release": "3.24.2",
-  "manifest_sha256": "43e546124fe3f8dd3838d7636219fb68b0994f44bd0a6c4c2ac02cc914d4acfb",
+  "manifest_sha256": "5a801ab1f4c0cac622d83d5850ad7fa725f77c6a7a49bbaffee623e29a418df4",
   "repositories": [
     "https://dl-cdn.alpinelinux.org/alpine/v3.24/main",
     "https://dl-cdn.alpinelinux.org/alpine/v3.24/community"
@@ -257,7 +257,6 @@
     "nss-tools-3.133-r0",
     "numactl-2.0.19-r0",
     "openjpeg-2.5.4-r2",
-    "openssl-3.5.9-r1",
     "opus-1.6.1-r0",
     "orc-0.4.41-r0",
     "pango-1.57.1-r0",
@@ -377,7 +376,6 @@
     "nspr-dev=4.38.2-r0",
     "nss-dev=3.133-r0",
     "nss-tools=3.133-r0",
-    "openssl=3.5.9-r1",
     "patch=2.8.1-r0",
     "perl=5.42.3-r0",
     "pkgconf=2.5.1-r0",
@@ -2076,13 +2074,6 @@
       "sha256": "e7d2189cda2725a262e77c60c6306401e149c748aed187ca36a5be0b86ea2c8c",
       "size": 135575,
       "version": "2.5.4-r2"
-    },
-    "openssl-3.5.9-r1": {
-      "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/openssl-3.5.9-r1.apk",
-      "sha512": "ad62f261c9a47a5cdbdfa26c853a1fe11d5dc474b68a68baa2da9f6f68735403a95df2494988d2b72adb85a09e30ef1b892232b6576a51eeccde486b95909960",
-      "sha256": "ed11241475e5757ce8eb9788b18116a804a579395d4813605df12989a2acbabf",
-      "size": 340122,
-      "version": "3.5.9-r1"
     },
     "opus-1.6.1-r0": {
       "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64/opus-1.6.1-r0.apk",

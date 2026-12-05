@@ -199,6 +199,14 @@ impl HttpsOrigin {
         if self.versions == Versions::Tls12Only {
             provider.tls13_cipher_suites = Default::default();
         }
+        if self.forced_suite.is_some() {
+            provider.tls12_cipher_suites.to_mut().extend([
+                rustls_graviola::suites::TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
+                rustls_graviola::suites::TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+                rustls_graviola::suites::TLS_RSA_WITH_AES_128_CBC_SHA,
+                rustls_graviola::suites::TLS_RSA_WITH_AES_256_CBC_SHA,
+            ]);
+        }
         let provider = Arc::new(provider);
         let (certificate, key) = match self.credential {
             Credential::Rsa => (RSA_LEAF, RSA_LEAF_KEY),

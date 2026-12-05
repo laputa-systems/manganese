@@ -22,7 +22,7 @@ STAGE_BUILDER_APKS = FETCH["stage_builder_apks"]
 
 class FetchInputsTest(unittest.TestCase):
     def test_builder_context_rechecks_exact_archive_bytes_and_rejects_unlocked_packages(self):
-        package = "openssl-3.5.9-r1"
+        package = "curl-8.23.0-r0"
         content = b"test package bytes"
         archive = {
             "url": f"https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/{package}.apk",
@@ -52,7 +52,7 @@ class FetchInputsTest(unittest.TestCase):
             STAGE_BUILDER_APKS(lock, "fixture lock", "arm64", cache)
 
     def test_builder_apks_fall_back_to_another_alpine_mirror_on_http_errors(self):
-        package = "openssl-3.5.9-r1"
+        package = "curl-8.23.0-r0"
         content = b"test package bytes"
         locked = f"https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/{package}.apk"
         archive = {"url": locked, "sha512": hashlib.sha512(content).hexdigest(), "size": len(content)}
@@ -92,7 +92,7 @@ class FetchInputsTest(unittest.TestCase):
         self.assertEqual(requested, [locked, mirror])
 
     def test_a_builder_apk_no_mirror_serves_names_the_package_and_each_url(self):
-        package = "openssl-3.5.9-r1"
+        package = "curl-8.23.0-r0"
         locked = f"https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/{package}.apk"
         archive = {"url": locked, "sha512": "0" * 128, "size": 1}
         lock = {"status": "resolved", "architecture": "arm64", "base_release": "3.24.2",
