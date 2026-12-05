@@ -545,3 +545,12 @@ sqlite-record:
 .PHONY: sqlite-anchor
 sqlite-anchor:
 	python3 -B oracle/harness/sqlite/anchor.py
+
+.PHONY: clean
+clean:
+	@for artifact in ./target; do \
+	  if test -L "$$artifact" || { test -e "$$artifact" && ! test -d "$$artifact"; }; then \
+	    printf 'make clean: %s must be a local build directory\n' "$$artifact" >&2; exit 1; \
+	  fi; \
+	done
+	rm -rf -- ./target
