@@ -28,8 +28,8 @@ safe Rust and pins RustFFT 6.4.1, the same backend, version and SIMD feature
 selection as the Chromium build. Its dependency tree has six normal
 dependencies beyond RustFFT, with no native library or runtime. RustFFT and
 the six crates are MIT or Apache-2.0. RustFFT contains unsafe SIMD and
-buffer-access kernels, and transpose and strength_reduce contain unsafe
-fast paths. The resolved transpose 0.2.3 includes the fix for
+buffer-access kernels. Transpose uses unchecked indexing, and num-traits
+uses a range-checked unsafe conversion primitive. Transpose 0.2.3 includes the fix for
 [RUSTSEC-2023-0080](https://rustsec.org/advisories/RUSTSEC-2023-0080.html).
 RustFFT is actively maintained. The small arithmetic dependencies have more
 infrequent releases and are pinned to Chromium's versions in
@@ -67,6 +67,8 @@ artifact store and verifies the locked input and output rows. The 1,399
 distinct inputs and results are published under
 `manganese/goldens:2026-12-12-audio-dsp-v2` with manifest
 `sha256:4236a68b4fcc1338da25b9c005ac2b4d670923657b096b960b70a1359aefa6b8`.
+The [acceptance receipt](acceptance.txt) records 354 seen, 354 holdout and
+20,000 fuzz cases. The frozen-browser run adds 72 exact observations.
 
 ## Box wire
 
