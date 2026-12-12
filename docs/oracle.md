@@ -524,7 +524,45 @@ request after the cookie changes, and a second disk hit on the replacement in th
 other browser. Both Manganese transports pass with current SHA-256 metadata and an
 entry seeded with the tagged legacy MD5 layout. Replacement entries use SHA-256.
 [Chromium Vary metadata](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_vary_data.cc)
-Run it with the extracted `hydrogen-r2-amd64` `chrome` executable:
+
+#### HTTP disk cache profile handoff
+
+The committed-document resource API shares the profile disk cache with navigation.
+Buffered GETs use the committed document's schemeful partition. Cached responses
+go through the current resource access policy, and cache hits do not reapply
+`Set-Cookie` or transport-security response side effects. Revalidation merges the
+304 before resource access checks and retains the encoded body. The browser
+queries the network cookie owner for the resource's SameSite context and partition
+when available. The worker checks that snapshot against the outgoing cookie
+header before using its validators. A changed snapshot triggers an unconditional
+network request.
+
+The Simple Cache backend uses Chromium's age-and-size score and its 95% and 90%
+byte watermarks with the service's 32 MiB disk budget. Associated stream files
+evict together. The service also caps the disk at 256 entries. A torn entry
+fails the stream checks and an origin refill can replace it. Mutations remove
+the persisted index so Hydrogen rebuilds it from the surviving streams on reopen.
+The [frozen profile witness](../oracle/harness/http-cache-profile/witness.py)
+exercises the document and resource API in both writer orders and both candidate
+transports. It checks the origin sequence and response bodies for two documents,
+gzip resources, Vary selection by language and cookie, 304 revalidation, and the
+recovery of a torn stream while the index is damaged. Both writers also fill a
+32 MiB cache with uncompressed resources. The next browser observes an origin
+refill for the aged resource and a disk hit for the fresh document.
+[Chromium Simple Cache eviction](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_index.cc)
+
+Run the witness with the verified Hydrogen executable. If the worktree path
+would exceed Hydrogen's singleton socket limit, give its scratch directory a
+short path under `$HOME/.s/`.
+
+```sh
+MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
+  cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session disk_cache_hands_off_documents_and_resources_with_recovery -- --ignored --exact
+```
+
+Run the other restart cases with the extracted `hydrogen-r2-amd64` `chrome`
+executable:
 
 ```sh
 MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \

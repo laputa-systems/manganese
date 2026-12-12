@@ -1,8 +1,11 @@
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use graviola::hashing::{Hash, Sha256};
 use rustix::fs::{self as fs_sys, AtFlags, Mode, OFlags};
 use sha1::{Digest, Sha1};
@@ -16,6 +19,9 @@ const SPARSE_VERSION: u32 = 9;
 const MAX_ENTRY_DATA: usize = 4 * 1024 * 1024;
 const MAX_ENTRY_FILE: usize = MAX_ENTRY_DATA + RECORD * 3 + 32;
 const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+const HIGH_WATERMARK: u64 = MAX_CACHE_BYTES - MAX_CACHE_BYTES / 20;
+const LOW_WATERMARK: u64 = MAX_CACHE_BYTES - 2 * (MAX_CACHE_BYTES / 20);
+const ESTIMATED_ENTRY_OVERHEAD: u64 = 512;
 const MAX_CACHE_ENTRIES: usize = 256;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -43,18 +49,19 @@ pub struct SparseStreams {
     pub ranges: Vec<SparseRange>,
 }
 
-/// Access to a Chromium Simple Cache directory while no other process has it open.
+/// Exclusive access to a Chromium Simple Cache directory through one instance.
 /// The cache directory path follows symlinks. The `index-dir` path component and entry
 /// reads reject symlinks. Removal acts on entry links themselves.
 /// A completed replacement is atomic but is not guaranteed durable across a crash.
 #[derive(Debug)]
 pub struct SimpleCache {
     directory: PathBuf,
+    operations: Mutex<()>,
 }
 
 impl SimpleCache {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
-        Self { directory: directory.into() }
+        Self { directory: directory.into(), operations: Mutex::new(()) }
     }
 
     /// Returns no entry when the file is absent, and InvalidData for a corrupt entry.
@@ -62,7 +69,16 @@ impl SimpleCache {
     /// # Errors
     /// Returns an I/O error if an existing entry cannot be opened, read or decoded.
     pub fn read(&self, key: &str) -> io::Result<Option<Streams>> {
-        read_file(&self.entry_path(key, "0"))?.map(|bytes| decode(key.as_bytes(), &bytes)).transpose()
+        let _operation = self.begin_operation()?;
+        self.read_dense(key)
+    }
+
+    fn read_dense(&self, key: &str) -> io::Result<Option<Streams>> {
+        read_file(&self.entry_path(key, "0"), |file, bytes| {
+            let streams = decode(key.as_bytes(), bytes)?;
+            let _ = file.set_times(fs::FileTimes::new().set_accessed(SystemTime::now()));
+            Ok(streams)
+        })
     }
 
     /// Reads a sparse file and its stream-zero metadata.
@@ -70,25 +86,27 @@ impl SimpleCache {
     /// # Errors
     /// Returns an I/O error if an existing stream is corrupt or exceeds the entry budget.
     pub fn read_sparse(&self, key: &str) -> io::Result<Option<SparseStreams>> {
-        let Some(streams) = self.read(key)? else { return Ok(None); };
-        let Some(bytes) = read_file(&self.entry_path(key, "s"))? else { return Ok(None); };
-        if !streams.body.is_empty() || streams.metadata.len() + bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
-        let ranges = decode_sparse(key.as_bytes(), &bytes)?;
-        Ok(Some(SparseStreams { metadata: streams.metadata, ranges }))
+        let _operation = self.begin_operation()?;
+        let Some(streams) = self.read_dense(key)? else { return Ok(None); };
+        read_file(&self.entry_path(key, "s"), |_, bytes| {
+            if !streams.body.is_empty() || streams.metadata.len() + bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
+            let ranges = decode_sparse(key.as_bytes(), bytes)?;
+            Ok(SparseStreams { metadata: streams.metadata, ranges })
+        })
     }
 
     /// Replaces a complete entry and invalidates Chromium's persisted index.
     ///
     /// # Errors
-    /// Returns StorageFull when recognized entries exceed the persistent budget.
-    /// Returns an I/O error if the entry is too large, corrupt or cannot be replaced.
+    /// Returns an I/O error if the entry exceeds the budget or cannot be replaced.
     pub fn write(&self, key: &str, metadata: &[u8], body: &[u8]) -> io::Result<()> {
         let data_len = key.len().checked_add(metadata.len()).and_then(|size| size.checked_add(body.len())).ok_or_else(too_large)?;
         if data_len > MAX_ENTRY_DATA { return Err(too_large()); }
         let bytes = encode(key.as_bytes(), metadata, body)?;
+        let _operation = self.begin_operation()?;
         fs::create_dir_all(&self.directory)?;
-        self.read(key)?;
-        self.check_capacity(key, bytes.len())?;
+        self.check_replacement(key)?;
+        self.make_room(key, bytes.len())?;
         self.invalidate_index()?;
         for suffix in ["1", "s"] {
             remove_if_present(&self.entry_path(key, suffix))?;
@@ -106,9 +124,10 @@ impl SimpleCache {
     pub fn write_sparse(&self, key: &str, metadata: &[u8], ranges: &[SparseRange]) -> io::Result<()> {
         let sparse = encode_sparse(key.as_bytes(), metadata.len(), ranges)?;
         let dense = encode(key.as_bytes(), metadata, &[])?;
+        let _operation = self.begin_operation()?;
         fs::create_dir_all(&self.directory)?;
-        self.read(key)?;
-        self.check_capacity(key, sparse.len() + dense.len())?;
+        self.check_replacement(key)?;
+        self.make_room(key, sparse.len() + dense.len())?;
         let pending_sparse = self.stage(key, &sparse)?;
         let pending_metadata = self.stage(key, &dense)?;
         self.invalidate_index()?;
@@ -122,9 +141,10 @@ impl SimpleCache {
     /// Removes an entry and its associated streams.
     ///
     /// # Errors
-    /// Returns InvalidData for a corrupt entry and an I/O error if removal fails.
+    /// Returns an I/O error if the entry cannot be removed.
     pub fn doom(&self, key: &str) -> io::Result<()> {
-        self.read(key)?;
+        let _operation = self.begin_operation()?;
+        self.check_replacement(key)?;
         self.invalidate_index()?;
         for suffix in ["0", "1", "s"] {
             remove_if_present(&self.entry_path(key, suffix))?;
@@ -137,6 +157,7 @@ impl SimpleCache {
     /// # Errors
     /// Returns an I/O error if the index cannot be invalidated or an entry cannot be removed.
     pub fn clear(&self) -> io::Result<()> {
+        let _operation = self.begin_operation()?;
         self.invalidate_index()?;
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
@@ -154,32 +175,63 @@ impl SimpleCache {
         Ok(())
     }
 
-    fn check_capacity(&self, key: &str, new_size: usize) -> io::Result<()> {
+    fn begin_operation(&self) -> io::Result<MutexGuard<'_, ()>> {
+        self.operations.lock().map_err(|_| io::Error::other("Chromium Simple Cache operation panicked"))
+    }
+
+    fn check_replacement(&self, key: &str) -> io::Result<()> {
+        read_file(&self.entry_path(key, "0"), |_, bytes| {
+            if let Some(stored) = stored_key(bytes)
+                && stored != key && filename(stored) == filename(key) {
+                return Err(invalid());
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn make_room(&self, key: &str, new_size: usize) -> io::Result<()> {
         let target = filename(key);
-        let mut hashes = BTreeSet::new();
+        let mut entries = BTreeMap::<String, EvictionEntry>::new();
         let mut size = new_size as u64;
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let name = entry.file_name();
             let name = name.as_encoded_bytes();
-            if !is_entry_filename(name) {
-                if name.starts_with(b"todelete_") {
-                    let info = fs::symlink_metadata(entry.path())?;
-                    if !info.is_file() { return Err(invalid()); }
-                    size = size.checked_add(info.len()).ok_or_else(storage_full)?;
-                }
+            if name.starts_with(b"todelete_") {
+                remove_if_present(&entry.path())?;
+                continue;
+            }
+            if !is_entry_filename(name) || &name[..16] == target.as_bytes() {
                 continue;
             }
             let info = fs::symlink_metadata(entry.path())?;
             if !info.is_file() { return Err(invalid()); }
-            let hash = name[..16].to_ascii_lowercase();
-            hashes.insert(hash);
-            if &name[..16] != target.as_bytes() {
-                size = size.checked_add(info.len()).ok_or_else(storage_full)?;
-            }
+            let hash = std::str::from_utf8(&name[..16]).expect("entry hashes are ASCII");
+            let group = entries.entry(hash.to_ascii_lowercase()).or_default();
+            let last_used = info.accessed().or_else(|_| info.modified()).unwrap_or(UNIX_EPOCH);
+            group.last_used = group.last_used.max(seconds_since_epoch(last_used));
+            group.size = group.size.checked_add(info.len()).ok_or_else(storage_full)?;
+            group.paths.push(entry.path());
+            size = size.checked_add(info.len()).ok_or_else(storage_full)?;
         }
-        hashes.insert(target.into_bytes());
-        if size > MAX_CACHE_BYTES || hashes.len() > MAX_CACHE_ENTRIES { return Err(storage_full()); }
+        let mut count = entries.len() + 1;
+        if size <= HIGH_WATERMARK && count <= MAX_CACHE_ENTRIES { return Ok(()); }
+        let byte_limit = if size > HIGH_WATERMARK { LOW_WATERMARK } else { HIGH_WATERMARK };
+        self.invalidate_index()?;
+        let now = seconds_since_epoch(SystemTime::now());
+        let mut oldest: Vec<_> = entries.into_iter().collect();
+        oldest.sort_unstable_by_key(|(_, entry)| {
+            let rounded = entry.size.saturating_add(255) / 256 * 256;
+            let score = now.saturating_sub(entry.last_used).saturating_mul(rounded.saturating_add(ESTIMATED_ENTRY_OVERHEAD));
+            (Reverse(score), entry.last_used)
+        });
+        for (_, entry) in oldest {
+            if size <= byte_limit && count <= MAX_CACHE_ENTRIES { break; }
+            for path in entry.paths { remove_if_present(&path)?; }
+            size -= entry.size;
+            count -= 1;
+        }
         Ok(())
     }
 
@@ -219,7 +271,18 @@ impl Drop for PendingFile {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
-fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+#[derive(Default)]
+struct EvictionEntry {
+    last_used: u64,
+    size: u64,
+    paths: Vec<PathBuf>,
+}
+
+fn seconds_since_epoch(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn read_file<T>(path: &Path, decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
     let file = match fs_sys::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -228,9 +291,16 @@ fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let info = file.metadata()?;
     if !info.is_file() || info.len() > MAX_ENTRY_FILE as u64 { return Err(invalid()); }
     let mut bytes = Vec::new();
-    file.take(MAX_ENTRY_FILE as u64 + 1).read_to_end(&mut bytes)?;
+    (&file).take(MAX_ENTRY_FILE as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
-    Ok(Some(bytes))
+    decode(&file, &bytes).map(Some)
+}
+
+fn stored_key(bytes: &[u8]) -> Option<&str> {
+    if magic(bytes, 0).ok()? != INITIAL || word(bytes, 8).ok()? != 5 { return None; }
+    let length = word(bytes, 12).ok()? as usize;
+    let key = bytes.get(RECORD..RECORD.checked_add(length)?)?;
+    std::str::from_utf8(key).ok()
 }
 
 fn is_entry_filename(name: &[u8]) -> bool {
@@ -482,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_corruption_and_does_not_replace_it() {
+    fn rejects_corruption_and_reopens_the_replacement() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
         let key = "1/0/http://example.test/";
@@ -492,8 +562,8 @@ mod tests {
         bytes[RECORD + key.len()] ^= 1;
         fs::write(&path, &bytes).unwrap();
         assert_eq!(cache.read(key).unwrap_err().kind(), ErrorKind::InvalidData);
-        assert_eq!(cache.write(key, b"new", b"body").unwrap_err().kind(), ErrorKind::InvalidData);
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        cache.write(key, b"new", b"replacement").unwrap();
+        assert_eq!(cache.read(key).unwrap().unwrap(), Streams { metadata: b"new".to_vec(), body: b"replacement".to_vec() });
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -516,15 +586,26 @@ mod tests {
     }
 
     #[test]
-    fn refuses_new_writes_at_persisted_capacity_without_evicting() {
+    fn evicts_old_entries_to_the_low_watermark_as_a_group() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
         fs::create_dir_all(&directory).unwrap();
-        let existing = directory.join("0000000000000001_0");
-        fs::File::create(&existing).unwrap().set_len(32 * 1024 * 1024).unwrap();
+        cache.write("old", b"headers", b"old body").unwrap();
+        cache.write("recent", b"headers", b"recent body").unwrap();
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(100);
+        for suffix in ["0", "1", "s"] {
+            let path = cache.entry_path("old", suffix);
+            let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path).unwrap();
+            if suffix == "1" { file.set_len(HIGH_WATERMARK).unwrap(); }
+            file.set_times(fs::FileTimes::new().set_accessed(old_time)).unwrap();
+        }
         fs::write(directory.join("unrelated"), b"keep").unwrap();
-        assert_eq!(cache.write("new", b"headers", b"body").unwrap_err().kind(), ErrorKind::StorageFull);
-        assert_eq!(fs::metadata(existing).unwrap().len(), 32 * 1024 * 1024);
+        SimpleCache::new(&directory).write("new", b"headers", b"body").unwrap();
+        assert_eq!(cache.read("old").unwrap(), None);
+        assert!(!cache.entry_path("old", "1").exists());
+        assert!(!cache.entry_path("old", "s").exists());
+        assert_eq!(cache.read("recent").unwrap().unwrap().body, b"recent body");
+        assert_eq!(cache.read("new").unwrap().unwrap().body, b"body");
         assert_eq!(fs::read(directory.join("unrelated")).unwrap(), b"keep");
         fs::remove_dir_all(directory).unwrap();
     }
@@ -535,31 +616,36 @@ mod tests {
         let cache = SimpleCache::new(&directory);
         cache.write("key", b"headers", b"body").unwrap();
         let entry_size = fs::metadata(cache.entry_path("key", "0")).unwrap().len();
-        fs::File::create(directory.join("0000000000000001_0")).unwrap().set_len(32 * 1024 * 1024 - entry_size).unwrap();
+        let other = directory.join("0000000000000001_0");
+        fs::File::create(&other).unwrap().set_len(HIGH_WATERMARK - entry_size).unwrap();
         cache.write("key", b"headers", b"data").unwrap();
         assert_eq!(cache.read("key").unwrap().unwrap().body, b"data");
+        assert!(other.exists());
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn counts_interrupted_temporary_files_against_the_budget() {
+    fn reclaims_interrupted_temporary_files_before_checking_capacity() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
         fs::create_dir_all(&directory).unwrap();
         let old_temp = directory.join("todelete_0123456789abcdef_1_0");
         fs::File::create(&old_temp).unwrap().set_len(32 * 1024 * 1024).unwrap();
-        assert_eq!(cache.write("new", b"headers", b"body").unwrap_err().kind(), ErrorKind::StorageFull);
-        assert!(old_temp.exists());
+        cache.write("new", b"headers", b"body").unwrap();
+        assert!(!old_temp.exists());
+        assert_eq!(cache.read("new").unwrap().unwrap().body, b"body");
         fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
-    fn refuses_writes_over_the_entry_count_or_stream_limit() {
+    fn evicts_at_the_entry_count_limit_and_refuses_oversized_streams() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
         fs::create_dir_all(&directory).unwrap();
         for index in 0..256 { fs::write(directory.join(format!("{index:016x}_0")), b"").unwrap(); }
-        assert_eq!(cache.write("new", b"", b"body").unwrap_err().kind(), ErrorKind::StorageFull);
+        cache.write("new", b"", b"body").unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), MAX_CACHE_ENTRIES);
+        assert_eq!(cache.read("new").unwrap().unwrap().body, b"body");
         cache.clear().unwrap();
         assert_eq!(cache.write("new", b"", &vec![0; 4 * 1024 * 1024]).unwrap_err().kind(), ErrorKind::InvalidInput);
         fs::remove_dir_all(directory).unwrap();

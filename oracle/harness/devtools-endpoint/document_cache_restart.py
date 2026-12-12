@@ -25,11 +25,15 @@ from witness_signals import run_interruptible
 
 
 @contextmanager
-def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = ()) -> Iterator[Cdp]:
+def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = (),
+                   disk_size: int | None = None) -> Iterator[Cdp]:
     switches = [switch for switch in appliance.HEADLESS_SWITCHES if not switch.startswith('--disk-cache-dir=')]
     if disable_features:
         switches = [f'{switch},{",".join(disable_features)}' if switch.startswith('--disable-features=') else switch
                     for switch in switches]
+    if disk_size is not None:
+        switches = [switch for switch in switches if not switch.startswith('--disk-cache-size=')]
+        switches.append(f'--disk-cache-size={disk_size}')
     args = [
         browser, *switches, '--no-sandbox', '--no-first-run', '--no-default-browser-check',
         '--remote-debugging-port=0', f'--user-data-dir={profile}', f'--disk-cache-dir={disk}',
@@ -55,12 +59,13 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disa
 
 
 @contextmanager
-def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = ()) -> Iterator[Cdp]:
+def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = (),
+                    disk_size: int | None = None) -> Iterator[Cdp]:
     if browser is None:
         print('start', flush=True)
         launch = nullcontext(Cdp.connect(input()))
     else:
-        launch = frozen_browser(browser, profile, disk, relay, disable_features=disable_features)
+        launch = frozen_browser(browser, profile, disk, relay, disable_features=disable_features, disk_size=disk_size)
     with launch as client:
         try:
             yield client

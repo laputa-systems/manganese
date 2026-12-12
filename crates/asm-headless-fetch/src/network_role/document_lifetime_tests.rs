@@ -920,6 +920,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
         let url = "http://forms.test/resource";
         let fields = RequestFields::from_info(crate::navigation_request_info(url), socket.context_headers.get());
         socket.send(&ClientMessage::Fetch { id: 1, url: url.into(), parameters: RequestParameters::Resource { fields, pool_key: None,
+            capture_cache_body: false,
             cookie_policy: Some(ResourceCookies::Include(ResourceContext { same_site: true, partition: None, partitioned_only: false })) }, trace: false }).await.unwrap();
         let mut committed = false;
         loop {
@@ -941,6 +942,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
         let cross = "http://forms.test/cross";
         let fields = RequestFields::from_info(crate::navigation_request_info(cross), socket.context_headers.get());
         socket.send(&ClientMessage::Fetch { id: 2, url: cross.into(), parameters: RequestParameters::Resource { fields, pool_key: None,
+            capture_cache_body: false,
             cookie_policy: Some(ResourceCookies::Include(ResourceContext { same_site: false, partition: None, partitioned_only: false })) }, trace: false }).await.unwrap();
         loop {
             match socket.receive::<ServerMessage>().await.unwrap().unwrap() {
@@ -957,6 +959,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
         let omitted = "http://forms.test/omitted";
         let fields = RequestFields::from_info(crate::navigation_request_info(omitted), socket.context_headers.get());
         socket.send(&ClientMessage::Fetch { id: 3, url: omitted.into(), parameters: RequestParameters::Resource { fields, pool_key: None,
+            capture_cache_body: false,
             cookie_policy: Some(ResourceCookies::Omit) }, trace: false }).await.unwrap();
         loop {
             match socket.receive::<ServerMessage>().await.unwrap().unwrap() {
@@ -1119,9 +1122,21 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         assert_eq!(response.response.status, 200);
         let target = "http://forms.test/resource";
         let fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
-        let unsupported = RequestParameters::Resource { fields, pool_key: None, cookie_policy: None };
+        let unsupported = RequestParameters::Resource { fields, pool_key: None, cookie_policy: None, capture_cache_body: false };
         let error = documents.request(target, unsupported, |_| Ok(HeadAction::Read)).await.err().expect("missing policy must be rejected");
         assert!(matches!(error, RequestError::Control(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied));
+        let context = super::cookie_persistence::ResourceContext { same_site: true, partition: None, partitioned_only: false };
+        let header = documents.resource_cookie_header(target, &context).await.unwrap();
+        assert!(header.contains("hop=one") && header.contains("fallback=three"), "{header}");
+        let blocked = super::cookie_persistence::ResourceContext { partitioned_only: true, ..context.clone() };
+        assert_eq!(documents.resource_cookie_header(target, &blocked).await.unwrap(), "");
+        let mut fields = RequestFields::from_info(crate::navigation_request_info(target), documents.headers.as_ref());
+        fields.expect_current_cookie_line();
+        fields.use_cookie_owner();
+        let stale = RequestParameters::Resource { fields, pool_key: None, capture_cache_body: true,
+            cookie_policy: Some(super::cookie_persistence::ResourceCookies::Include(context)) };
+        let outcome = documents.request(target, stale, |_| panic!("a stale cookie snapshot must fail before the response head")).await;
+        assert!(matches!(outcome, Err(RequestError::Network(super::ERR_COOKIE_SNAPSHOT_CHANGED))));
         use crate::resource_fetch::{CorsRequest, HopOrigin, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceResponse, ResourceTransport};
         use cookies::{CookieJar, ResourceCookieContext, ResourceSameSite};
         use net_policy::cors::CredentialsMode;
@@ -1132,7 +1147,7 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         let transport = ResourceTransport::Process(&documents);
         let policy = || ResourceHopPolicy { mode: ResourceMode::SameOrigin, redirect: None, origin: HopOrigin::Unchanged,
             referrer: "http://forms.test/", referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN,
-            preflights: None, transport_security: None, top_level_site: None };
+            preflights: None, transport_security: None, top_level_site: None, cache: None };
         let request = |credentials| CorsRequest { document_url: "http://forms.test/", url: target, method: http::Method::GET, headers: &headers,
             body: Vec::new(), credentials, cookies: Some(ResourceCookieAccess { jar: &jar, context: context.clone() }) };
         let response = transport.fetch(request(CredentialsMode::Include), policy(), None, None).await.unwrap();
@@ -1232,7 +1247,7 @@ fn staged_cookie_worker_rejects_malformed_oversized_and_misordered_owner_traffic
     let resource = || {
         let fields = RequestFields::from_info(crate::navigation_request_info("http://forms.test/resource"), None);
         to_value(ClientMessage::Fetch { id: 1, url: "http://forms.test/resource".into(),
-            parameters: RequestParameters::Resource { fields, pool_key: None, cookie_policy: Some(ResourceCookies::Omit) }, trace: false }).unwrap()
+            parameters: RequestParameters::Resource { fields, pool_key: None, cookie_policy: Some(ResourceCookies::Omit), capture_cache_body: false }, trace: false }).unwrap()
     };
     let mut invalid_enum = row.clone();
     invalid_enum["priority"] = json!(42);

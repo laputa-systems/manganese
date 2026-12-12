@@ -202,7 +202,7 @@ impl PageNetwork {
         if url.starts_with("http://") {
             http_navigate(local.relay, counter, url, headers, None, log, cdp, crate::content_decoding::BodyMode::Document).await
         } else {
-            let head = |_, fields: &[(&[u8], &[u8])]| {
+            let head = |_, fields: &[(&[u8], &[u8])], _: &str, _: &str| {
                 self.transport_security.authenticated_head(url, fields);
                 crate::resource_fetch::HeadAction::Read.into()
             };
@@ -1105,7 +1105,7 @@ impl PageNetwork {
                 body: request.body.clone(), credentials: request.credentials, cookies };
             let preflights = top_level_site.as_ref().map(|site| PreflightPartition { browser: &self.preflights, site });
             let policy = ResourceHopPolicy { mode: request.mode, origin, referrer: &referrer, referrer_policy, preflights,
-                transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref(), redirect: Some(request.redirect) };
+                transport_security: Some(&self.transport_security), top_level_site: top_level_site.as_deref(), redirect: Some(request.redirect), cache: Some(&self.cache) };
             let mut upload = request.upload.take();
             let streamed = upload.is_some();
             let reader = upload.as_mut().map(|reader| &mut **reader as &mut (dyn futures_io::AsyncRead + Send + Unpin));
