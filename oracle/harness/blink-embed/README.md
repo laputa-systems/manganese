@@ -1,6 +1,6 @@
 # Blink document reference
 
-Run this witness against the retained production Chromium output. It uses Blink's
+Run this witness against the retained Chromium engines. It uses Blink's
 public view, frame, widget and navigation interfaces. A Rust entry point reads
 the parsed DOM text with JavaScript disabled. A second invocation enables
 JavaScript, changes the same element in the frame's main world and observes
@@ -26,14 +26,25 @@ flock /tmp/stuff-build-slot-1.lock timeout -k 30 2700 docker run --rm --network=
   -v manganese-oracle-work-amd64:/source:ro -v "$PWD:/lane" \
   -v "$HOME/.rustup/toolchains/nightly-2026-11-09-x86_64-unknown-linux-musl:/rust-toolchain:ro" \
   -v /usr/local/lib/manganese/static-unwind:/static-unwind:ro \
-  manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67 \
-  python3 -B /lane/oracle/harness/blink-embed/reference.py \
-  --cargo-host --quick-link --gn-output /source/out/chromium-wayland-release --output /lane/.work/tmp/blink-cargo \
-  --rustc /rust-toolchain/bin/rustc --cxx /opt/chromium-llvm/bin/clang++ \
-  --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind \
-  --static-expat /lane/.work/tmp/blink-libexpat.a
+  -e TMPDIR=/lane/.work/tmp -e KACHE_DISABLED=1 \
+  --entrypoint sh sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 -ec '
+    recipe=/lane/oracle/harness/blink-embed
+    python3 -B "$recipe/prepare-noglib.py" --source /source --output "$TMPDIR/blink-gn"
+    python3 -B "$recipe/reference.py" --cargo-host --quick-link \
+      --gn-output "$TMPDIR/blink-gn/out/blink-noglib" --output "$TMPDIR/blink-cargo" \
+      --rustc /rust-toolchain/bin/rustc --cxx /opt/chromium-llvm/bin/clang++ \
+      --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind \
+      --static-expat "$TMPDIR/blink-libexpat.a"
+  '
 export BLINK_OUTPUT="$TMPDIR/blink-cargo"
 ```
+
+The preparation step turns off `use_glib` and `use_gio` in the pinned GN
+configuration. It rebuilds the message-pump selection, the GIO proxy config
+and the affected UI objects using that graph. It uses Chromium's epoll pump
+and Wayland fd watcher, and rearchives base and net from the new member lists.
+The remaining objects and generated inputs come from the pinned source-oracle
+build. This recipe qualifies the exploratory renderer's lazy link closure.
 
 The diagnostic `--quick-link` uses eight ThinLTO workers and sets both LTO
 optimization and code generation to level zero. Omit the flag for the
@@ -76,12 +87,12 @@ without competing definitions. Omit `--cargo-host` to reproduce the no-std
 reference with the same production graph. Neither route proves cross-runtime
 unwinding or allocation interoperability. The host uses panic=abort.
 
-The reference still needs system GLib and its dependencies at runtime. Its production
+The reference embeds ICU data and the V8 snapshot and needs no system GLib. Its
 Chrome link edge supplies V8 together with Blink. The separate
 [`v8_monolith` probe](../../probes/engine/linux/README.md) generates a
 different graph without the external snapshot. Static Expat
 removes the direct Expat dependency. The approved per-object inventory,
-musl-only link and offline product integration remain open. The standalone child memory
+shipping binary and offline product integration remain open. The standalone child memory
 coordinator still needs a browser-owned memory policy service.
 
 To compare the document-service handoff with Hydrogen, first build the reference

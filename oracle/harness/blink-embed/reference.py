@@ -1,4 +1,4 @@
-"""Build an early Blink embedding witness from a pinned production GN output."""
+"""Build a Blink embedding witness with the pinned no-GLib/GIO GN plan."""
 
 import argparse
 import hashlib
@@ -17,9 +17,11 @@ from witness_signals import run_interruptible
 
 
 MUSL_LOADER = '/lib/ld-musl-x86_64.so.1'
-RENDERER_LIBS = {'-ldl', '-lpthread', '-lrt', '-lresolv', '-lm', '-lglib-2.0', '-lexpat'}
+RENDERER_LIBS = {'-ldl', '-lpthread', '-lrt', '-lresolv', '-lm', '-lexpat'}
 EXCLUDED_SUPPORT_ARCHIVES = {'libmount.a', 'libcap.a', 'libseccomp.a', 'libelf.a', 'libbsd.a',
-                             'libstdc++.a', 'libintl.a'}
+                             'libstdc++.a', 'libintl.a', 'libglib-2.0.a', 'libgio-2.0.a',
+                             'libgobject-2.0.a', 'libgmodule-2.0.a', 'libgthread-2.0.a',
+                             'libpcre2-8.a', 'libpcre2-16.a', 'libpcre2-32.a', 'libpcre2-posix.a'}
 
 
 def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None,
@@ -42,7 +44,7 @@ def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | N
 
 def check_native_support(stage: Path, needed: list[str], excluded: set[str], static_expat: bool,
                          cwd: Path) -> None:
-    allowed = {'libc.musl-x86_64.so.1', 'libglib-2.0.so.0'}
+    allowed = {'libc.musl-x86_64.so.1'}
     if not static_expat:
         allowed.add('libexpat.so.1')
     if unexpected := set(needed) - allowed:
@@ -55,14 +57,14 @@ def check_native_support(stage: Path, needed: list[str], excluded: set[str], sta
         for line in reasons:
             _, provider, _ = line.rstrip('\n').split('\t')
             name = Path(provider.partition('(')[0]).name
-            if name in excluded:
+            if name in EXCLUDED_SUPPORT_ARCHIVES or name in excluded:
                 raise ValueError(f'unexpected renderer archive: {provider}')
 
     dependencies = run([MUSL_LOADER, '--list', str(stage / 'blink-host')], cwd, capture=True, timeout=30)
     assert dependencies is not None
     (stage / 'loader-libraries.txt').write_bytes(dependencies)
     loaded = {Path(line.split()[0]).name for line in dependencies.decode().splitlines() if line.strip()}
-    allowed.update({Path(MUSL_LOADER).name, 'libintl.so.8', 'libpcre2-8.so.0'})
+    allowed.add(Path(MUSL_LOADER).name)
     if unexpected := loaded - allowed:
         raise ValueError(f'unexpected renderer loader dependency: {sorted(unexpected)}')
 
@@ -79,6 +81,21 @@ def check_session_input(command: list[str], cwd: Path) -> None:
                 continue
             raise
         raise ValueError('session accepted malformed navigation input')
+
+
+def ninja_edge(path: Path, edge: str) -> tuple[list[str], dict[str, str]]:
+    lines = iter(path.read_text().splitlines())
+    for line in lines:
+        if line.startswith(edge):
+            inputs = line.removeprefix(edge).split(' | ', 1)[0].split()
+            variables = {}
+            for value in lines:
+                if not value.startswith('  '):
+                    break
+                key, value = value.split('=', 1)
+                variables[key.strip()] = value.strip()
+            return inputs, variables
+    raise ValueError(f'missing pinned Ninja edge: {path}: {edge}')
 
 
 def main() -> None:
@@ -100,15 +117,21 @@ def main() -> None:
     if output.is_relative_to(out) or output.exists():
         parser.error('output must be a new directory outside the GN output')
     pins = {
-        'args.gn': 'decfbfc4c83745b54a702f1bb39a2c9565dd4d768c815f4ba7426a651c2963ba',
-        'obj/chrome/chrome_initial.ninja': 'aa9c208592fe365b6ff45a8d9adfc49c4a05539f3550fce4612e32b2a55da987',
-        'obj/third_party/blink/renderer/core/core.ninja': '2a671cc3aa6125a83bc1d2bb8ffb25113fdc6b87a4953b4356d6f53215075400',
+        'args.gn': '08a929e61784fe689d618f258c93177df47ed02b67c2540b35c07ef5a5896f4e',
+        'obj/chrome/chrome_initial.ninja': 'f3857ecfb550be51c39b45daf1c03e92a4edccb3869d69fe0609a0a4a93f4e24',
+        'obj/third_party/blink/renderer/core/core.ninja': 'd3644cd7523d015324ed505c1b3eb94d0e9b8b6cb3eaaa07686fdd2f230ca261',
         'snapshot_blob.bin': '29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e',
         'icudtl.dat': 'e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2',
     }
     for relative, expected in pins.items():
-        with (out / relative).open('rb') as source:
-            actual = hashlib.file_digest(source, 'sha256').hexdigest()
+        if relative.endswith('.ninja'):
+            toolchain = '/opt/chromium-llvm/'
+            prefix = os.path.relpath(toolchain, out) + '/'
+            manifest = (out / relative).read_bytes().replace(prefix.encode(), toolchain.encode())
+            actual = hashlib.sha256(manifest).hexdigest()
+        else:
+            with (out / relative).open('rb') as source:
+                actual = hashlib.file_digest(source, 'sha256').hexdigest()
         if actual != expected:
             raise ValueError(f'pinned GN input differs: {relative}: {actual}')
     resources = {**os.environ, 'BLINK_ICU_DATA': str(out / 'icudtl.dat'), 'BLINK_V8_SNAPSHOT': str(out / 'snapshot_blob.bin')}
@@ -120,19 +143,7 @@ def main() -> None:
                 compile_flags[name] = shlex.split(line.split(' = ', 1)[1])
     if compile_flags.keys() != set(names):
         raise ValueError('incomplete Blink compiler flags')
-    lines = (out / 'obj/chrome/chrome_initial.ninja').read_text().splitlines()
-    for index, line in enumerate(lines):
-        if line.startswith('build ./chrome: link '):
-            edge = line.split(' link ', 1)[1].split(' | ', 1)[0].split()
-            variables = {}
-            for value in lines[index + 1:]:
-                if not value.startswith('  '):
-                    break
-                key, value = value.split('=', 1)
-                variables[key.strip()] = value.strip()
-            break
-    else:
-        raise ValueError('production Chrome link edge missing')
+    edge, variables = ninja_edge(out / 'obj/chrome/chrome_initial.ninja', 'build ./chrome: link ')
     objects = [name for name in edge if name.endswith('.o')]
     archives = [name for name in edge if name.endswith('.a')]
     if not objects or not archives:
@@ -145,7 +156,7 @@ def main() -> None:
     if len(compiler_runtime) != 1 or not RENDERER_LIBS <= set(chrome_libs):
         raise ValueError('unexpected production runtime library flags')
     libs = [*compiler_runtime, *(lib for lib in chrome_libs if lib in RENDERER_LIBS)]
-    excluded = EXCLUDED_SUPPORT_ARCHIVES | {
+    excluded = {
         f'lib{lib[2:]}.a' for lib in chrome_libs if lib.startswith('-l') and lib not in RENDERER_LIBS
     }
     if args.static_expat:
@@ -174,6 +185,8 @@ def main() -> None:
             os.rename(stage, output)
             print(f'Blink frame, script probe and Rust host compiled: {output}', flush=True)
             return
+        # Thin archive members are relative to the archive's physical directory.
+        archives = [str((out / archive).resolve(strict=True)) for archive in archives]
         response = stage / 'production-link.rsp'
         cache = output.parent / 'blink-thinlto-cache'
         cache.mkdir(exist_ok=True)
@@ -214,12 +227,12 @@ def main() -> None:
         os.rename(stage, output)
         binary = output / 'blink-host'
         with tempfile.TemporaryDirectory(dir=output.parent) as cwd:
-            for launcher in ([str(binary)], [MUSL_LOADER, str(binary)]):
+            for launch, launcher in (('direct', [str(binary)]), ('musl loader', [MUSL_LOADER, str(binary)])):
                 for flags, expected in (([], 'Blink document'), (['--script'], 'JS mutation λ')):
                     text = run([*launcher, *flags], Path(cwd), capture=True, timeout=30, env={})
                     if text != expected.encode():
                         raise ValueError(f'unexpected Blink document text: {text!r}')
-                    print(f'Blink DOM text with embedded resources and empty environment: {text.decode()}', flush=True)
+                    print(f'Blink DOM text ({launch}) with embedded resources and empty environment: {text.decode()}', flush=True)
             check_session_input([str(binary), '--session'], Path(cwd))
             try:
                 run([str(binary), '--force-fieldtrials=Remote/Enabled/'], Path(cwd), capture=True, timeout=5, env={})

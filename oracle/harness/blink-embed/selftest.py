@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import reference
 
@@ -29,6 +30,28 @@ class RuntimeDeadline(unittest.TestCase):
 
 
 class NativeSupport(unittest.TestCase):
+    def test_rejects_glib_family_and_transitive_support(self) -> None:
+        libraries = {'libglib-2.0': '0', 'libgio-2.0': '0', 'libintl': '8', 'libpcre2-8': '0'}
+        musl = 'libc.musl-x86_64.so.1'
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            report = stage / 'extracted.tsv'
+            header = 'reference\textracted\tsymbol\n'
+            for name, version in libraries.items():
+                with self.subTest(library=name):
+                    shared = f'{name}.so.{version}'
+                    with self.assertRaisesRegex(ValueError, 'unexpected renderer DT_NEEDED'):
+                        reference.check_native_support(stage, [musl, shared], set(), True, stage)
+                    archive = f'{name}.a'
+                    report.write_text(f'{header}bridge.o\t/usr/lib/{archive}(support.o)\tsupport\n')
+                    with self.assertRaisesRegex(ValueError, 'unexpected renderer archive'):
+                        reference.check_native_support(stage, [musl], set(), True, stage)
+                    report.write_text(header)
+                    dependencies = f'/lib/{musl}\n{shared} => /usr/lib/{shared} (0x1000)\n'.encode()
+                    with patch.object(reference, 'run', return_value=dependencies):
+                        with self.assertRaisesRegex(ValueError, 'unexpected renderer loader dependency'):
+                            reference.check_native_support(stage, [musl], set(), True, stage)
+
     def test_rejects_shared_libffi(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
