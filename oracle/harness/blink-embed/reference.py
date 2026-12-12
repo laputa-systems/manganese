@@ -11,9 +11,12 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from witness_signals import run_interruptible
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'font-match'))
+from assets import verified_assets
 
 
 MUSL_LOADER = '/lib/ld-musl-x86_64.so.1'
@@ -136,6 +139,38 @@ def ninja_edge(path: Path, edge: str) -> tuple[list[str], dict[str, str]]:
     raise ValueError(f'missing pinned Ninja edge: {path}: {edge}')
 
 
+def embed_font_assets(assets: Path, stage: Path) -> None:
+    frozen = dict(verified_assets(assets))
+    root = ET.fromstring(frozen.pop('fontconfig/fonts.conf'))
+    if ([element.tag for element in root] != ['dir', 'cachedir', 'include']
+            or [element.text for element in root] != ['../fonts', 'fontconfig', 'conf.d']):
+        raise ValueError('unexpected frozen Fontconfig root')
+    del frozen['fontconfig/conf.d/50-user.conf']
+    del frozen['fontconfig/conf.d/51-local.conf']
+    fonts, rules = [], []
+    declarations = []
+    for index, (name, data) in enumerate(sorted(frozen.items())):
+        symbol = f'font_asset_{index}'
+        if name.startswith('fonts/noto/') and name.endswith('.ttf'):
+            fonts.append(f'  {symbol},')
+            terminator = ''
+        elif name.startswith('fontconfig/conf.d/') and name.endswith('.conf'):
+            if any(rule.tag in {'include', 'dir', 'cachedir'} for rule in ET.fromstring(data).iter()):
+                raise ValueError(f'Fontconfig rule contains a filesystem reference: {name}')
+            rules.append(f'  {symbol},')
+            terminator = ', 0'
+        else:
+            raise ValueError(f'unexpected frozen font asset: {name}')
+        asset = stage / f'{symbol}.bin'
+        asset.write_bytes(data)
+        declarations.extend((f'constexpr unsigned char {symbol}[] = {{',
+                             f'#embed "{asset.name}"', f'{terminator}}};'))
+    (stage / 'font_assets.h').write_text('\n'.join([
+        *declarations, 'constexpr base::span<const unsigned char> kFrozenFonts[] = {',
+        *fonts, '};', 'constexpr const unsigned char* kFrozenFontRules[] = {', *rules, '};', '',
+    ]))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--gn-output', type=Path, required=True)
@@ -145,6 +180,7 @@ def main() -> None:
     parser.add_argument('--static-unwind', type=Path, required=True)
     parser.add_argument('--readelf', type=Path, required=True)
     parser.add_argument('--static-expat', type=Path)
+    parser.add_argument('--font-assets', type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--compile-only', action='store_true')
     mode.add_argument('--cargo-host', action='store_true', help='link the campaign standard library with the retained renderer')
@@ -208,10 +244,13 @@ def main() -> None:
     source = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix='.blink-reference-', dir=output.parent) as temporary:
         stage = Path(temporary)
+        embed_font_assets(args.font_assets, stage)
         bridge = stage / 'bridge.o'
         flags = [flag for name in names for flag in compile_flags[name]
                  if flag != '-DINSIDE_BLINK' and not flag.startswith('-fcrash-diagnostics-dir=')]
-        run([str(args.cxx), *flags, '-c', str(source / 'bridge.cc'), '-o', str(bridge)], out)
+        run([str(args.cxx), *flags, '-Wno-c23-extensions', '-I' + str(stage),
+             '-I' + str(out / '../../src/third_party/fontconfig/include'),
+             '-c', str(source / 'bridge.cc'), '-o', str(bridge)], out)
         probe = stage / 'script_probe.o'
         run([str(args.cxx), *flags, '-c', str(source.parent / 'blink-script-host/script_probe.cc'), '-o', str(probe)], out)
         host = stage / 'host.o'

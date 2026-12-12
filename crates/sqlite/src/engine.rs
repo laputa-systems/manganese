@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::num::NonZero;
 use std::sync::Arc;
+use std::time::Instant;
 
 use turso_core::Connection;
 use turso_core::ConnectOpts;
@@ -29,6 +30,7 @@ pub const SQLITE_DONE: i32 = 101;
 
 pub struct Engine {
     io: Arc<dyn IO>,
+    startup_io: Option<Arc<turso_core::UnixIO>>,
     _database: Arc<Database>,
     connection: Arc<Connection>,
     views_enabled: bool,
@@ -52,7 +54,16 @@ impl Engine {
         self.connection.record_byte_lengths(table, rowid).map_err(|error| error_code(&error))
     }
     pub fn open(path: &str, read_only: bool, triggers_enabled: bool, views_enabled: bool) -> Result<Self, i32> {
-        let io: Arc<dyn IO> = Arc::new(PlatformIO::new().map_err(|error| error_code(&error))?);
+        Self::open_with_deadline(path, read_only, triggers_enabled, views_enabled, None)
+    }
+
+    pub(crate) fn open_with_deadline(path: &str, read_only: bool, triggers_enabled: bool, views_enabled: bool,
+        deadline: Option<Instant>) -> Result<Self, i32> {
+        let startup_io = deadline.map(|deadline| Arc::new(turso_core::UnixIO::with_open_deadline(deadline)));
+        let io: Arc<dyn IO> = match &startup_io {
+            Some(io) => io.clone(),
+            None => Arc::new(PlatformIO::new().map_err(|error| error_code(&error))?),
+        };
         let flags = if read_only { OpenFlags::ReadOnly } else { OpenFlags::Create };
         let dialect: Arc<dyn Dialect> = Arc::new(SqliteDialect);
         let options = OpenOptions::new(dialect.with_icu_functions())
@@ -64,7 +75,11 @@ impl Engine {
             .map_err(|error| error_code(&error))?;
         connection.set_dqs_dml(false);
         connection.set_triggers_enabled(triggers_enabled);
-        Ok(Self { io, _database: database, connection, views_enabled, mmap_size: Cell::new(0) })
+        Ok(Self { io, startup_io, _database: database, connection, views_enabled, mmap_size: Cell::new(0) })
+    }
+
+    pub(crate) fn finish_startup(&mut self) {
+        if let Some(io) = self.startup_io.take() { io.finish_open(); }
     }
 
     fn view_names(&self) -> Vec<Vec<u8>> {

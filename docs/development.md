@@ -54,7 +54,7 @@ flock /tmp/stuff-build-slot-2.lock cargo build --locked --offline \
 )
 ```
 
-The witness checks effective Hydrogen switches in NetLog, default network headers, HTTPS upgrading and its persisted HTTP exception. It unlinks the candidate executable before the browser launches the network role, then checks the worker's environment, the browser's embedded protocol and clean shutdown. The [Blink witness recipe](../oracle/harness/blink-embed/README.md) embeds pinned ICU and V8 resources and runs without a library-path override. Its retained link still requires the host's GLib, libintl and PCRE2.
+The witness checks effective Hydrogen switches in NetLog, default network headers, HTTPS upgrading and its persisted HTTP exception. It unlinks the candidate executable before the browser launches the network role, then checks the worker's environment, the browser's embedded protocol and clean shutdown. The [Blink witness recipe](../oracle/harness/blink-embed/README.md) embeds pinned ICU, V8 and font data and runs with the musl loader as its only dynamic dependency.
 
 ### Network transport dependencies
 

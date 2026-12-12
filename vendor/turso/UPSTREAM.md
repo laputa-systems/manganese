@@ -6,7 +6,7 @@ Branch: manganese/chromium-sqlite.
 
 Pushed commit: 5682213a32 (feat(core): expose stored record byte lengths; the preceding test repair is b0704fb8dd).
 
-The snapshot holds the crates Manganese builds: core (turso_core), ast (turso_ast), macros (turso_macros), sqlite/parser (turso_parser), sqlite/frontend (turso_sqlite) and extensions/core (turso_ext), with the upstream license files and sqlite/version. Its root manifest lists only those members; every other file in those crates matches the pushed commit.
+The snapshot holds the crates Manganese builds: core (turso_core), ast (turso_ast), macros (turso_macros), sqlite/parser (turso_parser), sqlite/frontend (turso_sqlite) and extensions/core (turso_ext), with the upstream license files and sqlite/version. Its root manifest lists only those members. The only local source patch is the opt-in UnixIO startup deadline for Manganese profile databases in `core/io/unix.rs`.
 
 Fork commits on the branch, oldest first:
 

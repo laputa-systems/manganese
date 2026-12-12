@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::engine;
 use crate::engine::Engine;
@@ -58,6 +59,7 @@ enum Connection {
 
 pub struct Database {
     options: DatabaseOptions,
+    open_deadline: Option<Instant>,
     connection: Option<Connection>,
     poisoned: bool,
     transaction_nesting: i32,
@@ -163,6 +165,7 @@ impl Database {
     pub fn new(options: DatabaseOptions) -> Self {
         Self {
             options,
+            open_deadline: None,
             connection: None,
             poisoned: false,
             transaction_nesting: 0,
@@ -268,9 +271,25 @@ impl Database {
         false
     }
 
+    /// Applies the startup deadline to the open and the caller's initial schema work.
+    ///
+    /// # Panics
+    /// Panics if this database already has a connection.
+    pub fn set_open_deadline(&mut self, deadline: Option<Instant>) {
+        assert!(self.connection.is_none(), "configure the startup deadline before opening the database");
+        self.open_deadline = deadline;
+    }
+
+    /// Releases the startup deadline after the caller finishes its initial reads.
+    pub fn finish_startup(&mut self) {
+        self.open_deadline = None;
+        if let Some(Connection::Open(engine)) = &mut self.connection { engine.finish_startup(); }
+    }
+
     fn open_internal(&mut self, path: &Path) -> bool {
         let path = path.to_str().expect("UTF-8 database path");
-        match Engine::open(path, self.options.read_only, self.options.enable_triggers, self.options.enable_views) {
+        match Engine::open_with_deadline(path, self.options.read_only, self.options.enable_triggers,
+            self.options.enable_views, self.open_deadline) {
             Ok(engine) => {
                 self.connection = Some(Connection::Open(engine));
                 self.errcode = 0;

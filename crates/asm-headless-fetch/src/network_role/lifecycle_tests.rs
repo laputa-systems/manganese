@@ -2,16 +2,18 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::process::Command;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
 
 use super::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
 use super::document_lifetime_tests::launch;
 use super::{BodyDelivery, DocumentTransfer, RequestError, RequestFields, RequestParameters};
-use crate::NavigationService;
+use crate::{CookieProfileOpenTimeout, NavigationProfile, NavigationService};
 use crate::debugger_cookies::Operation;
 use crate::process_documents::ProcessDocuments;
 use crate::resource_fetch::HeadAction;
@@ -21,23 +23,36 @@ use crate::test_support::{RelayMode, spawn_relay};
 struct Resources {
     descriptors: usize,
     children: BTreeSet<u32>,
-    role_threads: usize,
+    role_threads: BTreeSet<(u32, String)>,
 }
 
 impl Resources {
+    fn settled(baseline: &Self) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = Self::current();
+            if current == *baseline || Instant::now() >= deadline { return current; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn current() -> Self {
         let descriptors = fs::read_dir("/proc/self/fd").unwrap().count();
         let mut children = BTreeSet::new();
-        let mut role_threads = 0;
+        let mut role_threads = BTreeSet::new();
         for task in fs::read_dir("/proc/self/task").unwrap() {
             let task = task.unwrap().path();
-            let name = match fs::read_to_string(task.join("comm")) {
-                Ok(name) => name,
+            let stat = match fs::read_to_string(task.join("stat")) {
+                Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => panic!("read task name: {error}"),
+                Err(error) => panic!("read task status: {error}"),
             };
-            if matches!(name.trim_end(), "page-navigation" | "devtools-endpoi" | "network-file-br" | "cookie-profile") {
-                role_threads += 1;
+            let (identity, fields) = stat.rsplit_once(") ").expect("Linux task stat");
+            let (tid, name) = identity.split_once(" (").expect("Linux task identity");
+            // Linux can expose exited tasks in /proc until task cleanup completes.
+            if matches!(name, "page-navigation" | "devtools-endpoi" | "network-file-br" | "cookie-profile") &&
+                !matches!(fields.as_bytes()[0], b'Z' | b'X' | b'x') {
+                role_threads.insert((tid.parse().unwrap(), name.to_owned()));
             }
             match fs::read_to_string(task.join("children")) {
                 Ok(ids) => children.extend(ids.split_whitespace().map(|id| id.parse::<u32>().unwrap())),
@@ -150,6 +165,37 @@ fn shutdown_during_cookie_persistence(database: &std::path::Path) {
     reopened.close().unwrap();
 }
 
+fn startup_under_sqlite_lease(root: &std::path::Path, database: &str, process: bool) {
+    let default = root.join("Default");
+    fs::create_dir_all(&default).unwrap();
+    let path = default.join(database);
+    let config = StoreConfig::new(SessionCookies::Restore, None);
+    CookieStore::open(&default.join("Cookies"), config.clone()).unwrap().close().unwrap();
+    profile_history::HistoryStore::open_or_create(&default.join("History")).unwrap();
+    let lease = fs::File::options().read(true).write(true).open(&path).unwrap();
+    // SAFETY: F_SETLEASE takes an integer lease type and the File keeps the descriptor live.
+    assert_eq!(unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) }, 0,
+        "acquiring a Linux write lease: {}", io::Error::last_os_error());
+    // SAFETY: F_SETOWN takes an integer owner. Zero disables SIGIO for this live descriptor.
+    assert_eq!(unsafe { libc::fcntl(lease.as_raw_fd(), libc::F_SETOWN, 0) }, 0);
+    let unavailable = fs::File::options().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&path).unwrap_err();
+    assert_eq!(unavailable.kind(), io::ErrorKind::WouldBlock, "a blocking open must conflict with the lease");
+    let baseline = Resources::current();
+    let role = process.then(|| launch("127.0.0.1:9".parse().unwrap()));
+    let profile = NavigationProfile { directory: root.to_owned(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+    let timeout = Duration::from_millis(500);
+    let started = Instant::now();
+    let error = NavigationService::start_for_profile_test("127.0.0.1:0".parse().unwrap(), role, profile, timeout).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{database}: {error}");
+    assert_eq!(error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()), database == "Cookies");
+    assert!(started.elapsed() >= timeout && started.elapsed() < Duration::from_secs(5), "{database}: {:?}", started.elapsed());
+    assert_eq!(Resources::settled(&baseline), baseline, "startup left resources behind for {database}");
+    drop(lease);
+    CookieStore::open(&default.join("Cookies"), config).unwrap().close().unwrap();
+    profile_history::HistoryStore::open_or_create(&default.join("History")).unwrap();
+    println!("{database} lease (process={process}): timed out, resources returned to baseline, both stores reopened");
+}
+
 #[test]
 fn shutting_down_in_flight_releases_owned_resources() {
     let mut child = Command::new("timeout");
@@ -173,17 +219,21 @@ fn isolated_teardown() {
     let role = launch("127.0.0.1:9".parse().unwrap());
     let live = Resources::current();
     assert!(live.children.contains(&role.pid()), "seeded child");
-    assert_eq!(live.role_threads, baseline.role_threads + 1, "seeded file broker task");
+    assert_eq!(live.role_threads.len(), baseline.role_threads.len() + 1, "seeded file broker task");
     assert!(role.close().unwrap().success());
-    assert_eq!(Resources::current(), baseline);
+    assert_eq!(Resources::settled(&baseline), baseline);
 
     let root = std::env::temp_dir().join(format!("manganese-lifetimes-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
+    startup_under_sqlite_lease(&root.join("process-cookies"), "Cookies", true);
+    startup_under_sqlite_lease(&root.join("local-cookies"), "Cookies", false);
+    startup_under_sqlite_lease(&root.join("process-history"), "History", true);
+    assert_eq!(Resources::settled(&baseline), baseline, "after SQLite startup timeouts");
     shutdown_during_connect();
-    assert_eq!(Resources::current(), baseline, "after SOCKS connect");
+    assert_eq!(Resources::settled(&baseline), baseline, "after SOCKS connect");
     shutdown_during_body_streaming();
-    assert_eq!(Resources::current(), baseline, "after body streaming");
+    assert_eq!(Resources::settled(&baseline), baseline, "after body streaming");
     shutdown_during_cookie_persistence(&root.join("Cookies"));
-    assert_eq!(Resources::current(), baseline, "after cookie persistence");
+    assert_eq!(Resources::settled(&baseline), baseline, "after cookie persistence");
     fs::remove_dir_all(root).unwrap();
 }

@@ -27,6 +27,8 @@ extern "C" int manganese_blink_script_probe(
     (() => {
       const node = document.getElementById('proof');
       if (!node || node.textContent !== 'Blink document') throw new Error('missing DOM');
+      if (Intl.DateTimeFormat().resolvedOptions().timeZone !== 'UTC' ||
+          new Date(0).getTimezoneOffset() !== 0) throw new Error('unexpected renderer timezone');
       globalThis.__manganeseRecords = [];
       new MutationObserver(() => __manganeseRecords.push(node.textContent))
           .observe(node, {childList: true, subtree: true, characterData: true});

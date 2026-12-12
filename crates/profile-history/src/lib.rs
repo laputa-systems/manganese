@@ -4,6 +4,7 @@ mod schema;
 
 use std::fmt;
 use std::path::Path;
+use std::time::Instant;
 
 use sqlite::database::{Database, DatabaseOptions};
 use sqlite::meta_table::MetaTable;
@@ -147,7 +148,7 @@ impl HistoryStore {
     /// Returns an error if the database cannot open or its schema version is unsupported.
     pub fn open(path: &Path) -> Result<Self, Error> {
         if !path.is_file() { return Err(Error::Open); }
-        Self::open_database(path, false)
+        Self::open_database(path, false, None)
     }
 
     /// Opens a version-70 profile, initializing the frozen schema in an empty database.
@@ -155,14 +156,23 @@ impl HistoryStore {
     /// # Errors
     /// Returns a database error or an unsupported-version error without migrating existing data.
     pub fn open_or_create(path: &Path) -> Result<Self, Error> {
-        Self::open_database(path, true)
+        Self::open_database(path, true, None)
     }
 
-    fn open_database(path: &Path, create: bool) -> Result<Self, Error> {
+    /// Opens or creates the History store and reads its download GUIDs under the browser's startup deadline.
+    pub fn open_with_downloads_until(path: &Path, deadline: Instant) -> Result<(Self, Vec<String>), Error> {
+        let mut store = Self::open_database(path, true, Some(deadline))?;
+        let downloads = store.download_guids()?;
+        store.db.finish_startup();
+        Ok((store, downloads))
+    }
+
+    fn open_database(path: &Path, create: bool, deadline: Option<Instant>) -> Result<Self, Error> {
         let mut db = Database::new(DatabaseOptions {
             wal_mode: false, exclusive_locking: false, read_only: false, mmap_enabled: true,
             enable_triggers: false, enable_views: false, no_sync: false, page_size: 4096, cache_size: 0,
         });
+        db.set_open_deadline(deadline);
         if !db.open(path) { db.close(); return Err(Error::Open); }
         let mut store = Self { db };
         if create && !MetaTable::does_table_exist(&mut store.db) {

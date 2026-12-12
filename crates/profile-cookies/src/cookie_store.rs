@@ -4,7 +4,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::cookie::{CanonicalCookie, UniqueKey};
 use crate::cookie_crypto::CookieCrypto;
@@ -285,19 +285,32 @@ fn cookie_key(host: &[u8], registrable_domain: RegistrableDomain) -> String {
 
 impl CookieStore {
     pub fn open(path: &Path, config: StoreConfig) -> Result<Self, StoreError> {
-        let mut store = Self::open_database(path, config)?;
+        Self::open_initialized(path, config, None)
+    }
+
+    /// Opens and reads the cookie store under the supplied startup deadline.
+    pub fn open_and_load_until(path: &Path, config: StoreConfig, deadline: Instant) -> Result<(Self, Loaded), StoreError> {
+        let mut store = Self::open_initialized(path, config, Some(deadline))?;
+        let loaded = store.load()?;
+        store.db.finish_startup();
+        Ok((store, loaded))
+    }
+
+    fn open_initialized(path: &Path, config: StoreConfig, deadline: Option<Instant>) -> Result<Self, StoreError> {
+        let mut store = Self::open_database(path, config, deadline)?;
         if let Err(error) = store.migrate().and_then(|()| store.create_schema()).and_then(|()| store.initialize()) {
-            store.reset();
+            if deadline.is_none() { store.reset(); }
             return Err(error);
         }
         Ok(store)
     }
 
-    fn open_database(path: &Path, config: StoreConfig) -> Result<Self, StoreError> {
+    fn open_database(path: &Path, config: StoreConfig, deadline: Option<Instant>) -> Result<Self, StoreError> {
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory).map_err(StoreError::Directory)?;
         }
         let mut db = Database::new(options(false));
+        db.set_open_deadline(deadline);
         if !db.open(path) {
             db.close();
             return Err(StoreError::Open);
@@ -323,7 +336,13 @@ impl CookieStore {
     /// # Errors
     /// Returns an error if the profile exceeds either limit or cannot be safely read or loaded.
     pub fn open_bounded(path: &Path, config: StoreConfig, limits: BootstrapLimits) -> Result<(Self, Loaded), StoreError> {
-        let mut store = Self::open_database(path, config)?;
+        Self::open_bounded_with_deadline(path, config, limits, None)
+    }
+
+    /// Opens and loads a profile with the same row and byte bounds as `open_bounded` and a startup deadline.
+    pub fn open_bounded_with_deadline(path: &Path, config: StoreConfig, limits: BootstrapLimits,
+        deadline: Option<Instant>) -> Result<(Self, Loaded), StoreError> {
+        let mut store = Self::open_database(path, config, deadline)?;
         if !store.db.begin_transaction() { return Err(StoreError::Transaction); }
         let metadata_limits = BootstrapLimits { max_rows: limits.max_rows.max(128), max_bytes: limits.max_bytes.max(64 * 1024) };
         let legacy = (|| {
@@ -354,7 +373,10 @@ impl CookieStore {
             store.load()
         })();
         match result {
-            Ok(loaded) if store.db.commit_transaction() => Ok((store, loaded)),
+            Ok(loaded) if store.db.commit_transaction() => {
+                store.db.finish_startup();
+                Ok((store, loaded))
+            }
             Ok(_) => { store.db.rollback_all_transactions(); Err(StoreError::Transaction) }
             Err(error) => { store.db.rollback_all_transactions(); Err(error) }
         }

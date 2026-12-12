@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -518,7 +517,7 @@ struct ResumeJob {
     reply: Sender<Result<(), crate::DownloadResumeError>>,
 }
 
-const COOKIE_PROFILE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const PROFILE_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The profile cookie store did not open within the startup deadline.
 #[derive(Debug)]
@@ -532,17 +531,15 @@ impl std::fmt::Display for CookieProfileOpenTimeout {
 
 impl std::error::Error for CookieProfileOpenTimeout {}
 
-async fn open_cookie_profile<T>(open: impl Future<Output = io::Result<T>>, timeout: Duration) -> io::Result<T> {
-    smol::future::or(open, async {
-        smol::Timer::after(timeout).await;
+fn cookie_profile_result<T>(result: io::Result<T>, deadline: std::time::Instant) -> io::Result<T> {
+    if std::time::Instant::now() >= deadline {
         Err(io::Error::new(io::ErrorKind::TimedOut, CookieProfileOpenTimeout))
-    }).await
+    } else { result }
 }
 
 #[test]
 fn cookie_profile_open_timeout_has_a_typed_source() {
-    let open = std::future::pending::<io::Result<()>>();
-    let error = smol::block_on(open_cookie_profile(open, Duration::ZERO)).unwrap_err();
+    let error = cookie_profile_result(Ok(()), std::time::Instant::now()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()));
 }
@@ -658,6 +655,23 @@ impl NavigationService {
     }
 
     fn start_for_profile_with_restore(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf, restore: bool) -> io::Result<Self> {
+        Self::start_for_profile_until(address, transport, profile, downloads, restore, std::time::Instant::now() + PROFILE_STARTUP_TIMEOUT)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_for_profile_test(address: SocketAddr, role: Option<NetworkRole>, profile: NavigationProfile,
+        timeout: Duration) -> io::Result<Self> {
+        let transport = match role {
+            Some(role) => TransportConfig::Process(role),
+            None => TransportConfig::local("127.0.0.1:9".parse().unwrap(), Arc::new(ConnectionCounter::default()),
+                || panic!("profile timeout must precede TLS initialization")),
+        };
+        Self::start_for_profile_until(address, transport, Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(),
+            false, std::time::Instant::now() + timeout)
+    }
+
+    fn start_for_profile_until(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf,
+        restore: bool, deadline: std::time::Instant) -> io::Result<Self> {
         let session_lease = if restore {
             let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
             Some(profile_sessions::SessionLease::open(&profile.directory)?)
@@ -739,28 +753,28 @@ impl NavigationService {
                             let _ = ready.send(Err(io::Error::other("a profile requires a network process with a native network context")));
                             return Ok(());
                         }
-                        let started = BrowserStore::start(default.join("Cookies"), config, &cookie_cleanup)
-                            .and_then(|mut starting| smol::block_on(open_cookie_profile(starting.ready(), COOKIE_PROFILE_OPEN_TIMEOUT)));
-                        match started {
+                        let started = BrowserStore::start_with_deadline(default.join("Cookies"), config, &cookie_cleanup, Some(deadline))
+                            .and_then(|mut starting| smol::block_on(starting.ready()));
+                        match cookie_profile_result(started, deadline) {
                             Ok(store) => (cookies::CookieJar::in_memory(), Some(store)),
                             Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                         }
                     } else {
-                        let default = default.clone();
-                        let opened = smol::block_on(open_cookie_profile(smol::unblock(move || {
-                            cookies::CookieJar::open(&default, config)
-                                .ok_or_else(|| io::Error::other("could not open the profile cookie database"))
-                        }), COOKIE_PROFILE_OPEN_TIMEOUT));
-                        let jar = match opened {
+                        let opened = cookies::CookieJar::open_until(&default, config, deadline)
+                            .ok_or_else(|| io::Error::other("could not open the profile cookie database"));
+                        let jar = match cookie_profile_result(opened, deadline) {
                             Ok(jar) => jar,
                             Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                         };
                         (jar, None)
                     };
-                    let opened = profile_history::HistoryStore::open_or_create(&default.join("History"))
-                        .and_then(|mut history| Ok((history.download_guids()?, history)));
+                    let opened = profile_history::HistoryStore::open_with_downloads_until(&default.join("History"), deadline)
+                        .map_err(io::Error::other);
+                    let opened = if std::time::Instant::now() >= deadline {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "opening the profile history store timed out"))
+                    } else { opened };
                     match opened {
-                        Ok((guids, history)) => {
+                        Ok((history, guids)) => {
                             publisher.restore_downloads(guids);
                             let root = disk_cache_root.as_ref().unwrap_or(&directory);
                             let disk = match &mut transport {
@@ -775,7 +789,7 @@ impl NavigationService {
                                 transport_security, Some(writer))
                         }
                         Err(error) => {
-                            let _ = ready.send(Err(io::Error::other(error)));
+                            let _ = ready.send(Err(error));
                             return Ok(());
                         }
                     }
@@ -852,9 +866,7 @@ impl NavigationService {
             stopped.and(joined)
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
-            if !error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()) {
-                let _ = worker.join();
-            }
+            let _ = worker.join();
             return Err(error);
         }
         if has_restored && let Err(error) = endpoint.navigate_initial_pages() {
