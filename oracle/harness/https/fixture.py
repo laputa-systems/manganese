@@ -157,7 +157,7 @@ def observed_view(observed):
 def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time=None, page=PAGE, files_dir=None,
         policy_dir=POLICY_DIR, policy_file=POLICY_FILE, capture_clienthello=False, http2_cases=(), sidecar_image=None,
         capture_network=False, extra=(), bypass_cache=True, observe_idle_shutdown=False, capture_document=False,
-        capture_request_cookies=False, capture_response_body=False):
+        capture_request_cookies=False, capture_response_body=False, capture_cookie_management=False, cookie_cross_site=None):
     """Drive the frozen browser through the sidecar. With ORACLE, also compare cert-verify."""
     if oracle is not None:
         oracle = pathlib.Path(oracle)
@@ -194,6 +194,8 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
         'capture_document': capture_document,
         'capture_response_body': capture_response_body,
         'capture_request_cookies': capture_request_cookies,
+        'capture_cookie_management': capture_cookie_management,
+        'cookie_cross_site': cookie_cross_site,
         'bypass_cache': bypass_cache,
         'observe_idle_shutdown': observe_idle_shutdown,
         'socks': {'host': SOCKS_HOST, 'port': SOCKS_PORT, 'https_port': HTTPS_PORT},
@@ -203,6 +205,10 @@ def run(cases, policy, trust, *, oracle=None, label='https-fixture', pinned_time
     browser = None
     try:
         install_policy(session, policy, policy_dir, policy_file)
+        if cookie_cross_site is not None:
+            default = session.profile / 'Default'
+            default.mkdir(exist_ok=True)
+            (default / 'Preferences').write_text(json.dumps({'profile': {'cookie_controls_mode': 1 if cookie_cross_site else 0}}))
         _, browser = session.start_browser('headless', extra=extra)
         command = ['python3', '-B', '/https-fixture/sidecar.py', json.dumps(config)]
         mounts = {ROOT / 'oracle/harness/https': '/https-fixture:ro', files: '/fixture:ro'}

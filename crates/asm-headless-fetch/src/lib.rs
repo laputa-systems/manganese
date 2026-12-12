@@ -42,6 +42,7 @@ mod adblock_seed;
 mod http_auth;
 mod content_decoding;
 mod document_cache;
+mod debugger_cookies;
 mod event_stream;
 mod http_allowance;
 mod download;
@@ -65,6 +66,8 @@ mod transport_security;
 pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceCookieAccess, ResourceMode, ResourceRedirectMode, ResourceResponse, fetch_cors_resource};
 #[doc(inline)]
 pub use event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream};
+#[doc(inline)]
+pub use navigation::CookieProfileOpenTimeout;
 pub use navigation::{DocumentResourceError, DocumentResourceRequest, DocumentStreamedResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
 
 const MAX_RETAINED_CONNECTIONS: usize = 8;

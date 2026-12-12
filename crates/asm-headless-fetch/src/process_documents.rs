@@ -15,8 +15,9 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
 use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, NativeNotice, NavigationParcel};
-use crate::network_role::cookie_persistence::BrowserStore;
+use crate::network_role::cookie_persistence::{BrowserStore, ManagementRows};
 use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
+use crate::debugger_cookies;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
 
@@ -24,7 +25,7 @@ pub(crate) struct ProcessDocuments {
     pub(crate) headers: Option<NetworkContextHeaders>,
     requests: Sender<Request>,
     native: Sender<NativeRequest>,
-    cookie_queries: Sender<CookieQuery>,
+    cookie_queries: Sender<CookieRequest>,
     controls: Sender<Control>,
     cookie_owner: bool,
 }
@@ -33,6 +34,11 @@ struct CookieQuery {
     url: String,
     partition: Option<profile_cookies::PartitionKey>,
     result: Sender<io::Result<Vec<profile_cookies::CanonicalCookie>>>,
+}
+
+enum CookieRequest {
+    Query(CookieQuery),
+    Manage { operation: debugger_cookies::Operation, result: Sender<Option<debugger_cookies::Reply>> },
 }
 
 struct NativeRequest {
@@ -131,8 +137,15 @@ impl ProcessDocuments {
     pub(crate) async fn cookie_list(&self, url: &str, partition: Option<profile_cookies::PartitionKey>) -> io::Result<Vec<profile_cookies::CanonicalCookie>> {
         if !self.cookie_owner { return Err(protocol("network cookie owner is not active")); }
         let (result, receive) = smol::channel::bounded(1);
-        self.cookie_queries.send(CookieQuery { url: url.to_owned(), partition, result }).await.map_err(|_| service_closed())?;
+        self.cookie_queries.send(CookieRequest::Query(CookieQuery { url: url.to_owned(), partition, result })).await.map_err(|_| service_closed())?;
         receive.recv().await.map_err(|_| service_closed())?
+    }
+
+    pub(crate) async fn manage_cookies(&self, operation: debugger_cookies::Operation) -> io::Result<debugger_cookies::Reply> {
+        if !self.cookie_owner { return Err(protocol("network cookie owner is not active")); }
+        let (result, receive) = smol::channel::bounded(1);
+        self.cookie_queries.send(CookieRequest::Manage { operation, result }).await.map_err(|_| service_closed())?;
+        receive.recv().await.map_err(|_| service_closed())?.ok_or_else(|| io::Error::other("cookie management failed"))
     }
 
     pub(crate) async fn request(&self, url: &str, parameters: RequestParameters, mut observe: impl FnMut(TransportHead) -> io::Result<HeadAction>)
@@ -233,7 +246,7 @@ impl ProcessDocuments {
     pub(crate) fn close(&self) { self.requests.close(); self.native.close(); self.cookie_queries.close(); self.controls.close(); }
 }
 
-async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieQuery>, controls: Receiver<Control>, role: NetworkRole,
+async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieRequest>, controls: Receiver<Control>, role: NetworkRole,
     diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
@@ -283,7 +296,7 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
 enum Event {
     Requested(Result<Request, smol::channel::RecvError>),
     Native(Result<NativeRequest, smol::channel::RecvError>),
-    CookieQuery(Result<CookieQuery, smol::channel::RecvError>),
+    CookieQuery(Result<CookieRequest, smol::channel::RecvError>),
     CancelNative(u64),
     Shutdown,
     Peer(io::Result<Option<ServerMessage>>),
@@ -292,7 +305,7 @@ enum Event {
     Persist(io::Result<()>),
 }
 
-async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieQuery>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
+async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieRequest>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
     mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>, store: Option<&BrowserStore>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
@@ -309,15 +322,34 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
     let mut cookie_sequence = 0u64;
     let mut cookie_reply_sequence = 0u64;
     let mut cookie_pending: HashMap<u64, Sender<io::Result<Vec<profile_cookies::CanonicalCookie>>>> = HashMap::new();
+    let mut management_id = 0u64;
+    let mut management_pending = HashMap::<u64, (Sender<Option<debugger_cookies::Reply>>, ManagementRows)>::new();
+    let mut shutdown_deadline = None;
     loop {
+        if let Some(deadline) = shutdown_deadline && management_pending.is_empty() && persistence.is_none() {
+            socket.close_writes()?;
+            let drain = async {
+                while replies.recv().await.map_err(|_| service_closed())??.is_some() {}
+                Ok(deadline)
+            };
+            let timeout = async {
+                smol::Timer::at(deadline).await;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "the network process did not close its socket"))
+            };
+            return smol::future::or(drain, timeout).await;
+        }
         let queued = async {
-            if active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
+            if shutdown_deadline.is_none() && active.len() + documents.len() < MAX_ACTIVE_REQUESTS {
                 smol::future::or(async { Event::Requested(requests.recv().await) }, async { Event::Native(native.recv().await) }).await
             }
             else { std::future::pending().await }
         };
         let reply = async { Event::Peer(replies.recv().await.unwrap_or_else(|_| Err(service_closed()))) };
         let control = async {
+            if let Some(deadline) = shutdown_deadline {
+                smol::Timer::at(deadline).await;
+                return Event::Shutdown;
+            }
             if let Ok(control) = controls.recv().await { Event::Control(control) }
             else { Event::Shutdown }
         };
@@ -336,29 +368,25 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             match &mut persistence { Some(future) => Event::Persist(future.as_mut().await), None => std::future::pending().await }
         };
         let cookies = async {
-            if cookie_pending.len() < MAX_ACTIVE_REQUESTS { Event::CookieQuery(cookie_queries.recv().await) }
+            if shutdown_deadline.is_none() && cookie_pending.len() + management_pending.len() < MAX_ACTIVE_REQUESTS {
+                Event::CookieQuery(cookie_queries.recv().await)
+            }
             else { std::future::pending().await }
         };
         match smol::future::or(cancel, smol::future::or(control, smol::future::or(reply, smol::future::or(persist, smol::future::or(cookies, queued))))).await {
             Event::Persist(result) => { persistence = None; result?; }
             Event::Shutdown | Event::Requested(Err(_)) | Event::Native(Err(_)) | Event::CookieQuery(Err(_)) => {
-                let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-                if let Some(pending) = persistence.take() {
-                    let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie persistence did not finish")) };
-                    smol::future::or(pending, timeout).await?;
+                if shutdown_deadline.replace(Instant::now() + SHUTDOWN_TIMEOUT).is_some() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "cookie persistence did not finish"));
                 }
-                socket.close_writes()?;
-                let drain = async {
-                    while replies.recv().await.map_err(|_| service_closed())??.is_some() {}
-                    Ok(deadline)
-                };
-                let timeout = async {
-                    smol::Timer::at(deadline).await;
-                    Err(io::Error::new(io::ErrorKind::TimedOut, "the network process did not close its socket"))
-                };
-                return smol::future::or(drain, timeout).await;
             }
-            Event::CookieQuery(Ok(query)) => {
+            Event::CookieQuery(Ok(CookieRequest::Manage { operation, result })) => {
+                if result.is_closed() { continue; }
+                management_id = management_id.checked_add(1).ok_or_else(|| protocol("cookie management sequence exhausted"))?;
+                socket.send(&ClientMessage::ManageCookies { id: management_id, operation }).await?;
+                management_pending.insert(management_id, (result, ManagementRows::default()));
+            }
+            Event::CookieQuery(Ok(CookieRequest::Query(query))) => {
                 if query.result.is_closed() { continue; }
                 let manager = manager.ok_or_else(|| protocol("network cookie owner is not active"))?;
                 use crate::network_role::native_service::cookie_list::{CookieListOptions, SameSiteContext, request};
@@ -511,6 +539,16 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                     let store = store.ok_or_else(|| protocol("unsolicited cookie persistence request"))?;
                     if persistence.is_some() { return Err(protocol("concurrent cookie persistence request")); }
                     persistence = Some(Box::pin(store.apply(socket, sequence, changes)));
+                    continue;
+                }
+                if let ServerMessage::ManagedCookies { id, reply } = message {
+                    let (result, rows) = management_pending.remove(&id).ok_or_else(|| protocol("unknown cookie management response"))?;
+                    let _ = result.try_send(rows.finish(reply)?);
+                    continue;
+                }
+                if let ServerMessage::ManagedCookieChunk { id, rows } = message {
+                    let (_, pending) = management_pending.get_mut(&id).ok_or_else(|| protocol("unknown cookie management chunk"))?;
+                    pending.append(rows)?;
                     continue;
                 }
                 if let ServerMessage::CookieSnapshotChanged { id } = message {

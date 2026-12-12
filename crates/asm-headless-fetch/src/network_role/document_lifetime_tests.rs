@@ -21,6 +21,59 @@ fn launch(address: std::net::SocketAddr) -> NetworkRole {
     NetworkRole::spawn_with_trust_anchor(command, crate::test_support::ROOT).unwrap()
 }
 
+#[test]
+fn cookie_management_replies_after_persisting_sets_and_deletes() {
+    use super::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
+    use super::{ClientMessage, ServerMessage};
+    use crate::debugger_cookies::{Operation, Reply};
+    use devtools_endpoint::cookie_access::CookieMethod;
+    use profile_cookies::{CookieStore, SessionCookies, StoreConfig};
+
+    let path = std::env::var_os("TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
+        .join(format!("cookie-management-persistence-{}", std::process::id()));
+    std::fs::create_dir_all(&path).unwrap();
+    let database = path.join("Cookies");
+    let config = StoreConfig::new(SessionCookies::Restore, None);
+    let cleanup = BrowserStoreCleanup::default();
+    let mut starting = BrowserStore::start(database.clone(), config.clone(), &cleanup).unwrap();
+    let mut store = smol::block_on(starting.ready()).unwrap();
+    let role = launch("127.0.0.1:9".parse().unwrap());
+    let expiry = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    let set = Operation::decode(CookieMethod::SetMany, false, &serde_json_lenient::to_vec(&serde_json_lenient::json!({
+        "params": {"cookies": [
+            {"name":"kept", "value":"one", "url":"https://forms.test/", "expires":expiry},
+            {"name":"removed", "value":"two", "url":"https://forms.test/", "expires":expiry}
+        ]}
+    })).unwrap()).ok().unwrap();
+    let delete = Operation::decode(CookieMethod::Delete, false,
+        br#"{"params":{"name":"removed","url":"https://forms.test/"}}"#).ok().unwrap();
+
+    smol::block_on(smol::future::or(async {
+        let socket = &role.socket;
+        store.initialize(socket).await.unwrap();
+        for (id, operation, expected_changes) in [(1, set, 2), (2, delete, 1)] {
+            socket.send(&ClientMessage::ManageCookies { id, operation }).await.unwrap();
+            let Some(ServerMessage::CookiePersist { sequence, changes }) = socket.receive().await.unwrap() else {
+                panic!("cookie mutation replied before requesting persistence");
+            };
+            assert_eq!(changes.len(), expected_changes);
+            store.apply(socket, sequence, changes).await.unwrap();
+            assert!(matches!(socket.receive().await.unwrap(),
+                Some(ServerMessage::ManagedCookies { id: response, reply: Some(Reply::Done) }) if response == id));
+        }
+    }, async {
+        smol::Timer::after(Duration::from_secs(15)).await;
+        panic!("cookie management witness timed out");
+    }));
+    assert!(role.close().unwrap().success());
+    smol::block_on(store.close()).unwrap();
+    let mut reopened = CookieStore::open(&database, config).unwrap();
+    let rows = reopened.load().unwrap().cookies;
+    assert_eq!(rows.iter().map(|cookie| cookie.name.as_str()).collect::<Vec<_>>(), ["kept"]);
+    reopened.close().unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 fn reserve_all_but(role: &NetworkRole, available: usize) -> Vec<services::RouterState> {
     let link = role.socket.node_link.as_ref().unwrap();
     let mut reservations = Vec::new();
@@ -680,6 +733,22 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
     let wire = relay.observations().request_bytes.lock().unwrap();
     assert!(wire.windows(b"Cookie: saved=one\r\n".len()).any(|line| line == b"Cookie: saved=one\r\n"));
     drop(wire);
+    let role = launch(relay.address());
+    let cleanup = super::cookie_persistence::BrowserStoreCleanup::default();
+    let mut starting = BrowserStore::start(path, config, &cleanup).unwrap();
+    let store = smol::block_on(starting.ready()).unwrap();
+    let executor = smol::LocalExecutor::new();
+    smol::block_on(executor.run(smol::future::or(async {
+        let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
+        let reply = documents.manage_cookies(crate::debugger_cookies::Operation::All).await.unwrap();
+        let crate::debugger_cookies::Reply::All(rows) = reply else { panic!("expected the full cookie list") };
+        assert_eq!(rows.len(), 1_101);
+        documents.close();
+        worker.await.unwrap();
+    }, async {
+        smol::Timer::after(Duration::from_secs(30)).await;
+        panic!("large cookie list timed out");
+    })));
     relay.stop_and_join();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -851,7 +920,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
         let url = "http://forms.test/resource";
         let fields = RequestFields::from_info(crate::navigation_request_info(url), socket.context_headers.get());
         socket.send(&ClientMessage::Fetch { id: 1, url: url.into(), parameters: RequestParameters::Resource { fields, pool_key: None,
-            cookie_policy: Some(ResourceCookies::Include(ResourceContext { same_site: true, partition: None })) }, trace: false }).await.unwrap();
+            cookie_policy: Some(ResourceCookies::Include(ResourceContext { same_site: true, partition: None, partitioned_only: false })) }, trace: false }).await.unwrap();
         let mut committed = false;
         loop {
             match socket.receive::<ServerMessage>().await.unwrap().unwrap() {
@@ -872,7 +941,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
         let cross = "http://forms.test/cross";
         let fields = RequestFields::from_info(crate::navigation_request_info(cross), socket.context_headers.get());
         socket.send(&ClientMessage::Fetch { id: 2, url: cross.into(), parameters: RequestParameters::Resource { fields, pool_key: None,
-            cookie_policy: Some(ResourceCookies::Include(ResourceContext { same_site: false, partition: None })) }, trace: false }).await.unwrap();
+            cookie_policy: Some(ResourceCookies::Include(ResourceContext { same_site: false, partition: None, partitioned_only: false })) }, trace: false }).await.unwrap();
         loop {
             match socket.receive::<ServerMessage>().await.unwrap().unwrap() {
                 ServerMessage::Head { id: 2, .. } => socket.send(&ClientMessage::Decide { id: 2, action: HeadAction::Read }).await.unwrap(),
@@ -1057,7 +1126,7 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         use cookies::{CookieJar, ResourceCookieContext, ResourceSameSite};
         use net_policy::cors::CredentialsMode;
         let jar = std::cell::RefCell::new(CookieJar::in_memory());
-        let context = ResourceCookieContext { same_site: ResourceSameSite::SameSite, partition: None };
+        let context = ResourceCookieContext { same_site: ResourceSameSite::SameSite, partition: None, partitioned_only: false };
         jar.borrow_mut().set_from_resource(target, "shadow=browser; Path=/", &context).unwrap();
         let headers = http::HeaderMap::new();
         let transport = ResourceTransport::Process(&documents);

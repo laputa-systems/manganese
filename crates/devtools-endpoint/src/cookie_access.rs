@@ -24,6 +24,60 @@ pub struct CookieDetails {
     pub partition: Option<(String, bool)>,
 }
 
+/// Cookie commands delivered to the browser owner.
+pub enum CookieCommand {
+    Get { urls: Vec<String>, page_url: String },
+    Manage { method: CookieMethod, browser: bool, message: Vec<u8> },
+}
+
+impl std::fmt::Debug for CookieCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Get { urls, .. } => formatter.debug_struct("Get").field("url_count", &urls.len()).finish(),
+            Self::Manage { method, .. } => formatter.debug_struct("Manage").field("method", method).finish(),
+        }
+    }
+}
+
+/// Profile cookie management commands.
+#[derive(Clone, Copy, Debug)]
+pub enum CookieMethod { GetAll, Set, SetMany, Delete, Clear, StorageGet, StorageSet, StorageClear }
+
+/// The result returned by the cookie authority.
+pub enum CookieReply {
+    Cookies(Vec<CookieDetails>),
+    Success(bool),
+    Done,
+}
+
+impl std::fmt::Debug for CookieReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cookies(cookies) => formatter.debug_struct("Cookies").field("count", &cookies.len()).finish(),
+            Self::Success(success) => formatter.debug_tuple("Success").field(success).finish(),
+            Self::Done => formatter.write_str("Done"),
+        }
+    }
+}
+
+/// A cookie command's protocol failure.
+#[derive(Debug)]
+pub enum CookieError {
+    InvalidParameters(String),
+    StoreUnavailable,
+}
+
+impl std::fmt::Display for CookieError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidParameters(message) => message,
+            Self::StoreUnavailable => "Cookie store unavailable",
+        })
+    }
+}
+
+impl std::error::Error for CookieError {}
+
 /// Cookie queries accepted from attached debugger sessions.
 pub struct CookieQueries(Receiver<CookieQuery>);
 impl CookieQueries {
@@ -37,8 +91,7 @@ impl Drop for CookieQueries {
 
 /// A request associated with one page's current top-level URL.
 pub struct CookieQuery {
-    urls: Vec<String>,
-    page_url: String,
+    command: CookieCommand,
     id: i32,
     sink: Weak<SessionSink>,
     closed: Receiver<()>,
@@ -46,20 +99,22 @@ pub struct CookieQuery {
     answered: bool,
 }
 impl CookieQuery {
-    /// The URLs requested by the debugger.
-    pub fn urls(&self) -> &[String] { &self.urls }
-    /// The top-level document URL used to select the partition.
-    pub fn page_url(&self) -> &str { &self.page_url }
+    /// The operation and target context requested by the debugger.
+    pub fn command(&self) -> &CookieCommand { &self.command }
     /// Waits until the page owning the query closes.
     pub async fn wait_closed(&self) {
         smol::future::or(async { let _ = self.closed.recv().await; }, async { let _ = self.session_closed.recv().await; }).await;
     }
     /// Completes the query if its target still exists.
-    pub fn complete(mut self, result: Result<Vec<CookieDetails>, ()>) {
+    pub fn complete(mut self, result: Result<CookieReply, CookieError>) {
         self.answered = true;
+        if self.closed.is_closed() || self.session_closed.is_closed() { return; }
         let reply = match result {
-            Ok(cookies) if !self.closed.is_closed() && !self.session_closed.is_closed() => cookies_reply(self.id, &cookies),
-            _ => error(self.id, -32000, "Cookie store unavailable", None),
+            Ok(CookieReply::Cookies(cookies)) => cookies_reply(self.id, &cookies),
+            Ok(CookieReply::Success(success)) => format!("{{\"id\":{},\"result\":{{\"success\":{success}}}}}", self.id).into_bytes(),
+            Ok(CookieReply::Done) => format!("{{\"id\":{},\"result\":{{}}}}", self.id).into_bytes(),
+            Err(CookieError::InvalidParameters(message)) => error(self.id, -32602, &message, None),
+            Err(CookieError::StoreUnavailable) => error(self.id, -32000, "Cookie store unavailable", None),
         };
         if let Some(sink) = self.sink.upgrade() { sink.push(&reply); }
     }
@@ -103,25 +158,75 @@ fn cookies_reply(id: i32, cookies: &[CookieDetails]) -> Vec<u8> {
     out.into_bytes()
 }
 
+impl CookieMethod {
+    fn validate(self, params: Option<&[u8]>) -> Result<(), String> {
+        use FieldKind::{Array, Bool, Double, Int, Object, String};
+        let required = |name, kind| Field { name, kind, optional: false };
+        let optional = |name, kind| Field { name, kind, optional: true };
+        let location = [optional("url", String), optional("domain", String), optional("path", String)];
+        let context = optional("browserContextId", String);
+        let partition = optional("partitionKey", Object);
+        let cookies = required("cookies", Array);
+        let set = [required("name", String), required("value", String), location[0], location[1], location[2],
+            optional("secure", Bool), optional("httpOnly", Bool), optional("sameSite", String), optional("expires", Double),
+            optional("priority", String), optional("sourceScheme", String), optional("sourcePort", Int), partition];
+        let delete = [required("name", String), location[0], location[1], location[2], partition];
+        let fields: &[Field] = match self {
+            Self::GetAll | Self::Clear => &[],
+            Self::Set => &set,
+            Self::SetMany => &[cookies],
+            Self::Delete => &delete,
+            Self::StorageGet | Self::StorageClear => &[context],
+            Self::StorageSet => &[cookies, context],
+        };
+        deserialize_params(params, fields).map(|_| ())
+    }
+}
+
 impl Handler {
     pub(crate) fn handle_cookie_query(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let sender = self.cookie_queries.get()?;
-        let Session::Page(target_id) = session else { return None };
         if !sink.is_active() { return None; }
         let cbor = crate::json_parser::to_cbor(message).ok()?;
         let command = Dispatchable::parse(&cbor).ok()?;
         if sink.session_id().is_none() && !command.session_id().is_empty() { return None; }
-        if command.method() != b"Network.getCookies" { return None; }
         let id = command.call_id()?;
+        let method = match command.method() {
+            b"Network.getCookies" => None,
+            b"Network.getAllCookies" => Some(CookieMethod::GetAll),
+            b"Network.setCookie" => Some(CookieMethod::Set),
+            b"Network.setCookies" => Some(CookieMethod::SetMany),
+            b"Network.deleteCookies" => Some(CookieMethod::Delete),
+            b"Network.clearBrowserCookies" => Some(CookieMethod::Clear),
+            b"Storage.getCookies" => Some(CookieMethod::StorageGet),
+            b"Storage.setCookies" => Some(CookieMethod::StorageSet),
+            b"Storage.clearCookies" => Some(CookieMethod::StorageClear),
+            _ => return None,
+        };
+        let session_closed = sink.closed();
+        let (page_url, closed) = match session {
+            Session::Page(target_id) => {
+                let registry = self.registry();
+                let target = registry.get(target_id)?;
+                (target.url.clone(), target.closed())
+            }
+            Session::Browser if matches!(method, Some(CookieMethod::StorageGet | CookieMethod::StorageSet | CookieMethod::StorageClear)) =>
+                (String::new(), session_closed.clone()),
+            Session::Browser => return None,
+        };
+        if let Some(method) = method {
+            if let Err(data) = method.validate(command.params()) {
+                return Some(Answer { reply: error(id, -32602, "Invalid parameters", Some(&data)), enabled_network: false });
+            }
+            let command = CookieCommand::Manage { method, browser: matches!(session, Session::Browser), message: message.to_vec() };
+            drop(sender.try_send(CookieQuery { command, id, sink: Arc::downgrade(sink), closed, session_closed, answered: false }));
+            return Some(Answer { reply: Vec::new(), enabled_network: false });
+        }
         let fields = [Field { name: "urls", kind: FieldKind::Array, optional: true }];
         let values = match deserialize_params(command.params(), &fields) {
             Ok(values) => values,
             Err(data) => return Some(Answer { reply: error(id, -32602, "Invalid parameters", Some(&data)), enabled_network: false }),
         };
-        let registry = self.registry();
-        let target = registry.get(target_id)?;
-        let page_url = target.url.clone();
-        let closed = target.closed();
         let urls = if let Some(FieldValue::Array(bytes)) = &values[0] {
             let mut tokenizer = Tokenizer::new(bytes);
             tokenizer.enter_envelope();
@@ -139,8 +244,8 @@ impl Handler {
             }
             urls
         } else { vec![page_url.clone()] };
-        drop(registry);
-        let query = CookieQuery { urls, page_url, id, sink: Arc::downgrade(sink), closed, session_closed: sink.closed(), answered: false };
+        let command = CookieCommand::Get { urls, page_url };
+        let query = CookieQuery { command, id, sink: Arc::downgrade(sink), closed, session_closed, answered: false };
         drop(sender.try_send(query));
         Some(Answer { reply: Vec::new(), enabled_network: false })
     }
@@ -168,10 +273,10 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert!(String::from_utf8_lossy(&pending[0]).contains("Cookie store unavailable"));
         let query = smol::block_on(receive.recv()).unwrap();
-        assert_eq!(query.urls(), ["http://a.test/"]);
+        assert!(matches!(query.command(), CookieCommand::Get { urls, .. } if urls == &["http://a.test/"]));
         sink.detach();
         smol::block_on(query.wait_closed());
-        query.complete(Ok(Vec::new()));
+        query.complete(Ok(CookieReply::Cookies(Vec::new())));
         assert!(sink.take_pending().is_empty());
     }
 }

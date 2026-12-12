@@ -701,6 +701,29 @@ fn is_canonical(cookie: &CanonicalCookie) -> bool {
     is_canonical_for_from_storage(cookie)
 }
 
+/// Validates debugger cookie attributes and normalizes them against the source URL.
+pub fn sanitize_debugger_cookie(url: &Url, mut cookie: CanonicalCookie, now: ChromeTime) -> Option<CanonicalCookie> {
+    let mut status = InclusionStatus::default();
+    if cookie.name.len().saturating_add(cookie.value.len()) > 4096 || cookie.domain.len() > 1024
+        || cookie.name.is_empty() && cookie.value.is_empty()
+        || !value_matches_parsed_value(&cookie.domain) || !value_matches_parsed_value(&cookie.path)
+        || !is_cookie_prefix_valid(get_cookie_prefix(&cookie.name), Some(url), cookie.secure, cookie.http_only, &cookie.domain, &cookie.path) {
+        return None;
+    }
+    cookie.domain = get_cookie_domain_with_string(url, &cookie.domain, &mut status)?;
+    cookie.path = canon_path_with_string(url, &cookie.path);
+    let mut path_url = url.clone();
+    path_url.set_path(&cookie.path);
+    cookie.path = path_url[url_parser::Position::BeforePath..url_parser::Position::AfterPath].to_owned();
+    if cookie.path.len() > 1024 { return None; }
+    cookie.creation = now;
+    cookie.expiry = ChromeTime::from_windows_epoch_micros(validate_and_adjust_expiry_date(
+        cookie.expiry.windows_epoch_micros(), now.windows_epoch_micros()));
+    cookie.source_scheme = if cookie.secure { SourceScheme::Secure } else { SourceScheme::NonSecure };
+    cookie.source_port = get_and_adjust_port_for_trustworthy_urls(url, cookie.secure);
+    (status.is_include() && is_canonical(&cookie)).then_some(cookie)
+}
+
 fn is_canonical_for_from_storage(cookie: &CanonicalCookie) -> bool {
     if parse_token_string(&cookie.name) != cookie.name {
         return false;

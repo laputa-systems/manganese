@@ -16,7 +16,15 @@ def observe_service(config: str) -> None:
 
     trace_path = Path('/network-trace/events.json') if os.environ.get('MANGANESE_NETWORK_TRACE') == '1' else None
     output = trace_path.open('xb') if trace_path else nullcontext(None)
-    with output as trace, subprocess.Popen(['/document-service', '/fixture/root.der'], stdout=trace) as service:
+    settings = json.loads(config)
+    command = ['/document-service', '/fixture/root.der']
+    if settings.get('cookie_cross_site') is not None:
+        default = Path('/profile/Default')
+        default.mkdir(parents=True, exist_ok=True)
+        (default / 'Preferences').write_text(json.dumps({'profile': {'cookie_controls_mode': int(settings['cookie_cross_site'])}}))
+        settings['candidate_resources'] = True
+        command.append('--cookie-cross-site-witness')
+    with output as trace, subprocess.Popen(command, stdout=trace) as service:
         try:
             ready = readiness()
             if not ready['ok']:
@@ -31,7 +39,7 @@ def observe_service(config: str) -> None:
             with (child / 'exe').open('rb') as executable:
                 if hashlib.file_digest(executable, 'sha256').hexdigest() != os.environ['MANGANESE_LAUNCHER_SHA256']:
                     raise RuntimeError('running launcher differs from the selected candidate')
-            code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', config], timeout=150)
+            code = subprocess.call([sys.executable, '-B', '/https/sidecar.py', json.dumps(settings)], timeout=150)
             if code:
                 raise RuntimeError(f'HTTPS fixture client exited with {code}')
             if not json.loads(config)['observe_idle_shutdown']:
@@ -170,6 +178,8 @@ def main() -> None:
     modes.add_argument('--idle', action='store_true')
     modes.add_argument('--cookies', action='store_true')
     modes.add_argument('--bodies', action='store_true')
+    modes.add_argument('--cookie-management', action='store_true')
+    modes.add_argument('--cookie-cross-site', choices=['allow', 'block'])
     args = parser.parse_args()
     if args.candidate is None:
         target = Path(os.environ.get('CARGO_TARGET_DIR', root / '.work/tmp/target')).resolve()
@@ -188,7 +198,14 @@ def main() -> None:
     if bodies:
         cases, policy, trust, moment = response_body_cases()
     else:
-        cases, policy, trust, moment = fixture.sample() if idle or cookies else document_cases()
+        cases, policy, trust, moment = fixture.sample() if idle or cookies or args.cookie_management or args.cookie_cross_site else document_cases()
+    if args.cookie_management:
+        cases = cases[:1]
+    cross_site = None
+    if args.cookie_cross_site:
+        from cookie_management import cross_site_cases
+        cases = cross_site_cases(fixture, cases[0], moment)
+        cross_site = args.cookie_cross_site == 'block'
     if cookies:
         case = cases[0]
         other = 'separate.cookie.test'
@@ -210,7 +227,8 @@ def main() -> None:
     result = fixture.run(cases, policy, trust, label='document-service-idle' if idle else 'document-service',
                          pinned_time=moment, capture_network=True, bypass_cache=not idle,
                          http2_cases=('verified',) if idle else ('verified-h2', 'reset'), observe_idle_shutdown=idle,
-                         capture_request_cookies=cookies, capture_response_body=bodies)
+                         capture_request_cookies=cookies or cross_site is not None, capture_response_body=bodies,
+                         capture_cookie_management=args.cookie_management, cookie_cross_site=cross_site)
     files = result['run_dir'] / 'fixture'
     (files / 'root.der').write_bytes(trust[0].der)
     trace_args = []
@@ -231,6 +249,19 @@ def main() -> None:
     (result['run_dir'] / 'candidate.json').write_text(candidate.stdout)
     raw = json.loads(candidate.stdout)
     reference = json.loads(result['output'])
+    if args.cookie_management:
+        name = cases[0]['name']
+        want = reference['observed'][name]['cookie_management']
+        got = raw['observed'][name]['cookie_management']
+        for label, expected in want.items():
+            if got.get(label) != expected:
+                raise ValueError(f'{label}: expected {expected}, received {got.get(label)}')
+        print(f'Cookie management matched Hydrogen on {len(want)} observations.')
+        return
+    if cross_site is not None:
+        from cookie_management import compare_cross_site
+        compare_cross_site(reference, raw, cross_site)
+        return
     if bodies:
         for case in cases:
             name = case['name']

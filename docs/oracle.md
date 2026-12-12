@@ -145,7 +145,31 @@ The net-policy box's first slice (N12) compares Chromium 156's `network::CookieS
 
 The fetch box (N09) compares Chromium 156's `net::URLRequest` over the real `net::HttpCache` and `net::CookieMonster`, with a scripted `net::HttpTransactionFactory` behind the cache and a scripted in-memory persistent store behind the cookie monster. Its source harness, `oracle/harness/fetch/harness.cc`, drives `URLRequest` from start to read or cancel and records the redirect chain, method and body rewrites for 301/302/303/307/308, `Referrer-Policy`, credentials modes, the `LOAD_*` cache modes, priority, byte and chunked uploads, the `Cookie` header the request path attaches, `Set-Cookie` saving across hops, cache entry operations, the served status/headers/body and cached flags, and the net error. The candidate, `crates/fetch`, runs the same path over the accepted `http1`, `http-cache`, `cookies` and `socks-egress` crates; a forward-only mock clock keeps the cache and cookie ordering deterministic. The 524 seen / 261 holdout corpus and the 20,000-case fuzz cover the network-side request path. The frozen-browser anchor is pending because CDP reports only the final response, not URLRequest's redirect, referrer, credential or cancellation decisions. Blink Fetch/XHR bindings, CORS/preflight, service workers, opaque responses, downloads and MIME/charset decoding are later N09/N15 slices; network policy and routing are N12; cache storage/freshness and the on-disk formats are the http-cache and profile-format boxes; SameSite, third-party and schemeful-site cookie decisions stay in the cookies and net-policy boxes, so a record never combines a scheme change with cookies.
 
+### Live cookie management and policy
+
+For live debugger cookie management, run
+`python3 -B oracle/harness/https/document_service.py --cookie-management`.
+The witness covers Network and Storage reads, writes, deletion, clearing and
+parameter failures through flattened sessions and the browser socket. It
+compares complete cookie records and errors. It sorts the `Network.getCookies`
+array by cookie identity because Chromium emits that method's results from a
+hash map. The profile-backed candidate serializes cookie management with its
+network worker. The browser persists mutation batches before the worker
+releases a successful reply. Large all-cookie reads return in bounded IPC
+chunks under the same profile row and byte limits used at startup.
+
+Run the same harness with `--cookie-cross-site allow` and
+`--cookie-cross-site block` to compare cookie headers at the origin and stored
+partition keys. The fixture uses two HTTPS sites and seeds
+`profile.cookie_controls_mode` before launch. It observes first-party,
+cross-site, and redirected resource requests and a top-level navigation.
+The frozen browser issues resources through Fetch and the candidate uses
+`NavigationService::fetch_document_resource` on its committed document.
+With third-party blocking, the accepted CookieSettings policy grants access
+only to the selected CHIPS partition.
+
 ### CookieManager request encoding
+
 
 The generated Chromium 156 `CookieManagerProxy` sends a 400-byte
 `GetCookieList` request for the explicit URL, partition and SameSite options

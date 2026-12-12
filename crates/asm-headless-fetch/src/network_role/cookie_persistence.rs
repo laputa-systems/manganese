@@ -4,6 +4,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
 
+use crate::debugger_cookies;
 use super::{ClientMessage, ServerMessage, Socket, protocol};
 
 // The bound applies to the encoded message, including JSON escaping and metadata.
@@ -90,11 +91,13 @@ pub(crate) enum ResourceCookies { Omit, Include(ResourceContext) }
 pub(crate) struct ResourceContext {
     pub same_site: bool,
     pub partition: Option<(String, bool)>,
+    pub partitioned_only: bool,
 }
 impl From<ResourceContext> for cookies::ResourceCookieContext {
     fn from(context: ResourceContext) -> Self {
         Self { same_site: if context.same_site { cookies::ResourceSameSite::SameSite } else { cookies::ResourceSameSite::CrossSite },
-            partition: context.partition.map(|(top_level_site, has_cross_site_ancestor)| PartitionKey { top_level_site, has_cross_site_ancestor }) }
+            partition: context.partition.map(|(top_level_site, has_cross_site_ancestor)| PartitionKey { top_level_site, has_cross_site_ancestor }),
+            partitioned_only: context.partitioned_only }
     }
 }
 
@@ -122,6 +125,22 @@ enum JoinTarget {
     Joining(smol::Task<std::thread::Result<()>>),
 }
 
+impl JoinTarget {
+    fn into_task(self) -> smol::Task<std::thread::Result<()>> {
+        match self {
+            Self::Thread(thread) => smol::unblock(move || thread.join()),
+            Self::Joining(task) => task,
+        }
+    }
+
+    fn join(self) -> std::thread::Result<()> {
+        match self {
+            Self::Thread(thread) => thread.join(),
+            Self::Joining(task) => smol::block_on(task),
+        }
+    }
+}
+
 #[derive(Default)]
 struct CleanupState {
     pending: Option<JoinTarget>,
@@ -137,10 +156,7 @@ impl BrowserStoreCleanup {
             let mut state = self.0.borrow_mut();
             if state.joining.is_none() {
                 let Some(target) = state.pending.take() else { return Ok(()); };
-                state.joining = Some(match target {
-                    JoinTarget::Thread(thread) => smol::unblock(move || thread.join()),
-                    JoinTarget::Joining(task) => task,
-                });
+                state.joining = Some(target.into_task());
             }
         }
         let joined = std::future::poll_fn(|context| {
@@ -156,20 +172,20 @@ impl BrowserStoreCleanup {
         state.pending.is_none() && state.joining.is_none()
     }
 
-    fn defer(&self, target: JoinTarget) {
+    fn defer(&self, target: JoinTarget) -> Result<(), JoinTarget> {
         let mut state = self.0.borrow_mut();
-        debug_assert!(state.pending.is_none() && state.joining.is_none());
+        if state.pending.is_some() || state.joining.is_some() {
+            return Err(target);
+        }
         state.pending = Some(target);
+        Ok(())
     }
 }
 impl Drop for CleanupState {
     fn drop(&mut self) {
         // The enclosing browser thread drops the supervisor outside its async executor.
         if let Some(target) = self.pending.take() {
-            match target {
-                JoinTarget::Thread(thread) => { let _ = thread.join(); }
-                JoinTarget::Joining(task) => { let _ = smol::block_on(task); }
-            }
+            let _ = target.join();
         }
         if let Some(task) = self.joining.take() { let _ = smol::block_on(task); }
     }
@@ -203,7 +219,9 @@ impl Drop for StartingBrowserStore {
     fn drop(&mut self) {
         if let Some(commands) = self.commands.take() { commands.close(); }
         if let (Some(thread), Some(cleanup)) = (self.thread.take(), self.cleanup.take()) {
-            cleanup.defer(JoinTarget::Thread(thread));
+            if let Err(rejected) = cleanup.defer(JoinTarget::Thread(thread)) {
+                if rejected.join().is_err() { eprintln!("cookie profile worker panicked during startup cleanup"); }
+            }
         }
     }
 }
@@ -280,20 +298,7 @@ impl BrowserStore {
         }
         Bootstrap::new(rows.len(), bytes)?;
         socket.send(&ClientMessage::CookieOwnerStart { rows: rows.len(), bytes }).await?;
-        let mut chunk = Vec::new();
-        let mut size = 64;
-        for cookie in &rows {
-            let row = CookieRow::from(cookie);
-            let length = serde_json_lenient::to_vec(&row).map_err(io::Error::other)?.len() + 1;
-            if length + 64 > MAX_STARTUP_MESSAGE { return Err(protocol("cookie startup row exceeds limit")); }
-            if size + length > MAX_STARTUP_MESSAGE || chunk.len() == MAX_STARTUP_ROWS {
-                socket.send(&ClientMessage::CookieOwnerChunk { rows: std::mem::take(&mut chunk) }).await?;
-                size = 64;
-            }
-            size += length;
-            chunk.push(row);
-        }
-        if !chunk.is_empty() { socket.send(&ClientMessage::CookieOwnerChunk { rows: chunk }).await?; }
+        send_cookie_rows(socket, rows.iter().map(CookieRow::from), |rows| ClientMessage::CookieOwnerChunk { rows }).await?;
         socket.send(&ClientMessage::CookieOwnerReady).await
     }
     pub(crate) async fn apply(&self, socket: &Socket, sequence: u64, changes: Vec<Change>) -> io::Result<()> {
@@ -327,7 +332,9 @@ impl Drop for BrowserStore {
     fn drop(&mut self) {
         self.commands.close();
         let target = self.joining.take().map(JoinTarget::Joining).or_else(|| self.thread.take().map(JoinTarget::Thread));
-        if let Some(target) = target { self.cleanup.defer(target); }
+        if let Some(target) = target && let Err(rejected) = self.cleanup.defer(target) {
+            if rejected.join().is_err() { eprintln!("cookie profile worker panicked during cleanup"); }
+        }
     }
 }
 
@@ -337,7 +344,64 @@ async fn send_bounded(socket: &Socket, message: &impl Serialize) -> io::Result<(
     socket.send(message).await
 }
 
+pub(super) async fn send_management_reply(socket: &Socket, id: u64, reply: Option<debugger_cookies::Reply>) -> io::Result<()> {
+    let reply = if let Some(debugger_cookies::Reply::All(rows)) = reply {
+        send_cookie_rows(socket, rows, |rows| ServerMessage::ManagedCookieChunk { id, rows }).await?;
+        Some(debugger_cookies::Reply::All(Vec::new()))
+    } else { reply };
+    socket.send(&ServerMessage::ManagedCookies { id, reply }).await
+}
+
+async fn send_cookie_rows<T: Serialize>(
+    socket: &Socket, rows: impl IntoIterator<Item = CookieRow>, message: impl Fn(Vec<CookieRow>) -> T,
+) -> io::Result<()> {
+    let mut chunk = Vec::new();
+    let mut size = 64;
+    for row in rows {
+        let length = serde_json_lenient::to_vec(&row).map_err(io::Error::other)?.len() + 1;
+        if length + 64 > MAX_STARTUP_MESSAGE { return Err(protocol("cookie row exceeds channel limit")); }
+        if size + length > MAX_STARTUP_MESSAGE || chunk.len() == MAX_STARTUP_ROWS {
+            socket.send(&message(std::mem::take(&mut chunk))).await?;
+            size = 64;
+        }
+        size += length;
+        chunk.push(row);
+    }
+    if !chunk.is_empty() { socket.send(&message(chunk)).await?; }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct ManagementRows {
+    rows: Vec<CookieRow>,
+    bytes: usize,
+}
+
+impl ManagementRows {
+    pub(crate) fn append(&mut self, mut rows: Vec<CookieRow>) -> io::Result<()> {
+        if rows.is_empty() || rows.len() > MAX_STARTUP_ROWS || self.rows.len() + rows.len() > MAX_PROFILE_ROWS {
+            return Err(protocol("invalid cookie management row count"));
+        }
+        for row in &rows {
+            self.bytes = self.bytes.checked_add(row.footprint().ok_or_else(|| protocol("cookie management row size overflow"))?)
+                .filter(|&size| size <= MAX_PROFILE_BYTES).ok_or_else(|| protocol("cookie management reply exceeds limit"))?;
+        }
+        self.rows.append(&mut rows);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, reply: Option<debugger_cookies::Reply>) -> io::Result<Option<debugger_cookies::Reply>> {
+        match reply {
+            Some(debugger_cookies::Reply::All(rows)) if rows.is_empty() => Ok(Some(debugger_cookies::Reply::All(self.rows))),
+            Some(debugger_cookies::Reply::All(_)) => Err(protocol("unexpected rows in cookie management completion")),
+            Some(_) if !self.rows.is_empty() => Err(protocol("unexpected cookie management chunks")),
+            _ => Ok(reply),
+        }
+    }
+}
+
 enum Operation {
+    Manage { operation: debugger_cookies::Operation, reply: smol::channel::Sender<io::Result<debugger_cookies::Reply>> },
     CookieList { query: super::native_service::cookie_list::Query, reply: smol::channel::Sender<io::Result<cookies::CookieList>> },
     Header { url: String, reply: smol::channel::Sender<io::Result<String>> },
     Receive { url: String, values: Vec<String>, reply: smol::channel::Sender<io::Result<()>> },
@@ -351,6 +415,11 @@ impl Owner {
     pub(super) fn new(rows: Vec<CanonicalCookie>) -> (Self, Actor) {
         let (send, receive) = smol::channel::bounded(super::MAX_ACTIVE_REQUESTS);
         (Self { send }, Actor { jar: cookies::StagedCookieJar::from_stored(rows), receive })
+    }
+    pub(super) async fn manage(&self, operation: debugger_cookies::Operation) -> io::Result<debugger_cookies::Reply> {
+        let (reply, result) = smol::channel::bounded(1);
+        self.send.send(Operation::Manage { operation, reply }).await.map_err(|_| protocol("cookie owner closed"))?;
+        result.recv().await.map_err(|_| protocol("cookie owner closed"))?
     }
     pub(super) async fn cookie_list(&self, query: super::native_service::cookie_list::Query) -> io::Result<cookies::CookieList> {
         let (reply, result) = smol::channel::bounded(1);
@@ -379,9 +448,40 @@ impl Owner {
     }
 }
 impl Actor {
+    async fn manage(&mut self, socket: &Socket, operation: debugger_cookies::Operation) -> io::Result<debugger_cookies::Reply> {
+        use debugger_cookies::{Operation, Reply};
+        Ok(match operation {
+            Operation::All => Reply::All(self.jar.inspect().map_err(io::Error::other)?.iter().map(CookieRow::from).collect()),
+            Operation::Set { cookies, single } => {
+                let mut cookies = cookies.into_iter().map(|(row, url)| {
+                    Ok((row.try_into()?, url::Url::parse(&url).map_err(io::Error::other)?))
+                }).collect::<io::Result<Vec<_>>>()?.into_iter().peekable();
+                let mut included = true;
+                while cookies.peek().is_some() {
+                    let batch = cookies.by_ref().take(debugger_cookies::SET_BATCH).collect();
+                    let pending = self.jar.set_canonical(batch).map_err(io::Error::other)?;
+                    included &= persist(socket, pending).await?;
+                }
+                if single { Reply::Success(included) } else { Reply::Done }
+            }
+            Operation::Delete(filter) => {
+                loop {
+                    let pending = self.jar.delete_matching(debugger_cookies::DELETE_BATCH,
+                        |cookie| filter.as_ref().is_none_or(|filter| filter.matches(cookie))).map_err(io::Error::other)?;
+                    if persist(socket, pending).await? < debugger_cookies::DELETE_BATCH { break; }
+                }
+                Reply::Done
+            }
+        })
+    }
+
     pub(super) async fn run(mut self, socket: std::rc::Rc<Socket>) {
         while let Ok(operation) = self.receive.recv().await {
             match operation {
+                Operation::Manage { operation, reply } => {
+                    let result = self.manage(&socket, operation).await;
+                    let _ = reply.send(result).await;
+                }
                 Operation::CookieList { query, reply } => {
                     let result = match self.jar.cookie_list(&query.url, &query.options, query.partitions) {
                         Ok(pending) => persist(&socket, pending).await,
@@ -453,6 +553,18 @@ async fn persist<T>(socket: &Socket, pending: cookies::PendingCookieOperation<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferring_another_join_keeps_the_pending_worker() {
+        let cleanup = BrowserStoreCleanup::default();
+        let first = std::thread::spawn(|| panic!("first profile worker"));
+        let second = std::thread::spawn(|| {});
+        assert!(cleanup.defer(JoinTarget::Thread(first)).is_ok());
+        let Err(rejected) = cleanup.defer(JoinTarget::Thread(second)) else { panic!("overwrote pending profile worker") };
+        assert!(rejected.join().is_ok());
+        assert_eq!(smol::block_on(cleanup.finish()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(cleanup.is_idle());
+    }
 
     #[test]
     fn unwinding_joins_both_starting_and_open_profile_workers() {

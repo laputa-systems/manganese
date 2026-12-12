@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::{CachePolicy, CommittedDocument, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, TargetLifetime};
 use devtools_endpoint::handler::Session;
+use devtools_endpoint::cookie_access::{CookieCommand, CookieError, CookieReply};
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use net_policy::hsts::HstsPreloads;
@@ -78,7 +79,6 @@ impl TransportConfig {
 impl PageNetwork {
     async fn debugger_cookies(&self, page_url: &str, urls: &[String]) -> io::Result<Vec<devtools_endpoint::cookie_access::CookieDetails>> {
         use cookies::{ContextType, CookieOptions, PartitionCollection};
-        use profile_cookies::{Priority, SameSite, SourceScheme};
         let page_site = url::Url::parse(page_url).ok().and_then(|url| net_policy::site::SchemefulSite::of_url(&url));
         let mut unique = std::collections::BTreeMap::new();
         for url in urls {
@@ -100,19 +100,22 @@ impl PageNetwork {
                 unique.insert(key, cookie);
             }
         }
-        Ok(unique.into_values().map(|cookie| {
-            let expiry = cookie.expiry.windows_epoch_micros();
-            devtools_endpoint::cookie_access::CookieDetails {
-                name: cookie.name, value: cookie.value, domain: cookie.domain, path: cookie.path,
-                expires: if expiry == 0 { -1.0 } else { expiry.saturating_sub(11_644_473_600_000_000) as f64 / 1_000_000.0 },
-                http_only: cookie.http_only, secure: cookie.secure, session: expiry == 0,
-                same_site: match cookie.same_site { SameSite::Unspecified => None, SameSite::NoRestriction => Some("None"), SameSite::Lax => Some("Lax"), SameSite::Strict => Some("Strict") },
-                priority: match cookie.priority { Priority::Low => "Low", Priority::Medium => "Medium", Priority::High => "High" },
-                source_scheme: match cookie.source_scheme { SourceScheme::Unset => "Unset", SourceScheme::NonSecure => "NonSecure", SourceScheme::Secure => "Secure" },
-                source_port: cookie.source_port,
-                partition: cookie.partition_key.map(|key| (key.top_level_site, key.has_cross_site_ancestor)),
+        Ok(unique.into_values().map(crate::debugger_cookies::details).collect())
+    }
+
+    async fn cookie_command(&self, command: &CookieCommand) -> Result<CookieReply, CookieError> {
+        match command {
+            CookieCommand::Get { urls, page_url } => self.debugger_cookies(page_url, urls).await
+                .map(CookieReply::Cookies).map_err(|_| CookieError::StoreUnavailable),
+            CookieCommand::Manage { method, browser, message } => {
+                let operation = crate::debugger_cookies::Operation::decode(*method, *browser, message)?;
+                let reply = match &self.transport {
+                    Transport::Process(process) if process.uses_cookie_owner() => process.manage_cookies(operation).await,
+                    _ => operation.execute_local(&mut self.cookies.borrow_mut()),
+                };
+                reply.map_err(|_| CookieError::StoreUnavailable)?.into_protocol()
             }
-        }).collect())
+        }
     }
 
     fn network_owns_cookies(&self) -> bool {
@@ -335,10 +338,10 @@ impl PageNetwork {
 
 async fn serve_cookie_queries(requests: devtools_endpoint::cookie_access::CookieQueries, network: Rc<PageNetwork>) {
     while let Some(query) = requests.recv().await {
-        let result = smol::future::or(network.debugger_cookies(query.page_url(), query.urls()), async {
+        let result = smol::future::or(network.cookie_command(query.command()), async {
             query.wait_closed().await;
-            Err(io::Error::new(io::ErrorKind::Interrupted, "cookie query target closed"))
-        }).await.map_err(|_| ());
+            Err(CookieError::StoreUnavailable)
+        }).await;
         query.complete(result);
     }
 }
@@ -516,6 +519,35 @@ struct ResumeJob {
     reply: Sender<Result<(), crate::DownloadResumeError>>,
 }
 
+const COOKIE_PROFILE_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The profile cookie store did not open within the startup deadline.
+#[derive(Debug)]
+pub struct CookieProfileOpenTimeout;
+
+impl std::fmt::Display for CookieProfileOpenTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("opening the profile cookie store timed out")
+    }
+}
+
+impl std::error::Error for CookieProfileOpenTimeout {}
+
+async fn open_cookie_profile<T>(open: impl Future<Output = io::Result<T>>, timeout: Duration) -> io::Result<T> {
+    smol::future::or(open, async {
+        smol::Timer::after(timeout).await;
+        Err(io::Error::new(io::ErrorKind::TimedOut, CookieProfileOpenTimeout))
+    }).await
+}
+
+#[test]
+fn cookie_profile_open_timeout_has_a_typed_source() {
+    let open = std::future::pending::<io::Result<()>>();
+    let error = smol::block_on(open_cookie_profile(open, Duration::ZERO)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()));
+}
+
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
@@ -674,6 +706,16 @@ impl NavigationService {
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
             let cookie_cleanup = BrowserStoreCleanup::default();
             let executor = Rc::new(smol::LocalExecutor::new());
+            let mut cookie_settings = net_policy::CookieSettings::new();
+            if let Some(profile) = &profile {
+                match profile_preferences::Preferences::load(&profile.directory) {
+                    Ok(preferences) => cookie_settings.set_block_third_party_cookies(
+                        preferences.document().get("profile").and_then(|profile| profile.get("cookie_controls_mode"))
+                            .and_then(serde_json_lenient::Value::as_i64) == Some(1),
+                    ),
+                    Err(error) => eprintln!("loading profile cookie settings: {error}"),
+                }
+            }
             let (https_upgrades, allowance_writer) = match profile.as_ref().map(|profile| HttpAllowance::open(profile.directory.clone())).transpose() {
                 Ok(Some((policy, writer))) => (policy, Some(writer)),
                 Ok(None) => (HttpAllowance::default(), None),
@@ -701,15 +743,20 @@ impl NavigationService {
                             return Ok(());
                         }
                         let started = BrowserStore::start(default.join("Cookies"), config, &cookie_cleanup)
-                            .and_then(|mut starting| smol::block_on(starting.ready()));
+                            .and_then(|mut starting| smol::block_on(open_cookie_profile(starting.ready(), COOKIE_PROFILE_OPEN_TIMEOUT)));
                         match started {
                             Ok(store) => (cookies::CookieJar::in_memory(), Some(store)),
                             Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                         }
                     } else {
-                        let Some(jar) = cookies::CookieJar::open(&default, config) else {
-                            let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
-                            return Ok(());
+                        let default = default.clone();
+                        let opened = smol::block_on(open_cookie_profile(smol::unblock(move || {
+                            cookies::CookieJar::open(&default, config)
+                                .ok_or_else(|| io::Error::other("could not open the profile cookie database"))
+                        }), COOKIE_PROFILE_OPEN_TIMEOUT));
+                        let jar = match opened {
+                            Ok(jar) => jar,
+                            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                         };
                         (jar, None)
                     };
@@ -755,7 +802,7 @@ impl NavigationService {
             let (transfer_lifetime, transfers_closed) = smol::channel::bounded(1);
             let downloads = crate::download::DownloadContext::new(downloads, publisher.clone(), history, download_checkpoints, transfer_lifetime);
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
-                downloads, cache, filters, cookies: RefCell::new(cookies), cookie_settings: net_policy::CookieSettings::new(),
+                downloads, cache, filters, cookies: RefCell::new(cookies), cookie_settings,
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default(),
                 #[cfg(test)] cookie_dispatch_gate: RefCell::new(None) });
             let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
@@ -791,7 +838,9 @@ impl NavigationService {
             stopped.and(joined)
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
-            let _ = worker.join();
+            if !error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()) {
+                let _ = worker.join();
+            }
             return Err(error);
         }
         if has_restored && let Err(error) = endpoint.navigate_initial_pages() {
@@ -1024,7 +1073,6 @@ impl PageNetwork {
         let mut origin = HopOrigin::Unchanged;
         let mut referrer = document.url().to_owned();
         let mut referrer_policy = fetch::referrer::REDUCE_ON_CROSS_ORIGIN;
-        let mut same_site_chain = true;
         let cookies_site = SiteForCookies::from_url(&document_url);
         let top_level_site = cookies_site.representative_url().map(|url| url.origin().ascii_serialization());
         let redirect_error = |reason| DocumentResourceError::Fetch(CorsResourceError::Network(FetchError::Redirect(reason)));
@@ -1041,14 +1089,16 @@ impl PageNetwork {
                 }
             }
             let same_site = cookies_site.is_first_party(&destination);
-            same_site_chain &= same_site;
             let partition = top_level_site.as_ref().map(|site| profile_cookies::PartitionKey {
                 top_level_site: site.clone(), has_cross_site_ancestor: !same_site,
             });
-            let (content, _) = self.cookie_settings.get_cookie_setting(&destination, &cookies_site, Some(&document_url), Default::default());
-            let cookies = content.is_allowed().then_some(ResourceCookieAccess {
+            use net_policy::setting::PrivacySetting;
+            let privacy = self.cookie_settings.is_privacy_mode_enabled(
+                &destination, &cookies_site, Some(&net_policy::site::Origin::of(&document_url)), Default::default());
+            let cookies = (privacy != PrivacySetting::StateDisallowed).then_some(ResourceCookieAccess {
                 jar: &self.cookies, context: ResourceCookieContext {
-                    same_site: if same_site_chain { ResourceSameSite::SameSite } else { ResourceSameSite::CrossSite }, partition,
+                    same_site: if same_site { ResourceSameSite::SameSite } else { ResourceSameSite::CrossSite }, partition,
+                    partitioned_only: privacy == PrivacySetting::PartitionedStateAllowedOnly,
                 },
             });
             let fetch = CorsRequest { document_url: document.url(), url: destination.as_str(), method: request.method.clone(), headers: &request.headers,
