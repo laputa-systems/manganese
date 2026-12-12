@@ -91,6 +91,17 @@ impl Channel {
         Ok((channel, bytes))
     }
 
+    /// Consume the queued filesystem broker endpoint after a broker invitation.
+    ///
+    /// # Errors
+    /// Rejects absent, malformed or unsupported descriptor records.
+    pub fn receive_file_broker(&self) -> io::Result<OwnedFd> {
+        let mut version = [0];
+        let fd = bootstrap::receive_descriptor(&self.stream, &mut version)?;
+        if version != [1] { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(fd)
+    }
+
     /// Write a frame. A partial I/O failure leaves the channel unusable.
     pub fn send(&mut self, payload: &[u8]) -> io::Result<()> {
         self.stream.write_all(&encode_length(payload.len())?)?;
@@ -199,9 +210,22 @@ impl NetworkProcess {
     /// Rejects payloads outside `1..=MAX_FRAME_SIZE` and reports any descriptor,
     /// transfer or process-launch error.
     pub fn spawn_with_bootstrap(command: Command, payload: &[u8]) -> io::Result<Self> {
+        Self::launch(command, payload, None)
+    }
+
+    /// Queue a filesystem broker endpoint immediately after its launch payload.
+    ///
+    /// # Errors
+    /// Returns descriptor, payload, launch or greeting errors as in [`Self::spawn_with_bootstrap`].
+    pub fn spawn_with_file_broker(command: Command, payload: &[u8], broker: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::launch(command, payload, Some(broker))
+    }
+
+    fn launch(command: Command, payload: &[u8], broker: Option<BorrowedFd<'_>>) -> io::Result<Self> {
         let (parent, child_socket) = UnixStream::pair()?;
         let link = node_link::offer(&parent)?;
         bootstrap::queue(&parent, payload)?;
+        if let Some(fd) = broker { bootstrap::send_descriptor(&parent, &[1], fd)?; }
         let mut worker = Self::spawn_on_channel(command, parent, child_socket)?;
         let portals = network_greeting::receive(&worker.channel.stream, std::time::Duration::from_secs(5))?;
         worker.channel.node_link = Some(link.connect_broker(portals));

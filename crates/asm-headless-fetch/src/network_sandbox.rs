@@ -97,8 +97,9 @@ const NETWORK_PREFIX: [sock_filter; 45] = [
     result(SECCOMP_RET_TRAP),
 ];
 
-// The network worker has no pathname grants. The browser owns profile and
-// download paths, and the launcher loads trust material before sandbox entry.
+pub(crate) mod broker;
+const BROKER_TRAP: u32 = 2;
+
 struct BrokerArg {
     index: u32,
     mask: u32,
@@ -188,7 +189,7 @@ const STATAT_POLICY: [sock_filter; 13] = [
     operation(BPF_ALU | BPF_AND | BPF_K, !(libc::AT_SYMLINK_NOFOLLOW as u32)),
     equal(0, 9, 11, 12),
     result(SECCOMP_RET_ERRNO | EPERM as u32),
-    result(SECCOMP_RET_ERRNO | libc::EACCES as u32),
+    result(SECCOMP_RET_TRAP | BROKER_TRAP),
     result(SECCOMP_RET_ERRNO | libc::EINVAL as u32),
 ];
 
@@ -226,7 +227,7 @@ const fn network_filter() -> [sock_filter; FILTER_LENGTH] {
             pc += 4;
             j += 1;
         }
-        broker[pc] = result(SECCOMP_RET_ERRNO | libc::EACCES as u32);
+        broker[pc] = result(SECCOMP_RET_TRAP | BROKER_TRAP);
         pc += 1;
         i += 1;
     }
@@ -298,7 +299,7 @@ fn pathname_is_empty(address: i64) -> rustix::io::Result<bool> {
 extern "C" fn network_sigsys(signal: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
     // SAFETY: SA_SIGINFO supplies initialized siginfo and ucontext records for this handler.
     let (code, tag) = unsafe { ((*info).si_code, (*info).si_errno) };
-    if code != SYS_SECCOMP_SIGNAL_CODE || tag != STATAT_TRAP as i32 {
+    if code != SYS_SECCOMP_SIGNAL_CODE || !matches!(tag as u32, STATAT_TRAP | BROKER_TRAP) {
         // SAFETY: restore the default fatal disposition and deliver the signal to this thread.
         unsafe {
             libc::signal(signal, libc::SIG_DFL);
@@ -314,7 +315,9 @@ extern "C" fn network_sigsys(signal: i32, info: *mut libc::siginfo_t, context: *
     let errno = unsafe { libc::__errno_location() };
     // SAFETY: musl provides a live errno slot for each thread.
     let saved_errno = unsafe { *errno };
-    let result = if regs[libc::REG_R10 as usize] != i64::from(libc::AT_EMPTY_PATH) {
+    let result = if tag as u32 == BROKER_TRAP {
+        broker::dispatch(&regs).unwrap_or_else(|error| -i64::from(error.raw_os_error()))
+    } else if regs[libc::REG_R10 as usize] != i64::from(libc::AT_EMPTY_PATH) {
         -i64::from(EPERM)
     } else {
         match pathname_is_empty(regs[libc::REG_RSI as usize]) {

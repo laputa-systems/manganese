@@ -19,6 +19,7 @@ pub use native_service::document_redirect::DocumentRedirect;
 pub use native_service::document_response::{DocumentHandshake, DocumentResponseMetadata, DocumentTlsInfo};
 pub(crate) use native_service::document_completion::{DocumentCompletion, decode as decode_document_completion};
 
+use crate::network_sandbox::broker::{Anchor, Broker, load_anchor};
 use std::collections::HashMap;
 use std::cell::RefCell;
 use std::fmt;
@@ -478,7 +479,7 @@ impl NetworkRole {
         Self::from_process(services::NetworkProcess::spawn(command)?)
     }
 
-    /// Starts the supplied network role with a DER trust anchor on its private channel.
+    /// Starts the supplied network role with a read-only grant for a DER trust anchor.
     ///
     /// The child sends its network greeting and receives the anchor through [`serve_with_inherited_trust_anchor`].
     ///
@@ -501,7 +502,7 @@ impl NetworkRole {
     /// # Errors
     /// Returns an error for invalid header values or if the worker cannot start and acknowledge the context.
     pub fn spawn_with_context(command: Command, der: &[u8], schemes: &str, headers: &NetworkContextHeaders) -> io::Result<Self> {
-        Self::spawn_configured(command, der, schemes, headers)
+        Self::spawn_brokered(command, Anchor::Bytes(der), schemes, headers, &[])
     }
 
     /// Starts a network role with the explicit DER anchor and managed CA certificates.
@@ -511,12 +512,28 @@ impl NetworkRole {
     /// Rejects an empty or oversized anchor bundle and reports worker startup failures.
     pub fn spawn_with_managed_ca_certificates(command: Command, anchor: &[u8], managed: &[Vec<u8>], schemes: Option<&str>) -> io::Result<Self> {
         let bootstrap = trust_bootstrap::encode(anchor, managed)?;
-        Self::spawn_configured(command, &bootstrap, schemes.unwrap_or(DEFAULT_HTTP_AUTH_SCHEMES), &NetworkContextHeaders::default())
+        Self::spawn_brokered(command, Anchor::Bytes(&bootstrap), schemes.unwrap_or(DEFAULT_HTTP_AUTH_SCHEMES),
+            &NetworkContextHeaders::default(), &[])
     }
 
-    fn spawn_configured(command: Command, bootstrap: &[u8], schemes: &str, headers: &NetworkContextHeaders) -> io::Result<Self> {
+    /// Pins a regular DER file for the worker to read through its broker.
+    /// Grants read, write and creation below dedicated network context directories.
+    /// Each must be an absolute canonical directory controlled by the browser,
+    /// with no symlinks or other writers in its subtree.
+    ///
+    /// # Errors
+    /// Reports invalid directories, trust material or worker startup failures.
+    pub fn spawn_with_network_files(command: Command, anchor: &std::path::Path, schemes: &str, headers: &NetworkContextHeaders,
+        parents: &[std::path::PathBuf]) -> io::Result<Self> {
+        Self::spawn_brokered(command, Anchor::Path(anchor), schemes, headers, parents)
+    }
+
+    fn spawn_brokered(command: Command, anchor: Anchor<'_>, schemes: &str, headers: &NetworkContextHeaders,
+        parents: &[std::path::PathBuf]) -> io::Result<Self> {
         let create_context = headers.create_message()?;
-        let mut role = Self::from_process(services::NetworkProcess::spawn_with_bootstrap(command, bootstrap)?)?;
+        let (broker, process) = Broker::launch(command, anchor, parents)?;
+        let mut role = Self::from_process(process)?;
+        role.socket.file_broker = Some(broker);
         smol::block_on(smol::future::or(role.socket.bind_network_service(schemes, create_context), async {
             smol::Timer::after(Duration::from_secs(5)).await;
             Err(io::ErrorKind::TimedOut.into())
@@ -830,6 +847,7 @@ pub(crate) struct Socket {
     worker_cookies: RefCell<WorkerCookies>,
     cookie_sequence: std::cell::Cell<u64>,
     cookie_ack: RefCell<Option<(u64, smol::channel::Sender<bool>)>>,
+    file_broker: Option<Broker>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
     redirect_decision: RefCell<HashMap<u64, document_pipe::RedirectDecision>>,
     pipe_reader: RefCell<HashMap<u64, document_pipe::PipeReaderUpdates>>,
@@ -849,7 +867,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), worker_cookies: Default::default(), cookie_sequence: Default::default(), cookie_ack: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, network_context: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), worker_cookies: Default::default(), cookie_sequence: Default::default(), cookie_ack: Default::default(), file_broker: None, context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, network_context: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -1110,7 +1128,7 @@ pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
     serve_with_bootstrap(relay, || Ok((services::Channel::attach_stdin()?, tls)))
 }
 
-/// Runs the network role using the DER trust anchor queued by its launcher.
+/// Runs the network role using the trust anchor granted by its launcher.
 ///
 /// # Errors
 /// Returns an error for sandbox or socket initialization, invalid bootstrap,
@@ -1118,7 +1136,7 @@ pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
 pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
     serve_with_bootstrap(relay, || {
         let (channel, bootstrap) = services::Channel::attach_stdin_with_bootstrap()?;
-        let (anchor, managed) = trust_bootstrap::decode(bootstrap)?;
+        let (anchor, managed) = trust_bootstrap::decode(load_anchor(&channel, bootstrap)?)?;
         let anchors = std::iter::once((TrustKind::Anchor, anchor)).chain(managed.into_iter().map(|der|
             (TrustKind::AnchorWithEnforcedConstraints, der))).map(|(kind, der)|
             TrustEntry { kind, der, dns_names: Vec::new(), cidrs: Vec::new() }).collect();

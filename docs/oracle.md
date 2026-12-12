@@ -1177,8 +1177,8 @@ headless launch uses an in-process network service. The candidate uses the
 Linux out-of-process policy as its source reference. [Pinned Chromium socket
 policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/bpf_network_policy_linux.cc)
 
-The network worker receives no pathname grants. The browser owns the trust
-anchor, profile, cache and download paths. For ungranted paths, the filter returns the Chromium
+The browser owns profile, cache and download paths. For ungranted paths,
+the network worker returns the Chromium
 broker's `EACCES` for access checks, readlink, file watches, opens, mkdir,
 rename, rmdir and unlink. Other restricted pathname mutations return `EPERM`.
 The filter traps `openat2`, file-handle opens and `io_uring` entry points.
@@ -1207,21 +1207,51 @@ inode and size, a recently closed descriptor, and an ungranted symlink.
 It passes with `process_vm_readv` unavailable. The observed handler operations
 are in the frozen census. The fixture deliberately supplies `AT_EMPTY_PATH`,
 which the frozen workload did not observe on an incoming `newfstatat` call.
-Broker IPC and positive grants remain open. [Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
+[Pinned descriptor rewrite](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/seccomp-bpf-helpers/sigsys_handlers.cc#382). [Network broker commands and grants](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/services/network/network_sandbox_hook_linux.cc#24)
 and [broker denial errno](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/sandbox_linux.cc#550)
 
-The document launcher reads the DER trust anchor in the browser and copies
-it into a fixed-size `MFD_NOEXEC_SEAL` memfd through a shared mapping. It unmaps
-the writer, closes the writable handle, and queues a read-only descriptor
-with `SCM_RIGHTS` before exec. The child installs its sandbox, then checks
-the one-byte bootstrap version, descriptor count, access mode, type and
-size. It receives the handle with close-on-exec set, snapshots it with a
-bounded positional read, and closes it before serving requests. The launch
-message uses the inherited socket and leaves subsequent request frames intact.
-The network-role test supplies an unrelated anchor and verifies that the
-worker rejects the origin. The ABI trace matches the census for the new
-descriptor receive. The connected socket supplies a null source address
-to `recvmsg`. [Rustix backlog RSTX-4](https://github.com/laputa-systems/rustix/blob/7646fd4b0a47b83a5282bc0f3f699f182b66f76d/TODO.md#rstx-4--p3--receive-ancillary-data-without-requesting-a-peer-address)
+Configured launches queue a filesystem broker invitation (`MGB1` and the
+exact anchor path) in the bounded bootstrap and a versioned Unix
+`SOCK_SEQPACKET` descriptor on the inherited control stream. The direct
+services transport fixtures still queue DER without a broker and receive
+no grants. The browser socket owns one broker thread. Dropping the socket
+signals cancellation, shuts down the broker channel and joins the thread.
+The worker's SIGSYS handler copies paths through pipes and sends a bounded
+request with a private reply socket and, for watches, the inotify descriptor.
+The browser checks every request and returns a negative errno, result bytes
+or an opened descriptor with the caller's close-on-exec semantics. The local
+packet encoding uses Linux x86-64 operation numbers and native integers.
+The comparison covers Chromium's decisions and descriptor semantics, not
+binary interoperability with its broker.
+
+The enabled file allowlist grants read access to `/etc/hosts`,
+`/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf`
+and their immediate symlink targets. Inotify also covers their leading
+directories with Chromium's exact watch mask. Explicit network context
+parents grant recursive read, write and creation with file mode 0600 before
+umask. The broker pins those directories and refuses symlink and mount
+traversal below them. Ordinary launches supply no writable directories.
+[Pinned permission checks](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/syscall_broker/broker_file_permission.cc)
+
+Manganese adds one exact read-only grant for the broker's `/proc/self/fd/N`
+anchor. `NetworkRole::spawn_with_network_files` follows the browser-selected
+path once and pins the regular file with `O_PATH`. The caller must keep its
+contents stable during startup. Byte-based launches pin a write-sealed memfd
+instead. After sandbox entry the worker stats, opens, reads and closes the
+anchor before configuring TLS. The verified request returns `secure` with
+the fixture root and fails with certificate error -202 with an unrelated root.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR"
+cargo test --locked -p asm-headless-fetch --lib network_sandbox
+cargo test --locked -p asm-headless-fetch --test network_role verified_tls_uses_the_brokered_trust_file
+```
+
+The sandbox suite execs the ignored kernel probes. It checks granted and
+denied opens and stats, flag handling, access modes, watches, symlink reads,
+directory creation, rename and removal. Use the network-role ABI diagnostic
+below to trace the ordinary byte-based launch.
 
 The ordinary launcher reads managed `CACertificates` and `AuthSchemes` in
 one ordered scan. The bootstrap keeps the positional DER anchor separate
@@ -1824,7 +1854,7 @@ The test passes an open file to the execed worker and compares both events
 dictionary to Hydrogen's export. With the variable unset it replays the
 checked-in capture. The candidate exports constants for the verifier
 events it supports. Other event types, capture modes, file formats,
-bounded logging, and general broker IPC remain open.
+bounded logging, and brokered NetLog creation remain open.
 
 
 and [Mojo trace method names](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/mojo/public/tools/bindings/generators/cpp_templates/interface_definition.tmpl).
@@ -1850,6 +1880,24 @@ python3 -B oracle/probes/abi/check.py "$trace_root" \
 
 The comparison rejects incomplete or unattributed traces and reports
 arguments, paths, ioctls, and syscall names outside the frozen census.
+
+With the filesystem broker and stock campaign Rust std, the ordinary trace
+covered 122 entries. Repeating in a fresh trace directory with
+`--exact verified_tls_uses_the_brokered_trust_file` covered 118. Both tests
+passed and both comparisons exited 1 with the same seven differences.
+Five are the stock startup `MAP_STACK` and SIGBUS/SIGSEGV queries and
+installations described below. The two additional entries are the blocking
+broker reply receives for stat and open, respectively.
+
+```text
+recvmsg:1=MSG_CMSG_CLOEXEC;2=MSG_CMSG_CLOEXEC
+recvmsg:1=MSG_CMSG_CLOEXEC|SCM_RIGHTS|SOL_SOCKET;2=MSG_CMSG_CLOEXEC
+```
+
+Rustix supplies address storage for the reply. The frozen close-on-exec
+receives use a null source address and also set `MSG_DONTWAIT`. No new
+syscall name was outside the census. These differences remain open for
+process-host qualification. [Rustix backlog RSTX-4](https://github.com/laputa-systems/rustix/blob/7646fd4b0a47b83a5282bc0f3f699f182b66f76d/TODO.md#rstx-4--p3--receive-ancillary-data-without-requesting-a-peer-address)
 The diagnostic removes the fixture supervisor from the checked role set.
 The censused `fcntl` operations replace `FIONBIO` for the inherited control
 socket. Smol's explicit reactor startup sends the network child's observed
