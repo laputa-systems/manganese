@@ -1,4 +1,4 @@
-use std::io;
+use std::{borrow::Cow, io};
 
 const MAGIC: &[u8; 4] = b"MGT1";
 
@@ -21,8 +21,8 @@ pub(super) fn encode(anchor: &[u8], managed: &[Vec<u8>]) -> io::Result<Vec<u8>> 
     Ok(out)
 }
 
-pub(super) fn decode(bytes: Vec<u8>) -> io::Result<(Vec<u8>, Vec<Vec<u8>>)> {
-    if !bytes.starts_with(MAGIC) { return Ok((bytes, Vec::new())); }
+pub(super) fn decode(bytes: Cow<'_, [u8]>) -> io::Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    if !bytes.starts_with(MAGIC) { return Ok((bytes.into_owned(), Vec::new())); }
     let mut rest = &bytes[MAGIC.len()..];
     let count = word(&mut rest)? as usize;
     if count == 0 || count > rest.len() / 5 { return Err(invalid()); }
@@ -47,15 +47,16 @@ fn word(bytes: &mut &[u8]) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{decode, encode};
+    use std::borrow::Cow;
 
     #[test]
     fn bundle_preserves_positional_and_managed_anchors_and_rejects_truncation() {
         let anchor = b"positional";
         let managed = vec![b"first".to_vec(), b"second".to_vec()];
         let bytes = encode(anchor, &managed).unwrap();
-        assert_eq!(decode(bytes.clone()).unwrap(), (anchor.to_vec(), managed));
-        assert_eq!(decode(anchor.to_vec()).unwrap(), (anchor.to_vec(), Vec::new()));
-        for end in 4..bytes.len() { assert!(decode(bytes[..end].to_vec()).is_err()); }
+        assert_eq!(decode(Cow::Borrowed(&bytes)).unwrap(), (anchor.to_vec(), managed));
+        assert_eq!(decode(Cow::Borrowed(anchor)).unwrap(), (anchor.to_vec(), Vec::new()));
+        for end in 4..bytes.len() { assert!(decode(Cow::Borrowed(&bytes[..end])).is_err()); }
         assert!(encode(anchor, &[Vec::new()]).is_err());
     }
 }

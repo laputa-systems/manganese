@@ -15,6 +15,13 @@ fn main() {
             response.extend(request);
             channel.send(&response).unwrap();
         }
+        "mapped-bootstrap" => {
+            let (mut channel, region) = Channel::attach_stdin_with_bootstrap().unwrap();
+            let request = channel.receive().unwrap().unwrap();
+            let offset = u32::from_be_bytes(request[..4].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(request[4..].try_into().unwrap()) as usize;
+            channel.send(region.get(offset, len).unwrap()).unwrap();
+        }
         "exit" => std::process::exit(7),
         "environment" => {
             let mut channel = Channel::attach_stdin().unwrap();

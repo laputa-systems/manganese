@@ -1509,6 +1509,22 @@ in ipcz inline AcceptParcel messages on initial sublink 1. The service checks
 the route, node and parcel sequence numbers, frame bounds and absence of
 attached handles before delivering the payload.
 
+Network launch payloads and brokered in-memory certificate bundles are mapped
+read-only in the worker. The TLS policy owns individual certificate bytes after
+parsing. The worker requires a read-only descriptor and Linux seals against
+writes, truncation and growth before borrowing bytes from a mapping. A
+descriptor opened read-only can still refer to mutable storage, so descriptor
+access alone is insufficient. File-backed trust anchors are read as bounded
+snapshots.
+
+Node links and document body pipes use fixed-size shared writable regions.
+Their receive paths check descriptor access, size and seals before mapping.
+Body pipes continue to use atomic ring reads and writes, with credit returned
+after the consumer reads a published segment. The services tests exercise the
+frozen Hydrogen invitation and body-pipe frames, including a replay of a
+consumed fragment. The mode transitions follow the three region types in
+[Chromium's POSIX implementation](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/base/memory/platform_shared_memory_region_posix.cc).
+
 Hydrogen’s first broker parcel on sublink 1 is 392 bytes. It carries a
 152-byte Mojo payload naming `metrics.mojom.ChildHistogramFetcherFactory`
 and transfers a portal without a Unix descriptor. The router descriptor names

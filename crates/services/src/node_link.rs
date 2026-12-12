@@ -4,7 +4,6 @@ pub use data_fragment::DataFragment;
 mod router_state;
 pub use router_state::{RouterState, RouterTransferReservation};
 
-use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -12,9 +11,9 @@ use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::rand::{GetRandomFlags, getrandom};
+use crate::shared_memory::{UnsafeRegion, WritableRegion};
 
 const PRIMARY_BYTES: usize = 128 * 1024;
 const INVITATION_BYTES: usize = 184;
@@ -149,13 +148,6 @@ fn invitation(ticks: i64, portals: u32, broker: &[u8], receiver: &[u8], guid: &[
     data
 }
 
-pub(crate) fn shared_region(size: usize) -> io::Result<std::os::fd::OwnedFd> {
-    let fd = memfd_create("shared-memory-region", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL)?;
-    ftruncate(&fd, size as u64)?;
-    fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
-    Ok(fd)
-}
-
 pub(super) fn offer(stream: &UnixStream) -> io::Result<Mapping> {
     static BROKER: OnceLock<[u8; 16]> = OnceLock::new();
     let broker = match BROKER.get() {
@@ -166,8 +158,8 @@ pub(super) fn offer(stream: &UnixStream) -> io::Result<Mapping> {
         }
     };
     let frame = invitation(crate::network_greeting::ticks_us(), BROKER_PORTALS, broker, &random_name()?, &random_name()?);
-    let fd = shared_region(PRIMARY_BYTES)?;
-    let mapping = Mapping::map(fd.as_fd())?;
+    let region = WritableRegion::new(PRIMARY_BYTES)?.into_shared()?;
+    let mapping = Mapping::map(region.as_fd())?;
     // SAFETY: only this process owns the new, fixed-size, zero-filled region until descriptor transfer.
     let bytes = unsafe { std::slice::from_raw_parts_mut(mapping.0.as_ptr().cast::<u8>(), PRIMARY_BYTES) };
     bytes[..8].copy_from_slice(&1u64.to_le_bytes());
@@ -178,7 +170,8 @@ pub(super) fn offer(stream: &UnixStream) -> io::Result<Mapping> {
         let last_next = offset - stride + 2;
         bytes[last_next..last_next + 2].copy_from_slice(&(-count).to_le_bytes());
     }
-    crate::bootstrap::send_descriptor(stream, &frame, fd.as_fd())?;
+    let descriptor = region.into_descriptor();
+    crate::bootstrap::send_descriptor(stream, &frame, descriptor.as_fd())?;
     Ok(mapping)
 }
 
@@ -191,18 +184,16 @@ pub(super) fn accept(stream: &UnixStream) -> io::Result<NodeLinkMemory> {
     if frame != invitation(ticks, portals, &frame[48..64], &frame[64..80], &frame[168..184]) {
         return Err(invalid());
     }
-    let mode = fcntl_getfl(&fd)?;
-    if (mode & OFlags::ACCMODE) != OFlags::RDWR || mode.contains(OFlags::PATH) { return Err(invalid()); }
-    let file = File::from(fd);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != PRIMARY_BYTES as u64 { return Err(invalid()); }
-    Ok(Mapping::map(file.as_fd())?.establish(crate::network_greeting::NETWORK_PORTALS, portals, 2))
+    let region = UnsafeRegion::receive(fd, PRIMARY_BYTES)?;
+    Ok(Mapping::map(region.as_fd())?.establish(crate::network_greeting::NETWORK_PORTALS, portals, 2))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::os::unix::fs::FileExt;
+    use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 
     const FROZEN: &[u8; INVITATION_BYTES] = include_bytes!("../tests/data/hydrogen-broker-invitation.bin");
 

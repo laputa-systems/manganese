@@ -119,3 +119,15 @@ fn peer_close_is_observable() {
 fn bootstrapped_launch_requires_the_network_greeting() {
     assert!(NetworkProcess::spawn_with_bootstrap(worker("exit"), b"anchor").is_err());
 }
+
+#[test]
+fn maps_a_sealed_region_across_exec_and_reads_an_unaligned_subrange() {
+    let payload: Vec<_> = (0..512 * 1024).map(|index| (index % 251) as u8).collect();
+    let (offset, len) = (4093u32, 8192u32);
+    let mut process = NetworkProcess::spawn_with_bootstrap(worker("mapped-bootstrap"), &payload).unwrap();
+    let request = [offset.to_be_bytes(), len.to_be_bytes()].concat();
+    process.channel().send(&request).unwrap();
+    let response = process.channel().receive().unwrap().unwrap();
+    assert_eq!(response, payload[offset as usize..(offset + len) as usize]);
+    assert!(process.finish().unwrap().success());
+}
