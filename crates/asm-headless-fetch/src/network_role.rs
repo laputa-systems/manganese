@@ -1698,7 +1698,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
         let response = if url.starts_with("https://") {
             let pool = pool_key.as_ref().map(|key| (&transport.sessions, key));
             match upload {
-                Some(upload) => crate::https::https_streamed_resource(relay, counter, url, &info, upload, tls, &gate, &cdp).await,
+                Some(upload) => crate::https::https_streamed_resource(relay, counter, url, &info, upload, tls, pool, &gate, &cdp).await,
                 None => crate::https::https_resource(relay, counter, url, &info, tls, pool, &gate, &cdp).await,
             }
         } else {

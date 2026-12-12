@@ -18,6 +18,52 @@ use crate::test_support::{OBSERVATION_TIMEOUT, RELAY_POLL_INTERVAL, Relay, Relay
 use crate::{TRIGGER_ELAPSED, make_request};
 
 pub const HTTPS_URL: &str = "https://verified.https.test/witness";
+
+#[cfg(test)]
+#[test]
+fn h2_resource_pool_separates_privacy_modes_and_relays() {
+    use net_policy::cors::CredentialsMode;
+    use net_policy::setting::PrivacySetting;
+    use crate::resource_fetch::{HeadAction, ResourcePoolKey};
+
+    let origin = || {
+        let mut origin = HttpsOrigin::new(OriginScript::H2Idle(b"resource".to_vec()));
+        origin.alpn = vec![b"h2".to_vec()];
+        origin
+    };
+    let first = spawn_relay(RelayMode::HttpsConcurrent(vec![origin(), origin(), origin()]));
+    let second = spawn_relay(RelayMode::Https(origin()));
+    let rejecting = spawn_relay(RelayMode::RejectConnect);
+    let executor = Rc::new(smol::LocalExecutor::new());
+    let sessions = DocumentSessions::new(&executor);
+    let tls = fixture_tls();
+    let info = crate::navigation_request_info(HTTPS_URL);
+    let gate = |_, _: &[(&[u8], &[u8])], _: &str, _: &str| HeadAction::Read.into();
+    let cdp = Cdp::disabled();
+    smol::block_on(executor.run(async {
+        for (relay, privacy, expected_stream) in [
+            (&first, PrivacySetting::StateAllowed, 1),
+            (&first, PrivacySetting::PartitionedStateAllowedOnly, 1),
+            (&first, PrivacySetting::StateDisallowed, 1),
+            (&second, PrivacySetting::StateAllowed, 1),
+            (&first, PrivacySetting::StateAllowed, 3),
+        ] {
+            let key = ResourcePoolKey::new("https://top.test", CredentialsMode::Include, privacy);
+            let response = https_resource(relay.address(), Arc::clone(relay.counter()), HTTPS_URL, &info, &tls, Some((&sessions, &key)), &gate, &cdp)
+                .await.expect("the requested relay serves the resource");
+            assert_eq!(response.body, b"resource");
+            assert_eq!(relay.observations().h2.request_streams.lock().unwrap().last(), Some(&expected_stream));
+        }
+        let key = ResourcePoolKey::new("https://top.test", CredentialsMode::Include, PrivacySetting::StateAllowed);
+        let response = https_resource(rejecting.address(), Arc::clone(rejecting.counter()), HTTPS_URL, &info, &tls,
+            Some((&sessions, &key)), &gate, &cdp).await;
+        assert!(matches!(response, Err(FetchError::Http1(SendError::Connect(HttpsDialError::Connect(
+            ConnectError::Socks(socks_egress::SocksFailure::Rejected(code))
+        )))) if code.code() == 2), "{response:?}");
+        assert_eq!(*rejecting.observations().connect_target.lock().unwrap(), "verified.https.test:443");
+    }));
+}
+
 pub const ROOT: &[u8] = include_bytes!("../../data/root.der");
 pub const SCT_ROOT: &[u8] = include_bytes!("../../data/sct-root.der");
 const SCT_LEAF: &[u8] = include_bytes!("../../data/sct-leaf.der");

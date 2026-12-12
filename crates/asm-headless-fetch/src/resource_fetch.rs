@@ -8,6 +8,7 @@ use http::{HeaderMap, Method};
 use http1::request::{CacheLoad, RequestInfo, UploadBody};
 use http1::request_url::{RequestUrl, Scheme};
 use net_policy::cors::{self, CorsError, CredentialsMode, InitiatorOrigin, NonWildcardHeaders, PreflightRequest};
+use net_policy::setting::PrivacySetting;
 use runtime::Deadline;
 use tls_client::BrowserTls;
 use url::Url;
@@ -225,11 +226,15 @@ pub(crate) struct ResourceHopPolicy<'a> {
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ResourcePoolKey {
     top_level_site: String,
-    credentials: ConnectionCredentials,
+    credentials: CredentialsMode,
+    privacy: PrivacySetting,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum ConnectionCredentials { Allowed, Omitted }
+impl ResourcePoolKey {
+    pub(crate) fn new(top_level_site: &str, credentials: CredentialsMode, privacy: PrivacySetting) -> Self {
+        Self { top_level_site: top_level_site.into(), credentials, privacy }
+    }
+}
 
 pub(crate) struct ResourceHop {
     pub(crate) response: ResourceResponse,
@@ -298,7 +303,7 @@ impl ResourceTransport<'_> {
         let preflight_request = PreflightRequest {
             method: request.method.as_str(), unsafe_header_names: &names, non_wildcard_headers: NonWildcardHeaders::ChromiumDefault,
         };
-        let pool_key = |credentials| policy.top_level_site.map(|site| ResourcePoolKey { top_level_site: site.into(), credentials });
+        let pool_key = |credentials, privacy| policy.top_level_site.map(|site| ResourcePoolKey::new(site, credentials, privacy));
         let network_cookie_owner = matches!(self, Self::Process(process) if process.uses_cookie_owner());
         if cross_origin && mode == ResourceMode::Cors && (!safe_method || !names.is_empty() || upload.is_some())
             && !policy.preflights.as_ref().is_some_and(|partition| partition.browser.cache.borrow_mut().allows(
@@ -308,7 +313,7 @@ impl ResourceTransport<'_> {
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
             self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), policy.transport_security,
-                pool_key(ConnectionCredentials::Omitted), None, None, network_cookie_owner.then_some(ResourceCookies::Omit), None, |status, headers, _| {
+                pool_key(CredentialsMode::Omit, PrivacySetting::StateDisallowed), None, None, network_cookie_owner.then_some(ResourceCookies::Omit), None, |status, headers, _| {
                 let headers = access_headers(headers, AccessCheck::Preflight)?;
                 let checked = if let Some(partition) = &policy.preflights {
                     partition.browser.cache.borrow_mut().insert(&origin, url, partition.site.clone(), request.credentials,
@@ -335,8 +340,12 @@ impl ResourceTransport<'_> {
         }
         let include_cookies = request.credentials == CredentialsMode::Include
             || (request.credentials == CredentialsMode::SameOrigin && !cross_origin);
-        let connection_credentials = if include_cookies { ConnectionCredentials::Allowed } else { ConnectionCredentials::Omitted };
         let cookies = request.cookies.as_ref().filter(|_| include_cookies);
+        let privacy = match cookies {
+            None => PrivacySetting::StateDisallowed,
+            Some(access) if access.context.partitioned_only => PrivacySetting::PartitionedStateAllowedOnly,
+            Some(_) => PrivacySetting::StateAllowed,
+        };
         let cookie_policy = if network_cookie_owner {
             Some(match cookies {
                 Some(access) => ResourceCookies::Include(ResourceContext {
@@ -408,12 +417,12 @@ impl ResourceTransport<'_> {
                     check_head(status, headers)
                 }
             };
-            let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, upload, cookie_policy.clone(),
+            let response = self.hop(url, actual, policy.transport_security, pool_key(request.credentials, privacy), stream, upload, cookie_policy.clone(),
                 entry, &check_network).await;
             match (response, retry) {
                 (Err(CorsResourceError::Network(FetchError::NetworkRole(crate::network_role::RequestError::Network(
                     crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED)))), Some(original)) =>
-                    self.hop(url, original, policy.transport_security, pool_key(connection_credentials), None, None, cookie_policy, None, check_network).await?,
+                    self.hop(url, original, policy.transport_security, pool_key(request.credentials, privacy), None, None, cookie_policy, None, check_network).await?,
                 (response, _) => response?,
             }
         };
@@ -465,10 +474,13 @@ impl ResourceTransport<'_> {
                 let result = match info.url.scheme() {
                     Scheme::Http => crate::http_request_through(*relay, counter, url, info, None, None, &NetLog::disabled(),
                         &cdp, crate::content_decoding::BodyMode::Document, Some(&decide)).await,
-                    Scheme::Https => match upload {
-                        Some(upload) => crate::https::https_streamed_resource(*relay, counter, url, &info, upload, tls, &decide, &cdp).await,
-                        None => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide, &cdp).await,
-                    },
+                    Scheme::Https => {
+                        let pool = sessions.zip(pool_key.as_ref());
+                        match upload {
+                            Some(upload) => crate::https::https_streamed_resource(*relay, counter, url, &info, upload, tls, pool, &decide, &cdp).await,
+                            None => crate::https::https_resource(*relay, counter, url, &info, tls, pool, &decide, &cdp).await,
+                        }
+                    }
                 };
                 identity.replace(cdp.take_response_identity());
                 encoded.replace(cdp.take_encoded_body());

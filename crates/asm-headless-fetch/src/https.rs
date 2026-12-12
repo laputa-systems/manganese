@@ -355,6 +355,7 @@ enum SessionPartition {
 
 #[derive(PartialEq, Eq)]
 struct SessionKey {
+    relay: SocketAddr,
     destination: Destination,
     partition: SessionPartition,
 }
@@ -833,10 +834,11 @@ pub(crate) async fn https_resource(
 pub(crate) async fn https_streamed_resource(
     relay: SocketAddr, counter: Arc<ConnectionCounter>, url: &str, info: &http1::request::RequestInfo,
     upload: &mut (dyn futures_io::AsyncRead + Send + Unpin), tls: &BrowserTls,
+    pool: Option<(&DocumentSessions, &crate::resource_fetch::ResourcePoolKey)>,
     head_gate: &crate::resource_fetch::ResponseHeadGate<'_>, cdp: &Cdp,
 ) -> Result<NetworkResponse, FetchError> {
     if !canonical_https_target(url) { return Err(FetchError::InvalidTarget); }
-    let request = HttpsRequest::StreamingResource { info, upload, head_gate };
+    let request = HttpsRequest::StreamingResource { info, upload, head_gate, pool };
     Box::pin(https_request_through(relay, counter, url, tls, &NetLog::disabled(), cdp, request, None)).await.outcome
 }
 
@@ -861,7 +863,8 @@ enum HttpsRequest<'a> {
     Resource { info: &'a http1::request::RequestInfo, head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a>,
         pool: Option<(&'a DocumentSessions, &'a crate::resource_fetch::ResourcePoolKey)> },
     StreamingResource { info: &'a http1::request::RequestInfo, upload: &'a mut (dyn futures_io::AsyncRead + Send + Unpin),
-        head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a> },
+        head_gate: &'a crate::resource_fetch::ResponseHeadGate<'a>,
+        pool: Option<(&'a DocumentSessions, &'a crate::resource_fetch::ResourcePoolKey)> },
     Post(HttpsPost<'a>),
     Streamed(HttpsStreamedRequest<'a>),
 }
@@ -904,7 +907,8 @@ async fn https_request_through(
     let sessions = match &mut kind {
         HttpsRequest::Document(headers, sessions, _) => { headers.apply(&mut info); Some((*sessions, SessionPartition::Navigation)) }
         HttpsRequest::IsolatedDocument(_, sessions) => Some((*sessions, SessionPartition::Navigation)),
-        HttpsRequest::Resource { pool, .. } => pool.map(|(sessions, key)| (sessions, SessionPartition::Resource(key.clone()))),
+        HttpsRequest::Resource { pool, .. } | HttpsRequest::StreamingResource { pool, .. } =>
+            pool.map(|(sessions, key)| (sessions, SessionPartition::Resource(key.clone()))),
         _ => None,
     };
     if let HttpsRequest::Post(post) = &kind {
@@ -1023,6 +1027,10 @@ impl HttpsExchange<'_, '_> {
         sessions: Option<(&DocumentSessions, SessionPartition)>, body_mode: crate::content_decoding::BodyMode,
         head_gate: Option<&crate::resource_fetch::ResponseHeadGate<'_>>, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
         let Self { relay, counter, url, tls, log, executor, negotiated } = *self;
+        let streaming_upload = matches!(kind, HttpsRequest::StreamingResource { .. });
+        let private_tls = (sessions.is_none() && matches!(kind, HttpsRequest::Resource { .. } | HttpsRequest::StreamingResource { .. }))
+            .then(|| tls.with_isolated_sessions());
+        let tls = private_tls.as_ref().unwrap_or(tls);
         let retained = RetainedConnections::default();
         let egress = egress(relay, Arc::clone(counter), &retained);
         let tasks = std::cell::RefCell::new(Vec::new());
@@ -1050,10 +1058,11 @@ impl HttpsExchange<'_, '_> {
         loop {
             let destination = request.destination();
             let pool = sessions.as_ref().map(|(owner, partition)| {
-                let key = SessionKey { destination: destination.clone(), partition: partition.clone() };
+                let key = SessionKey { relay, destination: destination.clone(), partition: partition.clone() };
                 (*owner, owner.origin(key, tls))
             });
-            let cached = pool.as_ref().filter(|_| protocols.contains(&NextProto::Http2)).and_then(|(_, origin)| origin.http2());
+            let http2_pool = pool.as_ref().filter(|_| !streaming_upload && protocols.contains(&NextProto::Http2));
+            let cached = http2_pool.and_then(|(_, origin)| origin.http2());
             let reused = cached.is_some();
             let dialed = if let Some(session) = cached {
                 negotiated.set(Some(Some(NextProto::Http2)));
@@ -1084,12 +1093,12 @@ impl HttpsExchange<'_, '_> {
                             }
                             drop(closed_tx);
                         };
-                        let driver = match &pool {
+                        let driver = match http2_pool {
                             Some((pool, _)) => pool.executor.upgrade().expect("document requests run on the service executor").spawn(drive),
                             None => executor.spawn(drive),
                         };
                         let session = Rc::new(DocumentSession { client, driver, closed, reset, security });
-                        if let Some((_, origin)) = &pool { origin.http2.replace(Some(Rc::clone(&session))); }
+                        if let Some((_, origin)) = http2_pool { origin.http2.replace(Some(Rc::clone(&session))); }
                         Dialed::Http2(session)
                     }
                     Err(error) => {

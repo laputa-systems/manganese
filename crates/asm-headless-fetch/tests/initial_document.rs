@@ -1186,28 +1186,28 @@ fn the_network_child_waits_for_cors_before_reading_resource_bodies() {
 }
 
 #[test]
-fn h2_resource_connections_respect_the_top_level_site_and_credentials() {
+fn h2_resource_connections_respect_the_top_level_site_credentials_and_origin() {
     for process in [false, true] {
-        let resources = (0..3).map(|_| {
+        let resources = (0..5).map(|_| {
             let mut origin = HttpsOrigin::new(OriginScript::H2Idle(b"resource".to_vec()));
             origin.alpn = vec![b"h2".to_vec()];
             RelayMode::Https(origin)
         });
         let streams = observe_resource_partitions(process, resources, |observations| *observations.h2.request_streams.lock().unwrap().last().unwrap());
-        assert_eq!(streams, [1, 3, 1, 1, 5]);
+        assert_eq!(streams, [1, 3, 1, 1, 1, 1, 5]);
     }
 }
 
 #[test]
 fn tls_tickets_are_only_offered_within_the_resource_connection_partition() {
     for process in [false, true] {
-        let origins = (0..5).map(|_| RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+        let origins = (0..7).map(|_| RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
             response: b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nresource".to_vec(), closing: Closing::CloseNotify,
         })));
         let offered = observe_resource_partitions(process, origins, |observations| {
             offers_tls13_ticket(&observations.tls.client_hello.lock().unwrap())
         });
-        assert_eq!(offered, [false, true, false, false, true]);
+        assert_eq!(offered, [false, true, false, false, false, false, true]);
     }
 }
 
@@ -1235,10 +1235,13 @@ fn observe_resource_partitions<T>(process: bool, resources: impl IntoIterator<It
         (probe, frame, document.loader_id)
     }).collect();
     let mut observed = Vec::new();
-    for (page, credentials) in [(0, CredentialsMode::Omit), (1, CredentialsMode::Omit), (2, CredentialsMode::Omit),
-        (0, CredentialsMode::Include), (0, CredentialsMode::Omit)] {
+    for (page, credentials, port) in [
+        (0, CredentialsMode::Omit, 444), (1, CredentialsMode::Omit, 444), (2, CredentialsMode::Omit, 444),
+        (0, CredentialsMode::SameOrigin, 444), (0, CredentialsMode::Include, 444),
+        (0, CredentialsMode::Omit, 445), (0, CredentialsMode::Omit, 444),
+    ] {
         let (_, frame, loader) = &pages[page];
-        let mut request = resource_request(frame, loader, "https://verified.https.test:444/resource", ResourceMode::NoCors);
+        let mut request = resource_request(frame, loader, &format!("https://verified.https.test:{port}/resource"), ResourceMode::NoCors);
         request.credentials = credentials;
         let response = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
         assert!(matches!(response, ResourceResponse::Opaque), "{response:?}");

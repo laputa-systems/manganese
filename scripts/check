@@ -42,6 +42,18 @@ frozen_docs() {
     sha256sum -c -s docs/FROZEN.sha256
 }
 
+network_lock() {
+    awk '
+        /^\[\[package\]\]$/ { package = 1; next }
+        /^\[/ { package = 0 }
+        package && /^name = "(hyper|h2|hyper-util|reqwest|tungstenite|tower|axum)"$/ {
+            print FILENAME ":" FNR ": forbidden network package: " $0
+            bad = 1
+        }
+        END { if (bad) exit 1 }
+    ' Cargo.lock
+}
+
 artifacts_lock() {
     awk '$0 ~ /^#/ { next }
         NF != 4 || $1 !~ /^[0-9a-f]+$/ || length($1) != 64 || $2 !~ /^([0-9]+|-)$/ || $4 !~ /^manganese\/[a-z0-9-]+:[A-Za-z0-9._-]+$/ || seen[$3]++ {
@@ -98,6 +110,7 @@ musl_link_mode() (
 step frozen-tree frozen_tree
 step frozen-evidence frozen_evidence
 step frozen-docs frozen_docs
+step network-lock network_lock
 step artifacts-lock artifacts_lock
 step doc-links doc_links
 step frozen-verifier frozen_verifier
