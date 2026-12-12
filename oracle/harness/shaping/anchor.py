@@ -1,11 +1,12 @@
 import base64
+import contextlib
 import json
 import math
 import pathlib
 import struct
 import sys
 
-from corpus import ANCHOR, CANDIDATE, glyph_run, load_fonts, request
+from corpus import ANCHOR, CANDIDATE, ORACLE, glyph_run, load_fonts, request
 
 import fuzzdriver
 
@@ -14,13 +15,23 @@ sys.path.insert(0, str(root / 'oracle/launch'))
 import launch
 
 fonts = load_fonts()
-peer = fuzzdriver.Peer('candidate', str(CANDIDATE.resolve()), 30, 4 * 1024 * 1024)
 cases = []
 expected = {}
-try:
-    peer.handshake()
+if len(ANCHOR) != 20 or len({case[0] for case in ANCHOR}) != len(ANCHOR):
+    raise ValueError('expected 20 distinct named anchor cases')
+with contextlib.ExitStack() as stack:
+    oracle = fuzzdriver.Peer('oracle', str(ORACLE.resolve()), 30, 4 * 1024 * 1024)
+    stack.callback(oracle.stop)
+    candidate = fuzzdriver.Peer('candidate', str(CANDIDATE.resolve()), 30, 4 * 1024 * 1024)
+    stack.callback(candidate.stop)
+    oracle.handshake()
+    candidate.handshake()
     for name, font, text, direction, script, language, features, axes in ANCHOR:
-        upem, glyphs = glyph_run(peer.ask(request(fonts[font], text, direction, script, language, features, axes)))
+        record = request(fonts[font], text, direction, script, language, features, axes)
+        reply = oracle.ask(record)
+        if candidate.ask(record) != reply:
+            raise ValueError(f'{name}: candidate glyph record differs from the source harness')
+        upem, glyphs = glyph_run(reply)
         if not glyphs or any(glyph[0] == 0 for glyph in glyphs):
             raise ValueError(f'{name}: the chosen webfont lacks a shaped glyph')
         size = 64
@@ -34,9 +45,9 @@ try:
             expected[name] = sum(glyph[2] for glyph in glyphs) * size / upem
         cases.append(dict(font=font, text=text, direction='rtl' if direction else 'ltr', language=language,
                           features=features, axes=axes, size=size))
-    peer.finish()
-finally:
-    peer.stop()
+    oracle.finish()
+    candidate.finish()
+    print(f'anchor: {len(cases)} candidate glyph records match the live source harness', flush=True)
 
 run_dir = launch.new_run_dir('shaping-anchor', 'headless')
 used = {case['font'] for case in cases}

@@ -19,12 +19,12 @@ HarfBuzz/HarfRust pixel baseline remains separate from this run-level box.
 
 ## Reproduce on Threadripper
 
-With the Chromium 156 x86-64 source oracle prepared and built as described in
-[Development](../../docs/development.md), run the commands below. Use the
-campaign build slots for the oracle build. The harness links the same HarfRust,
+After [host setup](../../docs/development.md), prepare the Chromium 156 x86-64
+source volume with `flock /tmp/stuff-build-slot-1.lock sh oracle/source-oracle image ensure-source build`
+if the built volume is absent. The harness links the same HarfRust,
 read-fonts and Skrifa rlibs and dependency search paths as Chromium's
 `harfbuzz_rust` target. It uses its own calls into those libraries and shares
-only MGB1 framing with the candidate. Skia and HarfBuzz test fonts come from the
+the MGB1 request decoder and reply encoding with the candidate. Skia and HarfBuzz test fonts come from the
 same read-only Chromium source volume. The candidate uses the Chromium
 HarfRust revision through the Laputa fork and the matching versioned
 Fontations crates.
@@ -40,8 +40,10 @@ make box BOX=shaping LANE=ratchet
 
 On a clean implementation commit, `make accept BOX=shaping` reruns the seen
 and holdout corpus, differential fuzzing and a frozen Hydrogen r2 browser
-anchor. The browser loads each exact font as a webfont. It compares inline
-text widths to the candidate's advances scaled to CSS pixels, using the
+anchor. The anchor requires byte-identical glyph records from the candidate
+and live source harness for all 20 cases. The browser loads each exact font
+as a webfont. The anchor compares inline text widths to the matching
+advances scaled to CSS pixels, using the
 embedded strike's advance for the single-strike bitmap emoji face.
 The bound is one Blink layout unit (1/64 CSS px), with controls for ligatures,
 kerning and variation-dependent advances. The browser anchor covers widths.
