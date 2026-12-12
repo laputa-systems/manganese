@@ -4700,6 +4700,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "yuv"
+version = "0.1.0"
+
+[[package]]
 name = "zerocopy"
 version = "0.8.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"

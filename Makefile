@@ -635,3 +635,14 @@ font-subset-record:
 
 font-subset-anchor:
 	python3 -B oracle/harness/font-subset/anchor.py
+
+.PHONY: yuv-harness yuv-record yuv-anchor
+yuv-harness:
+	mkdir -p .work/tmp/yuv
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && docker run --rm --network none --user "$$uid:$$gid" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" "$$tag" python3 -B /lane/oracle/harness/yuv/build.py
+
+yuv-record:
+	python3 -B oracle/harness/yuv/record.py
+
+yuv-anchor:
+	python3 -B oracle/harness/yuv/anchor.py
