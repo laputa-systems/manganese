@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, Write};
-use std::os::unix::fs::MetadataExt;
+pub(crate) mod files;
+use files::{Destination, Directory, DownloadFile};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,6 @@ use devtools_endpoint::endpoint::{DOWNLOAD_DIRECTORY, DownloadBehavior, Download
 use devtools_endpoint::registry::{IdSource, RandomIds};
 use graviola::hashing::{Hash, HashContext, Sha256};
 use percent_encoding::percent_decode;
-use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, statat, unlinkat};
 use smol::channel::Sender;
 
 use crate::cdp::string;
@@ -115,32 +114,31 @@ impl DownloadRequest {
 }
 
 struct Staging {
-    directory: File,
+    directory: Directory,
     name: String,
-    file: File,
+    file: DownloadFile,
     retain: bool,
 }
 
 impl Staging {
-    fn create(root: &Path, guid: &str) -> io::Result<Self> {
-        let directory = open_share(root)?;
+    fn create(root: &Destination, guid: &str) -> io::Result<Self> {
+        let directory = root.open()?;
         let name = format!(".{guid}.crdownload");
         Self::in_directory(directory, name)
     }
 
-    fn resumed(directory: File, guid: &str) -> io::Result<Self> {
+    fn resumed(directory: Directory, guid: &str) -> io::Result<Self> {
         let generation = RandomIds.browser_id();
         Self::in_directory(directory, format!(".{guid}.{generation}.crdownload"))
     }
 
-    fn in_directory(directory: File, name: String) -> io::Result<Self> {
-        let file = File::from(openat(&directory, name.as_str(), OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
-            Mode::RUSR | Mode::WUSR)?);
+    fn in_directory(directory: Directory, name: String) -> io::Result<Self> {
+        let file = directory.create(&name)?;
         Ok(Self { directory, name, file, retain: false })
     }
 
     fn publish(&mut self, name: &str) -> io::Result<()> {
-        renameat(&self.directory, self.name.as_str(), &self.directory, name)?;
+        self.directory.publish(&self.name, name)?;
         self.name.clear();
         Ok(())
     }
@@ -148,17 +146,13 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.retain && !self.name.is_empty() && let Err(error) = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty()) {
+        if !self.retain && !self.name.is_empty() && let Err(error) = self.directory.remove(&self.name) {
             eprintln!("removing an interrupted download: {error}");
         }
     }
 }
 
-fn open_share(root: &Path) -> io::Result<File> {
-    Ok(File::from(open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())?))
-}
-
-fn file_digest(file: &mut File, cancellation: &DownloadCancellation) -> io::Result<[u8; 32]> {
+fn file_digest(file: &mut DownloadFile, cancellation: &DownloadCancellation) -> io::Result<[u8; 32]> {
     file.rewind()?;
     let mut hash = Sha256::new();
     let mut block = [0; 64 * 1024];
@@ -171,16 +165,7 @@ fn file_digest(file: &mut File, cancellation: &DownloadCancellation) -> io::Resu
     Ok(hash.finish().as_ref().try_into().expect("SHA-256 has a 32-byte digest"))
 }
 
-fn open_partial(directory: &File, name: &str) -> io::Result<File> {
-    let file = File::from(openat(directory, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the saved download is not a singly linked regular file"));
-    }
-    Ok(file)
-}
-
-fn copy_prefix(source: File, output: &mut File, bytes: u64, cancellation: &DownloadCancellation) -> io::Result<Option<<Sha256 as Hash>::Context>> {
+fn copy_prefix(source: DownloadFile, output: &mut DownloadFile, bytes: u64, cancellation: &DownloadCancellation) -> io::Result<Option<<Sha256 as Hash>::Context>> {
     let mut reader = source.take(bytes);
     let mut digest = Sha256::new();
     let mut block = [0; 64 * 1024];
@@ -194,27 +179,27 @@ fn copy_prefix(source: File, output: &mut File, bytes: u64, cancellation: &Downl
     Ok(Some(digest))
 }
 
-fn reconcile_publication(root: &Path, guid: &str, source: &str, target: &str, bytes: u64, digest: [u8; 32], cancellation: &DownloadCancellation)
+fn reconcile_publication(root: &Destination, guid: &str, source: &str, target: &str, bytes: u64, digest: [u8; 32], cancellation: &DownloadCancellation)
     -> io::Result<Option<RetainedPartial>> {
-    let directory = open_share(root)?;
+    let directory = root.open()?;
     let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "the complete download no longer matches its saved digest");
-    let previous = match open_partial(&directory, source) {
+    let previous = match directory.partial(source) {
         Ok(file) => {
             let metadata = file.metadata()?;
-            if metadata.len() != bytes { return Err(mismatch()); }
+            if metadata.len != bytes { return Err(mismatch()); }
             let mut staged = Staging::resumed(directory.try_clone()?, guid)?;
             let copied = copy_prefix(file, &mut staged.file, bytes, cancellation)?.ok_or_else(mismatch)?.finish();
             if copied.as_ref() != digest { return Err(mismatch()); }
             staged.file.sync_data()?;
             cancellation.publish(|| staged.publish(target))?;
             let verified = staged.file.metadata()?;
-            let path = statat(&directory, target, AtFlags::SYMLINK_NOFOLLOW)?;
-            if (path.st_dev, path.st_ino) != (verified.dev(), verified.ino()) { return Err(mismatch()); }
-            Some(RetainedPartial { directory: directory.try_clone()?, name: source.to_owned(), device: metadata.dev(), inode: metadata.ino() })
+            let path = directory.identity(target)?;
+            if path != verified.identity { return Err(mismatch()); }
+            Some(RetainedPartial { directory: directory.try_clone()?, name: source.to_owned(), device: metadata.identity.0, inode: metadata.identity.1 })
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut file = open_partial(&directory, target)?;
-            if file.metadata()?.len() != bytes || file_digest(&mut file, cancellation)? != digest { return Err(mismatch()); }
+            let mut file = directory.partial(target)?;
+            if file.metadata()?.len != bytes || file_digest(&mut file, cancellation)? != digest { return Err(mismatch()); }
             cancellation.publish(|| Ok(()))?;
             None
         }
@@ -225,7 +210,7 @@ fn reconcile_publication(root: &Path, guid: &str, source: &str, target: &str, by
 }
 
 struct RetainedPartial {
-    directory: File,
+    directory: Directory,
     name: String,
     device: u64,
     inode: u64,
@@ -233,9 +218,9 @@ struct RetainedPartial {
 
 impl RetainedPartial {
     fn remove(self) {
-        if let Ok(path) = statat(&self.directory, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
-            && (path.st_dev, path.st_ino) == (self.device, self.inode)
-            && let Err(error) = unlinkat(&self.directory, self.name.as_str(), AtFlags::empty()) {
+        if let Ok(path) = self.directory.identity(&self.name)
+            && path == (self.device, self.inode)
+            && let Err(error) = self.directory.remove(&self.name) {
             eprintln!("removing the replaced partial download: {error}");
         }
     }
@@ -249,17 +234,17 @@ struct PreparedPartial {
 }
 
 impl PreparedPartial {
-    fn open(root: &Path, guid: &str, source: Option<String>, copy: u64, cancellation: &DownloadCancellation) -> io::Result<Self> {
+    fn open(root: &Destination, guid: &str, source: Option<String>, copy: u64, cancellation: &DownloadCancellation) -> io::Result<Self> {
         let Some(name) = source else { return Ok(Self { previous: None, working: None, short: false, digest: Sha256::new() }); };
-        let directory = open_share(root)?;
-        let source = match open_partial(&directory, &name) {
+        let directory = root.open()?;
+        let source = match directory.partial(&name) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && copy == 0 => return Ok(Self { previous: None, working: None, short: false, digest: Sha256::new() }),
             Err(error) => return Err(error),
         };
         let metadata = source.metadata()?;
-        let previous = Some(RetainedPartial { directory: directory.try_clone()?, name, device: metadata.dev(), inode: metadata.ino() });
-        if copy == 0 || metadata.len() < copy { return Ok(Self { previous, working: None, short: metadata.len() < copy, digest: Sha256::new() }); }
+        let previous = Some(RetainedPartial { directory: directory.try_clone()?, name, device: metadata.identity.0, inode: metadata.identity.1 });
+        if copy == 0 || metadata.len < copy { return Ok(Self { previous, working: None, short: metadata.len < copy, digest: Sha256::new() }); }
         let mut working = Staging::resumed(directory, guid)?;
         let Some(digest) = copy_prefix(source, &mut working.file, copy, cancellation)? else {
             return Ok(Self { previous, working: None, short: true, digest: Sha256::new() });
@@ -272,7 +257,7 @@ impl PreparedPartial {
 
 struct DecodedFile<'a> {
     cancellation: &'a DownloadCancellation,
-    file: &'a mut File,
+    file: &'a mut DownloadFile,
 }
 
 impl Write for DecodedFile<'_> {
@@ -313,7 +298,7 @@ struct Transfer {
     publisher: EventPublisher,
     cancellation: Arc<DownloadCancellation>,
     guid: String,
-    root: PathBuf,
+    root: Destination,
     destination: Option<String>,
     total: u64,
     wire_length: Option<u64>,
@@ -356,7 +341,7 @@ impl Transfer {
     fn file(&mut self) -> io::Result<&mut Staging> {
         if self.staging.is_none() {
             self.staging = Some(if self.restored {
-                let staged = Staging::resumed(open_share(&self.root)?, &self.guid)?;
+                let staged = Staging::resumed(self.root.open()?, &self.guid)?;
                 staged.directory.sync_all()?;
                 staged
             } else { Staging::create(&self.root, &self.guid)? });
@@ -400,7 +385,7 @@ impl Transfer {
         let bytes = self.received;
         let digest = self.digest.take();
         let staged = self.file()?;
-        if staged.file.metadata()?.len() != bytes { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        if staged.file.metadata()?.len != bytes { return Err(io::ErrorKind::UnexpectedEof.into()); }
         staged.file.sync_data()?;
         if !record_checkpoint { return Ok(None); }
         staged.directory.sync_all()?;
@@ -469,7 +454,7 @@ pub(crate) enum Delivery {
 }
 
 pub(crate) struct DownloadContext {
-    root: PathBuf,
+    root: Destination,
     publisher: EventPublisher,
     history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
     checkpoints: Option<Rc<DownloadCheckpoints>>,
@@ -511,7 +496,7 @@ impl Drop for ResumeClaim {
 }
 
 impl DownloadContext {
-    pub(crate) fn new(root: PathBuf, publisher: EventPublisher, history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
+    pub(crate) fn new(root: Destination, publisher: EventPublisher, history: Option<Arc<Mutex<profile_history::HistoryStore>>>,
         checkpoints: Option<Rc<DownloadCheckpoints>>, transfer_lifetime: Sender<()>) -> Self {
         Self { root, publisher, history, checkpoints, transfer_lifetime, resuming: Arc::default() }
     }
@@ -591,7 +576,7 @@ struct RestoredDownload {
 }
 
 pub(crate) struct DownloadStream {
-    root: PathBuf,
+    root: Destination,
     publisher: EventPublisher,
     cancellation: Arc<DownloadCancellation>,
     frame: String,

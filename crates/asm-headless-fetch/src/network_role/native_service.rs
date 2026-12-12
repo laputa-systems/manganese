@@ -184,7 +184,7 @@ struct NetLogProxy {
 }
 
 #[derive(Debug)]
-struct FileLog {
+pub(super) struct FileLog {
     file: File,
     has_events: bool,
 }
@@ -255,7 +255,7 @@ fn client_info(bytes: &[u8]) -> io::Result<BTreeMap<String, String>> {
     Ok(info)
 }
 
-fn add_entry(log: &crate::NetLog, output: Option<&mut FileLog>, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn add_entry(log: &crate::NetLog, output: Option<&mut FileLog>, bytes: &[u8]) -> io::Result<()> {
     if !message(bytes, ADD_ENTRY, 0, 208) || wide(bytes, 56) != 40 || word(bytes, 64) != 497
         || wide(bytes, 72) != 24 || wide(bytes, 80) != 56 || wide(bytes, 88) != 64
         || wide(bytes, 96) != 24 || word(bytes, 104) != 25 || word(bytes, 108) == 0 || wide(bytes, 112) != 8
@@ -299,7 +299,7 @@ pub(super) struct NetworkBinding {
     auth_initialized: bool,
     proxy: Option<NetLogProxy>,
     log: crate::NetLog,
-    output: Option<FileLog>,
+    pub(super) output: LogOutput,
 }
 
 #[derive(Debug, Default)]
@@ -342,14 +342,23 @@ impl BoundDocument {
     }
 }
 
+pub(super) type LogOutput = std::sync::Arc<std::sync::Mutex<Option<FileLog>>>;
+
 impl NetworkBinding {
-    pub(super) fn start_log(&mut self, parcel: InlineParcel, bytes: &[u8], mut file: File) -> io::Result<()> {
+    pub(super) fn start_log(&mut self, parcel: InlineParcel, bytes: &[u8], file: File) -> io::Result<()> {
         let route = self.service.as_mut().ok_or_else(|| protocol("missing NetworkService for file grant"))?;
         route.check(parcel)?;
-        if self.params.is_none() || self.output.is_some() || self.proxy.is_some() || !file.metadata()?.is_file() {
+        if self.params.is_none() || self.output.lock().map_err(|_| protocol("NetLog stopped"))?.is_some() || self.proxy.is_some() || !file.metadata()?.is_file() {
             return Err(protocol("unexpected NetLog file grant"));
         }
         let info = client_info(bytes)?;
+        *self.output.lock().map_err(|_| protocol("NetLog stopped"))? = Some(FileLog::new(file, info)?);
+        route.delivered()
+    }
+}
+
+impl FileLog {
+    pub(super) fn new(mut file: File, info: BTreeMap<String, String>) -> io::Result<Self> {
         let constants = serde_json_lenient::json!({
             "clientInfo": info, "logCaptureMode": "Default", "logFormatVersion": 1,
             "logEventPhase": {"PHASE_BEGIN": 1, "PHASE_END": 2, "PHASE_NONE": 0},
@@ -358,12 +367,13 @@ impl NetworkBinding {
         file.write_all(b"{\"constants\":")?;
         file.write_all(&serde_json_lenient::to_vec(&constants)?)?;
         file.write_all(b",\"events\":[")?;
-        self.output = Some(FileLog { file, has_events: false });
-        route.delivered()
+        Ok(Self { file, has_events: false })
     }
+}
 
+impl NetworkBinding {
     pub(super) fn finish_log(&mut self) -> io::Result<()> {
-        if let Some(mut log) = self.output.take() {
+        if let Some(mut log) = self.output.lock().map_err(|_| protocol("NetLog stopped"))?.take() {
             log.file.write_all(b"]}")?;
             log.file.flush()?;
         }
@@ -449,7 +459,7 @@ impl NetworkBinding {
             if proxy.sink.matches(parcel.sublink) {
                 proxy.sink.check(parcel)?;
                 if !routers.is_empty() { return Err(protocol("unexpected handles on NetLog entry")); }
-                add_entry(&self.log, self.output.as_mut(), bytes)?;
+                add_entry(&self.log, self.output.lock().map_err(|_| protocol("NetLog stopped"))?.as_mut(), bytes)?;
                 proxy.sink.delivered()?;
                 return Ok(None);
             }
@@ -539,7 +549,7 @@ impl NetworkBinding {
                 let sink = Route::adopt(link, sink)?;
                 let mut update = Reply::notification(source.central, source.outgoing, UPDATE_CAPTURE_MODES, 72);
                 update.payload[56..60].copy_from_slice(&16u32.to_le_bytes());
-                update.payload[64] = if self.output.is_some() { 1 << 1 } else { 0 };
+                update.payload[64] = if self.output.lock().map_err(|_| protocol("NetLog stopped"))?.is_some() { 1 << 1 } else { 0 };
                 super::advance(&mut source.outgoing)?;
                 self.proxy = Some(NetLogProxy { _source: source, sink });
                 reply = Some(update);
