@@ -22,7 +22,8 @@ pub const HTTPS_URL: &str = "https://verified.https.test/witness";
 #[cfg(test)]
 #[test]
 fn h2_resource_pool_separates_privacy_modes_and_relays() {
-    use net_policy::{cors::CredentialsMode, setting::PrivacySetting};
+    use net_policy::cors::CredentialsMode;
+    use net_policy::setting::PrivacySetting;
     use crate::resource_fetch::{HeadAction, ResourcePoolKey};
 
     let origin = || {
