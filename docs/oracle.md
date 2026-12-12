@@ -1543,7 +1543,13 @@ Accept-Language default omits that header.
 `NetworkRole::spawn_with_context` accepts the two header values along with the
 existing trust anchor and AuthSchemes. The standard launcher supplies its headless
 persona. Trust verification and SOCKS egress still use the launch configuration.
-The browser continues to own profile storage, cookies and cache. The worker rejects
+The browser continues to own profile storage and the cache. When the browser has a profile cookie
+store, the worker is the cookie authority for document and resource requests: the browser opens
+the store once, sends its rows in declared, bounded chunks, and commits each ordered change batch
+before the worker publishes the response head. The worker rejects an incomplete or oversized
+bootstrap and any owner request that carries a browser cookie line. A network process without a
+native network context cannot host this authority, so the browser refuses it when a profile is
+present. The worker rejects
 unsupported context options, including profile paths and additional interface
 handles. The launcher creates one trusted browser URLLoaderFactory on the context
 and sends Clone on that factory. The original and cloned receivers answer

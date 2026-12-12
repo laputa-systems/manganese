@@ -51,16 +51,8 @@ fn main() -> io::Result<()> {
             let local_trust = trust_root.as_ref().map(std::fs::read).transpose()?;
             let process = || -> io::Result<NetworkRole> {
                 let mut command = Command::new(std::env::current_exe()?);
-                command.arg("--network-role").arg(relay.to_string());
-                if let Some(anchor) = &local_trust {
-                    command.arg("--bootstrap-anchor");
-                    return NetworkRole::spawn_with_trust_anchor(command, anchor);
-                }
-                if std::env::var_os("MANGANESE_RESUME_NATIVE_FACTORY").is_some() {
-                    command.arg("--bootstrap-anchor");
-                    return NetworkRole::spawn_with_trust_anchor(command, include_bytes!("../../data/root.der"));
-                }
-                NetworkRole::spawn(command)
+                command.arg("--network-role").arg(relay.to_string()).arg("--bootstrap-anchor");
+                NetworkRole::spawn_with_trust_anchor(command, local_trust.as_deref().unwrap_or(include_bytes!("../../data/root.der")))
             };
             let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
             let service = match mode.as_str() {

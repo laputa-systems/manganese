@@ -489,7 +489,7 @@ impl NetworkBinding {
             context.check(parcel)?;
             let reply = match routers {
                 [] => Some(context.version_reply(bytes)?),
-                [receiver] if cfg!(test) && cookie_manager::bind_request(bytes) && self.cookie_manager.is_none() => {
+                [receiver] if cookie_manager::bind_request(bytes) && self.cookie_manager.is_none() => {
                     socket.worker_cookies.borrow_mut().activate()?;
                     self.cookie_manager = Some(Route::adopt(link, receiver)?);
                     self.cookie_lifetime = Some(std::sync::Arc::new(CookieManagerLifetime::default()));

@@ -22,6 +22,7 @@ use crate::{Cdp, ConnectionCounter, FetchError, NetworkResponse, NetLog, Redirec
 use crate::event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream, ResponseHead, ResponseStream};
 use crate::http_allowance::HttpAllowance;
 use crate::network_role::{DocumentTransfer, NetworkRole, RequestError, RequestFields, RequestParameters};
+use crate::network_role::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
 use crate::process_documents::ProcessDocuments;
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HeadAction, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse, ResourceTransport};
 use crate::transport_security::TransportSecurity;
@@ -660,6 +661,7 @@ impl NavigationService {
         let (resumes, resume_jobs) = smol::channel::bounded(MAX_ACTIVE_NAVIGATIONS);
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("page-navigation".into()).spawn(move || {
+            let cookie_cleanup = BrowserStoreCleanup::default();
             let executor = Rc::new(smol::LocalExecutor::new());
             let (https_upgrades, allowance_writer) = match profile.as_ref().map(|profile| HttpAllowance::open(profile.directory.clone())).transpose() {
                 Ok(Some((policy, writer))) => (policy, Some(writer)),
@@ -669,7 +671,7 @@ impl NavigationService {
                     (HttpAllowance::default(), None)
                 }
             };
-            let (cookies, history, disk, filters, transport_security, hsts_writer) = match profile {
+            let (cookies, cookie_store, history, disk, filters, transport_security, hsts_writer) = match profile {
                 Some(NavigationProfile { directory, disk_cache_root, adblock_seed, hsts_preloads }) => {
                     let default = directory.join("Default");
                     let (transport_security, writer) = match std::fs::create_dir_all(&default)
@@ -682,9 +684,23 @@ impl NavigationService {
                         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                     };
                     let config = profile_cookies::StoreConfig::new(profile_cookies::SessionCookies::Discard, Some(profile_cookies::CookieCrypto::posix()));
-                    let Some(jar) = cookies::CookieJar::open(&default, config) else {
-                        let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
-                        return Ok(());
+                    let (jar, cookie_store) = if let TransportConfig::Process(role) = &transport {
+                        if role.context_headers().is_none() {
+                            let _ = ready.send(Err(io::Error::other("a profile requires a network process with a native network context")));
+                            return Ok(());
+                        }
+                        let started = BrowserStore::start(default.join("Cookies"), config, &cookie_cleanup)
+                            .and_then(|mut starting| smol::block_on(starting.ready()));
+                        match started {
+                            Ok(store) => (cookies::CookieJar::in_memory(), Some(store)),
+                            Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+                        }
+                    } else {
+                        let Some(jar) = cookies::CookieJar::open(&default, config) else {
+                            let _ = ready.send(Err(io::Error::other("could not open the profile cookie database")));
+                            return Ok(());
+                        };
+                        (jar, None)
                     };
                     let opened = profile_history::HistoryStore::open_or_create(&default.join("History"))
                         .and_then(|mut history| Ok((history.download_guids()?, history)));
@@ -692,7 +708,7 @@ impl NavigationService {
                         Ok((guids, history)) => {
                             publisher.restore_downloads(guids);
                             let cache_data = disk_cache_root.as_ref().unwrap_or(&directory).join("Default/Cache/Cache_Data");
-                            (jar, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)), filters,
+                            (jar, cookie_store, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)), filters,
                                 transport_security, Some(writer))
                         }
                         Err(error) => {
@@ -701,7 +717,7 @@ impl NavigationService {
                         }
                     }
                 }
-                None => (cookies::CookieJar::in_memory(), None, None, None, TransportSecurity::default(), None),
+                None => (cookies::CookieJar::in_memory(), None, None, None, None, TransportSecurity::default(), None),
             };
             let cache = Rc::new(crate::document_cache::DocumentCache::new(disk));
             let cache_to_clear = Rc::clone(&cache);
@@ -718,7 +734,10 @@ impl NavigationService {
                     relay, counter, tls: tls(), sessions: crate::https::DocumentSessions::new(&executor) }), None),
                 TransportConfig::Process(role) => {
                     let trace = diagnostics.expect("the process transport has a diagnostics handle");
-                    let (process, worker) = ProcessDocuments::start(&executor, role, trace);
+                    let (process, worker) = match cookie_store {
+                        Some(store) => ProcessDocuments::start_with_cookie_store(&executor, role, trace, store),
+                        None => ProcessDocuments::start(&executor, role, trace),
+                    };
                     (Transport::Process(process), Some(worker))
                 }
             };
@@ -757,7 +776,8 @@ impl NavigationService {
             drop(network);
             drop(executor);
             let _ = transfers_closed.recv_blocking();
-            stopped
+            let joined = smol::block_on(cookie_cleanup.finish());
+            stopped.and(joined)
         })?;
         if let Err(error) = initialized.recv().unwrap_or_else(|_| Err(io::Error::other("the navigation worker failed to initialize"))) {
             let _ = worker.join();
@@ -1441,7 +1461,6 @@ fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, ur
 #[cfg(test)]
 mod cookie_cache_tests {
     use super::*;
-    use crate::network_role::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
     use crate::test_support::{RelayMode, spawn_relay};
     use profile_cookies::{SessionCookies, StoreConfig};
 

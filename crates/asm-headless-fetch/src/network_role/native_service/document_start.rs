@@ -9,7 +9,7 @@ use super::protocol;
 use crate::network_role::mojo::{array, field, notification, object, string};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DocumentKind { Navigation, DownloadResume }
+pub(in crate::network_role) enum DocumentKind { Navigation, DownloadResume }
 
 fn url(bytes: &mut Vec<u8>, pointer: usize, value: &str) {
     let address = object(bytes, pointer, 16);

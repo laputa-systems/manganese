@@ -236,7 +236,9 @@ impl RequestFields {
                 context.download_resume(url, &headers, original.referrer.as_deref())
             }
         }.ok()?;
-        let mut projected = native_service::document_request::document_get_http_fields(&payload, context).ok()?;
+        let decoded = native_service::document_request::DocumentRequestFields::decode(&payload).ok()?;
+        if !decoded.is_canonical(&payload, context).ok()? { return None; }
+        let mut projected = decoded.into_request_info(context).ok()?;
         projected.cookie_line.clone_from(&original.cookie_line);
         let original = http1::client::PreparedRequest::new(&original).ok()?;
         let projected = http1::client::PreparedRequest::new(&projected).ok()?;
@@ -677,13 +679,13 @@ impl SocketMessage for ClientMessage {
 
     fn received(&self, socket: &Socket) -> io::Result<()> {
         match self {
-            Self::CookieOwnerStart { rows, bytes } if cfg!(test) => {
+            Self::CookieOwnerStart { rows, bytes } => {
                 let mut owner = socket.worker_cookies.borrow_mut();
                 if !matches!(*owner, WorkerCookies::Unbound) { return Err(protocol("cookie owner already selected")); }
                 *owner = WorkerCookies::StagedPending(cookie_persistence::Bootstrap::new(*rows, *bytes)?);
                 Ok(())
             }
-            Self::CookieOwnerChunk { rows } if cfg!(test) => {
+            Self::CookieOwnerChunk { rows } => {
                 if rows.is_empty() || rows.len() > cookie_persistence::MAX_STARTUP_ROWS
                     || serde_json_lenient::to_vec(self).map_err(io::Error::other)?.len() > cookie_persistence::MAX_STARTUP_MESSAGE {
                     return Err(protocol("invalid cookie startup chunk"));
@@ -692,20 +694,20 @@ impl SocketMessage for ClientMessage {
                 let WorkerCookies::StagedPending(bootstrap) = &mut *owner else { return Err(protocol("cookie startup chunk out of order")); };
                 bootstrap.accept(rows)
             }
-            Self::CookieOwnerReady if cfg!(test) => {
+            Self::CookieOwnerReady => {
                 let mut owner = socket.worker_cookies.borrow_mut();
                 let WorkerCookies::StagedPending(bootstrap) = &*owner else { return Err(protocol("cookie owner startup out of order")); };
                 bootstrap.finish()?;
                 *owner = WorkerCookies::StagedSealed;
                 Ok(())
             }
-            Self::CookieOwnerAck { sequence, committed } if cfg!(test) => {
+            Self::CookieOwnerAck { sequence, committed } => {
                 let (expected, send) = socket.cookie_ack.borrow_mut().take().ok_or_else(|| protocol("unsolicited cookie acknowledgement"))?;
                 if *sequence != expected { return Err(protocol("cookie acknowledgement sequence mismatch")); }
                 send.try_send(*committed).map_err(|_| protocol("cookie acknowledgement receiver closed"))
             }
             Self::Fetch { parameters: RequestParameters::Document { fields, .. }, .. } if fields.cookie_owner => {
-                if !cfg!(test) || !fields.cookie_line.is_empty()
+                if !fields.cookie_line.is_empty()
                     || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
                     return Err(protocol("invalid document cookie owner"));
                 }
@@ -714,13 +716,13 @@ impl SocketMessage for ClientMessage {
             Self::Fetch { parameters: RequestParameters::Resource { fields, cookie_policy: Some(_), .. }
                 | RequestParameters::StreamedResource { fields, cookie_policy: Some(_), .. }
                 | RequestParameters::ResourceUpload { fields, cookie_policy: Some(_), .. }, .. } => {
-                if !cfg!(test) || !fields.cookie_line.is_empty() || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
+                if !fields.cookie_line.is_empty() || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
                     return Err(protocol("invalid resource cookie owner"));
                 }
                 Ok(())
             }
             Self::DocumentCompanion { companion, .. } if companion.cookie_owner => {
-                if !cfg!(test) || !companion.cookie_line.is_empty()
+                if !companion.cookie_line.is_empty()
                     || !matches!(*socket.worker_cookies.borrow(), WorkerCookies::StagedSealed | WorkerCookies::Staged(_)) {
                     return Err(protocol("invalid document cookie owner"));
                 }
@@ -1202,19 +1204,19 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
         };
         match command {
             None => return Ok(()),
-            Some(ClientMessage::CookieOwnerStart { .. }) if cfg!(test) => {},
-            Some(ClientMessage::CookieOwnerChunk { rows }) if cfg!(test) => {
+            Some(ClientMessage::CookieOwnerStart { .. }) => {},
+            Some(ClientMessage::CookieOwnerChunk { rows }) => {
                 for row in rows { cookie_rows.push(profile_cookies::CanonicalCookie::try_from(row)?); }
             }
-            Some(ClientMessage::CookieOwnerReady) if cfg!(test) => {
+            Some(ClientMessage::CookieOwnerReady) => {
                 let (owner, actor) = cookie_persistence::Owner::new(std::mem::take(&mut cookie_rows));
                 let mut selected = socket.worker_cookies.borrow_mut();
                 if !matches!(*selected, WorkerCookies::StagedSealed) { return Err(protocol("cookie owner startup out of order")); }
                 *selected = WorkerCookies::Staged(Arc::new(owner));
                 _cookie_actor = Some(executor.spawn(actor.run(Rc::clone(socket))));
             }
-            Some(ClientMessage::CookieOwnerAck { .. }) if cfg!(test) => {},
-            Some(ClientMessage::CookieQuery(query)) if cfg!(test) => {
+            Some(ClientMessage::CookieOwnerAck { .. }) => {},
+            Some(ClientMessage::CookieQuery(query)) => {
                 while let Ok(done) = cookie_finished.try_recv() {
                     cookie_tasks.remove(&done).ok_or_else(|| protocol("unknown cookie completion"))?.await?;
                 }
@@ -1338,8 +1340,8 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 last = id;
                 let cookie_policy = match &parameters {
                     RequestParameters::Resource { cookie_policy, .. } | RequestParameters::StreamedResource { cookie_policy, .. }
-                    | RequestParameters::ResourceUpload { cookie_policy, .. } if cfg!(test) => cookie_policy.clone().map(RequestCookies::Resource),
-                    RequestParameters::Document { fields, .. } if cfg!(test) && fields.cookie_owner => Some(RequestCookies::Navigation(fields.cookie_expectation())),
+                    | RequestParameters::ResourceUpload { cookie_policy, .. } => cookie_policy.clone().map(RequestCookies::Resource),
+                    RequestParameters::Document { fields, .. } if fields.cookie_owner => Some(RequestCookies::Navigation(fields.cookie_expectation())),
                     _ => None,
                 };
                 if active.len() + companions.len() + native_tasks.len() >= MAX_ACTIVE_REQUESTS {

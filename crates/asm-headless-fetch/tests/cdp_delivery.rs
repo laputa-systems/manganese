@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::process::{Child, Command, Stdio};
 
 use asm_headless_fetch::{Cdp, FetchError, NavigationProfile, NavigationService, NetLog, https_navigate_through_traced};
-use asm_headless_fetch::test_support::{Closing, Credential, HttpsOrigin, OriginScript, Presented, RelayMode, Versions, endpoint, fixture_tls, http_get, rsa_fixture_tls, spawn_relay};
+use asm_headless_fetch::test_support::{Closing, Credential, HttpsOrigin, OriginScript, Presented, ROOT, RelayMode, Versions, endpoint, fixture_tls, http_get, rsa_fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -1937,9 +1937,9 @@ fn an_encoded_h2_document_keeps_its_verified_chain_after_restart() {
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let service = if process {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
-                command.arg("--network-role").arg(relay.address().to_string());
+                command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
                 let storage = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
-                NavigationService::start_with_profile_and_network_role(address, storage, NetworkRole::spawn(command).unwrap())
+                NavigationService::start_with_profile_and_network_role(address, storage, NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap())
             } else {
                 NavigationService::start_with_profile(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, profile.clone())
             }.unwrap();
@@ -2199,4 +2199,79 @@ fn a_cookie_vary_miss_fetches_an_independent_response_while_the_first_body_is_op
     assert_eq!(completion(&service).outcome.unwrap().body, b"one");
     drop(service);
     relay.stop_and_join();
+}
+
+#[test]
+fn a_profile_backed_process_browser_persists_worker_owned_cookies_across_restart() {
+    use asm_headless_fetch::{DocumentResourceRequest, ResourceMode, ResourceRedirectMode, ResourceResponse};
+    use net_policy::cors::CredentialsMode;
+    use profile_cookies::{CookieCrypto, CookieStore, SessionCookies, StoreConfig};
+    let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("worker-cookie-profile-{}", std::process::id()));
+    std::fs::create_dir(&profile).unwrap();
+    let response = |cookie: &str| format!("HTTP/1.1 200 OK\r\n{cookie}Content-Length: 2\r\nConnection: close\r\n\r\nok").into_bytes();
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![
+        RelayMode::Capture { response: response("Set-Cookie: doc=one; Path=/; Max-Age=3600\r\n") },
+        RelayMode::Capture { response: response("Set-Cookie: res=two; Path=/; Max-Age=3600\r\n") },
+        RelayMode::Capture { response: response("") },
+        RelayMode::Capture { response: response("") },
+    ]));
+    for restarted in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
+        let storage = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let service = NavigationService::start_with_profile_and_network_role(address, storage, NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap()).unwrap();
+        let address = service.endpoint().local_addr();
+        let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"http://forms.test/start"}}"#);
+        assert!(page.read_text().contains(r#""id":1,"result""#));
+        let document = completion(&service);
+        assert_eq!(document.outcome.as_ref().unwrap().status, 200);
+        if !restarted {
+            let request = DocumentResourceRequest { frame_id: launch::PAGE_ID.into(), loader_id: document.loader_id.clone(),
+                url: "http://forms.test/resource".into(), method: http::Method::GET, headers: http::HeaderMap::new(), body: Vec::new(),
+                credentials: CredentialsMode::Include, mode: ResourceMode::SameOrigin, redirect: ResourceRedirectMode::Follow };
+            let resource = smol::block_on(service.fetch_document_resource(request, runtime::Deadline::after(Duration::from_secs(5)).unwrap())).unwrap();
+            assert!(matches!(resource, ResourceResponse::Readable(response) if response.body == b"ok"));
+            page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"http://forms.test/next"}}"#);
+            assert!(page.read_text().contains(r#""id":2,"result""#));
+            assert_eq!(completion(&service).outcome.unwrap().status, 200);
+        }
+        page.send_text(br#"{"id":3,"method":"Network.getCookies","params":{"urls":["http://forms.test/"]}}"#);
+        let reply: serde_json_lenient::Value = serde_json_lenient::from_str(&page.read_text()).unwrap();
+        let mut names: Vec<_> = reply["result"]["cookies"].as_array().unwrap().iter().map(|cookie| cookie["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["doc", "res"]);
+        page.close_and_expect_shutdown();
+        let mut browser = Client::open(address, &format!("/devtools/browser/{}", launch::BROWSER_ID));
+        browser.send_text(br#"{"id":4,"method":"Browser.close"}"#);
+        assert_eq!(browser.read_text(), r#"{"id":4,"result":{}}"#);
+        service.wait_for_shutdown().unwrap();
+        let mut database = CookieStore::open(&profile.join("Default/Cookies"), StoreConfig::new(SessionCookies::Restore, Some(CookieCrypto::posix()))).unwrap();
+        let mut stored: Vec<_> = database.load().unwrap().cookies.into_iter().map(|cookie| (cookie.name, cookie.value)).collect();
+        stored.sort();
+        database.close().unwrap();
+        assert_eq!(stored, [("doc".to_owned(), "one".to_owned()), ("res".to_owned(), "two".to_owned())]);
+        let wire = String::from_utf8(relay.observations().request_bytes.lock().unwrap().clone()).unwrap();
+        assert!(wire.lines().any(|line| line == "Cookie: doc=one; res=two"), "{restarted}: {wire}");
+    }
+    relay.stop_and_join();
+    std::fs::remove_dir_all(profile).unwrap();
+}
+
+#[test]
+fn a_profile_refuses_a_network_process_without_a_native_context() {
+    let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+        .join(format!("legacy-role-profile-{}", std::process::id()));
+    std::fs::create_dir(&profile).unwrap();
+    let relay = spawn_relay(RelayMode::Capture { response: PAGE.to_vec() });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+    command.arg("--network-role").arg(relay.address().to_string());
+    let storage = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+    let error = NavigationService::start_with_profile_and_network_role(SocketAddr::from(([127, 0, 0, 1], 0)), storage, NetworkRole::spawn(command).unwrap())
+        .err().expect("a profile needs the worker that owns its cookies");
+    assert!(error.to_string().contains("native network context"), "{error}");
+    drop(relay);
+    std::fs::remove_dir_all(profile).unwrap();
 }

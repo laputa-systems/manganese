@@ -65,7 +65,7 @@ pub fn document_get_http_fields(payload: &[u8], context: &NetworkContextHeaders)
     DocumentRequestFields::decode(payload)?.into_request_info(context)
 }
 
-pub(super) struct DocumentRequestFields {
+pub(in crate::network_role) struct DocumentRequestFields {
     pub kind: DocumentKind,
     pub target: String,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -86,6 +86,21 @@ pub(super) fn download_request_info(url: RequestUrl, user_agent: &[u8], language
 }
 
 impl DocumentRequestFields {
+    /// Reports whether the worker's factory admission would accept this payload byte for byte once
+    /// it is rebuilt from these fields. Mojo assigns a trace nonce and creation timestamp
+    /// independently for every message.
+    ///
+    /// # Errors
+    /// Returns the context's encoding error for fields it cannot represent.
+    pub(in crate::network_role) fn is_canonical(&self, payload: &[u8], context: &NetworkContextHeaders) -> io::Result<bool> {
+        let request_id = word(payload, 68) as i32;
+        let expected = match self.kind {
+            DocumentKind::Navigation => context.document_get_with_options(request_id, &self.target, &self.headers, self.activation, self.referrer.as_deref(), self.cache_load)?,
+            DocumentKind::DownloadResume => context.download_resume(&self.target, &self.headers, self.referrer.as_deref())?,
+        };
+        Ok(payload[..20] == expected[..20] && payload[24..48] == expected[24..48] && payload[56..] == expected[56..])
+    }
+
     pub fn into_request_info(self, context: &NetworkContextHeaders) -> io::Result<RequestInfo> {
         let url = RequestUrl::parse(&self.target).map_err(|_| invalid())?;
         let mut info = match self.kind {

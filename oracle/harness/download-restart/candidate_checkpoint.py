@@ -180,7 +180,6 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         environment = os.environ.copy()
         if mode == 'process' and case in ('redirect-range', 'redirect-full', 'redirect-cross'):
             environment['MANGANESE_RESUME_TRACE'] = str(root / 'resume-trace.json')
-            environment['MANGANESE_RESUME_NATIVE_FACTORY'] = '1'
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               start_new_session=True, text=True, env=environment) as process:
             try:
