@@ -554,3 +554,14 @@ clean:
 	  fi; \
 	done
 	rm -rf -- ./target
+
+.PHONY: glyph-outlines-harness glyph-outlines-record glyph-outlines-anchor
+glyph-outlines-harness:
+	mkdir -p .work/tmp/glyph-outlines
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane "$$tag" sh -c 'trap "chown -R $$1:$$2 /lane/.work/tmp/glyph-outlines" EXIT; python3 -B /lane/oracle/harness/glyph-outlines/build.py' sh "$$(id -u)" "$$(id -g)"
+
+glyph-outlines-record:
+	python3 -B oracle/harness/glyph-outlines/record.py
+
+glyph-outlines-anchor:
+	python3 -B oracle/harness/glyph-outlines/anchor.py
