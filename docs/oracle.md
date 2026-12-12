@@ -321,6 +321,62 @@ awk '/[[:space:]]+(malloc|free|operator new\(unsigned long\))$/ || /allocator_sh
   "$BLINK_OUTPUT/blink-host.map"
 ```
 
+### Process-global initialization
+
+| Role or component | Initialization and disposition |
+| --- | --- |
+| Browser and DevTools | Launch settings and profile preferences are passed to the browser service before the navigation thread starts. The DevTools monotonic origin is initialized on first use from the platform clock and shared by Page and Network event timestamps. It opens no files and reads no environment. Cache, cookie, navigation and storage registrations are per-endpoint cells. |
+| Services node link | The first browser invitation obtains the broker name from the kernel random source and caches only its 16-byte value. Subsequent links from that broker advertise the same opaque name. Each link owns a separate primary mapping. Parcel fragments borrow their link, router states share only the mapping, and body-pipe descriptors and mappings belong to their producer, grant or receiver. None of these objects owns a peer or executor. |
+| Network sandbox and file broker | The execed worker installs the synchronized seccomp filter and its SIGSYS handler before serving requests. The process-lifetime sandbox token records successful installation because Linux cannot remove the filter. The SIGSYS handler's process-lifetime broker descriptor comes only from the private launch channel. It stays valid until worker exit so a concurrent signal handler cannot use a recycled descriptor. The browser owns the broker thread and its stop socket. It reaps the worker before stopping and joining the broker. |
+| Executors | The worker installs the caller-driven Smolith reactor with its own epoll descriptor after applying the sandbox. Browser I/O uses Smolith's process reactor. These reactors are process-lifetime cells and see no profile or launcher environment. Endpoint connections, navigation jobs, worker requests and IPC readers belong to their respective local executors. |
+| First-party Rust data tables | URL and certificate suffix rules and the font registry parse embedded data. Ogg builds its CRC table from constants. Adblock installs a single resolver backed by the embedded suffix data. Test-only profile-handoff cells cache fixture locations for their test executable. |
+| Blink Rust witness | ICU data and the V8 snapshot are embedded constants. The Rust host owns each memfd until it transfers both to the native bridge. The frame is available to Rust only during the bridge callback. Each commit borrows its URL, MIME, body and lifecycle capture synchronously. |
+
+The no-GLib Cargo witness link has two pre-main initializers. Chromium's
+`libc++.a(iostream.o)` constructs the standard streams on inherited descriptors
+and registers `std::__Cr::DoIOSInit::~DoIOSInit` with `__cxa_atexit` to flush
+them. GCC's `crtbeginS.o` contributes the toolchain frame registration
+initializer. The corresponding `.fini_array` contains GCC CRT and
+`unwind-dw2-fde-dip.o` frame cleanup. These entries do not load environment
+settings or application files. Blink, V8 and the Rust host add no pre-main
+entries to this link.
+
+Under GDB with an empty environment, the `--script` launch registered the
+standard-stream destructor before the bridge ran and
+`SkTMaskGamma<3, 3, 3>::~SkTMaskGamma` from
+`SkScalerContextRec::CachedMaskGamma` at document commit. The latter frees the
+derived Skia gamma lookup data. No direct `atexit`, TLS destructor registration
+or `base::AtExitManager::RegisterTask` call was seen on that launch. The bridge
+constructs its own Chromium `AtExitManager` on the renderer stack. This trace
+covers the standalone scripted witness.
+
+```sh
+awk '/[.]preinit_array|[.]init_array|[.]fini_array/' "$BLINK_OUTPUT/blink-host.map"
+llvm-nm -D "$BLINK_OUTPUT/blink-host" | awk '/atexit|__cxa_finalize/'
+env -i /usr/bin/gdb -q --args "$BLINK_OUTPUT/blink-host" --script
+```
+
+In GDB, set `startup-with-shell off` and enable pending breakpoints on
+`atexit`, `__cxa_atexit`, `__cxa_thread_atexit_impl` and
+`base::AtExitManager::RegisterTask`. For the C runtime calls, `info symbol $rdi`
+identifies the registered function on x86-64.
+
+An empty-input `--session` file trace also saw host Fontconfig configuration,
+font directories and cache probes while constructing the frame, host timezone
+files and CPU capacity reads from sysfs. These occur after the role enters
+the native bridge. Font and timezone inputs are still host-dependent and are
+outside this witness's fixed DOM text, lifecycle and box-geometry observations.
+
+Browser shutdown stops debugger admission and cancels navigation, resources and
+downloads. The process dispatcher releases queued requests and finishes accepted
+cookie management and active persistence before closing its control writes. The
+worker cancels outstanding request tasks at control EOF. The browser shares one
+deadline across blocked control writes, control drain, cookie store close and
+child reap. A startup
+timeout during a blocking cookie database open can still return before the
+profile thread finishes. The process-global native Blink teardown remains
+bounded by the lifetime of the standalone witness process.
+
 ### Static Expat for the renderer reference
 
 The renderer link pulls Skia’s JPEG metadata decoder through its paint preview

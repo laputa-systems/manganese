@@ -329,10 +329,7 @@ impl NativeDocumentLoad {
     }
 
     async fn shutdown(self) -> io::Result<std::process::ExitStatus> {
-        self.role.socket.close_writes()?;
-        let super::NetworkRole { socket, process, .. } = self.role;
-        drop(socket);
-        super::wait_for_worker_exit(process, std::time::Instant::now() + super::SHUTDOWN_TIMEOUT).await
+        self.role.shutdown(std::net::Shutdown::Write).await
     }
 
     async fn reap(self) -> io::Result<()> {

@@ -469,6 +469,7 @@ impl From<io::Error> for RequestError {
 pub struct NetworkRole {
     socket: Socket,
     process: services::ProcessGuard,
+    file_broker: Option<Broker>,
     sequence: u64,
 }
 
@@ -535,7 +536,7 @@ impl NetworkRole {
         let create_context = headers.create_message()?;
         let (broker, process) = Broker::launch(command, anchor, parents)?;
         let mut role = Self::from_process(process)?;
-        role.socket.file_broker = Some(broker);
+        role.file_broker = Some(broker);
         smol::block_on(smol::future::or(role.socket.bind_network_service(schemes, create_context), async {
             smol::Timer::after(Duration::from_secs(5)).await;
             Err(io::ErrorKind::TimedOut.into())
@@ -549,13 +550,11 @@ impl NetworkRole {
     fn from_process(worker: services::NetworkProcess) -> io::Result<Self> {
         let (channel, process) = worker.into_parts();
         let socket = Socket::new(channel)?;
-        Ok(Self { socket, process, sequence: 0 })
+        Ok(Self { socket, process, file_broker: None, sequence: 0 })
     }
 
     /// Returns the network process ID.
     pub fn pid(&self) -> u32 { self.process.id() }
-
-    pub(crate) fn into_session(self) -> (Socket, services::ProcessGuard, u64) { (self.socket, self.process, self.sequence) }
 
     /// Requests a document using the worker's configured relay and trust policy.
     /// A fired deadline cancels the request and drains its terminal message before returning.
@@ -627,11 +626,29 @@ impl NetworkRole {
     /// exceeds the shutdown deadline is terminated and reaped before returning
     /// a timeout.
     pub fn close(self) -> io::Result<ExitStatus> {
-        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
-        self.socket.stream.get_ref().shutdown(Shutdown::Both)?;
-        drop(self.socket);
-        smol::block_on(wait_for_worker_exit(self.process, deadline))
+        smol::block_on(self.shutdown(Shutdown::Both))
     }
+
+    async fn shutdown(self, direction: Shutdown) -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        let shutdown = self.socket.stream.get_ref().shutdown(direction);
+        let (socket, process, broker, _) = self.into_session();
+        drop(socket);
+        let exited = wait_for_worker_exit(process, deadline).await;
+        let closed = close_file_broker(broker).await;
+        shutdown?;
+        let status = exited?;
+        closed?;
+        Ok(status)
+    }
+
+    pub(crate) fn into_session(self) -> (Socket, services::ProcessGuard, Option<Broker>, u64) {
+        (self.socket, self.process, self.file_broker, self.sequence)
+    }
+}
+
+pub(crate) async fn close_file_broker(broker: Option<Broker>) -> io::Result<()> {
+    match broker { Some(broker) => broker.close().await, None => Ok(()) }
 }
 
 pub(crate) async fn wait_for_worker_exit(mut process: services::ProcessGuard, deadline: Instant) -> io::Result<ExitStatus> {
@@ -849,7 +866,6 @@ pub(crate) struct Socket {
     worker_cookies: RefCell<WorkerCookies>,
     cookie_sequence: std::cell::Cell<u64>,
     cookie_ack: RefCell<Option<(u64, smol::channel::Sender<bool>)>>,
-    file_broker: Option<Broker>,
     context_headers: std::sync::OnceLock<NetworkContextHeaders>,
     redirect_decision: RefCell<HashMap<u64, document_pipe::RedirectDecision>>,
     pipe_reader: RefCell<HashMap<u64, document_pipe::PipeReaderUpdates>>,
@@ -869,7 +885,7 @@ impl Socket {
         let (stream, node_link) = channel.into_linked_stream();
         let flags = rustix::fs::fcntl_getfl(&stream)?;
         rustix::fs::fcntl_setfl(&stream, flags | rustix::fs::OFlags::NONBLOCK)?;
-        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), worker_cookies: Default::default(), cookie_sequence: Default::default(), cookie_ack: Default::default(), file_broker: None, context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, network_context: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
+        Ok(Self { stream: Async::new_nonblocking(stream)?, node_link, receiving: Default::default(), sending: Default::default(), auth_preferences: Default::default(), worker_cookies: Default::default(), cookie_sequence: Default::default(), cookie_ack: Default::default(), context_headers: Default::default(), redirect_decision: Default::default(), pipe_reader: Default::default(), document_factory: None, network_context: None, browser_routes: RefCell::default(), factory_sequence: std::cell::Cell::new(1) })
     }
 
     pub(crate) fn close_writes(&self) -> io::Result<()> { self.stream.get_ref().shutdown(Shutdown::Write) }
@@ -1178,9 +1194,11 @@ fn serve_with_bootstrap(relay: SocketAddr,
     let reader = Rc::clone(&socket);
     let receive = executor.spawn(async move { reader.forward(tx).await });
     let requests = serve_requests(&executor, &socket, rx, transport);
-    let outcome = smol::block_on(executor.run(smol::future::or(requests, storage::serve(files, output))));
-    drop(receive);
-    outcome
+    smol::block_on(executor.run(async {
+        let outcome = smol::future::or(requests, storage::serve(files, output)).await;
+        receive.cancel().await;
+        outcome
+    }))
 }
 
 struct ChildTransport {
@@ -1212,7 +1230,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     let (cookie_completed, cookie_finished) = smol::channel::bounded(MAX_ACTIVE_REQUESTS);
     let mut cookie_tasks: HashMap<(u64, u64), smol::Task<io::Result<()>>> = HashMap::new();
     let mut native_cookies = false;
-    let mut _cookie_actor: Option<smol::Task<()>> = None;
+    let mut cookie_actor: Option<smol::Task<()>> = None;
     let mut cookie_rows = Vec::new();
     let mut last_management = 0;
     let mut companions = HashMap::<u64, DocumentCompanion>::new();
@@ -1244,7 +1262,13 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
             }
         };
         match command {
-            None => return Ok(()),
+            None => {
+                for request in active.into_values() { request.task.cancel().await; }
+                for request in native_tasks.into_values() { request.task.cancel().await; }
+                for task in cookie_tasks.into_values() { task.cancel().await; }
+                if let Some(actor) = cookie_actor { actor.cancel().await; }
+                return Ok(());
+            }
             Some(ClientMessage::CookieOwnerStart { .. }) => {},
             Some(ClientMessage::CookieOwnerChunk { rows }) => {
                 for row in rows { cookie_rows.push(profile_cookies::CanonicalCookie::try_from(row)?); }
@@ -1254,7 +1278,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 let mut selected = socket.worker_cookies.borrow_mut();
                 if !matches!(*selected, WorkerCookies::StagedSealed) { return Err(protocol("cookie owner startup out of order")); }
                 *selected = WorkerCookies::Staged(Arc::new(owner));
-                _cookie_actor = Some(executor.spawn(actor.run(Rc::clone(socket))));
+                cookie_actor = Some(executor.spawn(actor.run(Rc::clone(socket))));
             }
             Some(ClientMessage::CookieOwnerAck { .. }) => {},
             Some(ClientMessage::ManageCookies { id, operation }) => {
@@ -1741,3 +1765,6 @@ fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::
 
 #[cfg(test)]
 mod document_lifetime_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod lifecycle_tests;

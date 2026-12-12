@@ -679,3 +679,8 @@ async fn fetch_prepared_events(
     let headers = response.headers.header_lines().into_iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
     Ok(NetworkResponse { status, headers, body })
 }
+
+fn close_inbox<T>(inbox: &smol::channel::Receiver<T>) {
+    inbox.close();
+    while inbox.try_recv().is_ok() {}
+}

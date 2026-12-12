@@ -123,6 +123,7 @@ blink_test() {
   flock /tmp/stuff-build-slot-1.lock cargo test --locked --offline --target x86_64-unknown-linux-musl \
     -p asm-headless-fetch --test initial_document "$1" -- --exact --ignored
 }
+blink_test blink_session_reaps_after_partial_document
 blink_test completed_navigation_reaches_blink
 blink_test consecutive_navigations_reach_one_blink_frame
 export MANGANESE_BLINK_ORACLE="$TMPDIR/script-dom" MANGANESE_BLINK_LIFECYCLE="$TMPDIR/script-events"
