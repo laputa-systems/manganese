@@ -599,3 +599,18 @@ bmp-ico-record:
 
 bmp-ico-anchor:
 	python3 -B oracle/harness/bmp-ico/anchor.py
+.PHONY: font-match-harness font-match-record font-match-anchor
+font-match-harness:
+	mkdir -p .work/tmp/font-match
+	TMPDIR="$(CURDIR)/.work/tmp" python3 -B oracle/harness/font-match/assets.py
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" -e TMPDIR=/lane/.work/tmp/font-match "$$tag" python3 -B /lane/oracle/harness/font-match/build.py
+
+font-match-record:
+	python3 -B oracle/harness/font-match/record.py
+
+font-match-anchor:
+	python3 -B oracle/harness/font-match/anchor.py
+
+.PHONY: font-match-embedded
+font-match-embedded:
+	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/tmp/target" RUSTC_WRAPPER=kache FONT_MATCH_ASSETS="$(CURDIR)/.work/tmp/font-match/assets" cargo test --locked --offline --target x86_64-unknown-linux-musl -p font-match --features embedded-fonts
