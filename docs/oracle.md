@@ -330,7 +330,7 @@ awk '/[[:space:]]+(malloc|free|operator new\(unsigned long\))$/ || /allocator_sh
 | Network sandbox and file broker | The execed worker installs the synchronized seccomp filter and its SIGSYS handler before serving requests. The process-lifetime sandbox token records successful installation because Linux cannot remove the filter. The SIGSYS handler's process-lifetime broker descriptor comes only from the private launch channel. It stays valid until worker exit so a concurrent signal handler cannot use a recycled descriptor. The browser owns the broker thread and its stop socket. It reaps the worker before stopping and joining the broker. |
 | Executors | The worker installs the caller-driven Smolith reactor with its own epoll descriptor after applying the sandbox. Browser I/O uses Smolith's process reactor. These reactors are process-lifetime cells and see no profile or launcher environment. Endpoint connections, navigation jobs, worker requests and IPC readers belong to their respective local executors. |
 | First-party Rust data tables | URL and certificate suffix rules and the font registry parse embedded data. Ogg builds its CRC table from constants. Adblock installs a single resolver backed by the embedded suffix data. Test-only profile-handoff cells cache fixture locations for their test executable. |
-| Blink Rust witness | ICU data and the V8 snapshot are embedded constants. The Rust host owns each memfd until it transfers both to the native bridge. The frame is available to Rust only during the bridge callback. Each commit borrows its URL, MIME, body and lifecycle capture synchronously. |
+| Blink Rust witness | ICU data and the V8 snapshot are embedded constants. The Rust host owns each memfd until it transfers both to the native bridge. The renderer embeds the frozen Fontconfig matching rules and font bytes, keeps the sealed font descriptors for the frame lifetime, and sets the ICU default to UTC. The frame is available to Rust only during the bridge callback. Each commit borrows its URL, MIME, body and lifecycle capture synchronously. |
 
 The no-GLib Cargo witness link has two pre-main initializers. Chromium's
 `libc++.a(iostream.o)` constructs the standard streams on inherited descriptors
@@ -361,21 +361,25 @@ In GDB, set `startup-with-shell off` and enable pending breakpoints on
 `base::AtExitManager::RegisterTask`. For the C runtime calls, `info symbol $rdi`
 identifies the registered function on x86-64.
 
-An empty-input `--session` file trace also saw host Fontconfig configuration,
-font directories and cache probes while constructing the frame, host timezone
-files and CPU capacity reads from sysfs. These occur after the role enters
-the native bridge. Font and timezone inputs are still host-dependent and are
-outside this witness's fixed DOM text, lifecycle and box-geometry observations.
+The [isolated Blink witness](../oracle/harness/blink-embed/README.md) runs both
+documents through direct and explicit-loader launches in a private mount
+namespace. The launch traces check for attempts to access host fonts,
+Fontconfig caches and timezone files. The scripted document checks UTC through
+both Intl and Date.
 
 Browser shutdown stops debugger admission and cancels navigation, resources and
 downloads. The process dispatcher releases queued requests and finishes accepted
 cookie management and active persistence before closing its control writes. The
 worker cancels outstanding request tasks at control EOF. The browser shares one
 deadline across blocked control writes, control drain, cookie store close and
-child reap. A startup
-timeout during a blocking cookie database open can still return before the
-profile thread finishes. The process-global native Blink teardown remains
-bounded by the lifetime of the standalone witness process.
+child reap. During startup, both SQLite profile stores share one absolute
+deadline. The storage backend opens regular files with a nonblocking open and
+stops retrying a conflicting filesystem lease at that deadline. The browser
+joins its startup worker before reporting failure. The isolated lifecycle test
+holds a lease across the deadline and uses seeded descriptor, thread and child
+controls to check that failure releases ownership and both stores reopen.
+The process-global native Blink teardown remains bounded by the lifetime of
+the standalone witness process.
 
 ### Static Expat for the renderer reference
 

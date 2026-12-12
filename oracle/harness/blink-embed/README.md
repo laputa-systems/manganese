@@ -16,6 +16,7 @@ Choose a new output directory for each run. Run from the repository root:
 ```sh
 export TMPDIR="$PWD/.work/tmp"
 mkdir -p "$TMPDIR/expat"
+python3 -B oracle/harness/font-match/assets.py
 flock /tmp/stuff-build-slot-3.lock docker run --rm --network none --user "$(id -u):$(id -g)" \
   -v manganese-oracle-work-amd64:/work:ro -v "$PWD/oracle/harness/blink-embed:/recipe:ro" \
   -v "$TMPDIR/expat:/output" --entrypoint sh \
@@ -34,7 +35,7 @@ flock /tmp/stuff-build-slot-1.lock timeout -k 30 2700 docker run --rm --network=
       --gn-output "$TMPDIR/blink-gn/out/blink-noglib" --output "$TMPDIR/blink-cargo" \
       --rustc /rust-toolchain/bin/rustc --cxx /opt/chromium-llvm/bin/clang++ \
       --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind \
-      --static-expat "$TMPDIR/blink-libexpat.a"
+      --static-expat "$TMPDIR/blink-libexpat.a" --font-assets "$TMPDIR/font-match/assets"
   '
 export BLINK_OUTPUT="$TMPDIR/blink-cargo"
 ```
@@ -74,6 +75,27 @@ The V8 snapshot SHA-256 was
 `29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e`.
 The ICU data SHA-256 was
 `e1ed8f674bb8449731b79cae956042da59f9ecbd37c8d3f86586a22b4836e5b2`.
+
+The renderer also embeds the 25 frozen Noto faces and the frozen Fontconfig
+matching rules. It registers each face through a sealed descriptor and creates
+its Fontconfig instance in the renderer before starting threads. The embedded
+configuration omits the package's directory, cache and optional user and local
+includes. The renderer sets ICU's default to UTC before Chromium initializes
+ICU. Both frozen persona captures report UTC and a zero offset. The scripted
+document checks those values through JavaScript.
+
+On Threadripper, run the linked witness in a private filesystem with
+`bwrap` and trace all file calls with `strace`.
+
+```sh
+python3 -B oracle/harness/blink-embed/isolation.py "$BLINK_OUTPUT"
+```
+
+The private root exposes the witness, the musl loader, the environment
+launcher, `/proc` and `/dev`. All four launches must render the expected DOM
+text and show a successful empty-environment exec in the trace. The trace
+rejects attempts to read host font directories, Fontconfig caches or timezone
+files.
 
 This is a process-exit-only exploratory witness. It does not establish safe
 shutdown of the global ThreadPool, Mojo, or Blink state, and must not be reused
@@ -130,9 +152,13 @@ export MANGANESE_BLINK_ORACLE="$TMPDIR/script-dom" MANGANESE_BLINK_LIFECYCLE="$T
 blink_test page_exception_and_microtasks_reach_one_blink_frame
 ```
 
-Hydrogen needs the short alias for its Unix socket. Its CDP lifecycle events
-are filtered by frame and loader. The Rust host checks each callback URL
-during the commit and reports the observed order. Scripted pages record an
+Hydrogen needs a short Unix socket path. In deep worktrees, bind the scratch
+directory as `/tmp` in a private mount namespace and use that mount for both
+`TMPDIR` and `--scratch`. Hydrogen resolves the temporary socket directory
+before binding. Set `FONTCONFIG_PATH` to the bundled `fontconfig` directory
+and `FONTCONFIG_FILE` to its `fonts.conf` for the appliance font policy.
+The capture filters CDP lifecycle events by frame and loader. The Rust host
+checks each callback URL during the commit and reports the observed order. Scripted pages record an
 error thrown by the DOMContentLoaded listener, microtasks at parse, dispatch
 and load, and a separate call to the page's `afterLoad()`. Hydrogen supplies
 the exception description through Runtime.evaluate. The bridge returns the

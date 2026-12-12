@@ -2,8 +2,13 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <string>
+#include <sys/mman.h>
 #include <utility>
+#include <vector>
+#include <fontconfig/fontconfig.h>
+#include <unicode/simpletz.h>
 #include <v8.h>
 
 #include "base/allocator/partition_alloc_support.h"
@@ -54,6 +59,28 @@ extern "C" int manganese_blink_script_probe(blink::WebLocalFrame*,
     blink::scheduler::WebAgentGroupScheduler*, HostObserver, void*);
 
 namespace {
+#include "font_assets.h"
+
+bool InitializeFonts(std::vector<base::File>& font_files) {
+  std::unique_ptr<FcConfig, decltype(&FcConfigDestroy)> config(FcConfigCreate(), FcConfigDestroy);
+  if (!config) return false;
+  for (const unsigned char* rule : kFrozenFontRules) {
+    if (!FcConfigParseAndLoadFromMemory(config.get(), rule, FcTrue)) return false;
+  }
+  if (!FcConfigSetRescanInterval(config.get(), 0) || !FcConfigBuildFonts(config.get())) return false;
+  for (auto bytes : kFrozenFonts) {
+    base::File font(memfd_create("manganese-font", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    if (!font.IsValid() || !font.WriteAtCurrentPosAndCheck(bytes) ||
+        fcntl(font.GetPlatformFile(), F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK |
+              F_SEAL_GROW | F_SEAL_WRITE) < 0) return false;
+    const auto path = "/proc/self/fd/" + std::to_string(font.GetPlatformFile());
+    if (!FcConfigAppFontAddFile(config.get(), reinterpret_cast<const FcChar8*>(path.c_str()))) return false;
+    font_files.push_back(std::move(font));
+  }
+  auto* app_fonts = FcConfigGetFonts(config.get(), FcSetApplication);
+  return app_fonts && app_fonts->nfont == std::size(kFrozenFonts) && FcConfigSetCurrent(config.get());
+}
+
 class WidgetClient final : public blink::WebNonCompositedWidgetClient {
  public:
   void ScheduleNonCompositedAnimation() override { pending_ = true; }
@@ -189,8 +216,11 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   auto* allocator = base::allocator::PartitionAllocSupport::Get();
   allocator->ReconfigureEarlyish(switches::kRendererProcess);
   std::fprintf(stderr, "blink phase: ICU and snapshot\n");
+  icu::TimeZone::adoptDefault(new icu::SimpleTimeZone(0, UNICODE_STRING_SIMPLE("UTC")));
   if (!base::i18n::InitializeICUWithFileDescriptor(
           icu_fd, base::MemoryMappedFile::Region::kWholeFile)) return -2;
+  std::vector<base::File> font_files;
+  if (!InitializeFonts(font_files)) return -4;
   gin::V8Initializer::LoadV8SnapshotFromFile(
       std::move(snapshot), nullptr, gin::V8SnapshotFileType::kDefault);
   std::fprintf(stderr, "blink phase: feature list and thread pool\n");

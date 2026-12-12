@@ -229,14 +229,20 @@ impl Drop for StartingBrowserStore {
     }
 }
 impl BrowserStore {
+    #[cfg(test)]
     pub(crate) fn start(path: std::path::PathBuf, config: profile_cookies::StoreConfig,
         cleanup: &BrowserStoreCleanup) -> io::Result<StartingBrowserStore> {
+        Self::start_with_deadline(path, config, cleanup, None)
+    }
+
+    pub(crate) fn start_with_deadline(path: std::path::PathBuf, config: profile_cookies::StoreConfig,
+        cleanup: &BrowserStoreCleanup, deadline: Option<std::time::Instant>) -> io::Result<StartingBrowserStore> {
         if !cleanup.is_idle() { return Err(protocol("previous cookie profile worker is not joined")); }
         let (commands, incoming) = smol::channel::bounded(1);
         let (ready, opened) = smol::channel::bounded(1);
         let thread = std::thread::Builder::new().name("cookie-profile".into()).spawn(move || {
             let limits = profile_cookies::BootstrapLimits { max_rows: MAX_PROFILE_ROWS, max_bytes: MAX_PROFILE_BYTES };
-            let (mut store, initial) = match profile_cookies::CookieStore::open_bounded(&path, config, limits) {
+            let (mut store, initial) = match profile_cookies::CookieStore::open_bounded_with_deadline(&path, config, limits, deadline) {
                 Ok(store) => { let _ = ready.try_send(Ok(())); store }
                 Err(error) => { let _ = ready.try_send(Err(io::Error::other(error))); return; }
             };

@@ -52,6 +52,13 @@ impl CookieJar {
         Self::open_at(directory, now - now % 1_000_000, config)
     }
 
+    /// Opens the persistent profile under the browser's startup deadline.
+    pub fn open_until(directory: &Path, config: StoreConfig, deadline: std::time::Instant) -> Option<Self> {
+        let now = ChromeTime::from_system_time(SystemTime::now()).windows_epoch_micros();
+        let (store, cookies) = PersistentStore::at_until(directory, config, deadline)?;
+        Some(Self { jar: Jar::from_open_store(store, cookies, now - now % 1_000_000) })
+    }
+
     /// Opens the profile directory that holds `Cookies` at a fixed time in Windows-epoch microseconds.
     /// Returns `None` when the store cannot be created.
     pub fn open_at(directory: &Path, now: i64, config: StoreConfig) -> Option<Self> {

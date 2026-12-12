@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use profile_cookies::{CanonicalCookie, CookieCrypto, CookieStore, SessionCookies, StoreConfig};
 
@@ -103,6 +104,11 @@ impl PersistentStore {
 
     pub fn at(directory: &Path, config: StoreConfig) -> Option<Self> {
         Self::open_at(directory, config, false)
+    }
+
+    pub(crate) fn at_until(directory: &Path, config: StoreConfig, deadline: Instant) -> Option<(Self, Vec<CanonicalCookie>)> {
+        let (store, loaded) = CookieStore::open_and_load_until(&database(directory), config.clone(), deadline).ok()?;
+        Some((Self { directory: directory.to_path_buf(), store: Some(store), config, owned: false }, loaded.cookies))
     }
 
     fn scratch_at(directory: &Path, config: StoreConfig) -> Option<Self> {

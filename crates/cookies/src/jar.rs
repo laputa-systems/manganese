@@ -25,6 +25,10 @@ impl Jar {
         Self { cookies: Vec::new(), store: store.map(crate::store::Persistence::Local), now }
     }
 
+    pub(crate) fn from_open_store(store: crate::store::PersistentStore, cookies: Vec<CanonicalCookie>, now: i64) -> Self {
+        Self { cookies, store: Some(crate::store::Persistence::Local(store)), now }
+    }
+
     pub(crate) fn staged(cookies: Vec<CanonicalCookie>, now: i64) -> Self {
         Self { cookies, store: Some(crate::store::Persistence::journal()), now }
     }
