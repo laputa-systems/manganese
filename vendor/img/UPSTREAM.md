@@ -9,3 +9,9 @@ Patch: six local commits on the base. The first makes the native codecs (jpegli,
 Ten further commits add `codecs/gif`, a pure-Rust Wuffs-compatible GIF stream decoder exported as `img_gif`: 8878365 introduces the decoder; 5a1b547 keeps a zero loop count infinite; 6c6c600 ignores local build artifacts; d18ab64 matches Wuffs' LZW code space and frame config; 596259e follows Wuffs' deferred LZW code width; fc0ae54 tracks the Wuffs save code for code-width growth and the KwKwK case; 8ec7157 aligns the save code with Wuffs v0.3; c6a9f77 expands the canvas to the first frame bounds; f708489 paints LZW output before reporting bad codes; 490a577 matches Wuffs frame bounds and canvas edge cases (zero-area frames, raw row width for clipped frames, invalid literal widths and empty canvases); 26f5bb8 measures required pixels against the raw frame extent so truncated frames stay partial; and 8bdf3d7 corrects the test expectation for a clipped zero-width frame; 6df34a9 adds canonical `# Errors` sections to the fallible decoder methods. Frame dependency, required-frame, repetition and N32 policy stay in `crates/gif`.
 
 The snapshot contains the `img-png`, `img-jpeg`, `img-webp`, `img-gif` and `webpkit` package sources (`codecs/png`, `codecs/jpeg`, `codecs/webp`, `codecs/gif` and `codecs/webpkit`) and the img licenses. Every package is pure Rust: `img-png` depends on the pinned png crate 0.18.1 used by Chromium, `img-jpeg` and `img-gif` have no external dependency, `img-webp` depends only on the local `webpkit`, and `webpkit` has no required dependency, so none has a `-sys` or C dependency.
+
+The standalone `img-bmp-ico` snapshot at `codecs/bmp-ico` matches
+`joshuarli/img` revision `3562da58cbab90ee5ef5a901a90c405503d2c020`
+(tree `e1ae933db9177ae6974cc2424690e1153cadc9d2`). It introduces no
+transitive dependency. Its README records the Chromium-pinned image-rs BMP
+source and the legacy Blink DIB and ICO/CUR policy behind the extraction.

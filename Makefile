@@ -565,3 +565,14 @@ glyph-outlines-record:
 
 glyph-outlines-anchor:
 	python3 -B oracle/harness/glyph-outlines/anchor.py
+
+.PHONY: bmp-ico-harness bmp-ico-record bmp-ico-anchor
+bmp-ico-harness:
+	mkdir -p .work/tmp/bmp-ico
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane "$$tag" python3 -B /lane/oracle/harness/bmp-ico/build.py
+
+bmp-ico-record:
+	python3 -B oracle/harness/bmp-ico/record.py
+
+bmp-ico-anchor:
+	python3 -B oracle/harness/bmp-ico/anchor.py
