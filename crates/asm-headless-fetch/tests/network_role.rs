@@ -482,6 +482,27 @@ fn the_network_role_propagates_certificate_rejection() {
 }
 
 #[test]
+fn verified_tls_uses_the_brokered_trust_file() {
+    for (file, trusted) in [("root.der", true), ("rsa-root.der", false)] {
+        let origin = HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecure".to_vec(),
+            closing: Closing::CloseNotify,
+        });
+        let mut relay = spawn_relay(RelayMode::Https(origin));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.args(["--network-role", &relay.address().to_string(), "--bootstrap-anchor"]);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data").join(file);
+        let mut worker = NetworkRole::spawn_with_network_files(command, &path, "basic,digest",
+            &NetworkContextHeaders::default(), &[]).unwrap();
+        let result = smol::block_on(worker.fetch("https://verified.https.test/broker", Deadline::after(Duration::from_secs(5)).unwrap()));
+        if trusted { assert_eq!(result.unwrap().body, b"secure"); }
+        else { assert!(matches!(result, Err(RequestError::Network(-202))), "{result:?}"); }
+        assert!(worker.close().unwrap().success());
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn the_execed_network_role_uses_the_anchor_sent_by_its_parent() {
     let origin = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
@@ -557,6 +578,7 @@ fn network_worker_applies_process_host_policy_before_serving_requests() {
         let target = std::fs::read_link(fd.path()).unwrap();
         assert_ne!(target, Path::new("anon_inode:[timerfd]"));
         assert_ne!(target, Path::new("/memfd:manganese-bootstrap (deleted)"));
+        assert_ne!(target, Path::new("/memfd:network-anchor (deleted)"));
         assert_ne!(target, Path::new("/memfd:shared-memory-region (deleted)"));
         if target == Path::new("anon_inode:[eventpoll]") {
             let info = std::fs::read_to_string(child.join("fdinfo").join(fd.file_name())).unwrap();
