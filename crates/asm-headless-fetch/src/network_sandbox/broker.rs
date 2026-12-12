@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut, Read, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -15,10 +15,12 @@ use rustix::io::{Errno, retry_on_intr};
 use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
     recvmsg, sendmsg, shutdown, socketpair};
+use services::shared_memory::{ReadOnlyMapping, ReadOnlyRegion, WritableRegion};
 
 const PATH: usize = libc::PATH_MAX as usize;
 const HEADER: usize = 8;
 const INVITATION: &[u8] = b"MGB1";
+const SEALED_INVITATION: &[u8] = b"MGB2";
 const WATCH: u32 = libc::IN_ATTRIB | libc::IN_CREATE | libc::IN_DELETE | libc::IN_CLOSE_WRITE | libc::IN_MOVE | libc::IN_ONLYDIR;
 static CLIENT: OnceLock<OwnedFd> = OnceLock::new();
 
@@ -139,23 +141,19 @@ impl Broker {
     }
 
     pub(crate) fn launch(command: std::process::Command, source: Anchor<'_>, parents: &[PathBuf]) -> io::Result<(Self, services::NetworkProcess)> {
-        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-        let anchor = match source {
+        let (marker, anchor) = match source {
             Anchor::Path(path) => {
                 let file = File::from(fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())?);
                 if !file.metadata()?.is_file() { return Err(io::ErrorKind::InvalidInput.into()); }
-                file
+                (INVITATION, file)
             }
             Anchor::Bytes(bytes) => {
-                if bytes.is_empty() || bytes.len() > services::MAX_FRAME_SIZE { return Err(io::ErrorKind::InvalidInput.into()); }
-                let mut anchor = File::from(memfd_create("network-anchor",
-                    MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL)?);
-                anchor.write_all(bytes)?;
-                fcntl_add_seals(&anchor, SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL)?;
-                anchor
+                let mut region = WritableRegion::new(bytes.len())?;
+                region.write(0, bytes)?;
+                (SEALED_INVITATION, File::from(region.into_read_only()?.into_descriptor()))
             }
         };
-        let invitation = [INVITATION, format!("/proc/self/fd/{}", anchor.as_raw_fd()).as_bytes()].concat();
+        let invitation = [marker, format!("/proc/self/fd/{}", anchor.as_raw_fd()).as_bytes()].concat();
         let policy = Policy::new(Some(anchor), parents)?;
         let (broker, client) = Self::start(policy)?;
         let process = services::NetworkProcess::spawn_with_file_broker(command, &invitation, client.as_fd())?;
@@ -163,15 +161,30 @@ impl Broker {
     }
 }
 
-pub(crate) fn load_anchor(channel: &services::Channel, payload: Vec<u8>) -> io::Result<Vec<u8>> {
-    let Some(path) = payload.strip_prefix(INVITATION) else { return Ok(payload); };
+pub(crate) enum AnchorData {
+    Mapped(ReadOnlyMapping),
+    FileBytes(Vec<u8>),
+}
+
+pub(crate) fn load_anchor(channel: &services::Channel, payload: ReadOnlyMapping) -> io::Result<AnchorData> {
+    let (path, sealed) = if let Some(path) = payload.as_bytes().strip_prefix(SEALED_INVITATION) {
+        (path, true)
+    } else if let Some(path) = payload.as_bytes().strip_prefix(INVITATION) {
+        (path, false)
+    } else {
+        return Ok(AnchorData::Mapped(payload));
+    };
     CLIENT.set(channel.receive_file_broker()?).map_err(|_| io::ErrorKind::AlreadyExists)?;
     let path = Path::new(OsStr::from_bytes(path));
-    let size = std::fs::metadata(path)?.len();
+    let mut file = File::open(path)?;
+    if sealed {
+        return Ok(AnchorData::Mapped(ReadOnlyRegion::receive(file.into())?.map()?));
+    }
+    let size = file.metadata()?.len();
     if size == 0 || size > services::MAX_FRAME_SIZE as u64 { return Err(io::ErrorKind::InvalidData.into()); }
     let mut bytes = vec![0; size as usize];
-    File::open(path)?.read_exact(&mut bytes)?;
-    Ok(bytes)
+    file.read_exact(&mut bytes)?;
+    Ok(AnchorData::FileBytes(bytes))
 }
 
 pub(crate) fn connected() -> bool { CLIENT.get().is_some() }
@@ -483,6 +496,7 @@ pub(super) fn dispatch(regs: &[i64]) -> rustix::io::Result<i64> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
 

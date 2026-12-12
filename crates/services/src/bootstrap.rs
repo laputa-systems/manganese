@@ -1,18 +1,13 @@
-use std::fs::File;
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
-use std::ptr;
 
-use rustix::fs::{MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, ftruncate, memfd_create};
-use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::{
     AncillaryDrain, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, send, sendmsg,
 };
 
-use crate::MAX_FRAME_SIZE;
+use crate::shared_memory::{ReadOnlyMapping, ReadOnlyRegion, WritableRegion};
 
 const VERSION: u8 = 1;
 
@@ -23,24 +18,9 @@ struct ControlSpace {
 }
 
 pub(crate) fn queue(stream: &UnixStream, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() || bytes.len() > MAX_FRAME_SIZE {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid bootstrap size"));
-    }
-    let memory = memfd_create("manganese-bootstrap",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL)?;
-    let length = bytes.len();
-    ftruncate(&memory, length as u64)?;
-    fcntl_add_seals(&memory, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
-    // SAFETY: the fresh memfd has a fixed extent and the mapping has no preexisting references.
-    let mapping = unsafe { mmap(ptr::null_mut(), length, ProtFlags::READ | ProtFlags::WRITE,
-        MapFlags::SHARED, &memory, 0)? };
-    // SAFETY: the new writable mapping has length bytes and cannot overlap the source slice.
-    unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.cast::<u8>(), length) };
-    // SAFETY: this exact mapping has no live references and has not been unmapped.
-    unsafe { munmap(mapping, length)? };
-
-    let readonly = File::open(format!("/proc/self/fd/{}", memory.as_raw_fd()))?;
-    drop(memory);
+    let mut region = WritableRegion::new(bytes.len())?;
+    region.write(0, bytes)?;
+    let readonly = region.into_read_only()?.into_descriptor();
     send_descriptor(stream, &[VERSION], readonly.as_fd())
 }
 
@@ -76,21 +56,12 @@ pub fn send_chunk(stream: &UnixStream, bytes: &[u8], fd: BorrowedFd<'_>) -> io::
     Ok(sent)
 }
 
-pub(crate) fn receive(stream: &UnixStream) -> io::Result<Vec<u8>> {
+pub(crate) fn receive(stream: &UnixStream) -> io::Result<ReadOnlyMapping> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid bootstrap descriptor");
     let mut version = [0];
     let descriptor = receive_descriptor(stream, &mut version)?;
     if version != [VERSION] { return Err(invalid()); }
-    let mode = fcntl_getfl(&descriptor)?;
-    if mode.intersects(OFlags::WRONLY | OFlags::RDWR | OFlags::PATH) { return Err(invalid()); }
-    let file = File::from(descriptor);
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_FRAME_SIZE as u64 {
-        return Err(invalid());
-    }
-    let mut bytes = vec![0; metadata.len() as usize];
-    file.read_exact_at(&mut bytes, 0)?;
-    Ok(bytes)
+    ReadOnlyRegion::receive(descriptor)?.map()
 }
 
 pub(super) fn receive_descriptor(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<OwnedFd> {
@@ -163,9 +134,10 @@ pub fn receive_chunk(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::{fs::File, io::Write};
     use std::os::fd::BorrowedFd;
-    use crate::Channel;
+    use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
+    use crate::{Channel, MAX_FRAME_SIZE};
 
     fn send_test_record(stream: &UnixStream, version: u8, descriptors: &[BorrowedFd<'_>]) -> io::Result<()> {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
@@ -185,7 +157,7 @@ mod tests {
         }
         queue(&parent, b"trust bytes")?;
         Channel::from_stream(parent).send(b"request")?;
-        assert_eq!(receive(&child)?, b"trust bytes");
+        assert_eq!(receive(&child)?.as_bytes(), b"trust bytes");
         assert_eq!(Channel::from_stream(child).receive()?, Some(b"request".to_vec()));
         Ok(())
     }

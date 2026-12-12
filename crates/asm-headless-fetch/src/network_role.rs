@@ -20,7 +20,8 @@ pub use native_service::document_redirect::DocumentRedirect;
 pub use native_service::document_response::{DocumentHandshake, DocumentResponseMetadata, DocumentTlsInfo};
 pub(crate) use native_service::document_completion::{DocumentCompletion, decode as decode_document_completion};
 
-use crate::network_sandbox::broker::{Anchor, Broker, load_anchor};
+use crate::network_sandbox::broker::{Anchor, AnchorData, Broker, load_anchor};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::cell::RefCell;
 use std::fmt;
@@ -972,14 +973,14 @@ impl Socket {
             let mut routers = Vec::new();
             let (parcel, table, file_transfer) = if let Some(descriptor) = descriptor {
                 if self.document_factory.is_some() {
+                    if u64::from_le_bytes(header[24..32].try_into().unwrap()) != inbound.sequences.node {
+                        return Err(protocol("unexpected document response node sequence"));
+                    }
                     let extent = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as usize;
                     let mut frame = vec![0; extent];
                     frame[..header_len].copy_from_slice(&header[..header_len]);
                     stream.read_exact(&mut frame[header_len..]).await?;
                     let response = services::parcel::BodyPipeParcel::receive(&frame, descriptor, link)?;
-                    if response.routing.node_sequence != inbound.sequences.node {
-                        return Err(protocol("unexpected document response node sequence"));
-                    }
                     advance(&mut inbound.sequences.node)?;
                     return Ok(Some(InboundParcel::DocumentResponse(response)));
                 }
@@ -1142,7 +1143,10 @@ pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
 pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
     serve_with_bootstrap(relay, || {
         let (channel, bootstrap) = services::Channel::attach_stdin_with_bootstrap()?;
-        let (anchor, managed) = trust_bootstrap::decode(load_anchor(&channel, bootstrap)?)?;
+        let (anchor, managed) = match load_anchor(&channel, bootstrap)? {
+            AnchorData::Mapped(mapping) => trust_bootstrap::decode(Cow::Borrowed(mapping.as_bytes()))?,
+            AnchorData::FileBytes(bytes) => trust_bootstrap::decode(Cow::Owned(bytes))?,
+        };
         let anchors = std::iter::once((TrustKind::Anchor, anchor)).chain(managed.into_iter().map(|der|
             (TrustKind::AnchorWithEnforcedConstraints, der))).map(|(kind, der)|
             TrustEntry { kind, der, dns_names: Vec::new(), cidrs: Vec::new() }).collect();

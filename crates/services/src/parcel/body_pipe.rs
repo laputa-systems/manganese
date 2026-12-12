@@ -1,13 +1,13 @@
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use rustix::fs::{SealFlags, fcntl_get_seals};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use super::{HEADER_BYTES, InlineParcel, RouterTransfer};
 use crate::{DataFragment, NodeLinkMemory, RouterState};
+use crate::shared_memory::{UnsafeRegion, WritableRegion};
 
 const CAPACITY: usize = 2 * 1024 * 1024;
 
@@ -30,18 +30,9 @@ pub struct BodyPipe {
 struct PipeMapping(NonNull<u8>);
 
 impl PipeMapping {
-    fn from_grant(fd: BorrowedFd<'_>) -> io::Result<Self> {
-        if !fcntl_get_seals(fd)?.contains(SealFlags::SHRINK | SealFlags::GROW) { return Err(invalid()); }
-        let stat = rustix::fs::fstat(fd)?;
-        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile || stat.st_size != CAPACITY as i64 {
-            return Err(invalid());
-        }
-        Self::map_fixed_region(fd)
-    }
-
-    fn map_fixed_region(fd: BorrowedFd<'_>) -> io::Result<Self> {
+    fn map_fixed_region(region: &UnsafeRegion) -> io::Result<Self> {
         // SAFETY: the descriptor has a fixed extent. This fresh shared mapping exposes no Rust slices.
-        let address = unsafe { mmap(std::ptr::null_mut(), CAPACITY, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, fd, 0)? };
+        let address = unsafe { mmap(std::ptr::null_mut(), CAPACITY, ProtFlags::READ | ProtFlags::WRITE, MapFlags::SHARED, region.as_fd(), 0)? };
         Ok(Self(NonNull::new(address.cast()).expect("Linux selected a nonzero mapping address")))
     }
 
@@ -70,7 +61,8 @@ impl BodyPipe {
             || capacity != CAPACITY || offset >= capacity || available > capacity {
             return Err(invalid());
         }
-        Ok(Self { mapping: PipeMapping::from_grant(descriptor.as_fd())?, offset, available })
+        let region = UnsafeRegion::receive(descriptor, CAPACITY)?;
+        Ok(Self { mapping: PipeMapping::map_fixed_region(&region)?, offset, available })
     }
 
     /// Adds the byte count carried by a producer control parcel.
@@ -120,8 +112,9 @@ impl BodyPipeProducer {
     /// # Errors
     /// Returns an error if Linux cannot create or map the region or generate its identity.
     pub fn create() -> io::Result<(Self, BodyPipeGrant)> {
-        let descriptor = crate::node_link::shared_region(CAPACITY)?;
-        let mapping = PipeMapping::map_fixed_region(descriptor.as_fd())?;
+        let region = WritableRegion::new(CAPACITY)?.into_shared()?;
+        let mapping = PipeMapping::map_fixed_region(&region)?;
+        let descriptor = region.into_descriptor();
         let guid = crate::node_link::random_name()?;
         if guid == [0; 16] { return Err(invalid()); }
         Ok((Self { mapping, next: 0, outstanding: 0 }, BodyPipeGrant { descriptor, guid }))
@@ -251,7 +244,7 @@ mod tests {
     use std::os::fd::AsFd;
     use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixStream;
-    use rustix::fs::{MemfdFlags, fcntl_add_seals, ftruncate, memfd_create};
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
 
     #[test]
     fn transferred_producer_stalls_at_capacity_and_reuses_only_acknowledged_bytes() -> io::Result<()> {
@@ -383,7 +376,8 @@ mod tests {
             invalid[field] ^= 1;
             assert!(BodyPipeParcel::receive(&invalid, fd.try_clone()?, &browser).is_err(), "invalid body pipe field {field}");
         }
-        let parcel = BodyPipeParcel::receive(&received, fd, &browser)?;
+        let parcel = BodyPipeParcel::receive(&received, fd.try_clone()?, &browser)?;
+        assert_eq!(BodyPipeParcel::receive(&received, fd, &browser).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(parcel.payload, head);
         let mut body = parcel.body;
         let mut result = [0; 8];

@@ -15,6 +15,7 @@ mod exec_fds;
 mod network_greeting;
 mod node_link;
 pub mod parcel;
+pub mod shared_memory;
 
 #[doc(inline)]
 pub use bootstrap::{receive_chunk as receive_with_descriptor, send_chunk as send_with_descriptor};
@@ -83,8 +84,8 @@ impl Channel {
     ///
     /// Returns an error if the socket is invalid, the bootstrap is absent or
     /// malformed, the writable node-link descriptor cannot be mapped, or the
-    /// read-only payload descriptor cannot provide a bounded snapshot.
-    pub fn attach_stdin_with_bootstrap() -> io::Result<(Self, Vec<u8>)> {
+    /// read-only payload descriptor cannot provide a bounded immutable mapping.
+    pub fn attach_stdin_with_bootstrap() -> io::Result<(Self, shared_memory::ReadOnlyMapping)> {
         let mut channel = Self::attach_stdin()?;
         network_greeting::send(&channel.stream)?;
         channel.node_link = Some(node_link::accept(&channel.stream)?);
