@@ -11,7 +11,10 @@
 //! # Ok(()) }
 //! ```
 
+mod frame;
 mod wire;
+#[doc(inline)]
+pub use frame::{InvalidFrame, replay_frame};
 #[doc(inline)]
 pub use wire::{ReplayError, replay_serialized};
 

@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+export TMPDIR="$PWD/.work/tmp"
+harness="$PWD/oracle/harness/raster-2d"
+browser="$TMPDIR/browser/chromium-156.0.8078.79-r2-linux-x86_64-musl"
+mkdir -p "$TMPDIR/proof"
+test -x "$TMPDIR/chrome"
+test -x "$browser/chrome"
+printf '%s  %s\n' 42a7e52e6a1aeed40e0fed49d82b81b4fb74c4301a0f4f7c04e74a090ab9cf5c "$browser/chrome" | sha256sum -c -
+
+capture_page_frames() {
+    mode=$1
+    shift
+    docker run --rm --init --network none --security-opt seccomp=unconfined \
+        --tmpfs /tmp:exec,mode=1777 -v "$PWD/oracle/launch:/launch:ro" \
+        -v "$harness:/input:ro" -v "$TMPDIR/proof:/proof" -v "$browser:/opt/browser:ro" \
+        "$@" manganese-launch-probe:1 python3 -B /input/compositor/capture.py "$mode"
+}
+
+capture_page_frames reference
+capture_page_frames observed -v "$TMPDIR/chrome:/opt/browser/chrome:ro"
+for page in clip matrix layers window; do
+    for extension in png frame; do
+        cmp "$TMPDIR/proof/$page.$extension" "$harness/compositor/fixtures/$page.$extension"
+    done
+    printf '%s screenshot and frame match\n' "$page"
+done
