@@ -400,6 +400,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmp-ico"
+version = "0.1.0"
+dependencies = [
+ "img-bmp-ico",
+ "png 0.18.1",
+]
+
+[[package]]
 name = "branches"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1707,6 +1715,10 @@ dependencies = [
  "icu_normalizer",
  "icu_properties",
 ]
+
+[[package]]
+name = "img-bmp-ico"
+version = "0.1.0"
 
 [[package]]
 name = "img-gif"
