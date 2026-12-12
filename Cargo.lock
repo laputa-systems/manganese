@@ -1268,6 +1268,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-masks"
+version = "0.1.0"
+dependencies = [
+ "glyph-outlines",
+ "raster-2d",
+]
+
+[[package]]
 name = "glyph-outlines"
 version = "0.1.0"
 dependencies = [
@@ -3797,7 +3805,7 @@ dependencies = [
 [[package]]
 name = "tiny-skia"
 version = "0.11.4"
-source = "git+https://github.com/laputa-systems/tiny-skia?rev=1675bdf5863c3276ad280dc51f5c82e769cdb73c#1675bdf5863c3276ad280dc51f5c82e769cdb73c"
+source = "git+https://github.com/laputa-systems/tiny-skia?rev=5d1e693400eac5b0812308a77df12fca915aad54#5d1e693400eac5b0812308a77df12fca915aad54"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -3810,7 +3818,7 @@ dependencies = [
 [[package]]
 name = "tiny-skia-path"
 version = "0.11.4"
-source = "git+https://github.com/laputa-systems/tiny-skia?rev=1675bdf5863c3276ad280dc51f5c82e769cdb73c#1675bdf5863c3276ad280dc51f5c82e769cdb73c"
+source = "git+https://github.com/laputa-systems/tiny-skia?rev=5d1e693400eac5b0812308a77df12fca915aad54#5d1e693400eac5b0812308a77df12fca915aad54"
 dependencies = [
  "arrayref",
  "bytemuck",

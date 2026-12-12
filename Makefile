@@ -614,3 +614,13 @@ font-match-anchor:
 .PHONY: font-match-embedded
 font-match-embedded:
 	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/tmp/target" RUSTC_WRAPPER=kache FONT_MATCH_ASSETS="$(CURDIR)/.work/tmp/font-match/assets" cargo test --locked --offline --target x86_64-unknown-linux-musl -p font-match --features embedded-fonts
+.PHONY: glyph-masks-harness glyph-masks-record glyph-masks-anchor
+glyph-masks-harness:
+	mkdir -p .work/tmp/glyph-masks
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane "$$tag" python3 -B /lane/oracle/harness/glyph-masks/build.py
+
+glyph-masks-record:
+	python3 -B oracle/harness/glyph-masks/record.py
+
+glyph-masks-anchor:
+	python3 -B oracle/harness/glyph-masks/anchor.py
