@@ -23,8 +23,9 @@ RFC rule identifiers in packet documentation are plain text for rustdoc.
 
 - In decoder.rs parse the TOC before applying the zero or one byte
   concealment threshold per frame. Preserve the signalled duration and frame
-  count. This carries the fix and regression from laputa-systems/ruopus at
-  ebe090af98378af90cc24d91f9188ef9d7971ff4.
+  count. The fix and its regression test are carried only here; the
+  laputa-systems/ruopus fork that first held them (commit
+  ebe090af98378af90cc24d91f9188ef9d7971ff4) was deleted on 2026-12-12.
 - In celt/mdct.rs use the one-eighth-bin offset in the rotation table at
   each block size. The linear small-angle correction changed the gain twice
   per inverse transform. The forward and inverse now share unit rotations.
