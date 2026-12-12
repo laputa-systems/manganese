@@ -44,6 +44,13 @@ flock /tmp/stuff-build-slot-1.lock make accept BOX=yuv
 make check lint
 ```
 
+All 1,504 distinct corpus and result blobs are published under
+`manganese/goldens:2026-12-12-yuv-v1`, OCI manifest
+`sha256:31103833053f920c9fab284d96f4b539f833a8435ccae513e05c06a1e401cc37`.
+Anonymous readback matched every locked digest and byte count. The
+[acceptance receipt](acceptance.txt) identifies the qualified code and
+oracle binary.
+
 Seen and holdout frames test different seeds and dimensions. The fuzz driver
 mixes layout mutations with valid varied planes, crops, matrices, strides,
 alpha, rotation and scaling. The frozen headless browser compares exact
