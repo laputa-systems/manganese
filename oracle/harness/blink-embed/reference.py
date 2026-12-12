@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import signal
 import struct
 import subprocess
@@ -24,9 +23,9 @@ EXCLUDED_SUPPORT_ARCHIVES = {'libmount.a', 'libcap.a', 'libseccomp.a', 'libelf.a
 
 
 def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None,
-        payload: bytes | None = None) -> bytes | None:
+        payload: bytes | None = None, env: dict[str, str] | None = None) -> bytes | None:
     process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if payload is not None else None,
-                               stdout=subprocess.PIPE if capture else None, start_new_session=True)
+                               stdout=subprocess.PIPE if capture else None, start_new_session=True, env=env)
     try:
         stdout, _ = process.communicate(input=payload, timeout=timeout)
     except BaseException:
@@ -69,12 +68,12 @@ def check_native_support(stage: Path, needed: list[str], excluded: set[str], sta
 
 
 def check_session_input(command: list[str], cwd: Path) -> None:
-    if run(command, cwd, capture=True, timeout=30, payload=b'') != b'':
+    if run(command, cwd, capture=True, timeout=30, payload=b'', env={}) != b'':
         raise ValueError('idle session produced a response')
     for packet in (b'\x01', struct.pack('<III', 1, 1, 5) + b'xmab',
                    struct.pack('<III', 65536, 1, 0), struct.pack('<III', 1, 1, 0) + b'\x00m'):
         try:
-            run(command, cwd, capture=True, timeout=30, payload=packet)
+            run(command, cwd, capture=True, timeout=30, payload=packet, env={})
         except subprocess.CalledProcessError as error:
             if error.returncode == 1 and error.output == b'':
                 continue
@@ -112,6 +111,7 @@ def main() -> None:
             actual = hashlib.file_digest(source, 'sha256').hexdigest()
         if actual != expected:
             raise ValueError(f'pinned GN input differs: {relative}: {actual}')
+    resources = {**os.environ, 'BLINK_ICU_DATA': str(out / 'icudtl.dat'), 'BLINK_V8_SNAPSHOT': str(out / 'snapshot_blob.bin')}
     names = ('defines', 'include_dirs', 'cflags', 'cflags_cc')
     compile_flags = {}
     for line in (out / 'obj/third_party/blink/renderer/core/core.ninja').read_text().splitlines():
@@ -168,7 +168,8 @@ def main() -> None:
         host = stage / 'host.o'
         if not args.cargo_host:
             run([str(args.rustc), '--edition=2024', '--target=x86_64-unknown-linux-musl', '--crate-type=lib',
-                 '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out)
+                 '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out,
+                env=resources)
         if args.compile_only:
             os.rename(stage, output)
             print(f'Blink frame, script probe and Rust host compiled: {output}', flush=True)
@@ -193,7 +194,7 @@ def main() -> None:
                      f'BLINK_GN_OUTPUT={out}', f'BLINK_CXX={args.cxx}', f'BLINK_UNWIND={args.static_unwind}',
                      str(args.rustc.with_name('cargo')), 'rustc', '--offline', '--locked',
                      '--manifest-path', str(source / 'Cargo.toml'), '--target-dir', work, '--target', target,
-                     '--', '-Cpanic=abort', '-Ctarget-feature=-crt-static', f'-Clinker={source / "cargo-link.sh"}'], out)
+                     '--', '-Cpanic=abort', '-Ctarget-feature=-crt-static', f'-Clinker={source / "cargo-link.sh"}'], out, env=resources)
                 os.rename(Path(work) / target / 'debug/blink-host', binary)
         else:
             run([str(args.cxx), str(host), str(bridge), str(probe), f'@{response}', '-L', str(args.static_unwind), '-o', str(binary)], out)
@@ -209,19 +210,24 @@ def main() -> None:
         with (stage / 'undefined-dynamic.txt').open('wb') as symbols:
             subprocess.run([str(args.readelf.with_name('llvm-nm')), '-D', '--undefined-only', str(binary)], stdout=symbols, check=True)
         check_native_support(stage, needed, excluded, args.static_expat is not None, out)
-        for name in ('icudtl.dat', 'snapshot_blob.bin'):
-            shutil.copyfile(out / name, stage / name)
         os.chmod(stage, 0o755)
         os.rename(stage, output)
         binary = output / 'blink-host'
-        artifacts = [str(output / 'icudtl.dat'), str(output / 'snapshot_blob.bin')]
-        for launcher in ([str(binary)], [MUSL_LOADER, str(binary)]):
-            for flags, expected in (([], 'Blink document'), (['--script'], 'JS mutation λ')):
-                text = run([*launcher, *artifacts, *flags], out, capture=True, timeout=30)
-                if text != expected.encode():
-                    raise ValueError(f'unexpected Blink document text: {text!r}')
-                print(f'Blink DOM text: {text.decode()}', flush=True)
-        check_session_input([str(binary), *artifacts, '--session'], out)
+        with tempfile.TemporaryDirectory(dir=output.parent) as cwd:
+            for launcher in ([str(binary)], [MUSL_LOADER, str(binary)]):
+                for flags, expected in (([], 'Blink document'), (['--script'], 'JS mutation λ')):
+                    text = run([*launcher, *flags], Path(cwd), capture=True, timeout=30, env={})
+                    if text != expected.encode():
+                        raise ValueError(f'unexpected Blink document text: {text!r}')
+                    print(f'Blink DOM text with embedded resources and empty environment: {text.decode()}', flush=True)
+            check_session_input([str(binary), '--session'], Path(cwd))
+            try:
+                run([str(binary), '--force-fieldtrials=Remote/Enabled/'], Path(cwd), capture=True, timeout=5, env={})
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or error.output != b'':
+                    raise
+            else:
+                raise ValueError('Blink host accepted a field-trial override')
         print(f'exploratory Blink document witness passed: {output / "blink-host"}', flush=True)
 
 

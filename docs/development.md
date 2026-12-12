@@ -30,6 +30,32 @@ make check lint
 
 GitHub Actions runs `make lint` and `make test-ci` on pull requests and pushes to `main`. `make test-ci` runs the Rust tests of `cert-verify` and `tls-client`, the consumers of the owned webpki and rustls forks, so a fork refresh has a downstream canary. The full `make check` needs the Alpine campaign host and stays local.
 
+### Document-service launch configuration
+
+The `document_service` example takes an explicit fixture DER trust anchor and an optional adblock seed directory. Its browser role accepts `--user-data-dir`, `--disk-cache-dir`, `--remote-debugging-port`, and `--proxy-server` in `--name=value` form. The defaults are `/profile`, `/tmp/cache`, `9221`, and `socks5://127.0.0.1:1080`. DevTools binds to IPv4 loopback. The SOCKS relay must be a numeric loopback address, and all destinations go through it. The launcher accepts `--proxy-bypass-list=<-loopback>` to express that policy. The fixture controls `--restore-last-session` and `--cookie-cross-site-witness` are explicit switches.
+
+`MANGANESE_NETWORK_TRACE` accepts `0` or `1`. `MANGANESE_HSTS_PRELOAD` optionally names a local Hydrogen preload snapshot. The browser embeds the DevTools schema and reads one startup Preferences snapshot for cookie controls, persisted HTTP allowances and adblock settings. The network role receives the launcher-selected SOCKS address and brokered trust via its private bootstrap. It starts with an empty environment. The launcher rejects unsupported switches, including variations endpoints, trial overrides and obsolete product switches. This example exercises the headless document service on musl.
+
+On Threadripper, set `MANGANESE_FROZEN_BROWSER` to the verified Hydrogen executable and run the launch witness from the repository root. The short alias keeps Hydrogen's Unix socket within the path limit.
+
+```sh
+export TMPDIR="$PWD/.work/tmp" CARGO_TARGET_DIR="$PWD/.work/tmp/target"
+mkdir -p "$TMPDIR" "$HOME/.s"
+flock /tmp/stuff-build-slot-2.lock cargo build --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --no-default-features --example document_service
+(
+  set -eu
+  short="$HOME/.s/mn-process-$$"
+  ln -s "$TMPDIR" "$short"
+  trap 'unlink "$short"' EXIT
+  TMPDIR="$short" python3 -B oracle/harness/devtools-endpoint/process_config.py \
+    "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+)
+```
+
+The witness checks effective Hydrogen switches in NetLog, default network headers, HTTPS upgrading and its persisted HTTP exception. It unlinks the candidate executable before the browser launches the network role, then checks the worker's environment, the browser's embedded protocol and clean shutdown. The [Blink witness recipe](../oracle/harness/blink-embed/README.md) embeds pinned ICU and V8 resources and runs without a library-path override. Its retained link still requires the host's GLib, libintl and PCRE2.
+
 ### Network transport dependencies
 
 `make check` rejects the upstream package names `hyper`, `h2`, `hyper-util`, `reqwest`, `tungstenite`, `tower` and `axum` anywhere in the workspace lockfile. The live fetch paths use Smolith's reactor and dialer interfaces through `socks-egress` and its Hyper and H2 forks through `http1` and `h2-client`. The WebSocket client uses the same SOCKS egress with Smolith's h12tiny-web handshake and fastwebsockets fork. HTTPS and WSS use the owned Rustls configuration and trust policy in `tls-client`. The `http2` and `tls-handshake` boxes qualify wire profiles against the live engines. Cookies, HTTP cache, Fetch and network policy stay in Manganese.

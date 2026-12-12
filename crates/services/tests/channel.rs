@@ -66,6 +66,20 @@ fn child_descriptor_setup_preserves_exec_errors() {
 }
 
 #[test]
+fn worker_image_is_explicit_and_loader_overrides_do_not_reach_it() {
+    let name = std::path::Path::new(env!("CARGO_BIN_EXE_channel-worker")).file_name().unwrap();
+    let mut relative = Command::new(name);
+    relative.arg("exchange").env("PATH", std::path::Path::new(env!("CARGO_BIN_EXE_channel-worker")).parent().unwrap());
+    assert_eq!(NetworkProcess::spawn(relative).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+    let mut command = worker("environment");
+    command.env("LD_LIBRARY_PATH", "/inherited/library/path").env("LD_PRELOAD", "/inherited/preload.so");
+    let mut process = NetworkProcess::spawn(command).unwrap();
+    assert_eq!(process.channel().receive().unwrap().unwrap(), b"system loader configuration");
+    assert!(process.finish().unwrap().success());
+}
+
+#[test]
 fn rejects_malformed_and_truncated_frames() {
     for mode in ["oversize", "truncated"] {
         let mut process = NetworkProcess::spawn(worker(mode)).unwrap();

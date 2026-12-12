@@ -4,6 +4,7 @@ use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -184,6 +185,8 @@ impl Cancellation {
 }
 
 /// A network-role child and its parent endpoint.
+///
+/// Launch requires an absolute image path and clears dynamic-loader path and preload overrides.
 /// Launch restores the default dispositions for Chromium's content startup
 /// signals in the fork child before executing the requested image.
 #[derive(Debug)]
@@ -195,6 +198,9 @@ pub struct NetworkProcess {
 impl NetworkProcess {
     /// Start a role with its private socket installed as standard input.
     /// Only standard input, output and error survive exec.
+    ///
+    /// # Errors
+    /// Rejects a relative image path and reports descriptor or process-launch errors.
     pub fn spawn(command: Command) -> io::Result<Self> {
         let (parent, child_socket) = UnixStream::pair()?;
         Self::spawn_on_channel(command, parent, child_socket)
@@ -233,6 +239,10 @@ impl NetworkProcess {
     }
 
     fn spawn_on_channel(mut command: Command, parent: UnixStream, child_socket: UnixStream) -> io::Result<Self> {
+        if !Path::new(command.get_program()).is_absolute() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a role requires an absolute executable path"));
+        }
+        command.env_remove("LD_LIBRARY_PATH").env_remove("LD_PRELOAD");
         let control = parent.try_clone()?;
         command.stdin(Stdio::from(OwnedFd::from(child_socket)));
         // SAFETY: the fork child uses stack storage and async-signal-safe

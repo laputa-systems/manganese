@@ -31,10 +31,18 @@ pub fn identity() -> Identity {
 
 /// The protocol description may be overridden by the file named by `MANGANESE_PROTOCOL_JSON`.
 pub fn config() -> Config {
-    let protocol = std::env::var_os(PROTOCOL_ENV).map_or_else(
-        || ProtocolSource::Bytes(include_bytes!("../protocol.json").to_vec()),
-        |path| ProtocolSource::File(path.into()),
-    );
+    match std::env::var_os(PROTOCOL_ENV) {
+        Some(path) => config_with_protocol(ProtocolSource::File(path.into())),
+        None => embedded_config(),
+    }
+}
+
+/// Launch with the protocol schema embedded in the browser image.
+pub fn embedded_config() -> Config {
+    config_with_protocol(ProtocolSource::Bytes(include_bytes!("../protocol.json").to_vec()))
+}
+
+fn config_with_protocol(protocol: ProtocolSource) -> Config {
     Config {
         identity: identity(),
         frontend_host: "chrome-devtools-frontend.8pp2p8t.qjz9zk".into(),
