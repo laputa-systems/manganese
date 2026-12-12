@@ -1,0 +1,18 @@
+version 2
+box glyph-masks
+revision 664ef9e11eb2f950b704d250e069cebde9f444d6
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:53f5add31b3fc974af765a14a3917961f1427712da4e3412c13073f6d6a964eb
+corpus sha256:43f94762407e0ca85eb65b53560b70f65317fd3da10be6e005f0d3c5f3bde985 seen 493 holdout 506
+oracle .work/tmp/glyph-masks/oracle sha256:33393229a39c42213af089508430b797cfab22cf23939a55f40410a3912a5396
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/glyph-masks sha256:cded5483bd218500dc3ffd0af20694beac47d3d0fb421271b4a85ddd8c9343ec
+dependencies cargo-lock sha256:3ff53743d7e22b139cfd5cfe1f9db628069d0a3510a5679decfcf5de931e76be tree sha256:e73ba6c2092313ca8f5b7bc3e8329d150c5befb7c8a27654d8a2bb6f377ceab6
+run seen exit 0 items 493 493
+run holdout exit 0 items 506 506
+run fuzz exit 0 seed 1797106430888303302 requested 20000 completed 20000
+run anchor make glyph-masks-anchor exit 0
+level source-harness met
+level frozen-browser met: make glyph-masks-anchor
+level integration pending: make closure has not run
