@@ -1,0 +1,18 @@
+version 2
+box yuv
+revision ee0cf72140cbbe05daa6d9486f56a77bf122f882
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:921da9a5ef87369d8660dd772a34f694e20aaf0102fda47c9d6044d324308a0a
+corpus sha256:1dc60a7743a6d9b31bea094099310deacacf56d161c0920418cde2eae7865fea seen 422 holdout 422
+oracle .work/tmp/yuv/oracle sha256:9d573615058be189f7a4d1cc404c793ea71f9ff64fad83aa2ca8a5462e2a6d78
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/yuv sha256:0fc5a82d78186fe52a51a9e7bf5fbc09aab685200fad45e3d986348510c02cec
+dependencies cargo-lock sha256:b61aedccba75c9898cfcb77f6945d4f0035fb2cb3a8cd605b9c3f2f1f46a2dab tree sha256:ac1fea1cd2f96c05800403efdd2ef5ca9d353a57c97fededb478858b405e8879
+run seen exit 0 items 422 422
+run holdout exit 0 items 422 422
+run fuzz exit 0 seed 89247 requested 20000 completed 20000
+run anchor make yuv-anchor exit 0
+level source-harness met
+level frozen-browser met: make yuv-anchor
+level integration pending: make closure has not run
