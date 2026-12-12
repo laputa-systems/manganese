@@ -694,9 +694,23 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
             CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay, Arc::clone(&counter), fixture_tls, storage),
             CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, profile_witness_role(relay)),
         }.unwrap();
+        let challenge = matches!((transport, fixture), (CacheProbeTransport::Process, DiskCacheProbe::Plain));
+        let directory = root.join("disk/Default/Cache/Cache_Data");
+        let pinned = root.join("pinned-cache");
+        if challenge {
+            std::fs::rename(&directory, &pinned).unwrap();
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join("0000000000000000_0"), b"outside grant").unwrap();
+        }
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
         assert_eq!(responses.next().expect("the probe confirms browser shutdown").unwrap(), "closed");
         service.wait_for_shutdown().unwrap();
+        if challenge {
+            assert_eq!(std::fs::read(directory.join("0000000000000000_0")).unwrap(), b"outside grant");
+            assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+            std::fs::remove_dir_all(&directory).unwrap();
+            std::fs::rename(&pinned, &directory).unwrap();
+        }
         assert_eq!(counter.active(), 0);
     }
     assert!(peer.0.wait().unwrap().success(), "the origin and CDP cache results must match across restarts");

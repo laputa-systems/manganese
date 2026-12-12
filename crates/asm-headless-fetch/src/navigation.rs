@@ -724,6 +724,7 @@ impl NavigationService {
                     (HttpAllowance::default(), None)
                 }
             };
+            let mut transport = transport;
             let (cookies, cookie_store, history, disk, filters, transport_security, hsts_writer) = match profile {
                 Some(NavigationProfile { directory, disk_cache_root, adblock_seed, hsts_preloads }) => {
                     let default = directory.join("Default");
@@ -765,8 +766,16 @@ impl NavigationService {
                     match opened {
                         Ok((guids, history)) => {
                             publisher.restore_downloads(guids);
-                            let cache_data = disk_cache_root.as_ref().unwrap_or(&directory).join("Default/Cache/Cache_Data");
-                            (jar, cookie_store, Some(Arc::new(Mutex::new(history))), Some(http_cache::simple::SimpleCache::new(cache_data)), filters,
+                            let root = disk_cache_root.as_ref().unwrap_or(&directory);
+                            let disk = match &mut transport {
+                                TransportConfig::Local { .. } => crate::network_role::storage::cache::Disk::Local(
+                                    http_cache::simple::SimpleCache::new(root.join(crate::document_cache::PROFILE_CACHE))),
+                                TransportConfig::Process(role) => match role.disk_cache(root) {
+                                    Ok(disk) => disk,
+                                    Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+                                },
+                            };
+                            (jar, cookie_store, Some(Arc::new(Mutex::new(history))), Some(disk), filters,
                                 transport_security, Some(writer))
                         }
                         Err(error) => {
@@ -787,7 +796,6 @@ impl NavigationService {
                 (checkpoints, executor.spawn(async move { owner.run(pending).await }))
             }).unzip();
             let storage_worker = executor.spawn(crate::local_storage::serve(storage_requests, storage_stopped, storage_profile));
-            let mut transport = transport;
             let downloads = match &mut transport {
                 TransportConfig::Local { .. } => crate::download::files::Destination::Local(downloads),
                 TransportConfig::Process(role) => match role.downloads(&downloads) {

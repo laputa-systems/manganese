@@ -74,6 +74,24 @@ pub(crate) enum Anchor<'a> {
 }
 
 impl Broker {
+    pub(crate) fn grant_cache(&self, root: &Path) -> io::Result<PathBuf> {
+        std::fs::create_dir_all(root)?;
+        let mut path = root.canonicalize()?;
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut parent = fs::openat2(fs::CWD, &path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+        for name in Path::new(crate::document_cache::PROFILE_CACHE) {
+            match fs::mkdirat(&parent, name, Mode::RWXU) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(error) => return Err(error.into()),
+            }
+            parent = fs::openat2(&parent, name, flags, Mode::empty(), CONFINED)?;
+            path.push(name);
+        }
+        let grant = Grant { path: path.clone(), parent, file: false };
+        self.policy.cache.set(grant).map_err(|_| io::ErrorKind::AlreadyExists)?;
+        Ok(path)
+    }
+
     pub(crate) fn grant_downloads(&self, path: &Path) -> io::Result<()> {
         self.policy.downloads.set(Grant::pin(path, false)?).map_err(|_| io::ErrorKind::AlreadyExists.into())
     }
@@ -204,6 +222,7 @@ struct Policy {
     system: Vec<PathBuf>,
     grants: Vec<Grant>,
     downloads: OnceLock<Grant>,
+    cache: OnceLock<Grant>,
     log: OnceLock<Grant>,
     anchor: Option<File>,
 }
@@ -228,11 +247,11 @@ impl Policy {
             }
         }
         let grants = parents.iter().map(|path| Grant::pin(path, false)).collect::<io::Result<_>>()?;
-        Ok(Self { system, grants, anchor, downloads: OnceLock::new(), log: OnceLock::new() })
+        Ok(Self { system, grants, anchor, downloads: OnceLock::new(), cache: OnceLock::new(), log: OnceLock::new() })
     }
 
     fn grants(&self) -> impl Iterator<Item = &Grant> {
-        self.grants.iter().chain(self.downloads.get()).chain(self.log.get())
+        self.cache.get().into_iter().chain(&self.grants).chain(self.downloads.get()).chain(self.log.get())
     }
 
     fn context<'a>(&self, path: &'a Path) -> Option<(&OwnedFd, &'a Path)> {
@@ -482,12 +501,16 @@ mod tests {
         let policy = Policy::new(Some(File::open("/etc/hosts")?), &[])?;
         let (broker, client) = Broker::start(policy)?;
         broker.grant_downloads(&root)?;
+        let cache = broker.grant_cache(&scratch.0)?;
+        fs::write(scratch.0.join("the-real-index"), b"keep")?;
+        std::os::unix::fs::symlink(&scratch.0, cache.join("index-dir"))?;
         broker.grant_log(&scratch.0.join("events.json"))?;
         let child = Command::new(std::env::current_exe()?)
             .args(["--exact", "network_sandbox::broker::tests::broker_probe", "--ignored"])
             .env("NETWORK_CONTEXT_DIR", &root).stdin(Stdio::from(client)).output()?;
         assert!(child.status.success(), "{} {}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
         assert_eq!(fs::read(root.join("renamed"))?, b"worker");
+        assert_eq!(fs::read(scratch.0.join("the-real-index"))?, b"keep");
         assert_eq!(fs::read(scratch.0.join("events.json"))?, b"event");
         Ok(())
     }
@@ -527,6 +550,8 @@ mod tests {
         }
         assert!(fs::metadata(&root)?.is_dir());
         let parent = root.parent().unwrap();
+        let cache = http_cache::simple::SimpleCache::brokered(parent.join(crate::document_cache::PROFILE_CACHE))?;
+        assert!(cache.clear().is_err());
         let log = parent.join("events.json");
         let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&log)?;
         output.write_all(b"event")?;

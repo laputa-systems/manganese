@@ -500,7 +500,7 @@ Add `--lock-timeout` to hold the first response before its headers until the sec
 page bypasses the lock. Both browsers wait about 20 seconds before starting the
 second origin request. A third page reads the first response from cache.
 
-The document service opens Chromium Simple Cache stream files for complete plain HTTP
+The document service uses Chromium Simple Cache stream files for complete plain HTTP
 200 GETs. It uses the top-level site's cache partition
 and places the files under `Default/Cache/Cache_Data` in the profile or disk-cache override.
 The restart witness reads a Hydrogen entry in Manganese, clears it through CDP, and
@@ -526,6 +526,21 @@ entry seeded with the tagged legacy MD5 layout. Replacement entries use SHA-256.
 [Chromium Vary metadata](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/http/http_vary_data.cc)
 
 #### HTTP disk cache profile handoff
+
+With process transport, the browser broker creates and pins only the cache
+directory under the selected root. It resolves each component of
+`Default/Cache/Cache_Data` without following symlinks or crossing mounts.
+The network worker owns Simple Cache. The browser sends keys, metadata and
+body bytes or sparse ranges over the same bounded storage channel as downloads.
+The worker reads, replaces, evicts and clears entries and invalidates
+`index-dir/the-real-index` by absolute path through the broker. The browser
+retains partition selection, validation policy and in-flight coordination.
+Local transport keeps the in-process cache and directory-relative index removal.
+
+The process restart test renames the pinned directory after startup and puts
+a decoy entry at the old path. Reads, clearing and publication must still
+reach the original directory and leave the decoy untouched. The sandbox
+probe also checks that an index directory symlink cannot redirect removal.
 
 The committed-document resource API shares the profile disk cache with navigation.
 Buffered GETs use the committed document's schemeful partition. Cached responses
@@ -561,13 +576,12 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   --test browser_session disk_cache_hands_off_documents_and_resources_with_recovery -- --ignored --exact
 ```
 
-Run the other restart cases with the extracted `hydrogen-r2-amd64` `chrome`
-executable:
+Run all nine disk cache cases with the extracted `hydrogen-r2-amd64` executable.
 
 ```sh
-MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
-  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
-  --test browser_session disk_cache_reopens -- --include-ignored
+MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome TMPDIR="$HOME/.s" \
+  cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session disk_cache_ -- --include-ignored --test-threads=1
 ```
 
 The plain HTTP restart witness launches Hydrogen with `--no-sandbox` on the native host.

@@ -1,3 +1,5 @@
+pub(crate) mod cache;
+
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -22,6 +24,7 @@ pub(crate) struct Client(Arc<Mutex<Option<UnixStream>>>);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
+    Cache(cache::Operation),
     Download(Operation),
     NetLog(Vec<u8>, BTreeMap<String, String>),
     VerifierEvent,
@@ -60,12 +63,23 @@ impl Client {
 }
 
 impl NetworkRole {
-    pub(crate) fn downloads(&mut self, path: &Path) -> io::Result<Destination> {
+    fn storage_broker(&mut self) -> io::Result<&super::Broker> {
         if self.socket.file_broker.is_none() {
-            if self.sequence != 0 { return Err(protocol("download broker requires a fresh worker")); }
+            if self.sequence != 0 { return Err(protocol("storage broker requires a fresh worker")); }
             self.socket.file_broker = Some(super::Broker::attach(self.socket.stream.get_ref())?);
         }
-        let broker = self.socket.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))?;
+        self.socket.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))
+    }
+
+    pub(crate) fn disk_cache(&mut self, root: &Path) -> io::Result<cache::Disk> {
+        let broker = self.storage_broker()?;
+        let directory = broker.grant_cache(root)?;
+        broker.storage.call(Request::Cache(cache::Operation::Configure(directory.into_os_string().into_vec())), &[])?;
+        Ok(cache::Disk::Worker(broker.storage.clone()))
+    }
+
+    pub(crate) fn downloads(&mut self, path: &Path) -> io::Result<Destination> {
+        let broker = self.storage_broker()?;
         match path.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {
                 let path = path.canonicalize()?;
@@ -105,8 +119,10 @@ impl NetworkRole {
 
 fn path(bytes: Vec<u8>) -> PathBuf { std::ffi::OsString::from_vec(bytes).into() }
 
-fn execute(request: Request, output: &LogOutput, downloads: &mut Downloads, data: &[u8]) -> io::Result<Vec<u8>> {
+fn execute(request: Request, output: &LogOutput, downloads: &mut Downloads,
+    disk: &mut Option<http_cache::simple::SimpleCache>, data: &[u8]) -> io::Result<Vec<u8>> {
     match request {
+        Request::Cache(op) => cache::execute(disk, op, data),
         Request::Download(op) => downloads.execute(op, data),
         Request::VerifierEvent => {
             let mut log = output.lock().map_err(|_| protocol("NetLog stopped"))?;
@@ -132,6 +148,7 @@ pub(super) async fn serve(socket: Option<UnixStream>, output: LogOutput) -> io::
     let Some(socket) = socket else { return std::future::pending().await };
     socket.set_nonblocking(true)?;
     let mut downloads = Downloads::default();
+    let mut disk = None;
     let mut stream = Async::new_nonblocking(socket)?;
     loop {
         let mut header = [0; 4];
@@ -146,7 +163,7 @@ pub(super) async fn serve(socket: Option<UnixStream>, output: LogOutput) -> io::
         stream.read_exact(&mut bytes).await?;
         stream.read_exact(&mut data).await?;
         let request = serde_json_lenient::from_slice(&bytes)?;
-        match execute(request, &output, &mut downloads, &data) {
+        match execute(request, &output, &mut downloads, &mut disk, &data) {
             Ok(reply) if reply.len() <= LIMIT => {
                 stream.write_all(&(reply.len() as i32).to_le_bytes()).await?;
                 stream.write_all(&reply).await?;

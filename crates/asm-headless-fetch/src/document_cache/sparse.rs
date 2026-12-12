@@ -6,7 +6,8 @@ use http1::request::{CacheLoad, RequestInfo};
 use http1::request_url::Scheme;
 use http_cache::cache::{ByteRange, Cached, ContentRange};
 use http_cache::chromium_metadata::{self, HttpsMetadata, HttpsProtocol};
-use http_cache::simple::{SimpleCache, SparseRange};
+use http_cache::simple::SparseRange;
+use super::Disk;
 
 use super::{DocumentCache, Lookup, Pending, PendingWrite, MAX_ENTRY_BYTES, https_connection, now};
 use crate::{Cdp, FetchError, NetworkResponse};
@@ -20,7 +21,7 @@ struct Entity {
 }
 
 impl Entity {
-    fn load(disk: &SimpleCache, key: &str, scheme: Scheme) -> Option<Self> {
+    fn load(disk: &Disk, key: &str, scheme: Scheme) -> Option<Self> {
         let streams = disk.read_sparse(key).ok()??;
         let (policy, security) = match scheme {
             Scheme::Http => (chromium_metadata::decode_sparse(&streams.metadata)?, None),

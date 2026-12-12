@@ -10,12 +10,13 @@ use http1::request_url::{RequestUrl, Scheme};
 use http1::response_headers::HttpVersion;
 use http_cache::cache::Cached;
 use http_cache::chromium_metadata::{self, HttpsConnection, HttpsProtocol};
-use http_cache::simple::SimpleCache;
+use crate::network_role::storage::cache::Disk;
 
 use crate::content_decoding;
 use crate::{Cdp, FetchError, NetworkResponse};
 
 mod sparse;
+pub(crate) const PROFILE_CACHE: &str = "Default/Cache/Cache_Data";
 mod truncated;
 pub(crate) mod resource;
 
@@ -99,7 +100,7 @@ impl CachedHead {
 }
 
 impl Document {
-    async fn from_disk(disk: &SimpleCache, key: &str, scheme: Scheme) -> Option<Self> {
+    async fn from_disk(disk: &Disk, key: &str, scheme: Scheme) -> Option<Self> {
         let streams = disk.read(key).ok()??;
         let (policy, security) = match scheme {
             Scheme::Http => (chromium_metadata::decode(&streams.metadata)?, None),
@@ -195,13 +196,13 @@ fn evict(entries: &mut Slots) {
 
 pub(crate) struct DocumentCache {
     entries: RefCell<Slots>,
-    disk: Option<SimpleCache>,
+    disk: Option<Disk>,
     disk_generation: Cell<u64>,
     clear_generation: Cell<u64>,
 }
 
 impl DocumentCache {
-    pub(crate) fn new(disk: Option<SimpleCache>) -> Self {
+    pub(crate) fn new(disk: Option<Disk>) -> Self {
         Self { entries: RefCell::new(VecDeque::new()), disk, disk_generation: Cell::new(0), clear_generation: Cell::new(0) }
     }
 
@@ -209,7 +210,7 @@ impl DocumentCache {
         for entry in self.entries.borrow_mut().drain(..) { entry.borrow().headers_ready.close(); }
         self.clear_generation.set(self.clear_generation.get().wrapping_add(1));
         self.disk_changed();
-        self.disk.as_ref().map_or(Ok(()), SimpleCache::clear)
+        self.disk.as_ref().map_or(Ok(()), Disk::clear)
     }
 
     pub(crate) fn has_disk(&self) -> bool { self.disk.is_some() }
