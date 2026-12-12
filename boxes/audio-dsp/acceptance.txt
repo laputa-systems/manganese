@@ -1,0 +1,18 @@
+version 2
+box audio-dsp
+revision 31011b99f60801eb2239f00d9b8a44fcbe53f370
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:3787b58c5e2c013f79c697dd4c63589c1d3711949ef01ad3349606981d6ed4da
+corpus sha256:88d09e088c3a7653a67db2f4a88a93265e77808f3a061e356c2aa3a0db158cbb seen 354 holdout 354
+oracle .work/tmp/audio-dsp/oracle sha256:03fceaf767e13f21dd7eb13f48c7f655985779826ed4be29248741cbf84370d2
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/audio-dsp sha256:a9addc8fcc4492aaad3ab178716b3c683be9124f67fcdb325ca98e499381462c
+dependencies cargo-lock sha256:1a85e43ce0e7261d7db25a6128593db4dc2d3e0e65a1c31e7d662e615caebe22 tree sha256:f0f12c9656bb31f9be2c053ff7620b0ce3bd4de18591183964f696a678e79fb0
+run seen exit 0 items 354 354
+run holdout exit 0 items 354 354
+run fuzz exit 0 seed 12122026 requested 20000 completed 20000
+run anchor make audio-dsp-anchor exit 0
+level source-harness met
+level frozen-browser met: make audio-dsp-anchor
+level integration pending: make closure has not run

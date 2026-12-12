@@ -656,3 +656,14 @@ font-sanitize-record:
 
 font-sanitize-anchor:
 	python3 -B oracle/harness/font-sanitize/anchor.py
+
+.PHONY: audio-dsp-harness audio-dsp-record audio-dsp-anchor
+audio-dsp-harness:
+	mkdir -p .work/tmp/audio-dsp
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" -e "AUDIO_DSP_UID=$$uid" -e "AUDIO_DSP_GID=$$gid" "$$tag" python3 -B /lane/oracle/harness/audio-dsp/build.py
+
+audio-dsp-record:
+	python3 -B oracle/harness/audio-dsp/record.py
+
+audio-dsp-anchor:
+	python3 -B oracle/harness/audio-dsp/anchor.py
