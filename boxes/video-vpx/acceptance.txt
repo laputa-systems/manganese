@@ -1,0 +1,18 @@
+version 2
+box video-vpx
+revision 311aa0c428a1ab42e15166c022a8af77ba2cf2ee
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:d8b9907900d7bd7d68cf9af29945742ff9f9894df6ffdf454cfaacafab3ec89d
+corpus sha256:d9c4093faa40351d3314e73f6a123e759d065373cb59a7fbd3fb4e6c6f3e495e seen 48 holdout 48
+oracle .work/tmp/video/oracle-vpx sha256:6eb99686ff95d9c09177294e9cb40531d568a8e7694fb870c065cab7b584de4b
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/video-vpx sha256:e1fb3538d60b25636814c4e80999ce3c1230d1090719814f038609f78364f636
+dependencies cargo-lock sha256:ae987a4c777b29fd612d83f19595d18f875d6b75858a14ed2c261ac1d77f7a97 tree sha256:fcce20cef61a4e4a4279a254f4bc553c76fc83659cce9295f0d7592b3574d293
+run seen exit 0 items 48 48
+run holdout exit 0 items 48 48
+run fuzz exit 0 seed 12122026 requested 20000 completed 20000
+run anchor make video-vpx-anchor exit 0
+level source-harness met
+level frozen-browser met: make video-vpx-anchor
+level integration pending: make closure has not run
