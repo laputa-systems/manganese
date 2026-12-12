@@ -1,0 +1,18 @@
+version 2
+box mojo
+revision e797649b8a17a6aa494942c92a3ca1f5ce946a40
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:bf050489000d63b0f50a6604a67a2a21723c5773733f1c5f1cdc86012589adab
+corpus sha256:89483150300314226740191cfde1b68bab7c82e172a06b12dda59f444e618ae3 seen 60 holdout 49
+oracle .work/tmp/mojo/oracle sha256:6fd3779ca2cfa123716bd85d46bd3c31b4e642a3fb069bf6f3f0c4062d921338
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/mojo sha256:a44486920b5b5304a2138d0fe03debb49f4c7b5b38133c07f5f9e54de095107b
+dependencies cargo-lock sha256:d2d43c9c5d6ae4407fe77e748502c7a6aac37225734159ffac87b373a661acc9 tree sha256:b5c3ba6e429525b472e987c639f1a973e5bc551215c7e200ce3fcbfe437d6cae
+run seen exit 0 items 60 60
+run holdout exit 0 items 49 49
+run fuzz exit 0 seed 1797109370072829630 requested 20000 completed 20000
+run anchor make mojo-anchor exit 0
+level source-harness met
+level frozen-browser met: make mojo-anchor
+level integration pending: make closure has not run
