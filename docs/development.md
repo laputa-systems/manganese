@@ -30,6 +30,20 @@ make check lint
 
 GitHub Actions runs `make lint` and `make test-ci` on pull requests and pushes to `main`. `make test-ci` runs the Rust tests of `cert-verify` and `tls-client`, the consumers of the owned webpki and rustls forks, so a fork refresh has a downstream canary. The full `make check` needs the Alpine campaign host and stays local.
 
+### Network transport dependencies
+
+`make check` rejects the upstream package names `hyper`, `h2`, `hyper-util`, `reqwest`, `tungstenite`, `tower` and `axum` anywhere in the workspace lockfile. The live fetch paths use Smolith's reactor and dialer interfaces through `socks-egress` and its Hyper and H2 forks through `http1` and `h2-client`. The WebSocket client uses the same SOCKS egress with Smolith's h12tiny-web handshake and fastwebsockets fork. HTTPS and WSS use the owned Rustls configuration and trust policy in `tls-client`. The `http2` and `tls-handshake` boxes qualify wire profiles against the live engines. Cookies, HTTP cache, Fetch and network policy stay in Manganese.
+
+The browser resource pool is scoped to its network-service instance and keys HTTPS state by SOCKS relay, destination host and port, schemeful top-frame site, Fetch credentials mode and effective cookie privacy setting. HTTP/2 connections and TLS session tickets can be reused within a key. Streamed uploads use the same key for TLS tickets and own their connection for the lifetime of the upload. Top-level document sessions use their own destination-scoped partition. Plain HTTP and HTTP/1.1 connections are opened per request. Requests without a resource partition have private TLS session state. Each live transport dials the relay, including for loopback origins and when CONNECT is refused.
+
+Run the frozen-browser socket-group witness with `MANGANESE_FROZEN_BROWSER` set to the extracted Hydrogen executable and a short `TMPDIR` path pointing to lane scratch space:
+
+```sh
+python3 -B oracle/harness/devtools-endpoint/network_pool_frozen.py
+```
+
+The witness checks a repeated request on one socket and separate socket groups when the top-frame site or privacy mode changes. The `asm-headless-fetch` tests check live HTTP/2 reuse and TLS ticket isolation, including a changed credentials mode or origin, independent relays and an explicitly refused CONNECT. The appliance transport uses SOCKS for every origin, so the loopback control checks for an attempted direct dial.
+
 ## Artifacts
 
 `scripts/artifact fetch NAME` downloads a frozen artifact listed in `oracle/frozen/artifacts.lock` by digest into `$MANGANESE_STORE` (default `~/.local/share/manganese/store`) and verifies it, then prints its store path. `make artifact-selftest` exercises fetch against a `file://` blob base: a good blob is stored, a corrupted or truncated blob and a name missing from the lock are rejected, and a corrupted store entry is replaced. Publishing (`scripts/artifact publish REPOSITORY:TAG FILE...`) needs `oras`, the `stuff` CLI and its credentials, and access to the registry's private endpoint; a host without them keeps new artifacts in the local store.
