@@ -66,7 +66,7 @@ fn hydrogen_restores_a_rust_mutation() {
     original.sort();
     let original = std::fs::read(original.last().unwrap()).unwrap();
     let mut retained: Vec<_> = tabs.iter().filter(|item| item.url != "about:blank").cloned().collect();
-    retained.push(profile_sessions::RestoredTab { url: "about:blank".into(), namespace: "aaaaaaaa_aaaa_4aaa_8aaa_aaaaaaaaaaaa".into() });
+    retained.push(profile_sessions::RestoredTab { window_id: 1, url: "about:blank".into(), namespace: "aaaaaaaa_aaaa_4aaa_8aaa_aaaaaaaaaaaa".into() });
     profile_sessions::write(&profile, &retained).expect("write a clean Rust session");
     assert_eq!(profile_sessions::read(&profile).unwrap(), retained);
     let mut written: Vec<_> = std::fs::read_dir(&sessions).unwrap().map(|entry| entry.unwrap().path())
@@ -113,26 +113,14 @@ fn hydrogen_restores_a_rust_mutation() {
 }
 
 #[test]
-#[ignore = "requires window profiles captured from the pinned Hydrogen browser"]
-fn refuses_to_flatten_hydrogen_windows() {
+#[ignore = "requires a multi-window profile captured from the pinned Hydrogen browser"]
+fn reads_hydrogen_window_membership_without_flattening() {
     let root = PathBuf::from(std::env::var_os("MANGANESE_SESSION_CAPTURE_ROOT").expect("captured Hydrogen profiles"));
-    for mode in ["windows"] {
-        let profile = root.join(mode);
-        let directory = profile.join("Default/Sessions");
-        let mut before: Vec<_> = std::fs::read_dir(&directory).unwrap().map(|entry| {
-            let entry = entry.unwrap();
-            (entry.file_name(), std::fs::read(entry.path()).unwrap())
-        }).collect();
-        before.sort_by(|left, right| left.0.cmp(&right.0));
-        let error = profile_sessions::read(&profile).expect_err("complex Hydrogen sessions are not flattened");
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{mode}: {error}");
-        let error = profile_sessions::write(&profile, &[]).expect_err("a new session must not replace an unsupported session");
-        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported, "{mode}: {error}");
-        let mut after: Vec<_> = std::fs::read_dir(directory).unwrap().map(|entry| {
-            let entry = entry.unwrap();
-            (entry.file_name(), std::fs::read(entry.path()).unwrap())
-        }).collect();
-        after.sort_by(|left, right| left.0.cmp(&right.0));
-        assert_eq!(before, after, "{mode} session files changed");
-    }
+    let profile = root.join("windows");
+    let lease = profile_sessions::SessionLease::open(&profile).expect("the Hydrogen session opens");
+    let windows: std::collections::BTreeSet<_> = lease.tabs().iter().map(|tab| tab.window_id).collect();
+    assert!(windows.len() >= 2, "the captured profile has multiple windows");
+    assert!(lease.tabs().len() >= windows.len());
+    assert!(windows.iter().all(|window| lease.window_bounds().contains_key(window)));
+    assert!(lease.selected_windows().keys().copied().collect::<std::collections::BTreeSet<_>>() == windows);
 }

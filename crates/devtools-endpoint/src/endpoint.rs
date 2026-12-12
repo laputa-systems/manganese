@@ -308,6 +308,8 @@ impl Drop for NavigationReceiver {
 /// A page and its persisted session state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionPage {
+    /// Chromium's persisted session window identifier.
+    pub window_id: i32,
     /// The current page URL.
     pub url: String,
     /// The tab's persisted storage namespace.
@@ -323,6 +325,12 @@ pub struct SessionPages {
     pub pages: Vec<SessionPage>,
     /// The selected page's index, or `None` if no pages remain.
     pub selected_index: Option<usize>,
+    /// Selected tab index within each live window.
+    pub selected_by_window: std::collections::BTreeMap<i32, usize>,
+    /// Window containing the most recently activated target.
+    pub active_window: Option<i32>,
+    /// Persisted geometry and show state for each live window.
+    pub window_bounds: std::collections::BTreeMap<i32, profile_sessions::WindowBounds>,
 }
 
 /// A running DevTools endpoint: an HTTP and WebSocket listener answering from a target registry.
@@ -639,7 +647,7 @@ impl Endpoint {
         else { Err(io::Error::other("could not admit restored page")) }
     }
 
-    /// Returns live pages in creation order and the index of the most recently activated page.
+    /// Returns live pages in creation order with window membership and per-window selection.
     ///
     /// # Errors
     /// Rejects a page whose restore-session navigation sequence exceeded the supported bound.
@@ -648,11 +656,20 @@ impl Endpoint {
         let selected = registry.by_activity().into_iter().find(|target| target.kind == crate::registry::TargetKind::Page).map(|target| target.id.clone());
         let targets: Vec<_> = registry.targets().iter().filter(|target| target.kind == crate::registry::TargetKind::Page).collect();
         let selected_index = selected.and_then(|id| targets.iter().position(|target| target.id == id));
+        let mut selected_by_window = std::collections::BTreeMap::new();
+        for window in targets.iter().map(|target| target.window_id()).collect::<std::collections::BTreeSet<_>>() {
+            let local_selected = registry.by_activity().into_iter().find(|target| target.kind == crate::registry::TargetKind::Page && target.window_id() == window)
+                .and_then(|selected| targets.iter().filter(|target| target.window_id() == window).position(|target| target.id == selected.id))
+                .unwrap_or(0);
+            selected_by_window.insert(window, local_selected);
+        }
         let pages = targets.into_iter().map(|target| {
             let navigations = target.session_navigations().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
-            Ok(SessionPage { url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations: navigations.to_vec() })
+            Ok(SessionPage { window_id: target.window_id(), url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations: navigations.to_vec() })
         }).collect::<io::Result<Vec<_>>>()?;
-        Ok(SessionPages { pages, selected_index })
+        let active_window = (!selected_by_window.is_empty()).then_some(registry.active_window());
+        let window_bounds = selected_by_window.keys().filter_map(|window| registry.window_bounds(*window).map(|bounds| (*window, bounds))).collect();
+        Ok(SessionPages { pages, selected_index, selected_by_window, active_window, window_bounds })
     }
 
     /// Connects the browser's local storage owner to bounded debugger requests.

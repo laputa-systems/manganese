@@ -2179,10 +2179,11 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
 With `--restore-last-session`, the document service reads the latest
 `Default/Sessions/Session_*` log and the corresponding tab namespaces in
 the profile's Session Storage database. On clean shutdown it preserves the
-existing commands and appends supported changes. An ordinary launch preserves
-the prior session log. Use the profile with one browser at a time. Manganese
-restore clients coordinate with an advisory lock and detect changes to the
-saved log. Hydrogen uses its own profile ownership mechanism.
+existing commands and the first-write marker, then appends supported changes.
+An ordinary launch preserves the prior session log. Use the profile with one
+browser at a time. Manganese restore clients coordinate with an advisory lock
+and detect changes to the saved log. Hydrogen uses its own profile ownership
+mechanism.
 
 To reproduce the live handoff, point `MANGANESE_FROZEN_BROWSER` at the verified
 Hydrogen executable and run the following test. Set `MANGANESE_SESSION_SCRATCH`
@@ -2229,7 +2230,23 @@ SOCKS requests to the server. Once the restored document commits, enable
 `Network` on its target, navigate to `/third`, wait for `Network.loadingFinished`
 and close the browser. Run the same script with `verify` in place of `capture`.
 The launcher requested `/first` and `/third`, in order, and Hydrogen reopened
-the latter with the former as its previous history entry. Multiple windows remain open.
+the latter with the former as its previous history entry.
+
+The headless multi-window handoff starts with Hydrogen writing two windows
+with two tabs each. Manganese restores the window IDs, tab order, storage
+namespaces, selection and geometry, then closes one tab, navigates another
+and adds a tab. Hydrogen reopens the resulting two windows with the expected
+membership, bounds and visible tabs. The witness runs the process-backed
+Manganese service and checks that a new window after restore uses position 30.
+Set `MANGANESE_FROZEN_BROWSER` to the verified executable and run in a
+loopback-only network namespace on the supported host:
+
+```sh
+unshare -Urn sh -c 'ip link set lo up && exec "$@"' sh \
+  cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session hydrogen_and_manganese_restore_each_others_session_windows \
+  -- --ignored --exact --nocapture
+```
 
 The capacity witness drives 140 ordinary document navigations after restoring a
 Hydrogen profile, then checks every retained entry and the selected index in
