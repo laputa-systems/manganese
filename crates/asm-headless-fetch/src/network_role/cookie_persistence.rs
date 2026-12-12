@@ -128,8 +128,7 @@ struct CleanupState {
     joining: Option<smol::Task<std::thread::Result<()>>>,
 }
 
-/// The enclosing browser lifecycle owns and drains this supervisor. Stores hold clones, and
-/// the last handle joins any worker still pending.
+/// The enclosing browser lifecycle owns and drains this supervisor.
 #[derive(Clone, Default)]
 pub(crate) struct BrowserStoreCleanup(std::rc::Rc<std::cell::RefCell<CleanupState>>);
 impl BrowserStoreCleanup {
