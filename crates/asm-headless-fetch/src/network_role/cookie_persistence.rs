@@ -198,6 +198,8 @@ pub(crate) struct BrowserStore {
     close_result: Option<io::Result<()>>,
     joining: Option<smol::Task<std::thread::Result<()>>>,
     cleanup: BrowserStoreCleanup,
+    #[cfg(test)]
+    apply_queued: Option<smol::channel::Sender<()>>,
 }
 /// A startup handle whose readiness wait can be cancelled and retried.
 pub(crate) struct StartingBrowserStore {
@@ -212,7 +214,8 @@ impl StartingBrowserStore {
         let commands = self.commands.take().ok_or_else(|| protocol("cookie profile already started"))?;
         let thread = self.thread.take().ok_or_else(|| protocol("cookie profile already started"))?;
         let cleanup = self.cleanup.take().ok_or_else(|| protocol("cookie profile already started"))?;
-        Ok(BrowserStore { commands, thread: Some(thread), close_reply: None, close_result: None, joining: None, cleanup })
+        Ok(BrowserStore { commands, thread: Some(thread), close_reply: None, close_result: None, joining: None, cleanup,
+            #[cfg(test)] apply_queued: None })
     }
 }
 impl Drop for StartingBrowserStore {
@@ -268,6 +271,12 @@ impl BrowserStore {
     }
     #[cfg(test)]
     pub(crate) fn pause_handle(&self) -> StorePause { StorePause(self.commands.clone()) }
+    #[cfg(test)]
+    pub(crate) fn observe_queued_apply(&mut self) -> smol::channel::Receiver<()> {
+        let (send, queued) = smol::channel::bounded(1);
+        self.apply_queued = Some(send);
+        queued
+    }
     pub(crate) async fn close(&mut self) -> io::Result<()> {
         if self.close_reply.is_none() && self.joining.is_none() {
             let (reply, result) = smol::channel::bounded(1);
@@ -314,6 +323,8 @@ impl BrowserStore {
         }
         let (reply, result) = smol::channel::bounded(1);
         self.commands.send(StoreCommand::Apply(owned, reply)).await.map_err(|_| protocol("cookie profile worker closed"))?;
+        #[cfg(test)]
+        if let Some(observer) = &self.apply_queued { let _ = observer.try_send(()); }
         let committed = result.recv().await.map_err(|_| protocol("cookie profile worker closed"))?.is_ok();
         socket.send(&ClientMessage::CookieOwnerAck { sequence, committed }).await
     }
@@ -585,7 +596,8 @@ mod tests {
                     let _store = StartingBrowserStore { commands: Some(commands), opened, thread: Some(worker), cleanup: Some(cleanup.clone()) };
                     panic!("exercise startup unwind");
                 }
-                let _store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup: cleanup.clone() };
+                let _store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None,
+                    cleanup: cleanup.clone(), apply_queued: None };
                 panic!("exercise store unwind");
             });
             assert!(result.is_err());
@@ -639,7 +651,8 @@ mod tests {
         let (release, blocked) = std::sync::mpsc::sync_channel::<()>(1);
         let worker = std::thread::spawn(move || { let _receiver = incoming; blocked.recv().unwrap(); });
         let cleanup_owner = BrowserStoreCleanup::default();
-        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup: cleanup_owner.clone() };
+        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None,
+            cleanup: cleanup_owner.clone(), apply_queued: None };
         {
             let mut close = std::pin::pin!(store.close());
             let mut context = Context::from_waker(Waker::noop());
@@ -669,7 +682,8 @@ mod tests {
             reply.try_send(Ok(())).unwrap();
         });
         let cleanup_owner = BrowserStoreCleanup::default();
-        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None, cleanup: cleanup_owner.clone() };
+        let mut store = BrowserStore { commands, thread: Some(worker), close_reply: None, close_result: None, joining: None,
+            cleanup: cleanup_owner.clone(), apply_queued: None };
         {
             let mut close = std::pin::pin!(store.close());
             let mut context = Context::from_waker(Waker::noop());

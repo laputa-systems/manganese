@@ -64,9 +64,7 @@ pub(crate) struct Broker {
 
 impl Drop for Broker {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
-        let _ = shutdown(&self.stop, Shutdown::Both);
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        if let Some(worker) = self.stop_worker() { let _ = worker.join(); }
     }
 }
 
@@ -76,6 +74,19 @@ pub(crate) enum Anchor<'a> {
 }
 
 impl Broker {
+    fn stop_worker(&mut self) -> Option<JoinHandle<()>> {
+        let worker = self.worker.take()?;
+        self.stopping.store(true, Ordering::Release);
+        let _ = shutdown(&self.stop, Shutdown::Both);
+        Some(worker)
+    }
+
+    pub(crate) async fn close(mut self) -> io::Result<()> {
+        smol::unblock(move || {
+            self.stop_worker().expect("the browser owns the broker worker").join()
+        }).await.map_err(|_| io::Error::other("network file broker panicked"))
+    }
+
     pub(crate) fn grant_cache(&self, root: &Path) -> io::Result<PathBuf> {
         std::fs::create_dir_all(root)?;
         let mut path = root.canonicalize()?;
@@ -123,7 +134,7 @@ impl Broker {
             while !cancelled.load(Ordering::Acquire) {
                 let mut handles = [None, None];
                 let Ok(size) = receive(&server, &mut request, &mut handles, RecvFlags::CMSG_CLOEXEC) else { break };
-                if size == 0 { break; }
+                if size == 0 || cancelled.load(Ordering::Acquire) { break; }
                 let [Some(reply), watch] = handles else { continue };
                 if rustix::net::sockopt::socket_type(&reply) != Ok(SocketType::SEQPACKET)
                     || rustix::net::sockopt::socket_domain(&reply) != Ok(AddressFamily::UNIX) { continue; }

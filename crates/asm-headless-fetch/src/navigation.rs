@@ -365,7 +365,6 @@ struct ActiveNavigation {
 }
 
 enum Next {
-    Stopped,
     Completed,
     TargetClosed,
     Command(Option<NavigationCommand>),
@@ -556,7 +555,6 @@ pub struct NavigationService {
     resources: Sender<ResourceJob>,
     resumes: Sender<ResumeJob>,
     network_diagnostics: Option<Arc<OnceLock<diagnostics::Collector>>>,
-    stop: Option<Sender<()>>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -699,7 +697,6 @@ impl NavigationService {
         let completed = Arc::new(Mutex::new(HashMap::new()));
         let results = Arc::clone(&completed);
         let publisher = endpoint.event_publisher();
-        let (stop, stopped) = smol::channel::bounded(1);
         let (resources, resource_jobs) = smol::channel::bounded(MAX_ACTIVE_RESOURCES);
         let (resumes, resume_jobs) = smol::channel::bounded(MAX_ACTIVE_NAVIGATIONS);
         let (ready, initialized) = std::sync::mpsc::sync_channel(1);
@@ -820,7 +817,7 @@ impl NavigationService {
                 downloads, cache, filters, cookies: RefCell::new(cookies), cookie_settings,
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default(),
                 #[cfg(test)] cookie_dispatch_gate: RefCell::new(None) });
-            let resource_worker = executor.spawn(serve_resources(resource_jobs, Rc::clone(&network)));
+            let resource_worker = executor.spawn(serve_resources(resource_jobs.clone(), Rc::clone(&network)));
             let cookie_worker = executor.spawn(serve_cookie_queries(cookie_requests, Rc::clone(&network)));
             let writer = hsts_writer.map(|writer| {
                 let network = Rc::clone(&network);
@@ -832,7 +829,9 @@ impl NavigationService {
             });
             let _ = ready.send(Ok(()));
             let stopped = smol::block_on(executor.run(async {
-                consume(receiver, resume_jobs, stopped, Rc::clone(&network), results, &executor).await;
+                consume(receiver, &resume_jobs, Rc::clone(&network), results, &executor).await;
+                crate::close_inbox(&resource_jobs);
+                crate::close_inbox(&resume_jobs);
                 storage_stop.close();
                 resource_worker.cancel().await;
                 cookie_worker.cancel().await;
@@ -859,11 +858,11 @@ impl NavigationService {
             return Err(error);
         }
         if has_restored && let Err(error) = endpoint.navigate_initial_pages() {
-            stop.close();
+            endpoint.request_shutdown();
             let _ = worker.join();
             return Err(error);
         }
-        Ok(Self { endpoint, session_lease, completed, resources, resumes, network_diagnostics, stop: Some(stop), worker: Some(worker) })
+        Ok(Self { endpoint, session_lease, completed, resources, resumes, network_diagnostics, worker: Some(worker) })
     }
 
     /// Collects future requests in a bounded local trace shared by the browser and network processes.
@@ -956,6 +955,15 @@ impl NavigationService {
         Ok(())
     }
 
+    /// Requests browser shutdown and waits for the endpoint, document worker and profile writes to finish.
+    ///
+    /// # Errors
+    /// Returns a worker shutdown or session persistence error.
+    pub fn shutdown(self) -> io::Result<()> {
+        self.endpoint.request_shutdown();
+        self.wait_for_shutdown()
+    }
+
     /// Takes the most recent completion for `frame_id`.
     /// A replacement navigation discards the previous completion for that frame.
     /// An explicit download override delivers attachments through the download manager.
@@ -967,8 +975,8 @@ impl NavigationService {
 
 impl Drop for NavigationService {
     fn drop(&mut self) {
-        drop(self.stop.take());
         if let Some(worker) = self.worker.take() {
+            self.endpoint.request_shutdown();
             match worker.join() {
                 Ok(Ok(())) => (),
                 Ok(Err(error)) => eprintln!("navigation worker failed: {error}"),
@@ -1167,7 +1175,7 @@ impl PageNetwork {
 }
 
 async fn consume(
-    receiver: NavigationReceiver, resume_jobs: Receiver<ResumeJob>, stop: Receiver<()>, network: Rc<PageNetwork>,
+    receiver: NavigationReceiver, resume_jobs: &Receiver<ResumeJob>, network: Rc<PageNetwork>,
     completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>,
     executor: &smol::LocalExecutor<'_>,
 ) {
@@ -1200,7 +1208,6 @@ async fn consume(
                 deadline, Arc::clone(&completed), wake.clone(), Rc::clone(&delivery)));
             active.insert(frame_id, ActiveNavigation { trigger, task, delivery });
         }
-        let stopping = async { let _ = stop.recv().await; Next::Stopped };
         let completed_task = async { let _ = finished.recv().await; Next::Completed };
         let mut completion_targets: Vec<_> = completed.lock().expect("navigation completions are not poisoned")
             .values().map(|result| result.target_closed.clone()).collect();
@@ -1220,11 +1227,16 @@ async fn consume(
                 && let Ok(job) = resume_jobs.recv().await { return Next::Resume(job); }
             std::future::pending().await
         };
-        let next = smol::future::or(stopping, smol::future::or(target_closed,
+        let stopped = async { receiver.wait_for_shutdown().await; Next::Command(None) };
+        let next = smol::future::or(stopped, smol::future::or(target_closed,
             smol::future::or(completed_task, smol::future::or(resume, async { Next::Command(receiver.recv().await) })))).await;
         let command = match next {
-            Next::Stopped | Next::Command(None) => {
+            Next::Command(None) => {
                 network.publisher.cancel_downloads_for_shutdown();
+                drop(receiver);
+                drop(pending);
+                for navigation in active.into_values().chain(downloads) { navigation.task.cancel().await; }
+                for task in resumes.into_values() { task.cancel().await; }
                 return;
             }
             Next::Completed => continue,

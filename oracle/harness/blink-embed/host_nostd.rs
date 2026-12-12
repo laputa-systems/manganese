@@ -4,6 +4,7 @@
 mod observer;
 
 use core::ffi::{CStr, c_void};
+use core::ptr::NonNull;
 
 static ICU_DATA: &[u8] = include_bytes!(env!("BLINK_ICU_DATA"));
 static V8_SNAPSHOT: &[u8] = include_bytes!(env!("BLINK_V8_SNAPSHOT"));
@@ -62,19 +63,33 @@ fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), ()> {
 
 fn output(bytes: &[u8]) -> Result<(), ()> { write_all(1, bytes) }
 
-fn embedded_file(name: &CStr, bytes: &[u8]) -> Result<i32, ()> {
-    const MFD_CLOEXEC: core::ffi::c_uint = 1;
-    const MFD_NOEXEC_SEAL: core::ffi::c_uint = 8;
-    // SAFETY: name is a live C string and the flags are Linux memfd flags.
-    let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_NOEXEC_SEAL) };
-    if fd < 0 { return Err(()); }
-    if write_all(fd, bytes).is_err() {
-        // SAFETY: the successful memfd call gave this function sole ownership.
-        unsafe { close(fd) };
-        return Err(());
+struct EmbeddedFile(i32);
+
+impl EmbeddedFile {
+    fn new(name: &CStr, bytes: &[u8]) -> Result<Self, ()> {
+        const MFD_CLOEXEC: core::ffi::c_uint = 1;
+        const MFD_NOEXEC_SEAL: core::ffi::c_uint = 8;
+        // SAFETY: name is a live C string and the flags are Linux memfd flags.
+        let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_NOEXEC_SEAL) };
+        if fd < 0 { return Err(()); }
+        let file = Self(fd);
+        write_all(file.0, bytes)?;
+        Ok(file)
     }
-    Ok(fd)
+
+    fn into_raw(self) -> i32 {
+        core::mem::ManuallyDrop::new(self).0
+    }
 }
+
+impl Drop for EmbeddedFile {
+    fn drop(&mut self) {
+        // SAFETY: this descriptor remains exclusively owned until into_raw.
+        unsafe { close(self.0) };
+    }
+}
+
+struct Frame(NonNull<c_void>);
 
 struct Lifecycle<'a> {
     url: &'a [u8],
@@ -100,7 +115,7 @@ pub unsafe extern "C" fn manganese_blink_lifecycle(state: *mut c_void, kind: u32
     0
 }
 
-fn commit(frame: *mut c_void, navigation: Option<NavigationInput>, script: bool, framed: bool, events: bool) -> Result<(), ()> {
+fn commit(frame: &mut Frame, navigation: Option<NavigationInput>, script: bool, framed: bool, events: bool) -> Result<(), ()> {
     let mut capture = observer::Capture::new();
     let state = if script { capture.as_context() } else { core::ptr::null_mut() };
     let mut lifecycle = if events {
@@ -112,7 +127,7 @@ fn commit(frame: *mut c_void, navigation: Option<NavigationInput>, script: bool,
     let lifecycle_ptr = lifecycle.as_mut().map_or(core::ptr::null_mut(), |value| (value as *mut Lifecycle<'_>).cast());
     let mut result = [0; 1024];
     // SAFETY: drive owns the frame borrow. All buffers and both captures outlive this synchronous call.
-    let count = unsafe { manganese_blink_commit(frame, navigation.as_ref().map_or(core::ptr::null(), |doc| doc), state,
+    let count = unsafe { manganese_blink_commit(frame.0.as_ptr(), navigation.as_ref().map_or(core::ptr::null(), |doc| doc), state,
         lifecycle_ptr, result.as_mut_ptr(), result.len()) };
     let count = usize::try_from(count).map_err(|_| ())?;
     if count == 0 || count > result.len() || (script && !capture.valid()) { return Err(()); }
@@ -138,7 +153,7 @@ fn commit(frame: *mut c_void, navigation: Option<NavigationInput>, script: bool,
     Ok(())
 }
 
-fn session(frame: *mut c_void, events: bool) -> Result<(), ()> {
+fn session(frame: &mut Frame, events: bool) -> Result<(), ()> {
     let mut url = [0; 65536];
     let mut mime = [0; 8192];
     let mut body = [0; 65536];
@@ -166,11 +181,13 @@ fn session(frame: *mut c_void, events: bool) -> Result<(), ()> {
 }
 
 unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
+    let Some(frame) = NonNull::new(frame) else { return 1; };
+    let mut frame = Frame(frame);
     // SAFETY: the bridge calls back on the main thread with main's live Documents and one live frame.
     let docs = unsafe { &*host.cast::<Documents<'_>>() };
     let result = match docs {
-        Documents::Session => session(frame, false),
-        Documents::SessionEvents | Documents::SessionScript => session(frame, true),
+        Documents::Session => session(&mut frame, false),
+        Documents::SessionEvents | Documents::SessionScript => session(&mut frame, true),
         Documents::Navigation(url, mime) => {
             let mut body = [0; 65536];
             let mut size = 0;
@@ -184,9 +201,9 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
                 }
             }
             let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size };
-            commit(frame, Some(doc), false, false, false)
+            commit(&mut frame, Some(doc), false, false, false)
         }
-        Documents::Baseline | Documents::Script => commit(frame, None, matches!(docs, Documents::Script), false, false),
+        Documents::Baseline | Documents::Script => commit(&mut frame, None, matches!(docs, Documents::Script), false, false),
     };
     i32::from(result.is_err())
 }
@@ -225,13 +242,9 @@ pub unsafe extern "C" fn run(argc: i32, argv: *const *const u8) -> i32 {
         [mode, url, mime] if arg(mode).to_bytes() == b"--navigation" => Documents::Navigation(arg(url), arg(mime)),
         _ => return 1,
     };
-    let Ok(icu_fd) = embedded_file(c"manganese-icu", ICU_DATA) else { return 1; };
-    let Ok(snapshot_fd) = embedded_file(c"manganese-v8-snapshot", V8_SNAPSHOT) else {
-        // SAFETY: the host still owns the successful ICU open.
-        unsafe { close(icu_fd) };
-        return 1;
-    };
+    let Ok(icu) = EmbeddedFile::new(c"manganese-icu", ICU_DATA) else { return 1; };
+    let Ok(snapshot) = EmbeddedFile::new(c"manganese-v8-snapshot", V8_SNAPSHOT) else { return 1; };
     // SAFETY: the bridge owns both descriptors and synchronously drives documents before releasing its frame.
-    unsafe { manganese_blink_run(icu_fd, snapshot_fd, matches!(documents, Documents::Script | Documents::SessionScript),
+    unsafe { manganese_blink_run(icu.into_raw(), snapshot.into_raw(), matches!(documents, Documents::Script | Documents::SessionScript),
         (&raw mut documents).cast(), drive) }
 }

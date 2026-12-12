@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use base64::Engine as _;
 
-use smol::Executor;
+use smol::{LocalExecutor, Task};
 use smol::channel::Sender;
 use smol::channel::Receiver;
 use smol::net::TcpListener;
@@ -292,9 +292,12 @@ pub struct NavigationReceiver {
 }
 
 impl NavigationReceiver {
+    /// Waits until the endpoint stops serving the browser.
+    pub async fn wait_for_shutdown(&self) { let _ = self.stopped.recv().await; }
+
     /// Waits for a request, or returns `None` when the endpoint closes.
     pub async fn recv(&self) -> Option<NavigationCommand> {
-        smol::future::or(async { let _ = self.stopped.recv().await; None }, async { self.commands.recv().await.ok() }).await
+        smol::future::or(async { self.wait_for_shutdown().await; None }, async { self.commands.recv().await.ok() }).await
     }
 }
 
@@ -338,7 +341,7 @@ pub struct SessionPages {
 pub struct Endpoint {
     address: SocketAddr,
     handler: Arc<Handler>,
-    stop: Sender<()>,
+    stopped: Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -503,13 +506,7 @@ enum Arrival {
     Wake,
 }
 
-struct ConnectionAdmission(Arc<AtomicUsize>);
-
-impl Drop for ConnectionAdmission {
-    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
-}
-
-async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown: Option<Sender<()>>, _admission: ConnectionAdmission) {
+async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown: Option<Sender<()>>) {
     let mut connection = Connection::new();
     if shutdown.is_some() { connection.browser_close = BrowserClose::Available; }
     let mut buffer = vec![0u8; 1024];
@@ -567,16 +564,21 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
     }
 }
 
-async fn accept_loop(listener: TcpListener, handler: Arc<Handler>, executor: Weak<Executor<'static>>, shutdown: Option<Sender<()>>) {
-    let admitted = Arc::new(AtomicUsize::new(0));
-    while let Ok((stream, _)) = listener.accept().await {
-        if admitted.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| (count < CONNECTION_CAPACITY).then_some(count + 1)).is_err() { continue; }
-        let admission = ConnectionAdmission(Arc::clone(&admitted));
-        let Some(executor) = executor.upgrade() else {
-            return;
-        };
-        executor.spawn(serve_connection(stream, Arc::clone(&handler), shutdown.clone(), admission)).detach();
+async fn accept_loop(listener: TcpListener, handler: Arc<Handler>, executor: &LocalExecutor<'_>, shutdown: Option<Sender<()>>, stopped: Receiver<()>) {
+    let mut connections = Vec::<Task<()>>::new();
+    loop {
+        let accepted = smol::future::or(async { let _ = stopped.recv().await; None },
+            async { listener.accept().await.ok() }).await;
+        let Some((stream, _)) = accepted else { break; };
+        while let Some(index) = connections.iter().position(Task::is_finished) {
+            connections.swap_remove(index).await;
+        }
+        if connections.len() < CONNECTION_CAPACITY {
+            connections.push(executor.spawn(serve_connection(stream, Arc::clone(&handler), shutdown.clone())));
+        }
     }
+    drop(listener);
+    for connection in connections { connection.cancel().await; }
 }
 
 impl Endpoint {
@@ -611,21 +613,26 @@ impl Endpoint {
         let address = std_listener.local_addr()?;
         let listener = TcpListener::try_from(std_listener)?;
         let handler = Arc::new(Handler::with_navigation(config, registry, address, navigation));
-        let executor = Arc::new(Executor::new());
         let (stop, stopped) = smol::channel::bounded::<()>(1);
         let shutdown = (lifecycle == BrowserClose::Available).then(|| stop.clone());
-        executor.spawn(accept_loop(listener, Arc::clone(&handler), Arc::downgrade(&executor), shutdown)).detach();
+        let worker_handler = Arc::clone(&handler);
         let runner_stopped = stopped.clone();
         let thread = std::thread::Builder::new().name("devtools-endpoint".into()).spawn(move || {
-            smol::block_on(executor.run(async {
-                let _ = runner_stopped.recv().await;
-            }));
+            let executor = LocalExecutor::new();
+            smol::block_on(executor.run(accept_loop(listener, worker_handler, &executor, shutdown, runner_stopped)));
+            drop(stop);
         })?;
-        Ok((Self { address, handler, stop, thread: Some(thread) }, stopped))
+        Ok((Self { address, handler, stopped: stopped.clone(), thread: Some(thread) }, stopped))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Stop accepting debugger connections and signal the navigation consumer to shut down.
+    pub fn request_shutdown(&self) {
+        self.stopped.close();
+        if let Some(storage) = self.handler.local_storage.get() { storage.close(); }
     }
 
     /// Resolves the current committed document for this page and loader.
@@ -707,8 +714,7 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.stop.close();
-        if let Some(storage) = self.handler.local_storage.get() { storage.close(); }
+        self.request_shutdown();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

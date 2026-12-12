@@ -980,6 +980,46 @@ fn page_exception_and_microtasks_reach_one_blink_frame() {
     compare_blink_session(Some(include_str!("../../../oracle/harness/blink-embed/pages/lifecycle.html")));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the retained Blink host and an isolated process for descriptor counts"]
+fn blink_session_reaps_after_partial_document() {
+    let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink session executable");
+    let children = format!("/proc/self/task/{}/children", rustix::thread::gettid().as_raw_nonzero());
+    let baseline_children = std::fs::read_to_string(&children).unwrap();
+    let descriptor_count = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let baseline_descriptors = descriptor_count();
+    let mut command = Command::new("timeout");
+    command.args(["-k", "5", "30"]).arg(executable).arg("--session").env_clear()
+        .stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut process = BlinkProcess::spawn(&mut command).unwrap();
+    let pid = process.child.id().to_string();
+    assert!(std::fs::read_to_string(&children).unwrap().split_whitespace().any(|child| child == pid));
+    assert_eq!(descriptor_count(), baseline_descriptors + 2);
+    let url = b"http://forms.test/first";
+    let mime = b"text/html";
+    let body = include_bytes!("../../../oracle/harness/blink-embed/pages/first.html");
+    let fields = [url.as_slice(), mime.as_slice(), body.as_slice()];
+    let mut input = process.child.stdin.take().unwrap();
+    for field in fields { input.write_all(&u32::try_from(field.len()).unwrap().to_le_bytes()).unwrap(); }
+    for field in fields { input.write_all(field).unwrap(); }
+    let output = process.child.stdout.as_mut().unwrap();
+    let mut length = [0; 4];
+    output.read_exact(&mut length).unwrap();
+    let length = u32::from_le_bytes(length) as usize;
+    assert!((1..=1024).contains(&length));
+    let mut observed = vec![0; length];
+    output.read_exact(&mut observed).unwrap();
+    assert!(observed.starts_with(url));
+    input.write_all(&[1]).unwrap();
+    drop(input);
+    let (status, trailing) = process.finish().unwrap();
+    assert_eq!(status.code(), Some(1));
+    assert!(trailing.is_empty());
+    assert_eq!(std::fs::read_to_string(&children).unwrap(), baseline_children);
+    assert_eq!(descriptor_count(), baseline_descriptors);
+}
+
 fn compare_blink_session(page_script: Option<&str>) {
     asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
     let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink session executable");

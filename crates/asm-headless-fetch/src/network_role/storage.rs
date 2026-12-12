@@ -64,11 +64,11 @@ impl Client {
 
 impl NetworkRole {
     fn storage_broker(&mut self) -> io::Result<&super::Broker> {
-        if self.socket.file_broker.is_none() {
+        if self.file_broker.is_none() {
             if self.sequence != 0 { return Err(protocol("storage broker requires a fresh worker")); }
-            self.socket.file_broker = Some(super::Broker::attach(self.socket.stream.get_ref())?);
+            self.file_broker = Some(super::Broker::attach(self.socket.stream.get_ref())?);
         }
-        self.socket.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))
+        self.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))
     }
 
     pub(crate) fn disk_cache(&mut self, root: &Path) -> io::Result<cache::Disk> {
@@ -99,7 +99,7 @@ impl NetworkRole {
     /// # Errors
     /// Reports missing broker, duplicate logging, invalid paths or worker I/O failure.
     pub fn start_net_log(&mut self, path: &Path, info: BTreeMap<String, String>) -> io::Result<()> {
-        let broker = self.socket.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))?;
+        let broker = self.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))?;
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let path = std::path::absolute(parent)?.canonicalize()?.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
         broker.grant_log(&path)?;
@@ -112,7 +112,7 @@ impl NetworkRole {
     /// # Errors
     /// Rejects unsupported verifier events, missing log output and worker I/O failures.
     pub fn log_verifier_event(&mut self, payload: &[u8]) -> io::Result<()> {
-        let broker = self.socket.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))?;
+        let broker = self.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))?;
         broker.storage.call(Request::VerifierEvent, payload).map(drop)
     }
 }
