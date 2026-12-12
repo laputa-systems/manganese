@@ -58,7 +58,10 @@ def main() -> None:
     parser.add_argument('--static-unwind', type=Path, required=True)
     parser.add_argument('--readelf', type=Path, required=True)
     parser.add_argument('--static-expat', type=Path)
-    parser.add_argument('--compile-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--compile-only', action='store_true')
+    mode.add_argument('--cargo-host', action='store_true', help='link the campaign standard library with the retained renderer')
+    parser.add_argument('--quick-link', action='store_true', help='use eight unoptimized ThinLTO workers for the local witness')
     args = parser.parse_args()
     out = args.gn_output.resolve(strict=True)
     output = args.output.resolve()
@@ -123,8 +126,9 @@ def main() -> None:
         probe = stage / 'script_probe.o'
         run([str(args.cxx), *flags, '-c', str(source.parent / 'blink-script-host/script_probe.cc'), '-o', str(probe)], out)
         host = stage / 'host.o'
-        run([str(args.rustc), '--edition=2024', '--target=x86_64-unknown-linux-musl', '--crate-type=lib',
-             '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out)
+        if not args.cargo_host:
+            run([str(args.rustc), '--edition=2024', '--target=x86_64-unknown-linux-musl', '--crate-type=lib',
+                 '--emit=obj', '-C', 'panic=abort', '-C', 'opt-level=2', str(source / 'host_nostd.rs'), '-o', str(host)], out)
         if args.compile_only:
             os.rename(stage, output)
             print(f'Blink frame, script probe and Rust host compiled: {output}', flush=True)
@@ -132,16 +136,27 @@ def main() -> None:
         response = stage / 'production-link.rsp'
         cache = output.parent / 'blink-thinlto-cache'
         cache.mkdir(exist_ok=True)
+        lto = ['-Wl,--thinlto-jobs=8', '-Wl,--lto-O0', '-Wl,--lto-CGO0'] if args.quick_link else ['-Wl,--thinlto-jobs=2']
         native = [*ldflags, '-Wl,--thinlto-cache-dir=' + str(cache),
-                  '-Wl,--thinlto-cache-policy=cache_size_bytes=12g', '-Wl,--thinlto-jobs=2',
+                  '-Wl,--thinlto-cache-policy=cache_size_bytes=12g', *lto,
                   '-Wl,-Map=' + str(stage / 'blink-host.map'), '-Wl,--why-extract=' + str(stage / 'extracted.tsv'),
                   '-Wl,--error-limit=0', '-Wl,--start-lib', *objects, '-Wl,--end-lib',
                   '-Wl,--start-group', *archives, '-Wl,--end-group', '-Wl,--start-group',
                   *shlex.split(variables.get('rlibs', '')), '-Wl,--end-group', *libs]
         response.write_text('\n'.join(shlex.quote(arg) for arg in native) + '\n')
         print(f'production link: {len(objects)} objects, {len(archives)} archives', flush=True)
-        run([str(args.cxx), str(host), str(bridge), str(probe), f'@{response}', '-L', str(args.static_unwind), '-o', str(stage / 'blink-host')], out)
         binary = stage / 'blink-host'
+        if args.cargo_host:
+            target = 'x86_64-unknown-linux-musl'
+            with tempfile.TemporaryDirectory(dir=stage) as work:
+                run(['env', f'RUSTC={args.rustc}', f'CARGO_HOME={work}/home', f'BLINK_STAGE={stage}',
+                     f'BLINK_GN_OUTPUT={out}', f'BLINK_CXX={args.cxx}', f'BLINK_UNWIND={args.static_unwind}',
+                     str(args.rustc.with_name('cargo')), 'rustc', '--offline', '--locked',
+                     '--manifest-path', str(source / 'Cargo.toml'), '--target-dir', work, '--target', target,
+                     '--', '-Cpanic=abort', '-Ctarget-feature=-crt-static', f'-Clinker={source / "cargo-link.sh"}'], out)
+                os.rename(Path(work) / target / 'debug/blink-host', binary)
+        else:
+            run([str(args.cxx), str(host), str(bridge), str(probe), f'@{response}', '-L', str(args.static_unwind), '-o', str(binary)], out)
         headers = subprocess.check_output([str(args.readelf), '-h', str(binary)], text=True)
         program = subprocess.check_output([str(args.readelf), '-l', str(binary)], text=True)
         dynamic = subprocess.check_output([str(args.readelf), '-d', str(binary)], text=True)

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <string>
 #include <utility>
+#include <v8.h>
 
 #include "base/at_exit.h"
 #include "base/command_line.h"
@@ -100,7 +101,33 @@ struct LiveFrame {
   WidgetClient& widget_client;
   blink::scheduler::WebAgentGroupScheduler* agent;
   FrameClient& client;
+  bool enable_script;
 };
+
+bool RunPageCallback(LiveFrame& live, std::string& exception) {
+  auto* isolate = live.agent->Isolate();
+  v8::Isolate::Scope isolate_scope(isolate);
+  v8::HandleScope handles(isolate);
+  auto context = live.frame->MainWorldScriptContext();
+  if (context.IsEmpty()) return false;
+  v8::Context::Scope context_scope(context);
+  auto node = live.frame->GetDocument().GetElementById(blink::WebString::FromUtf8("proof"));
+  if (node.IsNull()) return false;
+  const auto before = node.TextContent();
+  {
+    v8::TryCatch caught(isolate);
+    v8::Local<v8::Script> script;
+    if (!v8::Script::Compile(context, v8::String::NewFromUtf8Literal(isolate, "afterLoad()")).ToLocal(&script) ||
+        !script->Run(context).IsEmpty() || !caught.HasCaught() || !caught.Exception()->IsNativeError()) return false;
+    v8::String::Utf8Value message(isolate, caught.Exception());
+    if (!*message) return false;
+    exception.assign(*message, message.length());
+  }
+  auto* queue = context->GetMicrotaskQueue();
+  if (!queue || node.TextContent() != before) return false;
+  queue->PerformCheckpoint(isolate);
+  return node.TextContent() != before;
+}
 }
 
 extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navigation,
@@ -122,6 +149,8 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
   base::RunLoop().RunUntilIdle();
   if (live.widget_client.TakePending()) live.widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
   std::fprintf(stderr, "blink phase: inspect document\n");
+  std::string exception;
+  const bool page_ok = !navigation || !live.enable_script || RunPageCallback(live, exception);
   const int script_result = capture ? manganese_blink_script_probe(
       live.frame, live.agent, manganese_blink_host_observe, capture) : 0;
   if (script_result) std::fprintf(stderr, "Blink script probe failed at %d\n", script_result);
@@ -134,11 +163,12 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
     result = document.Url().GetString().Utf8() + "\n" + document.BaseURL().GetString().Utf8() + "\n" + text + "\n" +
         std::to_string(rect.x()) + " " + std::to_string(rect.y()) + " " +
         std::to_string(rect.width()) + " " + std::to_string(rect.height());
+    if (!exception.empty()) result += "\n" + exception;
   }
   const bool lifecycle_ok = live.client.EndLifecycle();
   const bool fits = !node.IsNull() && result.size() <= capacity;
   if (fits) std::memcpy(output, result.data(), result.size());
-  return fits && !script_result && lifecycle_ok ? static_cast<int>(result.size()) : -1;
+  return fits && page_ok && !script_result && lifecycle_ok ? static_cast<int>(result.size()) : -1;
 }
 
 using FrameDriver = int (*)(void*, void*);
@@ -187,7 +217,7 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   widget->InitializeNonCompositing(&widget_client);
   view->DidAttachLocalMainFrame();
   widget->Resize(gfx::Size(640, 480));
-  LiveFrame live{frame, client.control(), widget, widget_client, agent.get(), client};
+  LiveFrame live{frame, client.control(), widget, widget_client, agent.get(), client, enable_script};
   const int status = drive(host, &live);
   std::fprintf(stderr, "blink phase: close view\n");
   view->Close();

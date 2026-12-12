@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 
 #[path = "../blink-script-host/observer.rs"]
 mod observer;
@@ -18,10 +18,10 @@ unsafe extern "C" {
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
-    fn open(path: *const u8, flags: i32, ...) -> i32;
+    fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
-    fn read(fd: i32, buffer: *mut u8, length: usize) -> isize;
-    fn write(fd: i32, buffer: *const u8, length: usize) -> isize;
+    fn read(fd: i32, buffer: *mut c_void, length: usize) -> isize;
+    fn write(fd: i32, buffer: *const c_void, length: usize) -> isize;
 }
 
 enum Documents<'a> {
@@ -30,11 +30,12 @@ enum Documents<'a> {
     Navigation(&'a CStr, &'a CStr),
     Session,
     SessionEvents,
+    SessionScript,
 }
 
 fn input(buffer: &mut [u8]) -> Result<usize, ()> {
     // SAFETY: stdin is inherited; the mutable slice covers the entire requested length.
-    usize::try_from(unsafe { read(0, buffer.as_mut_ptr(), buffer.len()) }).map_err(|_| ())
+    usize::try_from(unsafe { read(0, buffer.as_mut_ptr().cast(), buffer.len()) }).map_err(|_| ())
 }
 
 fn fill(mut buffer: &mut [u8]) -> Result<(), ()> {
@@ -49,7 +50,7 @@ fn fill(mut buffer: &mut [u8]) -> Result<(), ()> {
 fn output(mut bytes: &[u8]) -> Result<(), ()> {
     while !bytes.is_empty() {
         // SAFETY: stdout is inherited and this initialized slice remains live until write returns.
-        let sent = unsafe { write(1, bytes.as_ptr(), bytes.len()) };
+        let sent = unsafe { write(1, bytes.as_ptr().cast(), bytes.len()) };
         if sent <= 0 { return Err(()); }
         bytes = bytes.get(sent as usize..).ok_or(())?;
     }
@@ -150,7 +151,7 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
     let docs = unsafe { &*host.cast::<Documents<'_>>() };
     let result = match docs {
         Documents::Session => session(frame, false),
-        Documents::SessionEvents => session(frame, true),
+        Documents::SessionEvents | Documents::SessionScript => session(frame, true),
         Documents::Navigation(url, mime) => {
             let mut body = [0; 65536];
             let mut size = 0;
@@ -171,12 +172,26 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
     i32::from(result.is_err())
 }
 
+#[cfg(feature = "std")]
+fn main() -> std::process::ExitCode {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let args: Vec<_> = std::env::args_os()
+        .map(|arg| CString::new(arg.as_bytes()).expect("Unix arguments cannot contain NUL"))
+        .collect();
+    let argv: Vec<_> = args.iter().map(|arg| arg.as_ptr().cast()).collect();
+    // SAFETY: args owns every terminated string and argv stays live throughout the call.
+    let status = unsafe { run(argv.len() as i32, argv.as_ptr()) };
+    std::process::ExitCode::from(status as u8)
+}
+
 /// Runs the Blink frame on the main thread.
 ///
 /// # Safety
 /// The C runtime supplies `argc` readable argument pointers to live NUL-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+#[cfg_attr(not(feature = "std"), unsafe(export_name = "main"))]
+pub unsafe extern "C" fn run(argc: i32, argv: *const *const u8) -> i32 {
     if argv.is_null() || argc < 3 { return 1; }
     // SAFETY: the runtime guarantees argc argument pointers and their NUL-terminated contents.
     let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
@@ -187,20 +202,21 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         [mode] if arg(mode).to_bytes() == b"--script" => Documents::Script,
         [mode] if arg(mode).to_bytes() == b"--session" => Documents::Session,
         [mode] if arg(mode).to_bytes() == b"--session-events" => Documents::SessionEvents,
+        [mode] if arg(mode).to_bytes() == b"--session-script" => Documents::SessionScript,
         [mode, url, mime] if arg(mode).to_bytes() == b"--navigation" => Documents::Navigation(arg(url), arg(mime)),
         _ => return 1,
     };
     // SAFETY: these paths are NUL-terminated; read-only opens require no mode argument.
-    let icu_fd = unsafe { open(args[1], 0) };
+    let icu_fd = unsafe { open(args[1].cast(), 0) };
     if icu_fd < 0 { return 1; }
     // SAFETY: args[2] is the live NUL-terminated snapshot path.
-    let snapshot_fd = unsafe { open(args[2], 0) };
+    let snapshot_fd = unsafe { open(args[2].cast(), 0) };
     if snapshot_fd < 0 {
         // SAFETY: the host still owns the successful ICU open.
         unsafe { close(icu_fd) };
         return 1;
     }
     // SAFETY: the bridge owns both descriptors and synchronously drives documents before releasing its frame.
-    unsafe { manganese_blink_run(icu_fd, snapshot_fd, matches!(documents, Documents::Script),
+    unsafe { manganese_blink_run(icu_fd, snapshot_fd, matches!(documents, Documents::Script | Documents::SessionScript),
         (&raw mut documents).cast(), drive) }
 }

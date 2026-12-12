@@ -18,7 +18,9 @@ PAGES = Path(__file__).resolve().parent / 'pages'
 
 
 class Page(BaseHTTPRequestHandler):
-    def do_GET(self):
+    page_script = b''
+
+    def do_GET(self) -> None:
         if self.path == '/redirect':
             self.send_response(302)
             self.send_header('Location', '/first')
@@ -29,6 +31,7 @@ class Page(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = (PAGES / (self.path[1:] + '.html')).read_bytes()
+        body += self.page_script
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
         self.send_header('Content-Length', str(len(body)))
@@ -39,14 +42,18 @@ class Page(BaseHTTPRequestHandler):
         pass
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/blink-embed/hydrogen.py --browser /path/to/chrome --scratch .work/tmp --output .work/tmp/blink-hydrogen.txt. Ctrl-C stops the witness and cleans up; a second signal forces exit.')
     parser.add_argument('--browser', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--lifecycle-output', type=Path, help='write loader-associated lifecycle event order')
+    parser.add_argument('--page-script', action='store_true', help='append lifecycle listeners to both pages')
     args = parser.parse_args()
-    server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
+    class CapturePage(Page):
+        page_script = (PAGES / 'lifecycle.html').read_bytes() if args.page_script else b''
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), CapturePage)
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
@@ -70,6 +77,12 @@ def main():
                         lifecycle.append(','.join(observed))
                     else:
                         client.wait_event('Page.loadEventFired', session=page, timeout=15)
+                    if args.page_script:
+                        reply = client.send('Runtime.evaluate', {'expression': 'afterLoad()'}, session=page)
+                        error = reply['exceptionDetails']['exception']
+                        if error['subtype'] != 'error':
+                            raise ValueError(f'unexpected page exception: {error!r}')
+                        message = error['description'].splitlines()[0]
                     result = client.evaluate(page, """(() => {
                       const node = document.getElementById('proof');
                       const r = node.getBoundingClientRect();
@@ -79,6 +92,8 @@ def main():
                     if not isinstance(result, list) or len(result) != 4 or any('\n' in value for value in result):
                         raise ValueError(f'unexpected Hydrogen observation: {result!r}')
                     results.extend(result)
+                    if args.page_script:
+                        results.append(message)
                 client.send('Browser.close')
                 if process.wait(timeout=15) != 0:
                     raise RuntimeError('Hydrogen did not close cleanly')

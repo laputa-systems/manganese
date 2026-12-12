@@ -973,34 +973,60 @@ fn completed_navigation_reaches_blink() {
 #[test]
 #[ignore = "requires the retained Blink session executable and pinned data"]
 fn consecutive_navigations_reach_one_blink_frame() {
+    compare_blink_session(None);
+}
+
+#[test]
+#[ignore = "requires the retained Blink session executable and scripted Hydrogen capture"]
+fn page_exception_and_microtasks_reach_one_blink_frame() {
+    compare_blink_session(Some(include_str!("../../../oracle/harness/blink-embed/pages/lifecycle.html")));
+}
+
+fn compare_blink_session(page_script: Option<&str>) {
     asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
     let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink session executable");
     let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
     let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
     let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
     let observations: Vec<_> = oracle.lines().collect();
-    assert_eq!(observations.len(), 8, "two Hydrogen observations");
+    let fields_per_page = if page_script.is_some() { 5 } else { 4 };
+    assert_eq!(observations.len(), 2 * fields_per_page, "two Hydrogen observations");
     let lifecycle = std::env::var_os("MANGANESE_BLINK_LIFECYCLE").map(|path| std::fs::read_to_string(path).unwrap());
     let lifecycle_events: Vec<_> = lifecycle.as_deref().map(str::lines).into_iter().flatten().collect();
     assert!(lifecycle.is_none() || lifecycle_events.len() == 2, "two Hydrogen lifecycle observations");
+    let mode = match (page_script, &lifecycle) {
+        (Some(_), Some(_)) => {
+            for (page, path) in observations.chunks_exact(fields_per_page).zip(["first", "second"]) {
+                let text = page[2];
+                assert!(text.ends_with(&format!("|parser-task|dom|failure-/{path}|dom-task|load|load-task|recovered")),
+                    "missing scripted Hydrogen observations for {path}: {text}");
+                assert_eq!(page[4], format!("TypeError: callback-/{path}"));
+            }
+            "--session-script"
+        }
+        (Some(_), None) => panic!("scripted comparison requires Hydrogen lifecycle events"),
+        (None, Some(_)) => "--session-events",
+        (None, None) => "--session",
+    };
     let pages = [include_str!("../../../oracle/harness/blink-embed/pages/first.html"),
-                 include_str!("../../../oracle/harness/blink-embed/pages/second.html")];
+                 include_str!("../../../oracle/harness/blink-embed/pages/second.html")]
+        .map(|html| format!("{html}{}", page_script.unwrap_or_default()));
     let response = |html: &str| RelayMode::Capture { response: format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).into_bytes() };
     let redirect = RelayMode::Capture { response: b"HTTP/1.1 302 Found\r\nLocation: /first\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec() };
-    let mut relay = spawn_relay(RelayMode::Concurrent(vec![redirect, response(pages[0]), response(pages[1])]));
+    let mut relay = spawn_relay(RelayMode::Concurrent(vec![redirect, response(&pages[0]), response(&pages[1])]));
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
     let first_url = observations[0].strip_suffix("/first").unwrap().to_owned() + "/redirect";
     let (mut probe, frame, mut probe_output) = create_retained(&service, &first_url, "attach");
     let mut command = Command::new("timeout");
-    command.args(["-k", "5", "60"]).arg(&executable).arg(&icu).arg(&snapshot).arg(if lifecycle.is_some() { "--session-events" } else { "--session" })
+    command.args(["-k", "5", "60"]).arg(&executable).arg(&icu).arg(&snapshot).arg(mode)
         .stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut process = BlinkProcess::spawn(&mut command).expect("the Blink session starts");
     let mut previous_loader = None;
-    for index in 0..2 {
+    for (index, page) in observations.chunks_exact(fields_per_page).enumerate() {
         if index == 1 {
             let input = probe.0.stdin.as_mut().unwrap();
-            writeln!(input, "navigate-to {}", observations[4]).unwrap();
+            writeln!(input, "navigate-to {}", page[0]).unwrap();
             input.flush().unwrap();
             let mut reply = String::new();
             probe_output.read_line(&mut reply).unwrap();
@@ -1025,9 +1051,9 @@ fn consecutive_navigations_reach_one_blink_frame() {
         assert!((1..=1024).contains(&length), "invalid Blink result length: {length}");
         let mut result = vec![0; length];
         output.read_exact(&mut result).unwrap();
-        let mut expected = observations[index * 4..index * 4 + 4].join("\n");
+        let mut expected = page.join("\n");
         if lifecycle.is_some() { expected.push('\n'); expected.push_str(lifecycle_events[index]); }
-        assert_eq!(result, expected.as_bytes());
+        assert_eq!(std::str::from_utf8(&result).unwrap(), expected);
     }
     drop(process.child.stdin.take());
     let (status, output) = process.finish().unwrap();

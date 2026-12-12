@@ -1,0 +1,19 @@
+<script>
+  const proof = document.getElementById('proof');
+  function record(value) { proof.append('|' + value); }
+  addEventListener('error', event => record(event.error.message));
+  addEventListener('DOMContentLoaded', () => {
+    record('dom');
+    queueMicrotask(() => record('dom-task'));
+    throw new Error('failure-' + location.pathname);
+  });
+  addEventListener('load', () => {
+    record('load');
+    Promise.resolve().then(() => record('load-task'));
+  });
+  queueMicrotask(() => record('parser-task'));
+  function afterLoad() {
+    queueMicrotask(() => record('recovered'));
+    throw new TypeError('callback-' + location.pathname);
+  }
+</script>

@@ -14,17 +14,29 @@ Place the Expat archive at `.work/tmp/blink-libexpat.a`; its SHA-256 must be
 Choose a new output directory for each run. Run from the repository root:
 
 ```sh
-timeout -k 30 2700 docker run --rm --network=none --memory 10g --memory-swap 10g --cpus 2 \
+export TMPDIR="$PWD/.work/tmp"
+mkdir -p "$TMPDIR/expat"
+flock /tmp/stuff-build-slot-3.lock docker run --rm --network none --user "$(id -u):$(id -g)" \
+  -v manganese-oracle-work-amd64:/work:ro -v "$PWD/oracle/harness/blink-embed:/recipe:ro" \
+  -v "$TMPDIR/expat:/output" --entrypoint sh \
+  sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 /recipe/static-expat.sh
+cp "$TMPDIR/expat/libexpat.a" "$TMPDIR/blink-libexpat.a"
+flock /tmp/stuff-build-slot-1.lock timeout -k 30 2700 docker run --rm --network=none --memory 20g --memory-swap 20g --cpus 8 \
   -v manganese-oracle-work-amd64:/source:ro -v "$PWD:/lane" \
   -v "$HOME/.rustup/toolchains/nightly-2026-11-09-x86_64-unknown-linux-musl:/rust-toolchain:ro" \
   -v /usr/local/lib/manganese/static-unwind:/static-unwind:ro \
   manganese-oracle-builder:156.0.8078.79-amd64-935e477ccc67 \
   python3 -B /lane/oracle/harness/blink-embed/reference.py \
-  --gn-output /source/out/chromium-wayland-release --output /lane/.work/tmp/blink-reference-new \
+  --cargo-host --quick-link --gn-output /source/out/chromium-wayland-release --output /lane/.work/tmp/blink-cargo \
   --rustc /rust-toolchain/bin/rustc --cxx /opt/chromium-llvm/bin/clang++ \
   --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind \
   --static-expat /lane/.work/tmp/blink-libexpat.a
+export BLINK_OUTPUT="$TMPDIR/blink-cargo"
 ```
+
+The diagnostic `--quick-link` uses eight ThinLTO workers and sets both LTO
+optimization and code generation to level zero. Omit the flag for the
+original two-worker optimized link. Both use the same GN object inputs.
 
 The script checks the hashes of GN configuration, link and Blink core build
 edges, V8 snapshot, ICU data and the supplied Expat archive. It uses the
@@ -38,8 +50,6 @@ to Chromium. With JavaScript disabled, direct and explicit musl-loader execution
 both returned `Blink document`. With JavaScript enabled, both returned
 `JS mutation λ`. Rust checked the immediate value and the observer payload;
 Blink read the mutated node after the exception and recovery check.
-The tested ELF SHA-256 was
-`9d600864eac5953e45c0c3698bf8bdeca675d04068dc89b1e0858248d3ecfb92`.
 The V8 snapshot SHA-256 was
 `29b7cc93dff5d6a695fac6fd97cc4e412dbb225bc338618b1beb7d9b9774e69e`.
 The ICU data SHA-256 was
@@ -50,30 +60,75 @@ shutdown of the global ThreadPool, Mojo, or Blink state, and must not be reused
 as a long-lived engine boundary. Chromium documents that ThreadPool shutdown
 can leave CONTINUE_ON_SHUTDOWN tasks running.
 
-This is not a release build. Its ELF directly needs `libglib-2.0.so.0` and
-musl; the verified static Expat removes the direct Expat dependency. Chromium's
-Rust standard library conflicts with the campaign toolchain's standard library,
-so the reference uses a no-std Rust entry object and Chromium's runtime. The
-approved per-object inventory and offline Cargo integration remain open. The standalone child memory
+The Cargo witness uses the pinned campaign nightly in an isolated workspace.
+Both standard libraries define `rust_eh_personality`. The linker wrapper checks
+the campaign rlib digest, makes that one symbol local in a private copy with
+the builder's llvm-objcopy and checks the resulting digest. Chromium's bitcode
+and the installed toolchain stay unchanged. This avoids the need for opt and
+llc in the builder. Remove the transformation once the two runtimes can link
+without competing definitions. Omit `--cargo-host` to reproduce the no-std
+reference with the same production graph. Neither route proves cross-runtime
+unwinding or allocation interoperability. The host uses panic=abort.
+
+The reference still needs GLib, ICU data and the V8 snapshot. Its production
+Chrome link edge supplies V8 together with Blink. The separate
+[`v8_monolith` probe](../../probes/engine/linux/README.md) generates a
+different graph without the external snapshot. Static Expat
+removes the direct Expat dependency. The approved per-object inventory,
+musl-only link and offline product integration remain open. The standalone child memory
 coordinator still needs a browser-owned memory policy service.
 
 To compare the document-service handoff with Hydrogen, first build the reference
-above and capture Hydrogen's two ordinary navigations. Set `HYDROGEN_CHROME` to
-the verified Hydrogen executable and `BLINK_OUTPUT` to the reference output.
+above and capture Hydrogen's two ordinary navigations.
 Run from the repository root:
 
 ```sh
-export TMPDIR="$PWD/.work/tmp"
-python3 -B oracle/harness/blink-embed/hydrogen.py \
-  --browser "$HYDROGEN_CHROME" --scratch "$TMPDIR" --output "$TMPDIR/blink-hydrogen.txt"
+archive=$(scripts/artifact fetch chromium-156.0.8078.79-r2-linux-x86_64-musl.tar.xz)
+mkdir -p "$TMPDIR/browser" "$HOME/.s"
+tar -xJf "$archive" -C "$TMPDIR/browser"
+export HYDROGEN_CHROME="$TMPDIR/browser/chromium-156.0.8078.79-r2-linux-x86_64-musl/chrome"
+(
+  set -eu
+  short="$HOME/.s/mn-blink-$$"
+  ln -s "$TMPDIR" "$short"
+  trap 'unlink "$short"' EXIT
+  TMPDIR="$short" python3 -B oracle/harness/blink-embed/hydrogen.py \
+    --browser "$HYDROGEN_CHROME" --scratch "$TMPDIR" --output "$TMPDIR/dom" --lifecycle-output "$TMPDIR/events"
+  TMPDIR="$short" python3 -B oracle/harness/blink-embed/hydrogen.py --page-script \
+    --browser "$HYDROGEN_CHROME" --scratch "$TMPDIR" --output "$TMPDIR/script-dom" --lifecycle-output "$TMPDIR/script-events"
+)
 export MANGANESE_BLINK_HOST="$BLINK_OUTPUT/blink-host"
 export MANGANESE_BLINK_ICU="$BLINK_OUTPUT/icudtl.dat"
 export MANGANESE_BLINK_SNAPSHOT="$BLINK_OUTPUT/snapshot_blob.bin"
-export MANGANESE_BLINK_ORACLE="$TMPDIR/blink-hydrogen.txt"
-cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
-  --test initial_document completed_navigation_reaches_blink -- --exact --ignored
-cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
-  --test initial_document consecutive_navigations_reach_one_blink_frame -- --exact --ignored
+export MANGANESE_BLINK_ORACLE="$TMPDIR/dom" MANGANESE_BLINK_LIFECYCLE="$TMPDIR/events"
+blink_test() {
+  flock /tmp/stuff-build-slot-1.lock cargo test --locked --offline --target x86_64-unknown-linux-musl \
+    -p asm-headless-fetch --test initial_document "$1" -- --exact --ignored
+}
+blink_test completed_navigation_reaches_blink
+blink_test consecutive_navigations_reach_one_blink_frame
+export MANGANESE_BLINK_ORACLE="$TMPDIR/script-dom" MANGANESE_BLINK_LIFECYCLE="$TMPDIR/script-events"
+blink_test page_exception_and_microtasks_reach_one_blink_frame
+```
+
+Hydrogen needs the short alias for its Unix socket. Its CDP lifecycle events
+are filtered by frame and loader. The Rust host checks each callback URL
+during the commit and reports the observed order. Scripted pages record an
+error thrown by the DOMContentLoaded listener, microtasks at parse, dispatch
+and load, and a separate call to the page's `afterLoad()`. Hydrogen supplies
+the exception description through Runtime.evaluate. The bridge returns the
+V8 exception text to Rust and requires the queued DOM change to occur across
+the explicit checkpoint. The scripted capture adds the exception as a fifth
+line per page.
+
+For the negative control, run the following in the same shell. The comparison
+must exit 101 showing `DOMContentLoaded,load` against `load,DOMContentLoaded`
+for the first response.
+
+```sh
+printf '%s\n' 'load,DOMContentLoaded' 'DOMContentLoaded,load' > "$TMPDIR/wrong"
+export MANGANESE_BLINK_ORACLE="$TMPDIR/dom" MANGANESE_BLINK_LIFECYCLE="$TMPDIR/wrong"
+blink_test consecutive_navigations_reach_one_blink_frame
 ```
 
 The test triggers navigation through the existing document service, then passes
@@ -84,5 +139,4 @@ Blink process for each response. The session test sends both completions to the
 same frame, waiting for each result before starting the next navigation. It checks
 that both completions name the same frame and have different loader IDs. The
 reference accepts UTF-8 HTML bodies shorter than 64 KiB. This harness handoff is
-not connected to the ordinary product launcher and does not resolve the Cargo
-runtime or GLib closure described above.
+not connected to the ordinary product launcher.

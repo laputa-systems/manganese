@@ -54,8 +54,8 @@ closure, renderer embedding, or appliance parity.
 
 `localize-native-rust-std.py` reproduces the narrow archive transformation
 used to test campaign Rust std against the retained production Chromium
-closure. It reads the pinned builder's native `libstd_std.rlib`, extracts its
-single LLVM bitcode CGU, and uses that builder's LLVM 23.1.5 tools to
+closure. It reads the production graph's native `libstd_std.rlib`, extracts its
+single LLVM bitcode CGU, and requires LLVM 23.1.5 tools to
 internalize and remove only `rust_eh_personality`. It preserves the other 848
 global definitions, repacks the original Rust metadata with the transformed
 CGU, and verifies the candidate SHA-256
@@ -63,8 +63,11 @@ CGU, and verifies the candidate SHA-256
 
 The pinned input is
 `/source/out/chromium-wayland-release/local_rustc_sysroot/lib/rustlib/x86_64-unknown-linux-musl/lib/libstd_std.rlib`
-in the `manganese-oracle-work-amd64` source volume. Run the helper in the
-checked builder image with that volume mounted read-only and a new writable
+in the `manganese-oracle-work-amd64` source volume. The builder image
+`6ac9e067d703` reports LLVM 24.0.0git and lacks `opt` and `llc`. For the
+[Cargo renderer witness](../../../harness/blink-embed/README.md), localize
+the campaign ELF symbol instead. The historical probe below needs the
+original tools under `/opt/chromium-llvm/bin` with that volume mounted read-only and a new writable
 output directory mounted at `/artifact`:
 
 ```sh
