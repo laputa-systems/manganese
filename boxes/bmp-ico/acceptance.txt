@@ -1,0 +1,19 @@
+version 2
+box bmp-ico
+revision 432b3511d0a73ba469bf1dc0053ca516c84b7242
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:56af28afb013ef64d5f9e0c49a2e039482408e1c86f36d85a4423e5fb4a3ccf6
+corpus sha256:c9ceeb34c313ee6d0c0dd49c3f6d8161367af78f2f5a7dcc630af9401d2193c4 seen 210 holdout 205
+oracle .work/tmp/bmp-ico/oracle sha256:5132154a1878f2d292e0755cec5c0b843dfc9a7dbd4d1ef737c3b4f828604e1e
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/bmp-ico sha256:9fc8e047604749675a26b4fc091ce663d78ef1f11f7d35a1ad1608c094d2330e
+dependencies cargo-lock sha256:48af351b7f4737fc37fe9fe6d7565aaf45501ae2e3bc8600b89ebd9cb1983336 tree sha256:87b38eaf3eb782a2ada92c2c095bc981e53eee68f2de89543eb7b047d6536710
+snapshot vendor/img tree bfa50926b217a7ae18246a63fa83946c65e78d50
+run seen exit 0 items 210 210
+run holdout exit 0 items 205 205
+run fuzz exit 0 seed 1797106005315887740 requested 20000 completed 20000
+run anchor make bmp-ico-anchor exit 0
+level source-harness met
+level frozen-browser met: make bmp-ico-anchor
+level integration pending: make closure has not run
