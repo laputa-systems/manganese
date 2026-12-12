@@ -1,5 +1,4 @@
 import base64
-from contextlib import ExitStack, closing
 import json
 import pathlib
 import random
@@ -7,13 +6,14 @@ import struct
 import sys
 import zlib
 from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, closing
 
 import corpus
 
 root = pathlib.Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(root / 'oracle/harness'), str(root / 'oracle/launch')]
-from fuzzdriver import Peer
 import launch
+from fuzzdriver import Peer
 
 
 type AnchorCase = tuple[str, bytes, bytes, bytes]
@@ -94,8 +94,8 @@ def main() -> None:
                     differing_channels.append((name, len(differences), differences[:5]))
             if differing_channels:
                 raise RuntimeError(f'Frozen browser canvas pixel differences (case, count, examples): {differing_channels}')
-            shutdown = session.probe('--close')
-            if not shutdown.get('shutdown', {}).get('ok') or browser.wait(timeout=15) != 0:
+            shutdown = session.probe('--close').get('shutdown')
+            if not isinstance(shutdown, dict) or not shutdown.get('ok') or browser.wait(timeout=15) != 0:
                 raise RuntimeError('frozen browser shutdown failed')
             print(f'anchor {len(cases)} ICC-tagged and untagged PNGs, '
                   f'{sum(len(x) for x in expected) // 4} exact canvas pixels')

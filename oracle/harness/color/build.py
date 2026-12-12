@@ -15,8 +15,12 @@ for line in (out / f'obj/skia/{baseline}.ninja').read_text().splitlines():
     for name in ('defines', 'include_dirs', 'cflags', 'cflags_cc'):
         if line.startswith(name + ' = '):
             flags[name] = shlex.split(line.split(' = ', 1)[1])
-args = sum((flags[name] for name in ('defines', 'include_dirs', 'cflags', 'cflags_cc')), [])
-args = [arg for arg in args if not arg.startswith('-fcrash-diagnostics-dir=')]
+args = [
+    arg
+    for name in ('defines', 'include_dirs', 'cflags', 'cflags_cc')
+    for arg in flags[name]
+    if not arg.startswith('-fcrash-diagnostics-dir=')
+]
 obj = str(lane / 'harness.o')
 subprocess.run([clang, *args, '-isystem', '../../src/build/config/musl-compat/include',
                 '-c', '/lane/oracle/harness/color/harness.cc', '-o', obj],
