@@ -614,3 +614,14 @@ font-match-anchor:
 .PHONY: font-match-embedded
 font-match-embedded:
 	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/tmp/target" RUSTC_WRAPPER=kache FONT_MATCH_ASSETS="$(CURDIR)/.work/tmp/font-match/assets" cargo test --locked --offline --target x86_64-unknown-linux-musl -p font-match --features embedded-fonts
+
+.PHONY: yuv-harness yuv-record yuv-anchor
+yuv-harness:
+	mkdir -p .work/tmp/yuv
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && docker run --rm --network none --user "$$uid:$$gid" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" "$$tag" python3 -B /lane/oracle/harness/yuv/build.py
+
+yuv-record:
+	python3 -B oracle/harness/yuv/record.py
+
+yuv-anchor:
+	python3 -B oracle/harness/yuv/anchor.py
