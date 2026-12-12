@@ -17,6 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from witness_signals import run_interruptible
 
 
+MUSL_LOADER = '/lib/ld-musl-x86_64.so.1'
+RENDERER_LIBS = {'-ldl', '-lpthread', '-lrt', '-lresolv', '-lm', '-lglib-2.0', '-lexpat'}
+EXCLUDED_SUPPORT_ARCHIVES = {'libmount.a', 'libcap.a', 'libseccomp.a', 'libelf.a', 'libbsd.a',
+                             'libstdc++.a', 'libintl.a'}
+
+
 def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None,
         payload: bytes | None = None) -> bytes | None:
     process = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE if payload is not None else None,
@@ -33,6 +39,33 @@ def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | N
     if process.returncode:
         raise subprocess.CalledProcessError(process.returncode, command, output=stdout)
     return stdout
+
+
+def check_native_support(stage: Path, needed: list[str], excluded: set[str], static_expat: bool,
+                         cwd: Path) -> None:
+    allowed = {'libc.musl-x86_64.so.1', 'libglib-2.0.so.0'}
+    if not static_expat:
+        allowed.add('libexpat.so.1')
+    if unexpected := set(needed) - allowed:
+        raise ValueError(f'unexpected renderer DT_NEEDED: {sorted(unexpected)}')
+
+    extracted = stage / 'extracted.tsv'
+    with extracted.open() as reasons:
+        if next(reasons, '').strip() != 'reference\textracted\tsymbol':
+            raise ValueError(f'invalid linker extraction report: {extracted}')
+        for line in reasons:
+            _, provider, _ = line.rstrip('\n').split('\t')
+            name = Path(provider.partition('(')[0]).name
+            if name in excluded:
+                raise ValueError(f'unexpected renderer archive: {provider}')
+
+    dependencies = run([MUSL_LOADER, '--list', str(stage / 'blink-host')], cwd, capture=True, timeout=30)
+    assert dependencies is not None
+    (stage / 'loader-libraries.txt').write_bytes(dependencies)
+    loaded = {Path(line.split()[0]).name for line in dependencies.decode().splitlines() if line.strip()}
+    allowed.update({Path(MUSL_LOADER).name, 'libintl.so.8', 'libpcre2-8.so.0'})
+    if unexpected := loaded - allowed:
+        raise ValueError(f'unexpected renderer loader dependency: {sorted(unexpected)}')
 
 
 def check_session_input(command: list[str], cwd: Path) -> None:
@@ -107,7 +140,14 @@ def main() -> None:
     ignored = ('-Wl,--version-script=', '-Wl,--thinlto-cache-dir=', '-Wl,--thinlto-cache-policy=',
                '-Wl,--icf=', '-rdynamic', '-Wl,-mllvm,-enable-ext-tsp-block-placement')
     ldflags = [flag for flag in shlex.split(variables['ldflags']) if not flag.startswith(ignored)]
-    libs = shlex.split(variables.get('libs', ''))
+    chrome_libs = shlex.split(variables['libs'])
+    compiler_runtime = [lib for lib in chrome_libs if Path(lib).name == 'libclang_rt.builtins-x86_64.a']
+    if len(compiler_runtime) != 1 or not RENDERER_LIBS <= set(chrome_libs):
+        raise ValueError('unexpected production runtime library flags')
+    libs = [*compiler_runtime, *(lib for lib in chrome_libs if lib in RENDERER_LIBS)]
+    excluded = EXCLUDED_SUPPORT_ARCHIVES | {
+        f'lib{lib[2:]}.a' for lib in chrome_libs if lib.startswith('-l') and lib not in RENDERER_LIBS
+    }
     if args.static_expat:
         archive = args.static_expat.resolve(strict=True)
         with archive.open('rb') as source_file:
@@ -161,20 +201,21 @@ def main() -> None:
         program = subprocess.check_output([str(args.readelf), '-l', str(binary)], text=True)
         dynamic = subprocess.check_output([str(args.readelf), '-d', str(binary)], text=True)
         needed = re.findall(r'\(NEEDED\).*?\[([^]]+)\]', dynamic)
-        if not re.search(r'Type:\s+DYN\b', headers) or '/lib/ld-musl-x86_64.so.1' not in program:
+        if not re.search(r'Type:\s+DYN\b', headers) or MUSL_LOADER not in program:
             raise ValueError(f'unexpected executable ABI: needed={needed}')
         print(f'native shared libraries: {needed}', flush=True)
         if needed != ['libc.musl-x86_64.so.1']:
             print('reference is not qualified for the appliance musl-only library contract', flush=True)
         with (stage / 'undefined-dynamic.txt').open('wb') as symbols:
             subprocess.run([str(args.readelf.with_name('llvm-nm')), '-D', '--undefined-only', str(binary)], stdout=symbols, check=True)
+        check_native_support(stage, needed, excluded, args.static_expat is not None, out)
         for name in ('icudtl.dat', 'snapshot_blob.bin'):
             shutil.copyfile(out / name, stage / name)
         os.chmod(stage, 0o755)
         os.rename(stage, output)
         binary = output / 'blink-host'
         artifacts = [str(output / 'icudtl.dat'), str(output / 'snapshot_blob.bin')]
-        for launcher in ([str(binary)], ['/lib/ld-musl-x86_64.so.1', str(binary)]):
+        for launcher in ([str(binary)], [MUSL_LOADER, str(binary)]):
             for flags, expected in (([], 'Blink document'), (['--script'], 'JS mutation λ')):
                 text = run([*launcher, *artifacts, *flags], out, capture=True, timeout=30)
                 if text != expected.encode():

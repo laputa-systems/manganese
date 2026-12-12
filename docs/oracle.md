@@ -209,6 +209,58 @@ has digest `925ef27ae02d34b788eb33352b05fde2d3a8290020410d2f3ccd3749095b7ceb`.
 Skia, V8 and other inputs outside the Blink directory need separate accounting
 at the embedded renderer link.
 
+### Native support libraries
+
+The observed targets are the Cargo Blink/V8 reference, the three retained
+decoder archives and their Cargo test executables, and `network-role-witness`.
+The renderer reference links V8 from the production GN graph. The standalone
+V8 monolith is still exploratory. The shipping `chrome` link and its runtime
+inventory are pending.
+
+| Support family | Evidence and disposition |
+| --- | --- |
+| GLib, GObject, GModule, GThread and GIO | In `extracted.tsv`, `libbase.a(current_thread.o)` extracts `message_pump_glib.o`. The renderer's dynamic imports include `g_main_context_default` and `g_source_attach`. The witness links `libglib-2.0.so.0`; GObject, GModule, GThread and GIO are absent from the loader closure and their flags are removed. The `use_glib=false` GN graph selects `message_pump_epoll.cc`, but the production `chrome` plan still names GIO and GLib from other targets. Full no-GLib renderer qualification remains open. |
+| libintl and PCRE2 | The loader resolves `libintl.so.8` and `libpcre2-8.so.0` through GLib. The direct `-lintl` flag is removed. Both shared dependencies remain until GLib is cut. |
+| libffi, libuuid, libudev, libatomic | The pinned Chrome edge named each of these libraries. Each was absent from the renderer extraction report, corresponding dynamic imports and loader closure. The witness drops all four flags. `libc++`'s extracted `atomic.o` supplies C++ atomic wait support independently of `libatomic`. |
+| libmount, libcap, libseccomp, libelf and libbsd | No named provider was extracted and none appears in the renderer loader closure or decoder archive's unresolved ABI. |
+| C++ runtime and unwinders | The renderer extracts Chromium's static `libc++.a` and `libc++abi.a`. `llvm-nm` on the native inputs shows C++ allocation and guard calls such as `_Znwm` and `__cxa_guard_acquire`. The Cargo links pull `unwind-dw2.o` and `unwind-dw2-fde-dip.o` from the campaign `libgcc_s.a` alias for `libgcc_eh.a`. These compiler ABI consumers are open. The decoder archives themselves have no C++ ABI imports. |
+| Compiler builtins | The renderer and Cargo witness maps contain Rust's static `compiler_builtins` rlib. The production Clang `compiler-rt` archive is an explicit renderer link input, with no extracted members in the observed Cargo link. |
+| System shims | The renderer uses musl for `dlopen` and `dlsym`. Each decoder archive has only musl-provided unresolved symbols, including `__stack_chk_fail`, C/POSIX routines and, for H.264, math functions. `make video-static` verifies that each decoder executable needs only musl. The network-role witness also needs only musl. |
+| Other Chrome link flags | The renderer link drops the unused NSS/NSPR, ATK/AT-SPI, D-Bus, xkbcommon, GBM and zlib shared link flags. The pinned static Expat archive is still used for the [Skia consumer](#static-expat-for-the-renderer-reference). |
+
+Rebuild using the [renderer witness recipe](../oracle/harness/blink-embed/README.md).
+`blink-host.map` records the final section providers, `extracted.tsv` records
+archive members and the symbols that selected them, `undefined-dynamic.txt`
+records executable imports, and `loader-libraries.txt` records the musl
+startup closure. The link guard rejects unexpected `DT_NEEDED` entries, blocked
+archives with extracted members and unexpected loader dependencies. Run its
+negative controls with `python3 -B oracle/harness/blink-embed/selftest.py`.
+To seed a real library, repeat the container recipe with a fresh output and
+`-e LD_PRELOAD=/usr/lib/libuuid.so.1` before the image argument. The reference
+exits 1 with `unexpected renderer loader dependency: ['libuuid.so.1']`.
+The clean link starts with musl, GLib, libintl and PCRE2. Tracing the plain and
+scripted DOM runs with `strace -f -e trace=open,openat,openat2` showed only
+GLib, libintl and PCRE2 opened as shared libraries on the musl host. Runtime
+`dlopen` paths still need qualification under the shipping launcher.
+
+Run `make video-harness` to rebuild and verify the archive pins. To reproduce
+the decoder ABI and link census, run from the repository root after the rebuild:
+
+```sh
+export TMPDIR="$PWD/.work/tmp" CARGO_TARGET_DIR="$PWD/.work/tmp/target"
+for codec in av1 h264 vpx; do
+  llvm-nm --undefined-only "$TMPDIR/video/first/libmn_$codec.a" || exit
+  flock /tmp/stuff-build-slot-3.lock cargo rustc --locked --offline \
+    --target x86_64-unknown-linux-musl -p "video-$codec" --bin "video-$codec" \
+    -- -Clink-arg=-Wl,-Map="$TMPDIR/video-$codec.map" || exit
+done
+make video-static
+flock /tmp/stuff-build-slot-3.lock cargo rustc --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch --bin network-role-witness \
+  -- -Clink-arg=-Wl,-Map="$TMPDIR/network-role.map"
+llvm-readelf -d "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/network-role-witness"
+```
+
 ### Static Expat for the renderer reference
 
 The renderer link pulls Skia’s JPEG metadata decoder through its paint preview
