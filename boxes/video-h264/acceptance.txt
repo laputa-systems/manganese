@@ -1,0 +1,18 @@
+version 2
+box video-h264
+revision 311aa0c428a1ab42e15166c022a8af77ba2cf2ee
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:6393fb4ab63471467d10382e95894a06bac098bcf83648da6dcf7e5ba618fea6
+corpus sha256:1265626e8458fbb0cab33841eabfd3d0b1c582fe3fffb06210b93f08348d8b7c seen 72 holdout 72
+oracle .work/tmp/video/oracle-h264 sha256:fc9dc86f2af2aa80e84caa6281182398d919bbed688d7799c8b0161c7c5cb3d6
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/video-h264 sha256:a5bbacae6150b1a11fc50b78c09171302ca416fd0262572d3a0d7812efc91d51
+dependencies cargo-lock sha256:ae987a4c777b29fd612d83f19595d18f875d6b75858a14ed2c261ac1d77f7a97 tree sha256:16ecdbc35e9b1e53ee2f00aab06d8a7a3b8abb3ec6a6f7145290daa95429666f
+run seen exit 0 items 72 72
+run holdout exit 0 items 72 72
+run fuzz exit 0 seed 12122026 requested 20000 completed 20000
+run anchor make video-h264-anchor exit 0
+level source-harness met
+level frozen-browser met: make video-h264-anchor
+level integration pending: make closure has not run

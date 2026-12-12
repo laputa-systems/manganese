@@ -1,0 +1,6 @@
+[package]
+name = "video-frame"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+license = "BSD-3-Clause"

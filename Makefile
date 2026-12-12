@@ -681,3 +681,19 @@ audio-decode-anchor:
 
 audio-decode-pcm-anchor:
 	python3 -B oracle/harness/audio-decode/anchor.py --decode-only
+.PHONY: video-harness video-record video-av1-anchor video-h264-anchor video-vpx-anchor
+video-harness:
+	mkdir -p .work/tmp/video
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && docker run --rm --network none --user "$$uid:$$gid" -v manganese-oracle-work-amd64:/work:ro -v "$(CURDIR):/lane" -w /work/out/chromium-wayland-release "$$tag" python3 -B /lane/oracle/harness/video/build.py
+	cd .work/tmp/video/first && sha256sum -c ../../../../crates/video-frame/archives.sha256
+
+video-record:
+	python3 -B oracle/harness/video/browser.py
+	python3 -B oracle/harness/video/corpus.py
+
+video-av1-anchor video-h264-anchor video-vpx-anchor:
+	python3 -B oracle/harness/video/anchor.py $(@:-anchor=)
+
+.PHONY: video-static
+video-static:
+	python3 -B oracle/harness/video/static.py
