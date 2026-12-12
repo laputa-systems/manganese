@@ -656,3 +656,17 @@ font-sanitize-record:
 
 font-sanitize-anchor:
 	python3 -B oracle/harness/font-sanitize/anchor.py
+
+.PHONY: mojo-harness mojo-record mojo-anchor
+mojo-harness:
+	mkdir -p .work/tmp/mojo
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && \
+	docker run --rm --network none --user "$$uid:$$gid" \
+		--mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly \
+		--mount "type=bind,src=$(CURDIR),dst=/lane" "$$tag" python3 -B /lane/oracle/harness/mojo/build.py
+
+mojo-record:
+	python3 -B oracle/harness/mojo/record.py
+
+mojo-anchor:
+	python3 -B oracle/harness/mojo/anchor.py
