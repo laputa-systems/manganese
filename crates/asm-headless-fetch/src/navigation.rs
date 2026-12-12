@@ -691,7 +691,7 @@ impl NavigationService {
         }
         let network_diagnostics = matches!(transport, TransportConfig::Process(_)).then(|| Arc::new(OnceLock::new()));
         let diagnostics = network_diagnostics.clone();
-        let (endpoint, receiver) = Endpoint::start_browser(address, launch::config(), registry)?;
+        let (endpoint, receiver) = Endpoint::start_browser(address, launch::embedded_config(), registry)?;
         let clears = endpoint.register_cache_owner()?;
         let storage_requests = endpoint.register_local_storage()?;
         let cookie_requests = endpoint.register_cookie_owner()?;
@@ -707,22 +707,18 @@ impl NavigationService {
             let cookie_cleanup = BrowserStoreCleanup::default();
             let executor = Rc::new(smol::LocalExecutor::new());
             let mut cookie_settings = net_policy::CookieSettings::new();
-            if let Some(profile) = &profile {
-                match profile_preferences::Preferences::load(&profile.directory) {
-                    Ok(preferences) => cookie_settings.set_block_third_party_cookies(
-                        preferences.document().get("profile").and_then(|profile| profile.get("cookie_controls_mode"))
-                            .and_then(serde_json_lenient::Value::as_i64) == Some(1),
-                    ),
-                    Err(error) => eprintln!("loading profile cookie settings: {error}"),
+            let preferences = profile.as_ref().map(|profile| profile_preferences::Preferences::load(&profile.directory));
+            let (https_upgrades, allowance_writer) = match (&profile, &preferences) {
+                (Some(profile), Some(Ok(preferences))) => {
+                    cookie_settings.set_block_third_party_cookies(preferences.blocks_third_party_cookies());
+                    let (policy, writer) = HttpAllowance::from_preferences(profile.directory.clone(), preferences);
+                    (policy, Some(writer))
                 }
-            }
-            let (https_upgrades, allowance_writer) = match profile.as_ref().map(|profile| HttpAllowance::open(profile.directory.clone())).transpose() {
-                Ok(Some((policy, writer))) => (policy, Some(writer)),
-                Ok(None) => (HttpAllowance::default(), None),
-                Err(error) => {
-                    eprintln!("loading HTTP fallback allowances: {error}");
+                (_, Some(Err(error))) => {
+                    eprintln!("loading profile preferences: {error}");
                     (HttpAllowance::default(), None)
                 }
+                _ => (HttpAllowance::default(), None),
             };
             let mut transport = transport;
             let (cookies, cookie_store, history, disk, filters, transport_security, hsts_writer) = match profile {
@@ -733,7 +729,10 @@ impl NavigationService {
                         Ok(state) => state,
                         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                     };
-                    let filters = match adblock_seed.as_ref().map(|seed| crate::adblock_seed::ProfileFilters::open(seed, &directory)).transpose() {
+                    let filters = match adblock_seed.as_ref().map(|seed| match preferences.expect("profile has preferences") {
+                        Ok(preferences) => crate::adblock_seed::ProfileFilters::open(seed, &preferences),
+                        Err(error) => Err(io::Error::other(error)),
+                    }).transpose() {
                         Ok(filters) => filters.flatten(),
                         Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
                     };

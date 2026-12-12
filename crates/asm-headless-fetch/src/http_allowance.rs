@@ -26,12 +26,11 @@ struct Changes {
 }
 
 impl HttpAllowance {
-    pub(crate) fn open(root: PathBuf) -> io::Result<(Self, Writer)> {
-        let preferences = Preferences::load(&root).map_err(io::Error::other)?;
+    pub(crate) fn from_preferences(root: PathBuf, preferences: &Preferences) -> (Self, Writer) {
         let policy = HttpsUpgrades::from_allowances(preferences.http_allowances());
         let (notify, pending) = smol::channel::bounded(1);
-        Ok((Self { policy: RefCell::new(policy), changes: Some(Changes { entries: RefCell::default(), notify }) },
-            Writer { root, pending }))
+        (Self { policy: RefCell::new(policy), changes: Some(Changes { entries: RefCell::default(), notify }) },
+            Writer { root, pending })
     }
 
     pub(crate) fn destination(&self, url: &Url) -> Option<Url> {

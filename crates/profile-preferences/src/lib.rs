@@ -188,6 +188,12 @@ impl Preferences {
         &self.document
     }
 
+    /// Chromium's cookie controls mode 1 blocks third-party cookies in an ordinary profile.
+    pub fn blocks_third_party_cookies(&self) -> bool {
+        self.document.get("profile").and_then(|profile| profile.get("cookie_controls_mode"))
+            .and_then(Value::as_i64) == Some(1)
+    }
+
     /// The nested `adblock.enabled` flag, or the reason it is not a boolean.
     pub fn adblock(&self) -> Adblock {
         match self.document.get("adblock") {

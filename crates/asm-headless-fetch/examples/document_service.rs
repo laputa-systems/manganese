@@ -1,50 +1,38 @@
 use std::error::Error;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::process::Command;
 
 use asm_headless_fetch::network_role::{self, NetworkRole};
-use asm_headless_fetch::{NavigationProfile, NavigationService};
+use asm_headless_fetch::NavigationService;
 use diagnostics::OwnedValue;
-use net_policy::hsts::HstsPreloads;
 use serde_json_lenient::json;
 
+#[path = "document_service/startup.rs"]
+mod startup;
+
 fn main() -> Result<(), Box<dyn Error>> {
+    let browser = match startup::Launch::parse(std::env::args_os().skip(1))? {
+        startup::Launch::Browser(browser) => browser,
+        startup::Launch::Network(relay) => {
+            network_role::install_broken_pipe_policy()?;
+            return Ok(network_role::serve_with_inherited_trust_anchor(relay)?);
+        }
+    };
+    let environment = startup::Environment::read()?;
+    let trace_network = environment.trace_network;
+    let profile = browser.navigation_profile(environment)?;
     network_role::install_broken_pipe_policy()?;
-    let mut arguments = std::env::args_os().skip(1);
-    let first = arguments.next().ok_or("expected the fixture trust anchor path")?;
-    if first == "--network-role" {
-        if arguments.next().is_some() { return Err("unexpected network role argument".into()); }
-        network_role::serve_with_inherited_trust_anchor(SocketAddr::from((Ipv4Addr::LOCALHOST, 1080)))?;
-        return Ok(());
-    }
-    let mut adblock_seed = None;
-    let mut restore = false;
-    let mut cookie_witness = false;
-    for argument in arguments {
-        if argument == "--restore-last-session" { restore = true; }
-        else if argument == "--cookie-cross-site-witness" { cookie_witness = true; }
-        else if adblock_seed.is_none() { adblock_seed = Some(argument.into()); }
-        else { return Err("expected the trust anchor, optional adblock seed, and restore flag".into()); }
-    }
-    let hsts_preloads = if let Some(path) = std::env::var_os("MANGANESE_HSTS_PRELOAD") {
-        Some(HstsPreloads::from_hydrogen_snapshot(&std::fs::read(path)?)?)
-    } else { None };
-    let mut command = Command::new(std::env::current_exe()?);
-    command.arg("--network-role");
     let directory = Path::new("/etc/chromium/policies/managed");
     let policy = managed_policy(directory)?;
-    let anchor = std::fs::read(first)?;
-    let role = NetworkRole::spawn_with_managed_ca_certificates(command, &anchor, &policy.certificates, policy.auth_schemes.as_deref())?;
-    let profile = NavigationProfile { directory: "/profile".into(), disk_cache_root: Some("/tmp/cache".into()), adblock_seed, hsts_preloads };
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 9221));
-    let service = if restore { NavigationService::restore_with_profile_and_network_role(address, profile, role)? }
-        else { NavigationService::start_with_profile_and_network_role(address, profile, role)? };
-    let trace = if std::env::var_os("MANGANESE_NETWORK_TRACE").is_some_and(|value| value == "1") {
+    let anchor = std::fs::read(&browser.trust_anchor)?;
+    let role = NetworkRole::spawn_with_managed_ca_certificates(browser.network_command(), &anchor,
+        &policy.certificates, policy.auth_schemes.as_deref())?;
+    let service = if browser.restore { NavigationService::restore_with_profile_and_network_role(browser.debugger, profile, role)? }
+        else { NavigationService::start_with_profile_and_network_role(browser.debugger, profile, role)? };
+    let trace = if trace_network {
         service.enable_network_diagnostics()
     } else { None };
-    if cookie_witness { cookie_cross_site_witness(&service)?; }
+    if browser.cookie_witness { cookie_cross_site_witness(&service)?; }
     service.wait_for_shutdown()?;
     if let Some(trace) = trace { write_network_trace(trace.take())?; }
     Ok(())

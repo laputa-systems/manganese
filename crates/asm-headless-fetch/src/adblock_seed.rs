@@ -15,8 +15,7 @@ pub(crate) struct ProfileFilters {
 }
 
 impl ProfileFilters {
-    pub(crate) fn open(root: &Path, profile: &Path) -> io::Result<Option<Self>> {
-        let preferences = Preferences::load(profile).map_err(io::Error::other)?;
+    pub(crate) fn open(root: &Path, preferences: &Preferences) -> io::Result<Option<Self>> {
         if matches!(preferences.adblock(), Adblock::Enabled(false)) { return Ok(None); }
         let helium = preferences.document().get("helium").and_then(|value| value.get("adblock"));
         let exceptions = helium.and_then(|adblock| adblock.get("site_exceptions")).and_then(Value::as_array)
@@ -185,7 +184,8 @@ mod tests {
         let seed = std::env::var_os("MANGANESE_ADBLOCK_SEED").expect("set the verified filter bundle directory");
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("empty-filter-profile-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
-        let filters = ProfileFilters::open(Path::new(&seed), &root).unwrap().expect("Hydrogen enables adblock by default");
+        let preferences = profile_preferences::Preferences::load(&root).unwrap();
+        let filters = ProfileFilters::open(Path::new(&seed), &preferences).unwrap().expect("Hydrogen enables adblock by default");
         assert!(filters.document("http://fixture.test/page/bouncy.php?ad=1").unwrap().blocked);
         assert!(!filters.document("http://fixture.test/ordinary").unwrap().blocked);
         use manganese_adblock::{RequestContext, ResourceType};

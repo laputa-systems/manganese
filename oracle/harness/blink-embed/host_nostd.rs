@@ -5,6 +5,9 @@ mod observer;
 
 use core::ffi::{CStr, c_void};
 
+static ICU_DATA: &[u8] = include_bytes!(env!("BLINK_ICU_DATA"));
+static V8_SNAPSHOT: &[u8] = include_bytes!(env!("BLINK_V8_SNAPSHOT"));
+
 #[repr(C)]
 struct NavigationInput {
     url: *const u8,
@@ -18,7 +21,7 @@ unsafe extern "C" {
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
-    fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
+    fn memfd_create(name: *const core::ffi::c_char, flags: core::ffi::c_uint) -> i32;
     fn close(fd: i32) -> i32;
     fn read(fd: i32, buffer: *mut c_void, length: usize) -> isize;
     fn write(fd: i32, buffer: *const c_void, length: usize) -> isize;
@@ -47,14 +50,30 @@ fn fill(mut buffer: &mut [u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn output(mut bytes: &[u8]) -> Result<(), ()> {
+fn write_all(fd: i32, mut bytes: &[u8]) -> Result<(), ()> {
     while !bytes.is_empty() {
-        // SAFETY: stdout is inherited and this initialized slice remains live until write returns.
-        let sent = unsafe { write(1, bytes.as_ptr().cast(), bytes.len()) };
+        // SAFETY: the initialized slice remains readable until write returns.
+        let sent = unsafe { write(fd, bytes.as_ptr().cast(), bytes.len()) };
         if sent <= 0 { return Err(()); }
         bytes = bytes.get(sent as usize..).ok_or(())?;
     }
     Ok(())
+}
+
+fn output(bytes: &[u8]) -> Result<(), ()> { write_all(1, bytes) }
+
+fn embedded_file(name: &CStr, bytes: &[u8]) -> Result<i32, ()> {
+    const MFD_CLOEXEC: core::ffi::c_uint = 1;
+    const MFD_NOEXEC_SEAL: core::ffi::c_uint = 8;
+    // SAFETY: name is a live C string and the flags are Linux memfd flags.
+    let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC | MFD_NOEXEC_SEAL) };
+    if fd < 0 { return Err(()); }
+    if write_all(fd, bytes).is_err() {
+        // SAFETY: the successful memfd call gave this function sole ownership.
+        unsafe { close(fd) };
+        return Err(());
+    }
+    Ok(fd)
 }
 
 struct Lifecycle<'a> {
@@ -192,12 +211,12 @@ fn main() -> std::process::ExitCode {
 /// The C runtime supplies `argc` readable argument pointers to live NUL-terminated strings.
 #[cfg_attr(not(feature = "std"), unsafe(export_name = "main"))]
 pub unsafe extern "C" fn run(argc: i32, argv: *const *const u8) -> i32 {
-    if argv.is_null() || argc < 3 { return 1; }
+    if argv.is_null() || argc < 1 { return 1; }
     // SAFETY: the runtime guarantees argc argument pointers and their NUL-terminated contents.
     let args = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
     // SAFETY: the caller guarantees every argument is a live C string.
     let arg = |ptr: &*const u8| unsafe { CStr::from_ptr((*ptr).cast()) };
-    let mut documents = match &args[3..] {
+    let mut documents = match &args[1..] {
         [] => Documents::Baseline,
         [mode] if arg(mode).to_bytes() == b"--script" => Documents::Script,
         [mode] if arg(mode).to_bytes() == b"--session" => Documents::Session,
@@ -206,16 +225,12 @@ pub unsafe extern "C" fn run(argc: i32, argv: *const *const u8) -> i32 {
         [mode, url, mime] if arg(mode).to_bytes() == b"--navigation" => Documents::Navigation(arg(url), arg(mime)),
         _ => return 1,
     };
-    // SAFETY: these paths are NUL-terminated; read-only opens require no mode argument.
-    let icu_fd = unsafe { open(args[1].cast(), 0) };
-    if icu_fd < 0 { return 1; }
-    // SAFETY: args[2] is the live NUL-terminated snapshot path.
-    let snapshot_fd = unsafe { open(args[2].cast(), 0) };
-    if snapshot_fd < 0 {
+    let Ok(icu_fd) = embedded_file(c"manganese-icu", ICU_DATA) else { return 1; };
+    let Ok(snapshot_fd) = embedded_file(c"manganese-v8-snapshot", V8_SNAPSHOT) else {
         // SAFETY: the host still owns the successful ICU open.
         unsafe { close(icu_fd) };
         return 1;
-    }
+    };
     // SAFETY: the bridge owns both descriptors and synchronously drives documents before releasing its frame.
     unsafe { manganese_blink_run(icu_fd, snapshot_fd, matches!(documents, Documents::Script | Documents::SessionScript),
         (&raw mut documents).cast(), drive) }

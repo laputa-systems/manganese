@@ -50,8 +50,9 @@ for unexpected libraries before publishing the output. See the
 The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
-The host opens the pinned ICU data and V8 snapshot and passes their descriptors
-to Chromium. With JavaScript disabled, direct and explicit musl-loader execution
+The build embeds the pinned ICU data and V8 snapshot in the witness ELF. The
+host creates anonymous files for the two Chromium descriptor APIs. With
+JavaScript disabled, direct and explicit musl-loader execution
 both returned `Blink document`. With JavaScript enabled, both returned
 `JS mutation λ`. Rust checked the immediate value and the observer payload;
 Blink read the mutated node after the exception and recovery check.
@@ -75,7 +76,7 @@ without competing definitions. Omit `--cargo-host` to reproduce the no-std
 reference with the same production graph. Neither route proves cross-runtime
 unwinding or allocation interoperability. The host uses panic=abort.
 
-The reference still needs GLib, ICU data and the V8 snapshot. Its production
+The reference still needs system GLib and its dependencies at runtime. Its production
 Chrome link edge supplies V8 together with Blink. The separate
 [`v8_monolith` probe](../../probes/engine/linux/README.md) generates a
 different graph without the external snapshot. Static Expat
@@ -103,8 +104,6 @@ export HYDROGEN_CHROME="$TMPDIR/browser/chromium-156.0.8078.79-r2-linux-x86_64-m
     --browser "$HYDROGEN_CHROME" --scratch "$TMPDIR" --output "$TMPDIR/script-dom" --lifecycle-output "$TMPDIR/script-events"
 )
 export MANGANESE_BLINK_HOST="$BLINK_OUTPUT/blink-host"
-export MANGANESE_BLINK_ICU="$BLINK_OUTPUT/icudtl.dat"
-export MANGANESE_BLINK_SNAPSHOT="$BLINK_OUTPUT/snapshot_blob.bin"
 export MANGANESE_BLINK_ORACLE="$TMPDIR/dom" MANGANESE_BLINK_LIFECYCLE="$TMPDIR/events"
 blink_test() {
   flock /tmp/stuff-build-slot-1.lock cargo test --locked --offline --target x86_64-unknown-linux-musl \

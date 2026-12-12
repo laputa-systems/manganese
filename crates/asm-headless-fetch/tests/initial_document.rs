@@ -929,12 +929,10 @@ fn navigation_completion_carries_the_final_redirect_url_and_response() {
 }
 
 #[test]
-#[ignore = "requires the retained Blink reference executable and pinned data"]
+#[ignore = "requires the retained Blink reference executable and Hydrogen observations"]
 fn completed_navigation_reaches_blink() {
     asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
     let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink reference executable");
-    let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
-    let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
     let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
     let observations: Vec<_> = oracle.lines().collect();
     assert_eq!(observations.len(), 8, "two Hydrogen observations");
@@ -956,7 +954,7 @@ fn completed_navigation_reaches_blink() {
         let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
             .map(|(_, value)| std::str::from_utf8(value).unwrap()).expect("response content type");
         let mut command = Command::new("timeout");
-        command.args(["-k", "5", "30"]).arg(&executable).arg(&icu).arg(&snapshot)
+        command.args(["-k", "5", "30"]).arg(&executable).env_clear()
             .arg("--navigation").arg(&document.final_url).arg(mime)
             .stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut process = BlinkProcess::spawn(&mut command).expect("the Blink witness starts");
@@ -971,7 +969,7 @@ fn completed_navigation_reaches_blink() {
 }
 
 #[test]
-#[ignore = "requires the retained Blink session executable and pinned data"]
+#[ignore = "requires the retained Blink session executable and Hydrogen observations"]
 fn consecutive_navigations_reach_one_blink_frame() {
     compare_blink_session(None);
 }
@@ -985,8 +983,6 @@ fn page_exception_and_microtasks_reach_one_blink_frame() {
 fn compare_blink_session(page_script: Option<&str>) {
     asm_headless_fetch::network_role::install_broken_pipe_policy().unwrap();
     let executable = std::env::var_os("MANGANESE_BLINK_HOST").expect("Blink session executable");
-    let icu = std::env::var_os("MANGANESE_BLINK_ICU").expect("pinned ICU data");
-    let snapshot = std::env::var_os("MANGANESE_BLINK_SNAPSHOT").expect("pinned V8 snapshot");
     let oracle = std::fs::read_to_string(std::env::var_os("MANGANESE_BLINK_ORACLE").expect("Hydrogen observations")).unwrap();
     let observations: Vec<_> = oracle.lines().collect();
     let fields_per_page = if page_script.is_some() { 5 } else { 4 };
@@ -1019,7 +1015,7 @@ fn compare_blink_session(page_script: Option<&str>) {
     let first_url = observations[0].strip_suffix("/first").unwrap().to_owned() + "/redirect";
     let (mut probe, frame, mut probe_output) = create_retained(&service, &first_url, "attach");
     let mut command = Command::new("timeout");
-    command.args(["-k", "5", "60"]).arg(&executable).arg(&icu).arg(&snapshot).arg(mode)
+    command.args(["-k", "5", "60"]).arg(&executable).arg(mode).env_clear()
         .stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut process = BlinkProcess::spawn(&mut command).expect("the Blink session starts");
     let mut previous_loader = None;
