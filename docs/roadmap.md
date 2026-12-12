@@ -140,9 +140,7 @@ M0 items may add files under `oracle/frozen/<inventory>/` and extend `oracle/fro
 | `yuv` | K12 | libyuv port | Evidence: strided 8/10/12-bit YUV to RGBA8/BGRA8, crops, rotation, chroma expansion and 8-bit point scaling; the frozen-browser level covers 84 comparisons |
 | `codec-licensing` | K19, K20 | records only | — |
 | `common-codecs` | B09 | std, existing crates | — |
-| `native-support` | Q09 | removal of each native support library by consumer | Partial (merge `8bad1919`): the Blink/V8 witness drops unused Chrome link flags (libffi, libuuid, libudev, libatomic) and a guard rejects their return in direct ELF deps, archive members and the musl startup closure. Inventory in `docs/oracle.md#native-support-libraries`. GLib, GIO, libintl and PCRE2 removed (merge `Recorded resolution for 'oracle/harness/blink-embed/README.md'.
-Recorded resolution for 'oracle/harness/blink-embed/reference.py'.
-fcb28dc4`): the witness builds with `use_glib=false` and `use_gio=false` through `prepare-noglib.py`, runs on Chromium's epoll pump, and needs only `libc.musl-x86_64.so.1`; a seeded GLib preload fails the guard. Static libc++, libc++abi and `libgcc_eh` stay as the native engines' retained runtime under decision 19. Open: shipping-binary link qualification and offline native artifact provenance |
+| `native-support` | Q09 | removal of each native support library by consumer | Partial (merge `8bad1919`): the Blink/V8 witness drops unused Chrome link flags (libffi, libuuid, libudev, libatomic) and a guard rejects their return in direct ELF deps, archive members and the musl startup closure. Inventory in `docs/oracle.md#native-support-libraries`. GLib, GIO, libintl and PCRE2 removed (merge `fcb28dc4`): the witness builds with `use_glib=false` and `use_gio=false` through `prepare-noglib.py`, runs on Chromium's epoll pump, and needs only `libc.musl-x86_64.so.1`; a seeded GLib preload fails the guard. Static libc++, libc++abi and `libgcc_eh` stay as the native engines' retained runtime under decision 19. Open: shipping-binary link qualification and offline native artifact provenance |
 
 ### M3 — services on Smolith (*box* unless marked)
 
