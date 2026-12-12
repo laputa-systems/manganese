@@ -578,3 +578,14 @@ glyph-outlines-record:
 
 glyph-outlines-anchor:
 	python3 -B oracle/harness/glyph-outlines/anchor.py
+
+.PHONY: font-sanitize-harness font-sanitize-record font-sanitize-anchor
+font-sanitize-harness:
+	mkdir -p .work/tmp/font-sanitize
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane "$$tag" python3 -B /lane/oracle/harness/font-sanitize/build.py
+
+font-sanitize-record:
+	python3 -B oracle/harness/font-sanitize/record.py
+
+font-sanitize-anchor:
+	python3 -B oracle/harness/font-sanitize/anchor.py
