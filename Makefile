@@ -450,6 +450,19 @@ jpeg-decode-harness:
 	mkdir -p .work/tmp/jpeg-decode
 	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane -e TMPDIR=/lane/.work/tmp/jpeg-decode "$$tag" python3 -B /lane/oracle/harness/jpeg-decode/build.py
 
+.PHONY: shaping-harness
+shaping-harness:
+	mkdir -p .work/tmp/shaping
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && docker run --rm --network none --user "$$uid:$$gid" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" -e TMPDIR=/lane/.work/tmp/shaping "$$tag" python3 -B /lane/oracle/harness/shaping/build.py
+
+.PHONY: shaping-record
+shaping-record:
+	PYTHONPATH=oracle/harness python3 -B oracle/harness/shaping/record.py
+
+.PHONY: shaping-anchor
+shaping-anchor:
+	PYTHONPATH=oracle/harness python3 -B oracle/harness/shaping/anchor.py
+
 .PHONY: jpeg-decode-anchor
 jpeg-decode-anchor:
 	PYTHONPATH=oracle/harness/jpeg-decode python3 -B oracle/harness/jpeg-decode/anchor.py

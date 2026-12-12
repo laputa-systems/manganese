@@ -1,0 +1,10 @@
+[package]
+name = "shaping"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+harfrust = { git = "https://github.com/laputa-systems/harfrust", rev = "fbff7e563b4e512686c9e627d91a147ba4ee2402", features = ["icu"] }
+read-fonts = "=0.43.3"
+skrifa = { version = "=0.46.2", default-features = false, features = ["std"] }
