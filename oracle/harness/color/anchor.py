@@ -15,7 +15,6 @@ sys.path[:0] = [str(root / 'oracle/harness'), str(root / 'oracle/launch')]
 import launch
 from fuzzdriver import Peer
 
-
 type AnchorCase = tuple[str, bytes, bytes, bytes]
 
 
