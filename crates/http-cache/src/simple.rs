@@ -56,12 +56,27 @@ pub struct SparseStreams {
 #[derive(Debug)]
 pub struct SimpleCache {
     directory: PathBuf,
+    brokered: bool,
     operations: Mutex<()>,
 }
 
 impl SimpleCache {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
-        Self { directory: directory.into(), operations: Mutex::new(()) }
+        Self { directory: directory.into(), brokered: false, operations: Mutex::new(()) }
+    }
+
+    /// Uses an existing absolute directory pinned by a file broker. The broker
+    /// must reject symlink traversal on absolute unlink, including index-dir.
+    ///
+    /// # Errors
+    /// Returns InvalidInput for a relative directory.
+    pub fn brokered(directory: PathBuf) -> io::Result<Self> {
+        if !directory.is_absolute() { return Err(ErrorKind::InvalidInput.into()); }
+        Ok(Self { directory, brokered: true, operations: Mutex::new(()) })
+    }
+
+    fn ensure_directory(&self) -> io::Result<()> {
+        if self.brokered { Ok(()) } else { fs::create_dir_all(&self.directory) }
     }
 
     /// Returns no entry when the file is absent, and InvalidData for a corrupt entry.
@@ -104,7 +119,7 @@ impl SimpleCache {
         if data_len > MAX_ENTRY_DATA { return Err(too_large()); }
         let bytes = encode(key.as_bytes(), metadata, body)?;
         let _operation = self.begin_operation()?;
-        fs::create_dir_all(&self.directory)?;
+        self.ensure_directory()?;
         self.check_replacement(key)?;
         self.make_room(key, bytes.len())?;
         self.invalidate_index()?;
@@ -125,7 +140,7 @@ impl SimpleCache {
         let sparse = encode_sparse(key.as_bytes(), metadata.len(), ranges)?;
         let dense = encode(key.as_bytes(), metadata, &[])?;
         let _operation = self.begin_operation()?;
-        fs::create_dir_all(&self.directory)?;
+        self.ensure_directory()?;
         self.check_replacement(key)?;
         self.make_room(key, sparse.len() + dense.len())?;
         let pending_sparse = self.stage(key, &sparse)?;
@@ -248,6 +263,9 @@ impl SimpleCache {
     }
 
     fn invalidate_index(&self) -> io::Result<()> {
+        if self.brokered {
+            return remove_if_present(&self.directory.join("index-dir/the-real-index"));
+        }
         let directory = match fs_sys::open(self.directory.join("index-dir"),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
             Ok(directory) => directory,
