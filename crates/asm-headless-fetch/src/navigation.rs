@@ -632,13 +632,12 @@ impl NavigationService {
             let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
             Some(profile_sessions::SessionLease::open(&profile.directory)?)
         } else { None };
-        let mut registry = launch::random_registry();
-        if let Some(lease) = &session_lease { registry.reserve_window_ids_through(lease.max_id()); }
-        if restore { registry.enable_session_history(); }
         let restored = session_lease.as_ref().map_or_else(Vec::new, |lease| lease.tabs().to_vec());
         let has_restored = !restored.is_empty();
+        let mut registry = if has_restored { launch::random_restore_registry() } else { launch::random_registry() };
+        if let Some(lease) = &session_lease { registry.reserve_window_ids_through(lease.max_id()); }
+        if restore { registry.enable_session_history(); }
         if has_restored {
-            registry.close(launch::PAGE_ID);
             let selected = session_lease.as_ref().expect("restored tabs have a session lease").selected_windows().clone();
             let mut selected_targets = std::collections::BTreeMap::new();
             let mut window_tabs = std::collections::BTreeMap::<i32, Vec<String>>::new();

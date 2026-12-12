@@ -122,12 +122,14 @@ impl Registry {
         let clock = targets.iter().map(|target| target.activity).max().unwrap_or(0);
         let active_window = targets.iter().max_by_key(|target| target.activity).map_or(1, |target| target.window_id);
         let next_window_id = targets.iter().map(|target| target.window_id).max().unwrap_or(1);
-        let windows: Vec<_> = targets.iter().map(|target| target.window_id()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let windows: std::collections::BTreeSet<_> = targets.iter()
+            .filter(|target| target.kind == TargetKind::Page)
+            .map(Target::window_id)
+            .collect();
         let mut window_bounds = std::collections::BTreeMap::new();
-        for (ordinal, window) in windows.iter().enumerate() {
-            window_bounds.insert(*window, WindowBounds::default_for_ordinal(ordinal));
+        for (ordinal, window) in windows.into_iter().enumerate() {
+            window_bounds.insert(window, WindowBounds::default_for_ordinal(ordinal));
         }
-        if window_bounds.is_empty() { window_bounds.insert(1, WindowBounds::default_for_ordinal(0)); }
         let window_creation_ordinal = window_bounds.len();
         Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new(), session_history: false, active_window, next_window_id, window_bounds, window_creation_ordinal }
     }

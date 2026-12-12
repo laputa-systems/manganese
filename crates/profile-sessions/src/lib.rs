@@ -485,7 +485,9 @@ mod tests {
             (7, WindowBounds::new(20, 20, 900, 700, 3).unwrap()),
         ]);
         lease.save_updates_with_session_state(&tabs, &BTreeMap::from([(1, 0), (7, 1)]), Some(7), &bounds).unwrap();
-        assert_marker_is_terminal(&snapshot(&root).unwrap().unwrap().1);
+        let initial = snapshot(&root).unwrap().unwrap().1;
+        assert!(initial.ends_with(&[1, 0, 255]));
+        assert_one_marker(&initial);
         drop(lease);
         let restored = SessionLease::open(&root).unwrap();
         assert_eq!(restored.tabs().iter().map(|tab| tab.window_id).collect::<Vec<_>>(), [1, 1, 7, 7]);
@@ -499,7 +501,9 @@ mod tests {
         next.push(d);
         next.push(mk(7, "http://e.test/", "000000000005"));
         restored.save_updates_with_window_state(&next, &BTreeMap::from([(1, 0), (7, 2)]), Some(7)).unwrap();
-        assert_marker_is_terminal(&snapshot(&root).unwrap().unwrap().1);
+        let updated = snapshot(&root).unwrap().unwrap().1;
+        assert!(updated.starts_with(&initial));
+        assert_one_marker(&updated);
         drop(restored);
         let restored = SessionLease::open(&root).unwrap();
         assert_eq!(restored.tabs().iter().map(|tab| tab.window_id).collect::<Vec<_>>(), [1, 7, 7, 7]);
@@ -508,7 +512,9 @@ mod tests {
         assert_eq!(restored.active_window(), Some(7));
         assert_eq!(restored.window_bounds(), &bounds);
         restored.save_updates_with_window_state(&next[..1], &BTreeMap::from([(1, 0)]), Some(1)).unwrap();
-        assert_marker_is_terminal(&snapshot(&root).unwrap().unwrap().1);
+        let closed_window = snapshot(&root).unwrap().unwrap().1;
+        assert!(closed_window.starts_with(&updated));
+        assert_one_marker(&closed_window);
         drop(restored);
         let reopened = SessionLease::open(&root).unwrap();
         assert_eq!(reopened.tabs(), &[next[0].tab.clone()]);
@@ -518,9 +524,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn assert_marker_is_terminal(bytes: &[u8]) {
-        assert!(bytes.ends_with(&[1, 0, 255]));
-        assert_eq!(bytes.windows(3).filter(|window| *window == [1, 0, 255]).count(), 1);
+    fn assert_one_marker(bytes: &[u8]) {
+        let mut records = &bytes[8..];
+        let mut markers = 0;
+        while !records.is_empty() {
+            let length = u16::from_le_bytes([records[0], records[1]]) as usize;
+            let (record, remaining) = records[2..].split_at(length);
+            if record == [255] { markers += 1; }
+            records = remaining;
+        }
+        assert_eq!(markers, 1);
     }
 
     #[test]
@@ -941,7 +954,6 @@ fn update_log_state(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_windows: 
                     window_bounds: &BTreeMap<i32, WindowBounds>) -> io::Result<Vec<u8>> {
     let (previous, mut next_id, _, _, _, _) = replay(&log)?;
     if previous.is_empty() && tabs.is_empty() { return Ok(log); }
-    remove_markers(&mut log)?;
     let mut seen = std::collections::BTreeSet::new();
     for update in tabs {
         if !valid_namespace(&update.tab.namespace) || update.tab.window_id <= 0 || !seen.insert(&update.tab.namespace) { return Err(invalid()); }
@@ -1011,7 +1023,6 @@ fn update_log_state(mut log: Vec<u8>, tabs: &[SessionUpdate], selected_windows: 
     }
     for (window, bounds) in window_bounds { append_window_bounds(&mut log, *window, bounds)?; }
     if let Some(window) = active_window { append_record(&mut log, 20, &window.to_le_bytes())?; }
-    append_record(&mut log, 255, &[])?;
     Ok(log)
 }
 
@@ -1050,8 +1061,10 @@ fn write_snapshot(profile: &Path, expected: &Option<(PathBuf, Vec<u8>)>, tabs: &
     let log = match expected {
         Some((_, bytes)) => update_log_state(bytes.clone(), tabs, selected, active, bounds)?,
         None => {
-            let empty = encode(&[])?;
-            update_log_state(empty, tabs, selected, active, bounds)?
+            let mut log = update_log_state(encode(&[])?, tabs, selected, active, bounds)?;
+            remove_markers(&mut log)?;
+            append_record(&mut log, 255, &[])?;
+            log
         }
     };
     let directory = profile.join("Default/Sessions");
