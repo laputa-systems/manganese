@@ -17,7 +17,7 @@ unsafe extern "C" {
     fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
-        output: *mut u8, capacity: usize) -> i32;
+        lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
     fn open(path: *const u8, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn read(fd: i32, buffer: *mut u8, length: usize) -> isize;
@@ -29,6 +29,7 @@ enum Documents<'a> {
     Script,
     Navigation(&'a CStr, &'a CStr),
     Session,
+    SessionEvents,
 }
 
 fn input(buffer: &mut [u8]) -> Result<usize, ()> {
@@ -55,19 +56,69 @@ fn output(mut bytes: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn commit(frame: *mut c_void, navigation: Option<NavigationInput>, script: bool, framed: bool) -> Result<(), ()> {
-    let mut capture = observer::Capture::new();
-    let state = if script { capture.as_context() } else { core::ptr::null_mut() };
-    let mut result = [0; 1024];
-    // SAFETY: drive owns the frame borrow. All buffers and the observer outlive this synchronous call.
-    let count = unsafe { manganese_blink_commit(frame, navigation.as_ref().map_or(core::ptr::null(), |doc| doc), state, result.as_mut_ptr(), result.len()) };
-    let count = usize::try_from(count).map_err(|_| ())?;
-    if count == 0 || count > result.len() || (script && !capture.valid()) { return Err(()); }
-    if framed { output(&(count as u32).to_le_bytes())?; }
-    output(result.get(..count).ok_or(())?)
+struct Lifecycle<'a> {
+    url: &'a [u8],
+    events: [u32; 8],
+    count: usize,
 }
 
-fn session(frame: *mut c_void) -> Result<(), ()> {
+/// Records a callback for the current document during a synchronous commit.
+///
+/// # Safety
+/// The bridge supplies the live capture and a readable URL for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn manganese_blink_lifecycle(state: *mut c_void, kind: u32, url: *const u8, length: usize) -> i32 {
+    if state.is_null() || url.is_null() || length > 65535 || !matches!(kind, 1 | 2) { return 1; }
+    // SAFETY: the bridge passes the exclusively borrowed live Lifecycle for this synchronous call.
+    let capture = unsafe { &mut *state.cast::<Lifecycle<'_>>() };
+    // SAFETY: the bridge's std::string owns length readable URL bytes during the call.
+    let actual = unsafe { core::slice::from_raw_parts(url, length) };
+    if actual != capture.url { return 1; }
+    let Some(slot) = capture.events.get_mut(capture.count) else { return 1; };
+    *slot = kind;
+    capture.count += 1;
+    0
+}
+
+fn commit(frame: *mut c_void, navigation: Option<NavigationInput>, script: bool, framed: bool, events: bool) -> Result<(), ()> {
+    let mut capture = observer::Capture::new();
+    let state = if script { capture.as_context() } else { core::ptr::null_mut() };
+    let mut lifecycle = if events {
+        let doc = navigation.as_ref().ok_or(())?;
+        // SAFETY: the session validates and terminates the URL and keeps its buffer alive during commit.
+        let url = unsafe { CStr::from_ptr(doc.url.cast()) }.to_bytes();
+        Some(Lifecycle { url, events: [0; 8], count: 0 })
+    } else { None };
+    let lifecycle_ptr = lifecycle.as_mut().map_or(core::ptr::null_mut(), |value| (value as *mut Lifecycle<'_>).cast());
+    let mut result = [0; 1024];
+    // SAFETY: drive owns the frame borrow. All buffers and both captures outlive this synchronous call.
+    let count = unsafe { manganese_blink_commit(frame, navigation.as_ref().map_or(core::ptr::null(), |doc| doc), state,
+        lifecycle_ptr, result.as_mut_ptr(), result.len()) };
+    let count = usize::try_from(count).map_err(|_| ())?;
+    if count == 0 || count > result.len() || (script && !capture.valid()) { return Err(()); }
+    let mut event_text = [0; 128];
+    let mut event_size = 0;
+    if let Some(lifecycle) = lifecycle {
+        if lifecycle.count == 0 { return Err(()); }
+        for kind in lifecycle.events.get(..lifecycle.count).ok_or(())? {
+            let name = match kind { 1 => b"DOMContentLoaded".as_slice(), 2 => b"load".as_slice(), _ => return Err(()) };
+            if event_size != 0 {
+                *event_text.get_mut(event_size).ok_or(())? = b',';
+                event_size += 1;
+            }
+            event_text.get_mut(event_size..event_size + name.len()).ok_or(())?.copy_from_slice(name);
+            event_size += name.len();
+        }
+    }
+    let total = count + if events { 1 + event_size } else { 0 };
+    if total > result.len() { return Err(()); }
+    if framed { output(&(total as u32).to_le_bytes())?; }
+    output(result.get(..count).ok_or(())?)?;
+    if events { output(b"\n")?; output(event_text.get(..event_size).ok_or(())?)?; }
+    Ok(())
+}
+
+fn session(frame: *mut c_void, events: bool) -> Result<(), ()> {
     let mut url = [0; 65536];
     let mut mime = [0; 8192];
     let mut body = [0; 65536];
@@ -90,7 +141,7 @@ fn session(frame: *mut c_void) -> Result<(), ()> {
         url[url_len] = 0;
         mime[mime_len] = 0;
         let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len };
-        commit(frame, Some(document), false, true)?;
+        commit(frame, Some(document), false, true, events)?;
     }
 }
 
@@ -98,7 +149,8 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
     // SAFETY: the bridge calls back on the main thread with main's live Documents and one live frame.
     let docs = unsafe { &*host.cast::<Documents<'_>>() };
     let result = match docs {
-        Documents::Session => session(frame),
+        Documents::Session => session(frame, false),
+        Documents::SessionEvents => session(frame, true),
         Documents::Navigation(url, mime) => {
             let mut body = [0; 65536];
             let mut size = 0;
@@ -112,9 +164,9 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
                 }
             }
             let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size };
-            commit(frame, Some(doc), false, false)
+            commit(frame, Some(doc), false, false, false)
         }
-        Documents::Baseline | Documents::Script => commit(frame, None, matches!(docs, Documents::Script), false),
+        Documents::Baseline | Documents::Script => commit(frame, None, matches!(docs, Documents::Script), false, false),
     };
     i32::from(result.is_err())
 }
@@ -134,6 +186,7 @@ pub unsafe extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         [] => Documents::Baseline,
         [mode] if arg(mode).to_bytes() == b"--script" => Documents::Script,
         [mode] if arg(mode).to_bytes() == b"--session" => Documents::Session,
+        [mode] if arg(mode).to_bytes() == b"--session-events" => Documents::SessionEvents,
         [mode, url, mime] if arg(mode).to_bytes() == b"--navigation" => Documents::Navigation(arg(url), arg(mime)),
         _ => return 1,
     };
