@@ -200,3 +200,145 @@ mod tests {
         }
     }
 }
+
+/// Split-radix IMDCT with Chromium FFmpeg's x86 AVX2/FMA rounding order.
+#[derive(Debug)]
+pub struct SplitImdct {
+    input_sign: f32,
+    rotation: Vec<Complex<f32>>,
+    roots: Vec<Complex<f32>>,
+    input: Vec<Complex<f32>>,
+    spectrum: Vec<Complex<f32>>,
+}
+
+impl SplitImdct {
+    /// Construct a Vorbis transform.
+    ///
+    /// # Panics
+    /// Panics unless the coefficient count is a power of two of at least 32.
+    #[must_use]
+    pub fn new(n: usize) -> Self {
+        Self::build(n, 1.0, (n / 2) as f64 + 0.125, 1.0)
+    }
+
+    /// Construct for AAC spectral coefficients with positive scalefactors.
+    ///
+    /// # Panics
+    /// Panics for an invalid coefficient count or a nonpositive or nonfinite gain.
+    #[must_use]
+    pub fn aac(n: usize, gain: f64) -> Self {
+        Self::build(n, gain, 0.125, -1.0)
+    }
+
+    fn build(n: usize, gain: f64, phase: f64, input_sign: f32) -> Self {
+        assert!(n.is_power_of_two() && n >= 32 && gain.is_finite() && gain > 0.0);
+        let len = n / 2;
+        let unit = |angle: f64, scale: f64| {
+            Complex::new((angle.cos() * scale) as f32, (angle.sin() * scale) as f32)
+        };
+        let rotation = (0..len).map(|i| {
+            let angle = std::f64::consts::PI * (i as f64 + phase) / n as f64;
+            unit(angle, gain.sqrt())
+        }).collect();
+        let roots = (0..len / 4).map(|i| {
+            unit(std::f64::consts::TAU * i as f64 / len as f64, 1.0)
+        }).collect();
+        Self {
+            input_sign,
+            rotation,
+            roots,
+            input: vec![Complex::default(); len],
+            spectrum: vec![Complex::default(); len],
+        }
+    }
+
+    /// Write the middle half of the inverse transform, one sample per coefficient.
+    ///
+    /// # Panics
+    /// Both slices must match the configured coefficient count.
+    pub fn middle(&mut self, spec: &[f32], out: &mut [f32]) {
+        let n = spec.len();
+        assert_eq!(n, 2 * self.input.len());
+        assert_eq!(out.len(), n);
+        for (i, x) in self.input.iter_mut().enumerate() {
+            let w = self.rotation[i];
+            let a = self.input_sign * spec[n - 1 - 2 * i];
+            let b = self.input_sign * spec[2 * i];
+            *x = Complex::new(a.mul_add(w.re, -b * w.im), a.mul_add(w.im, b * w.re));
+        }
+        split_fft(&self.input, &self.roots, 0, 1, 0, &mut self.spectrum);
+        for (i, x) in self.spectrum.iter().enumerate() {
+            let w = self.rotation[i];
+            out[2 * i] = x.im.mul_add(w.im, -x.re * w.re);
+            out[n - 1 - 2 * i] = x.re.mul_add(w.im, x.im * w.re);
+        }
+    }
+
+    /// Write all four quarters of the inverse transform.
+    ///
+    /// # Panics
+    /// The input must match the coefficient count and the output must be twice as long.
+    pub fn imdct(&mut self, spec: &[f32], out: &mut [f32]) {
+        let n = spec.len();
+        assert_eq!(out.len(), 2 * n);
+        self.middle(spec, &mut out[n / 2..n + n / 2]);
+        for i in 0..n / 2 {
+            out[i] = -out[n - 1 - i];
+            out[2 * n - 1 - i] = out[n + i];
+        }
+    }
+}
+
+fn split_fft(
+    src: &[Complex<f32>],
+    roots: &[Complex<f32>],
+    start: usize,
+    stride: usize,
+    parent_size: usize,
+    dst: &mut [Complex<f32>],
+) {
+    let n = dst.len();
+    if n <= 2 {
+        let a = src[start];
+        dst[0] = a;
+        if n == 2 {
+            let b = src[(start + stride) % src.len()];
+            dst[0] = a + b;
+            dst[1] = a - b;
+        }
+        return;
+    }
+    let q = n / 4;
+    let plus = (start + stride) % src.len();
+    let minus = (start + src.len() - stride) % src.len();
+    split_fft(src, roots, start, stride * 2, n, &mut dst[..2 * q]);
+    split_fft(src, roots, plus, stride * 4, n, &mut dst[2 * q..3 * q]);
+    split_fft(src, roots, minus, stride * 4, n, &mut dst[3 * q..]);
+    for i in 0..q {
+        let w = roots[i * stride];
+        // The 16-point kernel factors out sqrt(1/2) and fuses the sine term.
+        // Larger butterflies fuse the cosine term. Paired 8-point leaves do neither.
+        let rotate = |x: Complex<f32>, sin: f32| {
+            if i == 0 {
+                x
+            } else if parent_size == 16 || (n == 16 && i == 2) {
+                let y = x.im * sin.signum();
+                Complex::new((x.re - y) * w.re, (x.im + x.re * sin.signum()) * w.re)
+            } else if n == 16 {
+                Complex::new((-x.im).mul_add(sin, x.re * w.re), x.re.mul_add(sin, x.im * w.re))
+            } else if n == 8 {
+                x * Complex::new(w.re, sin)
+            } else {
+                Complex::new(x.re.mul_add(w.re, -x.im * sin), x.im.mul_add(w.re, x.re * sin))
+            }
+        };
+        let a = rotate(dst[2 * q + i], w.im);
+        let b = rotate(dst[3 * q + i], -w.im);
+        let sum = a + b;
+        let diff = Complex::new(b.im - a.im, a.re - b.re);
+        dst[2 * q + i] = dst[i] - sum;
+        dst[3 * q + i] = dst[q + i] - diff;
+        dst[i] += sum;
+        dst[q + i] += diff;
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "audio-decode"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+ruopus = { path = "../../vendor/ruopus", default-features = false, features = ["std"] }
+rusty_aac = { path = "../../vendor/rusty-aac", default-features = false }
+symphonia-core = { path = "../../vendor/symphonia/symphonia-core" }
+symphonia-bundle-flac = { path = "../../vendor/symphonia/symphonia-bundle-flac" }
+symphonia-bundle-mp3 = { path = "../../vendor/symphonia/symphonia-bundle-mp3", default-features = false, features = ["mp3"] }
+symphonia-codec-opus = { path = "../../vendor/symphonia/symphonia-codec-opus" }
+symphonia-codec-pcm = { path = "../../vendor/symphonia/symphonia-codec-pcm" }
+symphonia-codec-vorbis = { path = "../../vendor/symphonia/symphonia-codec-vorbis" }

@@ -1,0 +1,31 @@
+# Upstream pin
+
+This directory is the published `ruopus` 0.1.2 crate (MIT) from https://static.crates.io/crates/ruopus/ruopus-0.1.2.crate.
+
+Archive SHA-256: `fcfcd963c83fc1ada2180ccdac7f1568d87fb0f2ad7236b266fdc9fb9122fbfd`.
+Upstream revision: `b7aab670bce04eaa10731b152e9834b89a21cde3` (recorded in the archive's `.cargo_vcs_info.json`), https://github.com/jmg049/ruopus.
+
+Source: the revision comes from the archive's own metadata; the vendoring commit is `9526b047` (2026-11-03) and does not name a revision.
+
+Modified, so not pristine:
+
+- `Cargo.toml`: the `python` feature, its `pyo3` and `numpy` dependencies, the `cdylib` crate type, the `opus` dev-dependency and `[profile.release]` are removed; `src/lib.rs` drops `mod python`. The Python bindings, docs, tests and `Cargo.lock` are not vendored.
+- `src/celt/mdct.rs`: a mixed-radix FFT replaces the O(n^2) direct DFT used when the `spectrograms` feature is off (`f2a64e73`).
+
+## Manganese snapshot
+
+Copied from [joshuarli/play](https://github.com/joshuarli/play/tree/25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2/vendor/ruopus)
+at 25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2, path `vendor/ruopus`.
+The standalone workspace uses the std feature without spectrograms.
+RFC rule identifiers in packet documentation are plain text for rustdoc.
+
+## Local changes for play
+
+- In decoder.rs parse the TOC before applying the zero or one byte
+  concealment threshold per frame. Preserve the signalled duration and frame
+  count. This carries the fix and regression from laputa-systems/ruopus at
+  ebe090af98378af90cc24d91f9188ef9d7971ff4.
+- In celt/mdct.rs use the one-eighth-bin offset in the rotation table at
+  each block size. The linear small-angle correction changed the gain twice
+  per inverse transform. The forward and inverse now share unit rotations.
+  Ordinary decoded packets still differ from libopus at float precision.

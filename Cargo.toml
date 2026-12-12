@@ -3,7 +3,7 @@ cargo-features = ["profile-rustflags"]
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzstd", "vendor/img", "vendor/smolith", "vendor/rusty-leveldb", "vendor/symphonia", "vendor/turso"]
+exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzstd", "vendor/img", "vendor/smolith", "vendor/rusty-leveldb", "vendor/symphonia", "vendor/ruopus", "vendor/rusty-aac", "vendor/turso"]
 
 [workspace.package]
 edition = "2024"

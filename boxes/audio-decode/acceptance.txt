@@ -1,0 +1,21 @@
+version 2
+box audio-decode
+revision f5706a12cf569eba33b2564333226ee81bd4d9df
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:4ad42b59799fe677a59eab33cf6160f03bb09b10f3ecf81e0409ade6be0b1dc7
+corpus sha256:2281212c8c4420fcc7c5b49e40f44ffb7a0988b4acf2d65a6f823de0cd0c5398 seen 30 holdout 28
+oracle .work/tmp/audio-decode/oracle sha256:06533b7ed23a795a2cd5291ac0a051e8878dcf7fe9d5648880094fe9597982ca
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/audio-decode sha256:995b6c944ff76cb24f542c0fb1685b9556fb6ff97ffce1abbda9555f2614d49b
+dependencies cargo-lock sha256:91c60a685c00d4e778a8a12bc6b81975003474b4302eee5b340b3f2d457913d8 tree sha256:b8f6c5d288cb38f93c105b5f11a7f522a2d15a3082929a1116923b042413fcb3
+snapshot vendor/ruopus tree 89ef03e9c27eb7ac53b11b2e38f7b2aac8d27999
+snapshot vendor/rusty-aac tree 669cce304abf78b16c3e080e52b60c9682f45e1f
+snapshot vendor/symphonia tree a19b6462f505a40681dac773e9eb7eb7f43538c6
+run seen exit 0 items 30 30
+run holdout exit 0 items 28 28
+run fuzz exit 0 seed 20261212 requested 20000 completed 20000
+run anchor make audio-decode-pcm-anchor exit 0
+level source-harness met
+level frozen-browser met: make audio-decode-pcm-anchor
+level integration pending: make closure has not run
