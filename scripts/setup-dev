@@ -11,7 +11,7 @@ fail() { printf 'setup-dev: %s\n' "$*" >&2; exit 1; }
 [ "${ID:-}" = alpine ] || fail "unsupported distribution '${ID:-unknown}'; this bootstrap supports Alpine Linux only"
 arch=$(uname -m)
 case $arch in
-    x86_64) kache_sha=1528fa01bbd0f452e65eb1daab35d33e7f0d9f76f99c76929ce54a1790884d5a engine_sha=21f501dea4eb525dd264a2f069bea067c4b576c34a1a82a94af90cf9d7149e50 ;;
+    x86_64) ;;
     *) fail "unsupported architecture $arch; the campaign target is x86_64-unknown-linux-musl (docs/requirements.md)" ;;
 esac
 
@@ -81,26 +81,20 @@ cpython_bin=$(cd "$root" && sh bootstrap/buildlib-run -m buildlib tools install 
 [ -x "$cpython_bin/python3.15" ] || fail "buildlib installed no python3.15 in $cpython_bin"
 ln -sf "$cpython_bin/python3.15" "$cargo_bin/python3.15"
 
-kache_release=release-4fa9cb64a488daccde6cb203491f2e335a458647
-kache_want=$(printf '%s\n' "$kache_release" | sed 's/^release-//')
-installed_release=$(cat "$cargo_bin/.kache-release" 2>/dev/null || true)
-if [ "$installed_release" != "$kache_want" ] || [ ! -x "$cargo_bin/kache" ] || [ ! -x "$cargo_bin/kache-engine" ]; then
-    work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
-    base=https://github.com/joshuarli/kache/releases/download/$kache_release
-    for pair in "kache:$kache_sha" "kache-engine:$engine_sha"; do
-        name=${pair%%:*}
-        sha=${pair#*:}
-        asset=$name-$arch-unknown-linux-musl-static.tar.xz
-        curl -fsSL --retry 3 -o "$work/$asset" "$base/$asset"
-        printf '%s  %s\n' "$sha" "$work/$asset" | sha256sum -c -s || fail "$asset does not match its pinned SHA-256"
-        tar -xJf "$work/$asset" -C "$work"
-        install -m 0755 "$work/$name-$arch-unknown-linux-musl-static" "$cargo_bin/$name"
-    done
-    printf '%s\n' "$kache_want" > "$cargo_bin/.kache-release"
-    rm -rf "$work"
-    trap - EXIT
-fi
+kache_bin=$(cd "$root" && sh bootstrap/buildlib-run -m buildlib tools install kache --lock .github/tools.lock.json)
+kache_tag=$("$cpython_bin/python3.15" -I "$root/scripts/tools-lock-tag" "$root/.github/tools.lock.json" kache)
+for name in kache kache-engine; do
+    [ -x "$kache_bin/$name" ] || fail "buildlib installed no $name in $kache_bin"
+    if [ -L "$cargo_bin/$name" ] || ! cmp -s "$kache_bin/$name" "$cargo_bin/$name"; then
+        install -m 0755 "$kache_bin/$name" "$cargo_bin/.$name.new"
+        mv -f "$cargo_bin/.$name.new" "$cargo_bin/$name"
+    fi
+done
+# setup-kache's release record, which `repomod tools which` reads as install evidence.
+{
+    printf '%s\n' "$kache_tag"
+    (cd "$cargo_bin" && sha256sum kache && sha256sum kache-engine)
+} >"$cargo_bin/.kache-release"
 "$cargo_bin/kache" init --yes --no-service --no-shell >/dev/null
 
 printf 'setup-dev: ready on Alpine %s %s; add %s to PATH\n' "${VERSION_ID:-?}" "$arch" "$cargo_bin"
