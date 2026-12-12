@@ -277,7 +277,7 @@ The worker returns Chromium's broker denial errno for ungranted access checks, s
 
 | ID | TODOs | Note |
 |---|---|---|
-| `mojo` | D01, D02, D07 | Mojo wire format and validation against recorded messages |
+| `mojo` | D01, D02, D07 | Mojo wire format and validation against recorded messages. Accepted (merge `cc8a45ca`): bindings envelopes, ordered capability claims, selected Viz and interface-control messages; seen 60/60, holdout 49/49, 20,000 fuzz, frozen-browser anchor matched. Open: full CompositorFrame decoding, general Mojom generation, descriptor lifecycle |
 | `sandbox` | D04, D06, D08, D09 | Seccomp-BPF policy accepted by its decisions per syscall, argument class and architecture, plus broker outcomes and negative controls; byte-identical programs are an optional witness |
 | `linux-abi` | B04, B08 | Inside the frozen ABI census (contract 10) |
 | `process-model` | B05, B06, B07, C01, C05 | |
