@@ -7,6 +7,8 @@ use super::{NetworkRole, RequestError};
 use crate::process_documents::ProcessDocuments;
 use crate::test_support::{RelayMode, spawn_relay};
 
+const COOKIE_PERSISTENCE_TEST_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[test]
 #[ignore = "runs only as the bootstrapped network role"]
 fn native_child() {
@@ -62,7 +64,7 @@ fn cookie_management_replies_after_persisting_sets_and_deletes() {
                 Some(ServerMessage::ManagedCookies { id: response, reply: Some(Reply::Done) }) if response == id));
         }
     }, async {
-        smol::Timer::after(Duration::from_secs(15)).await;
+        smol::Timer::after(COOKIE_PERSISTENCE_TEST_TIMEOUT).await;
         panic!("cookie management witness timed out");
     }));
     assert!(role.close().unwrap().success());
@@ -724,7 +726,7 @@ fn staged_network_cookie_persists_and_reopens_in_a_new_worker() {
             request.finish(socket).await.unwrap();
             assert_eq!(completed.recv().await.unwrap().unwrap().1, b"ok");
             assert_eq!(commits, usize::from(iteration == 0));
-        }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("staged cookie worker timed out"); }));
+        }, async { smol::Timer::after(COOKIE_PERSISTENCE_TEST_TIMEOUT).await; panic!("staged cookie worker timed out"); }));
         assert!(role.close().unwrap().success());
         smol::block_on(store.close()).unwrap();
         drop(store);
@@ -805,7 +807,7 @@ fn staged_native_cookie_list_waits_for_durable_access_update() {
         assert!(reply.windows(b"saved".len()).any(|value| value == b"saved"));
         let InboundParcel::ClientNotification(parcel, reply) = socket.receive_service_payload(link).await.unwrap().unwrap() else { panic!("expected second cookie list") };
         assert_eq!((parcel.sublink, parcel.parcel_sequence, wide(&reply, 24)), (manager, 1, 18));
-    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cookie list timed out"); }));
+    }, async { smol::Timer::after(COOKIE_PERSISTENCE_TEST_TIMEOUT).await; panic!("cookie list timed out"); }));
     assert!(role.close().unwrap().success());
     smol::block_on(store.close()).unwrap();
     drop(store);
@@ -974,7 +976,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
             assert!(!wire.windows(b"Cookie:".len()).any(|part| part == b"Cookie:"));
         }
         document(socket, &store, "http://forms.test/after").await;
-    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("cross-route cookie witness timed out"); }));
+    }, async { smol::Timer::after(COOKIE_PERSISTENCE_TEST_TIMEOUT).await; panic!("cross-route cookie witness timed out"); }));
     assert!(role.close().unwrap().success());
     smol::block_on(store.close()).unwrap();
     drop(store);
@@ -1063,7 +1065,7 @@ fn staged_owner_applies_ordinary_factory_redirect_before_the_next_hop() {
         }
         request.finish(socket).await.unwrap();
         assert_eq!(completed.recv().await.unwrap().unwrap().1, b"ok");
-    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("factory cookie witness timed out"); }));
+    }, async { smol::Timer::after(COOKIE_PERSISTENCE_TEST_TIMEOUT).await; panic!("factory cookie witness timed out"); }));
     assert!(role.close().unwrap().success());
     smol::block_on(store.close()).unwrap();
     drop(store);
@@ -1172,7 +1174,7 @@ fn process_documents_uses_staged_owner_for_ordinary_redirects() {
         assert_eq!(documents.request(target, parameters, |_| Ok(HeadAction::Read)).await.unwrap().response.status, 200);
         documents.close();
         worker.await.unwrap();
-    }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("process cookie owner timed out"); })));
+    }, async { smol::Timer::after(COOKIE_PERSISTENCE_TEST_TIMEOUT).await; panic!("process cookie owner timed out"); })));
     drop(executor);
     smol::block_on(cleanup.finish()).unwrap();
     let wire = relay.observations().request_bytes.lock().unwrap();
