@@ -1,0 +1,10 @@
+[package]
+name = "video-vpx"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+license = "BSD-3-Clause"
+
+[dependencies]
+oxideav-vp8 = { git = "https://github.com/OxideAV/oxideav-vp8", rev = "c04b5a56120bd93ddf017934dad64e00ac7565be", default-features = false }
+oxideav-vp9 = { git = "https://github.com/OxideAV/oxideav-vp9", rev = "e42a3337d20c87a246b34ce5c94cb6523e91808e" }

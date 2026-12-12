@@ -2563,6 +2563,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1b04fb49957986fdce4d6ee7a65027d55d4b6d2265e5848bbb507b58ccfdb6f"
 
 [[package]]
+name = "oxideav-core"
+version = "0.1.43"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce90bfbe978dfc46d0c98d137b7c4566ac8eaae8c9209585eb53a8aedb0ef53c"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-vp8"
+version = "0.2.10"
+source = "git+https://github.com/OxideAV/oxideav-vp8?rev=c04b5a56120bd93ddf017934dad64e00ac7565be#c04b5a56120bd93ddf017934dad64e00ac7565be"
+
+[[package]]
+name = "oxideav-vp9"
+version = "0.0.15"
+source = "git+https://github.com/OxideAV/oxideav-vp9?rev=e42a3337d20c87a246b34ce5c94cb6523e91808e#e42a3337d20c87a246b34ce5c94cb6523e91808e"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "ozone-wayland"
 version = "0.1.0"
 dependencies = [
@@ -4247,6 +4271,14 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "video-vpx"
+version = "0.1.0"
+dependencies = [
+ "oxideav-vp8",
+ "oxideav-vp9",
+]
 
 [[package]]
 name = "want"
