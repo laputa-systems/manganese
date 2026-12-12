@@ -10,6 +10,7 @@ import wave
 from collections.abc import Iterator
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+FULL_LOCK = ROOT / 'boxes/audio-decode/full.lock'
 SCRATCH = ROOT / '.work/tmp/audio-decode'
 ORACLE = SCRATCH / 'oracle'
 CANDIDATE = ROOT / '.work/tmp/target/x86_64-unknown-linux-musl/debug/audio-decode'
@@ -50,6 +51,10 @@ def media(lane: str) -> dict[str, bytes]:
 def request(codec: int, rate: int, channels: int, packets: list[bytes], extra: bytes = b'') -> bytes:
     return struct.pack('>BIII', codec, rate, channels, len(extra)) + extra + b''.join(
         struct.pack('>I', len(packet)) + packet for packet in packets)
+
+
+def opus_head(channels: int) -> bytes:
+    return b'OpusHead' + struct.pack('<BBHIhB', 1, channels, 0, 48000, 0, 0)
 
 
 def opus_encode_request(channels: int, bitrate: int, frames: int, period: int) -> bytes:

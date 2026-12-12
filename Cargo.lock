@@ -3189,7 +3189,7 @@ dependencies = [
 [[package]]
 name = "ruopus"
 version = "0.1.2"
-source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+source = "git+https://github.com/laputa-systems/ruopus?rev=ebe090af98378af90cc24d91f9188ef9d7971ff4#ebe090af98378af90cc24d91f9188ef9d7971ff4"
 
 [[package]]
 name = "rust-fontconfig"

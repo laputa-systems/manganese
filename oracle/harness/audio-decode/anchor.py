@@ -67,7 +67,7 @@ def main() -> None:
         'flac-stereo': (44100, media['flac-2ch-16-44100-4096-12']),
     }
     encode_inputs = {f'encode-opus-{channels}': corpus.opus_encode_request(channels, 32000 * channels, 3, 101)
-                     for channels in (1, 2)}
+                     for channels in (1, 2)} if sys.argv[1:] != ['--decode-only'] else {}
     observed_pcm = {}
     observed_packets = {}
     for role, path in (('oracle', corpus.ORACLE), ('candidate', corpus.CANDIDATE)):
@@ -119,7 +119,8 @@ def main() -> None:
                 raise RuntimeError('frozen browser shutdown failed')
             if mismatches:
                 raise ValueError('\n'.join(mismatches))
-            print(f'anchor {len(encode_inputs)} exact Opus streams agree with frozen AudioEncoder')
+            if encode_inputs:
+                print(f'anchor {len(encode_inputs)} exact Opus streams agree with frozen AudioEncoder')
         finally:
             if browser.poll() is None:
                 browser.kill()

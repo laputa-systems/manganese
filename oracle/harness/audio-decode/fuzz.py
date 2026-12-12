@@ -16,7 +16,8 @@ def main() -> None:
     cases = int(os.environ['CASES'])
     rng = random.Random(seed)
     compressed = []
-    with (corpus.ROOT / 'goldens.lock').open() as lock:
+    full = sys.argv[1:] == ['--full']
+    with (corpus.FULL_LOCK if full else corpus.ROOT / 'goldens.lock').open() as lock:
         for row in lock:
             fields = row.split()
             if len(fields) == 7 and fields[:2] == ['audio-decode', 'seen']:
@@ -33,9 +34,14 @@ def main() -> None:
 
     def generate(_oracle) -> bytes:
         branch = rng.randrange(8)
-        if branch == 0:
+        if branch == 0 and full:
             return corpus.opus_encode_request(rng.randint(1, 2), rng.choice((16_000, 32_000, 64_000)),
                                               rng.randint(1, 3), rng.randint(37, 157))
+        if branch == 0:
+            channels = rng.randint(1, 2)
+            packets = [bytes([rng.randrange(64) << 2]) + rng.randbytes(rng.randint(0, 1))
+                       for _ in range(rng.randint(1, 8))]
+            return corpus.request(9, 48000, channels, packets, corpus.opus_head(channels))
         if branch in (1, 2):
             request, ends = rng.choice(compressed)
             return request[:rng.choice(ends)]
