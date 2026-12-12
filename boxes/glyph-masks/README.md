@@ -38,3 +38,16 @@ flock /tmp/stuff-build-slot-3.lock make accept BOX=glyph-masks
 Recording rebuilds the pinned inputs and oracle replies in the artifact store.
 The acceptance command requires a clean committed tree and records a receipt
 after the exact corpus, differential fuzz and frozen-browser checks pass.
+
+The coverage divergence can be replayed independently of the browser:
+
+```sh
+flock /tmp/stuff-build-slot-3.lock make box-fuzz BOX=glyph-masks SEED=1797105704930636844 CASES=14
+```
+
+The divergent request is a grayscale mask for glyph 11 from face 1 of the
+fixture collection at 103.375 ppem with offsets of 1/4 and 3/4 pixels. The
+oracle and candidate agree on its origin and dimensions. The source returns
+64 for the first interior pixel on the first row, and the candidate returns
+63. The scan converter must also account for the larger differences along the
+glyph's slanted edges in the same mask.
