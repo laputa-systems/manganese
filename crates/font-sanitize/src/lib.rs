@@ -1,14 +1,14 @@
 //! Web-font container decoding and OpenType face sanitization.
 
-use read_fonts::tables::glyf::Glyph;
-use read_fonts::types::{GlyphId, Tag};
-use read_fonts::{FontRef, TableProvider};
+use read_fonts::types::Tag;
+use read_fonts::FontRef;
 use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::io;
 use write_fonts::FontBuilder;
 
+mod outlines;
 mod tables;
 
 /// Maximum size of each input container or expanded font, in bytes.
@@ -41,7 +41,8 @@ impl Error for SanitizeError {}
 
 /// Decode and sanitize one face from SFNT, TTC, WOFF or WOFF2.
 /// The returned bytes are a standalone SFNT. Pass index zero for web fonts and
-/// single-face files. Layout, variation and color tables passed through by Blink
+/// single-face files. CFF1-only faces are unsupported. Layout, variation,
+/// CFF2 and color tables passed through by Blink
 /// still need to be parsed by the corresponding font consumer.
 ///
 /// # Errors
@@ -95,10 +96,7 @@ pub fn sanitize_face(input: &[u8], index: u32) -> Result<Vec<u8>, SanitizeError>
         Some(face) => FontRef::new(face).map_err(|_| InvalidContainer)?,
         None => source,
     };
-    check_glyphs(&source).ok_or(InvalidFont)?;
-    let input = tables::prepare(&source).ok_or(InvalidFont)?;
-    let cleaned = verilith_font::sanitize(&input).ok_or(InvalidFont)?;
-    let output = preserve_blink_tables(&source, cleaned).ok_or(InvalidFont)?;
+    let output = tables::sanitize(&source).ok_or(InvalidFont)?;
     if output.len() > MAX_FONT_BYTES {
         return Err(SizeLimit);
     }
@@ -111,6 +109,10 @@ fn word(input: &[u8], offset: usize) -> Option<usize> {
 
 fn halfword(input: &[u8], offset: usize) -> Option<usize> {
     Some(usize::from(u16::from_be_bytes(*input.get(offset..)?.first_chunk()?)))
+}
+
+fn signed(data: &[u8], offset: usize) -> Option<i16> {
+    Some(i16::from_be_bytes(*data.get(offset..)?.first_chunk()?))
 }
 
 fn pad4(size: usize) -> usize {
@@ -230,91 +232,16 @@ fn check_directory(data: &[u8], font: &FontRef<'_>) -> Result<Option<Vec<u8>>, S
     Ok(Some(builder.build()))
 }
 
-fn check_glyphs(font: &FontRef<'_>) -> Option<()> {
-    if font.table_data(Tag::new(b"glyf")).is_none() {
-        return Some(());
-    }
-    let glyf = font.glyf().ok()?;
-    let loca = font.loca(None).ok()?;
-    let count = font.maxp().ok()?.num_glyphs();
-    for index in 0..count {
-        let Some(glyph) = loca.get_glyf(GlyphId::from(index), &glyf).ok()? else {
-            continue;
-        };
-        let bounds = (glyph.x_min(), glyph.y_min(), glyph.x_max(), glyph.y_max());
-        if (bounds.0 > bounds.2 || bounds.1 > bounds.3) && bounds != (32767, 32767, -32767, -32767) {
-            return None;
-        }
-        let Glyph::Simple(glyph) = glyph else { continue };
-        let Some(last) = glyph.end_pts_of_contours().last() else {
-            continue;
-        };
-        let count = usize::from(last.get()) + 1;
-        let mut point = 0;
-        let mut flags = glyph.glyph_data();
-        while point < count {
-            let (&flag, remaining) = flags.split_first()?;
-            flags = remaining;
-            if flag & 0x80 != 0 || (flag & 0x40 != 0 && point != 0) {
-                return None;
-            }
-            point += 1;
-            if flag & 0x08 != 0 {
-                let (&repeat, remaining) = flags.split_first()?;
-                if repeat == 0 {
-                    return None;
-                }
-                flags = remaining;
-                point += usize::from(repeat);
-            }
-        }
-        if point != count {
-            return None;
-        }
-    }
-    Some(())
-}
-
 fn retained_table(tag: [u8; 4]) -> bool {
     blink_passes_through(tag) || matches!(&tag,
         b"maxp" | b"head" | b"OS/2" | b"cmap" | b"hhea" | b"hmtx" | b"name" | b"post" |
-        b"loca" | b"glyf" | b"CFF " | b"VDMX" | b"hdmx" | b"gasp" | b"cvt " | b"fpgm" |
-        b"prep" | b"LTSH" | b"VORG" | b"kern" | b"vhea" | b"vmtx" | b"MATH")
+        b"loca" | b"glyf" | b"gasp" | b"cvt " | b"fpgm" | b"prep" | b"vhea" | b"vmtx")
 }
 
 fn blink_passes_through(tag: [u8; 4]) -> bool {
     matches!(&tag, b"CBDT" | b"CBLC" | b"COLR" | b"CPAL" | b"CFF2" | b"sbix" | b"STAT" |
         b"BASE" | b"GDEF" | b"GPOS" | b"GSUB" | b"avar" | b"cvar" | b"fvar" | b"gvar" |
         b"HVAR" | b"MVAR" | b"VVAR")
-}
-
-fn preserve_blink_tables(source: &FontRef<'_>, cleaned: Vec<u8>) -> Option<Vec<u8>> {
-    let mut builder = FontBuilder::new();
-    let mut count = 0;
-    let mut size = 12;
-    for record in source.table_directory().table_records() {
-        let tag = record.tag();
-        if blink_passes_through(tag.to_be_bytes()) {
-            let data = source.table_data(tag)?.as_bytes();
-            builder.add_raw(tag, data);
-            count += 1;
-            size += 16 + pad4(data.len());
-        }
-    }
-    if count == 0 {
-        return Some(cleaned);
-    }
-    let rebuilt = FontRef::new(&cleaned).ok()?;
-    for record in rebuilt.table_directory().table_records() {
-        let tag = record.tag();
-        if !blink_passes_through(tag.to_be_bytes()) {
-            let data = rebuilt.table_data(tag)?.as_bytes();
-            builder.add_raw(tag, data);
-            count += 1;
-            size += 16 + pad4(data.len());
-        }
-    }
-    (count <= MAX_TABLES && size <= MAX_FONT_BYTES).then(|| builder.build())
 }
 
 fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {

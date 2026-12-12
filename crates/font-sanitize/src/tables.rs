@@ -1,47 +1,217 @@
-use super::{FontBuilder, FontRef, Tag, halfword, word};
+use super::{FontBuilder, FontRef, Tag, blink_passes_through, halfword, outlines, signed, word};
 use std::collections::BTreeSet;
 
-pub(super) fn prepare(font: &FontRef<'_>) -> Option<Vec<u8>> {
+pub(super) fn sanitize(font: &FontRef<'_>) -> Option<Vec<u8>> {
     let table = |tag| font.table_data(Tag::new(tag)).map(|data| data.as_bytes());
     let maxp = table(b"maxp")?;
     let glyphs = halfword(maxp, 4)?;
-    if glyphs == 0 || halfword(maxp, 0)? > 1 ||
-        (halfword(maxp, 0)? == 1 && (maxp.len() < 32 || halfword(maxp, 14)? > 3)) ||
-        halfword(table(b"head")?, 0)? != 1 || halfword(table(b"OS/2")?, 0)? > 5 ||
-        (table(b"vmtx").is_some() && table(b"vhea").is_none())
-    {
+    if glyphs == 0 {
         return None;
     }
-    let name = table(b"name")?;
-    let start = halfword(name, 4)?;
-    if halfword(name, 0)? > 1 || start > name.len() || start < 6 + 12 * halfword(name, 2)? {
+    let mut maxp = match halfword(maxp, 0)? {
+        0 => maxp.get(..6)?.to_vec(),
+        1 if halfword(maxp, 14)? <= 3 => maxp.get(..32)?.to_vec(),
+        _ => return None,
+    };
+    if maxp.len() == 32 {
+        maxp[2..4].fill(0);
+        maxp[15] = maxp[15].clamp(1, 2);
+    } else {
+        maxp[..4].copy_from_slice(&0x5000_u32.to_be_bytes());
+    }
+    let mut head = table(b"head")?.get(..54)?.to_vec();
+    if halfword(&head, 0)? != 1 || word(&head, 12)? != 0x5f0f3cf5 ||
+        !(16..=16384).contains(&halfword(&head, 18)?) ||
+        signed(&head, 36)? > signed(&head, 40)? || signed(&head, 38)? > signed(&head, 42)? ||
+        halfword(&head, 50)? > 1 || halfword(&head, 52)? != 0 {
         return None;
     }
-    if let Some(gasp) = table(b"gasp")
-        && halfword(gasp, 0)? <= 1 && gasp.len() < 4 + 4 * halfword(gasp, 2)?
-    {
+    head[2..4].fill(0);
+    head[16] &= 0x38;
+    head[17] &= 0x1f;
+    head[44] = 0;
+    head[45] &= 127;
+    head[48..50].copy_from_slice(&2_u16.to_be_bytes());
+
+    let mut builder = FontBuilder::new();
+    let glyf = table(b"glyf");
+    if let Some(data) = glyf {
+        outlines::rebuild(&mut builder, &mut head, &mut maxp, table(b"loca")?, data)?;
+    } else if table(b"CFF2").is_none() && !(table(b"CBDT").is_some() && table(b"CBLC").is_some()) {
         return None;
     }
-    check_post(table(b"post")?, glyphs)?;
-    let cmap = prepare_cmap(table(b"cmap")?, glyphs)?;
-    let mut core = FontBuilder::new();
-    core.add_raw(Tag::new(b"cmap"), cmap);
+    builder.add_raw(Tag::new(b"maxp"), maxp);
+    let metrics = os2(table(b"OS/2")?)?;
+    head[45] |= (metrics[63] & 3) << 1;
+    if metrics[63] & 64 != 0 {
+        head[45] &= !3;
+    }
+    builder.add_raw(Tag::new(b"OS/2"), metrics);
+    builder.add_raw(Tag::new(b"name"), names(table(b"name")?)?);
+    builder.add_raw(Tag::new(b"cmap"), prepare_cmap(table(b"cmap")?, glyphs)?);
+    let post = table(b"post")?;
+    check_post(post, glyphs)?;
+    let mut post = post.to_vec();
+    if word(&post, 0)? == 0x20000 && halfword(&post, 32)? == 0 {
+        post[1] = 1;
+    }
+    if word(&post, 0)? != 0x20000 {
+        post.truncate(32);
+    }
+    if signed(&post, 10)? < 0 {
+        post[10..12].fill(0);
+    }
+    post[16..32].fill(0);
+    builder.add_raw(Tag::new(b"post"), post);
+    for (header, metrics) in [(b"hhea", b"hmtx"), (b"vhea", b"vmtx")] {
+        let vertical = header == b"vhea";
+        if vertical && table(header).is_none() && table(metrics).is_none() {
+            continue;
+        }
+        let mut h = table(header)?.get(..36)?.to_vec();
+        let count = halfword(&h, 34)?;
+        if halfword(&h, 0)? != 1 || (vertical && !matches!(halfword(&h, 2)?, 0 | 0x1000)) ||
+            halfword(&h, 32)? != 0 || count > glyphs {
+            return None;
+        }
+        for i in [4, 8] {
+            if signed(&h, i)? < 0 {
+                h[i..i + 2].fill(0);
+            }
+        }
+        if head[45] & 2 == 0 {
+            h[22..24].fill(0);
+        }
+        h[24..32].fill(0);
+        builder.add_raw(Tag::new(header), h);
+        if !vertical || table(metrics).is_some() {
+            if count == 0 {
+                return None;
+            }
+            builder.add_raw(Tag::new(metrics), table(metrics)?.get(..2 * (glyphs + count))?);
+        }
+    }
+    builder.add_raw(Tag::new(b"head"), head);
     for record in font.table_directory().table_records() {
         let tag = record.tag();
         let data = font.table_data(tag)?.as_bytes();
         match &tag.to_be_bytes() {
-            b"cmap" | b"GDEF" | b"GPOS" | b"GSUB" => continue,
-            b"head" | b"maxp" if halfword(data, 0)? == 1 && halfword(data, 2)? != 0 => {
-                let mut normalized = data.to_vec();
-                normalized[2..4].fill(0);
-                core.add_raw(tag, normalized);
+            b"gasp" => {
+                if let Some(ranges) = gasp(data)? {
+                    builder.add_raw(tag, ranges);
+                }
+                continue;
             }
-            _ => {
-                core.add_raw(tag, data);
-            }
+            b"cvt " if data.len() % 2 != 0 => return None,
+            b"cvt " | b"fpgm" | b"prep" if data.len() >= 128 * 1024 => return None,
+            b"cvt " | b"fpgm" | b"prep" => (),
+            b"CFF2" if glyf.is_some() => continue,
+            bytes if blink_passes_through(*bytes) => (),
+            _ => continue,
+        }
+        builder.add_raw(tag, data);
+    }
+    Some(builder.build())
+}
+
+fn os2(data: &[u8]) -> Option<Vec<u8>> {
+    let mut version = halfword(data, 0)?;
+    if version > 5 {
+        return None;
+    }
+    if data.len() < 84 {
+        version = 0;
+    } else if data.len() < 94 {
+        version = version.min(1);
+    }
+    let size = [78, 86, 96, 96, 96, 100][version];
+    let mut out = data.get(..size)?.to_vec();
+    out[1] = u8::try_from(version).ok()?;
+    for (pos, limit) in [(4, 1000), (6, 9)] {
+        let value = halfword(data, pos)?.clamp(1, limit);
+        out[pos..pos + 2].copy_from_slice(&u16::try_from(value).ok()?.to_be_bytes());
+    }
+    out[8] &= 3;
+    out[9] &= match out[9] & 14 {
+        2 | 6 | 10 | 14 => 3,
+        4 | 12 => 4,
+        _ => 9,
+    };
+    out[62] &= 3;
+    if out[63] & 64 != 0 {
+        out[63] &= !33;
+    }
+    if halfword(data, 64)? > halfword(data, 66)? {
+        out[64..66].copy_from_slice(&data[66..68]);
+    }
+    for pos in [10, 12, 18, 20, 26, 72, 86, 88] {
+        if pos < size && signed(data, pos)? < 0 {
+            out[pos..pos + 2].fill(0);
         }
     }
-    Some(core.build())
+    Some(out)
+}
+
+fn names(data: &[u8]) -> Option<Vec<u8>> {
+    let format = halfword(data, 0)?;
+    let start = halfword(data, 4)?;
+    let end = 6 + 12 * halfword(data, 2)?;
+    if format > 1 || start > data.len() || start < end {
+        return None;
+    }
+    let mut output = data.to_vec();
+    let mut write = 6;
+    for record in data.get(6..end)?.as_chunks::<12>().0 {
+        let valid = matches!((halfword(record, 0)?, halfword(record, 2)?),
+            (0, 0..=6) | (1, 0..=32) | (2, 0..=2) | (3, 0..=6 | 10) | (4, 0..=255));
+        if valid && start + halfword(record, 8)? + halfword(record, 10)? <= data.len() {
+            output[write..write + 12].copy_from_slice(record);
+            write += 12;
+        }
+    }
+    output[2..4].copy_from_slice(&u16::try_from((write - 6) / 12).ok()?.to_be_bytes());
+    if format == 1 {
+        let limit = end + 2 + 4 * halfword(data, end)?;
+        if limit > start {
+            return None;
+        }
+        for pos in (end + 2..limit).step_by(4) {
+            let length = halfword(data, pos)?;
+            if length > 200 || start + length + halfword(data, pos + 2)? > data.len() {
+                return None;
+            }
+        }
+        output.copy_within(end..limit, write);
+        write += limit - end;
+    }
+    output[write..start].fill(0);
+    Some(output)
+}
+
+fn gasp(data: &[u8]) -> Option<Option<Vec<u8>>> {
+    let count = halfword(data, 2)?;
+    if halfword(data, 0)? > 1 || count == 0 {
+        return Some(None);
+    }
+    let mut previous = None;
+    let mut out = data[..4].to_vec();
+    for i in 0..count {
+        let limit = halfword(data, 4 + 4 * i)?;
+        let mut behavior = halfword(data, 6 + 4 * i)?;
+        if previous.is_some_and(|last| last >= limit) {
+            return Some(None);
+        }
+        previous = Some(limit);
+        if behavior > 255 {
+            behavior &= 15;
+        }
+        if behavior > 3 {
+            out[1] = 1;
+        }
+        out.extend(u16::try_from(limit).ok()?.to_be_bytes());
+        out.extend(u16::try_from(behavior).ok()?.to_be_bytes());
+    }
+    Some((previous == Some(65535)).then_some(out))
 }
 
 fn check_post(data: &[u8], glyphs: usize) -> Option<()> {
@@ -78,7 +248,9 @@ fn prepare_cmap(data: &[u8], glyphs: usize) -> Option<Vec<u8>> {
     }
     let end = 4 + 8 * halfword(data, 2)?;
     let mut ranges = BTreeSet::new();
-    let mut bmp = BTreeSet::new();
+    let mut selected = BTreeSet::new();
+    let mut result = data.to_vec();
+    let mut write = 4;
     let mut supported = false;
     for record in data.get(4..end)?.as_chunks::<8>().0 {
         let offset = word(record, 4)?;
@@ -100,12 +272,15 @@ fn prepare_cmap(data: &[u8], glyphs: usize) -> Option<Vec<u8>> {
         ranges.insert((offset, limit));
         match (halfword(record, 0)?, halfword(record, 2)?, format) {
             (0, 0 | 1 | 3, 4) | (3, 0 | 1, 4) => {
-                bmp.insert((offset, limit));
                 supported = true;
             }
             (0, 3 | 4, 12) | (3, 10, 12 | 13) => supported = true,
-            _ => (),
+            (1, 0, 0) => (),
+            _ => continue,
         }
+        selected.insert((offset, limit, format));
+        result[write..write + 8].copy_from_slice(record);
+        write += 8;
     }
     let mut previous = end;
     for (start, limit) in ranges {
@@ -117,11 +292,37 @@ fn prepare_cmap(data: &[u8], glyphs: usize) -> Option<Vec<u8>> {
     if !supported {
         return None;
     }
-    let mut result = data.to_vec();
-    for (start, limit) in bmp {
-        prepare_segments(&mut result[start..limit], glyphs)?;
+    result[2..4].copy_from_slice(&u16::try_from((write - 4) / 8).ok()?.to_be_bytes());
+    result[write..end].fill(0);
+    for (start, limit, format) in selected {
+        let sub = &mut result[start..limit];
+        match format {
+            0 => sub.get_mut(..262)?[4..6].fill(0),
+            4 => prepare_segments(sub, glyphs)?,
+            12 | 13 => check_groups(sub, glyphs, format == 13)?,
+            _ => return None,
+        }
     }
     Some(result)
+}
+
+fn check_groups(data: &[u8], glyphs: usize, constant: bool) -> Option<()> {
+    let count = word(data, 12)?;
+    if word(data, 8)? != 0 || count == 0 || count > (data.len() - 16) / 12 {
+        return None;
+    }
+    let mut previous = None;
+    for group in data[16..].as_chunks::<12>().0.iter().take(count) {
+        let start = word(group, 0)?;
+        let end = word(group, 4)?;
+        let glyph = word(group, 8)?;
+        if end > 0x10ffff || start > end || previous.is_some_and(|last| start <= last) ||
+            (constant && glyph >= glyphs) || (!constant && glyph + (end - start) > glyphs) {
+            return None;
+        }
+        previous = Some(end);
+    }
+    Some(())
 }
 
 fn prepare_segments(data: &mut [u8], glyphs: usize) -> Option<()> {

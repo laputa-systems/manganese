@@ -7,7 +7,6 @@ publish = false
 [dependencies]
 read-fonts = "=0.43.3"
 rust-brotli = { package = "laputa-brotli", path = "../../vendor/rust-brotli" }
-verilith-font = "=0.1.0"
 wuff = { version = "=0.2.10", default-features = false }
 write-fonts = { version = "=0.52.0", default-features = false }
 zlib-rs = { path = "../../vendor/zlib-rs", features = ["chromium-compat"] }
