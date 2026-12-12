@@ -302,6 +302,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bfdc70193dadb9d7287fa4b633f15f90c876915b31f6af17da307fc59c9859a8"
 
 [[package]]
+name = "audio-decode"
+version = "0.1.0"
+dependencies = [
+ "ruopus",
+ "rusty_aac",
+ "symphonia-bundle-flac",
+ "symphonia-bundle-mp3",
+ "symphonia-codec-opus",
+ "symphonia-codec-pcm",
+ "symphonia-codec-vorbis",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2327,7 +2341,7 @@ name = "media-demux"
 version = "0.1.0"
 dependencies = [
  "sha2 0.11.1",
- "symphonia-core",
+ "symphonia-core 0.6.1",
 ]
 
 [[package]]
@@ -3113,6 +3127,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3165,6 +3185,11 @@ dependencies = [
  "laputa-async-task",
  "laputa-smol",
 ]
+
+[[package]]
+name = "ruopus"
+version = "0.1.2"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
 
 [[package]]
 name = "rust-fontconfig"
@@ -3267,6 +3292,11 @@ dependencies = [
  "rand 0.8.8",
  "snap",
 ]
+
+[[package]]
+name = "rusty_aac"
+version = "2.0.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
 
 [[package]]
 name = "ruzstd"
@@ -3682,6 +3712,67 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "symphonia-bundle-flac"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+ "symphonia-metadata",
+]
+
+[[package]]
+name = "symphonia-bundle-mp3"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "lazy_static",
+ "log",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+]
+
+[[package]]
+name = "symphonia-codec-opus"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "log",
+ "ruopus",
+ "symphonia-common",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+]
+
+[[package]]
+name = "symphonia-codec-pcm"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "log",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+]
+
+[[package]]
+name = "symphonia-codec-vorbis"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "log",
+ "symphonia-common",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+]
+
+[[package]]
+name = "symphonia-common"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "log",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
+ "symphonia-metadata",
+]
+
+[[package]]
 name = "symphonia-core"
 version = "0.6.1"
 dependencies = [
@@ -3691,6 +3782,31 @@ dependencies = [
  "log",
  "num-complex",
  "smallvec",
+]
+
+[[package]]
+name = "symphonia-core"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "lazy_static",
+ "log",
+ "num-complex",
+ "smallvec",
+]
+
+[[package]]
+name = "symphonia-metadata"
+version = "0.6.1"
+source = "git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2#25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2"
+dependencies = [
+ "lazy_static",
+ "log",
+ "regex-lite",
+ "smallvec",
+ "symphonia-core 0.6.1 (git+https://github.com/joshuarli/play?rev=25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2)",
 ]
 
 [[package]]

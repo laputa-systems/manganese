@@ -614,3 +614,14 @@ font-match-anchor:
 .PHONY: font-match-embedded
 font-match-embedded:
 	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/tmp/target" RUSTC_WRAPPER=kache FONT_MATCH_ASSETS="$(CURDIR)/.work/tmp/font-match/assets" cargo test --locked --offline --target x86_64-unknown-linux-musl -p font-match --features embedded-fonts
+
+.PHONY: audio-decode-harness audio-decode-record audio-decode-anchor
+audio-decode-harness:
+	mkdir -p .work/tmp/audio-decode
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" -e TMPDIR=/lane/.work/tmp/audio-decode "$$tag" python3 -B /lane/oracle/harness/audio-decode/build.py
+
+audio-decode-record:
+	python3 -B oracle/harness/audio-decode/record.py
+
+audio-decode-anchor:
+	python3 -B oracle/harness/audio-decode/anchor.py

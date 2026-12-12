@@ -1,0 +1,2 @@
+version = 1
+passing = ["seen-flac-1ch-8-8000-576-4", "seen-flac-2ch-16-44100-4096-12", "seen-flac-2ch-24-48000-4608-10", "seen-flac-6ch-16-48000-1024-15", "seen-mp3-long-mpeg1-32k", "seen-mp3-long-mpeg25-8k", "seen-pcm-1-1", "seen-pcm-1-2", "seen-pcm-1-6", "seen-pcm-2-1", "seen-pcm-2-2", "seen-pcm-2-6", "seen-pcm-3-1", "seen-pcm-3-2", "seen-pcm-3-6", "seen-pcm-4-1", "seen-pcm-4-2", "seen-pcm-4-6", "seen-pcm-5-1", "seen-pcm-5-2", "seen-pcm-5-6", "seen-truncated-1", "seen-truncated-15", "seen-truncated-48", "seen-truncated-8"]

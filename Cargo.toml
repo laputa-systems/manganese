@@ -12,6 +12,7 @@ edition = "2024"
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"] }
 
 [patch.crates-io]
+ruopus = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2" }
 rustls = { git = "https://github.com/laputa-systems/rustls", rev = "9ab295979ebb3f653368e8a1d4ae38e54ef161fe" }
 
 [profile.dev.package.asm-headless-fetch]
