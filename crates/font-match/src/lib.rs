@@ -158,6 +158,7 @@ impl Substitution {
 struct FrozenRegistry {
     faces: Vec<Face>,
     families: BTreeMap<&'static str, Substitution>,
+    spaced_families: BTreeMap<&'static str, Substitution>,
     fallback: Substitution,
     emoji: Substitution,
     math: Substitution,
@@ -190,11 +191,13 @@ static REGISTRY: LazyLock<FrozenRegistry> = LazyLock::new(|| {
     let [fallback, emoji, math] = std::array::from_fn(|_| {
         Substitution::from_fields(fields_at(lines.next().expect("frozen fallback pattern"), '\t'))
     });
-    let families = lines.map(|line| {
+    let read_substitution = |line: &'static str| {
         let (key, fields) = line.split_once('\t').expect("frozen family key");
         (key, Substitution::from_fields(fields_at(fields, '\t')))
-    }).collect();
-    FrozenRegistry { faces, families, fallback, emoji, math }
+    };
+    let families = lines.by_ref().take_while(|line| !line.is_empty()).map(read_substitution).collect();
+    let spaced_families = lines.map(read_substitution).collect();
+    FrozenRegistry { faces, families, spaced_families, fallback, emoji, math }
 });
 
 fn fields_at<const N: usize>(row: &str, separator: char) -> [&str; N] {
@@ -297,8 +300,9 @@ pub fn match_family(family: &str, style: Style) -> Option<FontFace> {
         return None;
     }
     let registry = &*REGISTRY;
-    let key = family_key(family);
-    let query = registry.families.get(key.as_str())?;
+    let key = family.to_lowercase();
+    let query = registry.families.get(key.as_str())
+        .or_else(|| registry.spaced_families.get(family_key(family).as_str()))?;
     let first = if query.first == "=" { family } else { query.first };
     let fallback_allowed = family.is_empty()
         || ["sans", "serif", "monospace"].iter().any(|name| family.eq_ignore_ascii_case(name));

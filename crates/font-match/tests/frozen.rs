@@ -8,6 +8,17 @@ fn preserves_family_style_and_coverage() {
     assert_eq!(sans.face_index(), 0);
     assert!(font_match::match_family("Arial", Style::REGULAR).is_none());
     assert!(font_match::match_family("Noto Sans\0 Serif", Style::REGULAR).is_none());
+    let oblique = Style::new(721, Slant::Oblique).unwrap();
+    assert_eq!(
+        font_match::match_family("MATH", oblique).unwrap().postscript_name(),
+        "NotoSansMath-Regular",
+    );
+    assert!(font_match::match_family("math ", oblique).is_none());
+    assert_eq!(
+        font_match::match_family("serif ", Style::new(210, Slant::Upright).unwrap())
+            .unwrap().postscript_name(),
+        "NotoSerif-Regular",
+    );
     assert_eq!(
         font_match::fallback_for_char('👪', "und-zsye").unwrap().postscript_name(),
         "NotoSansSymbols2-Regular"

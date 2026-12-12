@@ -62,8 +62,9 @@ def main() -> None:
             if rule.attrib.get('name') == 'family':
                 names.update((node.text or '').strip() for node in rule.iter('string'))
 
-    by_key = {normalized(name): name for name in sorted(names, reverse=True)}
-    ordered = sorted(by_key.items())
+    exact = sorted({name.lower(): name for name in sorted(names, reverse=True)}.items())
+    loose = sorted({normalized(name): name + ' ' for name in sorted(names, reverse=True)}.items())
+    ordered = exact + loose
     patterns = oracle('patterns', ''.join(f'{name}\n' for _, name in ordered))
     fallback, emoji, math, *queries = patterns
     installed_keys = {normalized(name) for name in installed}
@@ -83,6 +84,7 @@ def main() -> None:
         if first.casefold() == name.casefold():
             first = '='
         substitutions.append('\t'.join((key, first, generic, langs, filtered)))
+    substitutions.insert(len(exact), '')
     defaults = [compact(query) for query in (fallback, emoji, math)]
     replace_bytes(DATA / 'faces.tsv', ('\n'.join(faces) + '\n').encode())
     replace_bytes(DATA / 'substitutions.tsv', ('\n'.join(defaults + substitutions) + '\n').encode())
