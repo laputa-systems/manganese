@@ -868,6 +868,33 @@ fn native_network_service_replies_after_binding_its_initial_remotes() {
 }
 
 #[test]
+fn brokered_netlog_is_open_only_in_the_worker() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("netlog-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("network.json");
+    let mut worker = spawn("127.0.0.1:1".parse().unwrap());
+    worker.start_net_log(&path, [("name".into(), "Manganese".into())].into()).unwrap();
+    let holds = |pid| std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap()
+        .flatten().any(|entry| std::fs::read_link(entry.path()).as_ref().ok() == Some(&path));
+    assert!(holds(worker.pid()));
+    assert!(!holds(std::process::id()));
+    let other = root.join("other.json");
+    assert!(worker.start_net_log(&other, Default::default()).is_err());
+    assert!(!other.exists());
+    assert!(worker.log_verifier_event(&[]).is_err());
+    for event in [include_bytes!("../../services/tests/data/hydrogen-netlog-entry-begin.bin"),
+                  include_bytes!("../../services/tests/data/hydrogen-netlog-entry-end.bin")] {
+        worker.log_verifier_event(&event[120..]).unwrap();
+    }
+    assert!(worker.close().unwrap().success());
+    let log: serde_json_lenient::Value = serde_json_lenient::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(log["constants"]["clientInfo"]["name"], "Manganese");
+    let events: serde_json_lenient::Value = serde_json_lenient::from_slice(include_bytes!("../../services/tests/data/hydrogen-netlog-verifier-events.json")).unwrap();
+    assert_eq!(log["events"], events);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_network_service_writes_proxied_events_to_the_granted_file() {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::from(rustix::fs::memfd_create("netlog", rustix::fs::MemfdFlags::CLOEXEC).unwrap());

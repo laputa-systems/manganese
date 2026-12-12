@@ -1177,7 +1177,7 @@ headless launch uses an in-process network service. The candidate uses the
 Linux out-of-process policy as its source reference. [Pinned Chromium socket
 policy](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/policy/linux/bpf_network_policy_linux.cc)
 
-The browser owns profile, cache and download paths. For ungranted paths,
+The browser selects profile, cache and download paths. For ungranted paths,
 the network worker returns the Chromium
 broker's `EACCES` for access checks, readlink, file watches, opens, mkdir,
 rename, rmdir and unlink. Other restricted pathname mutations return `EPERM`.
@@ -1227,11 +1227,28 @@ binary interoperability with its broker.
 The enabled file allowlist grants read access to `/etc/hosts`,
 `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/host.conf`, `/etc/gai.conf`
 and their immediate symlink targets. Inotify also covers their leading
-directories with Chromium's exact watch mask. Explicit network context
+directories with Chromium's exact watch mask. Chromium's `CheckIntermediates`
+explicitly includes `/` for these watches and for stat on leading directories
+of recursive creation grants. A partial component or doubled separator does
+not match. Explicit network context
 parents grant recursive read, write and creation with file mode 0600 before
 umask. The broker pins those directories and refuses symlink and mount
-traversal below them. Ordinary launches supply no writable directories.
+traversal below them. Renames must stay within one grant.
 [Pinned permission checks](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/sandbox/linux/syscall_broker/broker_file_permission.cc)
+
+Process navigation grants the existing download share. The worker opens
+staging and partial files, reads and writes them, synchronizes checkpoints
+and publishes by rename. The browser keeps the download policy, history,
+checkpoint database and stream coordination. It uses worker-local file IDs
+on a bounded Unix stream supplied with the broker. A missing share gives
+no grant. Local navigation uses its own files.
+
+`NetworkRole::start_net_log` grants one write-only path. The worker opens
+it through the broker, writes the verifier events supplied through
+`log_verifier_event` and finishes the JSON on control EOF. The test checks
+the worker and browser descriptor tables and compares both events against
+the frozen Hydrogen pair. Direct unbrokered replay separately exercises
+Hydrogen's original descriptor transfer.
 
 Manganese adds one exact read-only grant for the broker's `/proc/self/fd/N`
 anchor. `NetworkRole::spawn_with_network_files` follows the browser-selected
@@ -1246,6 +1263,8 @@ export TMPDIR="$PWD/.work/tmp"
 mkdir -p "$TMPDIR"
 cargo test --locked -p asm-headless-fetch --lib network_sandbox
 cargo test --locked -p asm-headless-fetch --test network_role verified_tls_uses_the_brokered_trust_file
+cargo test --locked -p asm-headless-fetch --test network_role brokered_netlog
+cargo test --locked -p asm-headless-fetch --test browser_session download -- --test-threads=1
 ```
 
 The sandbox suite execs the ignored kernel probes. It checks granted and

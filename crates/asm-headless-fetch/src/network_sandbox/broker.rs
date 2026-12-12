@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
@@ -52,6 +53,8 @@ fn receive(socket: &OwnedFd, bytes: &mut [u8], handles: &mut [Option<OwnedFd>], 
 
 #[derive(Debug)]
 pub(crate) struct Broker {
+    policy: Arc<Policy>,
+    pub(crate) storage: crate::network_role::storage::Client,
     stop: OwnedFd,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -71,8 +74,27 @@ pub(crate) enum Anchor<'a> {
 }
 
 impl Broker {
+    pub(crate) fn grant_downloads(&self, path: &Path) -> io::Result<()> {
+        self.policy.downloads.set(Grant::pin(path, false)?).map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
+    pub(crate) fn grant_log(&self, path: &Path) -> io::Result<()> {
+        self.policy.log.set(Grant::pin(path, true)?).map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
+    pub(crate) fn attach(socket: &UnixStream) -> io::Result<Self> {
+        let (broker, client) = Self::start(Policy::new(None, &[])?)?;
+        services::send_with_descriptor(socket, &[0xff], client.as_fd())?;
+        Ok(broker)
+    }
+
     fn start(policy: Policy) -> io::Result<(Self, OwnedFd)> {
         let (server, client) = pair()?;
+        let (browser, child) = UnixStream::pair()?;
+        send(&server, b"F", &[child.as_fd()])?;
+        let storage = crate::network_role::storage::Client::new(browser)?;
+        let policy = Arc::new(policy);
+        let rules = Arc::clone(&policy);
         let stop = server.try_clone()?;
         let stopping = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stopping);
@@ -87,7 +109,7 @@ impl Broker {
                     || rustix::net::sockopt::socket_domain(&reply) != Ok(AddressFamily::UNIX) { continue; }
                 let mut response = [0; 4 + PATH];
                 let mut opened = None;
-                let (status, length) = policy.execute(&request[..size], watch, &mut response[4..], &mut opened)
+                let (status, length) = rules.execute(&request[..size], watch, &mut response[4..], &mut opened)
                     .unwrap_or_else(|error| (-error.raw_os_error(), 0));
                 response[..4].copy_from_slice(&status.to_ne_bytes());
                 let descriptor = opened.as_ref().map(AsFd::as_fd);
@@ -95,7 +117,7 @@ impl Broker {
             }
             let _ = shutdown(&server, Shutdown::Both);
         })?;
-        Ok((Self { stop, stopping, worker: Some(worker) }, client))
+        Ok((Self { policy, storage, stop, stopping, worker: Some(worker) }, client))
     }
 
     pub(crate) fn launch(command: std::process::Command, source: Anchor<'_>, parents: &[PathBuf]) -> io::Result<(Self, services::NetworkProcess)> {
@@ -115,8 +137,8 @@ impl Broker {
                 anchor
             }
         };
-        let policy = Policy::new(anchor, parents)?;
-        let invitation = [INVITATION, policy.anchor_path().as_bytes()].concat();
+        let invitation = [INVITATION, format!("/proc/self/fd/{}", anchor.as_raw_fd()).as_bytes()].concat();
+        let policy = Policy::new(Some(anchor), parents)?;
         let (broker, client) = Self::start(policy)?;
         let process = services::NetworkProcess::spawn_with_file_broker(command, &invitation, client.as_fd())?;
         Ok((broker, process))
@@ -134,16 +156,60 @@ pub(crate) fn load_anchor(channel: &services::Channel, payload: Vec<u8>) -> io::
     Ok(bytes)
 }
 
+pub(crate) fn connected() -> bool { CLIENT.get().is_some() }
+
+pub(crate) fn storage_channel() -> io::Result<Option<UnixStream>> {
+    let Some(client) = CLIENT.get() else { return Ok(None) };
+    let mut handles = [None];
+    let mut tag = [0];
+    if receive(client, &mut tag, &mut handles, RecvFlags::CMSG_CLOEXEC)? != 1 || tag != *b"F" {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(UnixStream::from(handles[0].take().ok_or(io::ErrorKind::InvalidData)?)))
+}
+
+pub(crate) fn attach_plain() -> io::Result<()> {
+    use std::os::fd::AsFd;
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let mut tag = [0];
+    if rustix::net::recv(&socket, &mut tag, RecvFlags::PEEK)?.0 == 1 && tag == [0xff] {
+        let (_, fd) = services::receive_with_descriptor(&socket, &mut tag)?;
+        CLIENT.set(fd.ok_or(io::ErrorKind::InvalidData)?).map_err(|_| io::ErrorKind::AlreadyExists)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Grant {
+    path: PathBuf,
+    parent: OwnedFd,
+    file: bool,
+}
+
+impl Grant {
+    fn pin(path: &Path, file: bool) -> io::Result<Self> {
+        let parent = if file { path.parent().ok_or(io::ErrorKind::InvalidInput)? } else { path };
+        if !parent.is_absolute() || !file && parent.parent().is_none()
+            || parent.canonicalize()?.as_os_str() != parent.as_os_str() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let parent = fs::openat2(fs::CWD, parent, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
+        Ok(Self { path: path.to_owned(), parent, file })
+    }
+}
+
+#[derive(Debug)]
 struct Policy {
     system: Vec<PathBuf>,
-    parents: Vec<(PathBuf, OwnedFd)>,
-    anchor: File,
+    grants: Vec<Grant>,
+    downloads: OnceLock<Grant>,
+    log: OnceLock<Grant>,
+    anchor: Option<File>,
 }
 
 impl Policy {
-    fn anchor_path(&self) -> String { format!("/proc/self/fd/{}", self.anchor.as_raw_fd()) }
-
-    fn new(anchor: File, parents: &[PathBuf]) -> io::Result<Self> {
+    fn new(anchor: Option<File>, parents: &[PathBuf]) -> io::Result<Self> {
         let mut system = Vec::new();
         for name in ["/etc/hosts", "/etc/resolv.conf", "/etc/nsswitch.conf", "/etc/host.conf", "/etc/gai.conf"] {
             let path = Path::new(name);
@@ -161,22 +227,21 @@ impl Policy {
                 system.push(absolute);
             }
         }
-        let mut roots = Vec::new();
-        for parent in parents {
-            if !parent.is_absolute() || !parent.is_dir() || parent.parent().is_none() || parent.canonicalize()? != *parent {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let dir = fs::openat2(fs::CWD, parent, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(), ResolveFlags::NO_SYMLINKS)?;
-            roots.push((parent.clone(), dir));
-        }
-        Ok(Self { system, parents: roots, anchor })
+        let grants = parents.iter().map(|path| Grant::pin(path, false)).collect::<io::Result<_>>()?;
+        Ok(Self { system, grants, anchor, downloads: OnceLock::new(), log: OnceLock::new() })
+    }
+
+    fn grants(&self) -> impl Iterator<Item = &Grant> {
+        self.grants.iter().chain(self.downloads.get()).chain(self.log.get())
     }
 
     fn context<'a>(&self, path: &'a Path) -> Option<(&OwnedFd, &'a Path)> {
-        self.parents.iter().find_map(|(root, fd)| {
-            let relative = path.strip_prefix(root).ok()?;
-            (!relative.as_os_str().is_empty()).then_some((fd, relative))
+        self.grants().find_map(|grant| {
+            if grant.file {
+                return (grant.path == path).then_some((&grant.parent, Path::new(path.file_name()?)));
+            }
+            let relative = path.strip_prefix(&grant.path).ok()?;
+            (!relative.as_os_str().is_empty()).then_some((&grant.parent, relative))
         })
     }
 
@@ -189,13 +254,19 @@ impl Policy {
         let path = validated(name)?;
         let context = self.context(path);
         let writable = context.is_some();
+        if self.log.get().is_some_and(|grant| grant.path == path)
+            && (op != libc::SYS_open || arg & libc::O_ACCMODE != libc::O_WRONLY || arg & libc::O_TRUNC != 0) {
+            return Err(Errno::ACCESS);
+        }
         let system = self.system.iter().any(|file| file.as_os_str() == path.as_os_str());
-        let readable = writable || system || path.as_os_str().as_bytes() == self.anchor_path().as_bytes();
+        let readable = writable || system || self.anchor.as_ref().is_some_and(|anchor|
+            path.as_os_str().as_bytes() == format!("/proc/self/fd/{}", anchor.as_raw_fd()).as_bytes());
+        let root = self.grants().find(|grant| !grant.file && grant.path == path);
         let mut length = 0;
         let parent = context.map(context_parent).transpose()?;
         let (dir, file) = match &parent {
             Some((fd, leaf)) => (fd.as_fd(), leaf.as_c_str()),
-            None => (fs::CWD, name),
+            None => root.map_or((fs::CWD, name), |grant| (grant.parent.as_fd(), c".")),
         };
         let rc = match op {
             libc::SYS_access if readable && arg & !(libc::R_OK | if writable { libc::W_OK } else { 0 }) == 0 => {
@@ -203,7 +274,7 @@ impl Policy {
                     if writable { AtFlags::SYMLINK_NOFOLLOW } else { AtFlags::empty() })?;
                 0
             }
-            libc::SYS_open if readable && permitted_open(arg, writable) => {
+            libc::SYS_open if (readable || root.is_some() && arg & libc::O_DIRECTORY != 0) && permitted_open(arg, writable) => {
                 let flags = OFlags::from_bits_retain(arg as u32) | OFlags::CLOEXEC;
                 let mode = if flags.contains(OFlags::CREATE) { Mode::RUSR | Mode::WUSR } else { Mode::empty() };
                 *opened = Some(if writable {
@@ -217,7 +288,7 @@ impl Policy {
                 });
                 0
             }
-            libc::SYS_stat | libc::SYS_lstat if readable || self.parents.iter().any(|(root, _)| root.starts_with(path)) => {
+            libc::SYS_stat | libc::SYS_lstat if readable || self.grants().any(|grant| !grant.file && grant.path.starts_with(path)) => {
                 length = size_of::<libc::stat>();
                 let flags = if writable || op == libc::SYS_lstat { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
                 // SAFETY: the kernel writes an x86-64 stat into the initialized PATH_MAX buffer.
@@ -242,7 +313,10 @@ impl Policy {
             }
             libc::SYS_rename if writable => {
                 let dest = CStr::from_bytes_with_nul(&names[name.to_bytes_with_nul().len()..]).map_err(|_| Errno::INVAL)?;
-                let (to, leaf) = context_parent(self.context(validated(dest)?).ok_or(Errno::ACCESS)?)?;
+                let dest = validated(dest)?;
+                let target = self.context(dest).ok_or(Errno::ACCESS)?;
+                if context.map(|(root, _)| root.as_raw_fd()) != Some(target.0.as_raw_fd()) { return Err(Errno::ACCESS); }
+                let (to, leaf) = context_parent(target)?;
                 fs::renameat(dir, file, to, leaf.as_c_str())?;
                 0
             }
@@ -266,6 +340,7 @@ fn context_parent((root, relative): (&OwnedFd, &Path)) -> rustix::io::Result<(Ow
 fn validated(name: &CStr) -> rustix::io::Result<&Path> {
     let bytes = name.to_bytes();
     if !bytes.starts_with(b"/") || bytes.len() >= PATH || bytes.len() > 1 && bytes.ends_with(b"/")
+        || bytes.windows(2).any(|pair| pair == b"//")
         || bytes.split(|&b| b == b'/').any(|part| matches!(part, b"." | b"..")) {
         return Err(Errno::ACCESS);
     }
@@ -401,14 +476,19 @@ mod tests {
         let path = std::env::temp_dir().canonicalize()?.join(format!("broker-{}", std::process::id()));
         fs::create_dir(&path)?;
         let scratch = Scratch(path);
-        std::os::unix::fs::symlink("/etc", scratch.0.join("link"))?;
-        let policy = Policy::new(File::open("/etc/hosts")?, std::slice::from_ref(&scratch.0))?;
-        let (_broker, client) = Broker::start(policy)?;
+        let root = scratch.0.join("downloads");
+        fs::create_dir(&root)?;
+        std::os::unix::fs::symlink("/etc", root.join("link"))?;
+        let policy = Policy::new(Some(File::open("/etc/hosts")?), &[])?;
+        let (broker, client) = Broker::start(policy)?;
+        broker.grant_downloads(&root)?;
+        broker.grant_log(&scratch.0.join("events.json"))?;
         let child = Command::new(std::env::current_exe()?)
             .args(["--exact", "network_sandbox::broker::tests::broker_probe", "--ignored"])
-            .env("NETWORK_CONTEXT_DIR", &scratch.0).stdin(Stdio::from(client)).output()?;
+            .env("NETWORK_CONTEXT_DIR", &root).stdin(Stdio::from(client)).output()?;
         assert!(child.status.success(), "{} {}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
-        assert_eq!(fs::read(scratch.0.join("renamed"))?, b"worker");
+        assert_eq!(fs::read(root.join("renamed"))?, b"worker");
+        assert_eq!(fs::read(scratch.0.join("events.json"))?, b"event");
         Ok(())
     }
 
@@ -446,10 +526,23 @@ mod tests {
                 rustix::fs::Mode::empty()).unwrap_err(), Errno::ACCESS);
         }
         assert!(fs::metadata(&root)?.is_dir());
+        let parent = root.parent().unwrap();
+        let log = parent.join("events.json");
+        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&log)?;
+        output.write_all(b"event")?;
+        assert_eq!(fs::read(&log).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(fs::write(parent.join("sibling"), b"").unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(fs::write(parent.join("downloads-other"), b"").unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert!(fs::metadata("/")?.is_dir());
+        assert!(fs::metadata(root.parent().unwrap())?.is_dir());
+        for path in ["//", "/etc//hosts", "/etc/passwd", "/proc"] {
+            assert_eq!(fs::metadata(path).unwrap_err().raw_os_error(), Some(libc::EACCES), "{path}");
+        }
         assert_eq!(File::open(root.join("link/hosts")).unwrap_err().raw_os_error(), Some(libc::ELOOP));
         fs::create_dir(root.join("cache"))?;
         let entry = root.join("cache/entry");
         fs::write(&entry, b"worker")?;
+        assert_eq!(fs::rename(&entry, &log).unwrap_err().raw_os_error(), Some(libc::EACCES));
         assert_eq!(fs::metadata(&entry)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::rename(&entry, root.join("../outside")).unwrap_err().raw_os_error(), Some(libc::EACCES));
         fs::rename(entry, root.join("renamed"))?;
@@ -459,7 +552,11 @@ mod tests {
         fs::remove_dir(root.join("cache"))?;
         let watch = rustix::fs::inotify::init(rustix::fs::inotify::CreateFlags::CLOEXEC)?;
         assert_eq!(rustix::fs::inotify::add_watch(&watch, "/etc", rustix::fs::inotify::WatchFlags::ATTRIB).unwrap_err(), Errno::ACCESS);
-        rustix::fs::inotify::add_watch(&watch, "/etc", rustix::fs::inotify::WatchFlags::from_bits_retain(WATCH))?;
+        let mask = rustix::fs::inotify::WatchFlags::from_bits_retain(WATCH);
+        for path in ["/", "/etc"] { rustix::fs::inotify::add_watch(&watch, path, mask)?; }
+        for path in ["//etc", "/et", "/etc/passwd", "/proc"] {
+            assert_eq!(rustix::fs::inotify::add_watch(&watch, path, mask).unwrap_err(), Errno::ACCESS, "{path}");
+        }
         Ok(())
     }
 }

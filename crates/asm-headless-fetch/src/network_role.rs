@@ -7,6 +7,7 @@ mod histogram;
 mod mojo;
 pub(crate) mod native_service;
 mod upload;
+pub(crate) mod storage;
 mod trust_bootstrap;
 pub use native_service::context::NetworkContextHeaders;
 #[doc(inline)]
@@ -1015,6 +1016,7 @@ impl Socket {
                 let mut trailer = [0; 56];
                 stream.read_exact(&mut trailer).await?;
                 file.validate(&trailer)?;
+                if crate::network_sandbox::broker::connected() { return Err(protocol("brokered NetLog requires a path")); }
                 inbound.network.start_log(parcel, &bytes, descriptor.into())?;
                 continue;
             }
@@ -1125,7 +1127,11 @@ impl Socket {
 /// Returns an error for failure to apply the child privilege policy, a malformed control
 /// session, or failure to establish its inherited socket.
 pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
-    serve_with_bootstrap(relay, || Ok((services::Channel::attach_stdin()?, tls)))
+    serve_with_bootstrap(relay, || {
+        let channel = services::Channel::attach_stdin()?;
+        crate::network_sandbox::broker::attach_plain()?;
+        Ok((channel, tls))
+    })
 }
 
 /// Runs the network role using the trust anchor granted by its launcher.
@@ -1158,6 +1164,8 @@ fn serve_with_bootstrap(relay: SocketAddr,
     let (channel, tls) = initialize()?;
     let mut socket = Socket::new(channel)?;
     socket.receiving.get_mut().histogram = Some(histogram::Binding::Unbound);
+    let files = crate::network_sandbox::broker::storage_channel()?;
+    let output = socket.receiving.get_mut().network.output.clone();
     let socket = Rc::new(socket);
     let executor = Rc::new(smol::LocalExecutor::new());
     let transport = Rc::new(ChildTransport { relay, counter: Arc::new(ConnectionCounter::default()), tls,
@@ -1165,7 +1173,8 @@ fn serve_with_bootstrap(relay: SocketAddr,
     let (tx, rx) = smol::channel::bounded(1);
     let reader = Rc::clone(&socket);
     let receive = executor.spawn(async move { reader.forward(tx).await });
-    let outcome = smol::block_on(executor.run(serve_requests(&executor, &socket, rx, transport)));
+    let requests = serve_requests(&executor, &socket, rx, transport);
+    let outcome = smol::block_on(executor.run(smol::future::or(requests, storage::serve(files, output))));
     drop(receive);
     outcome
 }

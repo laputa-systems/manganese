@@ -787,6 +787,14 @@ impl NavigationService {
                 (checkpoints, executor.spawn(async move { owner.run(pending).await }))
             }).unzip();
             let storage_worker = executor.spawn(crate::local_storage::serve(storage_requests, storage_stopped, storage_profile));
+            let mut transport = transport;
+            let downloads = match &mut transport {
+                TransportConfig::Local { .. } => crate::download::files::Destination::Local(downloads),
+                TransportConfig::Process(role) => match role.downloads(&downloads) {
+                    Ok(destination) => destination,
+                    Err(error) => { let _ = ready.send(Err(error)); return Ok(()); }
+                }
+            };
             let (transport, process_worker) = match transport {
                 TransportConfig::Local { relay, counter, tls } => (Transport::Local(LocalTransport {
                     relay, counter, tls: tls(), sessions: crate::https::DocumentSessions::new(&executor) }), None),
@@ -1554,7 +1562,7 @@ mod cookie_cache_tests {
             let (documents, worker) = ProcessDocuments::start_with_cookie_store(&executor, role, Arc::default(), store);
             let publisher = endpoint.event_publisher();
             let (lifetime, _closed) = smol::channel::bounded(1);
-            let downloads = crate::download::DownloadContext::new(root.clone(), publisher.clone(), None, None, lifetime);
+            let downloads = crate::download::DownloadContext::new(crate::download::files::Destination::Local(root.clone()), publisher.clone(), None, None, lifetime);
             let cache = Rc::new(crate::document_cache::DocumentCache::new(None));
             let network = Rc::new(PageNetwork { executor: std::rc::Weak::new(), transport: Transport::Process(documents), publisher,
                 cookies: RefCell::new(cookies::CookieJar::in_memory()), credentials: Rc::default(), cache: Rc::clone(&cache),

@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fs::File;
+use crate::download::files::{Directory, DownloadFile};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,7 +23,7 @@ pub(crate) struct DownloadCheckpoints {
 
 struct ActiveCheckpoint {
     record: DownloadRecord,
-    staging: Option<(File, File)>,
+    staging: Option<(DownloadFile, Directory)>,
     pending_bytes: Option<i64>,
     generation: u64,
 }
@@ -79,7 +79,7 @@ impl DownloadCheckpoints {
         self.store(&mut download.record)
     }
 
-    pub(crate) fn progress(&self, guid: &str, path: &Path, file: &File, directory: &File, bytes: u64, now: Instant) -> io::Result<()> {
+    pub(crate) fn progress(&self, guid: &str, path: &Path, file: &DownloadFile, directory: &Directory, bytes: u64, now: Instant) -> io::Result<()> {
         let mut active = self.active.borrow_mut();
         let Some(download) = active.get_mut(guid) else { return Ok(()); };
         if download.staging.is_none() {
