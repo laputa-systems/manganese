@@ -1,0 +1,18 @@
+version 2
+box glyph-outlines
+revision 0cff32c5bce485f905a44bd559f9b307659e4103
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:0c0c412e540378c6f13eb464e4b23810ab939fa3d9eccbecc6fd974d493ea753
+corpus sha256:ab1fdd7c2fd76bb00030da07415f233f0080fc076a9b9188902dd1f065e67ba9 seen 474 holdout 271
+oracle .work/tmp/glyph-outlines/oracle sha256:9c23b160268b3199c21865fc2b829d7389b9eda2458f37267191556e7a703603
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/glyph-outlines sha256:52f11359e645c662c3cd2eeb9e0d3ee89a201bcb9427f49d7cef9feace810436
+dependencies cargo-lock sha256:09aff1cd7775be0f725076767f866ace844e39dbefffcb19a24a812267827ad4 tree sha256:9d10418332ba6a06844cfd97162c7d87d107d0366239b6cefa2be1e4522d7656
+run seen exit 0 items 474 474
+run holdout exit 0 items 271 271
+run fuzz exit 0 seed 1797103888523595486 requested 20000 completed 20000
+run anchor make glyph-outlines-anchor exit 0
+level source-harness met
+level frozen-browser met: make glyph-outlines-anchor
+level integration pending: make closure has not run
