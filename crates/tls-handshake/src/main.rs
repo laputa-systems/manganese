@@ -65,7 +65,7 @@ fn client_hello(request: &Request) -> Option<Vec<u8>> {
     if host.is_empty() {
         return None;
     }
-    let message = tls_client::client_hello(host, &request.alpn).ok()?;
+    let message = tls_client::frozen_client_hello(host, &request.alpn).ok()?;
     canonical::canonicalize(&message)
 }
 

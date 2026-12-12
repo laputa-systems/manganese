@@ -50,9 +50,14 @@ fn verify_signature(input: &SignatureVerificationInput<'_>, version: Version) ->
 #[derive(Debug, Default)]
 pub(crate) struct HandshakeVerifier {
     pub(crate) signature: std::sync::OnceLock<u16>,
+    frozen_client_hello: bool,
 }
 
 impl HandshakeVerifier {
+    pub(crate) fn for_frozen_client_hello() -> Self {
+        Self { frozen_client_hello: true, ..Self::default() }
+    }
+
     fn verify(&self, input: &SignatureVerificationInput<'_>, version: Version) -> Result<HandshakeSignatureValid, Error> {
         let valid = verify_signature(input, version)?;
         self.signature.set(u16::from(input.signature.scheme))
@@ -75,7 +80,12 @@ impl ServerVerifier for HandshakeVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        VERIFY_SCHEMES.to_vec()
+        let mut schemes = Vec::new();
+        if self.frozen_client_hello {
+            schemes.extend([SignatureScheme::ML_DSA_44, SignatureScheme::ML_DSA_65, SignatureScheme::ML_DSA_87]);
+        }
+        schemes.extend(VERIFY_SCHEMES);
+        schemes
     }
 
     fn request_ocsp_response(&self) -> bool {

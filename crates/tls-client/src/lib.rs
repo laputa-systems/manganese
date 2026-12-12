@@ -3,8 +3,9 @@
 //! [`BrowserTls`] runs the real Rustls handshake with rustls-graviola, laid
 //! out as Chrome 156's BoringSSL ClientHello under the frozen network-service
 //! policy, and verifies the server's certificate with `cert-verify`'s port of
-//! `CertVerifyProcBuiltin` for the connection's host. [`client_hello`] is the
-//! ClientHello the same engine emits, for comparison with BoringSSL.
+//! `CertVerifyProcBuiltin` for the connection's host. [`client_hello`] emits
+//! the live client's offer. [`frozen_client_hello`] emits the frozen browser's
+//! offer for comparison with BoringSSL.
 
 mod decompress;
 mod net_error;
@@ -53,7 +54,7 @@ impl std::fmt::Debug for BrowserTls {
 impl BrowserTls {
     /// A client that trusts the embedded Chrome Root Store and `trust`.
     pub fn new(certificates: CertificatePolicy) -> Self {
-        Self { config: Arc::new(policy::client_config()), certificates: Rc::new(certificates) }
+        Self { config: Arc::new(policy::client_config(verifier::HandshakeVerifier::default())), certificates: Rc::new(certificates) }
     }
 
     /// Uses this client's handshake and trust policy with a fresh TLS session cache.
@@ -97,7 +98,22 @@ impl BrowserTls {
 ///
 /// Fails when Rustls rejects the configuration or `host` cannot be sent.
 pub fn client_hello(host: &[u8], protocols: &[Vec<u8>]) -> Result<Vec<u8>, rustls::Error> {
-    let config = Arc::new(policy::client_config());
+    emit_client_hello(host, protocols, verifier::HandshakeVerifier::default())
+}
+
+/// Emit a ClientHello for the frozen Chrome 156 comparison with BoringSSL.
+/// The signature list includes Chrome's ML-DSA offers. Only the serialized
+/// message is returned, since the live verifier cannot verify those schemes.
+/// `host` is sent in `server_name` byte for byte.
+///
+/// # Errors
+/// Fails when Rustls rejects the configuration or `host` cannot be sent.
+pub fn frozen_client_hello(host: &[u8], protocols: &[Vec<u8>]) -> Result<Vec<u8>, rustls::Error> {
+    emit_client_hello(host, protocols, verifier::HandshakeVerifier::for_frozen_client_hello())
+}
+
+fn emit_client_hello(host: &[u8], protocols: &[Vec<u8>], verifier: verifier::HandshakeVerifier) -> Result<Vec<u8>, rustls::Error> {
+    let config = Arc::new(policy::client_config(verifier));
     let sni = SniHostName::try_from(host.to_vec())?;
     let alpn = protocols.iter().map(|protocol| ApplicationProtocol::from(protocol.clone())).collect();
     let mut tls = Vec::new();
