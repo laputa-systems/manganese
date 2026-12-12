@@ -614,3 +614,14 @@ font-match-anchor:
 .PHONY: font-match-embedded
 font-match-embedded:
 	TMPDIR="$(CURDIR)/.work/tmp" CARGO_TARGET_DIR="$(CURDIR)/.work/tmp/target" RUSTC_WRAPPER=kache FONT_MATCH_ASSETS="$(CURDIR)/.work/tmp/font-match/assets" cargo test --locked --offline --target x86_64-unknown-linux-musl -p font-match --features embedded-fonts
+
+.PHONY: font-subset-harness font-subset-record font-subset-anchor
+font-subset-harness:
+	mkdir -p .work/tmp/font-subset
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" "$$tag" python3 -B /lane/oracle/harness/font-subset/build.py
+
+font-subset-record:
+	python3 -B oracle/harness/font-subset/record_goldens.py
+
+font-subset-anchor:
+	python3 -B oracle/harness/font-subset/anchor.py
