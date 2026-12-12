@@ -1,0 +1,20 @@
+version 2
+box font-sanitize
+revision fd16d9fb625e375d4c6df16ce83ef96593ceed6c
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:f1e6bc825834f4c9e97277a07db73fc02441110caf61ca72564a86feb1fc74b5
+corpus sha256:2e67048e00f775438b8ed764cfba1e6220b8ebdd9206dc07fe27f145d9b6e7af seen 40 holdout 33
+oracle .work/tmp/font-sanitize/oracle sha256:d1e4870519cbcd591810a3124575c362ef0b81213ff74f5750389b36dcf57e12
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/font-sanitize sha256:9737c1908e0084fd79509dc300e7f36ec536098d070a4bbcecc37ed5c3d21486
+dependencies cargo-lock sha256:6e838d9565199e00c5940e8a0315ac9069e7e2d341daf54ce1d97922d8e434cd tree sha256:cb34ad9c761172408a21b9cff1f9808970e25256f6469ca50eec3bde87bd840e
+snapshot vendor/rust-brotli tree c65c7c294e4197d6a99f46925fb8be67358e375a
+snapshot vendor/zlib-rs tree 8d7f4e37f1731a5863d449f6f2a90acd4c6d890c
+run seen exit 0 items 40 40
+run holdout exit 0 items 33 33
+run fuzz exit 0 seed 1797106849252079943 requested 20000 completed 20000
+run anchor make font-sanitize-anchor exit 0
+level source-harness met
+level frozen-browser met: make font-sanitize-anchor
+level integration pending: make closure has not run
