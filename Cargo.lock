@@ -1365,6 +1365,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "harfrust"
+version = "0.13.3"
+source = "git+https://github.com/laputa-systems/harfrust?rev=fbff7e563b4e512686c9e627d91a147ba4ee2402#fbff7e563b4e512686c9e627d91a147ba4ee2402"
+dependencies = [
+ "bitflags",
+ "bytemuck",
+ "icu_normalizer",
+ "icu_properties",
+ "once_cell",
+ "read-fonts",
+ "smallvec",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3403,6 +3417,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "shaping"
+version = "0.1.0"
+dependencies = [
+ "harfrust",
+ "read-fonts",
+ "skrifa",
 ]
 
 [[package]]
