@@ -29,6 +29,32 @@ class RuntimeDeadline(unittest.TestCase):
             reference.run([sys.executable, '-c', 'import time; time.sleep(60)'], Path.cwd(), timeout=0.1)
 
 
+class AllocatorProviders(unittest.TestCase):
+    def test_rejects_allocator_symbols_from_other_objects(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / reference.ALLOCATOR_SHIM_ARCHIVE
+            provider = shim.with_name('blink-host.lto.' + shim.name)
+            link_map = Path(directory) / 'blink-host.map'
+            header = 'VMA LMA Size Align Out In Symbol\n'
+            baseline = (f'100 100 18 16         {provider}(allocator_shim.o at 176).o:(.text)\n'
+                        '100 100 08 1                 malloc\n'
+                        '108 108 08 1                 free\n'
+                        '110 110 08 1                 operator new(unsigned long)\n')
+            interposer = '118 118 10 16         unplanned.o:(.text)\n'
+            link_map.write_text(header + baseline + interposer +
+                                '118 118 08 1                 operator new(unsigned long, void*)\n')
+            reference.check_allocator_providers(link_map, shim)
+            for symbol in ('malloc', 'free', 'operator new[](unsigned long, std::align_val_t)'):
+                with self.subTest(symbol=symbol):
+                    link_map.write_text(header + baseline + interposer + f'118 118 08 1                 {symbol}\n')
+                    with self.assertRaisesRegex(ValueError, 'unexpected renderer allocator provider') as failure:
+                        reference.check_allocator_providers(link_map, shim)
+                    self.assertIn(f'for {symbol}: unplanned.o', str(failure.exception))
+            link_map.write_text(header + interposer + '118 118 08 1                 entry\n')
+            with self.assertRaisesRegex(ValueError, 'missing renderer allocator symbols'):
+                reference.check_allocator_providers(link_map, shim)
+
+
 class NativeSupport(unittest.TestCase):
     def test_rejects_glib_family_and_transitive_support(self) -> None:
         libraries = {'libglib-2.0': '0', 'libgio-2.0': '0', 'libintl': '8', 'libpcre2-8': '0'}

@@ -22,6 +22,13 @@ EXCLUDED_SUPPORT_ARCHIVES = {'libmount.a', 'libcap.a', 'libseccomp.a', 'libelf.a
                              'libstdc++.a', 'libintl.a', 'libglib-2.0.a', 'libgio-2.0.a',
                              'libgobject-2.0.a', 'libgmodule-2.0.a', 'libgthread-2.0.a',
                              'libpcre2-8.a', 'libpcre2-16.a', 'libpcre2-32.a', 'libpcre2-posix.a'}
+ALLOCATOR_SHIM_ARCHIVE = 'obj/base/allocator/partition_allocator/src/partition_alloc/liballocator_shim.a'
+C_ALLOCATOR_SYMBOLS = {'malloc', 'free', 'calloc', 'realloc', 'reallocarray', 'aligned_alloc', 'posix_memalign',
+                       'memalign', 'valloc', 'pvalloc', 'cfree', 'malloc_size', 'malloc_usable_size'}
+CPP_ALLOCATOR_SYMBOL = re.compile(r'operator (?:new|delete)(?:\[\])?\(')
+PLACEMENT_OPERATORS = {'operator new(unsigned long, void*)', 'operator new[](unsigned long, void*)',
+                       'operator delete(void*, void*)', 'operator delete[](void*, void*)'}
+MAP_ROW = re.compile(r'^\s*[0-9a-f]+\s+[0-9a-f]+\s+[0-9a-f]+\s+\d+ (.*)$')
 
 
 def run(command: list[str], cwd: Path, capture: bool = False, timeout: float | None = None,
@@ -67,6 +74,37 @@ def check_native_support(stage: Path, needed: list[str], excluded: set[str], sta
     allowed.add(Path(MUSL_LOADER).name)
     if unexpected := loaded - allowed:
         raise ValueError(f'unexpected renderer loader dependency: {sorted(unexpected)}')
+
+
+def check_allocator_providers(link_map: Path, shim_archive: Path) -> None:
+    planned_provider = re.compile(
+        re.escape(str(shim_archive.parent)) + r'/blink[-_]host\.lto\.' + re.escape(shim_archive.name)
+        + r'\(allocator_shim\.o at \d+\)\.o'
+    )
+    seen = set()
+    provider = ''
+    with link_map.open() as rows:
+        if next(rows, '').split() != ['VMA', 'LMA', 'Size', 'Align', 'Out', 'In', 'Symbol']:
+            raise ValueError(f'invalid renderer link map: {link_map}')
+        for row in rows:
+            match = MAP_ROW.fullmatch(row.rstrip('\n'))
+            if match is None:
+                continue
+            entry = match[1]
+            if not entry.startswith('                '):
+                provider = entry.lstrip().partition(':(')[0] if entry.startswith('        ') else ''
+                continue
+            symbol = entry.lstrip()
+            if symbol.partition('@')[0] not in C_ALLOCATOR_SYMBOLS and (
+                CPP_ALLOCATOR_SYMBOL.match(symbol) is None or symbol in PLACEMENT_OPERATORS
+            ):
+                continue
+            if not planned_provider.fullmatch(provider):
+                raise ValueError(f'unexpected renderer allocator provider for {symbol}: {provider or "<missing>"}')
+            seen.add(symbol)
+    if missing := {'malloc', 'free', 'operator new(unsigned long)'} - seen:
+        raise ValueError(f'missing renderer allocator symbols: {sorted(missing)}')
+    print(f'renderer allocator providers: {len(seen)} symbols from the pinned PartitionAlloc shim', flush=True)
 
 
 def check_session_input(command: list[str], cwd: Path) -> None:
@@ -223,6 +261,7 @@ def main() -> None:
         with (stage / 'undefined-dynamic.txt').open('wb') as symbols:
             subprocess.run([str(args.readelf.with_name('llvm-nm')), '-D', '--undefined-only', str(binary)], stdout=symbols, check=True)
         check_native_support(stage, needed, excluded, args.static_expat is not None, out)
+        check_allocator_providers(stage / 'blink-host.map', (out / ALLOCATOR_SHIM_ARCHIVE).resolve(strict=True))
         os.chmod(stage, 0o755)
         os.rename(stage, output)
         binary = output / 'blink-host'

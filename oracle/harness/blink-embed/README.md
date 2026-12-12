@@ -58,6 +58,9 @@ startup libraries under the output directory, including when the document
 witness fails. The link drops Chrome's unused shared link flags and checks
 for unexpected libraries before publishing the output. See the
 [native support inventory](../../../docs/oracle.md#native-support-libraries).
+The link map also gates the allocator providers. Each launch checks
+BackupRefPtr pool membership for a `malloc` allocation and a Blink buffer
+allocation. See the [allocation domains](../../../docs/oracle.md#renderer-allocation-domains).
 The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
