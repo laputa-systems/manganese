@@ -10,6 +10,7 @@ Manganese is a Rust reimplementation of a reduced Chromium browser that drops in
 
 ## Rules
 
+- Manganese work is approved only on Threadripper (owner, 2026-12-12). Do not run its builds, lanes, captures or qualification on any other host or in Cloud.
 - `oracle/build/`, `oracle/frozen/`, `oracle/workloads/`, `docs/requirements.md` and `docs/appliance-contract.md` are frozen. `make check` fails if any byte changes or an unlisted file appears. The roadmap names the only slices that may add frozen evidence; the two documents change only with an owner decision, a new manifest version and a regenerated `docs/FROZEN.sha256`.
 - Python, GN and Docker build logic live under `oracle/` only. Everything else is Rust or POSIX shell.
 - Large files never enter git; they live in the artifact store (`scripts/artifact`).
