@@ -14,6 +14,8 @@ pub use client::{CookieJar, ResourceCookieContext, ResourceSameSite};
 #[doc(inline)]
 pub use cookie::{AccessResult, AccessSemantics, ContextType, CookieOptions, EffectiveSameSite};
 #[doc(inline)]
+pub use cookie::sanitize_debugger_cookie;
+#[doc(inline)]
 pub use jar::PartitionCollection;
 #[doc(inline)]
 pub use staged::{PendingCookieOperation, StagedCookieError, StagedCookieJar};

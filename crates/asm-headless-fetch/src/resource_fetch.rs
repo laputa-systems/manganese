@@ -333,6 +333,7 @@ impl ResourceTransport<'_> {
                 Some(access) => ResourceCookies::Include(ResourceContext {
                     same_site: access.context.same_site == cookies::ResourceSameSite::SameSite,
                     partition: access.context.partition.as_ref().map(|key| (key.top_level_site.clone(), key.has_cross_site_ancestor)),
+                    partitioned_only: access.context.partitioned_only,
                 }),
                 None => ResourceCookies::Omit,
             })

@@ -110,6 +110,7 @@ pub enum FieldKind {
     Utf16,
     Bool,
     Int,
+    Double,
     Array,
     Object,
 }
@@ -127,6 +128,7 @@ pub enum FieldValue {
     Utf16(Vec<u16>),
     Bool(bool),
     Int(i32),
+    Double(f64),
     Array(Vec<u8>),
     Object(Vec<u8>),
 }
@@ -183,6 +185,9 @@ pub fn deserialize_params(params: Option<&[u8]>, fields: &[Field]) -> Result<Vec
                     (FieldKind::Bool, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsBoolValueExpected))),
                     (FieldKind::Int, Token::Int32(value)) => FieldValue::Int(value),
                     (FieldKind::Int, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsInt32ValueExpected))),
+                    (FieldKind::Double, Token::Double(value)) => FieldValue::Double(value),
+                    (FieldKind::Double, Token::Int32(value)) => FieldValue::Double(f64::from(value)),
+                    (FieldKind::Double, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsDoubleValueExpected))),
                     (FieldKind::Array, Token::Envelope) => {
                         let bytes = tokenizer.envelope();
                         let mut array = Tokenizer::new(bytes);

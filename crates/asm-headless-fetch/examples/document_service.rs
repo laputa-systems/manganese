@@ -21,8 +21,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let mut adblock_seed = None;
     let mut restore = false;
+    let mut cookie_witness = false;
     for argument in arguments {
         if argument == "--restore-last-session" { restore = true; }
+        else if argument == "--cookie-cross-site-witness" { cookie_witness = true; }
         else if adblock_seed.is_none() { adblock_seed = Some(argument.into()); }
         else { return Err("expected the trust anchor, optional adblock seed, and restore flag".into()); }
     }
@@ -42,8 +44,37 @@ fn main() -> Result<(), Box<dyn Error>> {
     let trace = if std::env::var_os("MANGANESE_NETWORK_TRACE").is_some_and(|value| value == "1") {
         service.enable_network_diagnostics()
     } else { None };
+    if cookie_witness { cookie_cross_site_witness(&service)?; }
     service.wait_for_shutdown()?;
     if let Some(trace) = trace { write_network_trace(trace.take())?; }
+    Ok(())
+}
+
+fn cookie_cross_site_witness(service: &NavigationService) -> Result<(), Box<dyn Error>> {
+    use asm_headless_fetch::{DocumentResourceRequest, ResourceMode, ResourceRedirectMode, ResourceResponse};
+    use net_policy::cors::CredentialsMode;
+    use std::time::{Duration, Instant};
+
+    let frame = devtools_endpoint::launch::PAGE_ID;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let document = loop {
+        if let Some(document) = service.take_completion(frame) { break document; }
+        if Instant::now() >= deadline { return Err("cookie witness document did not commit".into()); }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    document.outcome?;
+    for url in ["https://verified.https.test/cookie-same", "https://resource.other.test/cookie-seed",
+        "https://resource.other.test/cookie-echo", "https://resource.other.test/cookie-redirect"] {
+        let request = DocumentResourceRequest { frame_id: frame.into(), loader_id: document.loader_id.clone(),
+            url: url.into(), method: http::Method::GET, headers: http::HeaderMap::new(), body: Vec::new(),
+            credentials: CredentialsMode::Include, mode: ResourceMode::NoCors, redirect: ResourceRedirectMode::Follow };
+        let response = smol::block_on(service.fetch_document_resource(request, runtime::Deadline::after(Duration::from_secs(5))?))?;
+        let same_origin = url.ends_with("/cookie-same");
+        if same_origin != matches!(response, ResourceResponse::Readable(_)) {
+            return Err(format!("unexpected resource response for {url}: {response:?}").into());
+        }
+    }
+    std::fs::write("/tmp/cookie-cross-site.complete", [])?;
     Ok(())
 }
 

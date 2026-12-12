@@ -770,9 +770,16 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 client = Cdp.connect_when_ready()
 observed = {}
 try:
-    for case in CONFIG['cases']:
-        page = client.page()
+    cross_site = CONFIG.get('cookie_cross_site') is not None
+    for case in CONFIG['cases'][:1] if cross_site else CONFIG['cases']:
+        if CONFIG.get('candidate_resources'):
+            targets = client.send('Target.getTargets')['targetInfos']
+            target = next(target for target in targets if target['type'] == 'page')
+            page = client.send('Target.attachToTarget', {'targetId': target['targetId'], 'flatten': True})['sessionId']
+        else:
+            page = client.page()
         client.send('Network.enable', session=page)
+        if cross_site: client.send('Page.enable', session=page)
         if CONFIG.get('capture_document'):
             client.send('Page.enable', session=page)
         if CONFIG['bypass_cache']:
@@ -794,6 +801,19 @@ try:
             response_seen=H2_RESPONSE_SEEN.get(case['name']))}
         if events is not None:
             NETWORK[case['name']] = events
+        if CONFIG.get('capture_cookie_management'):
+            import cookie_management
+            observed[case['name']]['cookie_management'] = cookie_management.observe(client, page, case['host'], CONFIG['pinned_time'])
+        if cross_site:
+            import cookie_management
+            candidate = CONFIG.get('candidate_resources', False)
+            if not candidate:
+                client.wait_event('Page.loadEventFired', session=page, timeout=10)
+            observed[case['name']]['cookie_cross_site'] = cookie_management.observe_cross_site(client, page, candidate)
+            result = observe(client, page, 'https://resource.other.test/cookie-navigate')
+            if result.get('error') != 'OK':
+                raise ValueError(f'cross-site navigation failed: {result}')
+            observed[CONFIG['cases'][1]['name']] = {'started': int(time.time()), **result}
         if CONFIG.get('capture_document') and observed[case['name']].get('error') == 'OK':
             client.wait_event('Page.loadEventFired', session=page)
             observed[case['name']]['title'] = client.evaluate(page, 'document.title')

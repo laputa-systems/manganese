@@ -105,6 +105,29 @@ impl StagedCookieJar {
         Ok(PendingCookieOperation { owner: self, changes, result: Some(result), acknowledged: false })
     }
 
+    /// Inspects live cookies without generating persistent changes.
+    pub fn inspect(&mut self) -> Result<Vec<CanonicalCookie>, StagedCookieError> {
+        self.begin()?;
+        Ok(self.jar.inspect())
+    }
+
+    /// Stages a batch of already sanitized debugger cookies with inclusive access options.
+    pub fn set_canonical(&mut self, cookies: Vec<(CanonicalCookie, url_parser::Url)>)
+        -> Result<PendingCookieOperation<'_, bool>, StagedCookieError> {
+        self.begin()?;
+        let mut included = true;
+        for (cookie, url) in cookies { included &= self.jar.set_canonical(cookie, &url); }
+        self.pending(included)
+    }
+
+    /// Stages a bounded deletion of matching cookies.
+    pub fn delete_matching(&mut self, limit: usize, matches: impl FnMut(&CanonicalCookie) -> bool)
+        -> Result<PendingCookieOperation<'_, usize>, StagedCookieError> {
+        self.begin()?;
+        let removed = self.jar.delete_matching(limit, matches);
+        self.pending(removed)
+    }
+
     /// Selects top-level request cookies and stages any expiry changes.
     ///
     /// # Errors

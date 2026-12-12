@@ -69,6 +69,13 @@ impl Jar {
         cookies
     }
 
+    pub(crate) fn live_cookies(&self) -> Vec<CanonicalCookie> {
+        let mut cookies = self.ordered();
+        cookies.retain(|cookie| !is_expired(cookie, self.now));
+        cookies.sort_by(compare_cookies);
+        cookies
+    }
+
     fn ordered(&self) -> Vec<CanonicalCookie> {
         let mut cookies: Vec<CanonicalCookie> = self.cookies.iter().filter(|cookie| cookie.partition_key.is_none()).cloned().collect();
         cookies.sort_by(|a, b| self.key(a).cmp(&self.key(b)));
@@ -274,6 +281,17 @@ impl Jar {
             }
         }
         count
+    }
+
+    pub(crate) fn delete_matching(&mut self, limit: usize, mut matches: impl FnMut(&CanonicalCookie) -> bool) -> usize {
+        let mut removed = 0;
+        self.cookies.retain(|cookie| {
+            if removed == limit || !matches(cookie) { return true; }
+            removed += 1;
+            if let Some(store) = &mut self.store && is_persistent(cookie) { store.delete(cookie); }
+            false
+        });
+        removed
     }
 
     pub fn reopen(&mut self) -> usize {

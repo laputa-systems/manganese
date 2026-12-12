@@ -77,7 +77,7 @@ fn resource_credentials_gate_cookie_reads_and_writes() {
     for mode in [CredentialsMode::Omit, CredentialsMode::SameOrigin, CredentialsMode::Include] {
         let jar = RefCell::new(CookieJar::in_memory());
         let url = "http://forms.test/resource";
-        let context = ResourceCookieContext { same_site: ResourceSameSite::SameSite, partition: None };
+        let context = ResourceCookieContext { same_site: ResourceSameSite::SameSite, partition: None, partitioned_only: false };
         jar.borrow_mut().set_from_resource(url, "ambient=one; Path=/; HttpOnly", &context).unwrap();
         let mut relay = spawn_relay(RelayMode::Capture {
             response: b"HTTP/1.1 200 Complete\r\nContent-Length: 2\r\nSet-Cookie: written=two; Path=/\r\nConnection: close\r\n\r\nok".to_vec(),

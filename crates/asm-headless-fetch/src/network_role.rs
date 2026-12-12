@@ -79,6 +79,7 @@ pub(crate) enum ClientMessage {
     CookieOwnerChunk { rows: Vec<cookie_persistence::CookieRow> },
     CookieOwnerReady,
     CookieOwnerAck { sequence: u64, committed: bool },
+    ManageCookies { id: u64, operation: crate::debugger_cookies::Operation },
     SubscribeNativeCookies,
     DocumentCompanion { loader: u64, companion: DocumentCompanion },
     Fetch { id: u64, url: String, parameters: RequestParameters, trace: bool },
@@ -93,6 +94,8 @@ pub(crate) enum ServerMessage {
     #[serde(skip)]
     Native(Box<InboundParcel>),
     CookiePersist { sequence: u64, changes: Vec<cookie_persistence::Change> },
+    ManagedCookieChunk { id: u64, rows: Vec<cookie_persistence::CookieRow> },
+    ManagedCookies { id: u64, reply: Option<crate::debugger_cookies::Reply> },
     CookieSnapshotChanged { id: u64 },
     NativeCookies { loader: u64, target: String, values: Vec<Vec<u8>> },
     NativeResponseInfo { id: u64, delivery: BodyDelivery, auth_preferences: Option<AuthPreferences>, filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)> },
@@ -321,7 +324,8 @@ impl fmt::Debug for NetworkHead {
 impl ServerMessage {
     pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Native(_) | Self::NativeCookies { .. } | Self::CookiePersist { .. } => unreachable!("native messages are routed by endpoint"),
+            Self::Native(_) | Self::NativeCookies { .. } | Self::CookiePersist { .. } | Self::ManagedCookies { .. } | Self::ManagedCookieChunk { .. } =>
+                unreachable!("native messages are routed by endpoint"),
             Self::CookieSnapshotChanged { id } | Self::NativeResponseInfo { id, .. } | Self::Head { id, .. } | Self::Data { id, .. } | Self::CacheBodyData { id, .. } | Self::DownloadData { id, .. }
             | Self::Trace { id, .. } | Self::UploadNeeded { id } | Self::Finished { id, .. }
             | Self::Failed { id, .. } | Self::Cancelled { id } => *id,
@@ -572,7 +576,9 @@ impl NetworkRole {
                     }
                 }
             }?.ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
-            if matches!(next, ServerMessage::CookiePersist { .. }) { return Err(protocol("unsolicited cookie persistence request").into()); }
+            if matches!(next, ServerMessage::CookiePersist { .. } | ServerMessage::ManagedCookies { .. } | ServerMessage::ManagedCookieChunk { .. }) {
+                return Err(protocol("unsolicited cookie owner message").into());
+            }
             if next.id() != id { return Err(protocol("wrong network request ID").into()); }
             match response.accept(next)? {
                 Progress::Head(response) => {
@@ -1174,6 +1180,7 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
     let mut native_cookies = false;
     let mut _cookie_actor: Option<smol::Task<()>> = None;
     let mut cookie_rows = Vec::new();
+    let mut last_management = 0;
     let mut companions = HashMap::<u64, DocumentCompanion>::new();
     let mut last = 0;
     loop {
@@ -1216,6 +1223,29 @@ async fn serve_requests(executor: &smol::LocalExecutor<'static>, socket: &Rc<Soc
                 _cookie_actor = Some(executor.spawn(actor.run(Rc::clone(socket))));
             }
             Some(ClientMessage::CookieOwnerAck { .. }) => {},
+            Some(ClientMessage::ManageCookies { id, operation }) => {
+                while let Ok(done) = cookie_finished.try_recv() {
+                    cookie_tasks.remove(&done).ok_or_else(|| protocol("unknown cookie completion"))?.await?;
+                }
+                if id <= last_management || cookie_tasks.len() >= MAX_ACTIVE_REQUESTS {
+                    return Err(protocol("invalid cookie management request"));
+                }
+                last_management = id;
+                let owner = match &*socket.worker_cookies.borrow() {
+                    WorkerCookies::Staged(owner) => Arc::clone(owner),
+                    _ => return Err(protocol("cookie management requires staged owner")),
+                };
+                let key = (0, id);
+                let completed = cookie_completed.clone();
+                let socket = Rc::clone(socket);
+                let task = executor.spawn(async move {
+                    let reply = owner.manage(operation).await.ok();
+                    let result = cookie_persistence::send_management_reply(&socket, id, reply).await;
+                    completed.send(key).await.map_err(|_| protocol("cookie completion queue closed"))?;
+                    result
+                });
+                cookie_tasks.insert(key, task);
+            }
             Some(ClientMessage::CookieQuery(query)) => {
                 while let Ok(done) = cookie_finished.try_recv() {
                     cookie_tasks.remove(&done).ok_or_else(|| protocol("unknown cookie completion"))?.await?;

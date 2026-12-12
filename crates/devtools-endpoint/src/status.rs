@@ -27,6 +27,7 @@ pub enum Error {
     BindingsBoolValueExpected,
     BindingsArrayValueExpected,
     BindingsInt32ValueExpected,
+    BindingsDoubleValueExpected,
     BindingsStringValueExpected,
 }
 
@@ -59,6 +60,7 @@ impl Error {
             Error::BindingsBoolValueExpected => "BINDINGS: bool value expected",
             Error::BindingsArrayValueExpected => "BINDINGS: array value expected",
             Error::BindingsInt32ValueExpected => "BINDINGS: int32 value expected",
+            Error::BindingsDoubleValueExpected => "BINDINGS: double value expected",
             Error::BindingsStringValueExpected => "BINDINGS: string value expected",
         }
     }
