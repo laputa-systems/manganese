@@ -46,3 +46,20 @@ SEED=20261212 make accept BOX=audio-decode
 the named `media-demux` corpus inputs and use the owned FFmpeg 9.0.2 build with
 AAC encoding to prepare the AAC-LC fixtures. Chromium's linked decoder produces
 the goldens. Keep recorded inputs and outputs in the content-addressed store.
+
+## Qualification
+
+The source harness matches 25 of 32 seen and 24 of 31 holdout cases at
+`b38f3de8`. PCM, the selected FLAC streams, malformed framing and synthetic
+silent MP3 pass. The non-silent MP3, Vorbis, Opus and AAC-LC cases differ in
+decoded PCM. Mono and stereo Opus encoding differ in packet bytes. The promotion
+run with seed `20261212` matches three cases before the fourth diverges. That
+request encodes two 20 ms stereo frames at 16,000 bits per second. The pinned libopus
+first packet is 50 bytes and ruopus returns 39 bytes.
+
+All four native-rate WAV and FLAC digests match frozen Hydrogen. The source
+libopus packets also match frozen WebCodecs in both cases. The candidate Opus
+packets differ in both cases. `make accept` exits 2 and keeps the failed
+receipt under `.work/tmp/accept-audio-decode/`. Bit-exact lossy decoding and
+Opus encoding remain open. MediaRecorder WebM multiplexing and browser
+consumer integration have no qualification in this box.
