@@ -1,0 +1,18 @@
+version 2
+box shaping
+revision 6158865fbb8dca4aee78da607edb7385570fbf26
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:8132968ded8b751600a318e84d7a3be3c78a8c2a3a0aee2adc789a82b69c4e0f
+corpus sha256:94c96083f620a8fd7690623a763d0c4ef95a44ca52d260561b02a6d13df41ce9 seen 78 holdout 59
+oracle .work/tmp/shaping/oracle sha256:a0cc48747904f4466f4e3110a1770dd1d148f5accc195d4b5cfbc20943331240
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/shaping sha256:099f3688868962521c8403176f60eb36a1bde24e4d355186fcaab1accd6a7c79
+dependencies cargo-lock sha256:1adc50b6ed6753b0bb54c01c2bf71a165a35463dc39741dd092a39eb4b4a18ae tree sha256:26e08d9c214c7a88f96ad071843eb67e7635e3c8167ed8581e5c3076340328a1
+run seen exit 0 items 78 78
+run holdout exit 0 items 59 59
+run fuzz exit 0 seed 1797105368355095868 requested 20000 completed 20000
+run anchor make shaping-anchor exit 0
+level source-harness met
+level frozen-browser met: make shaping-anchor
+level integration pending: make closure has not run
