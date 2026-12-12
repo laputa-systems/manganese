@@ -1,19 +1,16 @@
 # Audio decoding
 
-The qualified surface covers native-rate PCM, the selected FLAC streams,
-synthetic silent MP3 and Opus concealment before the first good frame.
-The crate also exposes experimental lossy paths. See the exact differences below.
+The qualified surface covers native-rate PCM, selected FLAC, Vorbis and
+mono and stereo AAC-LC streams, synthetic silent MP3 and Opus concealment
+before the first good frame. The crate also exposes experimental lossy paths.
 
-The packet candidate consumes play revision `25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2`.
-It uses Symphonia's PCM, FLAC, MP3 and Vorbis decoders, the Symphonia Opus
-adapter with [Laputa ruopus](https://github.com/laputa-systems/ruopus/commit/ebe090af98378af90cc24d91f9188ef9d7971ff4),
-and rusty-aac for AAC. The fork keeps play's mixed-radix FFT and applies
-the libopus concealment rule to individual frame payloads after parsing the
-packet header. The PCM adapter
-carries Chromium's asymmetric integer-to-float scaling. The Opus encoder uses
-the same pinned ruopus. These dependencies are pure Rust. Symphonia is MPL-2.0,
-ruopus is MIT, and rusty-aac is Apache-2.0. Only the codec packages and their
-support crates enter the candidate, with AAC's SIMD feature disabled as in play.
+The packet candidate consumes path dependencies from play revision
+`25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2`. It uses
+[Symphonia](../../vendor/symphonia/UPSTREAM.md) for PCM, FLAC, MP3, Vorbis
+and the Opus adapter, [ruopus](../../vendor/ruopus/UPSTREAM.md) for Opus
+decoding and encoding, and [rusty-aac](../../vendor/rusty-aac/UPSTREAM.md)
+for AAC. These are pure Rust under MPL-2.0, MIT and Apache-2.0 respectively.
+The PCM adapter uses Chromium's asymmetric integer-to-float scaling.
 
 `Decoder::try_new(&AudioCodecParameters)` opens one track.
 `Decoder::decode(&PacketRef)` takes one demuxed packet and returns
@@ -56,7 +53,7 @@ the goldens. Keep recorded inputs and outputs in the content-addressed store.
 
 ## Qualification
 
-The exact comparison covers 26 seen cases and 25 holdouts. Fuzzing varies
+The exact comparison covers 30 seen cases and 28 holdouts. Fuzzing varies
 PCM samples and framing, compressed packet prefixes and Opus packets with
 zero or one payload byte. Both recorded Opus streams have one payload byte
 per frame. The old decoder synthesized noise starting at interleaved sample
@@ -65,31 +62,47 @@ returns silence for the duration in the packet header. Both streams now match.
 `make audio-decode-pcm-anchor` checks all four native-rate mono and stereo
 WAV and FLAC digests against frozen Hydrogen.
 
+Vorbis and AAC-LC use a split-radix IMDCT with FFmpeg's x86 rotation and
+butterfly rounding order. Vorbis also rounds the window to ten decimal places.
+The two seen Vorbis names identify the same request, including the misleading
+`fixture-hit-mp3`. On the distinct holdout, fixing the transform alone left a
+difference of 2.91e-11 at sample 8384. Matching the window eliminated it.
+AAC-LC additionally matches the FMA reduction of noise-band energy and the
+single-precision angle used by the sine window. All four AAC-LC streams
+match, covering both channel counts at 44.1 and 48 kHz. These comparisons
+are at the packet seam. Browser evidence remains limited to WAV and FLAC.
+
 ## Out of range
 
-The following decodes have identical packet boundaries, rates, channel counts
-and frame counts. Differences are in the float samples. Maxima are observations
-on these inputs only. Every comparison still requires exact bytes.
+Non-silent MP3 and ordinary Opus have matching packet boundaries, rates,
+channel counts and frame counts on the probes. Both still differ in sample bits.
+The harness removes Opus pre-skip and supplies no container trims. Gapless
+playback remains unqualified.
 
-| Input | Maximum absolute PCM difference | Evidence |
-| --- | ---: | --- |
-| Non-silent MP3 | 3.31942e-5 | Chromium enables the fixed-point MP3 decoder and disables MP3FLOAT. Symphonia synthesizes floats. On Mozart sample 2 is zero versus 2.61864e-14. |
-| Vorbis | 2.98023e-8 | The first sample differs on both streams. Despite its name, fixture-hit-mp3 contains the same Vorbis request as ogg-vorbis-0. |
-| AAC-LC | 4.76837e-7 | Sample 0 differs for both channel counts at 44.1 and 48 kHz. |
-| Ordinary Opus | 8.46386e-6 | Decoding three libopus ramp packets produces 2,880 frames per channel with different sample bits. |
-
-The first differing internal operations in Vorbis, AAC and ordinary Opus
-remain unidentified. The harness removes Opus pre-skip and supplies no
-container trims. These measurements do not establish gapless playback.
+- **MP3** differs by up to 3.31942e-5. Chromium enables fixed-point MP3 and
+  disables MP3FLOAT. All 23,040 Mozart samples lie on the oracle's asymmetric
+  signed 16-bit grid. Rounding Symphonia's float synthesis to the nearest
+  integer missed 5,273 samples. Carrying the fractional residue in FFmpeg's
+  paired synthesis order still missed 7,264. FFmpeg carries the low bits of
+  an integer window sum across samples. Exact decoding needs the preceding
+  fixed-point stages too.
+- **Opus** differs by up to 8.94e-8 mono and 2.08617e-7 stereo over 2,880
+  frames per channel. Using the exact one-eighth-bin rotation in both CELT
+  transforms reduced the stereo maximum from 8.46e-6. A separate f32
+  butterfly experiment still differed by 2.38e-7 and was discarded.
+  The first remaining internal divergence is unresolved.
 
 Opus encoding is also out of range. Both encoders use the audio profile,
-variable bitrate, complexity 10 and the same stream bitrate. The mono seen
-case starts with TOC 120 versus 104, so the automatic bandwidth decisions
-already differ. The stereo seen case has TOC 252 on both sides but packet
-lengths 249 versus 318. At seed 20261212 the fourth full fuzz request
-encodes stereo at 16 kbps and produces 50 versus 39 bytes in packet one.
-Frozen WebCodecs matches the source encoder in both anchor cases. MediaRecorder
-multiplexing and browser consumer integration remain unqualified.
+variable bitrate, complexity 10 and the same stream bitrate. At 32 kbps
+ruopus caps mono at super-wideband until 42 kbps. Removing that cap in a
+probe changed the TOC from 104 to the oracle's 120, but the packet remained
+81 bytes versus 74 seen and 89 holdout. The probe was reverted. For stereo
+the seen TOC is 252 on both sides but packet lengths are 249 versus 318.
+The ruopus CELT allocator passes zero stereo saving and temporal VBR inputs.
+At seed 20261212 the fourth full fuzz request encodes stereo at 16 kbps and
+produces 50 versus 39 bytes in packet one. Frozen WebCodecs matches the source
+encoder in both anchor cases. MediaRecorder multiplexing and browser consumer
+integration remain unqualified.
 
 `make audio-decode-record` preserves all 63 original rows in `full.lock`
 and writes the qualified subset into `goldens.lock`. The following independent

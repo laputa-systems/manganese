@@ -1,0 +1,35 @@
+
+[workspace]
+resolver = "2"
+
+members = [
+    "symphonia-bundle-flac",
+    "symphonia-bundle-mp3",
+    "symphonia-codec-aac",
+    "symphonia-codec-opus",
+    "symphonia-codec-pcm",
+    "symphonia-codec-vorbis",
+    "symphonia-common",
+    "symphonia-core",
+    "symphonia-metadata",
+]
+
+[workspace.package]
+edition = "2024"
+homepage = "https://github.com/pdeljanov/Symphonia"
+license = "MPL-2.0"
+license-file = "LICENSE"
+repository = "https://github.com/pdeljanov/Symphonia"
+rust-version = "1.85"
+version = "0.6.1"
+
+[workspace.dependencies]
+lazy_static = "1.5.1"
+log = "0.4"
+smallvec = "1.16.5"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

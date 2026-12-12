@@ -5,11 +5,11 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-ruopus = { version = "=0.1.2", default-features = false, features = ["std"] }
-rusty_aac = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2", default-features = false }
-symphonia-core = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2" }
-symphonia-bundle-flac = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2" }
-symphonia-bundle-mp3 = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2", default-features = false, features = ["mp3"] }
-symphonia-codec-opus = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2" }
-symphonia-codec-pcm = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2" }
-symphonia-codec-vorbis = { git = "https://github.com/joshuarli/play", rev = "25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2" }
+ruopus = { path = "../../vendor/ruopus", default-features = false, features = ["std"] }
+rusty_aac = { path = "../../vendor/rusty-aac", default-features = false }
+symphonia-core = { path = "../../vendor/symphonia/symphonia-core" }
+symphonia-bundle-flac = { path = "../../vendor/symphonia/symphonia-bundle-flac" }
+symphonia-bundle-mp3 = { path = "../../vendor/symphonia/symphonia-bundle-mp3", default-features = false, features = ["mp3"] }
+symphonia-codec-opus = { path = "../../vendor/symphonia/symphonia-codec-opus" }
+symphonia-codec-pcm = { path = "../../vendor/symphonia/symphonia-codec-pcm" }
+symphonia-codec-vorbis = { path = "../../vendor/symphonia/symphonia-codec-vorbis" }

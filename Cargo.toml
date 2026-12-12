@@ -3,7 +3,7 @@ cargo-features = ["profile-rustflags"]
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzstd", "vendor/img", "vendor/smolith", "vendor/rusty-leveldb", "vendor/symphonia", "vendor/turso"]
+exclude = ["vendor/zlib-rs", "vendor/rawzip", "vendor/rust-brotli", "vendor/ruzstd", "vendor/img", "vendor/smolith", "vendor/rusty-leveldb", "vendor/symphonia", "vendor/ruopus", "vendor/rusty-aac", "vendor/turso"]
 
 [workspace.package]
 edition = "2024"
@@ -12,7 +12,6 @@ edition = "2024"
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"] }
 
 [patch.crates-io]
-ruopus = { git = "https://github.com/laputa-systems/ruopus", rev = "ebe090af98378af90cc24d91f9188ef9d7971ff4" }
 rustls = { git = "https://github.com/laputa-systems/rustls", rev = "9ab295979ebb3f653368e8a1d4ae38e54ef161fe" }
 
 [profile.dev.package.asm-headless-fetch]

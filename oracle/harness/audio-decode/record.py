@@ -29,7 +29,7 @@ def blob(data: bytes) -> str:
 def qualified(row: str) -> bool:
     _, _, name, digest, size, _, _ = row.split()
     codec = corpus.load_blob(digest, int(size))[0]
-    return (codec <= 6 or (codec == 7 and '-mp3-long-' in name)
+    return (codec <= 6 or codec in (8, 10) or (codec == 7 and '-mp3-long-' in name)
             or (codec == 9 and '-ogg-opus-' in name))
 
 
