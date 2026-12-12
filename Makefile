@@ -565,3 +565,14 @@ glyph-outlines-record:
 
 glyph-outlines-anchor:
 	python3 -B oracle/harness/glyph-outlines/anchor.py
+
+.PHONY: glyph-masks-harness glyph-masks-record glyph-masks-anchor
+glyph-masks-harness:
+	mkdir -p .work/tmp/glyph-masks
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane "$$tag" python3 -B /lane/oracle/harness/glyph-masks/build.py
+
+glyph-masks-record:
+	python3 -B oracle/harness/glyph-masks/record.py
+
+glyph-masks-anchor:
+	python3 -B oracle/harness/glyph-masks/anchor.py

@@ -124,3 +124,34 @@ pub fn replay(width: u32, height: u32, ops: &[PaintOp]) -> Result<Image, Invalid
     }
     Ok(Image { width, height, pixels: pixmap.take() })
 }
+
+#[doc(inline)]
+pub use tiny_skia::{Path, PathBuilder, PathSegment};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoverageMode {
+    Aliased,
+    Antialiased,
+}
+
+/// Fills a device-space path into a tightly packed, zero-initialized coverage mask.
+/// Returns `None` when a dimension is zero or greater than 4096.
+pub fn path_coverage(
+    path: &Path,
+    width: u32,
+    height: u32,
+    mode: CoverageMode,
+    origin: (i16, i16),
+) -> Option<Vec<u8>> {
+    if width > 4096 || height > 4096 {
+        return None;
+    }
+    let mut mask = tiny_skia::Mask::new(width, height)?;
+    mask.fill_path(
+        path,
+        tiny_skia::FillRule::Winding,
+        mode == CoverageMode::Antialiased,
+        tiny_skia::Transform::from_translate(-f32::from(origin.0), -f32::from(origin.1)),
+    );
+    Some(mask.data().to_vec())
+}

@@ -1248,6 +1248,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyph-masks"
+version = "0.1.0"
+dependencies = [
+ "glyph-outlines",
+ "raster-2d",
+]
+
+[[package]]
 name = "glyph-outlines"
 version = "0.1.0"
 dependencies = [
