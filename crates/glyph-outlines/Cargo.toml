@@ -1,0 +1,8 @@
+[package]
+name = "glyph-outlines"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+skrifa = "=0.46.2"
