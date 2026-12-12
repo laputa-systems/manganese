@@ -15,13 +15,14 @@ device bounds relative to the integer glyph origin, the mask format, row bytes
 and tightly packed pixels. A valid blank glyph returns an empty mask. The
 caller supplies the quarter-pixel phase within the origin pixel.
 
-The candidate uses the pinned Laputa tiny-skia A8 mask API through `raster-2d`
-and implements Skia's two axis-aligned rectangle coverage paths. General BW
-and A8 masks still diverge. The primary A8 difference is in the scan converter:
-the pinned tiny-skia revision supersamples, while Chromium's Skia uses the
-analytic edge walker in `SkScan_AAAPath.cpp`. The exact tests retain curved
-TrueType outlines, a variable font and a collection. LCD masks, color and bitmap
-glyphs, FreeType, non-identity transforms and consumer integration are open.
+The pinned Laputa tiny-skia fork provides the analytic A8 scan converter
+through `raster-2d`. It subdivides TrueType quadratics into fixed-point
+edges, walks nonzero winding spans and accumulates partial-row coverage.
+Convex contours and small rectangles follow Skia's separate rounding paths.
+Monochrome uses the aliased scanner and packs each row most significant bit
+first. Cubic outlines retain supersampling and are outside the qualified
+range. LCD masks, color and bitmap glyphs, FreeType, non-identity transforms
+and consumer integration remain open.
 
 On Threadripper, with the prepared source-oracle output and Cargo dependencies:
 
@@ -39,15 +40,9 @@ Recording rebuilds the pinned inputs and oracle replies in the artifact store.
 The acceptance command requires a clean committed tree and records a receipt
 after the exact corpus, differential fuzz and frozen-browser checks pass.
 
-The coverage divergence can be replayed independently of the browser:
+To replay the slanted collection glyph that distinguishes the analytic
+scanner from supersampling, run the first 14 requests from this seed.
 
 ```sh
 flock /tmp/stuff-build-slot-3.lock make box-fuzz BOX=glyph-masks SEED=1797105704930636844 CASES=14
 ```
-
-The divergent request is a grayscale mask for glyph 11 from face 1 of the
-fixture collection at 103.375 ppem with offsets of 1/4 and 3/4 pixels. The
-oracle and candidate agree on its origin and dimensions. The source returns
-64 for the first interior pixel on the first row, and the candidate returns
-63. The scan converter must also account for the larger differences along the
-glyph's slanted edges in the same mask.

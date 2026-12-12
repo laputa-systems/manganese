@@ -5,7 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-tiny-skia = { git = "https://github.com/laputa-systems/tiny-skia", rev = "1675bdf5863c3276ad280dc51f5c82e769cdb73c", default-features = false, features = ["std", "simd"] }
+tiny-skia = { git = "https://github.com/laputa-systems/tiny-skia", rev = "5d1e693400eac5b0812308a77df12fca915aad54", default-features = false, features = ["std", "simd"] }
 
 [dev-dependencies]
 png = "=0.18.1"

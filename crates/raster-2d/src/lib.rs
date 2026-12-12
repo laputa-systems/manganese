@@ -126,7 +126,7 @@ pub fn replay(width: u32, height: u32, ops: &[PaintOp]) -> Result<Image, Invalid
 }
 
 #[doc(inline)]
-pub use tiny_skia::{Path, PathBuilder, PathSegment};
+pub use tiny_skia::{Path, PathBuilder, PathSegment, Transform, analytic_mask};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CoverageMode {
