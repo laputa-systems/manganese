@@ -1,0 +1,9 @@
+[package]
+name = "video-av1"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+license = "BSD-3-Clause"
+
+[dependencies]
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "1cdd04065421c51acf1900a5fbb03dcd4da344ed", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }

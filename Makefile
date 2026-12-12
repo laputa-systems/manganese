@@ -656,3 +656,14 @@ font-sanitize-record:
 
 font-sanitize-anchor:
 	python3 -B oracle/harness/font-sanitize/anchor.py
+
+.PHONY: video-av1-harness video-av1-record video-av1-anchor
+video-av1-harness:
+	mkdir -p .work/tmp/video-av1
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src=$(CURDIR),dst=/lane "$$tag" python3 -B /lane/oracle/harness/video-av1/build.py
+
+video-av1-record:
+	python3 -B oracle/harness/video-av1/record.py
+
+video-av1-anchor:
+	python3 -B oracle/harness/video-av1/anchor.py

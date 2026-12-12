@@ -1,0 +1,2 @@
+version = 1
+passing = ["allintra", "bad-grain-flag", "empty", "empty-packet", "grain", "grain-disabled", "monochrome-10", "monochrome-8", "odd-420-1", "odd-420-2", "odd-420-3", "odd-420-4", "temporal-svc", "temporal-svc-op1", "temporal-svc-op2", "tiled-420-1", "tiled-420-2", "tiled-420-3", "tiled-420-4", "yuv444-8bit"]
