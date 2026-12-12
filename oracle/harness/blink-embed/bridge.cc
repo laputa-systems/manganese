@@ -1,11 +1,14 @@
 #include <memory>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <v8.h>
 
+#include "base/allocator/partition_alloc_support.h"
 #include "base/at_exit.h"
+#include "base/check.h"
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/feature_list.h"
@@ -18,9 +21,11 @@
 #include "base/threading/thread.h"
 #include "components/viz/common/surfaces/frame_sink_id.h"
 #include "content/child/memory_coordinator/child_memory_coordinator.h"
+#include "content/public/common/content_switches.h"
 #include "gin/v8_initializer.h"
 #include "mojo/core/embedder/embedder.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
+#include "partition_alloc/partition_address_space.h"
 #include "third_party/blink/public/platform/platform.h"
 #include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
 #include "third_party/blink/public/platform/scheduler/web_thread_scheduler.h"
@@ -38,6 +43,7 @@
 #include "third_party/blink/public/web/web_non_composited_widget_client.h"
 #include "third_party/blink/public/web/web_settings.h"
 #include "third_party/blink/public/web/web_view.h"
+#include "third_party/blink/renderer/platform/wtf/allocator/partitions.h"
 #include "url/gurl.h"
 #include "ui/gfx/geometry/rect.h"
 
@@ -178,6 +184,10 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
   base::CommandLine::Init(0, nullptr);
+  base::CommandLine::ForCurrentProcess()->AppendSwitchASCII(
+      switches::kProcessType, switches::kRendererProcess);
+  auto* allocator = base::allocator::PartitionAllocSupport::Get();
+  allocator->ReconfigureEarlyish(switches::kRendererProcess);
   std::fprintf(stderr, "blink phase: ICU and snapshot\n");
   if (!base::i18n::InitializeICUWithFileDescriptor(
           icu_fd, base::MemoryMappedFile::Region::kWholeFile)) return -2;
@@ -185,6 +195,11 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
       std::move(snapshot), nullptr, gin::V8SnapshotFileType::kDefault);
   std::fprintf(stderr, "blink phase: feature list and thread pool\n");
   base::FeatureList::InitInstance("", "");
+  allocator->ReconfigureAfterFeatureListInit(switches::kRendererProcess);
+  void* malloc_probe = std::malloc(64);
+  CHECK(partition_alloc::IsManagedByPartitionAllocBRPPool(
+      reinterpret_cast<uintptr_t>(malloc_probe)));
+  std::free(malloc_probe);
   base::ThreadPoolInstance::CreateAndStartWithDefaultParams("manganese-blink");
   mojo::core::Init();
   base::Thread io_thread("manganese-blink-io");
@@ -200,6 +215,11 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   blink::WebRuntimeFeatures::InitializeMojoJSPermissions();
   std::fprintf(stderr, "blink phase: initialization\n");
   blink::Initialize(&platform, &binders, scheduler.get());
+  void* buffer_probe = blink::Partitions::BufferMalloc(64, "Manganese allocator witness");
+  CHECK(partition_alloc::IsManagedByPartitionAllocBRPPool(
+      reinterpret_cast<uintptr_t>(buffer_probe)));
+  blink::Partitions::BufferFree(buffer_probe);
+  std::fprintf(stderr, "blink allocator: BackupRefPtr active in malloc and Blink buffer roots\n");
   content::ChildMemoryCoordinator memory_coordinator;
   std::fprintf(stderr, "blink phase: create view\n");
   auto agent = scheduler->CreateWebAgentGroupScheduler();

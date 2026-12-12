@@ -275,6 +275,52 @@ flock /tmp/stuff-build-slot-3.lock cargo rustc --locked --offline \
 llvm-readelf -d "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/network-role-witness"
 ```
 
+### Renderer allocation domains
+
+The x86-64 no-GLib Cargo renderer witness retains Hydrogen's PartitionAlloc
+configuration. The generated `partition_alloc/buildflags.h` enables
+`USE_PARTITION_ALLOC_AS_MALLOC`, `ENABLE_BACKUP_REF_PTR_SUPPORT` and
+`USE_RAW_PTR_BACKUP_REF_IMPL`. The bridge configures the native renderer
+allocator after feature initialization and before starting the thread pool
+or Blink. It allocates one object through `malloc` and one through Blink's
+buffer API and requires both addresses to be in the BackupRefPtr pool.
+BackupRefPtr delays reuse of a freed slot while a participating native
+`raw_ptr` still holds a reference. The probe checks the pool assignments
+for these two allocation paths. Allocations made during early startup can
+remain in the original allocator.
+
+| Consumer | Evidence from the no-GLib link and disposition |
+| --- | --- |
+| C allocator shim and C++ allocation operators | `liballocator_shim.a(allocator_shim/allocator_shim.o)` defines `malloc`, `free`, `calloc`, `realloc`, the aligned C entry points, and C++ scalar and array new/delete overloads. The link map records the live providers. `allocator_shim_default_dispatch_to_partition_alloc.o` supplies the native dispatch and pulls in `liballocator_core.a`. Retain both with the native engine, including aligned and matching sized/aligned deallocation paths. This executable defines public allocator symbols, so libc imports from Rust std in the same witness can resolve to the shim even with musl as the only shared library. |
+| Native `raw_ptr`, safety checks and allocator hooks | The extraction report records `libraw_ptr.a(raw_ptr/raw_ptr_backup_ref_impl.o)`, `partition_alloc_support.o`, `advanced_memory_safety_checks.o`, `malloc_dump_provider.o`, and the profiler pulled by Blink's memory inspector. Keep BRP metadata, delayed reuse, security-object allocation and native accounting with the engine. Skia's `SK_USE_PARTITION_ALLOC` wrappers use the native pointer types. Profiler extraction shows availability of the hook code. |
+| Blink WTF buffer partition and `FastMalloc` | `libblink_platform_wtf.a(wtf/partitions.o)` and `wtf/partition_allocator.o` cover strings, containers, parser storage and POD arenas. Preserve the isolated buffer root, aligned zero-filled buffer allocation, sized frees and matching arena teardown. With PartitionAlloc as malloc, `FastMalloc` uses the allocator shim and has no separate root in this graph. |
+| Blink and gin ArrayBuffer backing stores | Blink's `array_buffer_contents.o` and gin's `array_buffer.o` use separate roots. `gin/v8_initializer.o` links `PartitionAddressSpace::InitConfigurablePool`, placing the configurable pool inside the V8 sandbox. Preserve the sandbox placement, Blink's 16-byte backing-store alignment, zeroed and failure-returning paths, large-allocation support and the corresponding free paths. gin explicitly disables BRP on its backing-store root. |
+| gin V8 page and thread-isolated allocators | `libgin.a` extracts `v8_platform_page_allocator.o` and `v8_platform_thread_isolated_allocator.o`. Preserve aligned address-space reservation, commit/decommit and page permissions, including the protection-key-backed root where supported. The ELF imports the POSIX virtual-memory calls from musl. The platform page API needs these operations for its reservations and JIT permissions. |
+| Oilpan and V8 heaps | The link selects `cpp-heap.o` and the cppgc `caged-heap.o` and `page-memory.o` objects. The GN graph enables the cppgc cage and compressed pointers, and V8 enables its sandbox and shared pointer-compression cage. Oilpan allocates managed objects in cppgc pages with page-aligned reservations and separate normal and large page paths over the platform page allocator. Preserve it and V8's managed heap, including their roots, barriers, finalizers and allocation lifetimes. Ordinary C/C++ allocations around those heaps still use the shim. |
+| First-party Rust | `git grep -n global_allocator -- crates oracle` finds one declaration in `crates/profile-cookies/tests/bootstrap_allocation.rs`. The test forwards to `std::alloc::System` and records allocation sizes to catch materialization of a rejected SQLite payload. Ordinary Rust-owned values use std with musl when linked outside the native witness. Rust ownership and borrowing enforce the lifetime invariant for safe references and owned buffers. At unsafe boundaries, the allocator that creates an allocation continues to own its destruction. The bridge copies bytes into Rust-provided storage and uses call-scoped borrows for callbacks. Keep the native mitigations on the C++ side. |
+
+Use musl directly for general allocation in Rust-owned code. Keep the shim
+and custom domains with the retained engine for its native consumers. The
+final product link still needs to verify that native allocator bindings
+preserve these domains and that ordinary Rust allocations resolve to musl.
+
+Run the [Cargo witness recipe](../oracle/harness/blink-embed/README.md)
+against the no-GLib GN output. The allocator guard checks the final LLD map
+before publishing the ELF. It requires `malloc`, `free` and ordinary scalar
+`operator new` from the pinned Chromium shim and checks every surviving
+allocator entry point it recognizes against the same provider. Placement
+operators use caller-provided storage and are excluded. The guard's negative
+controls run with `python3 -B oracle/harness/blink-embed/selftest.py`.
+
+```sh
+llvm-nm -D --defined-only "$BLINK_OUTPUT/blink-host" |
+  awk '$NF ~ /^(malloc|free|calloc|realloc|aligned_alloc|posix_memalign)$/'
+awk -F '\t' '$2 ~ /allocator_shim[.]o|partitions[.]o|array_buffer_contents[.]o|v8_platform_page_allocator[.]o|caged-heap[.]o|page-memory[.]o/' \
+  "$BLINK_OUTPUT/extracted.tsv"
+awk '/[[:space:]]+(malloc|free|operator new\(unsigned long\))$/ || /allocator_shim[.]o at /' \
+  "$BLINK_OUTPUT/blink-host.map"
+```
+
 ### Static Expat for the renderer reference
 
 The renderer link pulls Skia’s JPEG metadata decoder through its paint preview
