@@ -156,6 +156,66 @@ fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
 }
 
 #[test]
+#[ignore = "requires MANGANESE_FROZEN_BROWSER"]
+fn disk_cache_hands_off_documents_and_resources_with_recovery() {
+    use asm_headless_fetch::{DocumentResourceRequest, ResourceMode, ResourceRedirectMode, ResourceResponse};
+    use net_policy::cors::CredentialsMode;
+
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("select the verified Hydrogen executable");
+    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        let name = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
+        let root = work.join(".work/tmp").join(format!("disk-profile-{}-{name}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut child = SessionProbe(Command::new("python3").arg("-B").arg(work.join("oracle/harness/http-cache-profile/witness.py"))
+            .arg(&root).arg(&browser).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+        let mut input = child.0.stdin.take().unwrap();
+        let output = BufReader::new(child.0.stdout.take().unwrap());
+        let mut current_case = None;
+        let mut service = None;
+        for line in output.lines() {
+            let line = line.unwrap();
+            match line.split_ascii_whitespace().collect::<Vec<_>>().as_slice() {
+                ["case", path, relay] => { current_case = Some((Path::new(path).to_owned(), relay.parse::<SocketAddr>().unwrap())); }
+                ["start"] => {
+                    let (path, relay) = current_case.as_ref().expect("the case publishes its profile and relay");
+                    let storage = NavigationProfile { directory: path.join("profile"), disk_cache_root: Some(path.join("disk")),
+                        adblock_seed: None, hsts_preloads: None };
+                    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+                    let browser = match transport {
+                        CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, *relay, Arc::new(ConnectionCounter::default()), fixture_tls, storage),
+                        CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, profile_witness_role(*relay)),
+                    }.unwrap();
+                    writeln!(input, "http://{}", browser.endpoint().local_addr()).unwrap();
+                    service = Some(browser);
+                }
+                [command @ ("resource" | "resource-length"), frame, loader, path, language] => {
+                    let mut headers = http::HeaderMap::new();
+                    headers.insert(http::header::ACCEPT_LANGUAGE, language.parse().unwrap());
+                    let request = DocumentResourceRequest { frame_id: (*frame).into(), loader_id: (*loader).into(),
+                        url: format!("http://forms.test/{path}"), method: http::Method::GET, headers, body: Vec::new(),
+                        credentials: CredentialsMode::SameOrigin, mode: ResourceMode::SameOrigin, redirect: ResourceRedirectMode::Follow };
+                    let browser = service.as_ref().expect("a running browser handles resource requests");
+                    let deadline = runtime::Deadline::after(Duration::from_secs(5)).unwrap();
+                    let response = smol::block_on(browser.fetch_document_resource(request, deadline)).expect("the resource completes");
+                    let ResourceResponse::Readable(response) = response else { panic!("same-origin resource must be readable"); };
+                    let answer = if *command == "resource-length" {
+                        serde_json_lenient::to_string(&(response.status, response.body.len()))
+                    } else {
+                        serde_json_lenient::to_string(&(response.status, String::from_utf8(response.body).unwrap()))
+                    };
+                    writeln!(input, "{}", answer.unwrap()).unwrap();
+                }
+                ["closed"] => service.take().expect("browser was started").wait_for_shutdown().unwrap(),
+                _ => panic!("unexpected profile witness command {line:?}"),
+            }
+        }
+        assert!(child.0.wait().unwrap().success(), "{name} profile handoff failed in {}", root.display());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn process_backed_disk_cache_reopens_and_clears_across_restarts() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
     run_disk_cache_probe(browser.as_deref().map(Path::new), CacheProbeTransport::Process, DiskCacheProbe::Plain);

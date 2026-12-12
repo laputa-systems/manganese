@@ -111,7 +111,7 @@ pub(crate) enum ServerMessage {
 pub(crate) enum RequestParameters {
     Raw,
     Document { fields: RequestFields, transfer: DocumentTransfer, capture_cache_body: bool },
-    Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
+    Resource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies>, capture_cache_body: bool },
     StreamedResource { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
     ResourceUpload { fields: RequestFields, pool_key: Option<ResourcePoolKey>, #[serde(default)] cookie_policy: Option<cookie_persistence::ResourceCookies> },
     #[serde(skip)]
@@ -134,7 +134,10 @@ pub(crate) struct DocumentCompanion {
 impl RequestParameters {
     pub(crate) fn waits_for_head_decision(&self) -> bool { matches!(self, Self::Resource { .. } | Self::ResourceUpload { .. } | Self::StreamedResource { .. } | Self::Document { .. } | Self::NativeDocument { .. }) }
     pub(crate) fn has_stream_credit(&self) -> bool { matches!(self, Self::Document { .. } | Self::NativeDocument { .. } | Self::StreamedResource { .. }) }
-    pub(crate) fn captures_cache_body(&self) -> bool { matches!(self, Self::Document { capture_cache_body: true, .. } | Self::NativeDocument { capture_cache_body: true, .. }) }
+    pub(crate) fn captures_cache_body(&self) -> bool {
+        matches!(self, Self::Document { capture_cache_body: true, .. } | Self::NativeDocument { capture_cache_body: true, .. }
+            | Self::Resource { capture_cache_body: true, .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -1521,7 +1524,12 @@ async fn execute(peer: &ExchangePeer<'_>, url: &str, parameters: RequestParamete
             RequestCookies::Resource(cookie_persistence::ResourceCookies::Include(context)) => owner.resource_header(url, context.clone()).await?,
             RequestCookies::Resource(cookie_persistence::ResourceCookies::Omit) => unreachable!("omitted cookies have no owner"),
         };
-        if let RequestCookies::Navigation(Some(expected)) = policy && expected.as_slice() != line.as_bytes() {
+        let expected = match (&parameters, policy) {
+            (_, RequestCookies::Navigation(expected)) => expected.as_deref(),
+            (RequestParameters::Resource { fields, .. }, RequestCookies::Resource(_)) => fields.cookie_expectation.as_deref(),
+            _ => None,
+        };
+        if expected.is_some_and(|expected| expected != line.as_bytes()) {
             return Ok(Some(Err(FetchError::SharedDocument(ERR_COOKIE_SNAPSHOT_CHANGED))));
         }
         match &mut parameters {
@@ -1613,6 +1621,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
     let counter = Arc::clone(&transport.counter);
     let tls = &transport.tls;
     if let RequestParameters::Resource { .. } | RequestParameters::StreamedResource { .. } | RequestParameters::ResourceUpload { .. } = parameters {
+        let capture = parameters.captures_cache_body();
         let (fields, pool_key, streaming) = match parameters {
             RequestParameters::Resource { fields, pool_key, .. } => (fields, pool_key, false),
             RequestParameters::StreamedResource { fields, pool_key, .. } => (fields, pool_key, true),
@@ -1620,12 +1629,12 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
             _ => unreachable!(),
         };
         let cdp = if streaming { Cdp::with_resource_transport(body) } else { Cdp::disabled() };
+        if capture { cdp.capture_cache_body(); }
         let answer = answer.expect("resource requests have a response policy channel");
-        let gate = |status, fields: &[(&[u8], &[u8])]| {
-            let head = NetworkHead { status, headers: fields.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
-                mime_type: String::new(), status_text: String::new(), protocol: String::new(), verified_chain: None, tls: None };
+        let gate = |status, fields: &[(&[u8], &[u8])], protocol: &str, reason: &str| {
             let delivery = if streaming { BodyDelivery::Resource } else { BodyDelivery::Buffered };
-            if observe.try_send(TransportHead { head, delivery, auth_preferences: None, certificate_transparency: None }).is_err() { HeadAction::Reject.into() }
+            let head = cdp.resource_transport_head(status, fields, protocol, reason, delivery);
+            if observe.try_send(head).is_err() { HeadAction::Reject.into() }
             else { HeadDecision::Await(answer.clone()) }
         };
         let info = fields.into_info(url, headers)?;
@@ -1639,7 +1648,7 @@ async fn document(transport: &ChildTransport, url: &str, parameters: RequestPara
             crate::http_request_through(relay, counter, url, info, None, None, &log, &cdp,
                 crate::content_decoding::BodyMode::Document, Some(&gate)).await
         }?;
-        return Ok(ProcessResponse { encoded_length: cdp.transport_length().unwrap_or(response.body.len()), response, encoded_body: None });
+        return Ok(ProcessResponse { encoded_length: cdp.transport_length().unwrap_or(response.body.len()), response, encoded_body: cdp.take_encoded_body() });
     }
     let cdp = match &parameters {
         RequestParameters::NativeDocument { transfer, .. } => Cdp::with_native_transport(observe, native_head.expect("native request has a head receiver"), *transfer, body, answer, url),

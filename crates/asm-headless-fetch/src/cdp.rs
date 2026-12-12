@@ -347,6 +347,17 @@ impl Cdp {
 
     pub(crate) fn take_response_identity(&self) -> Option<ResponseIdentity> { self.response_identity.take() }
 
+    pub(crate) fn resource_transport_head(&self, status: i32, headers: &[(&[u8], &[u8])], protocol: &str, reason: &str,
+        delivery: BodyDelivery) -> TransportHead {
+        let head = NetworkHead {
+            status, headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
+            mime_type: String::new(), status_text: reason.into(), protocol: protocol.into(),
+            verified_chain: self.verified_chain.borrow().clone(),
+            tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }),
+        };
+        TransportHead { head, delivery, auth_preferences: None, certificate_transparency: None }
+    }
+
     pub(crate) fn cache_flight(&self) -> &std::rc::Rc<crate::document_cache::Flight> {
         &self.navigation.as_ref().expect("the shared cache belongs to a navigation").flight
     }
@@ -516,11 +527,9 @@ impl Cdp {
             if native.send(head).await.is_err() { return HeadAction::Reject; }
         }
         let mime_type = media_type(&headers.normalized_header(b"content-type").unwrap_or_default());
-        let status_text = headers.status_line().splitn(3, |byte| *byte == b' ').nth(2).unwrap_or_default();
-        let version = headers.version();
-        let protocol = format!("http/{}.{}", version.major, version.minor);
+        let (protocol, status_text) = crate::resource_fetch::http1_response_identity(headers);
         self.response_head_decision(headers.response_code(), &mime_type, &protocol,
-            &String::from_utf8_lossy(status_text), &headers.header_lines()).await
+            &status_text, &headers.header_lines()).await
     }
 
     pub(crate) async fn response_head_decision(&self, status: i32, mime: &str, protocol: &str, reason: &str,

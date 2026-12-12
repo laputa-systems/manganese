@@ -17,6 +17,7 @@ use crate::{Cdp, FetchError, NetworkResponse};
 
 mod sparse;
 mod truncated;
+pub(crate) mod resource;
 
 pub(crate) struct RangeReply {
     pub(crate) response: NetworkResponse,
@@ -196,18 +197,22 @@ pub(crate) struct DocumentCache {
     entries: RefCell<Slots>,
     disk: Option<SimpleCache>,
     disk_generation: Cell<u64>,
+    clear_generation: Cell<u64>,
 }
 
 impl DocumentCache {
     pub(crate) fn new(disk: Option<SimpleCache>) -> Self {
-        Self { entries: RefCell::new(VecDeque::new()), disk, disk_generation: Cell::new(0) }
+        Self { entries: RefCell::new(VecDeque::new()), disk, disk_generation: Cell::new(0), clear_generation: Cell::new(0) }
     }
 
     pub(crate) fn clear(&self) -> io::Result<()> {
         for entry in self.entries.borrow_mut().drain(..) { entry.borrow().headers_ready.close(); }
+        self.clear_generation.set(self.clear_generation.get().wrapping_add(1));
         self.disk_changed();
         self.disk.as_ref().map_or(Ok(()), SimpleCache::clear)
     }
+
+    pub(crate) fn has_disk(&self) -> bool { self.disk.is_some() }
 
     fn disk_changed(&self) { self.disk_generation.set(self.disk_generation.get().wrapping_add(1)); }
 
@@ -237,8 +242,12 @@ fn document_key(url: &str) -> Option<(String, Scheme)> {
     let site_host = manganese_url::registrable_domain(host, manganese_url::RegistryPolicy::IncludePrivate).unwrap_or(host);
     let site_host = if site_host.contains(':') { format!("[{site_host}]") } else { site_host.into() };
     let site = format!("{scheme_name}://{site_host}");
+    Some((partitioned_key(&site, url)?, scheme))
+}
+
+fn partitioned_key(site: &str, url: &str) -> Option<String> {
     let resource = http_cache::key::spec_for_request(url)?;
-    Some((format!("1/0/_dk_{site} {site} {resource}"), scheme))
+    Some(format!("1/0/_dk_{site} {site} {resource}"))
 }
 
 pub(crate) enum Lookup<'a> {

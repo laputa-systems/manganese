@@ -15,7 +15,8 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
 use crate::resource_fetch::HeadAction;
 use crate::network_trace::browser_mark;
 use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, NativeNotice, NavigationParcel};
-use crate::network_role::cookie_persistence::BrowserStore;
+use crate::network_role::cookie_persistence::{BrowserStore, ResourceContext, ResourceCookies};
+use crate::network_role::native_service::cookie_list::SameSiteContext;
 use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
@@ -32,6 +33,7 @@ pub(crate) struct ProcessDocuments {
 struct CookieQuery {
     url: String,
     partition: Option<profile_cookies::PartitionKey>,
+    context: SameSiteContext,
     result: Sender<io::Result<Vec<profile_cookies::CanonicalCookie>>>,
 }
 
@@ -118,7 +120,19 @@ impl ProcessDocuments {
         let parsed = url::Url::parse(url).map_err(|_| protocol("invalid navigation cookie URL"))?;
         let site = net_policy::site::SchemefulSite::of_url(&parsed).ok_or_else(|| protocol("invalid navigation cookie site"))?;
         let partition = profile_cookies::PartitionKey { top_level_site: format!("{}://{}", site.scheme(), site.host()), has_cross_site_ancestor: false };
-        let cookies = self.cookie_list(url, Some(partition)).await?;
+        self.cookie_header(url, Some(partition), SameSiteContext::Strict).await
+    }
+
+    pub(crate) async fn resource_cookie_header(&self, url: &str, context: &ResourceContext) -> io::Result<String> {
+        let site = if context.same_site { SameSiteContext::Strict } else { SameSiteContext::CrossSite };
+        let partition = context.partition.as_ref().map(|(site, cross_site)| profile_cookies::PartitionKey {
+            top_level_site: site.clone(), has_cross_site_ancestor: *cross_site,
+        });
+        self.cookie_header(url, partition, site).await
+    }
+
+    async fn cookie_header(&self, url: &str, partition: Option<profile_cookies::PartitionKey>, context: SameSiteContext) -> io::Result<String> {
+        let cookies = self.cookie_list_with_context(url, partition, context).await?;
         let mut header = String::new();
         for cookie in cookies {
             if !header.is_empty() { header.push_str("; "); }
@@ -129,9 +143,14 @@ impl ProcessDocuments {
     }
 
     pub(crate) async fn cookie_list(&self, url: &str, partition: Option<profile_cookies::PartitionKey>) -> io::Result<Vec<profile_cookies::CanonicalCookie>> {
+        self.cookie_list_with_context(url, partition, SameSiteContext::Strict).await
+    }
+
+    async fn cookie_list_with_context(&self, url: &str, partition: Option<profile_cookies::PartitionKey>, context: SameSiteContext)
+        -> io::Result<Vec<profile_cookies::CanonicalCookie>> {
         if !self.cookie_owner { return Err(protocol("network cookie owner is not active")); }
         let (result, receive) = smol::channel::bounded(1);
-        self.cookie_queries.send(CookieQuery { url: url.to_owned(), partition, result }).await.map_err(|_| service_closed())?;
+        self.cookie_queries.send(CookieQuery { url: url.to_owned(), partition, context, result }).await.map_err(|_| service_closed())?;
         receive.recv().await.map_err(|_| service_closed())?
     }
 
@@ -361,9 +380,9 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
             Event::CookieQuery(Ok(query)) => {
                 if query.result.is_closed() { continue; }
                 let manager = manager.ok_or_else(|| protocol("network cookie owner is not active"))?;
-                use crate::network_role::native_service::cookie_list::{CookieListOptions, SameSiteContext, request};
+                use crate::network_role::native_service::cookie_list::{CookieListOptions, request};
                 let options = CookieListOptions { exclude_http_only: false, update_access_time: false, return_excluded: false,
-                    context: SameSiteContext::Strict, schemeful_context: SameSiteContext::Strict };
+                    context: query.context, schemeful_context: query.context };
                 let id = cookie_sequence.checked_add(1).ok_or_else(|| protocol("cookie query sequence exhausted"))?;
                 let payload = request(&query.url, &options, query.partition.as_ref(), id)?;
                 socket.send_cookie_query(manager, cookie_sequence, &payload).await?;
@@ -382,7 +401,10 @@ async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver
                 if store.is_some() && let RequestParameters::Document { fields, .. } = &mut parameters { fields.use_cookie_owner(); }
                 sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
                 let waits_for_decision = parameters.waits_for_head_decision();
-                let expects_cookie_snapshot = matches!(&parameters, RequestParameters::Document { fields, .. } if store.is_some() && fields.cookie_expectation().is_some());
+                let expects_cookie_snapshot = store.is_some() && matches!(&parameters,
+                    RequestParameters::Document { fields, .. }
+                    | RequestParameters::Resource { fields, cookie_policy: Some(ResourceCookies::Include(_)), .. }
+                    if fields.cookie_expectation().is_some());
                 let upload = matches!(&parameters, RequestParameters::ResourceUpload { .. }).then_some(false);
                 let download = if parameters.has_stream_credit() { DownloadState::Available } else { DownloadState::Unsupported };
                 let response = InboundResponse::for_request(&parameters);

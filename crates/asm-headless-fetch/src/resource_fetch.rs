@@ -13,13 +13,21 @@ use tls_client::BrowserTls;
 use url::Url;
 
 use crate::{Cdp, ConnectionCounter, FetchError, NetLog, NetworkResponse};
+use crate::cdp::ResponseIdentity;
+use crate::document_cache::{DocumentCache, resource::CachedResource};
 use crate::event_stream::ResponseStream;
 use crate::network_role::{RequestFields, RequestParameters};
 use crate::network_role::cookie_persistence::{ResourceContext, ResourceCookies};
 use crate::process_documents::ProcessDocuments;
 use crate::transport_security::TransportSecurity;
 
-pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])]) -> HeadDecision + 'a;
+pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])], &str, &str) -> HeadDecision + 'a;
+
+pub(crate) fn http1_response_identity(headers: &http1::response_headers::HttpResponseHeaders) -> (String, std::borrow::Cow<'_, str>) {
+    let version = headers.version();
+    let reason = headers.status_line().splitn(3, |&byte| byte == b' ').nth(2).unwrap_or_default();
+    (format!("http/{}.{}", version.major, version.minor), String::from_utf8_lossy(reason))
+}
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum HeadAction { Read, Finish, Reject }
@@ -178,7 +186,7 @@ pub async fn fetch_cors_resource(
 ) -> Result<CorsResponse, CorsResourceError> {
     let policy = ResourceHopPolicy { mode: ResourceMode::Cors, origin: HopOrigin::Unchanged,
         referrer: request.document_url, referrer_policy: fetch::referrer::REDUCE_ON_CROSS_ORIGIN, preflights: None,
-        transport_security: None, top_level_site: None, redirect: None };
+        transport_security: None, top_level_site: None, redirect: None, cache: None };
     let cancel = async {
         Err(cancelled(deadline).await)
     };
@@ -211,6 +219,7 @@ pub(crate) struct ResourceHopPolicy<'a> {
     pub(crate) preflights: Option<PreflightPartition<'a>>,
     pub(crate) transport_security: Option<&'a TransportSecurity>,
     pub(crate) top_level_site: Option<&'a str>,
+    pub(crate) cache: Option<&'a DocumentCache>,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -299,7 +308,7 @@ impl ResourceTransport<'_> {
                 (b"Access-Control-Request-Method".to_vec(), request.method.as_str().as_bytes().to_vec())];
             if !names.is_empty() { preflight.push((b"Access-Control-Request-Headers".to_vec(), names.join(",").into_bytes())); }
             self.hop(url, request_info(&Method::OPTIONS, preflight, UploadBody::None), policy.transport_security,
-                pool_key(ConnectionCredentials::Omitted), None, None, network_cookie_owner.then_some(ResourceCookies::Omit), |status, headers| {
+                pool_key(ConnectionCredentials::Omitted), None, None, network_cookie_owner.then_some(ResourceCookies::Omit), None, |status, headers, _| {
                 let headers = access_headers(headers, AccessCheck::Preflight)?;
                 let checked = if let Some(partition) = &policy.preflights {
                     partition.browser.cache.borrow_mut().insert(&origin, url, partition.site.clone(), request.credentials,
@@ -340,15 +349,25 @@ impl ResourceTransport<'_> {
         if !network_cookie_owner && let Some(access) = cookies {
             actual.cookie_line = access.jar.borrow_mut().resource_header(url, &access.context).into_bytes();
         }
-        let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, upload, cookie_policy, |status, headers| {
-            if !network_cookie_owner && let Some(access) = cookies {
-                let mut jar = access.jar.borrow_mut();
-                for (name, field) in headers {
-                    if name.eq_ignore_ascii_case(b"set-cookie") && let Ok(line) = std::str::from_utf8(field) {
-                        jar.set_from_resource(url, line, &access.context);
+        let cache_partition = policy.cache.filter(|cache| cache.has_disk()).zip(policy.top_level_site)
+            .filter(|_| request.method == Method::GET && stream.is_none());
+        let mut retry = None;
+        let mut entry = if let Some((cache, site)) = cache_partition {
+            let can_lookup = match (self, &cookie_policy) {
+                (Self::Process(process), Some(ResourceCookies::Include(context))) => {
+                    if let Ok(line) = process.resource_cookie_header(url, context).await {
+                        retry = Some(actual.clone());
+                        actual.cookie_line = line.into_bytes();
+                        true
+                    } else {
+                        false
                     }
                 }
-            }
+                _ => true,
+            };
+            if can_lookup { CachedResource::prepare(cache, site, url, &mut actual).await } else { None }
+        } else { None };
+        let check_head = |status, headers: &[(&[u8], &[u8])]| {
             if cross_origin && mode == ResourceMode::Cors {
                 cors::check_response(&origin, request.credentials, &access_headers(headers, AccessCheck::Actual)?).map_err(CorsResourceError::Access)?;
             }
@@ -366,7 +385,37 @@ impl ResourceTransport<'_> {
                 }).collect();
                 stream.check_head(status, &fields, &destination)
             }))
-        }).await?;
+        };
+        let response = if let Some(hit) = entry.as_mut().and_then(CachedResource::hit) {
+            let fields: Vec<_> = hit.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+            check_head(hit.status, &fields)?;
+            hit
+        } else {
+            let check_network = |status, headers: &[(&[u8], &[u8])], merged: Option<&[(Vec<u8>, Vec<u8>)]>| {
+                if !network_cookie_owner && let Some(access) = cookies {
+                    let mut jar = access.jar.borrow_mut();
+                    for (name, field) in headers {
+                        if name.eq_ignore_ascii_case(b"set-cookie") && let Ok(line) = std::str::from_utf8(field) {
+                            jar.set_from_resource(url, line, &access.context);
+                        }
+                    }
+                }
+                if let Some(merged) = merged {
+                    let fields: Vec<_> = merged.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+                    check_head(200, &fields)
+                } else {
+                    check_head(status, headers)
+                }
+            };
+            let response = self.hop(url, actual, policy.transport_security, pool_key(connection_credentials), stream, upload, cookie_policy.clone(),
+                entry, &check_network).await;
+            match (response, retry) {
+                (Err(CorsResourceError::Network(FetchError::NetworkRole(crate::network_role::RequestError::Network(
+                    crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED)))), Some(original)) =>
+                    self.hop(url, original, policy.transport_security, pool_key(connection_credentials), None, None, cookie_policy, None, check_network).await?,
+                (response, _) => response?,
+            }
+        };
         let redirect_status = http1::redirect::is_redirect_status(response.status);
         let redirect = redirect_head(&response)?;
         let response = if cross_origin && mode == ResourceMode::NoCors {
@@ -387,37 +436,59 @@ impl ResourceTransport<'_> {
         stream: Option<&ResponseStream>,
         upload: Option<&mut (dyn futures_io::AsyncRead + Send + Unpin)>,
         cookie_policy: Option<ResourceCookies>,
-        check_head: impl Fn(i32, &[(&[u8], &[u8])]) -> Result<HeadAction, CorsResourceError>,
+        entry: Option<CachedResource<'_>>,
+        check_head: impl Fn(i32, &[(&[u8], &[u8])], Option<&[(Vec<u8>, Vec<u8>)]>) -> Result<HeadAction, CorsResourceError>,
     ) -> Result<NetworkResponse, CorsResourceError> {
         let rejection = RefCell::new(None);
         let gate = |status, headers: &[(&[u8], &[u8])]| {
             if let Some(state) = transport_security { state.authenticated_head(url, headers); }
-            match check_head(status, headers) {
+            let merged = entry.as_ref().and_then(|entry| entry.revalidated_headers(status, headers));
+            match check_head(status, headers, merged.as_deref()) {
                 Ok(action) => action,
                 Err(error) => { *rejection.borrow_mut() = Some(error); HeadAction::Reject }
             }
         };
+        let capture = entry.is_some();
+        let identity = RefCell::new(None);
+        let encoded = RefCell::new(None);
         let result = match self {
             Self::Local { relay, counter, tls, sessions } => {
                 let counter = Arc::clone(counter);
-                let decide = |status, fields: &[(&[u8], &[u8])]| gate(status, fields).into();
-                let cdp = stream.map_or_else(Cdp::disabled, |stream| Cdp::stream_resource(stream.chunks.clone()));
-                match info.url.scheme() {
+                let decide = |status, fields: &[(&[u8], &[u8])], _: &str, _: &str| gate(status, fields).into();
+                let cdp = match stream {
+                    Some(stream) => Cdp::stream_resource(stream.chunks.clone()),
+                    None if capture => Cdp::recording_identity(),
+                    None => Cdp::disabled(),
+                };
+                if capture { cdp.capture_cache_body(); }
+                let result = match info.url.scheme() {
                     Scheme::Http => crate::http_request_through(*relay, counter, url, info, None, None, &NetLog::disabled(),
                         &cdp, crate::content_decoding::BodyMode::Document, Some(&decide)).await,
                     Scheme::Https => match upload {
                         Some(upload) => crate::https::https_streamed_resource(*relay, counter, url, &info, upload, tls, &decide, &cdp).await,
                         None => crate::https::https_resource(*relay, counter, url, &info, tls, sessions.zip(pool_key.as_ref()), &decide, &cdp).await,
                     },
-                }
+                };
+                identity.replace(cdp.take_response_identity());
+                encoded.replace(cdp.take_encoded_body());
+                result
             }
             Self::Process(process) => {
                 let observe = |response: crate::network_role::TransportHead| {
                     let head = response.head;
                     let fields: Vec<_> = head.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
-                    Ok(gate(head.status, &fields))
+                    let action = gate(head.status, &fields);
+                    if capture && matches!(action, HeadAction::Read) {
+                        identity.replace(Some(ResponseIdentity { protocol: head.protocol, status_text: head.status_text,
+                            chain: head.verified_chain, ct: None, tls: head.tls.map(|tls| (tls.version, tls.suite)) }));
+                    }
+                    Ok(action)
                 };
-                let fields = RequestFields::from_info(info, process.headers.as_ref());
+                let mut fields = RequestFields::from_info(info, process.headers.as_ref());
+                if capture && matches!(cookie_policy, Some(ResourceCookies::Include(_))) {
+                    fields.expect_current_cookie_line();
+                    fields.use_cookie_owner();
+                }
                 let response = match (stream, upload) {
                     (None, Some(upload)) => Box::pin(process.request_upload(url, fields, pool_key, cookie_policy, upload, observe)).await,
                     (Some(_), Some(_)) => return Err(CorsResourceError::InvalidRequest),
@@ -427,14 +498,21 @@ impl ResourceTransport<'_> {
                             |bytes| stream.send(bytes))).await
                             .map_err(|failure| failure.error)
                     }
-                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy }, observe)).await,
+                    (None, None) => Box::pin(process.request(url, RequestParameters::Resource { fields, pool_key, cookie_policy,
+                        capture_cache_body: capture }, observe)).await,
                 };
-                response.map(|completed| completed.response).map_err(FetchError::NetworkRole)
+                response.map(|completed| {
+                    encoded.replace(completed.encoded_body);
+                    completed.response
+                }).map_err(FetchError::NetworkRole)
             }
         };
         match rejection.into_inner() {
             Some(error) => Err(error),
-            None => result.map_err(CorsResourceError::Network),
+            None => result.map(|response| match entry {
+                Some(entry) => entry.finish(response, encoded.into_inner(), identity.into_inner()),
+                None => response,
+            }).map_err(CorsResourceError::Network),
         }
     }
 }

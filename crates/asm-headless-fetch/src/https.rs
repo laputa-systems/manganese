@@ -1130,7 +1130,8 @@ impl HttpsExchange<'_, '_> {
                     if let Some(gate) = head_gate {
                         let status = response.headers.response_code();
                         let headers = response.headers.header_lines();
-                        match gate(status, &headers).resolve().await {
+                        let (protocol, reason) = crate::resource_fetch::http1_response_identity(&response.headers);
+                        match gate(status, &headers, &protocol, &reason).resolve().await {
                             crate::resource_fetch::HeadAction::Read => {}
                             crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
                             crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
@@ -1304,7 +1305,7 @@ async fn complete_h2_response(
         return Err(error);
     }
     let action = match head_gate {
-        Some(gate) => gate(status, &headers).resolve().await,
+        Some(gate) => gate(status, &headers, "h2", "").resolve().await,
         None => crate::resource_fetch::HeadAction::Read,
     };
     let action = match action {
