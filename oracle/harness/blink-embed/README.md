@@ -22,6 +22,7 @@ flock /tmp/stuff-build-slot-3.lock docker run --rm --network none --user "$(id -
   sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 /recipe/static-expat.sh
 cp "$TMPDIR/expat/libexpat.a" "$TMPDIR/blink-libexpat.a"
 flock /tmp/stuff-build-slot-1.lock timeout -k 30 2700 docker run --rm --network=none --memory 20g --memory-swap 20g --cpus 8 \
+  --user "$(id -u):$(id -g)" \
   -v manganese-oracle-work-amd64:/source:ro -v "$PWD:/lane" \
   -v "$HOME/.rustup/toolchains/nightly-2026-11-09-x86_64-unknown-linux-musl:/rust-toolchain:ro" \
   -v /usr/local/lib/manganese/static-unwind:/static-unwind:ro \
@@ -41,8 +42,12 @@ original two-worker optimized link. Both use the same GN object inputs.
 The script checks the hashes of GN configuration, link and Blink core build
 edges, V8 snapshot, ICU data and the supplied Expat archive. It uses the
 production Chrome link edge as a lazy object closure. It records the ELF,
-link map, extraction reasons and dynamic undefined symbols under the output
-directory, including when the runtime fails. The retained ThinLTO cache is
+link map, extraction reasons, dynamic undefined symbols and loader-resolved
+startup libraries under the output directory, including when the document
+witness fails. The link drops Chrome's unused shared link flags and checks
+for unexpected libraries before publishing the output. See the
+[native support inventory](../../../docs/oracle.md#native-support-libraries).
+The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
 The host opens the pinned ICU data and V8 snapshot and passes their descriptors
