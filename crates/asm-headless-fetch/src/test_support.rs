@@ -225,10 +225,10 @@ fn concurrent_relay(
 fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_index: usize, observations: &RelayObservations, stop: &AtomicBool) {
     stream.set_read_timeout(Some(Duration::from_millis(1000))).expect("a bounded relay read");
     let mut greeting = [0u8; 2];
-    stream.read_exact(&mut greeting).expect("a SOCKS greeting");
+    if !read_handshake_bytes(stream, &mut greeting) { return; }
     assert_eq!(greeting[0], 5, "SOCKS5 greeting");
     let mut methods = vec![0u8; greeting[1] as usize];
-    stream.read_exact(&mut methods).expect("SOCKS methods");
+    if !read_handshake_bytes(stream, &mut methods) { return; }
     if let RelayMode::StallHandshake { greeting_seen, observed } = mode {
         let _ = greeting_seen.try_send(());
         observe_client_close(stream, observations);
@@ -238,7 +238,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_ind
     stream.write_all(&[5, 0]).expect("no-authentication method");
 
     let mut request_head = [0u8; 4];
-    stream.read_exact(&mut request_head).expect("a SOCKS CONNECT request");
+    if !read_handshake_bytes(stream, &mut request_head) { return; }
     assert_eq!(&request_head[..3], &[5, 1, 0], "SOCKS5 CONNECT");
     *observations.connect_address_type.lock().expect("address type lock") = Some(request_head[3]);
     let (host, port) = match request_head[3] {
@@ -339,6 +339,14 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_ind
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
         RelayMode::Replay { .. } => unreachable!("the replay mode answered above"),
+    }
+}
+
+fn read_handshake_bytes(stream: &mut StdTcpStream, bytes: &mut [u8]) -> bool {
+    match stream.read_exact(bytes) {
+        Ok(()) => true,
+        Err(error) if matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) => false,
+        Err(error) => panic!("SOCKS handshake read failed: {error}"),
     }
 }
 

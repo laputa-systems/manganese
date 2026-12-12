@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use profile_sessions::WindowBounds;
 use crate::handler::SessionSink;
 
 const MAX_PENDING_SESSION_NAVIGATIONS: usize = 128;
@@ -57,6 +58,7 @@ pub struct Target {
     pub description: String,
     pub(crate) lifecycle: crate::lifecycle::Lifecycle,
     activity: u64,
+    window_id: i32,
     session_namespace: String,
     session_navigations: Vec<String>,
     session_navigation_overflow: bool,
@@ -71,12 +73,13 @@ impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: Vec::new(), session_navigation_overflow: false, session_navigation_bytes: 0, close, closed,
+        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: Vec::new(), session_navigation_overflow: false, session_navigation_bytes: 0, close, closed,
             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
     }
 
     /// The persistent namespace associated with this tab.
     pub fn session_namespace(&self) -> &str { &self.session_namespace }
+    pub fn window_id(&self) -> i32 { self.window_id }
     pub(crate) fn session_navigations(&self) -> Option<&[String]> {
         (!self.session_navigation_overflow).then_some(self.session_navigations.as_slice())
     }
@@ -99,6 +102,10 @@ pub struct Registry {
     ids: Box<dyn IdSource>,
     discovery: Vec<DiscoverySubscription>,
     session_history: bool,
+    active_window: i32,
+    next_window_id: i32,
+    window_bounds: std::collections::BTreeMap<i32, WindowBounds>,
+    window_creation_ordinal: usize,
 }
 
 impl fmt::Debug for Registry {
@@ -113,7 +120,16 @@ impl Registry {
         let browser_id = browser_id.unwrap_or_else(|| ids.browser_id());
         let context_id = ids.context_id();
         let clock = targets.iter().map(|target| target.activity).max().unwrap_or(0);
-        Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new(), session_history: false }
+        let active_window = targets.iter().max_by_key(|target| target.activity).map_or(1, |target| target.window_id);
+        let next_window_id = targets.iter().map(|target| target.window_id).max().unwrap_or(1);
+        let windows: Vec<_> = targets.iter().map(|target| target.window_id()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let mut window_bounds = std::collections::BTreeMap::new();
+        for (ordinal, window) in windows.iter().enumerate() {
+            window_bounds.insert(*window, WindowBounds::default_for_ordinal(ordinal));
+        }
+        if window_bounds.is_empty() { window_bounds.insert(1, WindowBounds::default_for_ordinal(0)); }
+        let window_creation_ordinal = window_bounds.len();
+        Self { browser_id, context_id, targets, clock, ids, discovery: Vec::new(), session_history: false, active_window, next_window_id, window_bounds, window_creation_ordinal }
     }
 
     pub(crate) fn set_discovery(&mut self, sink: &Arc<SessionSink>, filter: Option<DiscoveryFilter>) {
@@ -224,6 +240,14 @@ impl Registry {
     }
 
     pub fn create(&mut self, url: &str) -> Target {
+        self.create_in_window(url, self.active_window)
+    }
+
+    fn create_in_window(&mut self, url: &str, window_id: i32) -> Target {
+        if !self.window_bounds.contains_key(&window_id) {
+            self.window_bounds.insert(window_id, WindowBounds::default_for_ordinal(self.window_creation_ordinal));
+            self.window_creation_ordinal = self.window_creation_ordinal.saturating_add(1);
+        }
         self.clock += 1;
         let id = (0..1024).find_map(|_| {
             let id = self.ids.target_id();
@@ -231,8 +255,17 @@ impl Registry {
         }).expect("the identifier source provides unique target ids");
         let mut target = Target::new(&id, TargetKind::Page, "", url);
         target.activity = self.clock;
+        target.window_id = window_id;
         self.targets.push(target.clone());
         target
+    }
+
+    pub fn create_window(&mut self, url: &str) -> Option<Target> {
+        self.next_window_id = self.next_window_id.checked_add(1)?;
+        self.active_window = self.next_window_id;
+        self.window_bounds.insert(self.active_window, WindowBounds::default_for_ordinal(self.window_creation_ordinal));
+        self.window_creation_ordinal = self.window_creation_ordinal.saturating_add(1);
+        Some(self.create_in_window(url, self.active_window))
     }
 
     /// Creates a page with its previously persisted storage namespace.
@@ -243,18 +276,55 @@ impl Registry {
         entry.clone()
     }
 
+    pub fn restore_in_window(&mut self, url: &str, namespace: String, window_id: i32) -> Target {
+        self.restore_in_window_with_bounds(url, namespace, window_id, None)
+    }
+
+    pub fn restore_in_window_with_bounds(&mut self, url: &str, namespace: String, window_id: i32, bounds: Option<WindowBounds>) -> Target {
+        self.next_window_id = self.next_window_id.max(window_id);
+        if !self.window_bounds.contains_key(&window_id) {
+            self.window_bounds.insert(window_id, bounds.unwrap_or_else(|| WindowBounds::default_for_ordinal(self.window_creation_ordinal)));
+            self.window_creation_ordinal = self.window_creation_ordinal.max(self.window_bounds.len());
+        }
+        let target = self.create_in_window(url, window_id);
+        let entry = self.get_mut(&target.id).expect("the restored target was created");
+        entry.session_namespace = namespace;
+        entry.clone()
+    }
+
+    pub fn active_window(&self) -> i32 { self.active_window }
+
+    pub fn window_bounds(&self, window_id: i32) -> Option<WindowBounds> { self.window_bounds.get(&window_id).copied() }
+
+    /// Keeps newly allocated window identifiers beyond IDs already used in a persisted session.
+    pub fn reserve_window_ids_through(&mut self, id: i32) { self.next_window_id = self.next_window_id.max(id); }
+
     pub fn activate(&mut self, id: &str) -> bool {
         self.clock += 1;
         let clock = self.clock;
-        self.targets.iter_mut().find(|target| target.id == id).map(|target| target.activity = clock).is_some()
+        if let Some(target) = self.targets.iter_mut().find(|target| target.id == id) {
+            target.activity = clock;
+            self.active_window = target.window_id;
+            true
+        } else { false }
     }
 
     pub fn close(&mut self, id: &str) -> bool {
+        let removed_window = self.targets.iter().find(|target| target.id == id).map(|target| target.window_id);
         if let Some(target) = self.targets.iter().find(|target| target.id == id) {
             target.close.close();
         }
         let before = self.targets.len();
         self.targets.retain(|target| target.id != id);
+        if let Some(window) = removed_window.filter(|window| !self.targets.iter().any(|target| target.window_id == *window)) {
+            self.window_bounds.remove(&window);
+        }
+        if !self.targets.iter().any(|target| target.window_id == self.active_window)
+            && let Some(target) = self.targets.iter().max_by_key(|target| target.activity) {
+            self.active_window = target.window_id;
+        } else if self.targets.is_empty() {
+            self.active_window = 1;
+        }
         self.targets.len() != before
     }
 
