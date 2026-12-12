@@ -103,9 +103,8 @@ impl ProcessDocuments {
         (Self { headers: role.context_headers().cloned(), requests: send, native, cookie_queries, controls, cookie_owner: false }, executor.spawn(serve(requests, native_requests, cookie_requests, receive, role, diagnostics, None)))
     }
 
-    #[cfg(test)]
-    pub(crate) fn start_with_cookie_store<'a>(executor: &smol::LocalExecutor<'a>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>,
-        store: BrowserStore<'a>) -> (Self, smol::Task<io::Result<()>>) {
+    pub(crate) fn start_with_cookie_store(executor: &smol::LocalExecutor<'_>, role: NetworkRole, diagnostics: Arc<OnceLock<Collector>>,
+        store: BrowserStore) -> (Self, smol::Task<io::Result<()>>) {
         let (send, requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (native, native_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
         let (cookie_queries, cookie_requests) = smol::channel::bounded(MAX_QUEUED_DOCUMENTS);
@@ -235,7 +234,7 @@ impl ProcessDocuments {
 }
 
 async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieQuery>, controls: Receiver<Control>, role: NetworkRole,
-    diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore<'_>>) -> io::Result<()> {
+    diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore>) -> io::Result<()> {
     let pid = role.pid();
     let (socket, process, sequence) = role.into_session();
     let initialized = if let Some(owner) = &store {
@@ -294,7 +293,7 @@ enum Event {
 }
 
 async fn dispatch(socket: &Socket, requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieQuery>, controls: Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
-    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>, store: Option<&BrowserStore<'_>>) -> io::Result<Instant> {
+    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>, store: Option<&BrowserStore>) -> io::Result<Instant> {
     let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
     let mut documents = HashMap::<u64, BrowserNative>::new();
     let mut native_cookies = false;

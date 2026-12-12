@@ -808,7 +808,7 @@ fn staged_owner_shares_cookies_between_document_and_resource_requests() {
         browser_binding::{BrowserNative, NativeNotice}, cookie_persistence::{BrowserStore, ResourceContext, ResourceCookies}};
     use crate::resource_fetch::HeadAction;
     use profile_cookies::{SessionCookies, StoreConfig};
-    async fn document(socket: &super::Socket, store: &BrowserStore<'_>, target: &str) {
+    async fn document(socket: &super::Socket, store: &BrowserStore, target: &str) {
         let payload = socket.context_headers.get().unwrap().document_get_message(-55, target).unwrap();
         let (loader, client) = socket.start_document_payload(&payload).await.unwrap();
         let (notice, events) = smol::channel::bounded(2);
@@ -1140,4 +1140,79 @@ fn process_cookie_store_stalls_do_not_prevent_worker_shutdown() {
         relay.stop_and_join();
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn staged_cookie_worker_rejects_malformed_oversized_and_misordered_owner_traffic() {
+    use super::{ClientMessage, RequestFields, RequestParameters, cookie_persistence::{CookieRow, ResourceCookies}};
+    use serde_json_lenient::{Value, json, to_value};
+    let mut owner = cookies::StagedCookieJar::from_stored(Vec::new());
+    let pending = owner.set_from_navigation("http://forms.test/", "saved=one; Path=/; Max-Age=3600").unwrap();
+    let cookies::CookieChange::Add(cookie) = &pending.changes()[0] else { panic!("expected persistent cookie") };
+    let row = to_value(CookieRow::from(cookie)).unwrap();
+    let start = |rows: usize, bytes: usize| to_value(ClientMessage::CookieOwnerStart { rows, bytes }).unwrap();
+    let chunk = |rows: Vec<Value>| json!({ "CookieOwnerChunk": { "rows": rows } });
+    let ready = || to_value(ClientMessage::CookieOwnerReady).unwrap();
+    let document = |line: &[u8]| {
+        let mut fields = RequestFields::from_info(crate::navigation_request_info("http://forms.test/"), None);
+        fields.use_cookie_owner();
+        fields.cookie_line = line.to_vec();
+        to_value(ClientMessage::Fetch { id: 1, url: "http://forms.test/".into(),
+            parameters: RequestParameters::Document { fields, transfer: super::DocumentTransfer::Navigation, capture_cache_body: false }, trace: false }).unwrap()
+    };
+    let resource = || {
+        let fields = RequestFields::from_info(crate::navigation_request_info("http://forms.test/resource"), None);
+        to_value(ClientMessage::Fetch { id: 1, url: "http://forms.test/resource".into(),
+            parameters: RequestParameters::Resource { fields, pool_key: None, cookie_policy: Some(ResourceCookies::Omit) }, trace: false }).unwrap()
+    };
+    let mut invalid_enum = row.clone();
+    invalid_enum["priority"] = json!(42);
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("a chunk before the declaration", vec![chunk(vec![row.clone()])]),
+        ("a seal before the declaration", vec![ready()]),
+        ("a row count above the profile limit", vec![start(65_537, 0)]),
+        ("a byte count above the profile limit", vec![start(1, 64 * 1024 * 1024 + 1)]),
+        ("a declaration repeated", vec![start(0, 0), start(0, 0)]),
+        ("rows beyond the declaration", vec![start(1, 1_000_000), chunk(vec![row.clone(), row.clone()])]),
+        ("bytes beyond the declaration", vec![start(1, 1), chunk(vec![row.clone()])]),
+        ("an empty chunk", vec![start(1, 1_000_000), chunk(Vec::new())]),
+        ("a chunk above the message row limit", vec![start(200, 10_000_000), chunk(vec![row.clone(); 129])]),
+        ("a row with an unknown enum", vec![start(1, 1_000_000), chunk(vec![invalid_enum])]),
+        ("an owner declaration after a browser-owned subscription", vec![to_value(ClientMessage::SubscribeNativeCookies).unwrap(), start(0, 0)]),
+        ("a document owner before any bootstrap", vec![document(b"")]),
+        ("a document owner during a pending bootstrap", vec![start(1, 1_000_000), document(b"")]),
+        ("a document owner carrying a browser cookie line", vec![start(0, 0), ready(), document(b"saved=one")]),
+        ("a resource owner before any bootstrap", vec![resource()]),
+        ("an acknowledgement nobody requested", vec![to_value(ClientMessage::CookieOwnerAck { sequence: 1, committed: true }).unwrap()]),
+    ];
+    let mut relay = spawn_relay(RelayMode::Capture { response: Vec::new() });
+    for (label, messages) in cases {
+        let role = launch(relay.address());
+        smol::block_on(smol::future::or(async {
+            let socket = &role.socket;
+            for message in &messages { socket.send(message).await.unwrap(); }
+            let link = socket.node_link.as_ref().unwrap();
+            assert!(matches!(socket.receive_service_payload(link).await, Ok(None) | Err(_)), "{label} must close the worker");
+        }, async { smol::Timer::after(Duration::from_secs(30)).await; panic!("{label} did not close the worker"); }));
+        assert!(!role.close().unwrap().success(), "{label}");
+    }
+    relay.stop_and_join();
+}
+
+#[test]
+fn a_navigation_with_a_repeated_range_header_stays_off_the_native_factory() {
+    use super::{DocumentTransfer, NetworkContextHeaders, RequestFields};
+    let target = "http://forms.test/entity";
+    let context = NetworkContextHeaders::default();
+    let mut request = crate::navigation_info_with_defaults(target, context.user_agent.as_bytes(), context.accept_language.as_bytes());
+    request.caller_headers = vec![
+        (b"Range".to_vec(), b"bytes=32768-163839".to_vec()),
+        (b"Range".to_vec(), b"bytes=65536-131071".to_vec()),
+        (b"If-Range".to_vec(), b"\"sparse-entity\"".to_vec()),
+    ];
+    let repeated = RequestFields::from_info(request.clone(), Some(&context));
+    assert!(repeated.factory_payload(target, &context, DocumentTransfer::Navigation).is_none(), "the worker rejects a payload that does not round trip");
+    request.caller_headers.remove(0);
+    let single = RequestFields::from_info(request, Some(&context));
+    assert!(single.factory_payload(target, &context, DocumentTransfer::Navigation).is_some());
 }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use asm_headless_fetch::{ConnectionCounter, NavigationProfile, NavigationService, NetworkResponse};
-use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, RelayMode, fixture_tls, spawn_relay};
+use asm_headless_fetch::test_support::{Closing, HttpsOrigin, OriginScript, ROOT, RelayMode, fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use net_policy::hsts::HstsPreloads;
 
@@ -234,6 +234,12 @@ fn network_witness_role(relay: SocketAddr) -> NetworkRole {
     NetworkRole::spawn(command).unwrap()
 }
 
+fn profile_witness_role(relay: SocketAddr) -> NetworkRole {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+    command.arg("--network-role").arg(relay.to_string()).arg("--bootstrap-anchor");
+    NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap()
+}
+
 #[test]
 fn basic_credentials_stay_in_their_protection_space() {
     run_origin_fixture("http-auth/witness.py", &["--protection-space"], &[0, 0, 0, 0, 0, 0, 1, 0, 0], 8);
@@ -299,7 +305,7 @@ fn restored_session_storage_crosses_the_hydrogen_boundary() {
                 let config = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
                 match transport {
                     CacheProbeTransport::Local => NavigationService::restore_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config),
-                    CacheProbeTransport::Process => NavigationService::restore_with_profile_and_network_role(address, config, network_witness_role(relay.address())),
+                    CacheProbeTransport::Process => NavigationService::restore_with_profile_and_network_role(address, config, profile_witness_role(relay.address())),
                 }.expect("the session restores")
             };
             let service = start();
@@ -423,7 +429,7 @@ fn ordinary_profile_shutdown_preserves_prior_session_after_multiple_navigations(
         let config = NavigationProfile { directory: profile, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
         let service = match transport {
             CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config),
-            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, config, network_witness_role(relay.address())),
+            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, config, profile_witness_role(relay.address())),
         }.unwrap();
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
         assert_eq!(output.next().unwrap().unwrap(), "closed");
@@ -526,7 +532,7 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
         let service = match transport {
             CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay, Arc::clone(&counter), fixture_tls, storage),
-            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, network_witness_role(relay)),
+            CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, profile_witness_role(relay)),
         }.unwrap();
         writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
         assert_eq!(responses.next().expect("the probe confirms browser shutdown").unwrap(), "closed");
@@ -919,7 +925,7 @@ fn abandoning_a_resume_closes_the_origin_and_keeps_the_checkpoint() {
             NavigationService::start_with_profile_and_download_directory(address, relay.address(), Arc::clone(relay.counter()),
                 fixture_tls, profile.clone(), share)
         } else {
-            NavigationService::start_process_with_profile(address, network_witness_role(relay.address()),
+            NavigationService::start_process_with_profile(address, profile_witness_role(relay.address()),
                 NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None }, share)
         }.unwrap();
         let reached = |signal: smol::channel::Receiver<()>| smol::block_on(smol::future::or(
