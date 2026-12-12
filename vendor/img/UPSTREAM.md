@@ -15,3 +15,9 @@ The standalone `img-bmp-ico` snapshot at `codecs/bmp-ico` matches
 (tree `e1ae933db9177ae6974cc2424690e1153cadc9d2`). It introduces no
 transitive dependency. Its README records the Chromium-pinned image-rs BMP
 source and the legacy Blink DIB and ICO/CUR policy behind the extraction.
+
+The AVIF container reader at `codecs/avif/avif_container.rs` is byte-identical
+to `src/still/avif_container.rs` in joshuarli/img
+`7579f7a411c51a886d99e1b5ae85b4cb811dd87c`. The Manganese facade in
+`codecs/avif/lib.rs` supplies its standalone types and exposes the primary
+image item without img's decoder, encoder or image-processing dependencies.

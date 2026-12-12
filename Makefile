@@ -697,3 +697,14 @@ video-av1-anchor video-h264-anchor video-vpx-anchor:
 .PHONY: video-static
 video-static:
 	python3 -B oracle/harness/video/static.py
+
+.PHONY: avif-harness avif-record avif-anchor
+avif-harness:
+	mkdir -p .work/tmp/avif
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" -e TMPDIR=/lane/.work/tmp/avif "$$tag" python3 -B /lane/oracle/harness/avif/build.py
+
+avif-record:
+	python3 -B oracle/harness/avif/record.py
+
+avif-anchor:
+	python3 -B oracle/harness/avif/anchor.py

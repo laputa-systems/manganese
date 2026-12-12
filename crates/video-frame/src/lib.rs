@@ -16,15 +16,30 @@ pub struct Color {
     pub range: i32,
 }
 
-/// Visible 4:2:0 rectangle rebased to (0,0), in Y/U/V order. Samples above 8 bits are LE u16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chroma {
+    Monochrome,
+    I420,
+    I422,
+    I444,
+}
+
+/// Visible rectangle rebased to (0,0), in Y/U/V order. Samples above 8 bits are LE u16.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Frame {
     pub packet_index: i64,
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    pub chroma: Chroma,
     pub color: Color,
     pub planes: [Plane; 3],
+}
+
+#[repr(C)]
+struct Av1Picture {
+    picture: Picture,
+    layout: u32,
 }
 
 #[repr(C)]
@@ -57,11 +72,28 @@ unsafe extern "C" fn collect(user: *mut c_void, picture: *const Picture) -> i32 
     let p = unsafe { &*picture };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: The picture's visible rows remain readable until the callback returns.
-        unsafe { copy_frame(frames, p) }
+        unsafe { copy_frame(frames, p, Chroma::I420) }
     })).unwrap_or(0)
 }
 
-unsafe fn copy_frame(frames: &mut Vec<Frame>, p: &Picture) -> i32 {
+unsafe extern "C" fn collect_av1(user: *mut c_void, picture: *const Picture) -> i32 {
+    // SAFETY: The still-image AV1 entry passes an aligned Av1Picture and exclusive frame storage.
+    let p = unsafe { &*picture.cast::<Av1Picture>() };
+    let frames = unsafe { &mut *user.cast::<Vec<Frame>>() };
+    let chroma = match p.layout {
+        0 => Chroma::Monochrome,
+        1 => Chroma::I420,
+        2 => Chroma::I422,
+        3 => Chroma::I444,
+        _ => return 0,
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: The decoder owns the visible planar rows through this synchronous callback.
+        unsafe { copy_frame(frames, &p.picture, chroma) }
+    })).unwrap_or(0)
+}
+
+unsafe fn copy_frame(frames: &mut Vec<Frame>, p: &Picture, chroma: Chroma) -> i32 {
     if frames.len() == 8 || p.width == 0 || p.height == 0
         || u64::from(p.width) * u64::from(p.height) > 1 << 20 || !matches!(p.depth, 8 | 10 | 12)
     {
@@ -69,9 +101,14 @@ unsafe fn copy_frame(frames: &mut Vec<Frame>, p: &Picture) -> i32 {
     }
     let mut planes = std::array::from_fn(|_| Plane { source_stride: 0, packed_rows: Vec::new() });
     for (index, plane) in planes.iter_mut().enumerate() {
-        let divisor = if index == 0 { 1 } else { 2 };
-        let rows = p.height.div_ceil(divisor) as usize;
-        let bytes = p.width.div_ceil(divisor) as usize * if p.depth == 8 { 1 } else { 2 };
+        let (horizontal, vertical) = match (index, chroma) {
+            (0, _) | (_, Chroma::I444) => (1, 1),
+            (_, Chroma::I422) => (2, 1),
+            (_, Chroma::I420) => (2, 2),
+            (_, Chroma::Monochrome) => break,
+        };
+        let rows = p.height.div_ceil(vertical) as usize;
+        let bytes = p.width.div_ceil(horizontal) as usize * if p.depth == 8 { 1 } else { 2 };
         let Ok(stride) = usize::try_from(p.strides[index]) else { return 0 };
         if p.planes[index].is_null() || stride < bytes {
             return 0;
@@ -86,7 +123,7 @@ unsafe fn copy_frame(frames: &mut Vec<Frame>, p: &Picture) -> i32 {
         }
     }
     frames.push(Frame {
-        packet_index: p.pts, width: p.width, height: p.height, depth: p.depth, planes,
+        packet_index: p.pts, width: p.width, height: p.height, depth: p.depth, chroma, planes,
         color: Color { primaries: p.primaries, transfer: p.transfer, matrix: p.matrix, range: p.range },
     });
     1
@@ -98,6 +135,25 @@ unsafe fn copy_frame(frames: &mut Vec<Frame>, p: &Picture) -> i32 {
 /// The entry point must implement decoder.h, read packets only during the call and invoke
 /// emit synchronously and exclusively with live pictures containing initialized visible rows.
 pub unsafe fn decode(entry: Decode, variant: u32, packets: &[&[u8]]) -> Option<Vec<Frame>> {
+    // SAFETY: The caller supplies a synchronous decoder that adheres to the Picture contract.
+    unsafe { decode_with(entry, variant, packets, collect) }
+}
+
+/// Decode one still-image AV1 item, accepting all planar layouts.
+///
+/// # Safety
+/// The entry point must implement the variant-1 AV1 ABI in av1.c and keep the
+/// packets and emitted picture rows borrowed only within the synchronous call.
+pub unsafe fn decode_av1_image(entry: Decode, packet: &[u8]) -> Option<Frame> {
+    // SAFETY: The caller supplies the variant-1 AV1 entry that emits Av1Picture.
+    let mut frames = unsafe { decode_with(entry, 1, &[packet], collect_av1) }?;
+    if frames.len() != 1 {
+        return None;
+    }
+    frames.pop()
+}
+
+unsafe fn decode_with(entry: Decode, variant: u32, packets: &[&[u8]], emit: Emit) -> Option<Vec<Frame>> {
     if !(1..=8).contains(&packets.len()) || packets.iter().any(|p| p.is_empty() || p.len() > 1 << 20)
         || packets.iter().map(|p| p.len() + 4).sum::<usize>() >= 1 << 20
     {
@@ -106,7 +162,7 @@ pub unsafe fn decode(entry: Decode, variant: u32, packets: &[&[u8]]) -> Option<V
     let input: Vec<_> = packets.iter().map(|p| Packet { data: p.as_ptr(), size: p.len() }).collect();
     let mut frames = Vec::<Frame>::new();
     // SAFETY: Packet slices and exclusive callback state live through this synchronous call.
-    let ok = unsafe { entry(variant, input.as_ptr(), input.len(), collect, (&raw mut frames).cast()) };
+    let ok = unsafe { entry(variant, input.as_ptr(), input.len(), emit, (&raw mut frames).cast()) };
     (ok == 1).then_some(frames)
 }
 
@@ -141,13 +197,13 @@ mod tests {
         };
         let mut frames = Vec::new();
         // SAFETY: Each plane borrows the live array with at most three eight-byte rows.
-        assert_eq!(unsafe { copy_frame(&mut frames, &picture) }, 1);
+        assert_eq!(unsafe { copy_frame(&mut frames, &picture, Chroma::I420) }, 1);
         assert_eq!(frames[0].planes[0].packed_rows, [37; 18]);
         assert_eq!(frames[0].planes[1].packed_rows, [37; 8]);
         assert_eq!(frames[0].planes[2].source_stride, 6);
         picture.strides[0] = 5;
         // SAFETY: The smaller stride remains inside the array.
-        assert_eq!(unsafe { copy_frame(&mut frames, &picture) }, 0);
+        assert_eq!(unsafe { copy_frame(&mut frames, &picture, Chroma::I420) }, 0);
         assert_eq!(frames.len(), 1);
     }
 }
