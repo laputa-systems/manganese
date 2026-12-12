@@ -1,0 +1,18 @@
+version 2
+box color
+revision 29bf89ba3c8c5b0cc3ca52b9f96e4f075747a294
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:011ad9d614448e6550cd1e3374162df9570c923f8f1780887e6e89b3501c6b60
+corpus sha256:3d20a59b261d6a4ac1184e9600bac2ca2307a3255257a253d345872699cf9e4f seen 425 holdout 413
+oracle .work/tmp/color/oracle sha256:1363d1088e3f81f18d51bcb53c41e884d9c99b9c1ed244a1b0184ebc99e0942c
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/color sha256:611dbbe162c70ae4e4c488e6d08dd39d3c862fd99b0d3075a8f55923cb25605d
+dependencies cargo-lock sha256:cf46d852634533c48eebddd8080ce0da52485642e2b002b54eebb2ef159c2205 tree sha256:5abef7ba96afa5d1ce22b1258c66484b3843020cc8c15b96abba65d6f293996c
+run seen exit 0 items 425 425
+run holdout exit 0 items 413 413
+run fuzz exit 0 seed 1797106089380923719 requested 20000 completed 20000
+run anchor make color-anchor exit 0
+level source-harness met
+level frozen-browser met: make color-anchor
+level integration pending: make closure has not run
