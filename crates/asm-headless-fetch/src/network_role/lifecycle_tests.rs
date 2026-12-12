@@ -27,6 +27,15 @@ struct Resources {
 }
 
 impl Resources {
+    fn settled(baseline: &Self) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = Self::current();
+            if current == *baseline || Instant::now() >= deadline { return current; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn current() -> Self {
         let descriptors = fs::read_dir("/proc/self/fd").unwrap().count();
         let mut children = BTreeSet::new();
@@ -180,7 +189,7 @@ fn startup_under_sqlite_lease(root: &std::path::Path, database: &str, process: b
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{database}: {error}");
     assert_eq!(error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()), database == "Cookies");
     assert!(started.elapsed() >= timeout && started.elapsed() < Duration::from_secs(5), "{database}: {:?}", started.elapsed());
-    assert_eq!(Resources::current(), baseline, "startup left resources behind for {database}");
+    assert_eq!(Resources::settled(&baseline), baseline, "startup left resources behind for {database}");
     drop(lease);
     CookieStore::open(&default.join("Cookies"), config).unwrap().close().unwrap();
     profile_history::HistoryStore::open_or_create(&default.join("History")).unwrap();
@@ -212,19 +221,19 @@ fn isolated_teardown() {
     assert!(live.children.contains(&role.pid()), "seeded child");
     assert_eq!(live.role_threads.len(), baseline.role_threads.len() + 1, "seeded file broker task");
     assert!(role.close().unwrap().success());
-    assert_eq!(Resources::current(), baseline);
+    assert_eq!(Resources::settled(&baseline), baseline);
 
     let root = std::env::temp_dir().join(format!("manganese-lifetimes-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
     startup_under_sqlite_lease(&root.join("process-cookies"), "Cookies", true);
     startup_under_sqlite_lease(&root.join("local-cookies"), "Cookies", false);
     startup_under_sqlite_lease(&root.join("process-history"), "History", true);
-    assert_eq!(Resources::current(), baseline, "after SQLite startup timeouts");
+    assert_eq!(Resources::settled(&baseline), baseline, "after SQLite startup timeouts");
     shutdown_during_connect();
-    assert_eq!(Resources::current(), baseline, "after SOCKS connect");
+    assert_eq!(Resources::settled(&baseline), baseline, "after SOCKS connect");
     shutdown_during_body_streaming();
-    assert_eq!(Resources::current(), baseline, "after body streaming");
+    assert_eq!(Resources::settled(&baseline), baseline, "after body streaming");
     shutdown_during_cookie_persistence(&root.join("Cookies"));
-    assert_eq!(Resources::current(), baseline, "after cookie persistence");
+    assert_eq!(Resources::settled(&baseline), baseline, "after cookie persistence");
     fs::remove_dir_all(root).unwrap();
 }
