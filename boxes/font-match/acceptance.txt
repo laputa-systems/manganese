@@ -1,0 +1,18 @@
+version 2
+box font-match
+revision 9c3ba0b3de578d91cab0ee4d29a9f6d92989978a
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:b9815e7209471b2408bc92558e1b419f247bb1400eb65dfbfee1632bd03d27a7
+corpus sha256:3db810de18b240efe15857b5b147fadb7057c125be4f66a4aabfbe9e43b77a40 seen 150 holdout 124
+oracle .work/tmp/font-match/oracle sha256:054a15732f7b6970894014f6b800c2cf7fdba3ce04d97962e856a9fe82cc50d1
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/font-match sha256:eddc13e5d39f0a5e2bc0ee7ce9e86301ee14064d769611eb328524e5c98f3bc6
+dependencies cargo-lock sha256:f661e7f05993f1037c08627c1f440fda19c5d0ac5c083694decc1ec4401f1362 tree sha256:b7813489a9687172406cfc7b17b3a5ca9ce343ce99fee0bb1e970bb209faad86
+run seen exit 0 items 150 150
+run holdout exit 0 items 124 124
+run fuzz exit 0 seed 1797106069384139906 requested 20000 completed 20000
+run anchor make font-match-anchor exit 0
+level source-harness met
+level frozen-browser met: make font-match-anchor
+level integration pending: make closure has not run
