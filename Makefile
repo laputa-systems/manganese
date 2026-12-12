@@ -578,3 +578,14 @@ glyph-outlines-record:
 
 glyph-outlines-anchor:
 	python3 -B oracle/harness/glyph-outlines/anchor.py
+
+.PHONY: color-harness color-record color-anchor
+color-harness:
+	mkdir -p .work/tmp/color
+	tag=$$(sh oracle/source-oracle image-tag) && uid=$$(id -u) && gid=$$(id -g) && docker run --rm --user "$$uid:$$gid" --network none --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src="$(CURDIR)",dst=/lane "$$tag" python3 -B /lane/oracle/harness/color/build.py
+
+color-record:
+	python3 -B oracle/harness/color/record.py
+
+color-anchor:
+	python3 -B oracle/harness/color/anchor.py
