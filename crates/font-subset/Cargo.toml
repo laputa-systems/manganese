@@ -1,0 +1,9 @@
+[package]
+name = "font-subset"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+read-fonts = "=0.47.0"
+skera = { version = "=0.10.0", default-features = false }

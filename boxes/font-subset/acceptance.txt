@@ -1,0 +1,18 @@
+version 2
+box font-subset
+revision 6999b6bbd3ddc171de870855834606e17cf0237b
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:2861d27cea4aa2d832ac4bc6b9b292a39ac89526d86e6bb821ceff6e25306c68
+corpus sha256:02e8e5961eb119239f1364b877cd430edd82c08b15ecbf49d08e160e8ff10c54 seen 124 holdout 105
+oracle .work/tmp/font-subset/oracle sha256:fd4c3396be867b5da0f9aa9595fc766d3b9d5a9cab77e18d05330c985eb8e363
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/font-subset sha256:614f883787973014fe3157c236d6b6f29581dbba9c150389038915d7b92811f9
+dependencies cargo-lock sha256:192570a689d60f055b8b8335a2d4f610a503f9659de4b889914099932474bdf4 tree sha256:3550d2950fad569890ad24daf60b2b37139970c5783112f2f3a350512f965d94
+run seen exit 0 items 124 124
+run holdout exit 0 items 105 105
+run fuzz exit 0 seed 1797107052451089638 requested 20000 completed 20000
+run anchor make font-subset-anchor exit 0
+level source-harness met
+level frozen-browser met: make font-subset-anchor
+level integration pending: make closure has not run

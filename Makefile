@@ -624,3 +624,14 @@ glyph-masks-record:
 
 glyph-masks-anchor:
 	python3 -B oracle/harness/glyph-masks/anchor.py
+
+.PHONY: font-subset-harness font-subset-record font-subset-anchor
+font-subset-harness:
+	mkdir -p .work/tmp/font-subset
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount "type=bind,src=$(CURDIR),dst=/lane" "$$tag" python3 -B /lane/oracle/harness/font-subset/build.py
+
+font-subset-record:
+	python3 -B oracle/harness/font-subset/record_goldens.py
+
+font-subset-anchor:
+	python3 -B oracle/harness/font-subset/anchor.py
