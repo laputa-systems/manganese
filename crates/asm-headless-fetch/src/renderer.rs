@@ -3,7 +3,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use devtools_endpoint::endpoint::{EventPublisher, RendererCommand, monotonic_timestamp};
+use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererCommand, monotonic_timestamp};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
 enum RendererSandbox { Unconfined }
@@ -11,6 +11,26 @@ enum RendererSandbox { Unconfined }
 struct Renderer {
     stream: smol::Async<UnixStream>,
     process: services::ProcessGuard,
+    clients: Vec<InspectorAttachment>,
+    next_client: u32,
+}
+
+enum InspectorMessage {
+    Response(u32, serde_json_lenient::Value),
+    Notification,
+}
+
+struct InspectorAttachment {
+    id: u32,
+    client: RendererClient,
+    _closure: smol::Task<()>,
+}
+
+enum InspectorActivity {
+    Command(RendererCommand),
+    Closed,
+    Detached(u32),
+    Readable,
 }
 
 impl Renderer {
@@ -25,31 +45,113 @@ impl Renderer {
         match sandbox { RendererSandbox::Unconfined => () }
         let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
         let stream = smol::Async::new(channel.into_stream())?;
-        Ok(Self { stream, process })
+        Ok(Self { stream, process, clients: Vec::new(), next_client: 0 })
     }
 
-    async fn field(&mut self, data: &[u8]) -> io::Result<()> {
+    async fn field(mut stream: &smol::Async<UnixStream>, data: &[u8]) -> io::Result<()> {
         let length = u32::try_from(data.len()).map_err(io::Error::other)?;
-        self.stream.write_all(&length.to_le_bytes()).await?;
-        self.stream.write_all(data).await
+        stream.write_all(&length.to_le_bytes()).await?;
+        stream.write_all(data).await
     }
 
-    async fn dispatch(&mut self, command: &RendererCommand) -> io::Result<Vec<u8>> {
-        self.stream.write_all(&command.id.to_le_bytes()).await?;
-        self.field(command.method.as_bytes()).await?;
-        self.field(&command.message).await?;
+    async fn dispatch(&mut self, command: &RendererCommand, detached: &smol::channel::Sender<u32>) -> io::Result<Vec<u8>> {
+        let client = command.client();
+        let owner = match self.clients.iter().find(|attachment| client.same_session(&attachment.client)) {
+            Some(attachment) => attachment.id,
+            None => {
+                let id = self.next_client.checked_add(1).ok_or_else(|| io::Error::other("inspector session ID exhausted"))?;
+                self.next_client = id;
+                let connected = client.clone();
+                let detached = detached.clone();
+                let closure = smol::spawn(async move {
+                    connected.wait_closed().await;
+                    let _ = detached.send(id).await;
+                });
+                self.clients.push(InspectorAttachment { id, client, _closure: closure });
+                id
+            }
+        };
+        let send = async {
+            let mut stream = &self.stream;
+            stream.write_all(&[0]).await?;
+            stream.write_all(&owner.to_le_bytes()).await?;
+            stream.write_all(&command.id.to_le_bytes()).await?;
+            Self::field(stream, command.method.as_bytes()).await?;
+            Self::field(stream, &command.message).await
+        };
+        let receive = async {
+            loop {
+                if let InspectorMessage::Response(client, value) = self.read_inspector().await? {
+                    if client != owner || value["id"].as_i64() != Some(i64::from(command.id)) {
+                        return Err(io::Error::other("unsolicited inspector response"));
+                    }
+                    return serde_json_lenient::to_vec(&value).map_err(io::Error::other);
+                }
+            }
+        };
+        smol::future::try_zip(send, receive).await.map(|((), reply)| reply)
+    }
+
+    async fn read_inspector(&self) -> io::Result<InspectorMessage> {
+        let mut stream = &self.stream;
+        let mut kind = [0];
+        let mut owner = [0; 4];
         let mut length = [0; 4];
-        self.stream.read_exact(&mut length).await?;
+        stream.read_exact(&mut kind).await?;
+        stream.read_exact(&mut owner).await?;
+        stream.read_exact(&mut length).await?;
+        let owner = u32::from_le_bytes(owner);
         let length = u32::from_le_bytes(length) as usize;
-        if !(1..=32 << 20).contains(&length) { return Err(io::Error::other("invalid inspector reply size")); }
-        let mut reply = vec![0; length];
-        self.stream.read_exact(&mut reply).await?;
-        let value: serde_json_lenient::Value = serde_json_lenient::from_slice(&reply).map_err(io::Error::other)?;
-        if value["id"].as_i64() != Some(i64::from(command.id)) || value.get("method").is_some() ||
-            value.get("sessionId").is_some() || (value.get("result").is_some() == value.get("error").is_some()) {
-            return Err(io::Error::other("invalid inspector response"));
+        if !(1..=32 << 20).contains(&length) { return Err(io::Error::other("invalid inspector message size")); }
+        let mut message = vec![0; length];
+        stream.read_exact(&mut message).await?;
+        let value: serde_json_lenient::Value = serde_json_lenient::from_slice(&message).map_err(io::Error::other)?;
+        if value.get("sessionId").is_some() { return Err(io::Error::other("unexpected inspector session ID")); }
+        match kind[0] {
+            0 if value.get("method").is_none() && (value.get("result").is_some() != value.get("error").is_some()) =>
+                Ok(InspectorMessage::Response(owner, value)),
+            1 if value["method"].as_str().is_some() && value.get("params").is_none_or(serde_json_lenient::Value::is_object) &&
+                value.get("id").is_none() && value.get("result").is_none() && value.get("error").is_none() => {
+                if let Some(attachment) = self.clients.iter().find(|attachment| attachment.id == owner) {
+                    attachment.client.notify(&serde_json_lenient::to_vec(&value).map_err(io::Error::other)?);
+                }
+                Ok(InspectorMessage::Notification)
+            }
+            _ => Err(io::Error::other("invalid inspector message")),
         }
-        serde_json_lenient::to_vec(&value).map_err(io::Error::other)
+    }
+
+    async fn serve(&mut self, requests: smol::channel::Receiver<RendererCommand>) -> io::Result<()> {
+        let (detached, closures) = smol::channel::bounded(16);
+        loop {
+            let activity = smol::future::or(
+                smol::future::or(
+                    async { closures.recv().await.map(InspectorActivity::Detached).map_err(io::Error::other) },
+                    async { Ok(requests.recv().await.map_or(InspectorActivity::Closed, InspectorActivity::Command)) },
+                ),
+                async { self.stream.readable().await.map(|()| InspectorActivity::Readable) },
+            ).await?;
+            match activity {
+                InspectorActivity::Command(command) => {
+                    let reply = smol::future::or(self.dispatch(&command, &detached), timeout()).await?;
+                    command.respond(&reply);
+                }
+                InspectorActivity::Closed => return Ok(()),
+                InspectorActivity::Detached(id) => {
+                    self.clients.retain(|attachment| attachment.id != id);
+                    let send = async {
+                        self.stream.write_all(&[1]).await?;
+                        self.stream.write_all(&id.to_le_bytes()).await
+                    };
+                    smol::future::or(send, timeout()).await?;
+                }
+                InspectorActivity::Readable => {
+                    if let InspectorMessage::Response(_, _) = smol::future::or(self.read_inspector(), timeout()).await? {
+                        return Err(io::Error::other("unsolicited inspector response"));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -72,9 +174,9 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
         .map(|(_, value)| crate::cdp::media_type(value)).unwrap_or_default();
     let times = smol::future::or(async {
         renderer.stream.write_all(&response.status.to_le_bytes()).await?;
-        renderer.field(url.as_bytes()).await?;
-        renderer.field(mime.as_bytes()).await?;
-        renderer.field(&response.body).await?;
+        Renderer::field(&renderer.stream, url.as_bytes()).await?;
+        Renderer::field(&renderer.stream, mime.as_bytes()).await?;
+        Renderer::field(&renderer.stream, &response.body).await?;
         let mut times = [0.0; 2];
         for (expected, time) in [1, 2].into_iter().zip(&mut times) {
             let mut kind = [0];
@@ -91,7 +193,7 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
                 renderer.stream.read_exact(&mut bytes).await?;
                 let url = String::from_utf8(bytes).map_err(io::Error::other)?;
                 let body = network.renderer_resource(frame, loader, url, mime).await;
-                renderer.field(body.as_deref().unwrap_or_default()).await?;
+                Renderer::field(&renderer.stream, body.as_deref().unwrap_or_default()).await?;
             }
             if kind != [expected] { return Err(io::Error::other("invalid renderer lifecycle")); }
             *time = monotonic_timestamp();
@@ -101,14 +203,8 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
     let (commands, requests) = smol::channel::bounded(16);
     if !publisher.rendered(frame, loader, commands, times) { return Ok(None); }
     Ok(Some(executor.spawn(async move {
-        while let Ok(command) = requests.recv().await {
-            match smol::future::or(renderer.dispatch(&command), timeout()).await {
-                Ok(reply) => command.respond(&reply),
-                Err(error) => {
-                    eprintln!("renderer dispatch failed: {error}");
-                    break;
-                }
-            }
+        if let Err(error) = renderer.serve(requests).await {
+            eprintln!("renderer dispatch failed: {error}");
         }
     })))
 }

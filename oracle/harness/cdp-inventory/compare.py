@@ -36,9 +36,11 @@ def reply(client: Cdp, command: dict[str, object]) -> str:
 def error_samples(reference: Cdp, candidate: Cdp) -> None:
     cases = (
         ('DOM.getOuterHTML', {}),
+        ('DOM.unknown', {}),
         ('Page.printToPDF', {}),
         ('Page.reload', {}),
         ('DOMStorage.getDOMStorageItems', {'storageId': False}),
+        ('DOMStorage.unknown', {'storageId': False}),
         ('Unknown.probe', {}),
         ('Unknown.probe', 5),
         ('Target.activateTarget', {}),
@@ -70,6 +72,26 @@ def inspector_samples(client: Cdp, origin: str) -> list[str]:
             continue
         if method == 'Debugger.enable' and not result.get('debuggerId'):
             failures.append('Debugger.enable returned no debuggerId')
+    client.send('Runtime.enable', session=page, timeout=10)
+    target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
+    observer = client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+    for label, expression in (
+        ('during dispatch', "console.log('during dispatch')"),
+        ('while idle', "setTimeout(() => console.log('while idle'), 100)"),
+    ):
+        client.evaluate(observer, expression)
+        notification = client.wait_event('Runtime.consoleAPICalled', page, timeout=10)
+        arguments = [arg.get('value') for arg in notification.get('args', [])]
+        if notification.get('type') != 'log' or arguments != [label]:
+            failures.append(f'Unexpected console notification: {notification}')
+    if any(event.get('sessionId') == observer and event.get('method') == 'Runtime.consoleAPICalled'
+           for event in client.events):
+        failures.append('The session that did not enable Runtime received a console notification')
+    client.send('Target.detachFromTarget', {'sessionId': observer})
+    client.evaluate(page, "console.log('after detach')")
+    notification = client.wait_event('Runtime.consoleAPICalled', page, timeout=10)
+    if [arg.get('value') for arg in notification.get('args', [])] != ['after detach']:
+        failures.append(f'Unexpected console notification after detaching the second session: {notification}')
     return failures
 
 
@@ -106,7 +128,7 @@ def compare(hydrogen: Path, launcher: Path, scratch: Path, relay: int, probe: st
                         actual = inspector_samples(candidate, 'http://renderer.test')
                         if actual:
                             raise ValueError(f'Manganese inspector commands failed: {actual}')
-                        print('Out-of-trace Runtime, Debugger, Profiler and HeapProfiler commands succeeded on both browsers')
+                        print('All four retained V8 domains and scoped console notifications during dispatch and while idle matched Hydrogen')
                 finally:
                     candidate.close()
             finally:

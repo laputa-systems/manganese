@@ -52,6 +52,9 @@
 #include "url/gurl.h"
 #include "ui/gfx/geometry/rect.h"
 #ifdef MANGANESE_RENDERER
+#include <map>
+#include "base/auto_reset.h"
+#include "base/files/file_descriptor_watcher_posix.h"
 #include "inspector.h"
 #include "third_party/blink/public/resources/grit/blink_resources.h"
 #include "third_party/blink/public/platform/web_font_render_style.h"
@@ -161,7 +164,8 @@ struct LiveFrame {
   FrameClient& client;
   bool enable_script;
 #ifdef MANGANESE_RENDERER
-  std::unique_ptr<Inspector> inspector = nullptr;
+  InspectorOutput inspector_output{};
+  std::map<uint32_t, std::unique_ptr<Inspector>> inspectors{};
 #endif
 };
 
@@ -205,11 +209,29 @@ extern "C" bool manganese_blink_paint(void* handle, void* state, Emit emit) {
   return RecordWriter(state, emit).Write(frame->View()->GetPaintRecord());
 }
 
-extern "C" int manganese_blink_dispatch(void* handle, int id, const char* method,
-    const uint8_t* data, size_t length, char* output, size_t capacity) {
+extern "C" int manganese_blink_dispatch(void* handle, uint32_t client, int id, const char* method,
+    const uint8_t* data, size_t length, char* output, size_t capacity, void* state,
+    InspectorNotify notify) {
   auto& live = *static_cast<LiveFrame*>(handle);
-  if (!live.inspector) live.inspector = std::make_unique<Inspector>(live.frame, live.agent->Isolate());
-  return live.inspector->Send(id, method, data, length, output, capacity);
+  base::AutoReset scoped(&live.inspector_output, InspectorOutput{state, notify});
+  auto& inspector = live.inspectors[client];
+  if (!inspector)
+    inspector = std::make_unique<Inspector>(live.frame, live.agent->Isolate(), client, live.inspector_output);
+  return inspector->Send(id, method, data, length, output, capacity);
+}
+
+extern "C" bool manganese_blink_wait(void* handle, int fd, void* state, InspectorNotify notify) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  base::AutoReset scoped(&live.inspector_output, InspectorOutput{state, notify});
+  base::RunLoop loop;
+  auto watch = base::FileDescriptorWatcher::WatchReadable(fd, loop.QuitClosure());
+  loop.Run();
+  return !live.inspector_output.failed;
+}
+
+extern "C" void manganese_blink_detach(void* handle, uint32_t client) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  live.inspectors.erase(client);
 }
 #endif
 
@@ -344,9 +366,12 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   view->DidAttachLocalMainFrame();
   widget->Resize(gfx::Size(640, 480));
   LiveFrame live{frame, client.control(), widget, widget_client, agent.get(), client, enable_script};
+#ifdef MANGANESE_RENDERER
+  base::FileDescriptorWatcher inspector_watcher(io_thread.task_runner());
+#endif
   const int status = drive(host, &live);
 #ifdef MANGANESE_RENDERER
-  live.inspector.reset();
+  live.inspectors.clear();
   base::RunLoop().RunUntilIdle();
 #endif
   std::fprintf(stderr, "blink phase: close view\n");
