@@ -1,0 +1,34 @@
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+import random
+
+SCRATCH = Path('.work/tmp/webgl')
+CANDIDATE = Path('.work/tmp/target/x86_64-unknown-linux-musl/debug/webgl')
+QUAD = bytes([0, 0,0, 16,0, 0,16, 0, 16,16, 0,16, 16,0])
+
+
+def generate(rng: random.Random, sizes: Sequence[int] = range(1, 9), count: int | None = None) -> bytes:
+    w, h = rng.choices(sizes, k=2)
+    x, y, rw, rh = 0, 0, 16, 16
+    if rng.randrange(2):
+        x, y = rng.randrange(16), rng.randrange(16)
+        rw, rh = rng.randint(1, 16-x), rng.randint(1, 16-y)
+    data = bytes([w,h,x,y,rw,rh]) + rng.randbytes(4 + 4*w*h)
+    for _ in range(rng.randint(1, 8) if count is None else count):
+        data += bytes([rng.randrange(4), *rng.choices(range(17), k=6)])
+    return data
+
+
+def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
+    lane = 'holdout' if holdout else 'seen'
+    rng = random.Random(31098 if holdout else 5181)
+    sizes = (3, 5, 6, 7) if holdout else (1, 2, 4, 8)
+    base = bytes([sizes[1],sizes[2],0,0,16,16]) + rng.randbytes(4 + 4*sizes[1]*sizes[2])
+    for name, draws in [('clear', b''), ('quad', QUAD), ('reverse', QUAD[7:]+QUAD[:7]),
+                        ('degenerate', bytes([1, 0,0, 8,8, 16,16])),
+                        ('shared', QUAD[:7]+bytes([3])+QUAD[8:])]:
+        yield lane, name, base + draws
+    yield lane, 'short-upload', base[:-1]
+    yield lane, 'bad-vertex', base + bytes([0, 17,0, 0,1, 1,0])
+    for i in range(64):
+        yield lane, f'triangles-{i}', generate(rng, sizes, i%8+1)

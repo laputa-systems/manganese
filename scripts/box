@@ -19,14 +19,20 @@ if [ "$box" = selftest ]; then
 else
     cargo build --locked --offline --target x86_64-unknown-linux-musl --manifest-path "crates/$box/Cargo.toml"
 fi
+run_goldens() {
+    if [ "$box" = webgl ]; then
+        exec python3 -B oracle/harness/webgl/browser.py "$runner" "$@"
+    fi
+    exec "$runner" "$@"
+}
 case $mode in
-    seen|holdout) exec "$runner" run "$box" "$mode" ;;
+    seen|holdout) run_goldens run "$box" "$mode" ;;
     fuzz)
         if [ "${INJECT:-0}" = 1 ]; then
             [ "$box" = selftest ] || { echo "INJECT is only supported for selftest" >&2; exit 2; }
             exec "$runner" fuzz "$box" --candidate "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/fuzz-wrong"
         fi
-        exec "$runner" fuzz "$box" ;;
-    ratchet) exec "$runner" run "$box" seen --ratchet ;;
+        run_goldens fuzz "$box" ;;
+    ratchet) run_goldens run "$box" seen --ratchet ;;
     *) echo "unknown box mode: $mode" >&2; exit 2 ;;
 esac

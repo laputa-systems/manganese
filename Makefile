@@ -762,3 +762,14 @@ jxl-record:
 
 jxl-anchor:
 	python3 -B oracle/harness/jxl/anchor.py
+
+.PHONY: webgl-harness webgl-record webgl-anchor
+webgl-harness:
+	mkdir -p .work/tmp/webgl
+	kache rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=cc -C link-arg=-fuse-ld=mold oracle/harness/webgl/oracle.rs -o .work/tmp/webgl/oracle
+
+webgl-record:
+	python3 -B oracle/harness/webgl/browser.py python3 -B oracle/harness/webgl/record.py
+
+webgl-anchor:
+	python3 -B oracle/harness/webgl/browser.py python3 -B oracle/harness/webgl/anchor.py
