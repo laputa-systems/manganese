@@ -30,6 +30,7 @@ enum Operation {
     Generate,
     PrivateFormats,
     PublicFormats,
+    PublicComponents,
     CrossSign,
     CrossEncrypt,
     CrossWrap,
@@ -51,6 +52,13 @@ struct Case {
     salt: u32,
     flag: bool,
     artifact: Option<Vec<u8>>,
+    components: Option<PublicComponents>,
+}
+
+#[derive(Deserialize)]
+struct PublicComponents {
+    n: String,
+    e: String,
 }
 
 fn usage_names(usages: &[KeyUsage]) -> Vec<&'static str> {
@@ -98,12 +106,7 @@ fn observe(case: Case, pkcs8: &[u8], spki: &[u8]) -> Result<Value, Error> {
         Operation::Generate => {
             let usages = [private_usages, public_usages].concat();
             let keys = RsaKeyPair::generate(algorithm, case.bits, &case.exponent, NonExtractable, &usages)?;
-            let exponent = match keys.public_key.export_jwk()?.e.as_deref() {
-                Some("Aw") => [3].as_slice(),
-                Some("AQAB") => [1, 0, 1].as_slice(),
-                _ => unreachable!("fixture generates with exponents 3 or 65537"),
-            };
-            Ok(json!([keys.public_key.modulus_bits(), exponent, usage_names(keys.public_key.usages()),
+            Ok(json!([keys.public_key.modulus_bits(), keys.public_key.public_exponent(), usage_names(keys.public_key.usages()),
                 usage_names(keys.private_key.usages()), keys.public_key.export_spki().is_ok(), keys.private_key.export_pkcs8().is_ok()]))
         }
         Operation::PrivateFormats => {
@@ -119,6 +122,13 @@ fn observe(case: Case, pkcs8: &[u8], spki: &[u8]) -> Result<Value, Error> {
             let jwk = RsaPublicKey::import_spki(algorithm, &der, Extractable, public_usages)?.export_jwk()?;
             let imported = RsaPublicKey::import_jwk(algorithm, &jwk, Extractable, public_usages)?;
             Ok(json!([jwk_value(&jwk), imported.export_spki()?]))
+        }
+        Operation::PublicComponents => {
+            let components = case.components.expect("fixture provides RSA public components");
+            let jwk = RsaJsonWebKey { kty: Some("RSA".into()), n: Some(components.n), e: Some(components.e),
+                ..RsaJsonWebKey::default() };
+            let key = RsaPublicKey::import_jwk(algorithm, &jwk, NonExtractable, public_usages)?;
+            Ok(json!([key.modulus_bits(), key.public_exponent()]))
         }
         Operation::CrossSign => {
             let Some(signature) = case.artifact else { return Ok(json!(private()?.sign(signing, &case.input)?)); };

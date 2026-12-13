@@ -5063,6 +5063,7 @@ dependencies = [
  "pkcs8 0.10.2",
  "polyval",
  "rsa 0.10.0",
+ "sec1",
  "serde",
  "serde_json",
  "sha1",

@@ -7,7 +7,7 @@ async (cases, anchor) => {
     const anchorPrivate = fromHex(anchor.pkcs8);
     const anchorPublic = fromHex(anchor.spki);
 
-    const observe = async ({name, operation, hash, exponent, input, label, salt, flag, bits, artifact}) => {
+    const observe = async ({name, operation, hash, exponent, input, label, salt, flag, bits, artifact, components}) => {
         const oaep = name === 'RSA-OAEP';
         const algorithm = {name, hash};
         const params = {name, label: bytes(label), saltLength: salt};
@@ -37,6 +37,10 @@ async (cases, anchor) => {
                 const jwk = await subtle.exportKey('jwk', key);
                 const imported = await subtle.importKey('jwk', jwk, algorithm, true, publicUsages);
                 return [jwk, array(await subtle.exportKey('spki', imported))];
+            }
+            case 'public_components': {
+                const key = await subtle.importKey('jwk', {kty: 'RSA', ...components}, algorithm, false, publicUsages);
+                return [key.algorithm.modulusLength, Array.from(key.algorithm.publicExponent)];
             }
             case 'cross_sign': {
                 const pub = await publicKey();

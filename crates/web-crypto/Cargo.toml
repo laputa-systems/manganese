@@ -16,6 +16,7 @@ p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
 p384 = { version = "=0.13.1", default-features = false, features = ["ecdsa"] }
 pkcs8 = { version = "=0.10.2", features = ["alloc"] }
 rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "hazmat", "pkcs1v15", "sha1"] }
+sec1 = { version = "=0.7.3", default-features = false, features = ["der"] }
 subtle = "=2.6.1"
 
 [dev-dependencies]

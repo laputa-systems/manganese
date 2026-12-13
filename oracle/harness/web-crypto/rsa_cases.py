@@ -1,5 +1,6 @@
 """Shared RSA inputs for import/export, signatures, encryption and wrapping."""
 
+import base64
 import os
 import random
 
@@ -13,6 +14,17 @@ def case(name: str, hash_name: str, operation: str, message: bytes = b'', label:
          salt: int = 20, flag: bool = False, bits: int = 1024, exponent: bytes = b'\x01\x00\x01') -> dict[str, object]:
     return {'name': name, 'hash': hash_name, 'operation': operation, 'input': list(message),
             'label': list(label), 'salt': salt, 'flag': flag, 'bits': bits, 'exponent': list(exponent)}
+
+
+def public_components(bits: int, exponent: int) -> dict[str, object]:
+    modulus = ((1 << (bits - 1)) | 1) if bits else 0
+
+    def encode(value: int) -> str:
+        encoded = value.to_bytes(max(1, (value.bit_length() + 7) // 8), 'big')
+        return base64.urlsafe_b64encode(encoded).decode('ascii').rstrip('=')
+
+    return {**case(PSS, 'SHA-256', 'public_components'),
+            'components': {'n': encode(modulus), 'e': encode(exponent)}}
 
 
 def cases_for(lane: str, count: int) -> list[dict[str, object]]:
@@ -40,6 +52,8 @@ def cases_for(lane: str, count: int) -> list[dict[str, object]]:
             case(OAEP, 'SHA-256', 'decrypt', bytes(255)),
             case(OAEP, 'SHA-256', 'decrypt', bytes(256)),
         ])
+        cases.extend(public_components(bits, 65537) for bits in [0, 511, 512, 8192, 8193, 16_384, 16_385, 32_768])
+        cases.extend(public_components(1024, exponent) for exponent in [2, 17, 2**33 - 1, 2**33 + 1])
         return cases
 
     seed = 60442 if lane == 'holdout' else int(os.environ.get('SEED') or '7295') ^ 0x8017

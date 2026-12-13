@@ -2715,8 +2715,8 @@ public coordinates and low-order X25519 peers. Native musl tests use the RFC
 8032 and RFC 7748 known answers.
 
 The P-256 and P-384 ECDSA/ECDH lanes compare raw compressed and uncompressed
-points, SPKI, PKCS#8 and JWK, including strict DER boundaries and invalid point
-and private/public combinations. Hydrogen verifies signatures made by Rust and
+points, SPKI, PKCS#8 and JWK, including strict DER boundaries, compressed points
+inside PKCS#8 and invalid private/public combinations. Hydrogen verifies signatures made by Rust and
 Rust verifies signatures made by Hydrogen for SHA-1 and SHA-2. ECDH compares
 derived bits and AES keys byte for byte. The native tests anchor verification
 with RFC 6979 and check the P-384 generator's shared x-coordinate.
@@ -2726,8 +2726,9 @@ including PKCS#8, SPKI and two-prime JWK round trips. Both implementations
 consume the other's signatures, ciphertexts and wrapped keys. The corpus
 checks label mismatches, PSS salt boundaries, malformed DER, altered CRT
 coefficients and invalid key-generation parameters. Raw RSA keys have no
-Web Crypto format. The backend caps RSA moduli at the provider's 8192-bit
-limit. Native musl tests replay the test-only RSA anchors from Hydrogen.
+Web Crypto format. Hydrogen caps generation at 8192 bits and accepts imported
+RSA public moduli up to 16,384 bits. Native musl tests replay the test-only
+RSA anchors from Hydrogen.
 `make box BOX=web-crypto LANE=record-rsa-anchors` emits a fresh test key and
 its observations using the same secure loopback origin.
 

@@ -11,7 +11,8 @@ use zeroize::Zeroizing;
 use crate::{Error, Extractability, HashAlgorithm, KeyUsage, digest, jwk, ordered_usages};
 
 const MIN_MODULUS_BITS: usize = 512;
-const MAX_MODULUS_BITS: usize = PublicKey::MAX_SIZE;
+const MAX_GENERATED_MODULUS_BITS: usize = 8192;
+const MAX_IMPORTED_MODULUS_BITS: usize = 16_384;
 
 struct GraviolaRng;
 
@@ -171,7 +172,7 @@ impl RsaKeyPair {
             [1, 0, 1] => 65537,
             _ => return Err(Error::Operation),
         };
-        if !(MIN_MODULUS_BITS..=MAX_MODULUS_BITS).contains(&modulus_bits) || !modulus_bits.is_multiple_of(8) {
+        if !(MIN_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS).contains(&modulus_bits) || !modulus_bits.is_multiple_of(8) {
             return Err(Error::Operation);
         }
         let key = if modulus_bits < PublicKey::MIN_SIZE {
@@ -208,14 +209,14 @@ impl RsaPrivateKey {
     pub fn import_jwk(algorithm: RsaAlgorithm, input: &RsaJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = ordered_usages(usages, algorithm.private_usages())?;
         input.validate(algorithm, extractable, &usages)?;
-        let n = jwk_integer(input.n.as_deref())?;
-        let e = jwk_integer(input.e.as_deref())?;
-        let d = jwk_integer(input.d.as_deref())?;
-        let p = jwk_integer(input.p.as_deref())?;
-        let q = jwk_integer(input.q.as_deref())?;
-        let dp = jwk_integer(input.dp.as_deref())?;
-        let dq = jwk_integer(input.dq.as_deref())?;
-        let qi = jwk_integer(input.qi.as_deref())?;
+        let n = jwk_integer(input.n.as_deref(), Error::Data)?;
+        let e = jwk_integer(input.e.as_deref(), Error::Data)?;
+        let d = jwk_integer(input.d.as_deref(), Error::Data)?;
+        let p = jwk_integer(input.p.as_deref(), Error::Data)?;
+        let q = jwk_integer(input.q.as_deref(), Error::Data)?;
+        let dp = jwk_integer(input.dp.as_deref(), Error::Data)?;
+        let dq = jwk_integer(input.dq.as_deref(), Error::Data)?;
+        let qi = jwk_integer(input.qi.as_deref(), Error::Data)?;
         let as_uint = |value| pkcs1::UintRef::new(value).map_err(|_| Error::Data);
         let components = pkcs1::RsaPrivateKeyRef {
             modulus: as_uint(&n)?, public_exponent: as_uint(&e)?, private_exponent: as_uint(&d)?,
@@ -288,6 +289,7 @@ impl RsaPublicKey {
     pub fn algorithm(&self) -> RsaAlgorithm { self.algorithm }
     pub fn usages(&self) -> &[KeyUsage] { &self.usages }
     pub fn modulus_bits(&self) -> usize { self.key.n().bit_width_vartime() as usize }
+    pub fn public_exponent(&self) -> Vec<u8> { self.key.e().to_be_bytes_trimmed_vartime().into_vec() }
 
     pub fn import_spki(algorithm: RsaAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = ordered_usages(usages, algorithm.public_usages())?;
@@ -309,9 +311,9 @@ impl RsaPublicKey {
         let usages = ordered_usages(usages, algorithm.public_usages())?;
         input.validate(algorithm, extractable, &usages)?;
         if input.d.is_some() { return Err(Error::Data); }
-        let n = jwk_integer(input.n.as_deref())?;
-        let e = jwk_integer(input.e.as_deref())?;
-        let key = public_components(&n, &e)?;
+        let n = jwk_integer(input.n.as_deref(), Error::Operation)?;
+        let e = jwk_integer(input.e.as_deref(), Error::Operation)?;
+        let key = public_components(&n, &e).map_err(|_| Error::Operation)?;
         Ok(Self { key, algorithm, extractable, usages })
     }
 
@@ -379,22 +381,22 @@ fn v15(hash: HashAlgorithm) -> Pkcs1v15Sign {
     }
 }
 
-fn jwk_integer(input: Option<&str>) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn jwk_integer(input: Option<&str>, oversized: Error) -> Result<Zeroizing<Vec<u8>>, Error> {
     let input = input.ok_or(Error::Data)?;
-    if input.len() > (MAX_MODULUS_BITS / 8).div_ceil(3) * 4 { return Err(Error::Data); }
+    if input.len() > (MAX_IMPORTED_MODULUS_BITS / 8).div_ceil(3) * 4 { return Err(oversized); }
     let bytes = jwk::decode(input)?;
-    if bytes.is_empty() || bytes[0] == 0 { return Err(Error::Data); }
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == 0) { return Err(Error::Data); }
     Ok(bytes)
 }
 
 fn uint(bytes: &[u8]) -> Result<BoxedUint, Error> {
-    if bytes.is_empty() || bytes.len() > MAX_MODULUS_BITS / 8 { return Err(Error::Data); }
+    if bytes.is_empty() || bytes.len() > MAX_IMPORTED_MODULUS_BITS / 8 { return Err(Error::Data); }
     let bits = u32::try_from(bytes.len() * 8).map_err(|_| Error::Data)?;
     BoxedUint::from_be_slice(bytes, bits).map_err(|_| Error::Data)
 }
 
 fn public_components(n: &[u8], e: &[u8]) -> Result<PublicKey, Error> {
-    PublicKey::new_with_size_limits(uint(n)?, uint(e)?, MIN_MODULUS_BITS..=MAX_MODULUS_BITS).map_err(|_| Error::Data)
+    PublicKey::new_with_size_limits(uint(n)?, uint(e)?, MIN_MODULUS_BITS..=MAX_IMPORTED_MODULUS_BITS).map_err(|_| Error::Data)
 }
 
 fn checked_private_components(parts: pkcs1::RsaPrivateKeyRef<'_>) -> Result<PrivateKey, Error> {

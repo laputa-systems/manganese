@@ -30,9 +30,12 @@ impl NamedCurve {
         match self { Self::P256 => "P-256", Self::P384 => "P-384" }
     }
 
+    fn oid(self) -> &'static ObjectIdentifier {
+        match self { Self::P256 => &P256_OID, Self::P384 => &P384_OID }
+    }
+
     fn identifier(self) -> AlgorithmIdentifierRef<'static> {
-        let curve = match self { Self::P256 => &P256_OID, Self::P384 => &P384_OID };
-        let parameters = AnyRef::new(Tag::ObjectIdentifier, curve.as_bytes()).expect("valid named curve OID");
+        let parameters = AnyRef::new(Tag::ObjectIdentifier, self.oid().as_bytes()).expect("valid named curve OID");
         AlgorithmIdentifierRef { oid: EC_PUBLIC_KEY_OID, parameters: Some(parameters) }
     }
 
@@ -203,12 +206,21 @@ impl EcPrivateKey {
     pub fn import_pkcs8(algorithm: EcAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = ordered_usages(usages, algorithm.private_usages())?;
         let info = PrivateKeyInfo::from_der(der).map_err(|_| Error::Data)?;
-        if info.algorithm != algorithm.curve().identifier() || info.version() != Version::V1 { return Err(Error::Data); }
-        AnyRef::from_der(info.private_key).map_err(|_| Error::Data)?;
-        let material = match algorithm.curve() {
-            NamedCurve::P256 => SigningKey::from_pkcs8_der(der).map(PrivateMaterial::P256),
-            NamedCurve::P384 => SigningKey::from_pkcs8_der(der).map(PrivateMaterial::P384),
-        }.map_err(|_| Error::Data)?;
+        let curve = algorithm.curve();
+        if info.algorithm != curve.identifier() || info.version() != Version::V1 { return Err(Error::Data); }
+        let key = sec1::EcPrivateKey::from_der(info.private_key).map_err(|_| Error::Data)?;
+        if key.parameters.is_some_and(|params| params.named_curve() != Some(*curve.oid())) {
+            return Err(Error::Data);
+        }
+        let first = key.private_key.iter().position(|&byte| byte != 0).ok_or(Error::Data)?;
+        let scalar = &key.private_key[first..];
+        let size = curve.coordinate_size();
+        let mut padded = Zeroizing::new([0; 48]);
+        let offset = size.checked_sub(scalar.len()).ok_or(Error::Data)?;
+        padded[offset..size].copy_from_slice(scalar);
+        let material = PrivateMaterial::from_scalar(curve, &padded[..size])?;
+        if let Some(public_key) = key.public_key
+            && curve.canonical_point(public_key)? != material.point() { return Err(Error::Data); }
         if usages.is_empty() { return Err(Error::Syntax); }
         Ok(Self { algorithm, material, extractable, usages })
     }
@@ -227,6 +239,7 @@ impl EcPrivateKey {
         let usages = ordered_usages(usages, algorithm.private_usages())?;
         let expected = input.point(algorithm, extractable, &usages)?;
         let scalar = jwk::decode(input.d.as_deref().ok_or(Error::Data)?)?;
+        if scalar.len() != algorithm.curve().coordinate_size() { return Err(Error::Data); }
         let material = PrivateMaterial::from_scalar(algorithm.curve(), &scalar)?;
         if material.point() != expected { return Err(Error::Data); }
         if usages.is_empty() { return Err(Error::Syntax); }

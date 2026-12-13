@@ -22,10 +22,13 @@ def der(tag: int, content: bytes) -> bytes:
     return bytes([tag]) + encoded + content
 
 
-def pkcs8(curve: str, scalar: bytes) -> bytes:
+def pkcs8(curve: str, scalar: bytes, public: bytes | None = None) -> bytes:
     ec_oid = bytes.fromhex('06072a8648ce3d0201')
     curve_oid = bytes.fromhex('06082a8648ce3d030107' if curve == 'P-256' else '06052b81040022')
-    private = der(0x30, bytes.fromhex('020101') + der(4, scalar))
+    private = bytes.fromhex('020101') + der(4, scalar)
+    if public is not None:
+        private += der(0xa1, der(3, b'\x00' + public))
+    private = der(0x30, private)
     return der(0x30, bytes.fromhex('020100') + der(0x30, ec_oid + curve_oid) + der(4, private))
 
 
@@ -54,6 +57,12 @@ def cases_for(lane: str, count: int) -> list[dict[str, object]]:
                     case(curve, algorithm, 'public_formats', private, hybrid),
                     case(curve, algorithm, 'public_formats', private, public, flag=True),
                     case(curve, algorithm, 'public_formats', private, public[:-1]),
+                ])
+                cases.extend(case(curve, algorithm, 'private_formats', encoded, public) for encoded in [
+                    pkcs8(curve, b'\x01', compressed),
+                    pkcs8(curve, b'\x00' + (1).to_bytes(size, 'big'), compressed),
+                    pkcs8(curve, (2).to_bytes(size, 'big'), compressed),
+                    pkcs8(curve, bytes(size)),
                 ])
             cases.extend(case(curve, 'ECDSA', 'cross_sign', private, public, b'ecdsa message', hash_name=hash_name) for hash_name in HASHES)
             cases.extend(case(curve, 'ECDH', 'derive_bits', private, compressed, bits=bits)
