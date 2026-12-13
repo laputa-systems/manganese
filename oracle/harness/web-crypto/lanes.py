@@ -10,6 +10,7 @@ import tempfile
 from typing import TypedDict
 
 from compare import ROOT, frozen, origin
+from okp_cases import cases_for as okp_cases
 
 
 class AesCase(TypedDict):
@@ -60,7 +61,7 @@ def cases_for(lane: str) -> list[AesCase]:
             cases.append(aes_case(mode, 'jwk', key, uses=[usage], extractable=False))
         return cases
 
-    count, seed = (80, 4718) if lane == 'holdout' else (int(os.environ.get('CASES') or '1000'), int(os.environ.get('SEED') or '7295'))
+    count, seed = (80, 4718) if lane == 'holdout' else (fuzz_count(), int(os.environ.get('SEED') or '7295'))
     rng = random.Random(seed)
     cases = []
     for _ in range(count):
@@ -77,13 +78,41 @@ def cases_for(lane: str) -> list[AesCase]:
     return cases
 
 
+def fuzz_count() -> int:
+    count = int(os.environ.get('CASES') or '1000')
+    if not 1 <= count <= 20_000:
+        raise SystemExit('Web Crypto requires between 1 and 20,000 cases')
+    return count
+
+
+def compare_suite(lane: str, label: str, browser: Path, short: Path, fixture: str, example: str,
+                  cases: list[AesCase] | list[dict[str, object]]) -> None:
+    actual: list[object] = []
+    with origin() as url:
+        for start in range(0, len(cases), 1000):
+            with tempfile.TemporaryDirectory(prefix='wc-', dir=short) as profile:
+                batch = frozen(browser, Path(profile), url, fixture,
+                               arguments=json.dumps(cases[start:start + 1000]), tmpdir=short)
+            if not isinstance(batch, list):
+                raise TypeError('Hydrogen returned an invalid observation list')
+            actual.extend(batch)
+    candidate = subprocess.run(
+        ['cargo', 'run', '--quiet', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
+         '-p', 'web-crypto', '--example', example],
+        cwd=ROOT, input=json.dumps(cases), check=True, stdout=subprocess.PIPE, text=True, timeout=120,
+    )
+    expected = json.loads(candidate.stdout)
+    differences = [f'{index} {cases[index]}: Rust={rust}, Hydrogen={hydrogen}'
+                   for index, (rust, hydrogen) in enumerate(zip(expected, actual, strict=True)) if rust != hydrogen]
+    if differences:
+        raise AssertionError(f'{lane} {label}: {len(differences)} differences, first cases:\n' + '\n'.join(differences[:5]))
+    print(f'web-crypto {lane}: matched {len(cases)} {label} Hydrogen observations')
+
+
 def main() -> None:
     lane, = sys.argv[1:]
     if lane not in {'seen', 'holdout', 'fuzz'}:
         raise SystemExit(f'unsupported Web Crypto lane {lane}')
-    cases = cases_for(lane)
-    if not 1 <= len(cases) <= 20_000:
-        raise SystemExit('Web Crypto requires between 1 and 20,000 cases')
     browser = Path(os.environ['MANGANESE_FROZEN_CHROME']).resolve(strict=True)
     scratch = ROOT / '.work' / 'tmp'
     runtime = Path.home() / '.s'
@@ -91,28 +120,11 @@ def main() -> None:
     short = runtime / f'mn-wc-{os.getpid()}'
     short.symlink_to(scratch, target_is_directory=True)
     try:
-        actual: list[object] = []
-        with origin() as url:
-            for start in range(0, len(cases), 1000):
-                with tempfile.TemporaryDirectory(prefix='wc-', dir=short) as profile:
-                    batch = frozen(browser, Path(profile), url, 'aes-modes.js',
-                                   arguments=json.dumps(cases[start:start + 1000]), tmpdir=short)
-                if not isinstance(batch, list):
-                    raise TypeError('Hydrogen returned an invalid observation list')
-                actual.extend(batch)
+        compare_suite(lane, 'AES-CTR and AES-KW', browser, short, 'aes-modes.js', 'aes_modes_parity', cases_for(lane))
+        count = fuzz_count() if lane == 'fuzz' else 80
+        compare_suite(lane, 'Ed25519 and X25519', browser, short, 'okp.js', 'okp_parity', okp_cases(lane, count))
     finally:
         short.unlink()
-    candidate = subprocess.run(
-        ['cargo', 'run', '--quiet', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
-         '-p', 'web-crypto', '--example', 'aes_modes_parity'],
-        cwd=ROOT, input=json.dumps(cases), check=True, stdout=subprocess.PIPE, text=True, timeout=120,
-    )
-    expected = json.loads(candidate.stdout)
-    differences = [f'{index} {cases[index]}: Rust={rust}, Hydrogen={hydrogen}'
-                   for index, (rust, hydrogen) in enumerate(zip(expected, actual, strict=True)) if rust != hydrogen]
-    if differences:
-        raise AssertionError(f'{lane}: {len(differences)} differences, first cases:\n' + '\n'.join(differences[:5]))
-    print(f'web-crypto {lane}: matched {len(cases)} AES-CTR and AES-KW Hydrogen observations')
 
 
 if __name__ == '__main__':

@@ -12,10 +12,16 @@ use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
 mod aes_modes;
+mod derived_key;
 mod jwk;
+mod okp;
 #[doc(inline)]
 pub use aes_modes::{AesCtrKey, AesKwKey};
+#[doc(inline)]
+pub use derived_key::{DerivedKey, DerivedKeyAlgorithm};
 pub use jwk::JsonWebKey;
+#[doc(inline)]
+pub use okp::{OkpAlgorithm, OkpJsonWebKey, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Web Crypto failure categories. `Unsupported` denotes a valid operation outside this backend.

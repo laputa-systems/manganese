@@ -2707,6 +2707,12 @@ malformed lengths and invalid integrity checks. Hydrogen rejects 192-bit keys
 for both modes. Native musl tests anchor the primitives to NIST SP 800-38A and
 RFC 3394. Browser bindings and origin isolation wait on the engine archive.
 
+The same lanes compare Ed25519 signing and verification and X25519 agreement,
+including partial-bit output and AES key derivation. The fixtures exercise raw
+public, SPKI, PKCS#8 and JWK import/export with malformed DER, mismatched JWK
+public coordinates and low-order X25519 peers. Native musl tests use the RFC
+8032 and RFC 7748 known answers.
+
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare.py
