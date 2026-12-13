@@ -91,12 +91,23 @@ playback remains unqualified.
 
 The source harness and frozen browser agree on the four hybrid and CELT
 anchors. The Rust decoder differs from sample zero on both
-`seen-opus-hybrid-1` and `seen-opus-celt-1`. Its CELT transform uses a
-generic mixed-radix FFT in f64. Libopus uses single-precision KISS FFT
-butterflies and a fixed rotation and overlap-add order. The first internal
-divergence remains unresolved. The maximum absolute error rises from
-2.98e-7 to 0.47649 on the seen stereo CELT stream when the third packet is
-concealed. That case also needs the CELT loss and recovery path.
+`seen-opus-hybrid-1` and `seen-opus-celt-1`. The first frame's coded band
+energies agree in both cases. The normalized band shapes already differ at
+the input to band denormalization, and the first inverse MDCT input differs
+at coefficient 40 for hybrid and coefficient 3 for CELT. Substituting
+Chromium's exact inverse MDCT leaves the hybrid case different at sample two
+and the CELT case at sample zero. The Rust inverse
+transform itself also differs at all four block sizes on a shared input
+spectrum. It uses a generic mixed-radix FFT in f64, while libopus uses
+single-precision KISS FFT butterflies and a fixed rotation and overlap-add
+order.
+
+On `seen-opus-celt-2-loss`, the history shift preserved only half of the
+concealed overlap needed by the next good packet. Preserving the full tail
+reduces that recovery packet's maximum absolute error from 0.47649 to
+3.04e-6. The concealed packet still differs by up to 1.70e-5. The ruopus
+regression checks sample values across the recovery overlap using the same
+stereo packet sequence.
 
 Opus encoding is also out of range. Both encoders use the audio profile,
 variable bitrate, complexity 10 and the same stream bitrate. At 32 kbps

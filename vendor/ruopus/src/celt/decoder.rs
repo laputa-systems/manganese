@@ -424,7 +424,7 @@ impl CeltDecoder {
 
         // Shift the synthesis history.
         for mem in &mut self.decode_mem {
-            mem.copy_within(n..n + (DECODE_BUFFER_SIZE - n + OVERLAP / 2), 0);
+            mem.copy_within(n..DECODE_BUFFER_SIZE + OVERLAP, 0);
         }
 
         // Blend in concealed audio left by a preceding loss.
@@ -1003,7 +1003,22 @@ mod tests {
     use alloc::vec;
 
     use super::*;
+    use crate::OpusDecoder;
     use crate::range::RangeDecoder;
+
+    #[test]
+    fn first_celt_packet_after_loss_keeps_the_concealed_overlap() {
+        let fixture = include_bytes!("celt-recovery.opus-packets");
+        let mut decoder = OpusDecoder::new(2);
+        for packet in [&fixture[..244], &fixture[244..482], &fixture[482..483]] {
+            assert_eq!(decoder.decode_packet(packet).unwrap().len(), 1920);
+        }
+        let recovered = decoder.decode_packet(&fixture[483..]).unwrap();
+        let reference = [0xbed4fc42, 0xbeaa15b4, 0xbf28fc02, 0xbf1d18bc].map(f32::from_bits);
+        for (actual, expected) in recovered[120..124].iter().zip(reference) {
+            assert!((actual - expected).abs() < 2e-5, "{actual} vs {expected}");
+        }
+    }
 
     /// The frame driver must terminate and produce finite PCM for arbitrary
     /// input bytes across all frame sizes and channel configurations.
