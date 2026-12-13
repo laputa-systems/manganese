@@ -226,7 +226,7 @@ IDB_APPEND_SCRIPT = IDB_COMMON + r"""(async () => {
   return {idb: before, generated: describeKey(key)};
 })()"""
 
-IDB_SCRIPTS = {'idb-write': IDB_WRITE_SCRIPT, 'idb-read': IDB_READ_SCRIPT, 'idb-append': IDB_APPEND_SCRIPT}
+IDB_SCRIPTS = {'idb-write': IDB_WRITE_SCRIPT, 'idb-read': IDB_READ_SCRIPT, 'idb-recover': IDB_READ_SCRIPT, 'idb-append': IDB_APPEND_SCRIPT}
 
 MAX_AGE = 30 * 86400
 

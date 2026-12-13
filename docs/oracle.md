@@ -3043,7 +3043,12 @@ adds an interrupted put to a copy of a Hydrogen-written profile. Hydrogen and
 the Rust owner restore the same prior version and exact records. A copy without
 the undo record retains the interrupted version. Rust tests cover malformed
 records, delete and range undo, and resuming partially completed range deletion.
-The Hydrogen comparison covers the put path.
+`make assembly A=profile-handoff` also exercises delete and range undo against
+Hydrogen. The assembly copies a Hydrogen profile with a persisted undo log for
+one single-key delete and one half-open range delete, each covering the record
+and its existence entry. An image without undo retains all four added records.
+Each reader rolls back the first three and preserves the record at the exclusive
+end of the range. Both readers reopen the profile recovered by the other.
 
 ### Preferences
 
@@ -3091,7 +3096,7 @@ The crate reads the whole document into the accepted JSON stack and refuses file
 
 ### What remains for the full M3 `profile-format` box
 
-- IndexedDB: a Hydrogen comparison for delete and range undo remains open. The store does not migrate
+- IndexedDB: the store does not migrate
   schema versions 3 and 4, run version-change transactions (creating, renaming or deleting
   databases, object stores and indexes), inject generated keys into inline key paths, handle blobs
   and the blob journals, read values over 64 KiB (blob-wrapped or Snappy-compressed) or value
