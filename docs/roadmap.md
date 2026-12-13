@@ -304,7 +304,7 @@ Blink supplies the DOM, parser, style, layout, paint and Oilpan. V8 supplies Jav
 |---|---|---|
 | `navigation` | F07, F08, F09, F10, F11, F15, D05 | |
 | `media-pipeline` | K04, K13 to K18 | |
-| `svg` | M09 | resvg/usvg components where compatible; live SVG DOM through Blink |
+| `svg` | M09 | resvg/usvg components where compatible; live SVG DOM through Blink. Evidence (`lane/svg`, implementation `9ff0bed5`, receipt `e48a15dc`): bounded static SVG images (geometry, paths, strokes, gradients, patterns, clips, masks, opacity, transforms, viewport fitting, software filters) through resvg/usvg 0.45.1 on the Laputa tiny-skia fork, in a rlimit-bounded worker that refuses external references, scripts and nested `<use>`; 51 seen, 31 holdout and 20,000 fuzz cases exact against Chromium's SVG image path; the Blink peer matched all 17 Hydrogen canvas readbacks, the Rust peer ten exactly and seven within per-channel bounds (1 for gradients, 30 for blur, 32 to 40 for antialiased geometry). Open: exact antialiasing, text pixel parity (the optional text path uses rustybuzz rather than the owned HarfRust), the duplicate `png` 0.17 through tiny-skia, consumer integration, live SVG DOM |
 | `image-qualification` | M12 | Canvas export, screenshots and animated image timing; needs every M2 image box |
 | `text-qualification` | H09 | Real pages, selection, accessibility and screenshots in both modes; needs `glyph-masks`, integrated Blink layout and `font-match` |
 | `shell` | R01, R02, R06, R07, R08, R09, B03 | |
