@@ -680,7 +680,7 @@ audio-decode-anchor:
 	python3 -B oracle/harness/audio-decode/anchor.py
 
 audio-decode-pcm-anchor:
-	python3 -B oracle/harness/audio-decode/anchor.py --decode-only
+	python3 -B oracle/harness/audio-decode/anchor.py --ordinary
 .PHONY: video-harness video-record video-av1-anchor video-h264-anchor video-vpx-anchor
 video-harness:
 	mkdir -p .work/tmp/video

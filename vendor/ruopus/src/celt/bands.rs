@@ -169,12 +169,8 @@ fn interleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) 
 
 /// Mid/side → left/right reconstruction (`stereo_merge`).
 fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
-    let mut xp = 0.0f32;
-    let mut side = 0.0f32;
-    for (xi, yi) in x.iter().zip(y.iter()) {
-        xp += xi * yi;
-        side += yi * yi;
-    }
+    let xp = super::vq::band_dot(x, y);
+    let side = super::vq::band_dot(y, y);
     // Compensate for the mid normalisation.
     let xp = mid * xp;
     let mid2 = mid;

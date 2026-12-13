@@ -28,8 +28,23 @@ RFC rule identifiers in packet documentation are plain text for rustdoc.
   ebe090af98378af90cc24d91f9188ef9d7971ff4) was deleted on 2026-12-12.
 - In celt/mdct.rs use the one-eighth-bin offset in the rotation table at
   each block size. The linear small-angle correction changed the gain twice
-  per inverse transform. The forward and inverse now share unit rotations.
-  Ordinary decoded packets still differ from libopus at float precision.
+  per inverse transform. The standard inverse now uses the static table below.
 - The CELT recovery overlap fix and its regression fixture come from
   [play e9012fe8](https://github.com/joshuarli/play/commit/e9012fe85c38107ad3afbb2f18fe21fca9dc042a).
   Preserve both halves of the concealed overlap when decoding the next packet.
+
+## CELT and hybrid decode
+
+The decoder changes come from [play PR #60](https://github.com/joshuarli/play/pull/60)
+at `8e8111365ecb10478e887ae7ee7cd5c8c22f7ace`, stacked on #59.
+Each repository keeps its existing forward MDCT.
+
+- CELT decoding follows Chromium 156's float libopus order for spreading,
+  pulse normalization, stereo mixing, folded bands and anti-collapse. The
+  standard inverse MDCT uses the rotations from `celt/static_modes_float.h`
+  and the single-precision butterfly order from `celt/kiss_fft.c` (see
+  `LICENSE.opus`). The generic FFT imports `alloc::vec` without `std`.
+- Match libopus's postfilter partial sums, de-emphasis, transient noise
+  floor and loss recovery slope. Pitch concealment reproduces the x86
+  reductions in portable Rust, using fused operations only for the
+  explicit AVX2 eight-lag correlation batches.

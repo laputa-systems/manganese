@@ -27,10 +27,8 @@ def blob(data: bytes) -> str:
 
 
 def qualified(row: str) -> bool:
-    _, _, name, digest, size, _, _ = row.split()
-    codec = corpus.load_blob(digest, int(size))[0]
-    return (codec <= 8 or codec == 10
-            or (codec == 9 and ('-ogg-opus-' in name or '-opus-silk-' in name)))
+    _, _, _, digest, size, _, _ = row.split()
+    return 1 <= corpus.load_blob(digest, int(size))[0] <= 10
 
 
 def main() -> None:

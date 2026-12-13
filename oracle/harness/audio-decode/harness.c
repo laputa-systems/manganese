@@ -139,13 +139,14 @@ end:
     return success;
 }
 
-static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out, int force_channels) {
+static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out, int fixture_frames) {
     uint32_t channels, bitrate;
     if (!read_field(&input, &remaining, &channels) ||
         !read_field(&input, &remaining, &bitrate) ||
         (channels != 1 && channels != 2) || bitrate < 500 || bitrate > 512000)
         return 0;
-    size_t frame_samples = 960 * channels;
+    int frames = fixture_frames ? fixture_frames : 960;
+    size_t frame_samples = frames * channels;
     size_t frame_bytes = frame_samples * 4;
     if (!remaining || remaining % frame_bytes)
         return 0;
@@ -155,7 +156,7 @@ static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out,
         return 0;
     int success = 0;
     if (opus_encoder_ctl(encoder, OPUS_SET_BITRATE(bitrate)) != OPUS_OK ||
-        (force_channels && opus_encoder_ctl(encoder, OPUS_SET_FORCE_CHANNELS(channels)) != OPUS_OK))
+        (fixture_frames && opus_encoder_ctl(encoder, OPUS_SET_FORCE_CHANNELS(channels)) != OPUS_OK))
         goto end;
     avio_w8(out, 1);
     while (remaining) {
@@ -167,7 +168,7 @@ static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out,
                 goto end;
         }
         uint8_t packet[1275];
-        int length = opus_encode_float(encoder, samples, 960, packet, sizeof(packet));
+        int length = opus_encode_float(encoder, samples, frames, packet, sizeof(packet));
         if (length <= 0)
             goto end;
         avio_wb32(out, length);
@@ -262,7 +263,17 @@ int main(int argc, char **argv) {
     av_log_set_level(AV_LOG_QUIET);
     if (argc == 4 && strcmp(argv[1], "--packetize") == 0)
         return packetize(argv[2], strtoul(argv[3], NULL, 10));
-    int opus_fixture = argc == 2 && strcmp(argv[1], "--opus-fixture") == 0;
+    int opus_fixture = 0;
+    if ((argc == 2 || argc == 3) && strcmp(argv[1], "--opus-fixture") == 0) {
+        if (argc == 2 || !strcmp(argv[2], "960"))
+            opus_fixture = 960;
+        else if (!strcmp(argv[2], "480"))
+            opus_fixture = 480;
+        else if (!strcmp(argv[2], "240"))
+            opus_fixture = 240;
+        else if (!strcmp(argv[2], "120"))
+            opus_fixture = 120;
+    }
     int ffmpeg_mp3 = argc == 2 && strcmp(argv[1], "--ffmpeg-mp3") == 0;
     if (argc != 1 && !opus_fixture && !ffmpeg_mp3)
         return EXIT_FAILURE;
