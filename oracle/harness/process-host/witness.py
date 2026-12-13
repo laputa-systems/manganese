@@ -1,6 +1,7 @@
 """Run inside a private PID namespace with only the witness and its browser tree."""
 from contextlib import closing
 import fcntl
+import json
 from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -85,7 +86,23 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
     return browser, network, renderer
 
 
-def run_browser(binary: Path, profile: Path, port: int, trace: Path | None) -> None:
+def busy_renderer(client: Cdp, page: str, pid: int) -> None:
+    def user_ticks() -> int:
+        return int(Path(f'/proc/{pid}/task/{pid}/stat').read_text().rsplit(')', 1)[1].split()[11])
+
+    target = user_ticks() + max(1, os.sysconf('SC_CLK_TCK') // 10)
+    client.next_id += 1
+    client.socket.send_text(json.dumps({'id': client.next_id, 'sessionId': page, 'method': 'Runtime.evaluate',
+                                        'params': {'expression': 'for (;;) {}'}}))
+    deadline = time.monotonic() + 3
+    while user_ticks() < target:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('renderer did not enter the busy loop')
+        time.sleep(0.01)
+    print('renderer main thread busy in infinite JavaScript evaluation')
+
+
+def run_browser(binary: Path, profile: Path, port: int, trace: Path | None, *, busy: bool) -> None:
     command = [binary, ROOT / 'crates/asm-headless-fetch/data/root.der',
                f'--user-data-dir={profile}', f'--disk-cache-dir={profile}/cache',
                f'--proxy-server=socks5://127.0.0.1:{port}']
@@ -102,7 +119,7 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None) -> N
         if not isinstance(endpoint, str):
             raise RuntimeError(f'missing browser WebSocket: {version}')
         initial = roles(binary, process.pid)
-        if not trace:
+        if not trace and not busy:
             controls(initial[2], profile, port)
         with closing(Cdp(endpoint)) as client:
             page = client.page()
@@ -114,6 +131,8 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None) -> N
             print('SOCKS redirect committed in Blink and inspected through CDP')
             if roles(binary, process.pid) != initial:
                 raise RuntimeError('initial roles changed during first load')
+            if busy:
+                busy_renderer(client, page, initial[2])
         started = time.monotonic()
         deadline = started + appliance.CLOSE_DEADLINE_SECONDS
         with closing(WebSocket(endpoint)) as socket:
@@ -185,22 +204,22 @@ def main() -> None:
         raise RuntimeError('expected a private x86-64 container')
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        trace = None
-        if mode == 'abi-check':
-            trace = root / 'abi/page'
-            trace.mkdir(parents=True)
-        else:
+        if mode != 'abi-check':
             renderer_hangup(binary)
         with ThreadingHTTPServer(('127.0.0.1', 0), RelayPage) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
-                run_browser(binary, root / 'profile', server.server_port, trace)
+                for case in ('page', 'busy'):
+                    trace = root / 'abi' / case if mode == 'abi-check' else None
+                    if trace:
+                        trace.mkdir(parents=True)
+                    run_browser(binary, root / case, server.server_port, trace, busy=case == 'busy')
             finally:
                 server.shutdown()
                 thread.join()
-        if trace:
-            compare(trace.parent, binary)
+        if mode == 'abi-check':
+            compare(root / 'abi', binary)
 
 
 if __name__ == '__main__':

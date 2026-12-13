@@ -114,12 +114,45 @@ fn launch(script: bool) -> io::Result<()> {
     // The single-threaded launcher requests no TID or TLS pointers.
     let pid = unsafe { libc::clone(exec_renderer, stack.as_mut_ptr_range().end.cast(), flags, (&raw mut maps).cast()) };
     if pid < 0 { return Err(io::Error::last_os_error()); }
+    supervise(pid)
+}
+
+fn supervise(pid: libc::pid_t) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    // POLLHUP is unconditional. Watching POLLIN would spin on the renderer's requests.
+    let mut watch = libc::pollfd { fd: libc::STDIN_FILENO, events: 0, revents: 0 };
+    let mut deadline = None;
+    let mut killed = false;
     let mut raw = 0;
     loop {
-        // SAFETY: pid identifies our child and raw is writable until waitpid returns.
-        if unsafe { libc::waitpid(pid, &raw mut raw, 0) } >= 0 { break; }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+        let status = if killed { std::ptr::null_mut() } else { &raw mut raw };
+        // SAFETY: pid identifies our child and status is null or points to writable storage.
+        match unsafe { libc::waitpid(pid, status, libc::WNOHANG) } {
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted { continue; }
+                return Err(error);
+            }
+            0 => (),
+            _ if killed => return Ok(()),
+            _ => break,
+        }
+        if let Some(end) = deadline {
+            if !killed && Instant::now() >= end {
+                // SAFETY: the unreaped PID belongs to our namespace init, even if it just exited.
+                if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                killed = true;
+            }
+            let _ = rustix::thread::nanosleep(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 2_000_000 });
+        } else {
+            // SAFETY: watch is one writable pollfd and remains live throughout poll.
+            let ready = unsafe { libc::poll(&raw mut watch, 1, 250) };
+            if ready > 0 || (ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted) {
+                deadline = Some(Instant::now() + Duration::from_millis(300));
+            }
+        }
     }
     use std::os::unix::process::ExitStatusExt;
     let status = std::process::ExitStatus::from_raw(raw);

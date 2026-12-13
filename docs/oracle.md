@@ -2400,7 +2400,7 @@ on every run.
 | `openat2:2=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | Policy::execute on cache entry | NOFOLLOW open lacks beneath and mount checks | B · NOFOLLOW leaf open in a verified cwd |
 | `openat:0=AT_FDCWD;2=O_CLOEXEC\|O_LARGEFILE\|O_RDONLY` | browser | Policy::execute reopening /proc/self/fd/10 for shared memory | absolute open RDONLY CLOEXEC | A |
 | `openat:2=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY` | browser | transport_security::read_state on TransportSecurity | NOFOLLOW open lacks pinned directory and NONBLOCK | B · reject FIFOs and bound the pinned open |
-| `prctl:0=PR_SET_PDEATHSIG;1=SIGKILL` | renderer | renderer::serve setting parent death signal | kill(SIGKILL) lacks automatic parent-death semantics | B · browser IPC EOF ends the renderer loop |
+| `prctl:0=PR_SET_PDEATHSIG;1=SIGKILL` | renderer | renderer::serve setting parent death signal | kill(SIGKILL) lacks automatic parent-death semantics | B · IPC EOF and launcher supervision |
 | `recvfrom:3=0;4=NULL;5=NULL` | browser, network, renderer | 8-byte read on the std spawn status socket after stream conversions | read on stream descriptors | B · read on the spawn status socket |
 | `recvmsg:1=0;2=MSG_DONTWAIT` | browser | network_greeting::receive requesting peer address | receive_chunk with null name, CMSG_CLOEXEC and DONTWAIT | A |
 | `recvmsg:1=MSG_CMSG_CLOEXEC;2=MSG_CMSG_CLOEXEC` | browser, network | broker::receive, plain reply | null name with CMSG_CLOEXEC and DONTWAIT, wait for readiness | A · poll and null-name receive |
@@ -2482,9 +2482,16 @@ installs SIGPIPE policy. It skips Rust startup and cleanup, so a stack
 overflow can terminate with plain SIGSEGV. The private link keeps std's
 fork and exec error propagation, resets SIGPIPE to default with a null
 restorer, and reads the spawn status socket with read. Blink rearms a
-one-shot input watch with DEL followed by ADD. The renderer returns on
-IPC EOF during initialization or command processing. A non-returning
-script can delay observation of hangup.
+one-shot input watch with DEL followed by ADD.
+
+The browser shuts down IPC and waits for the launcher. The launcher
+watches for hangup without reading the renderer's requests. It gives
+the renderer 300 ms to return on EOF, then sends SIGKILL to its still
+unreaped child (PID 1 in the renderer namespace) and reaps it. Both
+process-host gates check ordinary shutdown and repeat the navigation
+with an infinite JavaScript evaluation. The witness waits for the
+renderer main thread to consume 100 ms of user CPU time before sending
+`Browser.close` and checks the entire tree against the eight-second limit.
 
 ### Network diagnostics
 
