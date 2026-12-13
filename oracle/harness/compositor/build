@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$root"
+mkdir -p .work/tmp/compositor
+image=$(sh oracle/source-oracle image-tag)
+uid=$(id -u)
+gid=$(id -g)
+exec flock /tmp/stuff-build-slot-3.lock docker run --rm --network none \
+    --user "$uid:$gid" -v manganese-oracle-work-amd64:/work:ro \
+    -v "$root:/lane:ro" -v "$root/.work/tmp/compositor:/lane/.work/tmp/compositor" \
+    "$image" python3 -B /lane/oracle/harness/compositor/build.py

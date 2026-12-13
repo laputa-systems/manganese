@@ -1,0 +1,18 @@
+version 2
+box compositor
+revision b8e56339cfafbb833817127f4860283c50b0fd05
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:46ce69e1b55e9ef7376fe12d1090c90345015a72df38643534826c54017ec38f
+corpus sha256:305cad57f1c9596c2423a2a6d8b49fc8408e3f110bb6cc8e61ee8bceb0a82404 seen 69 holdout 48
+oracle .work/tmp/compositor/oracle sha256:b67ffb0b132fbd84a7d0738a83dfaabd050abd9610ddc96617448527d6d0774a
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/compositor sha256:640fa659552492518236a0d7ee010666433c6d80c753b7e1f5d224c6d384929e
+dependencies cargo-lock sha256:ca83f7e91e0f28cda59840c30ca044b22057d05fd7c6c30ccb2e6cbfed24c7f3 tree sha256:971998284bfd262d22a7aeaa78329507a0a1fd9eeacb7ca9c0a61d97fc4e3dae
+run seen exit 0 items 69 69
+run holdout exit 0 items 48 48
+run fuzz exit 0 seed 1797125848682265596 requested 20000 completed 20000
+run anchor make compositor-anchor exit 0
+level source-harness met
+level frozen-browser met: make compositor-anchor
+level integration pending: make closure has not run

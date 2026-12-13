@@ -1,0 +1,20 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; overflow: hidden; background: white }
+div { position: absolute }
+#rotated { left: 0; top: 0; width: 3px; height: 2px; background: #ff0000;
+  transform-origin: 0 0; transform: translate(7px, 2px) rotate(90deg) scale(2, 1) }
+#scroller { left: 2px; top: 10px; width: 12px; height: 9px; overflow: scroll }
+#scroller::-webkit-scrollbar { display: none }
+#content { left: 0; top: 0; width: 24px; height: 18px; background: #0000ff }
+#stripe { left: 6px; top: 2px; width: 5px; height: 9px; background: #00ff00 }
+#effect { left: 13px; top: 4px; width: 7px; height: 6px; opacity: calc(128 / 255);
+  will-change: opacity, filter;
+  background: #ff6600; filter: brightness(0) }
+#patch { left: 17px; top: 15px; width: 3px; height: 3px; background: #ff00ff }
+</style>
+<div id="rotated"></div>
+<div id="scroller"><div id="content"><div id="stripe"></div></div></div>
+<div id="effect"></div>
+<div id="patch"></div>

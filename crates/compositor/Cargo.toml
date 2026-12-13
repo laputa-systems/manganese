@@ -1,0 +1,9 @@
+[package]
+name = "compositor"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+raster-2d = { path = "../raster-2d" }
+tiny-skia = { git = "https://github.com/laputa-systems/tiny-skia", rev = "5d1e693400eac5b0812308a77df12fca915aad54", default-features = false, features = ["std", "simd"] }
