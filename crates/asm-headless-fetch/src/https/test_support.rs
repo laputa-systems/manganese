@@ -224,6 +224,7 @@ pub struct HttpsOrigin {
     pub segment: Option<usize>,
     pub versions: Versions,
     pub script: OriginScript,
+    read_timeout: Duration,
 }
 
 impl HttpsOrigin {
@@ -237,7 +238,14 @@ impl HttpsOrigin {
             segment: None,
             versions: Versions::Tls13AndTls12,
             script,
+            read_timeout: ORIGIN_READ_TIMEOUT,
         }
+    }
+
+    /// Sets the socket read timeout for this scripted origin.
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
     }
 
     fn config(&self) -> Arc<ServerConfig> {
@@ -617,7 +625,7 @@ fn a_disconnected_peer_can_already_have_ended_the_response() {
 }
 
 pub(crate) fn serve(stream: &mut StdTcpStream, origin: &HttpsOrigin, observations: &RelayObservations, stop: &AtomicBool) {
-    stream.set_read_timeout(Some(ORIGIN_READ_TIMEOUT)).expect("a bounded origin read");
+    stream.set_read_timeout(Some(origin.read_timeout)).expect("a bounded origin read");
     let tls = &observations.tls;
     let Ok(hello) = read_record(stream) else {
         observations.peer_closed.store(true, Ordering::SeqCst);

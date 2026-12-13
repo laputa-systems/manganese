@@ -72,7 +72,7 @@ def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str,
     with launch as client:
         try:
             yield client
-            client.send('Browser.close', timeout=3)
+            client.send('Browser.close')
         finally:
             client.close()
     if browser is None:
@@ -82,15 +82,15 @@ def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str,
 def check(client: Cdp, path: str, from_cache: bool, body: str, *, encoded_length: int | None = None,
           content_encoding: str = 'gzip') -> None:
     page = client.page()
-    client.send('Network.enable', session=page, timeout=5)
-    navigate = client.send('Page.navigate', {'url': f'http://forms.test/{path}'}, session=page, timeout=5)
-    response = client.wait_event('Network.responseReceived', session=page, timeout=5)
-    finished = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+    client.send('Network.enable', session=page)
+    navigate = client.send('Page.navigate', {'url': f'http://forms.test/{path}'}, session=page)
+    response = client.wait_event('Network.responseReceived', session=page)
+    finished = client.wait_event('Network.loadingFinished', session=page)
     loader = navigate.get('loaderId')
     headers = response.get('response')
     if not isinstance(loader, str) or not isinstance(headers, dict):
         raise ValueError(f'{path}: missing CDP loader or response')
-    content = client.send('Network.getResponseBody', {'requestId': loader}, session=page, timeout=5)
+    content = client.send('Network.getResponseBody', {'requestId': loader}, session=page)
     actual = (response.get('requestId'), finished.get('requestId'), headers.get('status'), headers.get('statusText'),
               headers.get('fromDiskCache'), content)
     expected = (loader, loader, 200, 'Fine', from_cache, {'body': body, 'base64Encoded': False})
@@ -214,7 +214,7 @@ def main() -> None:
             else:
                 check_request(client, 'first', True, 'first-1', expected)
             page = client.page()
-            client.send('Network.clearBrowserCache', session=page, timeout=5)
+            client.send('Network.clearBrowserCache', session=page)
             expected.append('/second')
             second = body_for('second', len(expected))
             check_request(client, 'second', False, second, expected)
