@@ -22,6 +22,8 @@ use smol::{Async, Task};
 use socks_egress::{ConnectError, Destination, RelayDialer, SocksConnector, Tunnel};
 
 mod socket_io;
+#[cfg(feature = "blink-renderer")]
+mod renderer;
 use socket_io::SocketReader;
 
 mod https;

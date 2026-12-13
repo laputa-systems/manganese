@@ -1,0 +1,106 @@
+use std::ffi::{CString, c_void};
+use std::io::{self, Read, Write};
+use std::os::fd::IntoRawFd;
+use std::os::unix::net::UnixStream;
+
+#[repr(C)]
+struct Navigation {
+    url: *const u8,
+    mime: *const u8,
+    body: *const u8,
+    length: usize,
+    status: i32,
+}
+
+unsafe extern "C" {
+    fn manganese_blink_run(icu: i32, snapshot: i32, script: bool, host: *mut c_void,
+        drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
+    fn manganese_blink_commit(frame: *mut c_void, input: *const Navigation, capture: *mut c_void,
+        lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
+    fn manganese_blink_dispatch(frame: *mut c_void, id: i32, method: *const i8, data: *const u8,
+        length: usize, output: *mut u8, capacity: usize) -> i32;
+}
+
+fn asset(name: &std::ffi::CStr, data: &[u8]) -> io::Result<std::fs::File> {
+    use rustix::fs::{memfd_create, MemfdFlags};
+    let mut file = std::fs::File::from(memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::NOEXEC_SEAL)?);
+    file.write_all(data)?;
+    Ok(file)
+}
+
+pub(super) fn serve() -> io::Result<()> {
+    let icu = asset(c"icu", include_bytes!(env!("BLINK_ICU_DATA")))?;
+    let snapshot = asset(c"snapshot", include_bytes!(env!("BLINK_V8_SNAPSHOT")))?;
+    let mut socket = services::Channel::attach_stdin()?.into_stream();
+    // SAFETY: Blink owns the two descriptors and borrows the socket only during drive.
+    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), true,
+        (&raw mut socket).cast(), drive) };
+    if code != 0 { return Err(io::Error::other(format!("Blink renderer exited with {code}"))); }
+    Ok(())
+}
+
+unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
+    // SAFETY: serve lends its live socket to this single synchronous callback.
+    let socket = unsafe { &mut *host.cast::<UnixStream>() };
+    match run(socket, frame) {
+        Ok(()) => 0,
+        Err(error) => { eprintln!("renderer: {error}"); 1 }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn manganese_blink_host_observe(_: *mut c_void, _: u32, _: *const u8, _: usize) -> i32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn manganese_blink_lifecycle(state: *mut c_void, kind: u32, url: *const u8, length: usize) -> i32 {
+    // SAFETY: commit supplies a live event vector and borrows the document URL for this callback.
+    let (expected, events) = unsafe { &mut *state.cast::<(CString, Vec<u8>)>() };
+    if length != expected.as_bytes().len() || url.is_null() || events.len() >= 2 { return 1; }
+    // SAFETY: the bridge's URL remains readable for length bytes through the call.
+    if unsafe { std::slice::from_raw_parts(url, length) } != expected.as_bytes() { return 1; }
+    if kind != events.len() as u32 + 1 { return 1; }
+    events.push(kind as u8);
+    0
+}
+
+fn field(socket: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>> {
+    let mut size = [0; 4];
+    socket.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if size > limit { return Err(io::Error::other("renderer field too large")); }
+    let mut bytes = vec![0; size];
+    socket.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
+    let mut status = [0; 4];
+    socket.read_exact(&mut status)?;
+    let url = CString::new(field(socket, 65535)?)?;
+    let mime = CString::new(field(socket, 8192)?)?;
+    let body = field(socket, 64 << 20)?;
+    let mut lifecycle = (url, Vec::<u8>::new());
+    let input = Navigation { url: lifecycle.0.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), length: body.len(), status: i32::from_le_bytes(status) };
+    // SAFETY: drive owns the frame borrow and all navigation buffers outlive the synchronous commit.
+    let status = unsafe { manganese_blink_commit(frame, &input, std::ptr::null_mut(),
+        (&raw mut lifecycle).cast(), std::ptr::null_mut(), 0) };
+    if status != 0 || lifecycle.1 != [1, 2] { return Err(io::Error::other("incomplete Blink lifecycle")); }
+    socket.write_all(&lifecycle.1)?;
+    let mut reply = vec![0; 32 << 20];
+    loop {
+        let mut id = [0; 4];
+        let n = socket.read(&mut id)?;
+        if n == 0 { return Ok(()); }
+        socket.read_exact(&mut id[n..])?;
+        let method = CString::new(field(socket, 128)?)?;
+        let data = field(socket, 32 << 20)?;
+        // SAFETY: the session lives on frame, borrows both inputs and writes at most reply.len() bytes.
+        let count = unsafe { manganese_blink_dispatch(frame, i32::from_le_bytes(id), method.as_ptr(),
+            data.as_ptr(), data.len(), reply.as_mut_ptr(), reply.len()) };
+        if count <= 0 { return Err(io::Error::other("no inspector response")); }
+        socket.write_all(&count.to_le_bytes())?;
+        socket.write_all(&reply[..count as usize])?;
+    }
+}

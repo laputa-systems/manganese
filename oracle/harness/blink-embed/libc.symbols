@@ -1,0 +1,4 @@
+getcwd mn_pa_getcwd
+realpath mn_pa_realpath
+strdup mn_pa_strdup
+vasprintf mn_pa_vasprintf

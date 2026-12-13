@@ -17,6 +17,7 @@ pub(crate) struct Lifecycle {
 
 #[derive(Clone, Debug)]
 struct Document {
+    renderer: Option<smol::channel::Sender<crate::endpoint::RendererCommand>>,
     loader: String,
     committed_at: f64,
     end: smol::channel::Sender<()>,
@@ -26,11 +27,28 @@ struct Document {
 impl Document {
     fn new(loader: String) -> Self {
         let (end, replaced) = smol::channel::bounded(1);
-        Self { loader, committed_at: timestamp(), end, replaced }
+        Self { loader, committed_at: timestamp(), end, replaced, renderer: None }
     }
 }
 
 impl Lifecycle {
+    pub(crate) fn renderer(&self) -> Option<&smol::channel::Sender<crate::endpoint::RendererCommand>> {
+        self.document.as_ref()?.renderer.as_ref()
+    }
+
+    pub(crate) fn rendered(&mut self, frame: &str, loader: &str,
+        renderer: smol::channel::Sender<crate::endpoint::RendererCommand>, times: [f64; 2]) -> bool {
+        let Some(document) = self.document.as_mut().filter(|doc| doc.loader == loader && doc.renderer.is_none()) else { return false; };
+        document.renderer = Some(renderer);
+        for (name, time) in ["DOMContentLoaded", "load"].into_iter().zip(times) {
+            let message = event(frame, loader, name, time);
+            for sink in self.subscribers.iter().filter_map(Weak::upgrade) {
+                if sink.page_enabled() { sink.push(message.as_bytes()); }
+            }
+        }
+        true
+    }
+
     pub(crate) fn new(loader: Option<String>) -> Self {
         Self { document: loader.map(Document::new), subscribers: Vec::new() }
     }

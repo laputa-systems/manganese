@@ -15,9 +15,12 @@ struct NavigationInput {
     mime: *const u8,
     body: *const u8,
     body_size: usize,
+    status: i32,
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "std")]
+    safe fn manganese_blink_in_brp_pool(address: usize) -> bool;
     fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
@@ -175,13 +178,24 @@ fn session(frame: &mut Frame, events: bool) -> Result<(), ()> {
         fill(body.get_mut(..body_len).ok_or(())?)?;
         url[url_len] = 0;
         mime[mime_len] = 0;
-        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len };
+        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len, status: 200 };
         commit(frame, Some(document), false, true, events)?;
     }
 }
 
+#[cfg(feature = "std")]
+fn report_rust_allocator(phase: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let allocation = Box::new([0u8; 64]);
+    let in_pool = manganese_blink_in_brp_pool(allocation.as_ptr().addr());
+    writeln!(std::io::stderr(), "blink allocator: Rust Box in BackupRefPtr pool {phase} = {in_pool}")
+}
+
 unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
     let Some(frame) = NonNull::new(frame) else { return 1; };
+    #[cfg(feature = "std")]
+    if report_rust_allocator("with live frame").is_err() { return 1; }
     let mut frame = Frame(frame);
     // SAFETY: the bridge calls back on the main thread with main's live Documents and one live frame.
     let docs = unsafe { &*host.cast::<Documents<'_>>() };
@@ -200,7 +214,7 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
                     Err(()) => return 1,
                 }
             }
-            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size };
+            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size, status: 200 };
             commit(&mut frame, Some(doc), false, false, false)
         }
         Documents::Baseline | Documents::Script => commit(&mut frame, None, matches!(docs, Documents::Script), false, false),
@@ -213,6 +227,7 @@ fn main() -> std::process::ExitCode {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
+    if report_rust_allocator("before role selection").is_err() { return std::process::ExitCode::FAILURE; }
     let args: Vec<_> = std::env::args_os()
         .map(|arg| CString::new(arg.as_bytes()).expect("Unix arguments cannot contain NUL"))
         .collect();

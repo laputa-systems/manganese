@@ -9,10 +9,15 @@ use serde_json_lenient::json;
 
 #[path = "document_service/startup.rs"]
 mod startup;
+#[cfg(feature = "blink-renderer")]
+#[path = "document_service/renderer.rs"]
+mod renderer;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let browser = match startup::Launch::parse(std::env::args_os().skip(1))? {
         startup::Launch::Browser(browser) => browser,
+        #[cfg(feature = "blink-renderer")]
+        startup::Launch::Renderer => return Ok(renderer::serve()?),
         startup::Launch::Network(relay) => {
             network_role::install_broken_pipe_policy()?;
             return Ok(network_role::serve_with_inherited_trust_anchor(relay)?);

@@ -62,6 +62,21 @@ for unexpected libraries before publishing the output. See the
 The link map also gates the allocator providers. Each launch checks
 BackupRefPtr pool membership for a `malloc` allocation and a Blink buffer
 allocation. See the [allocation domains](../../../docs/oracle.md#renderer-allocation-domains).
+The Cargo host also reports whether a 64-byte Rust `Box` lies in the
+BackupRefPtr pool before argument parsing and again with a live frame.
+The first sample is outside the pool and the second is inside it. Pool
+membership measures allocator configuration. A negative result alone
+cannot identify musl as the provider.
+
+To check the binding independently, locate the campaign `host-std.rlib`
+entry for `__rustc::__rdl_alloc` in `blink-host.map`. Disassemble that
+address range with `objdump -d` and look up the indirect jump and call
+slots in `readelf -rW blink-host`. Their relative relocation addends
+match the executable's own `malloc` and `posix_memalign` addresses in
+`llvm-nm -D blink-host`. The link map attributes both to Chromium.
+Re-executing this ELF with a different role preserves those bindings,
+including for code that never starts Blink.
+
 The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
@@ -185,3 +200,180 @@ same frame, waiting for each result before starting the next navigation. It chec
 that both completions name the same frame and have different loader IDs. The
 reference accepts UTF-8 HTML bodies shorter than 64 KiB. This harness handoff is
 not connected to the ordinary product launcher.
+
+## Experimental private allocator link
+
+The executable ThinLTO replay supplies the launcher's native archive.
+It needs the libc buffer transfers described below during startup.
+The filtered relocatable link
+alone leaves unresolved references because it retains callers that the
+executable link dropped. For example, the executable discards
+`cookie_access_result.o` and the relocatable route still requires
+`net::CookieAccessResult::~CookieAccessResult()`.
+
+After the Cargo witness above, run the following in the same builder with
+the same mounts and environment. Use a fresh output directory. LLD's
+`extracted.tsv` records selected members before garbage collection.
+The Cargo linker records discarded sections and Wayland symbol traces in
+`sections.log`. Replay the selection without Chromium's unwinder or members
+that appear in the discarded sections but have no contributions in
+`blink-host.map`. The script checks the complete pinned shim archive and
+rebuilds a thin archive from its surviving members. Use the partial map to
+verify the allocator shim, then rename
+symbols in the individual native objects. Linking the merged partial
+object would keep unrelated sections with identical local names alive.
+ThinLTO cache hits leave empty files at `--lto-obj-path`, so this step
+runs without the cache.
+
+The executable retains ANGLE's Vulkan backend. Check the post-LTO
+`DisplayVkWayland.o: reference to wl_display_` rows in `sections.log`
+against the calls in `objdump -Cd blink-host`. The display probe, startup,
+shutdown and window check use Wayland even though the executable drops
+`wl_closure_invoke`. Both `wayland-client.o` and `connection.o` supply
+live functions, so removing either entire object would break this graph.
+
+```sh
+python3 -B /lane/oracle/harness/blink-embed/private-engine.py \
+  --gn-output "$TMPDIR/blink-gn/out/blink-noglib" \
+  --witness "$TMPDIR/blink-cargo" --output "$TMPDIR/filtered" \
+  --llvm /opt/chromium-llvm/bin
+```
+
+To reproduce the linked ELF, save the following wrapper as
+`$TMPDIR/exe-cxx` in the builder. It keeps the 32 allocator entry points
+available for renaming and saves the executable link's native objects.
+
+```sh
+#!/bin/sh
+set -eu
+case " $* " in
+    *bridge.cc*) set -- "$@" -DINSIDE_BLINK -DMANGANESE_RENDERER ;;
+    *production-link.rsp*)
+        for arg do
+            shift
+            case "$arg" in
+                @*production-link.rsp)
+                    awk '!/^-Wl,--thinlto-cache-/' "${arg#@}" > "$TMPDIR/exe-lto/link.rsp"
+                    arg="@$TMPDIR/exe-lto/link.rsp" ;;
+            esac
+            set -- "$@" "$arg"
+        done
+        while read -r name private; do
+            set -- "$@" "-Wl,-u,$name"
+        done < "$TMPDIR/filtered/allocator.symbols"
+        set -- "$@" -Wl,-u,manganese_blink_dispatch "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
+esac
+exec /opt/chromium-llvm/bin/clang++ "$@"
+```
+
+In the builder, reuse the prepared GN output and run the Cargo witness
+again. The linker script expects llvm-objcopy beside the compiler.
+The native manifest uses the pinned builder paths without whitespace.
+Keep the assembly and other native members from the filtered link and
+replace its ThinLTO output with the executable's objects.
+
+```sh
+export PATH=/opt/chromium-llvm/bin:$PATH
+mkdir "$TMPDIR/exe-lto"
+chmod +x "$TMPDIR/exe-cxx"
+ln -s /opt/chromium-llvm/bin/llvm-objcopy "$TMPDIR/llvm-objcopy"
+python3 -B /lane/oracle/harness/blink-embed/reference.py --cargo-host --quick-link --gn-output "$TMPDIR/blink-gn/out/blink-noglib" --output "$TMPDIR/exe-witness" --rustc /rust-toolchain/bin/rustc --cxx "$TMPDIR/exe-cxx" --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind --static-expat "$TMPDIR/blink-libexpat.a" --font-assets "$TMPDIR/font-match/assets"
+set -eu
+cd "$TMPDIR/exe-lto"
+cp "$TMPDIR/filtered/allocator.symbols" .
+cp "$TMPDIR/exe-witness/host-std.rlib" .
+cp "$TMPDIR/filtered/icudtl.dat" "$TMPDIR/filtered/snapshot_blob.bin" .
+printf '%s\n' lto.o* > native.rsp
+tr ' ' '\n' < "$TMPDIR/filtered/native.rsp" > old.rsp
+awk '!/\/objects\/lto/ {sub("/tmp[^/]+/engine/members/", "/filtered/members/");print}' old.rsp >> native.rsp
+llvm-ar rcS native.a @native.rsp
+cat allocator.symbols /lane/oracle/harness/blink-embed/libc.symbols > combined.symbols
+llvm-objcopy --redefine-syms=combined.symbols native.a engine.a
+```
+
+Back on Threadripper, run the diagnostic Cargo link from the repository
+root. Use one writer per engine directory for the link trace and map.
+The linker checks the pinned std archives, traces references and
+definitions on both sides of the allocator boundary and checks the
+campaign unwinder. Native preparation remains outside Cargo.
+The four libc functions in `libc.symbols` can return musl allocations
+that the engine releases with PartitionAlloc. The linker builds
+`private-libc.c` separately so only this object can transfer those
+buffers. Caller-provided path buffers stay with their caller. The bridge
+writes into Rust-provided storage and borrows callback bytes synchronously.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export BLINK_ENGINE="$TMPDIR/exe-lto"
+export BLINK_ICU_DATA="$BLINK_ENGINE/icudtl.dat"
+export BLINK_V8_SNAPSHOT="$BLINK_ENGINE/snapshot_blob.bin"
+flock /tmp/stuff-build-slot-1.lock cargo rustc --locked --offline \
+  --manifest-path oracle/harness/blink-embed/Cargo.toml \
+  --target-dir "$TMPDIR/host-test" --target x86_64-unknown-linux-musl \
+  -- -Cpanic=abort -Clinker-flavor=gcc \
+  -Clinker="$PWD/oracle/harness/blink-embed/private-link.sh"
+python3 -B oracle/harness/blink-embed/bindings.py "$BLINK_ENGINE"
+binary="$TMPDIR/host-test/x86_64-unknown-linux-musl/debug/blink-host"
+readelf -d "$binary"
+readelf -rW "$binary" | rg ' (malloc|calloc|free|posix_memalign|realloc) '
+timeout 30 "$binary" --script
+```
+
+## Document service with a renderer
+
+The optional `blink-renderer` build of the Linux x86-64 launcher uses the
+executable ThinLTO archive above. GN preparation, the witness link, archive
+selection and symbol rewriting still run outside Cargo. Rebuild the archive
+after changing the C++ bridge and force a relink after replacing native inputs.
+Cargo does not track files read by the private linker.
+
+```sh
+export CARGO_TARGET_DIR="$TMPDIR/target" RUSTC_WRAPPER=kache
+flock /tmp/stuff-build-slot-1.lock cargo rustc --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --example document_service --features blink-renderer -- \
+  -Cpanic=abort -Clinker-flavor=gcc \
+  -Clinker="$PWD/oracle/harness/blink-embed/private-link.sh" \
+  -Clink-arg=-Wl,--strip-debug
+export MANGANESE_LAUNCHER="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+python3 -B oracle/harness/blink-embed/bindings.py "$BLINK_ENGINE"
+readelf -d "$MANGANESE_LAUNCHER"
+flock /tmp/stuff-build-slot-1.lock cargo test --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch --lib \
+  network_role::lifecycle_tests::renderer_releases_frame_and_process -- --exact --ignored
+```
+
+Run the comparison in the builder with networking disabled, the checkout
+mounted at `/lane`, the worktree scratch directory mounted at `/scratch`
+and both `HOME` and `TMPDIR` set to `/scratch`. Set the Hydrogen font variables
+as in the standalone capture.
+
+```sh
+cd /lane
+python3 -B oracle/harness/blink-embed/renderer.py --hydrogen "$browser/chrome" \
+  --launcher /scratch/target/x86_64-unknown-linux-musl/debug/examples/document_service \
+  --scratch /scratch
+```
+
+The comparison checks seven observations per document. It compares lifecycle
+order and the initial text, reads the same DOM node before and after a V8
+mutation, and checks the mutation result, an awaited promise and a thrown
+exception. The isolated resource test closes one frame without an inspector
+and another after inspecting the title set by an inline script. Each child
+must exit successfully within two seconds and the parent's descriptors,
+role threads and child PIDs must return to baseline.
+
+Each completed top-level response starts a fresh, unsandboxed renderer
+for its page. The browser sends the final URL, HTTP status, MIME type
+and body through a private socket. Blink's frame callbacks establish
+DOMContentLoaded and load order. The browser accepts the events and
+attaches the command queue only for the current loader. One retained
+DevTools session per document handles Runtime.evaluate, DOM.getDocument
+and DOM.getOuterHTML. The bridge implements Blink's DevToolsAgent client
+and registers the main-thread V8 inspector and InspectorDOMAgent. Blink's
+full WebDevToolsAgentImpl also constructs InspectorOverlayAgent, which
+dereferences the layer-tree debug state even though a non-composited
+widget returns null. The bridge disposes the agent before closing the view.
+Replacing the loader or closing the target retires
+the session. This slice covers static responses with inline scripts and
+does not provide subresource loading or per-client inspector isolation.
