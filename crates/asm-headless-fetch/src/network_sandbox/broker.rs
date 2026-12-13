@@ -15,7 +15,7 @@ use rustix::io::{Errno, retry_on_intr};
 use rustix::net::{AddressFamily, AncillaryDrain, RecvAncillaryMessage, RecvFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
     sendmsg, shutdown, socketpair};
-use services::file_task::{Parent, walk};
+use services::file_task::{Parent, RetainedDirectory, walk};
 use services::shared_memory::{ReadOnlyMapping, ReadOnlyRegion, WritableRegion};
 
 const PATH: usize = libc::PATH_MAX as usize;
@@ -123,8 +123,9 @@ impl Broker {
             parent = walk(Some(pinned), Path::new(name))?;
             path.push(name);
         }
+        let directory = RetainedDirectory::new(Parent::new(&path, parent.as_fd())?)?;
         let grant = Grant { path: path.clone(), parent, file: false };
-        self.policy.cache.set(grant).map_err(|_| io::ErrorKind::AlreadyExists)?;
+        self.policy.cache.set(CacheGrant { grant, directory }).map_err(|_| io::ErrorKind::AlreadyExists)?;
         Ok(path)
     }
 
@@ -271,11 +272,17 @@ impl Grant {
 }
 
 #[derive(Debug)]
+struct CacheGrant {
+    grant: Grant,
+    directory: RetainedDirectory,
+}
+
+#[derive(Debug)]
 struct Policy {
     system: Vec<PathBuf>,
     grants: Vec<Grant>,
     downloads: OnceLock<Grant>,
-    cache: OnceLock<Grant>,
+    cache: OnceLock<CacheGrant>,
     log: OnceLock<Grant>,
     anchor: Option<File>,
 }
@@ -304,7 +311,7 @@ impl Policy {
     }
 
     fn grants(&self) -> impl Iterator<Item = &Grant> {
-        self.cache.get().into_iter().chain(&self.grants).chain(self.downloads.get()).chain(self.log.get())
+        self.cache.get().map(|cache| &cache.grant).into_iter().chain(&self.grants).chain(self.downloads.get()).chain(self.log.get())
     }
 
     fn context<'a>(&self, path: &'a Path) -> Option<(&OwnedFd, &'a Path)> {
@@ -335,7 +342,9 @@ impl Policy {
             path.as_os_str().as_bytes() == format!("/proc/self/fd/{}", anchor.as_raw_fd()).as_bytes());
         let root = self.grants().find(|grant| !grant.file && grant.path == path);
         let mut length = 0;
-        let parent = context.map(|item| context_parent(item, path)).transpose()?;
+        let cache = self.cache.get().filter(|cache| context.is_some_and(|(root, relative)|
+            root.as_raw_fd() == cache.grant.parent.as_raw_fd() && relative.components().count() == 1));
+        let parent = context.map(|item| context_parent(item, path, self.cache.get())).transpose()?;
         let (dir, file) = match &parent {
             Some((fd, leaf)) => (fd.as_fd(), leaf.as_c_str()),
             None => root.map_or((fs::CWD, name), |grant| (grant.parent.as_fd(), c".")),
@@ -350,11 +359,14 @@ impl Policy {
                 let flags = OFlags::from_bits_retain(arg as u32) | OFlags::CLOEXEC;
                 let mode = if flags.contains(OFlags::CREATE) { Mode::RUSR | Mode::WUSR } else { Mode::empty() };
                 *opened = Some(if writable {
-                    let pinned = Parent::new(path.parent().ok_or(Errno::ACCESS)?, dir)?;
                     let flags = if flags & OFlags::ACCMODE == OFlags::RDONLY {
                         flags - OFlags::NONBLOCK
                     } else { flags };
-                    pinned.open(file, flags, mode)?
+                    if let Some(cache) = cache {
+                        cache.directory.open(file, flags, mode)?
+                    } else {
+                        Parent::new(path.parent().ok_or(Errno::ACCESS)?, dir)?.open(file, flags, mode)?
+                    }
                 } else if file.to_bytes().starts_with(b"/") {
                     fs::open(file, flags, mode)?
                 } else {
@@ -393,9 +405,13 @@ impl Policy {
                 let source = path.parent().ok_or(Errno::ACCESS)?;
                 if dest.parent() == Some(source) {
                     let leaf = CString::new(dest.file_name().ok_or(Errno::ACCESS)?.as_bytes()).map_err(|_| Errno::INVAL)?;
-                    Parent::new(source, dir)?.rename(file, &leaf)?;
+                    if let Some(cache) = cache {
+                        cache.directory.rename(file, &leaf)?;
+                    } else {
+                        Parent::new(source, dir)?.rename(file, &leaf)?;
+                    }
                 } else {
-                    let (to, leaf) = context_parent(target, dest)?;
+                    let (to, leaf) = context_parent(target, dest, self.cache.get())?;
                     fs::renameat(dir, file, to, leaf.as_c_str())?;
                 }
                 0
@@ -406,9 +422,14 @@ impl Policy {
     }
 }
 
-fn context_parent((root, relative): (&OwnedFd, &Path), path: &Path) -> rustix::io::Result<(OwnedFd, CString)> {
+fn context_parent((root, relative): (&OwnedFd, &Path), path: &Path, cache: Option<&CacheGrant>) -> rustix::io::Result<(OwnedFd, CString)> {
     let parent = relative.parent().ok_or(Errno::ACCESS)?;
-    let dir = if parent.as_os_str().is_empty() { rustix::io::fcntl_dupfd_cloexec(root, 0)? } else {
+    let dir = if parent.as_os_str().is_empty() {
+        rustix::io::fcntl_dupfd_cloexec(root, 0)?
+    } else if let Some(cache) = cache.filter(|cache| cache.grant.parent.as_raw_fd() == root.as_raw_fd() && parent.components().count() == 1) {
+        let component = CString::new(parent.as_os_str().as_bytes()).map_err(|_| Errno::INVAL)?;
+        cache.directory.open_directory(&component)?
+    } else {
         let base = path.ancestors().nth(relative.components().count()).ok_or(Errno::ACCESS)?;
         walk(Some(Parent::new(base, root.as_fd())?), parent)?
     };

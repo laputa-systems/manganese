@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,9 @@ use rustix::io::{Errno, Result};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 
 const DIRECTORY: OFlags = OFlags::DIRECTORY.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+mod retained_directory;
+pub use retained_directory::RetainedDirectory;
 
 /// A directory path and the descriptor whose identity must match before use.
 #[derive(Debug)]
@@ -53,18 +57,9 @@ impl<'a> Parent<'a> {
     /// Returns the identity, deadline or file operation error.
     pub fn open(&self, leaf: &CStr, flags: OFlags, mode: Mode) -> Result<OwnedFd> {
         check_leaf(leaf)?;
-        let flags = if flags.contains(OFlags::CREATE | OFlags::EXCL) {
-            flags - OFlags::CLOEXEC - OFlags::NONBLOCK - OFlags::NOFOLLOW
-        } else {
-            flags | OFlags::NOFOLLOW
-        };
         bounded(|| {
             self.enter()?;
-            if flags & OFlags::ACCMODE == OFlags::RDONLY && !flags.contains(OFlags::DIRECTORY)
-                && is_fifo(leaf)? {
-                return Err(Errno::INVAL);
-            }
-            fs::open(leaf, flags, mode)
+            open_leaf(leaf, flags, mode)
         })
     }
 
@@ -90,10 +85,27 @@ impl<'a> Parent<'a> {
         check_leaf(to)?;
         bounded(|| {
             self.enter()?;
-            // SAFETY: both names are single NUL-terminated components of the verified cwd.
-            check(unsafe { libc::syscall(libc::SYS_rename, from.as_ptr(), to.as_ptr()) })
+            rename_leaf(from, to)
         })
     }
+}
+
+fn rename_leaf(from: &CStr, to: &CStr) -> Result<()> {
+    // SAFETY: both names are single NUL-terminated components of the verified cwd.
+    check(unsafe { libc::syscall(libc::SYS_rename, from.as_ptr(), to.as_ptr()) })
+}
+
+fn open_leaf(leaf: &CStr, flags: OFlags, mode: Mode) -> Result<OwnedFd> {
+    let flags = if flags.contains(OFlags::CREATE | OFlags::EXCL) {
+        flags - OFlags::CLOEXEC - OFlags::NONBLOCK - OFlags::NOFOLLOW
+    } else {
+        flags | OFlags::NOFOLLOW
+    };
+    if flags & OFlags::ACCMODE == OFlags::RDONLY && !flags.contains(OFlags::DIRECTORY)
+        && is_fifo(leaf)? {
+        return Err(Errno::INVAL);
+    }
+    fs::open(leaf, flags, mode)
 }
 
 fn is_fifo(leaf: &CStr) -> Result<bool> {
@@ -202,47 +214,79 @@ fn bounded<T: Reply>(operation: impl Fn() -> Result<T>) -> Result<T> {
 
 fn execute<T: Reply>(deadline: Instant, operation: impl Fn() -> Result<T>) -> Result<T> {
     if Instant::now() >= deadline { return Err(Errno::TIMEDOUT); }
+    let child = spawn(|socket| respond(socket, operation()))?;
+    let ready = wait_ready(&child.socket, deadline);
+    if ready.is_err() { child.terminate(); }
+    let status = child.reap();
+    ready?;
+    status?;
+    receive(&child.socket)
+}
+
+#[derive(Debug)]
+struct Child {
+    pid: libc::pid_t,
+    socket: UnixStream,
+}
+
+impl Child {
+    fn terminate(&self) {
+        // SAFETY: this child has not been reaped and its PID cannot be reused.
+        unsafe { libc::kill(self.pid, libc::SIGKILL); }
+    }
+
+    fn reap(&self) -> Result<()> {
+        let mut status = 0;
+        rustix::io::retry_on_intr(|| {
+            // SAFETY: status is writable and pid names exactly this child.
+            if unsafe { libc::waitpid(self.pid, &raw mut status, 0) } < 0 { Err(last_error()) } else { Ok(()) }
+        })?;
+        if status != 0 { return Err(Errno::IO); }
+        Ok(())
+    }
+}
+
+fn spawn(run: impl FnOnce(&UnixStream) -> bool) -> Result<Child> {
     let (reader, writer) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
-    let reader = std::os::unix::net::UnixStream::from(reader);
-    let writer = std::os::unix::net::UnixStream::from(writer);
+    let writer = UnixStream::from(writer);
     // SAFETY: only preallocated, signal-safe file and socket operations run in the child.
     // The private cwd is discarded by _exit without unwinding the forked Rust stack.
     let pid = unsafe { libc::syscall(libc::SYS_fork) } as libc::pid_t;
     if pid < 0 { return Err(last_error()); }
     if pid == 0 {
-        let result = operation();
-        let status = result.as_ref().err().map_or(0, |e| e.raw_os_error()).to_ne_bytes();
-        let sent = match result.as_ref().ok().and_then(Reply::descriptor) {
-            Some(fd) => crate::send_with_descriptor(&writer, &status, fd).ok(),
-            None => rustix::net::send(&writer, &status, rustix::net::SendFlags::NOSIGNAL).ok(),
-        };
+        drop(reader);
+        let success = run(&writer);
         // SAFETY: terminate only the fork child.
-        unsafe { libc::_exit(i32::from(sent != Some(status.len()))) }
+        unsafe { libc::_exit(i32::from(!success)) }
     }
-    drop(writer);
-    let ready = loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break Err(Errno::TIMEDOUT) };
-        let timeout = remaining.try_into().map_err(|_| Errno::INVAL);
-        let mut fds = [PollFd::new(&reader, PollFlags::IN)];
-        match timeout.and_then(|t| poll(&mut fds, Some(&t))) {
-            Err(Errno::INTR) => continue,
-            Ok(0) => break Err(Errno::TIMEDOUT),
-            result => break result,
-        }
+    Ok(Child { pid, socket: UnixStream::from(reader) })
+}
+
+fn respond<T: Reply>(writer: &UnixStream, result: Result<T>) -> bool {
+    let status = result.as_ref().err().map_or(0, |e| e.raw_os_error()).to_ne_bytes();
+    let sent = match result.as_ref().ok().and_then(Reply::descriptor) {
+        Some(fd) => crate::send_with_descriptor(writer, &status, fd).ok(),
+        None => rustix::net::send(writer, &status, rustix::net::SendFlags::NOSIGNAL).ok(),
     };
-    if ready.is_err() {
-        // SAFETY: pid names our unreaped child.
-        unsafe { libc::kill(pid, libc::SIGKILL); }
+    sent == Some(status.len())
+}
+
+fn wait_ready(reader: &UnixStream, deadline: Instant) -> Result<()> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now()).ok_or(Errno::TIMEDOUT)?;
+        let timeout = remaining.try_into().map_err(|_| Errno::INVAL)?;
+        let mut fds = [PollFd::new(reader, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Err(Errno::INTR) => continue,
+            Ok(0) => return Err(Errno::TIMEDOUT),
+            result => return result.map(|_| ()),
+        }
     }
-    let mut status = 0;
-    rustix::io::retry_on_intr(|| {
-        // SAFETY: status is writable and pid names exactly the child above.
-        if unsafe { libc::waitpid(pid, &raw mut status, 0) } < 0 { Err(last_error()) } else { Ok(()) }
-    })?;
-    ready?;
-    if status != 0 { return Err(Errno::IO); }
+}
+
+fn receive<T: Reply>(reader: &UnixStream) -> Result<T> {
     let mut bytes = [0; 4];
-    let (count, fd) = crate::receive_with_descriptor(&reader, &mut bytes).map_err(|_| Errno::IO)?;
+    let (count, fd) = crate::receive_with_descriptor(reader, &mut bytes).map_err(|_| Errno::IO)?;
     if count != bytes.len() { return Err(Errno::IO); }
     let error = i32::from_ne_bytes(bytes);
     if error != 0 { return Err(Errno::from_raw_os_error(error)); }
@@ -252,6 +296,34 @@ fn execute<T: Reply>(deadline: Instant, operation: impl Fn() -> Result<T>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_directory_follows_the_pin_after_replacement() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("retained-parent-{}", std::process::id()));
+        let current = root.join("current");
+        let moved = root.join("moved");
+        std::fs::create_dir_all(current.join("index-dir"))?;
+        let pin = walk(None, &current)?;
+        let directory = RetainedDirectory::new(Parent::new(&current, pin.as_fd())?)?;
+        std::fs::rename(&current, &moved)?;
+        std::fs::create_dir(&current)?;
+        std::fs::write(current.join("entry"), b"decoy")?;
+        std::os::unix::fs::symlink(&current, moved.join("link"))?;
+        assert!(directory.open_directory(c"link").is_err());
+        assert_eq!(directory.rename(c"entry", c"../escape"), Err(Errno::INVAL));
+        let index = directory.open_directory(c"index-dir")?;
+        assert_eq!(fs::fstat(index)?.st_ino, fs::stat(moved.join("index-dir"))?.st_ino);
+        let fd = directory.open(c"stage", OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY, Mode::RWXU)?;
+        std::io::Write::write_all(&mut File::from(fd), b"cached")?;
+        directory.rename(c"stage", c"entry")?;
+        let mut entry = File::from(directory.open(c"entry", OFlags::RDONLY, Mode::empty())?);
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes)?;
+        assert_eq!(bytes, b"cached");
+        assert_eq!(std::fs::read(current.join("entry"))?, b"decoy");
+        drop(directory);
+        std::fs::remove_dir_all(root)
+    }
 
     #[test]
     fn replaced_parent_cannot_redirect_a_mutation() -> io::Result<()> {
