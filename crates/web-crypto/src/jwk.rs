@@ -22,11 +22,17 @@ impl std::fmt::Debug for JsonWebKey {
 pub(crate) fn import(jwk: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage], key_use: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
     if jwk.kty.as_deref() != Some("oct") { return Err(Error::Data); }
     let bytes = decode(jwk.k.as_deref().ok_or(Error::Data)?)?;
-    if !usages.is_empty() && jwk.key_use.as_deref().is_some_and(|value| value != key_use) { return Err(Error::Data); }
-    if let Some(ops) = &jwk.key_ops
-        && (ops.iter().enumerate().any(|(i, op)| ops[..i].contains(op)) || usages.iter().any(|usage| !ops.iter().any(|op| op == usage.name()))) { return Err(Error::Data); }
-    if jwk.ext == Some(false) && extractable == Extractability::Extractable { return Err(Error::Data); }
+    validate_policy(jwk.key_use.as_deref(), jwk.key_ops.as_deref(), jwk.ext, extractable, usages, key_use)?;
     Ok(bytes)
+}
+
+pub(crate) fn validate_policy(declared_use: Option<&str>, key_ops: Option<&[String]>, ext: Option<bool>,
+    extractable: Extractability, usages: &[KeyUsage], key_use: &str) -> Result<(), Error> {
+    if !usages.is_empty() && declared_use.is_some_and(|value| value != key_use) { return Err(Error::Data); }
+    if let Some(ops) = key_ops
+        && (ops.iter().enumerate().any(|(i, op)| ops[..i].contains(op)) || usages.iter().any(|usage| !ops.iter().any(|op| op == usage.name()))) { return Err(Error::Data); }
+    if ext == Some(false) && extractable == Extractability::Extractable { return Err(Error::Data); }
+    Ok(())
 }
 
 pub(crate) fn export(bytes: &[u8], usages: &[KeyUsage], alg: &str) -> JsonWebKey {
@@ -35,7 +41,7 @@ pub(crate) fn export(bytes: &[u8], usages: &[KeyUsage], alg: &str) -> JsonWebKey
 }
 
 impl KeyUsage {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Encrypt => "encrypt", Self::Decrypt => "decrypt", Self::WrapKey => "wrapKey", Self::UnwrapKey => "unwrapKey",
             Self::Sign => "sign", Self::Verify => "verify", Self::DeriveBits => "deriveBits", Self::DeriveKey => "deriveKey",
@@ -45,7 +51,7 @@ impl KeyUsage {
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn encode(bytes: &[u8]) -> String {
+pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let value = (u32::from(chunk[0]) << 16) | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8) | u32::from(*chunk.get(2).unwrap_or(&0));
@@ -57,7 +63,7 @@ fn encode(bytes: &[u8]) -> String {
     out
 }
 
-fn decode(text: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+pub(crate) fn decode(text: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
     if text.len() % 4 == 1 { return Err(Error::Data); }
     let mut out = Zeroizing::new(Vec::new());
     let mut value = 0u32;

@@ -1,6 +1,5 @@
-//! A bounded Web Crypto backend for raw symmetric keys and SHA hashes.
+//! A typed backend for Web Crypto keys, signatures, agreement and symmetric operations.
 //!
-//! Unsupported valid AES-GCM parameters and HKDF hashes return `Error::Unsupported`.
 //! This crate does not implement browser bindings or origin isolation.
 
 use graviola::aead::AesGcm;
@@ -11,8 +10,24 @@ use hmac::{Hmac as Sha1Hmac, KeyInit, Mac};
 use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
+mod aes_gcm_parameters;
+mod aes_modes;
+mod derived_key;
+mod ec;
 mod jwk;
+mod okp;
+mod rsa_keys;
+#[doc(inline)]
+pub use aes_modes::{AesCtrKey, AesKwKey};
+#[doc(inline)]
+pub use derived_key::{DerivedKey, DerivedKeyAlgorithm};
+#[doc(inline)]
+pub use ec::{EcAlgorithm, EcJsonWebKey, EcKeyPair, EcPrivateKey, EcPublicKey, NamedCurve};
 pub use jwk::JsonWebKey;
+#[doc(inline)]
+pub use okp::{OkpAlgorithm, OkpJsonWebKey, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
+#[doc(inline)]
+pub use rsa_keys::{RsaAlgorithm, RsaJsonWebKey, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Web Crypto failure categories. `Unsupported` denotes a valid operation outside this backend.
@@ -74,6 +89,16 @@ pub enum KeyUsage {
 pub fn get_random_values(bytes: &mut [u8]) -> Result<(), Error> {
     if bytes.len() > 65536 { return Err(Error::QuotaExceeded); }
     graviola::random::fill(bytes).map_err(|_| Error::Operation)
+}
+
+/// Returns an RFC 9562 version 4 UUID using system entropy.
+pub fn random_uuid() -> Result<String, Error> {
+    let mut bytes = [0u8; 16];
+    get_random_values(&mut bytes)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    Ok(format!("{a:02x}{b:02x}{c:02x}{d:02x}-{e:02x}{f:02x}-{g:02x}{h:02x}-{i:02x}{j:02x}-{k:02x}{l:02x}{m:02x}{n:02x}{o:02x}{p:02x}"))
 }
 
 fn random_key_bytes(length_bits: u32) -> Result<Zeroizing<Vec<u8>>, Error> {
@@ -166,6 +191,16 @@ impl AesCbcKey {
     /// Encrypts with AES-CBC and PKCS#7 padding. The caller supplies a fresh unpredictable IV.
     pub fn encrypt(&self, iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::Encrypt)?;
+        self.encrypt_cbc(iv, plaintext)
+    }
+
+    /// Wraps key bytes already exported under their extractability policy.
+    pub fn wrap_key(&self, iv: &[u8], exported_key: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0.require(KeyUsage::WrapKey)?;
+        self.encrypt_cbc(iv, exported_key)
+    }
+
+    fn encrypt_cbc(&self, iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         let iv = iv.try_into().map_err(|_| Error::Operation)?;
         let padding = 16 - plaintext.len() % 16;
         let size = plaintext.len().checked_add(padding).ok_or(Error::Operation)?;
@@ -180,6 +215,15 @@ impl AesCbcKey {
     /// Decrypts AES-CBC and verifies PKCS#7 padding. CBC does not authenticate ciphertext.
     pub fn decrypt(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::Decrypt)?;
+        self.decrypt_cbc(iv, ciphertext).map(|mut plain| std::mem::take(&mut *plain))
+    }
+
+    pub fn unwrap_key(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        self.0.require(KeyUsage::UnwrapKey)?;
+        self.decrypt_cbc(iv, ciphertext)
+    }
+
+    fn decrypt_cbc(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
         let iv = iv.try_into().map_err(|_| Error::Operation)?;
         if ciphertext.is_empty() || ciphertext.len() % 16 != 0 { return Err(Error::Operation); }
         let mut result = Zeroizing::new(ciphertext.to_vec());
@@ -192,13 +236,15 @@ impl AesCbcKey {
         }
         if invalid != 0 { return Err(Error::Operation); }
         let plain_length = result.len() - usize::from(padding);
-        Ok(result[..plain_length].to_vec())
+        result[plain_length..].zeroize();
+        result.truncate(plain_length);
+        Ok(result)
     }
 }
 
 /// A raw AES-GCM key with Web Crypto usage and extractability restrictions.
 ///
-/// The provider supports 128- and 256-bit keys, 96-bit IVs and 128-bit tags.
+/// Hydrogen supports 128- and 256-bit keys.
 pub struct AesGcmKey(KeyMaterial);
 
 impl std::fmt::Debug for AesGcmKey {
@@ -224,7 +270,7 @@ impl AesGcmKey {
         }
         match bytes.len() {
             16 | 32 => Ok(Self(KeyMaterial::new(bytes, extractable, usages)?)),
-            24 => Err(Error::Unsupported),
+            24 => Err(Error::Operation),
             _ => Err(Error::Data),
         }
     }
@@ -248,31 +294,65 @@ impl AesGcmKey {
 
     pub fn encrypt(&self, iv: &[u8], aad: &[u8], tag_bits: u16, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::Encrypt)?;
-        let nonce = parameters(iv, aad, tag_bits, plaintext.len())?;
+        self.encrypt_gcm(iv, aad, tag_bits, plaintext)
+    }
+
+    /// Wraps key bytes already exported under their extractability policy.
+    pub fn wrap_key(&self, iv: &[u8], aad: &[u8], tag_bits: u16, exported_key: &[u8]) -> Result<Vec<u8>, Error> {
+        self.0.require(KeyUsage::WrapKey)?;
+        self.encrypt_gcm(iv, aad, tag_bits, exported_key)
+    }
+
+    fn encrypt_gcm(&self, iv: &[u8], aad: &[u8], tag_bits: u16, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
+        let tag_bytes = gcm_tag_bytes(tag_bits)?;
+        validate_gcm_sizes(iv, aad, plaintext.len())?;
         let mut result = plaintext.to_vec();
-        let mut tag = [0; 16];
-        AesGcm::new(&self.0.bytes).encrypt(nonce, aad, &mut result, &mut tag);
-        result.extend_from_slice(&tag);
+        let tag = if let (Ok(nonce), 16) = (iv.try_into(), tag_bytes) {
+            let mut tag = [0; 16];
+            AesGcm::new(&self.0.bytes).encrypt(nonce, aad, &mut result, &mut tag);
+            tag
+        } else {
+            aes_gcm_parameters::Gcm::new(&self.0.bytes, iv)?.encrypt(aad, &mut result)
+        };
+        result.extend_from_slice(&tag[..tag_bytes]);
         Ok(result)
     }
 
     pub fn decrypt(&self, iv: &[u8], aad: &[u8], tag_bits: u16, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::Decrypt)?;
-        let nonce = parameters(iv, aad, tag_bits, ciphertext.len().saturating_sub(16))?;
-        let split = ciphertext.len().checked_sub(16).ok_or(Error::Operation)?;
-        let mut result = ciphertext[..split].to_vec();
-        AesGcm::new(&self.0.bytes).decrypt(nonce, aad, &mut result, &ciphertext[split..]).map_err(|_| Error::Operation)?;
+        self.decrypt_gcm(iv, aad, tag_bits, ciphertext).map(|mut plain| std::mem::take(&mut *plain))
+    }
+
+    pub fn unwrap_key(&self, iv: &[u8], aad: &[u8], tag_bits: u16, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        self.0.require(KeyUsage::UnwrapKey)?;
+        self.decrypt_gcm(iv, aad, tag_bits, ciphertext)
+    }
+
+    fn decrypt_gcm(&self, iv: &[u8], aad: &[u8], tag_bits: u16, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let tag_bytes = gcm_tag_bytes(tag_bits)?;
+        let split = ciphertext.len().checked_sub(tag_bytes).ok_or(Error::Operation)?;
+        validate_gcm_sizes(iv, aad, split)?;
+        let (ciphertext, tag) = ciphertext.split_at(split);
+        let mut result = Zeroizing::new(ciphertext.to_vec());
+        if let (Ok(nonce), 16) = (iv.try_into(), tag_bytes) {
+            AesGcm::new(&self.0.bytes).decrypt(nonce, aad, &mut result, tag).map_err(|_| Error::Operation)?;
+        } else {
+            aes_gcm_parameters::Gcm::new(&self.0.bytes, iv)?.decrypt(aad, &mut result, tag)?;
+        }
         Ok(result)
     }
 }
 
-fn parameters<'a>(iv: &'a [u8], aad: &[u8], tag_bits: u16, data_len: usize) -> Result<&'a [u8; 12], Error> {
+fn gcm_tag_bytes(tag_bits: u16) -> Result<usize, Error> {
     if !matches!(tag_bits, 32 | 64 | 96 | 104 | 112 | 120 | 128) { return Err(Error::Operation); }
-    if (data_len as u64) > (1u64 << 36) - 32 || (aad.len() as u64) > u64::MAX / 8 || (iv.len() as u64) > u64::MAX / 8 {
+    Ok(usize::from(tag_bits / 8))
+}
+
+fn validate_gcm_sizes(iv: &[u8], aad: &[u8], data_len: usize) -> Result<(), Error> {
+    if iv.is_empty() || (data_len as u64) > (1u64 << 36) - 32 || (aad.len() as u64) > u64::MAX / 8 || (iv.len() as u64) > u64::MAX / 8 {
         return Err(Error::Operation);
     }
-    if tag_bits != 128 { return Err(Error::Unsupported); }
-    iv.try_into().map_err(|_| Error::Unsupported)
+    Ok(())
 }
 
 /// A raw HMAC key with an associated SHA hash and restricted usages.
@@ -389,7 +469,7 @@ fn verify<H: Hash>(key: &[u8], signature: &[u8], data: &[u8]) -> bool {
     hmac.verify(signature).is_ok()
 }
 
-/// A nonextractable raw HKDF key. Derivation supports SHA-256 and SHA-384.
+/// A nonextractable raw HKDF key.
 pub struct HkdfKey(KeyMaterial);
 
 impl std::fmt::Debug for HkdfKey {
@@ -406,19 +486,71 @@ impl HkdfKey {
 
     pub fn derive_bits(&self, hash: HashAlgorithm, salt: &[u8], info: &[u8], length_bits: usize) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::DeriveBits)?;
-        if length_bits % 8 != 0 { return Err(Error::Operation); }
-        let provider = match hash {
-            HashAlgorithm::Sha1 => return Err(Error::Unsupported),
-            HashAlgorithm::Sha256 => rustls_graviola::suites::TLS13_AES_128_GCM_SHA256.hkdf_provider,
-            HashAlgorithm::Sha384 => rustls_graviola::suites::TLS13_AES_256_GCM_SHA384.hkdf_provider,
-            HashAlgorithm::Sha512 => return Err(Error::Unsupported),
-        };
-        let expander = provider.extract_from_secret(Some(salt), &self.0.bytes);
-        if length_bits / 8 > 255 * expander.hash_len() { return Err(Error::Operation); }
-        let mut output = vec![0; length_bits / 8];
-        expander.expand_slice(&[info], &mut output).map_err(|_| Error::Operation)?;
-        Ok(output)
+        self.derive(HkdfParameters { hash, salt, info }, length_bits)
+            .map(|mut bytes| std::mem::take(&mut *bytes))
     }
+
+    pub fn derive_key(&self, params: HkdfParameters<'_>, algorithm: DerivedKeyAlgorithm,
+                      extractable: Extractability, usages: &[KeyUsage]) -> Result<DerivedKey, Error> {
+        self.0.require(KeyUsage::DeriveKey)?;
+        let bytes = self.derive(params, algorithm.length_bits()?)?;
+        algorithm.import(&bytes, extractable, usages)
+    }
+
+    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { Err(Error::Unsupported) }
+
+    fn derive(&self, params: HkdfParameters<'_>, length: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if !length.is_multiple_of(8) { return Err(Error::Operation); }
+        match params.hash {
+            HashAlgorithm::Sha1 => hkdf_expand(20, length / 8, &self.0.bytes, params, |key, parts, out| {
+                let mut hmac = Sha1Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
+                for part in parts { hmac.update(part); }
+                let mut digest = hmac.finalize().into_bytes();
+                out.copy_from_slice(&digest);
+                digest.zeroize();
+            }),
+            HashAlgorithm::Sha256 => hkdf::<Sha256>(&self.0.bytes, params, length / 8),
+            HashAlgorithm::Sha384 => hkdf::<Sha384>(&self.0.bytes, params, length / 8),
+            HashAlgorithm::Sha512 => hkdf::<Sha512>(&self.0.bytes, params, length / 8),
+        }
+    }
+}
+
+/// Parameters for deriving key material with HKDF.
+#[derive(Clone, Copy, Debug)]
+pub struct HkdfParameters<'a> {
+    pub hash: HashAlgorithm,
+    pub salt: &'a [u8],
+    pub info: &'a [u8],
+}
+
+fn hkdf<H: Hash>(key: &[u8], params: HkdfParameters<'_>, length: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    hkdf_expand(H::zeroed_output().as_ref().len(), length, key, params, |key, parts, out| {
+        let mut hmac = Hmac::<H>::new(key);
+        for part in parts { hmac.update(part); }
+        let mut digest = hmac.finish();
+        out.copy_from_slice(digest.as_ref());
+        digest.as_mut().zeroize();
+    })
+}
+
+fn hkdf_expand(digest_size: usize, length: usize, input: &[u8], params: HkdfParameters<'_>,
+               mac: impl Fn(&[u8], &[&[u8]], &mut [u8])) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let blocks = u8::try_from(length.div_ceil(digest_size)).map_err(|_| Error::Operation)?;
+    let mut output = Zeroizing::new(Vec::with_capacity(length));
+    let mut key = Zeroizing::new(vec![0; digest_size]);
+    mac(params.salt, &[input], &mut key);
+    let mut previous = Zeroizing::new(vec![0; digest_size]);
+    let mut next = Zeroizing::new(vec![0; digest_size]);
+    let mut used = 0;
+    for index in 1..=blocks {
+        mac(&key, &[&previous[..used], params.info, &[index]], &mut next);
+        std::mem::swap(&mut previous, &mut next);
+        used = digest_size;
+        let take = (length - output.len()).min(digest_size);
+        output.extend_from_slice(&previous[..take]);
+    }
+    Ok(output)
 }
 
 /// Hash choices for PBKDF2.
@@ -456,6 +588,13 @@ impl Pbkdf2Key {
         self.0.require(KeyUsage::DeriveBits)?;
         let length = length_bits.ok_or(Error::Operation)?;
         self.derive(hash, salt, iterations, length)
+    }
+
+    pub fn derive_key(&self, params: Pbkdf2Parameters<'_>, algorithm: DerivedKeyAlgorithm,
+                      extractable: Extractability, usages: &[KeyUsage]) -> Result<DerivedKey, Error> {
+        self.0.require(KeyUsage::DeriveKey)?;
+        let bytes = Zeroizing::new(self.derive(params.hash, params.salt, params.iterations, algorithm.length_bits()?)?);
+        algorithm.import(&bytes, extractable, usages)
     }
 
     /// Derives an AES-GCM key using the password's derive-key permission.

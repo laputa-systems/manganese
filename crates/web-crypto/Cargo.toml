@@ -5,8 +5,20 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+aes = { version = "=0.8.4", features = ["zeroize"] }
 graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
+ghash = { version = "=0.5.1", features = ["zeroize"] }
+polyval = { version = "=0.6.2", features = ["zeroize"] }
 zeroize = "=1.9.2"
-rustls-graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
 sha1 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
 hmac = { version = "=0.13.0", features = ["zeroize"] }
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa"] }
+p384 = { version = "=0.13.1", default-features = false, features = ["ecdsa"] }
+pkcs8 = { version = "=0.10.2", features = ["alloc"] }
+rsa = { version = "=0.10.0", default-features = false, features = ["encoding", "hazmat", "pkcs1v15", "sha1"] }
+sec1 = { version = "=0.7.3", default-features = false, features = ["der"] }
+subtle = "=2.6.1"
+
+[dev-dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
