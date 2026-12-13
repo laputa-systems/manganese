@@ -19,7 +19,7 @@ def main() -> None:
         if not projected:
             data = bytes([rng.choice((0, 32, 128, 160)) | data[0]]) + data[1:]
         if rng.randrange(2):
-            data = corpus.indexed(data, rng)
+            data = corpus.indexed(data, rng, range(14))
         if rng.randrange(2):
             data = corpus.stateful(data, rng)
         if projected:

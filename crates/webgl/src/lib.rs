@@ -172,15 +172,16 @@ fn covers(polygon: &[[i32; 2]], [x,y]: [i32; 2]) -> bool {
     inside
 }
 
-/// Triangle assembly order for indexed draws.
+/// Primitive assembly order for indexed draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Primitive { Triangles, TriangleStrip, TriangleFan }
+pub enum Primitive { Points, Lines, LineStrip, LineLoop, Triangles, TriangleStrip, TriangleFan }
 
 /// WebGL1 element array data in native component order.
 #[derive(Clone, Copy, Debug)]
 pub enum Elements<'a> { Bytes(&'a [u8]), Shorts(&'a [u16]) }
 
 struct Vertex {
+    size: f32,
     clip: [f32; 4],
     varyings: Vec<f32>,
 }
@@ -192,15 +193,23 @@ struct Plane {
 }
 
 impl Plane {
-    fn setup(vertices: [&Vertex; 3], [near,far]: [f32; 2]) -> Self {
-        let p = vertices.map(|v| project(v.clip));
+    fn setup(vertices: [&Vertex; 3], [near,far]: [f32; 2], mode: Primitive) -> Self {
+        let mut p = vertices.map(|v| project(v.clip));
         let w = vertices.map(|v| v.clip[3]);
         let values = vertices.map(|v| v.varyings.as_slice());
         let y = vertices.map(|v| v.clip[1]);
         let min = y[0].min(y[1]).min(y[2]);
         let first = (2 + usize::from(min == y[0]) + 2*usize::from(min == y[1])) % 3;
         let max = w[0].max(w[1]).max(w[2]);
-        let a = (first + usize::from(max == w[(first+1)%3]) + 2*usize::from(max == w[(first+2)%3])) % 3;
+        let a = match mode {
+            Primitive::Lines => {
+                let [x,y] = p[1];
+                p[2] = [x.wrapping_add(y.wrapping_sub(p[0][1])), y.wrapping_add(p[0][0].wrapping_sub(x))];
+                0
+            }
+            Primitive::Points => 0,
+            _ => (first + usize::from(max == w[(first+1)%3]) + 2*usize::from(max == w[(first+2)%3])) % 3,
+        };
         let b = (a+1)%3;
         let c = (a+2)%3;
         let delta = |i: usize| std::array::from_fn(|j| p[i][j].wrapping_sub(p[a][j]) as f32 / SUBPIXELS as f32);
@@ -218,7 +227,7 @@ impl Plane {
             coefficients.push([sum(dx), sum(dy), values[a][i]*r]);
         }
         let z = vertices.map(|v| (v.clip[2]+v.clip[3])*0.5*reciprocal(v.clip[3]));
-        let d = (far-near)/(u*t-s*v);
+        let d = if mode == Primitive::Points { 0. } else { (far-near)/(u*t-s*v) };
         let (z1,z2) = (z[b]-z[a],z[c]-z[a]);
         let depth = [(t*z1-v*z2)*d, (u*z2-s*z1)*d, z[a]*(far-near)+near];
         Self { origin: p[a], coefficients, depth }
@@ -304,13 +313,18 @@ impl Context {
 
     /// Draw three attribute sets with finite homogeneous positions.
     pub fn draw_arrays(&mut self, attributes: [&[(&str, &[f32])]; 3]) -> Option<()> {
-        let [a,b,c] = attributes;
-        let vertices = [self.vertex(a)?, self.vertex(b)?, self.vertex(c)?];
-        self.rasterize(vertices.each_ref());
+        self.draw_primitives(Primitive::Triangles, &attributes)
+    }
+
+    /// Validate all vertices before assembling non-indexed primitives in input order.
+    pub fn draw_primitives(&mut self, mode: Primitive, attributes: &[&[(&str, &[f32])]]) -> Option<()> {
+        let vertices: Vec<_> = attributes.iter().map(|inputs| self.vertex(inputs)).collect::<Option<_>>()?;
+        let indices: Vec<_> = (0..vertices.len()).collect();
+        self.assemble(mode, &indices, |i| &vertices[i]);
         Some(())
     }
 
-    /// Draw indexed triangles with the same position and texcoord mapping as
+    /// Draw indexed primitives with the same position and texcoord mapping as
     /// draw_triangle. Validate the entire element array before writing pixels.
     pub fn draw_elements(&mut self, mode: Primitive, points: &[[u8; 2]], flip: [bool; 2],
                          elements: Elements<'_>) -> Option<()> {
@@ -328,10 +342,27 @@ impl Context {
             let (position, uv) = attributes(point, flip)?;
             vertices[index] = Some(self.vertex(&[("position", &position), ("texcoord", &uv)])?);
         }
+        self.assemble(mode, &indices, |i| vertices[i].as_ref().expect("validated element"));
+        Some(())
+    }
+
+    fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
         let mut draw = |order: [usize; 3]| {
-            self.rasterize(order.map(|i| vertices[i].as_ref().expect("validated element")));
+            self.rasterize(order.map(get));
         };
         match mode {
+            Primitive::Points => {
+                for &i in indices { self.point(get(i)); }
+            }
+            Primitive::Lines => {
+                for &[a,b] in indices.as_chunks::<2>().0 { self.line(get(a), get(b)); }
+            }
+            Primitive::LineStrip | Primitive::LineLoop => {
+                for &[a,b] in indices.array_windows::<2>() { self.line(get(a), get(b)); }
+                if mode == Primitive::LineLoop && indices.len() > 1 {
+                    self.line(get(indices[indices.len()-1]), get(indices[0]));
+                }
+            }
             Primitive::Triangles => {
                 for &triangle in indices.as_chunks::<3>().0 { draw(triangle); }
             }
@@ -344,18 +375,43 @@ impl Context {
                 for &[a,b] in indices[1..].array_windows::<2>() { draw([indices[0],a,b]); }
             }
         }
-        Some(())
     }
 
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
-        let (clip, varyings) = self.program.vertex(&self.textures, inputs)?;
-        clip.iter().all(|v| v.is_finite()).then_some(Vertex { clip, varyings })
+        let (clip, varyings, size) = self.program.vertex(&self.textures, inputs)?;
+        clip.iter().all(|v| v.is_finite()).then_some(Vertex { clip, varyings, size })
     }
 
     fn rasterize(&mut self, vertices: [&Vertex; 3]) {
-        let polygon = clip(vertices.map(|v| v.clip).to_vec());
+        self.fill(vertices, Primitive::Triangles, vertices.map(|v| v.clip).to_vec());
+    }
+
+    fn point(&mut self, vertex: &Vertex) {
+        let [x,y,z,w] = vertex.clip;
+        let radius = vertex.size.clamp(1.,1023.)*w/16.;
+        let corners = [[-1.,1.], [1.,1.], [1.,-1.], [-1.,-1.]];
+        self.fill([vertex;3], Primitive::Points, corners.map(|[u,v]| [x+u*radius,y+v*radius,z,w]).to_vec());
+    }
+
+    fn line(&mut self, start: &Vertex, end: &Vertex) {
+        let (a,b) = (end.clip,start.clip);
+        if a[3] <= 0. && b[3] <= 0. { return; }
+        let dx = b[0]/b[3]-a[0]/a[3];
+        let dy = b[1]/b[3]-a[1]/a[3];
+        if dx == 0. && dy == 0. { return; }
+        let axis = usize::from((dx > -dy) == (dx > dy));
+        let offset = |mut p: [f32;4], side: f32| {
+            p[axis] += side*p[3]/16.;
+            p
+        };
+        let corners = vec![offset(a,1.), offset(b,1.), offset(b,-1.), offset(a,-1.)];
+        self.fill([end,start,start], Primitive::Lines, corners);
+    }
+
+    fn fill(&mut self, vertices: [&Vertex; 3], mode: Primitive, corners: Vec<[f32;4]>) {
+        let polygon = clip(corners);
         if polygon.len() < 3 { return; }
-        let plane = Plane::setup(vertices, self.depth_range);
+        let plane = Plane::setup(vertices, self.depth_range, mode);
         let (xs, ys) = self.bounds();
         for y in ys {
             for x in xs.clone() {
@@ -397,6 +453,21 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonindexed_line_loop_closes_and_points_use_shader_size() {
+        let mut gl = Context::new(Texture::rgba8(1,1,&[255;4]).unwrap());
+        let data = [[4,4],[12,4],[12,12],[4,12]].map(|p| attributes(p, [false;2]).unwrap());
+        let attrs = data.each_ref().map(|(p,t)| [("position", &p[..]), ("texcoord", &t[..])]);
+        let inputs = attrs.each_ref().map(|a| &a[..]);
+        gl.draw_primitives(Primitive::LineStrip, &inputs).unwrap();
+        assert_eq!(gl.pixels[8][3], [0;4]);
+        gl.draw_primitives(Primitive::LineLoop, &inputs).unwrap();
+        assert_eq!(gl.pixels[8][3], [255;4]);
+        gl.clear([0;4]);
+        gl.draw_primitives(Primitive::Points, &inputs).unwrap();
+        assert_eq!(gl.pixels.iter().flatten().filter(|&&p| p == [255;4]).count(), 40);
+    }
 
     #[test]
     fn projection_snaps_to_sixteenths_and_clips_all_planes() {

@@ -28,12 +28,12 @@ def stateful(data: bytes, rng: random.Random) -> bytes:
     return bytes(frame)
 
 
-def indexed(data: bytes, rng: random.Random) -> bytes:
+def indexed(data: bytes, rng: random.Random, modes: range = range(6)) -> bytes:
     start = 10 + 4*(data[0] & 15)*data[1]
     frame = bytearray(data[:start])
     frame[0] |= 16
     for i in range(start, len(data), 7):
-        frame.extend([data[i], rng.randrange(6), *data[i+1:i+7], *rng.choices(range(17), k=2)])
+        frame.extend([data[i], rng.choice(modes), *data[i+1:i+7], *rng.choices(range(17), k=2)])
         frame.extend(rng.sample(range(4), 4) + rng.choices(range(4), k=2))
     return bytes(frame)
 
@@ -68,6 +68,8 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
         yield lane, f'control-{i}', stateful(bytes([160 | data[0]]) + data[1:], rng)
     for i in range(32):
         yield lane, f'perspective-{i}', b'\xfe' + generate(rng, sizes, 5)
+    for i in range(32):
+        yield lane, f'primitives-{i}', indexed(generate(rng, sizes, 4), rng, range(6,14))
     for i, probe in enumerate(validation(holdout)):
         yield lane, f'status-{i}', probe
 

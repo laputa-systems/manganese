@@ -101,8 +101,26 @@ def main() -> None:
         for peer in peers:
             if peer.ask(request) != expected:
                 raise ValueError(f'{peer.role} differs on perspective clipping')
+        corners = [(4,4),(12,4),(12,12),(4,12)]
+        for mode in range(6,14):
+            request = bytes([17,1,0,0,16,16]) + clear + texels[0]
+            request += bytes([0,mode, 4,4,12,4,12,12,4,12, 0,1,2,3,3,3])
+            expected = bytearray([1])
+            kind = (mode-6)%4
+            for y in range(16):
+                for x in range(16):
+                    if kind == 0:
+                        hit = any(abs(x+0.5-u) < 0.5+u/8 and abs(y+0.5-v) < 0.5+u/8 for u,v in corners)
+                    else:
+                        hit = (4 <= x < 12 and y in (3,11)) or (
+                            4 <= y < 12 and ((kind >= 2 and x == 11) or (kind == 3 and x == 3)))
+                    expected.extend(texels[0] if hit else clear)
+            for peer in peers:
+                if peer.ask(request) != expected:
+                    raise ValueError(f'{peer.role} differs on {mode=}')
+        for peer in peers:
             peer.finish()
-    print('anchor 19 exact readbacks, 4864 RGBA pixels')
+    print('anchor 27 exact readbacks, 6912 RGBA pixels')
 
 
 if __name__ == '__main__':

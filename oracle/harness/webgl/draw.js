@@ -88,7 +88,7 @@
             x+rw > 16 || y+rh > 16 || data.length < start || (data.length-start)%stride) return [0];
         for (let i=start; i<data.length; i+=stride) {
             if (data[i] > (state ? 127 : 3)) return [0];
-            if (indexed && (data[i+1] > 5 || data.slice(i+10,i+16).some(v => v >= 4))) return [0];
+            if (indexed && (data[i+1] > 13 || data.slice(i+10,i+16).some(v => v >= 4))) return [0];
             if (data.slice(i+(indexed ? 2 : 1),i+(indexed ? 10 : 7)).some(v => v > 16)) return [0];
         }
         gl.disable(gl.SCISSOR_TEST);
@@ -124,10 +124,11 @@
             gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STREAM_DRAW);
             if (indexed) {
                 const kind = data[i+1];
-                const mode = [gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][kind%3];
-                const Index = kind < 3 ? Uint8Array : Uint16Array;
+                const mode = kind >= 6 ? [gl.POINTS,gl.LINES,gl.LINE_STRIP,gl.LINE_LOOP][(kind-6)%4] : [gl.TRIANGLES, gl.TRIANGLE_STRIP, gl.TRIANGLE_FAN][kind%3];
+                const bytes = kind < 3 || (kind >= 6 && kind < 10);
+                const Index = bytes ? Uint8Array : Uint16Array;
                 gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Index(data.slice(i+10,i+16)), gl.STREAM_DRAW);
-                gl.drawElements(mode, 6, kind < 3 ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT, 0);
+                gl.drawElements(mode, 6, bytes ? gl.UNSIGNED_BYTE : gl.UNSIGNED_SHORT, 0);
             } else {
                 gl.drawArrays(gl.TRIANGLES, 0, 3);
             }

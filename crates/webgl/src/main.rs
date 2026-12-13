@@ -61,6 +61,10 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         let flip = [flags & 1 != 0, flags & 2 != 0];
         if indexed {
             let mode = match draw[1] {
+                6 | 10 => Primitive::Points,
+                7 | 11 => Primitive::Lines,
+                8 | 12 => Primitive::LineStrip,
+                9 | 13 => Primitive::LineLoop,
                 0 | 3 => Primitive::Triangles,
                 1 | 4 => Primitive::TriangleStrip,
                 2 | 5 => Primitive::TriangleFan,
@@ -69,7 +73,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
             let points = draw[2..10].as_chunks::<2>().0;
             if points.iter().flatten().any(|&v| v > 16) { return None; }
             let indices = &draw[10..];
-            if draw[1] < 3 {
+            if matches!(draw[1], 0..=2 | 6..=9) {
                 context.draw_elements(mode, points, flip, Elements::Bytes(indices))?;
             } else {
                 let words = indices.first_chunk::<6>()?.map(u16::from);

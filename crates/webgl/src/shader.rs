@@ -161,7 +161,7 @@ impl Program {
     }
 
     pub(super) fn vertex(&mut self, texture: &Units, attributes: &[(&str, &[f32])])
-        -> Option<([f32; 4], Vec<f32>)>
+        -> Option<([f32; 4], Vec<f32>, f32)>
     {
         let stage = &mut self.vertex;
         for (name, var) in &stage.vars {
@@ -176,7 +176,8 @@ impl Program {
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
         }
-        Some((position, data))
+        let size = stage.vars["gl_PointSize"].slot.map_or(1., |slot| stage.values[slot][0]);
+        Some((position, data, size))
     }
 
     pub(super) fn fragment(&mut self, texture: &Units, mut inputs: impl Iterator<Item=f32>)
@@ -254,6 +255,7 @@ impl<'a> Parser<'a> {
         };
         if p.eat("#") { p.expect("version")?; p.expect("100")?; }
         let output = if vertex { "gl_Position" } else { "gl_FragColor" };
+        if vertex { p.declare("gl_PointSize", Storage::Output, Vector(1))?; }
         p.declare(output, Storage::Output, Vector(4))?;
         while !p.eat("void") {
             if Type::parse(p.rest.first()?).is_some() {

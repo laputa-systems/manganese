@@ -66,7 +66,14 @@ vertices. Modes 0, 1 and 2 select TRIANGLES, TRIANGLE_STRIP and TRIANGLE_FAN
 with UNSIGNED_BYTE. Modes 3 through 5 select the same topologies with
 indices widened to UNSIGNED_SHORT. The box uses offset zero. The Rust
 `Context::draw_elements` API borrows the typed index slice and checks
-all indices before writing any pixels. Points and lines remain open.
+all indices before writing any pixels. Modes 6 through 9 select POINTS, LINES, LINE_STRIP and LINE_LOOP with
+byte indices. Modes 10 through 13 repeat these with short indices.
+`Context::draw_primitives` assembles the same modes without indices.
+The vertex shaders set gl_PointSize to 1+4u. SwiftShader clamps point
+sizes to [1,1023] and clips a square around each center. Its unit-width
+Bresenham path clips a parallelogram offset along the minor axis. Line
+planes start at the provoking endpoint and extend the second vertex
+perpendicularly with its varying values unchanged.
 
 The Rust rasterizer tests pixel centers against half-open polygon spans
 and interpolates varyings with f32 planes. SwiftShader's `setBatchIndices`
