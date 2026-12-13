@@ -1,0 +1,18 @@
+version 2
+box svg
+revision 9ff0bed59987375a6a99af3781d8d0eaec6fd5a1
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:c5ffc2028adfea8937adeff4af68422d22e16fa13402bea27d488563f6a06ae7
+corpus sha256:a975aa09c80b026f9ab1379676c2d73e8053b4932b539178ef49f503b4b41600 seen 51 holdout 31
+oracle .work/tmp/svg/oracle sha256:c2e7bc2bef9a95a8c33fb1fea521f0a42ac6d6823e4c16579bd33ac0660d6438
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/svg sha256:cb1658b218f6dfc04390f7019eb7b6a83352c3859bfdefe26cb73e30e95350a0
+dependencies cargo-lock sha256:162e3f8fb1ddcb056d67a6f62a5a9a7f22b98ae6e39e3b40b29cda6bcfbcc903 tree sha256:29fa8f445b872ad2f2d0ab2b4f6e9310da2abdfa1a6a041880e37547fec434bd
+run seen exit 0 items 51 51
+run holdout exit 0 items 31 31
+run fuzz exit 0 seed 1797127125404273065 requested 20000 completed 20000
+run anchor make svg-anchor exit 0
+level source-harness met
+level frozen-browser met: make svg-anchor
+level integration pending: make closure has not run
