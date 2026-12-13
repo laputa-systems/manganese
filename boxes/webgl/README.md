@@ -3,12 +3,9 @@
 This box exercises a fixed ESSL 1.00 program and WebGL1 call sequence on a
 16 by 16 RGBA8 drawing buffer. Hydrogen compiles and links the two shaders in
 `crates/webgl/src`. The Rust context specializes their operations to a pass-through
-position and texture coordinate and a single texture lookup. Naga 30.0.2
-(MIT or Apache-2.0) validates the equivalent desktop GLSL at build time.
-The build script maps the fixed interface to explicit locations and separates
-the sampler from its texture. No shader compiler or graphics library links into
-the candidate. Arbitrary shader compilation and GPU command buffer decoding
-remain outside this slice.
+position and texture coordinate and a single texture lookup.
+No shader compiler or graphics library links into the candidate. Arbitrary
+shader compilation and GPU command buffer decoding remain outside this slice.
 
 The MGB1 payload starts with ten bytes giving texture width and height, read
 rectangle x, y, width and height, and the four clear components. The texture
