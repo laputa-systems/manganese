@@ -106,8 +106,9 @@ def evict(root: Path, writer: Path | None, reader: Path | None, relay: str,
         for path in fillers:
             fetch(client, page, document, writer, path, 'en', len(PRESSURE_BODY))
         fetch(client, page, document, writer, trigger, 'en', 1024 * 1024)
-    entries = {entry.name for entry in cache.glob('*_0')}
-    assert entries == {entry_path(cache, path).name for path in ('second', tiny, younger, *fillers, trigger)}, entries
+    fetched = ('second', victim, younger, tiny, *fillers, trigger)
+    evicted = [path for path in fetched if not entry_path(cache, path).is_file()]
+    assert evicted == [victim], evicted
 
     with browser_session(reader, profile, disk, relay, disk_size=CACHE_BYTES) as client:
         page = open_page(client, reader)
@@ -233,19 +234,16 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
                 assert f'{ORIGIN}/torn'.encode() in stored, entry
                 entry.write_bytes(stored[:-12])
                 index = cache / 'index-dir/the-real-index'
-                if writer:
-                    assert index.is_file(), index
-                    index.write_bytes(b'damaged Simple Cache index')
-                else:
-                    assert not index.exists(), index
+                assert index.is_file() is (writer is not None), index
+                index.parent.mkdir(exist_ok=True)
+                index.write_bytes(b'damaged Simple Cache index')
 
         expected = [('first', None, None), ('vary', 'en', None), ('second', None, None),
                     ('stale', None, None), ('torn', None, None), ('vary', 'fr', None),
                     ('stale', None, ETAG), ('torn', None, None)]
         assert requests == expected, (requests, expected)
         writer_name = 'Manganese' if candidate_first else 'Hydrogen'
-        index_fault = 'missing' if candidate_first else 'corrupt'
-        print(f'{writer_name} writer: two documents, Vary miss, 304, torn entry miss, {index_fault} index, final hits',
+        print(f'{writer_name} writer: two documents, Vary miss, 304, torn entry miss, corrupt index, final hits',
               file=sys.stderr, flush=True)
         requests.clear()
         evict(root / 'eviction', writer, reader, relay, requests)
