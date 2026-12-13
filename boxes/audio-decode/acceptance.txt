@@ -1,6 +1,6 @@
 version 2
 box audio-decode
-revision 04f9517d83581421eecc9f2315cb4d65165bae90
+revision 63fd6c95273369b69cae3fa7e2277b834e665bae
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:1adb5501d6bde2576eb0648e9ce781ab37de487f346337c531b077bfddeea90b
@@ -8,8 +8,8 @@ corpus sha256:89ed9aa4c771a6464020c168d5579f4cfcca5790f4fec81690a73fd2fc1d36ab s
 oracle .work/tmp/audio-decode/oracle sha256:60a68b786a80300781c376d7b8cab64376151a5baec95c72295702224106ccee
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
 candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/audio-decode sha256:b5d119acdb424166a874655d7ca5537d5da99a5a0073bf0a1cfb473e59507e12
-dependencies cargo-lock sha256:25e8e2dfe1a31b89ed97a900a63196e9aa034bca9b57b6932e2b93800646f8df tree sha256:a068a3c9901dc84242b48c5cee22399ed4dc3842f9d9d1fdb432926e98a64106
-snapshot vendor/ruopus tree a125e03a61d50f2decb7c5f5783878aaf7fe0b92
+dependencies cargo-lock sha256:25e8e2dfe1a31b89ed97a900a63196e9aa034bca9b57b6932e2b93800646f8df tree sha256:eec666cb5779419db2af17667f4b6810f35db67b1af4f17a4bfaae7b5793c999
+snapshot vendor/ruopus tree 4c4612875a2f8a9948a1487d7f50698860e49ed9
 snapshot vendor/rusty-aac tree 669cce304abf78b16c3e080e52b60c9682f45e1f
 snapshot vendor/symphonia tree a19b6462f505a40681dac773e9eb7eb7f43538c6
 run seen exit 0 items 61 61
