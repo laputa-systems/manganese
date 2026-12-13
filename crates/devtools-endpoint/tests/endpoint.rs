@@ -102,14 +102,19 @@ fn auto_attach_defaults_to_supported_targets_and_rejects_unimplemented_wait() {
 
 #[test]
 fn unchanged_appliance_native_workload_reaches_the_next_unsupported_command() {
-    let endpoint = endpoint();
+    let mut config = launch::config();
+    config.protocol = ProtocolSource::Bytes(FIXTURE.to_vec());
+    let (endpoint, _navigation) = Endpoint::start_browser(
+        SocketAddr::from(([127, 0, 0, 1], 0)), config,
+        launch::registry(Box::new(SequenceIds::new())),
+    ).expect("the browser endpoint starts");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = std::process::Command::new("python3").arg("-B").arg(root.join("oracle/launch/contract/native.py"))
         .env("PYTHONPATH", root.join("oracle/launch"))
         .env("CDP_ENDPOINT", format!("http://{}", endpoint.local_addr())).output().unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("Emulation.setDeviceMetricsOverride: 'Emulation.setDeviceMetricsOverride' wasn't found (-32601)"), "{error}");
+    assert!(error.contains("Fetch.enable: Unsupported request interception options (-32602)"), "{error}");
 }
 
 fn endpoint() -> Endpoint {
@@ -218,7 +223,12 @@ fn dispatch_agrees_with_the_method_inventory() {
         } else {
             &mut page
         };
-        let request = format!(r#"{{"id":{id},"method":"{method}","params":{{}}}}"#);
+        let params = if method == "Emulation.setDeviceMetricsOverride" {
+            r#"{"width":800,"height":600,"deviceScaleFactor":1,"mobile":false}"#
+        } else {
+            "{}"
+        };
+        let request = format!(r#"{{"id":{id},"method":"{method}","params":{params}}}"#);
         send_command(stream, &request);
         if matches!(route, "renderer" | "inspector") {
             let received = smol::block_on(smol::future::or(async { commands.recv().await.ok() }, async {
