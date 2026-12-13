@@ -44,7 +44,7 @@ categories = [
     "multimedia::encoding",
     "no-std",
 ]
-license = "MIT"
+license = "MIT AND BSD-3-Clause"
 repository = "https://github.com/jmg049/ruopus"
 
 [features]
