@@ -12,6 +12,7 @@ from typing import TypedDict
 from compare import ROOT, frozen, origin
 from ec_cases import cases_for as ec_cases
 from okp_cases import cases_for as okp_cases
+from rsa_cases import cases_for as rsa_cases
 
 
 class AesCase(TypedDict):
@@ -87,13 +88,15 @@ def fuzz_count() -> int:
 
 
 def hydrogen_results(browser: Path, short: Path, fixture: str,
-                     cases: list[AesCase] | list[dict[str, object]]) -> list[object]:
+                     cases: list[AesCase] | list[dict[str, object]], extra: object = None) -> list[object]:
     actual: list[object] = []
     with origin() as url:
         for start in range(0, len(cases), 1000):
             with tempfile.TemporaryDirectory(prefix='wc-', dir=short) as profile:
-                batch = frozen(browser, Path(profile), url, fixture,
-                               arguments=json.dumps(cases[start:start + 1000]), tmpdir=short)
+                arguments = json.dumps(cases[start:start + 1000])
+                if extra is not None:
+                    arguments += ',' + json.dumps(extra)
+                batch = frozen(browser, Path(profile), url, fixture, arguments=arguments, tmpdir=short)
             if not isinstance(batch, list):
                 raise TypeError('Hydrogen returned an invalid observation list')
             actual.extend(batch)
@@ -126,33 +129,34 @@ def compare_suite(lane: str, label: str, browser: Path, short: Path, fixture: st
     compare_results(lane, label, cases, rust_results(example, cases), hydrogen_results(browser, short, fixture, cases))
 
 
-def compare_ec(lane: str, browser: Path, short: Path, cases: list[dict[str, object]]) -> None:
-    expected = rust_results('ec_parity', cases)
-    cross = [index for index, case in enumerate(cases) if case['operation'] == 'cross_sign']
+def compare_cross(lane: str, label: str, browser: Path, short: Path, fixture: str, example: str,
+                  cases: list[dict[str, object]], extra: object = None) -> None:
+    expected = rust_results(example, cases)
+    cross = [index for index, case in enumerate(cases) if case['operation'] in ('cross_sign', 'cross_encrypt', 'cross_wrap')]
     for index in cross:
         result = expected[index]
         if not isinstance(result, dict) or not isinstance(result.get('ok'), list):
-            raise AssertionError(f'{lane} Rust ECDSA signing failed in case {index}: {result}')
-        cases[index]['signature'] = result['ok']
-    actual = hydrogen_results(browser, short, 'ec.js', cases)
+            raise AssertionError(f'{lane} Rust {label} exchange failed in case {index}: {result}')
+        cases[index]['artifact'] = result['ok']
+    actual = hydrogen_results(browser, short, fixture, cases, extra)
     from_hydrogen = []
     for index in cross:
         result = actual[index]
         if not isinstance(result, dict) or not isinstance(result.get('ok'), dict):
-            raise AssertionError(f'{lane} Hydrogen ECDSA signing failed in case {index}: {result}')
-        signed = result['ok']
-        from_hydrogen.append({**cases[index], 'signature': signed['signature']})
-        actual[index] = {'ok': {'valid': signed['valid'], 'tampered': signed['tampered']}}
-    for index, result in zip(cross, rust_results('ec_parity', from_hydrogen), strict=True):
+            raise AssertionError(f'{lane} Hydrogen {label} exchange failed in case {index}: {result}')
+        observed = result['ok']
+        from_hydrogen.append({**cases[index], 'artifact': observed['artifact']})
+        actual[index] = {'ok': {'valid': observed['valid'], 'tampered': observed['tampered']}}
+    for index, result in zip(cross, rust_results(example, from_hydrogen), strict=True):
         if result != {'ok': {'valid': True, 'tampered': False}}:
-            raise AssertionError(f'{lane} Rust rejected valid Hydrogen ECDSA evidence in case {index}: {result}')
+            raise AssertionError(f'{lane} Rust rejected valid Hydrogen {label} evidence in case {index}: {result}')
         expected[index] = result
-    compare_results(lane, 'ECDSA and ECDH', cases, expected, actual)
+    compare_results(lane, label, cases, expected, actual)
 
 
 def main() -> None:
     lane, = sys.argv[1:]
-    if lane not in {'seen', 'holdout', 'fuzz'}:
+    if lane not in {'seen', 'holdout', 'fuzz', 'record-rsa-anchors'}:
         raise SystemExit(f'unsupported Web Crypto lane {lane}')
     browser = Path(os.environ['MANGANESE_FROZEN_CHROME']).resolve(strict=True)
     scratch = ROOT / '.work' / 'tmp'
@@ -161,10 +165,18 @@ def main() -> None:
     short = runtime / f'mn-wc-{os.getpid()}'
     short.symlink_to(scratch, target_is_directory=True)
     try:
+        if lane == 'record-rsa-anchors':
+            with tempfile.TemporaryDirectory(prefix='wc-', dir=short) as profile, origin() as url:
+                anchors = frozen(browser, Path(profile), url, 'rsa-anchors.js', tmpdir=short)
+            print(json.dumps(anchors, indent=2, sort_keys=True))
+            return
         compare_suite(lane, 'AES-CTR and AES-KW', browser, short, 'aes-modes.js', 'aes_modes_parity', cases_for(lane))
         count = fuzz_count() if lane == 'fuzz' else 80
         compare_suite(lane, 'Ed25519 and X25519', browser, short, 'okp.js', 'okp_parity', okp_cases(lane, count))
-        compare_ec(lane, browser, short, ec_cases(lane, count))
+        compare_cross(lane, 'ECDSA and ECDH', browser, short, 'ec.js', 'ec_parity', ec_cases(lane, count))
+        anchors = json.loads((ROOT / 'crates/web-crypto/tests/data/rsa-hydrogen.json').read_text())
+        compare_cross(lane, 'RSA-PSS, RSASSA-PKCS1-v1_5 and RSA-OAEP', browser, short, 'rsa.js', 'rsa_parity',
+                      rsa_cases(lane, count), anchors)
     finally:
         short.unlink()
 

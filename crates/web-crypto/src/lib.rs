@@ -16,6 +16,7 @@ mod derived_key;
 mod ec;
 mod jwk;
 mod okp;
+mod rsa_keys;
 #[doc(inline)]
 pub use aes_modes::{AesCtrKey, AesKwKey};
 #[doc(inline)]
@@ -25,6 +26,8 @@ pub use ec::{EcAlgorithm, EcJsonWebKey, EcKeyPair, EcPrivateKey, EcPublicKey, Na
 pub use jwk::JsonWebKey;
 #[doc(inline)]
 pub use okp::{OkpAlgorithm, OkpJsonWebKey, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
+#[doc(inline)]
+pub use rsa_keys::{RsaAlgorithm, RsaJsonWebKey, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// Web Crypto failure categories. `Unsupported` denotes a valid operation outside this backend.

@@ -52,7 +52,7 @@ struct Case {
     hash: Hash,
     bits: Option<u16>,
     flag: bool,
-    signature: Option<Vec<u8>>,
+    artifact: Option<Vec<u8>>,
 }
 
 fn usage_names(usages: &[KeyUsage]) -> Vec<&'static str> {
@@ -110,7 +110,7 @@ fn observe(case: Case) -> Result<Value, Error> {
             Ok(json!([spki, jwk_value(&jwk), imported.export_raw()?]))
         }
         Operation::CrossSign => {
-            let Some(signature) = case.signature else { return Ok(json!(private()?.sign(hash, &case.input)?)); };
+            let Some(signature) = case.artifact else { return Ok(json!(private()?.sign(hash, &case.input)?)); };
             let pubkey = public()?;
             let valid = pubkey.verify(hash, &signature, &case.input)?;
             let mut changed = case.input;

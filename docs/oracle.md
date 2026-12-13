@@ -2720,6 +2720,16 @@ Rust verifies signatures made by Hydrogen for SHA-1 and SHA-2. ECDH compares
 derived bits and AES keys byte for byte. The native tests anchor verification
 with RFC 6979 and check the P-384 generator's shared x-coordinate.
 
+The RSA lanes cover RSA-PSS, RSASSA-PKCS1-v1_5 and RSA-OAEP for SHA-1 and SHA-2,
+including PKCS#8, SPKI and two-prime JWK round trips. Both implementations
+consume the other's signatures, ciphertexts and wrapped keys. The corpus
+checks label mismatches, PSS salt boundaries, malformed DER, altered CRT
+coefficients and invalid key-generation parameters. Raw RSA keys have no
+Web Crypto format. The backend caps RSA moduli at the provider's 8192-bit
+limit. Native musl tests replay the test-only RSA anchors from Hydrogen.
+`make box BOX=web-crypto LANE=record-rsa-anchors` emits a fresh test key and
+its observations using the same secure loopback origin.
+
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare.py

@@ -3,7 +3,7 @@ async (cases) => {
     const subtle = crypto.subtle;
     const bytes = (input) => Uint8Array.from(input);
     const array = (input) => Array.from(new Uint8Array(input));
-    const observe = async ({name, curve, operation, private_der, public_raw, input, hash, bits, flag, signature}) => {
+    const observe = async ({name, curve, operation, private_der, public_raw, input, hash, bits, flag, artifact}) => {
         const algorithm = {name, namedCurve: curve};
         const signing = {name, hash};
         const ecdsa = name === 'ECDSA';
@@ -42,11 +42,11 @@ async (cases) => {
             case 'cross_sign': {
                 const pub = await publicKey();
                 const msg = bytes(input);
-                const valid = await subtle.verify(signing, pub, bytes(signature), msg);
+                const valid = await subtle.verify(signing, pub, bytes(artifact), msg);
                 const changed = new Uint8Array([...msg, 1]);
-                const tampered = await subtle.verify(signing, pub, bytes(signature), changed);
+                const tampered = await subtle.verify(signing, pub, bytes(artifact), changed);
                 const output = await subtle.sign(signing, await privateKey(), msg);
-                return {valid, tampered, signature: array(output)};
+                return {valid, tampered, artifact: array(output)};
             }
             case 'derive_bits':
                 return array(await subtle.deriveBits({name, public: await publicKey()}, await privateKey(), bits));
