@@ -99,11 +99,10 @@ impl Launch {
 }
 
 impl Browser {
-    pub(super) fn network_command(&self) -> Command {
-        // The Linux worker re-executes the running image even if its install name has changed.
-        let mut command = Command::new("/proc/self/exe");
+    pub(super) fn network_command(&self) -> io::Result<Command> {
+        let mut command = Command::new(asm_headless_fetch::role_executable()?);
         command.arg("--network-role").arg(format!("--proxy-server=socks5://{}", self.relay)).env_clear();
-        command
+        Ok(command)
     }
 
     pub(super) fn navigation_profile(&self, environment: Environment) -> Result<NavigationProfile, Box<dyn std::error::Error>> {

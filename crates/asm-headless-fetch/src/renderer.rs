@@ -15,7 +15,7 @@ struct Renderer {
 
 impl Renderer {
     fn spawn(sandbox: RendererSandbox) -> io::Result<Self> {
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(crate::role_executable()?);
         command.arg("--renderer-role").env_clear();
         match std::env::var_os("MANGANESE_JAVASCRIPT").as_deref() {
             Some(value) if value == "0" => { command.arg("--disable-javascript"); }
