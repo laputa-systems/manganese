@@ -61,8 +61,22 @@ def main() -> None:
         for peer in peers:
             if peer.ask(request) != expected:
                 raise ValueError(f'{peer.role} differs on scissored depth and blending')
+        detail = bytes(c for j in range(4) for i in range(4) for c in (0,0,i*64,j*64))
+        request = bytes([36,4,0,0,16,16,0,0,0,0]) + detail[::-1] + corpus.QUAD
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                s = ((x+0.5)/2-2) % 4
+                t = 4-abs(((y+0.5)/2-2) % 8-4)
+                phase = (s-0.5) % 4
+                blue = 64*phase if phase <= 3 else 192*(4-phase)
+                alpha = 64*min(3,max(0,t-0.5))
+                expected.extend([(3-y//4)*64, (3-x//4)*64, int(blue), int(alpha)])
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on dual texture gradients')
             peer.finish()
-    print('anchor 10 exact readbacks, 2560 RGBA pixels')
+    print('anchor 11 exact readbacks, 2816 RGBA pixels')
 
 
 if __name__ == '__main__':

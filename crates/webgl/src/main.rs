@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use webgl::{Context, Program, Texture};
+use webgl::{Context, Filter, Program, Texture, Wrap};
 
 const MAX_RECORD: usize = 512;
 
@@ -9,9 +9,20 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
     let transformed = w & 128 != 0;
     let state = w & 64 != 0;
-    let w = w & 63;
+    let dual = w & 32 != 0;
+    if transformed && dual { return None; }
+    let w = w & 31;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
+    if dual {
+        let mut program = Program::link(include_str!("triangle.vert"), include_str!("dual.frag"))?;
+        program.sampler("detail", 1)?;
+        let pixels: Vec<_> = rgba.iter().rev().copied().cycle().take(64).collect();
+        let mut detail = Texture::rgba8(4, 4, &pixels)?;
+        detail.sampling(Filter::Linear, [Wrap::Repeat, Wrap::MirroredRepeat])?;
+        context.bind_texture(1, detail)?;
+        context.use_program(program);
+    }
     if transformed {
         let mut program = Program::link(include_str!("transform.vert"), include_str!("modulate.frag"))?;
         program.uniform("transform", &[0.,1.,0.,0., -1.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])?;

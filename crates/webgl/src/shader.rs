@@ -35,7 +35,8 @@ impl Type {
 }
 
 type Value = [f32; 16];
-type Eval = Box<dyn Fn(&[Value], &Texture) -> Value + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
+type Units = [Option<Texture>; 2];
+type Eval = Box<dyn Fn(&[Value], &Units) -> Value + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Storage { Attribute, Uniform, Varying, Local, Output }
@@ -54,7 +55,7 @@ struct Stage {
 }
 
 impl Stage {
-    fn run(&mut self, texture: &Texture) -> [f32; 4] {
+    fn run(&mut self, texture: &Units) -> [f32; 4] {
         for (slot, eval) in &self.code {
             self.values[*slot] = eval(&self.values, texture);
         }
@@ -62,7 +63,7 @@ impl Stage {
     }
 }
 
-/// A linked pair of straight-line ESSL 1.00 shaders. Samplers use unit zero.
+/// A linked pair of straight-line ESSL 1.00 shaders. Samplers initially use unit zero.
 pub struct Program {
     vertex: Stage,
     fragment: Stage,
@@ -98,6 +99,20 @@ impl Program {
         Some(Self { vertex, fragment, varyings })
     }
 
+    /// Select unit zero or one for a declared sampler.
+    pub fn sampler(&mut self, name: &str, unit: usize) -> Option<()> {
+        if unit > 1 { return None; }
+        let mut found = false;
+        for stage in [&mut self.vertex, &mut self.fragment] {
+            if let Some(var) = stage.vars.get(name) {
+                if var.ty != Sampler { return None; }
+                stage.values[var.slot?][0] = unit as f32;
+                found = true;
+            }
+        }
+        found.then_some(())
+    }
+
     /// Upload one float, vector or column-major matrix to all declaring stages.
     pub fn uniform(&mut self, name: &str, data: &[f32]) -> Option<()> {
         let mut found = false;
@@ -113,7 +128,7 @@ impl Program {
         found.then_some(())
     }
 
-    pub(super) fn vertex(&mut self, texture: &Texture, attributes: &[(&str, &[f32])])
+    pub(super) fn vertex(&mut self, texture: &Units, attributes: &[(&str, &[f32])])
         -> Option<([f32; 4], Vec<f32>)>
     {
         let stage = &mut self.vertex;
@@ -132,15 +147,12 @@ impl Program {
         Some((position, data))
     }
 
-    pub(super) fn fragment(&mut self, texture: &Texture, vertices: [&[f32]; 3], weights: [i32; 3], area: i32)
+    pub(super) fn fragment(&mut self, texture: &Units, mut inputs: impl Iterator<Item=f32>)
         -> [f32; 4]
     {
-        let mut offset = 0;
         for &(_, dst, len) in &self.varyings {
             for value in &mut self.fragment.values[dst][..len] {
-                let terms = std::array::from_fn::<_, 3, _>(|i| vertices[i][offset] * weights[i] as f32);
-                *value = (terms[0] + terms[1] + terms[2]) / area as f32;
-                offset += 1;
+                *value = inputs.next().expect("linked varying component");
             }
         }
         self.fragment.run(texture)
@@ -279,7 +291,7 @@ impl<'a> Parser<'a> {
         slot
     }
 
-    fn emit(&mut self, ty: Type, eval: impl Fn(&[Value], &Texture) -> Value
+    fn emit(&mut self, ty: Type, eval: impl Fn(&[Value], &Units) -> Value
         + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static) -> Expr {
         let slot = self.alloc();
         self.stage.code.push((slot, Box::new(eval)));
@@ -376,8 +388,9 @@ impl<'a> Parser<'a> {
         if let ("texture2D", &[sampler, uv]) = (name, args) {
             if sampler.ty != Sampler || uv.ty != Vector(2) { return None; }
             return Some(self.emit(Vector(4), move |v, texture| {
-                let pixel = texture.nearest([v[uv.slot][0], v[uv.slot][1]]);
-                lanes(4, |i| f32::from(pixel[i]) / 255.)
+                let pixel = texture[v[sampler.slot][0] as usize].as_ref()
+                    .map_or([0.,0.,0.,1.], |level| level.sample([v[uv.slot][0], v[uv.slot][1]]));
+                lanes(4, |i| pixel[i])
             }));
         }
         if args.iter().any(|a| !matches!(a.ty, Vector(_))) { return None; }

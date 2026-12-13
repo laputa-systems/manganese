@@ -1,4 +1,4 @@
-(basicVertex, basicFragment, transform, modulate) => {
+(basicVertex, basicFragment, transform, modulate, dualFragment) => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl', {antialias: false, depth: true, preserveDrawingBuffer: true});
@@ -23,6 +23,8 @@
         return program;
     }
     const basic = link(basicVertex, basicFragment);
+    const dual = link(basicVertex, dualFragment);
+    gl.uniform1i(gl.getUniformLocation(dual, 'detail'), 1);
     const rotated = link(transform, modulate);
     gl.uniformMatrix4fv(gl.getUniformLocation(rotated, 'transform'), false,
         [0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1]);
@@ -37,6 +39,13 @@
         gl.vertexAttribPointer(index, 2, gl.FLOAT, false, 16, offset);
     }
     const target = gl.TEXTURE_2D;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(target, gl.createTexture());
+    for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
+        gl.texParameteri(target, filter, gl.LINEAR);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(target, gl.createTexture());
     for (const filter of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER])
         gl.texParameteri(target, filter, gl.NEAREST);
@@ -44,7 +53,8 @@
         gl.texParameteri(target, wrap, gl.CLAMP_TO_EDGE);
     window.draw = data => {
         const [flags,h,x,y,rw,rh] = data;
-        const w = flags & 63;
+        const w = flags & 31;
+        if ((flags & 160) === 160) return [0];
         const state = flags & 64;
         const start = 10 + 4*w*h;
         if (data.length < 10 || !w || !h || w > 8 || h > 8 || !rw || !rh ||
@@ -54,12 +64,18 @@
         gl.disable(gl.BLEND);
         gl.disable(gl.DEPTH_TEST);
         gl.depthRange(0,1);
-        gl.useProgram(flags & 128 ? rotated : basic);
+        gl.useProgram(flags & 128 ? rotated : flags & 32 ? dual : basic);
         if (flags & 128) gl.uniform4fv(tint, data.slice(6,10).map(v => v/256));
         gl.clearColor(...data.slice(6,10).map(v => v/255));
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
         gl.scissor(data[6]%16, data[7]%16, data[8]%17, data[9]%17);
         gl.texImage2D(target, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.slice(10,start)));
+        if (flags & 32) {
+            const detail = Uint8Array.from({length:64}, (_,i) => data[start-1-i%(4*w*h)]);
+            gl.activeTexture(gl.TEXTURE1);
+            gl.texImage2D(target, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, detail);
+            gl.activeTexture(gl.TEXTURE0);
+        }
         for (let i=start; i<data.length; i+=7) {
             if (state) {
                 for (const [bit, cap] of [[4,gl.BLEND], [8,gl.DEPTH_TEST], [16,gl.SCISSOR_TEST]]) {

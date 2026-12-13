@@ -20,11 +20,11 @@ pub use shader::Program;
 const SIDE: usize = 16;
 type Pixel = [u8; 4];
 
-/// One 16 by 16 drawing buffer with a single bound texture.
+/// One 16 by 16 drawing buffer with two texture units.
 #[derive(Debug)]
 pub struct Context {
     pixels: [[Pixel; SIDE]; SIDE],
-    texture: Texture,
+    textures: [Option<Texture>; 2],
     program: Program,
     depth: [[f32; SIDE]; SIDE],
     depth_range: [f32; 2],
@@ -33,12 +33,36 @@ pub struct Context {
     scissor: Option<[u8; 4]>,
 }
 
-/// A tightly packed RGBA8 level with NEAREST minification and magnification.
+/// Base level filtering for both minification and magnification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Filter { Nearest, Linear }
+
+/// Texture addressing for a normalized coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrap { Clamp, Repeat, MirroredRepeat }
+
+impl Wrap {
+    fn index(self, i: i32, size: usize) -> usize {
+        let n = size as i32;
+        match self {
+            Self::Clamp => i.clamp(0, n-1) as usize,
+            Self::Repeat => i.rem_euclid(n) as usize,
+            Self::MirroredRepeat => {
+                let j = i.rem_euclid(2*n);
+                j.min(2*n-1-j) as usize
+            }
+        }
+    }
+}
+
+/// A tightly packed RGBA8 level, initially NEAREST and CLAMP_TO_EDGE.
 #[derive(Debug)]
 pub struct Texture {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
+    filter: Filter,
+    wrap: [Wrap; 2],
 }
 
 impl Texture {
@@ -48,14 +72,52 @@ impl Texture {
         if !(1..=8).contains(&width) || !(1..=8).contains(&height) || bytes.len() != width * height * 4 {
             return None;
         }
-        Some(Self { width, height, rgba: bytes.to_vec() })
+        Some(Self { width, height, rgba: bytes.to_vec(), filter: Filter::Nearest, wrap: [Wrap::Clamp; 2] })
     }
 
-    fn nearest(&self, [u, v]: [f32; 2]) -> Pixel {
-        let x = ((u * self.width as f32) as usize).min(self.width - 1);
-        let y = ((v * self.height as f32) as usize).min(self.height - 1);
+    /// WebGL1 restricts non-power-of-two levels to clamp on both axes.
+    pub fn sampling(&mut self, filter: Filter, wrap: [Wrap; 2]) -> Option<()> {
+        if wrap != [Wrap::Clamp; 2] && !(self.width.is_power_of_two() && self.height.is_power_of_two()) {
+            return None;
+        }
+        self.filter = filter;
+        self.wrap = wrap;
+        Some(())
+    }
+
+    fn texel(&self, x: i32, y: i32) -> Pixel {
+        let x = self.wrap[0].index(x, self.width);
+        let y = self.wrap[1].index(y, self.height);
         let offset = 4 * (y * self.width + x);
         *self.rgba[offset..].first_chunk().expect("validated complete RGBA8 level")
+    }
+
+    fn sample(&self, [u,v]: [f32; 2]) -> [f32; 4] {
+        let coordinate = |coord: f32, mode| match mode {
+            Wrap::Repeat => coord - coord.floor(),
+            Wrap::Clamp => coord.clamp(0., 1.),
+            Wrap::MirroredRepeat => (coord - 2.*(coord*0.5).round_ties_even()).abs(),
+        };
+        let x = coordinate(u, self.wrap[0]) * self.width as f32;
+        let y = coordinate(v, self.wrap[1]) * self.height as f32;
+        if self.filter == Filter::Nearest {
+            return self.texel(x.floor() as i32, y.floor() as i32).map(|c| f32::from(c) * (1./255.));
+        }
+        let x = x - 0.5;
+        let y = y - 0.5;
+        let i = x.floor() as i32;
+        let j = y.floor() as i32;
+        let row = |line| {
+            let left = self.texel(i, line);
+            let right = self.texel(i.saturating_add(1), line);
+            std::array::from_fn::<_, 4, _>(|k| {
+                let a = f32::from(left[k]);
+                a + (x-x.floor()) * (f32::from(right[k])-a)
+            })
+        };
+        let low = row(j);
+        let high = row(j.saturating_add(1));
+        std::array::from_fn(|k| (low[k] + (y-y.floor()) * (high[k]-low[k])) * (1./255.))
     }
 }
 
@@ -67,12 +129,47 @@ fn inclusive([ax, ay]: [i32; 2], [bx, by]: [i32; 2]) -> bool {
     by < ay || (by == ay && bx > ax)
 }
 
+struct Plane {
+    origin: [i32; 2],
+    coefficients: Vec<[f32; 3]>,
+}
+
+impl Plane {
+    fn setup(p: [[i32; 2]; 3], values: &[Vec<f32>; 3]) -> Self {
+        let y = p.map(|xy| xy[1]);
+        let min = y[0].min(y[1]).min(y[2]);
+        let a = (2 + usize::from(min == y[0]) + 2*usize::from(min == y[1])) % 3;
+        let b = (a+1)%3;
+        let c = (a+2)%3;
+        let delta = |i: usize| [(p[i][0]-p[a][0]) as f32, (p[i][1]-p[a][1]) as f32];
+        let [x1,y1] = delta(b);
+        let [x2,y2] = delta(c);
+        let inv = (x1*y2-x2*y1).recip();
+        let dx = [(y1-y2)*inv, y2*inv, -y1*inv];
+        let dy = [(x2-x1)*inv, -x2*inv, x1*inv];
+        let mut coefficients = vec![[dx[0]+dx[1]+dx[2],dy[0]+dy[1]+dy[2],1.]];
+        for i in 0..values[a].len() {
+            let sum = |v: [f32; 3]| values[a][i]*v[0] + values[b][i]*v[1] + values[c][i]*v[2];
+            coefficients.push([sum(dx), sum(dy), values[a][i]]);
+        }
+        Self { origin: p[a], coefficients }
+    }
+
+    fn at(&self, center: [i32; 2]) -> impl Iterator<Item=f32> + '_ {
+        let x = (center[0] - self.origin[0]) as f32;
+        let y = (center[1] - self.origin[1]) as f32;
+        let eval = move |&[a,b,c]: &[f32;3]| x*a + (c+y*b);
+        let rhw = eval(&self.coefficients[0]).recip();
+        self.coefficients[1..].iter().map(move |v| eval(v)*rhw)
+    }
+}
+
 impl Context {
     /// Initialize to transparent black, with depth, blending and dithering disabled.
     pub fn new(texture: Texture) -> Self {
         let program = Program::link(include_str!("triangle.vert"), include_str!("nearest.frag")).unwrap();
         Self {
-            texture, program, pixels: [[[0; 4]; SIDE]; SIDE],
+            textures: [Some(texture), None], program, pixels: [[[0; 4]; SIDE]; SIDE],
             depth: [[1.; SIDE]; SIDE], depth_range: [0., 1.],
             depth_test: false, blend: false, scissor: None,
         }
@@ -81,6 +178,12 @@ impl Context {
     /// Bind a linked program with its uploaded uniforms.
     pub fn use_program(&mut self, program: Program) {
         self.program = program;
+    }
+
+    /// Replace the level bound to unit zero or one.
+    pub fn bind_texture(&mut self, unit: usize, texture: Texture) -> Option<()> {
+        *self.textures.get_mut(unit)? = Some(texture);
+        Some(())
     }
 
     /// Enable SRC_ALPHA, ONE_MINUS_SRC_ALPHA for both RGB and alpha.
@@ -142,7 +245,7 @@ impl Context {
         let mut depths = [0.; 3];
         let mut varyings = [const { Vec::new() }; 3];
         for (i, inputs) in attributes.iter().enumerate() {
-            let ([x,y,z,w], values) = self.program.vertex(&self.texture, inputs)?;
+            let ([x,y,z,w], values) = self.program.vertex(&self.textures, inputs)?;
             if w != 1. || !(-1.0..=1.0).contains(&z) { return None; }
             let [near, far] = self.depth_range;
             depths[i] = near + (z+1.)*0.5*(far-near);
@@ -156,12 +259,11 @@ impl Context {
         let [a, mut b, mut c] = positions;
         let area = edge(a, b, c);
         if area == 0 { return Some(()); }
+        let plane = Plane::setup(positions, &varyings);
         if area < 0 {
             std::mem::swap(&mut b, &mut c);
-            varyings.swap(1, 2);
             depths.swap(1, 2);
         }
-        let inputs = varyings.each_ref().map(Vec::as_slice);
         let edges = [(b,c), (c,a), (a,b)];
         let threshold = edges.map(|(p,q)| i32::from(!inclusive(p,q)));
         let (xs, ys) = self.bounds();
@@ -176,7 +278,7 @@ impl Context {
                     self.depth[y][x] = z;
                 }
                 let pixel = &mut self.pixels[y][x];
-                let mut color = self.program.fragment(&self.texture, inputs, weights, area.abs());
+                let mut color = self.program.fragment(&self.textures, plane.at(center));
                 if self.blend {
                     let alpha = color[3].clamp(0., 1.);
                     for (src, dst) in color.iter_mut().zip(*pixel) {
@@ -206,6 +308,17 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_filter_preserves_half_texel_precision_at_repeat_seams() {
+        let mut texture = Texture::rgba8(2, 1, &[234,234,234,234, 164,164,164,164]).unwrap();
+        texture.sampling(Filter::Linear, [Wrap::Repeat, Wrap::MirroredRepeat]).unwrap();
+        for u in [0.375, -0.875, 1.125] {
+            assert_eq!(texture.sample([u, -0.5]), [216.5 * (1./255.); 4]);
+        }
+        let mut npot = Texture::rgba8(1, 3, &[0;12]).unwrap();
+        assert!(npot.sampling(Filter::Linear, [Wrap::Repeat; 2]).is_none());
+    }
 
     #[test]
     fn diagonal_ownership_is_independent_of_order_and_winding() {

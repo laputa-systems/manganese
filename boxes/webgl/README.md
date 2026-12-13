@@ -1,6 +1,6 @@
 # WebGL1 triangle readback
 
-Hydrogen and the Rust interpreter compile the same two ESSL 1.00 programs in
+Hydrogen and the Rust interpreter compile the same three ESSL 1.00 programs in
 `crates/webgl/src`. The original pair passes through position and UV and
 samples a texture. The second rotates positions by a mat4, interpolates two
 varyings and combines a swizzled texture sample with a tint and a gradient.
@@ -19,22 +19,31 @@ pass three sets of named attributes to `Context::draw_arrays`. The parser
 limits ASCII source to 16 KiB per stage and expression depth to 48.
 Control flow, user functions, arrays, general preprocessing, precision
 emulation, full language validation and diagnostics remain open. The box
-checks pixel parity for its two programs. Other programs, arbitrary float
+checks pixel parity for its three programs. Other programs, arbitrary float
 interpolation, clipping and perspective division remain unqualified.
 
 The MGB1 payload starts with ten bytes giving texture width and height, read
 rectangle x, y, width and height, and the four clear components. Bit 7 of
 width selects the rotated program with tint equal to clear bytes / 256.
-Bit 6 enables per-draw state. The texture follows in RGBA order, first row
+Bit 6 enables per-draw state. Bit 5 selects the dual sampler program
+and excludes bit 7. Unit zero supplies RG. Unit one supplies BA from a
+4 by 4 level filled by cycling the reversed upload bytes. It samples
+2*uv-0.5 with REPEAT on S and MIRRORED_REPEAT on T. Chromium enables
+`SWIFTSHADER_HIGH_PRECISION_FILTERING`. As in SwiftShader's
+`Pipeline/SamplerCore.cpp`, LINEAR interpolates first horizontally and
+then vertically in float before normalizing the result. The texture follows in RGBA order, first row
 at v=0, with one through eight texels per axis.
 Each remaining seven-byte group is one drawArrays call. Its first byte reflects
 u (bit 0) and v (bit 1) independently. The six remaining bytes are three
 integer window positions (x,y) in [0,16]. Each position p produces clip xy
 `p/8 - 1`, z=0, w=1 and texture coordinates `p/16` before reflection.
 The Rust rasterizer uses doubled window coordinates for half-pixel centers,
-normalizes winding, assigns shared edges once and interpolates UVs with
-integer edge weights and f32 accumulation at w=1. The selected
-texture level uses NEAREST and CLAMP_TO_EDGE. With state enabled, bit 2 of
+normalizes winding, assigns shared edges once and interpolates
+varyings at w=1 with SwiftShader's f32 planes. Renderer::setBatchIndices
+rotates the last provoking vertex first. SetupRoutine then rotates by
+minimum Y, including both conditional rotations for ties. QuadRasterizer
+adds the Y term before X and multiplies by the reciprocal W plane. The selected
+unit zero texture level uses NEAREST and CLAMP_TO_EDGE. With state enabled, bit 2 of
 each mask enables SRC_ALPHA / ONE_MINUS_SRC_ALPHA blending for all channels,
 bit 3 enables LESS testing and depth writes, and bit 4 enables scissor.
 The scissor origin is clear RG modulo 16 and extent is BA modulo 17.
@@ -80,4 +89,5 @@ holdout uses disjoint non-power-of-two sizes. The anchor compares both peers
 with an independent calculation for a 3 by 5 texture, four orientations and
 half and full viewport coverage, plus a rotated full viewport with a
 magenta texture and analytically computed tint, gradient and alpha, and
-overlapping quads with scissored blending and depth rejection.
+overlapping quads with scissored blending and depth rejection. A fourth pattern checks both units against independent
+piecewise linear gradients across wrap seams.
