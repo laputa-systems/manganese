@@ -146,22 +146,24 @@ fn execute(request: Request, output: &LogOutput, downloads: &mut Downloads,
 
 pub(super) async fn serve(socket: Option<UnixStream>, output: LogOutput) -> io::Result<()> {
     let Some(socket) = socket else { return std::future::pending().await };
-    socket.set_nonblocking(true)?;
+    let flags = rustix::fs::fcntl_getfl(&socket)?;
+    rustix::fs::fcntl_setfl(&socket, flags | rustix::fs::OFlags::NONBLOCK)?;
     let mut downloads = Downloads::default();
     let mut disk = None;
     let mut stream = Async::new_nonblocking(socket)?;
     loop {
         let mut header = [0; 4];
-        if stream.read(&mut header[..1]).await? == 0 { return std::future::pending().await; }
-        stream.read_exact(&mut header[1..]).await?;
+        let mut reader = crate::socket_io::SocketReader(&stream);
+        if reader.read(&mut header[..1]).await? == 0 { return std::future::pending().await; }
+        reader.read_exact(&mut header[1..]).await?;
         let size = u32::from_le_bytes(header) as usize;
-        stream.read_exact(&mut header).await?;
+        reader.read_exact(&mut header).await?;
         let length = u32::from_le_bytes(header) as usize;
         if size > LIMIT || length > LIMIT { return Err(protocol("oversized storage request")); }
         let mut bytes = vec![0; size];
         let mut data = vec![0; length];
-        stream.read_exact(&mut bytes).await?;
-        stream.read_exact(&mut data).await?;
+        reader.read_exact(&mut bytes).await?;
+        reader.read_exact(&mut data).await?;
         let request = serde_json_lenient::from_slice(&bytes)?;
         match execute(request, &output, &mut downloads, &mut disk, &data) {
             Ok(reply) if reply.len() <= LIMIT => {

@@ -25,7 +25,7 @@ impl TransportSecurity {
     pub(crate) fn open(directory: &Path, preloads: Option<HstsPreloads>) -> io::Result<(Self, Writer)> {
         let result = (|| -> io::Result<_> {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            let directory_fd = File::from(fs::open(directory, flags, Mode::empty())?);
+            let directory_fd = File::from(fs::openat(fs::CWD, directory, flags, Mode::empty())?);
             let state = read_state(&directory_fd)?;
             let (changes, pending) = smol::channel::bounded(1);
             Ok((Self { state: RefCell::new(state), preloads, changes: Some(changes) },
