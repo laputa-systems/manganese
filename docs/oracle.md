@@ -2698,11 +2698,24 @@ multiple output blocks, empty inputs, and rejection rules for lengths and usages
 Blink and V8 bindings, additional algorithms and formats, origin isolation and the
 full qualification corpus remain open.
 
+The AES-CTR and AES-KW box lanes run the same input cases through native Hydrogen
+and the Rust backend. They compare ciphertext and wrapped bytes, successful
+unwrap, usage and extractability checks, generation metadata, and raw and JWK
+round trips. The CTR cases exercise counter rollover without changing the nonce
+prefix and reject inputs that would reuse a counter block. The KW cases include
+malformed lengths and invalid integrity checks. Hydrogen rejects 192-bit keys
+for both modes. Native musl tests anchor the primitives to NIST SP 800-38A and
+RFC 3394. Browser bindings and origin isolation wait on the engine archive.
+
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare.py
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare_pbkdf2.py
+export BLINK_HYDROGEN=/absolute/path/to/browser
+make box BOX=web-crypto
+make box BOX=web-crypto LANE=holdout
+make box-fuzz BOX=web-crypto
 cargo test --locked --target x86_64-unknown-linux-musl -p web-crypto
 ```
 

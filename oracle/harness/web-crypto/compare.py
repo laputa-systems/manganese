@@ -45,7 +45,8 @@ def origin() -> Iterator[str]:
         server.server_close()
 
 
-def frozen(browser: Path, profile: Path, url: str, fixture: str = "fixture.js") -> object:
+def frozen(browser: Path, profile: Path, url: str, fixture: str = "fixture.js", *,
+           arguments: str | None = None, tmpdir: Path | None = None) -> object:
     args = [str(browser), '--headless=new', '--disable-gpu', '--in-process-gpu', '--no-sandbox',
             '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
             '--disable-component-update', '--disable-sync', '--disable-default-apps', '--disable-extensions',
@@ -53,6 +54,8 @@ def frozen(browser: Path, profile: Path, url: str, fixture: str = "fixture.js") 
             '--proxy-server=socks5://127.0.0.1:9', '--remote-debugging-port=0',
             f'--user-data-dir={profile}', 'about:blank']
     env = {**os.environ, 'LD_LIBRARY_PATH': str(browser.parent / 'lib')}
+    if tmpdir is not None:
+        env['TMPDIR'] = str(tmpdir)
     with subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env) as process:
         client = None
         try:
@@ -74,7 +77,10 @@ def frozen(browser: Path, profile: Path, url: str, fixture: str = "fixture.js") 
             if 'errorText' in nav:
                 raise RuntimeError(f'loopback navigation failed: {nav}')
             client.wait_event('Page.loadEventFired', session=session, timeout=10)
-            return client.evaluate(session, (Path(__file__).parent / fixture).read_text(), timeout=10)
+            expression = (Path(__file__).parent / fixture).read_text()
+            if arguments is not None:
+                expression = f'({expression})({arguments})'
+            return client.evaluate(session, expression, timeout=10)
         finally:
             try:
                 if client is not None:

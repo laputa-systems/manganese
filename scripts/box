@@ -10,6 +10,12 @@ TMPDIR=$root/.work/tmp
 CARGO_TARGET_DIR=$root/.work/tmp/target
 RUSTC_WRAPPER=kache
 export TMPDIR CARGO_TARGET_DIR RUSTC_WRAPPER
+if [ "$box" = web-crypto ]; then
+    hydrogen=${BLINK_HYDROGEN:-$TMPDIR/browser-roots/0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7/browser}
+    MANGANESE_FROZEN_CHROME=$hydrogen/chrome
+    export MANGANESE_FROZEN_CHROME
+    exec python3 -B oracle/harness/web-crypto/lanes.py "$mode"
+fi
 if [ "$box" = downloads ]; then
     if [ "$mode" != seen ]; then
         echo "downloads supports the live browser comparison only" >&2

@@ -11,7 +11,10 @@ use hmac::{Hmac as Sha1Hmac, KeyInit, Mac};
 use sha1::{Digest, Sha1};
 use zeroize::{Zeroize, Zeroizing};
 
+mod aes_modes;
 mod jwk;
+#[doc(inline)]
+pub use aes_modes::{AesCtrKey, AesKwKey};
 pub use jwk::JsonWebKey;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
