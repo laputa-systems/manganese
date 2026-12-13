@@ -70,15 +70,8 @@ fn exp_rotation1(x: &mut [f32], stride: usize, c: f32, s: f32) {
     }
 }
 
-/// `(cos(½π·θ), sin(½π·θ))` - the spreading rotation's gains. `θ = ½·gain²`
-/// with `gain ≤ 1`, so the angle is in `[0, π/4]`, where these short Taylor
-/// polynomials are accurate to far better than `f32` precision. This replaces
-/// two libm `cos` calls that were ~25% of CELT encode. It is shared by encode and decode
-/// so the rotation stays exactly invertible; the coded pulse indices - and thus
-/// the range-coder state - are unaffected, only the spread shaping shifts by a
-/// hair (well within the conformance PCM tolerance).
 #[inline]
-fn rotation_gains(theta: f32) -> (f32, f32) {
+fn encoder_rotation_gains(theta: f32) -> (f32, f32) {
     let a = 0.5 * core::f32::consts::PI * theta;
     let a2 = a * a;
     let c = a2
@@ -89,6 +82,27 @@ fn rotation_gains(theta: f32) -> (f32, f32) {
         .mul_add(a2, 1.0);
     let s = a * a2.mul_add(a2.mul_add(a2.mul_add(-1.0 / 5040.0, 1.0 / 120.0), -1.0 / 6.0), 1.0);
     (c, s)
+}
+
+fn rotation_gains(theta: f32) -> (f32, f32) {
+    let cosine = |x: f32| f64::from(core::f32::consts::FRAC_PI_2 * x).cos() as f32;
+    (cosine(theta), cosine(1.0 - theta))
+}
+
+// Match the four accumulators and horizontal reduction of libopus's SSE path.
+pub(super) fn band_dot(x: &[f32], y: &[f32]) -> f32 {
+    let mut sums = [0.0; 4];
+    let end = x.len() / 4 * 4;
+    for i in (0..end).step_by(4) {
+        for lane in 0..4 {
+            sums[lane] += x[i + lane] * y[i + lane];
+        }
+    }
+    let mut sum = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+    for i in end..x.len() {
+        sum += x[i] * y[i];
+    }
+    sum
 }
 
 /// The spreading rotation (`exp_rotation`); `dir` +1 rotates (encoder), -1
@@ -102,7 +116,7 @@ pub(crate) fn exp_rotation(x: &mut [f32], dir: i32, b: usize, k: usize, spread: 
 
     let gain = len as f32 / (len + factor as usize * k) as f32;
     let theta = 0.5 * gain * gain;
-    let (c, s) = rotation_gains(theta);
+    let (c, s) = if dir < 0 { rotation_gains(theta) } else { encoder_rotation_gains(theta) };
 
     // An extra rotation pass with a longer stride approximating
     // sqrt(len/stride), for multi-block bands.
@@ -133,7 +147,7 @@ pub(crate) fn exp_rotation(x: &mut [f32], dir: i32, b: usize, k: usize, spread: 
 
 /// Scales the decoded pulse vector to norm `gain` (`normalise_residual`).
 fn normalise_residual(iy: &[i32], x: &mut [f32], ryy: f32, gain: f32) {
-    let g = gain / ryy.sqrt();
+    let g = (1.0 / ryy.sqrt()) * gain;
     for (xi, &p) in x.iter_mut().zip(iy) {
         *xi = g * p as f32;
     }
@@ -199,8 +213,8 @@ pub fn alg_unquant(
 /// Renormalises `x` to norm `gain` (`renormalise_vector`); used for folded
 /// (uncoded) band content.
 pub fn renormalise_vector(x: &mut [f32], gain: f32) {
-    let e: f32 = 1e-15 + x.iter().map(|&v| v * v).sum::<f32>();
-    let g = gain / e.sqrt();
+    let e: f32 = 1e-15 + band_dot(x, x);
+    let g = (1.0 / e.sqrt()) * gain;
     for v in x.iter_mut() {
         *v *= g;
     }

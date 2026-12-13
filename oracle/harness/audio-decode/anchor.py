@@ -60,14 +60,14 @@ def encoded_packets(reply: bytes) -> list[str]:
     return packets
 
 
-def ogg_opus(channels: int, mode: str, *, loss: bool = False) -> bytes:
-    packets = corpus.opus_fixture(channels, mode, 'seen')
+def ogg_opus(channels: int, mode: str, *, loss: bool = False, frame_size: int = 960) -> bytes:
+    packets = corpus.opus_fixture(channels, mode, 'seen', frame_size)
     if loss:
         packets[2] = packets[2][:1]
     serial = 0x1234
     return (page(serial, 0, 0, 2, [head(channels=channels, pre_skip=0)])
             + page(serial, 1, 0, 0, [tags()])
-            + page(serial, 2, 960 * len(packets), 4, packets))
+            + page(serial, 2, frame_size * len(packets), 4, packets))
 
 
 def main() -> None:
@@ -86,12 +86,12 @@ def main() -> None:
         'opus-silk-stereo-loss': (48000, ogg_opus(2, 'silk', loss=True)),
     }
     if mode == ['--ordinary']:
-        inputs.update({
-            'opus-hybrid-mono': (48000, ogg_opus(1, 'hybrid')),
-            'opus-hybrid-stereo': (48000, ogg_opus(2, 'hybrid')),
-            'opus-celt-mono': (48000, ogg_opus(1, 'celt')),
-            'opus-celt-stereo': (48000, ogg_opus(2, 'celt')),
-        })
+        for codec in ('hybrid', 'celt'):
+            for size in corpus.OPUS_FRAME_SIZES[codec]:
+                for channels, layout in [(1, 'mono'), (2, 'stereo')]:
+                    name = f'opus-{codec}-{layout}' + (f'-{size}' if size != 960 else '')
+                    inputs[name] = (48000, ogg_opus(channels, codec, frame_size=size))
+                    inputs[name + '-loss'] = (48000, ogg_opus(channels, codec, loss=True, frame_size=size))
     encode_inputs = {f'encode-opus-{channels}': corpus.opus_encode_request(channels, 32000 * channels, 3, 101)
                      for channels in (1, 2)} if not mode else {}
     observed_pcm = {}

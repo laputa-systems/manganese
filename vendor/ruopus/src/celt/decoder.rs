@@ -279,7 +279,7 @@ impl CeltDecoder {
                     let e2 = self.old_log_e2[ch][i];
                     if e0 < e1.max(e2) {
                         // Energy is going down already: continue the trend.
-                        let slope = (e1 - e0).max(0.5 * (e2 - e0));
+                        let slope = (e1 - e0).max(0.5 * (e2 - e0)).min(2.0);
                         self.energy.old_ebands[ch][i] = (e0 - (1.0 + missing) * slope.max(0.0)).max(-20.0);
                     } else {
                         // Otherwise take the min of the last frames.
@@ -490,15 +490,13 @@ impl CeltDecoder {
         } else {
             self.old_log_e2 = self.old_log_e;
             self.old_log_e = self.energy.old_ebands;
-            for ch in 0..2 {
-                for i in 0..NB_EBANDS {
-                    self.background_log_e[ch][i] = (self.background_log_e[ch][i]
-                        + 160.min(self.loss_duration + m) as f32 * 0.001)
-                        .min(self.energy.old_ebands[ch][i]);
-                }
-            }
         }
+        let increase = 160.min(self.loss_duration + m) as f32 * 0.001;
         for ch in 0..2 {
+            for i in 0..NB_EBANDS {
+                self.background_log_e[ch][i] =
+                    (self.background_log_e[ch][i] + increase).min(self.energy.old_ebands[ch][i]);
+            }
             for i in 0..start {
                 self.energy.old_ebands[ch][i] = 0.0;
                 self.old_log_e[ch][i] = -28.0;
@@ -630,7 +628,7 @@ impl CeltDecoder {
                     // Noise floor -40 dB, then lag windowing.
                     ac[0] *= 1.0001;
                     for (i, a) in ac.iter_mut().enumerate().skip(1) {
-                        *a -= *a * (0.008 * i as f32) * (0.008 * i as f32);
+                        *a -= *a * (0.008 * 0.008) * i as f32 * i as f32;
                     }
                     celt_lpc(&mut self.plc_lpc[ch], &ac);
                 }
@@ -740,7 +738,7 @@ impl CeltDecoder {
             let x = &self.decode_mem[ch][out_base..out_base + n];
             if self.downsample > 1 {
                 for (j, &v) in x.iter().enumerate() {
-                    let tmp = v + mem + 1e-30;
+                    let tmp = v + 1e-30 + mem;
                     mem = PREEMPH_COEF * tmp;
                     scratch[j] = tmp;
                 }
@@ -749,7 +747,7 @@ impl CeltDecoder {
                 }
             } else {
                 for (j, &v) in x.iter().enumerate() {
-                    let tmp = v + mem + 1e-30;
+                    let tmp = v + 1e-30 + mem;
                     mem = PREEMPH_COEF * tmp;
                     pcm[j * cc + ch] = tmp * (1.0 / 32768.0);
                 }
@@ -841,17 +839,14 @@ impl CeltDecoder {
         let cc = self.channels;
         let t1 = self.postfilter_period;
         let g1 = -self.postfilter_gain;
-        let taps = COMB_GAINS[self.postfilter_tapset];
+        let gains = COMB_GAINS[self.postfilter_tapset].map(|tap| g1 * tap);
         for ch in 0..cc {
             let buf = &mut self.decode_mem[ch];
             let base = DECODE_BUFFER_SIZE - n;
             let mut etmp = [0.0f32; OVERLAP];
             for (i, e) in etmp.iter_mut().enumerate() {
                 let idx = base + i;
-                *e = buf[idx]
-                    + g1 * (taps[0] * buf[idx - t1]
-                        + taps[1] * (buf[idx - t1 + 1] + buf[idx - t1 - 1])
-                        + taps[2] * (buf[idx - t1 + 2] + buf[idx - t1 - 2]));
+                *e = filtered_sample(buf, idx, t1, gains);
             }
             for i in 0..OVERLAP / 2 {
                 buf[base + i] = WINDOW120[i] * etmp[OVERLAP - 1 - i] + WINDOW120[OVERLAP - 1 - i] * etmp[i];
@@ -963,7 +958,7 @@ fn comb_filter(
     let g11 = g1 * COMB_GAINS[tapset1][1];
     let g12 = g1 * COMB_GAINS[tapset1][2];
 
-    let overlap = OVERLAP.min(n);
+    let overlap = if g0 == g1 && t0 == t1 && tapset0 == tapset1 { 0 } else { OVERLAP.min(n) };
     let mut x1 = mem[base + 1 - t1];
     let mut x2 = mem[base - t1];
     let mut x3 = mem[base - t1 - 1];
@@ -973,7 +968,8 @@ fn comb_filter(
     while i < overlap {
         let x0 = mem[base + i + 2 - t1];
         let f = WINDOW120[i] * WINDOW120[i];
-        mem[base + i] += (1.0 - f) * g00 * mem[base + i - t0]
+        mem[base + i] = mem[base + i]
+            + (1.0 - f) * g00 * mem[base + i - t0]
             + (1.0 - f) * g01 * (mem[base + i + 1 - t0] + mem[base + i - 1 - t0])
             + (1.0 - f) * g02 * (mem[base + i + 2 - t0] + mem[base + i - 2 - t0])
             + f * g10 * x2
@@ -990,11 +986,16 @@ fn comb_filter(
     }
     // The constant-filter tail.
     while i < n {
-        mem[base + i] += g10 * mem[base + i - t1]
-            + g11 * (mem[base + i + 1 - t1] + mem[base + i - 1 - t1])
-            + g12 * (mem[base + i + 2 - t1] + mem[base + i - 2 - t1]);
+        mem[base + i] = filtered_sample(mem, base + i, t1, [g10, g11, g12]);
         i += 1;
     }
+}
+
+fn filtered_sample(x: &[f32], i: usize, period: usize, gains: [f32; 3]) -> f32 {
+    let j = i - period;
+    let center = x[i] + gains[0] * x[j];
+    let sides = gains[1] * (x[j + 1] + x[j - 1]) + gains[2] * (x[j + 2] + x[j - 2]);
+    center + sides
 }
 
 #[cfg(test)]
@@ -1005,6 +1006,21 @@ mod tests {
     use super::*;
     use crate::OpusDecoder;
     use crate::range::RangeDecoder;
+
+    #[test]
+    fn stereo_celt_matches_libopus_before_during_and_after_loss() {
+        let fixture = include_bytes!("celt-recovery.opus-packets");
+        let packets = [&fixture[..244], &fixture[244..482], &fixture[482..483], &fixture[483..]];
+        let expected = [0x0212_3c8b, 0x1977_b131, 0x084b_f3fb, 0xd3d4_6e6d];
+        let mut decoder = OpusDecoder::new(2);
+        for (packet, digest) in packets.into_iter().zip(expected) {
+            let pcm = decoder.decode_packet(packet).unwrap();
+            let actual = pcm.iter().fold(2_166_136_261u32, |hash, sample| {
+                (hash ^ sample.to_bits()).wrapping_mul(16_777_619)
+            });
+            assert_eq!(actual, digest);
+        }
+    }
 
     #[test]
     fn first_celt_packet_after_loss_keeps_the_concealed_overlap() {

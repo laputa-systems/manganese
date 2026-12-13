@@ -1,7 +1,7 @@
 # Audio decoding
 
 The qualified surface covers native-rate PCM, selected FLAC, Vorbis, AAC-LC,
-MP3, and mono and stereo Opus SILK with and without packet loss. It also covers
+MP3, and mono and stereo Opus SILK, hybrid and CELT with and without packet loss. It also covers
 Opus concealment before the first good frame.
 
 The packet candidate consumes path dependencies from play revision
@@ -33,7 +33,7 @@ Threadripper's AMD Ryzen 9 9950X with native CPU dispatch. The source packet
 cases cover PCM, FLAC, MP3, Vorbis, Opus and AAC-LC and raw mono and stereo Opus
 encoding. The decode wire compares the number and order of channels and the
 float sample bits. The acceptance anchor uses same-rate WAV, FLAC, MP3 and
-Ogg Opus SILK via `decodeAudioData`. A separate diagnostic also checks raw
+Ogg Opus via `decodeAudioData`. A separate diagnostic also checks raw
 WebCodecs `AudioEncoder` packets before its extra flush packet.
 
 Run on Threadripper with the prepared source-oracle builder image and volume,
@@ -53,17 +53,27 @@ the goldens. Keep recorded inputs and outputs in the content-addressed store.
 
 ## Qualification
 
-The exact comparison covers 35 seen cases and 33 holdouts. Fuzzing varies
+The exact comparison covers 61 seen cases and 59 holdouts. Fuzzing varies
 PCM samples and framing, compressed packet prefixes and Opus packets with
-zero or one payload byte. Each recorded SILK stream has five 20 ms packets.
-The loss cases replace the third packet's payload with an empty payload,
-preserving its TOC and time slot. The decoder conceals the missing frame and
-continues decoding the last two packets. The separate initial concealment
+zero or one payload byte. The five-packet streams cover SILK at 20 ms, hybrid at 10 and 20 ms,
+and CELT at 2.5, 5, 10 and 20 ms. The fixture generator checks the mode,
+duration and channel count in each TOC. Loss cases keep only the third
+packet's TOC. Separate ten-packet stereo streams use bursts of noise and
+three consecutive losses. The separate initial concealment
 streams have one payload byte per frame. The old decoder synthesized noise starting at interleaved sample
 88 and differed by up to 0.001068115234375. With no previous audio, libopus
 returns silence for the duration in the packet header. Both streams now match.
-`make audio-decode-pcm-anchor` compares seven digests against frozen Hydrogen,
-including a stereo SILK stream with loss and a ten-frame stereo Mozart excerpt.
+`make audio-decode-pcm-anchor` compares 31 digests against frozen Hydrogen,
+including every hybrid and CELT duration and channel count with and without
+one lost packet.
+
+The first seen mono CELT packet uses short blocks and anti-collapse.
+The four following packets use long blocks. The decoder follows libopus's
+single-precision spreading, normalization, inverse transform and postfilter
+order. Concealment reproduces the SSE and AVX2 reduction order in Rust.
+Only the eight-lag pitch correlation batches use explicit fused operations.
+The stereo recovery regression checks all four packet digests, including
+the concealed frame and the following good frame.
 
 Chromium 156's `media/filters/audio_file_reader.cc` selects Symphonia for
 MP3 before falling back to FFmpeg. `kSymphoniaMp3Decoding` is enabled by
@@ -89,27 +99,7 @@ are at the packet seam.
 The harness removes Opus pre-skip and supplies no container trims. Gapless
 playback remains unqualified.
 
-The source harness and frozen browser agree on the four hybrid and CELT
-anchors. The Rust decoder differs from sample zero on both
-`seen-opus-hybrid-1` and `seen-opus-celt-1`. The first frame's coded band
-energies agree in both cases. The normalized band shapes already differ at
-the input to band denormalization, and the first inverse MDCT input differs
-at coefficient 40 for hybrid and coefficient 3 for CELT. Substituting
-Chromium's exact inverse MDCT leaves the hybrid case different at sample two
-and the CELT case at sample zero. The Rust inverse
-transform itself also differs at all four block sizes on a shared input
-spectrum. It uses a generic mixed-radix FFT in f64, while libopus uses
-single-precision KISS FFT butterflies and a fixed rotation and overlap-add
-order.
-
-On `seen-opus-celt-2-loss`, the history shift preserved only half of the
-concealed overlap needed by the next good packet. Preserving the full tail
-reduces that recovery packet's maximum absolute error from 0.47649 to
-3.04e-6. The concealed packet still differs by up to 1.70e-5. The ruopus
-regression checks sample values across the recovery overlap using the same
-stereo packet sequence.
-
-Opus encoding is also out of range. Both encoders use the audio profile,
+Opus encoding is out of range. Both encoders use the audio profile,
 variable bitrate, complexity 10 and the same stream bitrate. At 32 kbps
 ruopus caps mono at super-wideband until 42 kbps. Removing that cap in a
 probe changed the TOC from 104 to the oracle's 120, but the packet remained
@@ -121,7 +111,7 @@ produces 50 versus 39 bytes in packet one. Frozen WebCodecs matches the source
 encoder in both anchor cases. MediaRecorder multiplexing and browser consumer
 integration remain unqualified.
 
-`make audio-decode-record` writes all 88 rows into `full.lock` and the
+`make audio-decode-record` writes all 124 rows into `full.lock` and the
 qualified subset into `goldens.lock`. The diagnostics below run the extended
 packet corpus, the hybrid and CELT browser anchors, and the existing
 WebCodecs encoding and full fuzz probes.

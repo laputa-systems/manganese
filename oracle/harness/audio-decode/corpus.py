@@ -61,24 +61,34 @@ def opus_head(channels: int) -> bytes:
     return b'OpusHead' + struct.pack('<BBHIhB', 1, channels, 0, 48000, 0, 0)
 
 
-def opus_encode_request(channels: int, bitrate: int, frames: int, period: int) -> bytes:
+def opus_encode_request(channels: int, bitrate: int, frames: int, period: int, frame_size: int = 960) -> bytes:
     samples = [((index * (channel + 1)) % period - period // 2) / period
-               for index in range(frames * 960) for channel in range(channels)]
+               for index in range(frames * frame_size) for channel in range(channels)]
     return struct.pack('>BII', 11, channels, bitrate) + struct.pack(f'>{len(samples)}f', *samples)
 
 
-def opus_fixture(channels: int, mode: str, lane: str) -> list[bytes]:
+OPUS_FRAME_SIZES = {'silk': (960,), 'hybrid': (960, 480), 'celt': (960, 480, 240, 120)}
+
+
+def opus_fixture(channels: int, mode: str, lane: str, frame_size: int = 960) -> list[bytes]:
     bitrates = {'silk': (8000, 12000), 'hybrid': (16000, 24000), 'celt': (64000, 96000)}
+    if mode == 'hybrid' and frame_size == 480:
+        bitrates[mode] = (20000, 20000)
     holdout = lane == 'holdout'
-    record = opus_encode_request(channels, bitrates[mode][holdout], 5, 137 if holdout else 101)
+    record = opus_encode_request(channels, bitrates[mode][holdout], 5, 137 if holdout else 101, frame_size)
+    return fixture_packets(record, channels, mode, frame_size, 5)
+
+
+def fixture_packets(record: bytes, channels: int, mode: str, frame_size: int, count: int) -> list[bytes]:
     reply = subprocess.check_output(
-        [ORACLE, '--opus-fixture'], input=b'MGB1' + struct.pack('>I', len(record)) + record, timeout=20,
+        [ORACLE, '--opus-fixture', str(frame_size)], input=b'MGB1' + struct.pack('>I', len(record)) + record, timeout=20,
     )
     if len(reply) < 9 or reply[:4] != b'MGB1' or reply[8] != 1 or int.from_bytes(reply[4:8], 'big') != len(reply) - 8:
         raise ValueError('invalid Opus fixture reply')
     packets: list[bytes] = []
     cursor = 9
-    configs = {'silk': (1, 9), 'hybrid': (13, 15), 'celt': (31,)}
+    shift = (120, 240, 480, 960).index(frame_size)
+    configs = {'silk': (1, 9), 'hybrid': (10 + shift, 12 + shift), 'celt': (28 + shift,)}
     while cursor < len(reply):
         size = struct.unpack_from('>I', reply, cursor)[0]
         cursor += 4
@@ -87,10 +97,10 @@ def opus_fixture(channels: int, mode: str, lane: str) -> list[bytes]:
         if size <= 2 or size != len(packet):
             raise ValueError('invalid Opus fixture packet length')
         if packet[0] >> 3 not in configs[mode] or packet[0] & 7 != (channels - 1) << 2:
-            raise ValueError(f'expected a 20 ms {mode} packet with {channels} encoded channels')
+            raise ValueError(f'expected a {frame_size}-sample {mode} packet with {channels} encoded channels')
         packets.append(packet)
-    if len(packets) != 5:
-        raise ValueError(f'expected five Opus packets, got {len(packets)}')
+    if len(packets) != count:
+        raise ValueError(f'expected {count} Opus packets, got {len(packets)}')
     return packets
 
 
@@ -157,12 +167,21 @@ def cases(lane: str, inputs: dict[str, bytes]) -> Iterator[tuple[str, bytes]]:
         yield name, packetize(data, 10)
     if lane == 'seen':
         yield 'mp3-single-coefficient', packetize(mp3_single_coefficient(), 10)
-    for mode in ('silk', 'hybrid', 'celt'):
-        for channels in (1, 2):
-            packets = opus_fixture(channels, mode, lane)
-            yield f'opus-{mode}-{channels}', request(9, 48000, channels, packets, opus_head(channels))
-            packets[2] = packets[2][:1]
-            yield f'opus-{mode}-{channels}-loss', request(9, 48000, channels, packets, opus_head(channels))
+    for mode, sizes in OPUS_FRAME_SIZES.items():
+        for size in sizes:
+            for channels in (1, 2):
+                packets = opus_fixture(channels, mode, lane, size)
+                name = f'opus-{mode}-{channels}' + (f'-{size}' if size != 960 else '')
+                yield name, request(9, 48000, channels, packets, opus_head(channels))
+                packets[2] = packets[2][:1]
+                yield name + '-loss', request(9, 48000, channels, packets, opus_head(channels))
+    burst_rng = random.Random(39 if lane == 'seen' else 137)
+    for mode, size, bitrate in [('hybrid', 480, 20000), ('celt', 120, 64000)]:
+        samples = [burst_rng.uniform(-0.5, 0.5) if i % (6 * size) < 40 else 0.0 for i in range(20 * size)]
+        encoded = struct.pack('>BII', 11, 2, bitrate) + struct.pack(f'>{len(samples)}f', *samples)
+        packets = fixture_packets(encoded, 2, mode, size, 10)
+        packets[3:6] = [packet[:1] for packet in packets[3:6]]
+        yield f'opus-{mode}-burst-loss', request(9, 48000, 2, packets, opus_head(2))
     for channels in (1, 2):
         rate = 44100 if lane == 'seen' else 48000
         yield f'aac-lc-{channels}', packetize(aac(rate, channels, rng), 0)

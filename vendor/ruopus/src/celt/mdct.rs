@@ -8,22 +8,12 @@
 //! overlap-add *in the caller's buffer*: the first `overlap` output samples
 //! are mixed with the previous block's tail already present there.
 //!
-//! # The FFT seam
-//!
-//! Structurally the transform is a pre-rotation, an (un-normalised) N/4-point
-//! complex FFT, and a post-rotation - the rotations and windowing are
-//! codec-specific and live here; the FFT is generic. It is isolated behind
-//! [`fft_forward`]/[`fft_inverse`] so a fast backend can replace the built-in
-//! O(n²) evaluation without touching codec logic. The `spectrograms`
-//! feature (default-on: decode speed is the point of a real-time codec)
-//! does exactly that, routing through the `spectrograms` crate's planned
-//! FFTs (this project's existing fast MDCT/FFT work); disabling it leaves
-//! a dependency-free build.
-//!
-//! Conformance note: the official test vectors compare PCM with a quality
-//! threshold (`opus_compare`), not bit-exactly, so the FFT backend may vary;
-//! every *bitstream-affecting* computation elsewhere in the crate remains
-//! bit-exact.
+//! The standard inverse transform follows libopus's single-precision
+//! rotations and butterfly order for all four block sizes. Forward and
+//! nonstandard transforms use the selected generic FFT backend.
+
+mod inverse;
+mod rotations;
 
 use alloc::vec::Vec;
 
@@ -383,16 +373,24 @@ impl MdctLookup {
         debug_assert!(out.len() >= (overlap >> 1) + n2);
         debug_assert_eq!(window.len(), overlap);
 
+        let rotation = |i: usize| {
+            if self.n == 1920 {
+                let offset = 1920 - n;
+                (-rotations::MDCT[offset + i], -rotations::MDCT[offset + n4 + i])
+            } else {
+                (self.fwd_pre[shift][2 * i], self.fwd_pre[shift][2 * i + 1])
+            }
+        };
         // Pre-rotate the strided spectral coefficients into N/4 complex bins.
         let mut f2 = take_c1();
         f2.resize(n4, (0.0, 0.0));
         {
-            let t = &self.fwd_pre[shift];
             for (i, y) in f2.iter_mut().enumerate() {
                 let x1 = input[stride * 2 * i]; // even coefficients, ascending
                 let x2 = input[stride * (n2 - 1 - 2 * i)]; // odd, descending
-                let yr = x2 * t[2 * i] + x1 * t[2 * i + 1];
-                let yi = -x2 * t[2 * i + 1] + x1 * t[2 * i];
+                let (c, s) = rotation(i);
+                let yr = x2 * c + x1 * s;
+                let yi = -x2 * s + x1 * c;
                 *y = (yr, yi);
             }
         }
@@ -400,7 +398,11 @@ impl MdctLookup {
         // Inverse N/4 complex FFT (un-normalised) into the output buffer.
         let mut time = take_c2();
         time.resize(n4, (0.0, 0.0));
-        fft_inverse(&f2, &mut time);
+        if self.n == 1920 {
+            inverse::transform(&f2, &mut time);
+        } else {
+            fft_inverse(&f2, &mut time);
+        }
         for (i, &(re, im)) in time.iter().enumerate() {
             out[(overlap >> 1) + 2 * i] = re;
             out[(overlap >> 1) + 2 * i + 1] = im;
@@ -411,7 +413,6 @@ impl MdctLookup {
         // Post-rotate and de-shuffle from both ends at once, in place.
         {
             let base = overlap >> 1;
-            let t = &self.fwd_pre[shift];
             // When N4 is odd the middle pair is computed twice, matching the
             // reference exactly.
             for i in 0..((n4 + 1) >> 1) {
@@ -420,8 +421,8 @@ impl MdctLookup {
 
                 let re = out[p0];
                 let im = out[p0 + 1];
-                let t0 = -t[2 * i];
-                let t1 = t[2 * i + 1];
+                let (cos, t1) = rotation(i);
+                let t0 = -cos;
                 // The scale-by-2 happens when mixing the windows below.
                 let yr = re * t0 - im * t1;
                 let yi = im * t0 + re * t1;
@@ -430,8 +431,8 @@ impl MdctLookup {
                 out[p0] = -yr;
                 out[p1 + 1] = yi;
 
-                let t0 = -t[2 * (n4 - i - 1)];
-                let t1 = t[2 * (n4 - i - 1) + 1];
+                let (cos, t1) = rotation(n4 - i - 1);
+                let t0 = -cos;
                 let yr = re2 * t0 - im2 * t1;
                 let yi = im2 * t0 + re2 * t1;
                 out[p1] = -yr;
