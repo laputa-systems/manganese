@@ -1,3 +1,4 @@
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -5,10 +6,30 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import bindings
 import reference
 
 
 class CargoLink(unittest.TestCase):
+    def test_engine_uses_only_witness_members_without_host_unwinder(self) -> None:
+        select = runpy.run_path(str(Path(__file__).with_name('private-engine.py')))['selected_inputs']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'engine.a').write_bytes(b'!<thin>\n')
+            (root / 'production-link.rsp').write_text(
+                '-flto=thin -Wl,--start-lib used.o idle.o obj/libunwind/UnwindLevel1.o '
+                '-Wl,--end-lib engine.a other.a -lm')
+            report = root / 'extracted.tsv'
+            report.write_text('reference\textracted\tsymbol\nbridge.o\tused.o\tf\n'
+                              'used.o\tengine.a(lib/selected.o)\tg\n'
+                              'std.o\t/static-unwind/libgcc_s.a(unwind-dw2.o)\t_Unwind_GetCFA\n'
+                              'used.o\tobj/libunwind/UnwindLevel1.o\t_Unwind_Resume\n')
+            self.assertEqual(select(root, root, root, root, root / 'shim.a'),
+                             ['-flto=thin', 'used.o', str(root / 'lib/selected.o')])
+            report.write_text(report.read_text() + 'used.o\tmissing.o\th\n')
+            with self.assertRaisesRegex(ValueError, 'unmatched witness inputs'):
+                select(root, root / 'members', root, root, root / 'shim.a')
+
     def test_rejects_missing_or_changed_campaign_std(self) -> None:
         linker = Path(__file__).resolve().with_name('cargo-link.sh')
         with tempfile.TemporaryDirectory() as directory:
@@ -30,6 +51,27 @@ class RuntimeDeadline(unittest.TestCase):
 
 
 class AllocatorProviders(unittest.TestCase):
+    def test_rejects_allocator_references_across_domains(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / 'trace'
+            engine = Path(directory) / 'engine.a'
+            host = {'malloc', 'calloc', 'realloc', 'free', 'posix_memalign'}
+            names = host | {'_Znwm', '_ZdlPv'}
+            baseline = 'trace-symbol: alloc.rlib(a.o) keeps libgcc_s.a(unwind-dw2.o) for _Unwind_Resume\n'
+            baseline += ''.join(
+                f'trace-symbol: /lib/libc.so: definition of {symbol}\n'
+                f'trace-symbol: /host-std.rlib(std.o): reference to {symbol}\n' for symbol in host)
+            baseline += ''.join(
+                f'trace-symbol: {engine}(shim.o): definition of mn_pa_{symbol}\n'
+                f'trace-symbol: {engine}(blink.o): reference to mn_pa_{symbol}\n' for symbol in names)
+            trace.write_text(baseline)
+            bindings.check_private_bindings(trace, engine, names)
+            for leak in ('/host-std.rlib(std.o): reference to mn_pa_malloc',
+                         f'{engine}(blink.o): reference to free'):
+                trace.write_text(baseline + f'trace-symbol: {leak}\n')
+                with self.assertRaisesRegex(ValueError, 'cross-domain allocator reference'):
+                    bindings.check_private_bindings(trace, engine, names)
+
     def test_rejects_allocator_symbols_from_other_objects(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             shim = Path(directory) / reference.ALLOCATOR_SHIM_ARCHIVE

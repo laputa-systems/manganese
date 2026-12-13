@@ -200,3 +200,46 @@ same frame, waiting for each result before starting the next navigation. It chec
 that both completions name the same frame and have different loader IDs. The
 reference accepts UTF-8 HTML bodies shorter than 64 KiB. This harness handoff is
 not connected to the ordinary product launcher.
+
+## Experimental private allocator link
+
+The final link is blocked on six libffi references from Wayland's
+`wl_closure_invoke`. Only run the executable below after Cargo succeeds.
+To inspect a failed link, run `python3 -B oracle/harness/blink-embed/bindings.py "$BLINK_ENGINE"`.
+This checks the captured symbol trace alone and cannot qualify an ELF.
+
+After the Cargo witness above, run the following in the same builder with
+the same mounts and environment. Use a fresh output directory. LLD's
+`extracted.tsv` records selected members even when its final map retains
+only some of their functions. Replay the selection without Chromium's
+unwinder. Use the partial map to verify the allocator shim, then rename
+symbols in the individual native objects. Linking the merged partial
+object would keep unrelated sections with identical local names alive.
+ThinLTO cache hits leave empty files at `--lto-obj-path`, so this step
+runs without the cache.
+
+```sh
+python3 -B /lane/oracle/harness/blink-embed/private-engine.py \
+  --gn-output "$TMPDIR/blink-gn/out/blink-noglib" \
+  --witness "$TMPDIR/blink-cargo" --output "$TMPDIR/split" \
+  --llvm /opt/chromium-llvm/bin
+```
+
+Back on Threadripper, run the diagnostic Cargo link from the repository
+root. Use one writer per engine directory for the link trace and map.
+The linker checks the pinned std archives, traces references and
+definitions on both sides of the allocator boundary and checks the
+campaign unwinder. Native preparation remains outside Cargo.
+
+```sh
+export TMPDIR="$PWD/.work/tmp"
+export BLINK_ENGINE="$TMPDIR/split"
+export BLINK_ICU_DATA="$BLINK_ENGINE/icudtl.dat"
+export BLINK_V8_SNAPSHOT="$BLINK_ENGINE/snapshot_blob.bin"
+flock /tmp/stuff-build-slot-1.lock cargo rustc --locked --offline \
+  --manifest-path oracle/harness/blink-embed/Cargo.toml \
+  --target-dir "$TMPDIR/host-test" --target x86_64-unknown-linux-musl \
+  -- -Cpanic=abort -Clinker-flavor=gcc \
+  -Clinker="$PWD/oracle/harness/blink-embed/private-link.sh"
+timeout 30 "$TMPDIR/host-test/x86_64-unknown-linux-musl/debug/blink-host" --script
+```

@@ -9,6 +9,58 @@ import tempfile
 from reference import ALLOCATOR_SHIM_ARCHIVE, C_ALLOCATOR_SYMBOLS, check_allocator_providers, run, run_interruptible
 
 
+def selected_inputs(witness: Path, stage: Path, out: Path, llvm: Path, shim: Path) -> list[str]:
+    args = shlex.split((witness / 'production-link.rsp').read_text())
+    selected: dict[str, list[str]] = {}
+    with (witness / 'extracted.tsv').open() as rows:
+        if next(rows, '').strip() != 'reference\textracted\tsymbol':
+            raise ValueError('invalid LLD extraction report')
+        for row in rows:
+            _, provider, _ = row.split('\t', 2)
+            path, _, member = provider.partition('(')
+            if path.startswith(('/rust-toolchain/', '/static-unwind/')) or path.endswith('/host-std.rlib'):
+                continue
+            if '/libunwind/' not in path:
+                selected.setdefault(path, []).append(member.removesuffix(')'))
+    inputs = []
+    extracted = stage / 'members'
+    extracted.mkdir()
+    for index, arg in enumerate(args):
+        if arg.startswith('-'):
+            if arg not in {'-pie', '-Wl,-z,defs', '--unwindlib=none', '-Wl,--start-lib', '-Wl,--end-lib',
+                           '-Wl,--start-group', '-Wl,--end-group'} and not arg.startswith(
+                               ('-l', '-Wl,-Map=', '-Wl,--why-extract=', '-Wl,--thinlto-cache-')):
+                inputs.append(arg)
+            continue
+        members = selected.pop(arg, None)
+        if not members:
+            continue
+        archive = out / arg
+        if members == ['']:
+            inputs.append(arg)
+        elif archive == shim:
+            listing = run([str(llvm / 'llvm-ar'), 't', arg], out, capture=True)
+            if not listing or set(listing.decode().splitlines()) != {str(shim.parent / m) for m in members}:
+                raise ValueError('unexpected allocator shim members')
+            inputs.extend(['-Wl,--whole-archive', arg, '-Wl,--no-whole-archive'])
+        else:
+            with archive.open('rb') as source:
+                thin = source.read(8) == b'!<thin>\n'
+            for number, member in enumerate(members):
+                if thin:
+                    inputs.append(str(archive.parent / member))
+                else:
+                    data = run([str(llvm / 'llvm-ar'), 'p', arg, member], out, capture=True)
+                    if not data:
+                        raise ValueError(f'missing {arg}({member})')
+                    obj = extracted / f'{index}-{number}.o'
+                    obj.write_bytes(data)
+                    inputs.append(str(obj))
+    if selected:
+        raise ValueError(f'unmatched witness inputs: {list(selected)[:5]}')
+    return inputs
+
+
 def prepare(out: Path, witness: Path, stage: Path, llvm: Path) -> None:
     shim = (out / ALLOCATOR_SHIM_ARCHIVE).resolve(strict=True)
     symbols = run([str(llvm / 'llvm-nm'), '--defined-only', '--extern-only',
@@ -22,18 +74,38 @@ def prepare(out: Path, witness: Path, stage: Path, llvm: Path) -> None:
     renames = stage / 'allocator.symbols'
     renames.write_text(''.join(f'{name} mn_pa_{name}\n' for name in sorted(names)))
     response = stage / 'engine.rsp'
-    args = shlex.split((witness / 'production-link.rsp').read_text())
-    args = [arg for arg in args if arg not in {'-pie', '-Wl,-z,defs', '--unwindlib=none'}
-            and not arg.startswith(('-l', '-Wl,-Map=', '-Wl,--why-extract='))]
+    args = selected_inputs(witness, stage, out, llvm, shim)
     roots = names | {'manganese_blink_run', 'manganese_blink_commit', 'manganese_blink_in_brp_pool'}
     args.extend(f'-Wl,-u,{name}' for name in sorted(roots))
     response.write_text(shlex.join(args) + '\n')
     partial = stage / 'partial.o'
     link_map = stage / 'partial.map'
-    run([str(llvm / 'clang++'), '-nostdlib', '-r', str(witness / 'bridge.o'),
-         str(witness / 'script_probe.o'), f'@{response}', f'-Wl,-Map={link_map}', '-o', str(partial)], out)
+    objects = stage / 'objects'
+    objects.mkdir()
+    bridge = [str(witness / name) for name in ('bridge.o', 'script_probe.o')]
+    run([str(llvm / 'clang++'), '-nostdlib', '-r', *bridge, f'@{response}',
+         f'-Wl,--lto-obj-path={objects}/lto.o', f'-Wl,-Map={link_map}', '-o', str(partial)], out)
     check_allocator_providers(link_map, shim, 'partial.o')
-    run([str(llvm / 'llvm-objcopy'), f'--redefine-syms={renames}', str(partial), str(stage / 'engine.o')], out)
+    partial.unlink()
+    members = sorted(path for path in objects.iterdir() if path.stat().st_size)
+    if len(members) < 2:
+        raise ValueError('missing ThinLTO output objects')
+    for arg in bridge + args:
+        if arg.startswith('-') or arg == str(shim):
+            continue
+        with (out / arg).open('rb') as source:
+            magic = source.read(4)
+        if magic == b'\x7fELF':
+            members.append(out / arg)
+        elif magic != b'BC\xc0\xde':
+            raise ValueError(f'unexpected engine object: {arg}')
+    archive = stage / 'native.a'
+    manifest = stage / 'native.rsp'
+    manifest.write_text(shlex.join(map(str, members)) + '\n')
+    run([str(llvm / 'llvm-ar'), 'rcS', str(archive), f'@{manifest}'], out)
+    run([str(llvm / 'llvm-objcopy'), f'--redefine-syms={renames}', str(archive), str(stage / 'engine.a')], out)
+    archive.unlink()
+    shutil.rmtree(objects)
     for name in ('icudtl.dat', 'snapshot_blob.bin'):
         shutil.copyfile(out / name, stage / name)
     shutil.copyfile(witness / 'host-std.rlib', stage / 'host-std.rlib')
