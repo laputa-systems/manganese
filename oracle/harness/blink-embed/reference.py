@@ -79,9 +79,10 @@ def check_native_support(stage: Path, needed: list[str], excluded: set[str], sta
         raise ValueError(f'unexpected renderer loader dependency: {sorted(unexpected)}')
 
 
-def check_allocator_providers(link_map: Path, shim_archive: Path) -> None:
+def check_allocator_providers(link_map: Path, shim_archive: Path, output: str | None = None) -> None:
+    binary = re.escape(output) if output else 'blink[-_]host'
     planned_provider = re.compile(
-        re.escape(str(shim_archive.parent)) + r'/blink[-_]host\.lto\.' + re.escape(shim_archive.name)
+        re.escape(str(shim_archive.parent)) + '/' + binary + r'\.lto\.' + re.escape(shim_archive.name)
         + r'\(allocator_shim\.o at \d+\)\.o'
     )
     seen = set()

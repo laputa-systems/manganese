@@ -44,6 +44,12 @@ class AllocatorProviders(unittest.TestCase):
             link_map.write_text(header + baseline + interposer +
                                 '118 118 08 1                 operator new(unsigned long, void*)\n')
             reference.check_allocator_providers(link_map, shim)
+            with self.assertRaisesRegex(ValueError, 'unexpected renderer allocator provider'):
+                reference.check_allocator_providers(link_map, shim, 'partial.o')
+            link_map.write_text(header + baseline.replace('blink-host.lto.', 'partial.o.lto.'))
+            reference.check_allocator_providers(link_map, shim, 'partial.o')
+            with self.assertRaisesRegex(ValueError, 'unexpected renderer allocator provider'):
+                reference.check_allocator_providers(link_map, shim)
             for symbol in ('malloc', 'free', 'operator new[](unsigned long, std::align_val_t)'):
                 with self.subTest(symbol=symbol):
                     link_map.write_text(header + baseline + interposer + f'118 118 08 1                 {symbol}\n')
