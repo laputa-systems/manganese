@@ -343,7 +343,8 @@ impl Context {
                 if self.blend {
                     let alpha = color[3].clamp(0., 1.);
                     for (src, dst) in color.iter_mut().zip(*pixel) {
-                        *src = src.clamp(0., 1.) * alpha + (f32::from(dst)/255.) * (1.-alpha);
+                        let destination = f32::from(u16::from(dst)*257) * (1./65535.);
+                        *src = src.clamp(0., 1.) * alpha + destination * (1.-alpha);
                     }
                 }
                 *pixel = color.map(|v| (v*255.).round_ties_even() as u8);
@@ -368,6 +369,22 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_source_alpha_rounds_blended_red_to_even() {
+        let base = Texture::rgba8(1, 1, &[26,93,239,14]).unwrap();
+        let mut gl = Context::new(base);
+        let mut program = Program::link(include_str!("triangle.vert"), include_str!("dual.frag")).unwrap();
+        program.sampler("detail", 1).unwrap();
+        gl.use_program(program);
+        let mut detail = Texture::rgba8(4,1,&[0,0,0,0, 0,0,0,0, 0,0,0,148, 0,0,0,149]).unwrap();
+        detail.sampling(Filter::Linear, [Wrap::Repeat, Wrap::MirroredRepeat]).unwrap();
+        gl.bind_texture(1, detail).unwrap();
+        gl.clear([8,163,236,39]);
+        gl.blend(true);
+        gl.draw_triangle([[6,5],[12,16],[0,12]], [false;2]).unwrap();
+        assert_eq!(gl.read_pixels([10,14,1,1]).unwrap()[0], 18);
+    }
 
     #[test]
     fn late_bad_index_rejects_the_whole_draw() {
