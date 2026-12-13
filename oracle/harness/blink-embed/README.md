@@ -203,26 +203,89 @@ not connected to the ordinary product launcher.
 
 ## Experimental private allocator link
 
-The final link is blocked on six libffi references from Wayland's
-`wl_closure_invoke`. Only run the executable below after Cargo succeeds.
-To inspect a failed link, run `python3 -B oracle/harness/blink-embed/bindings.py "$BLINK_ENGINE"`.
-This checks the captured symbol trace alone and cannot qualify an ELF.
+The executable ThinLTO replay links but crashes during the ICU, font and
+snapshot phase. It is a diagnostic only. The filtered relocatable link
+alone leaves unresolved references because it retains callers that the
+executable link dropped. For example, the executable discards
+`cookie_access_result.o` and the relocatable route still requires
+`net::CookieAccessResult::~CookieAccessResult()`.
 
 After the Cargo witness above, run the following in the same builder with
 the same mounts and environment. Use a fresh output directory. LLD's
-`extracted.tsv` records selected members even when its final map retains
-only some of their functions. Replay the selection without Chromium's
-unwinder. Use the partial map to verify the allocator shim, then rename
+`extracted.tsv` records selected members before garbage collection.
+The Cargo linker records discarded sections and Wayland symbol traces in
+`sections.log`. Replay the selection without Chromium's unwinder or members
+that appear in the discarded sections but have no contributions in
+`blink-host.map`. The script checks the complete pinned shim archive and
+rebuilds a thin archive from its surviving members. Use the partial map to
+verify the allocator shim, then rename
 symbols in the individual native objects. Linking the merged partial
 object would keep unrelated sections with identical local names alive.
 ThinLTO cache hits leave empty files at `--lto-obj-path`, so this step
 runs without the cache.
 
+The executable retains ANGLE's Vulkan backend. Check the post-LTO
+`DisplayVkWayland.o: reference to wl_display_` rows in `sections.log`
+against the calls in `objdump -Cd blink-host`. The display probe, startup,
+shutdown and window check use Wayland even though the executable drops
+`wl_closure_invoke`. Both `wayland-client.o` and `connection.o` supply
+live functions, so removing either entire object would break this graph.
+
 ```sh
 python3 -B /lane/oracle/harness/blink-embed/private-engine.py \
   --gn-output "$TMPDIR/blink-gn/out/blink-noglib" \
-  --witness "$TMPDIR/blink-cargo" --output "$TMPDIR/split" \
+  --witness "$TMPDIR/blink-cargo" --output "$TMPDIR/filtered" \
   --llvm /opt/chromium-llvm/bin
+```
+
+To reproduce the linked ELF, save the following wrapper as
+`$TMPDIR/exe-cxx` in the builder. It keeps the 32 allocator entry points
+available for renaming and saves the executable link's native objects.
+
+```sh
+#!/bin/sh
+set -eu
+case " $* " in
+    *production-link.rsp*)
+        for arg do
+            shift
+            case "$arg" in
+                @*production-link.rsp)
+                    awk '!/^-Wl,--thinlto-cache-/' "${arg#@}" > "$TMPDIR/exe-lto/link.rsp"
+                    arg="@$TMPDIR/exe-lto/link.rsp" ;;
+            esac
+            set -- "$@" "$arg"
+        done
+        while read -r name private; do
+            set -- "$@" "-Wl,-u,$name"
+        done < "$TMPDIR/filtered/allocator.symbols"
+        set -- "$@" "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
+esac
+exec /opt/chromium-llvm/bin/clang++ "$@"
+```
+
+In the builder, reuse the prepared GN output and run the Cargo witness
+again. The linker script expects llvm-objcopy beside the compiler.
+The native manifest uses the pinned builder paths without whitespace.
+Keep the assembly and other native members from the filtered link and
+replace its ThinLTO output with the executable's objects.
+
+```sh
+export PATH=/opt/chromium-llvm/bin:$PATH
+mkdir "$TMPDIR/exe-lto"
+chmod +x "$TMPDIR/exe-cxx"
+ln -s /opt/chromium-llvm/bin/llvm-objcopy "$TMPDIR/llvm-objcopy"
+python3 -B /lane/oracle/harness/blink-embed/reference.py --cargo-host --quick-link --gn-output "$TMPDIR/blink-gn/out/blink-noglib" --output "$TMPDIR/exe-witness" --rustc /rust-toolchain/bin/rustc --cxx "$TMPDIR/exe-cxx" --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind --static-expat "$TMPDIR/blink-libexpat.a" --font-assets "$TMPDIR/font-match/assets"
+set -eu
+cd "$TMPDIR/exe-lto"
+cp "$TMPDIR/filtered/allocator.symbols" .
+cp "$TMPDIR/exe-witness/host-std.rlib" .
+cp "$TMPDIR/filtered/icudtl.dat" "$TMPDIR/filtered/snapshot_blob.bin" .
+printf '%s\n' lto.o* > native.rsp
+tr ' ' '\n' < "$TMPDIR/filtered/native.rsp" > old.rsp
+awk '!/\/objects\/lto/ {sub("/tmp[^/]+/engine/members/", "/filtered/members/");print}' old.rsp >> native.rsp
+llvm-ar rcS native.a @native.rsp
+llvm-objcopy --redefine-syms=allocator.symbols native.a engine.a
 ```
 
 Back on Threadripper, run the diagnostic Cargo link from the repository
@@ -233,7 +296,7 @@ campaign unwinder. Native preparation remains outside Cargo.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"
-export BLINK_ENGINE="$TMPDIR/split"
+export BLINK_ENGINE="$TMPDIR/exe-lto"
 export BLINK_ICU_DATA="$BLINK_ENGINE/icudtl.dat"
 export BLINK_V8_SNAPSHOT="$BLINK_ENGINE/snapshot_blob.bin"
 flock /tmp/stuff-build-slot-1.lock cargo rustc --locked --offline \
@@ -241,5 +304,9 @@ flock /tmp/stuff-build-slot-1.lock cargo rustc --locked --offline \
   --target-dir "$TMPDIR/host-test" --target x86_64-unknown-linux-musl \
   -- -Cpanic=abort -Clinker-flavor=gcc \
   -Clinker="$PWD/oracle/harness/blink-embed/private-link.sh"
-timeout 30 "$TMPDIR/host-test/x86_64-unknown-linux-musl/debug/blink-host" --script
+python3 -B oracle/harness/blink-embed/bindings.py "$BLINK_ENGINE"
+binary="$TMPDIR/host-test/x86_64-unknown-linux-musl/debug/blink-host"
+readelf -d "$binary"
+readelf -rW "$binary" | rg ' (malloc|calloc|free|posix_memalign|realloc) '
+timeout 30 "$binary" --script
 ```

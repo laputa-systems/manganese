@@ -11,16 +11,36 @@ import reference
 
 
 class CargoLink(unittest.TestCase):
+    def test_rejects_unrelated_section_reports(self) -> None:
+        collect = runpy.run_path(str(Path(__file__).with_name('private-engine.py')))['collected_inputs']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'sections.log').write_text('removing unused section one.o:(.text)\n')
+            (root / 'blink-host.map').write_text('VMA LMA Size Align Out In Symbol\n1 1 1 1         two.o:(.data)\n')
+            with self.assertRaisesRegex(ValueError, 'no shared inputs'):
+                collect(root)
+
     def test_engine_uses_only_witness_members_without_host_unwinder(self) -> None:
         select = runpy.run_path(str(Path(__file__).with_name('private-engine.py')))['selected_inputs']
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'sections.log').write_text(
+                'removing unused section blink_host.lto.used.o:(.text)\n'
+                'removing unused section blink_host.lto.idle.o:(.text)\n'
+                'removing unused section blink_host.lto.engine.a(dead.o at 90).o:(.text)\n'
+                'removing unused section blink_host.lto.engine.a(selected.o at 150).o:(.text)\n')
+            (root / 'blink-host.map').write_text(
+                'VMA LMA Size Align Out In Symbol\n'
+                '1 1 1 1         blink_host.lto.used.o:(.text.f)\n'
+                '2 2 1 1         blink_host.lto.engine.a(selected.o at 150).o:(.data.g)\n')
             (root / 'engine.a').write_bytes(b'!<thin>\n')
             (root / 'production-link.rsp').write_text(
                 '-flto=thin -Wl,--start-lib used.o idle.o obj/libunwind/UnwindLevel1.o '
                 '-Wl,--end-lib engine.a other.a -lm')
             report = root / 'extracted.tsv'
             report.write_text('reference\textracted\tsymbol\nbridge.o\tused.o\tf\n'
+                              'used.o\tidle.o\tunused\n'
+                              'used.o\tengine.a(lib/dead.o)\tdead\n'
                               'used.o\tengine.a(lib/selected.o)\tg\n'
                               'std.o\t/static-unwind/libgcc_s.a(unwind-dw2.o)\t_Unwind_GetCFA\n'
                               'used.o\tobj/libunwind/UnwindLevel1.o\t_Unwind_Resume\n')

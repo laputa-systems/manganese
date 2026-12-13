@@ -21,4 +21,11 @@ if [ "$count" -ne 1 ]; then
     echo "expected one pinned campaign std archive, found $count" >&2
     exit 1
 fi
-exec "$BLINK_CXX" -L "$BLINK_UNWIND" "$@" "$BLINK_STAGE/bridge.o" "$BLINK_STAGE/script_probe.o" "@$BLINK_STAGE/production-link.rsp"
+"$BLINK_CXX" -L "$BLINK_UNWIND" "$@" "$BLINK_STAGE/bridge.o" "$BLINK_STAGE/script_probe.o" \
+    "@$BLINK_STAGE/production-link.rsp" -Wl,--gc-sections,--print-gc-sections \
+    -Wl,-y,wl_display_connect,-y,wl_display_disconnect,-y,wl_display_get_error,-y,wl_closure_invoke \
+    > "$BLINK_STAGE/sections.log" 2>&1 || {
+    status=$?
+    tail -n 40 "$BLINK_STAGE/sections.log" >&2
+    exit "$status"
+}

@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import shlex
 import shutil
 import tempfile
@@ -9,8 +10,33 @@ import tempfile
 from reference import ALLOCATOR_SHIM_ARCHIVE, C_ALLOCATOR_SYMBOLS, check_allocator_providers, run, run_interruptible
 
 
+def collected_inputs(witness: Path) -> set[str]:
+    removed = set()
+    with (witness / 'sections.log').open() as rows:
+        for row in rows:
+            if row.startswith('removing unused section '):
+                removed.add(row.removeprefix('removing unused section ').split(':(', 1)[0])
+    if not removed:
+        raise ValueError('empty LLD section collection report')
+    live = set()
+    with (witness / 'blink-host.map').open() as rows:
+        if next(rows, '').split() != ['VMA', 'LMA', 'Size', 'Align', 'Out', 'In', 'Symbol']:
+            raise ValueError('invalid witness map')
+        for row in rows:
+            if ':(' in row:
+                live.add(row.split(':(', 1)[0].split(None, 4)[4])
+    if not removed & live:
+        raise ValueError('no shared inputs between witness map and collection report')
+    return {re.sub(r' at \d+\)\.o$', ')', name.replace('blink_host.lto.', ''))
+            for name in removed - live}
+
+
 def selected_inputs(witness: Path, stage: Path, out: Path, llvm: Path, shim: Path) -> list[str]:
     args = shlex.split((witness / 'production-link.rsp').read_text())
+    collected = collected_inputs(witness)
+    skipped = 0
+    seen = set()
+    shim_members = set()
     selected: dict[str, list[str]] = {}
     with (witness / 'extracted.tsv').open() as rows:
         if next(rows, '').strip() != 'reference\textracted\tsymbol':
@@ -21,7 +47,17 @@ def selected_inputs(witness: Path, stage: Path, out: Path, llvm: Path, shim: Pat
             if path.startswith(('/rust-toolchain/', '/static-unwind/')) or path.endswith('/host-std.rlib'):
                 continue
             if '/libunwind/' not in path:
+                if path == str(shim):
+                    shim_members.add(str(shim.parent / member.removesuffix(')')))
+                key = f'{path}({Path(member[:-1]).name})' if member else path
+                if key in seen:
+                    raise ValueError(f'ambiguous witness input: {key}')
+                seen.add(key)
+                if key in collected or provider in collected:
+                    skipped += 1
+                    continue
                 selected.setdefault(path, []).append(member.removesuffix(')'))
+    print(f'fully collected engine members: {skipped}', flush=True)
     inputs = []
     extracted = stage / 'members'
     extracted.mkdir()
@@ -40,9 +76,11 @@ def selected_inputs(witness: Path, stage: Path, out: Path, llvm: Path, shim: Pat
             inputs.append(arg)
         elif archive == shim:
             listing = run([str(llvm / 'llvm-ar'), 't', arg], out, capture=True)
-            if not listing or set(listing.decode().splitlines()) != {str(shim.parent / m) for m in members}:
+            if not listing or set(listing.decode().splitlines()) != shim_members:
                 raise ValueError('unexpected allocator shim members')
-            inputs.extend(['-Wl,--whole-archive', arg, '-Wl,--no-whole-archive'])
+            filtered = stage / shim.name
+            run([str(llvm / 'llvm-ar'), 'rcT', str(filtered), *(str(shim.parent / m) for m in members)], out)
+            inputs.extend(['-Wl,--whole-archive', str(filtered), '-Wl,--no-whole-archive'])
         else:
             with archive.open('rb') as source:
                 thin = source.read(8) == b'!<thin>\n'
@@ -85,13 +123,13 @@ def prepare(out: Path, witness: Path, stage: Path, llvm: Path) -> None:
     bridge = [str(witness / name) for name in ('bridge.o', 'script_probe.o')]
     run([str(llvm / 'clang++'), '-nostdlib', '-r', *bridge, f'@{response}',
          f'-Wl,--lto-obj-path={objects}/lto.o', f'-Wl,-Map={link_map}', '-o', str(partial)], out)
-    check_allocator_providers(link_map, shim, 'partial.o')
+    check_allocator_providers(link_map, stage / shim.name, 'partial.o')
     partial.unlink()
     members = sorted(path for path in objects.iterdir() if path.stat().st_size)
     if len(members) < 2:
         raise ValueError('missing ThinLTO output objects')
     for arg in bridge + args:
-        if arg.startswith('-') or arg == str(shim):
+        if arg.startswith('-') or arg == str(stage / shim.name):
             continue
         with (out / arg).open('rb') as source:
             magic = source.read(4)
