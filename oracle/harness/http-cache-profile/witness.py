@@ -19,6 +19,8 @@ ORIGIN = 'http://forms.test'
 ETAG = '"resource-revalidation"'
 DOCUMENTS = ('first', 'second')
 CACHE_BYTES = 32 * 1024 * 1024
+SMALL_ENTRIES = 300
+HIGH_WATERMARK = CACHE_BYTES - CACHE_BYTES // 20
 PRESSURE_BODY = b'<!-- eviction -->' * (3 * 1024 * 1024 // len(b'<!-- eviction -->'))
 
 
@@ -122,6 +124,59 @@ def evict(root: Path, writer: Path | None, reader: Path | None, relay: str,
           file=sys.stderr, flush=True)
 
 
+def populate(root: Path, writer: Path | None, reader: Path | None, relay: str,
+             requests: list[tuple[str, str | None, str | None]]) -> None:
+    profile, disk = root / 'profile', root / 'disk'
+    (profile / 'Default').mkdir(parents=True)
+    print('case', root, relay, flush=True)
+    cache = disk / 'Default/Cache/Cache_Data'
+    smalls = [f'pressure-small-{i}' for i in range(SMALL_ENTRIES)]
+    extra = 'pressure-small-extra'
+    with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', False)
+        for path in smalls:
+            fetch(client, page, document, writer, path, 'en', 1)
+    with browser_session(reader, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, reader)
+        document = navigate(client, page, 'second', True)
+        fetch(client, page, document, reader, extra, 'en', 1)
+    evicted = [path for path in ('second', *smalls, extra) if not entry_path(cache, path).is_file()]
+    assert not evicted, f'{len(evicted)} of {SMALL_ENTRIES} small entries evicted under the byte limit'
+    with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', True)
+        for path in (smalls[0], smalls[-1], extra):
+            fetch(client, page, document, writer, path, 'en', 1)
+    assert requests == [(path, None, None) for path in ('second', *smalls, extra)], requests[-5:]
+    name = 'Hydrogen' if reader else 'Manganese'
+    print(f'{name} write beside {SMALL_ENTRIES} small entries under 32 MiB: every entry survives',
+          file=sys.stderr, flush=True)
+
+    fillers = [f'pressure-{i}' for i in range(10)]
+    with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', True)
+        for path in fillers:
+            fetch(client, page, document, writer, path, 'en', len(PRESSURE_BODY))
+    (cache / 'index-dir/the-real-index').unlink(missing_ok=True)
+    sizes = [entry.stat().st_size for entry in cache.glob('*_0')]
+    raw, rounded = sum(sizes), sum((size + 255) // 256 * 256 for size in sizes)
+    overhead = entry_path(cache, smalls[0]).stat().st_size - 1
+    boundary = HIGH_WATERMARK - raw - (rounded - raw) // 2
+    trigger = f'pressure-fill-{boundary - overhead}'
+    assert rounded < HIGH_WATERMARK and rounded - raw > 8192 and boundary < CACHE_BYTES // 8, (raw, rounded, boundary)
+    with browser_session(reader, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, reader)
+        document = navigate(client, page, 'second', True)
+        fetch(client, page, document, reader, trigger, 'en', boundary - overhead)
+    stored = raw + entry_path(cache, trigger).stat().st_size
+    evicted = [path for path in ('second', *smalls, extra, *fillers, trigger) if not entry_path(cache, path).is_file()]
+    assert len(evicted) == 1 and evicted[0] in fillers, (evicted, raw, rounded, stored)
+    print(f'{name} rounds entry sizes at the watermark: one large entry evicted',
+          file=sys.stderr, flush=True)
+
+
 def clear(root: Path, clearer: Path | None, peer: Path | None, relay: str,
           requests: list[tuple[str, str | None, str | None]]) -> None:
     profile, disk = root / 'profile', root / 'disk'
@@ -186,7 +241,10 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
                 self.send_header('Vary', 'Accept-Language, Cookie')
             if pressure:
                 self.send_header('Content-Type', 'text/plain')
-                wire = {'pressure-tiny': PRESSURE_BODY[:1], 'pressure-trigger': PRESSURE_BODY[:1024 * 1024]}.get(path, PRESSURE_BODY)
+                size = (int(path.removeprefix('pressure-fill-')) if path.startswith('pressure-fill-')
+                        else 1 if path == 'pressure-tiny' or path.startswith('pressure-small-')
+                        else 1024 * 1024 if path == 'pressure-trigger' else None)
+                wire = PRESSURE_BODY[:size]
             elif path in DOCUMENTS:
                 self.send_header('Content-Type', 'text/html')
                 if path == 'first':
@@ -247,6 +305,8 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
               file=sys.stderr, flush=True)
         requests.clear()
         evict(root / 'eviction', writer, reader, relay, requests)
+        requests.clear()
+        populate(root / 'populated', writer, reader, relay, requests)
         requests.clear()
         clear(root / 'clear', writer, reader, relay, requests)
 
