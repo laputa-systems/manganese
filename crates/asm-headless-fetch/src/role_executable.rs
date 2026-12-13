@@ -6,18 +6,35 @@ use std::sync::OnceLock;
 
 static ROLE_EXECUTABLE: OnceLock<File> = OnceLock::new();
 
-/// Pins the product executable named by `argv[0]` for role re-execution.
+/// Pins the running product executable for role re-execution.
 ///
 /// Call this once in the browser process before starting any role children.
 ///
 /// # Errors
 ///
-/// Returns an error if `argv[0]` is missing, the executable cannot be opened,
-/// or initialization has already completed.
+/// Returns an error if the executable cannot be opened, or initialization has
+/// already completed.
 pub fn initialize_role_executable() -> io::Result<()> {
-    let path = std::env::args_os().next().ok_or_else(|| io::Error::other("missing product executable argument"))?;
-    let descriptor = rustix::fs::open(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
-    ROLE_EXECUTABLE.set(File::from(descriptor)).map_err(|_| io::Error::other("product executable is already initialized"))
+    let image = open_path("/proc/self/exe")?;
+    let image = if is_musl_loader(&image)? {
+        // Under `ld-musl-x86_64.so.1 <product>`, /proc/self/exe names the loader and argv[0] names the product.
+        let path = std::env::args_os().next().ok_or_else(|| io::Error::other("missing product executable argument"))?;
+        open_path(path)?
+    } else { image };
+    ROLE_EXECUTABLE.set(image).map_err(|_| io::Error::other("product executable is already initialized"))
+}
+
+fn open_path(path: impl rustix::path::Arg) -> io::Result<File> {
+    Ok(File::from(rustix::fs::open(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?))
+}
+
+fn is_musl_loader(image: &File) -> io::Result<bool> {
+    let image = rustix::fs::fstat(image)?;
+    match rustix::fs::stat("/lib/ld-musl-x86_64.so.1") {
+        Ok(loader) => Ok((image.st_dev, image.st_ino) == (loader.st_dev, loader.st_ino)),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Returns the procfs path that selects the pinned product executable.
