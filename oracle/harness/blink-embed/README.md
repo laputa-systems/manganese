@@ -366,8 +366,9 @@ and another after inspecting the title set by an inline script. Each child
 must exit successfully within two seconds and the parent's descriptors,
 role threads and child PIDs must return to baseline.
 
-Each completed top-level response starts a fresh, unsandboxed renderer
-for its page. The browser sends the final URL, HTTP status, MIME type
+The browser prepares one renderer before opening DevTools and uses it for
+the first completed top-level response. Subsequent documents get fresh
+renderers. The browser sends the final URL, HTTP status, MIME type
 and body through a private socket. Blink's frame callbacks establish
 DOMContentLoaded and load order. The browser accepts the events and
 attaches the command queue only for the current loader. Each attached
@@ -394,6 +395,8 @@ Run the CDP comparisons under the same launcher:
 flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe dom
 flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe scripts
 flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe history
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe errors
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe inspector
 ```
 
 The DOM probe uses one HTTP origin for both browsers. The candidate reaches
@@ -406,6 +409,61 @@ maps opaque navigation-entry IDs the same way. The script witness checks
 that registration IDs are distinct and that the scripts run in order
 before document load, survive a loader replacement and run immediately
 when requested in a live document.
+
+## Renderer confinement on Linux x86-64
+
+Untrusted document and script input must not give the renderer access
+to browser files, credentials or network sockets.
+The same executable starts a launcher with an empty environment and
+only the IPC socket on stdin and the standard output streams. The launcher
+sets no-new-privileges, unshares user, network and PID namespaces, maps
+only the invoking uid and gid, and starts the renderer as namespace PID 1.
+The second exec as a non-root user drops namespace capabilities. The
+renderer gives Blink embedded ICU and snapshot data through memfds.
+Skia reopens Fontconfig's `/proc/self/fd/N` names during layout. Before
+installing the filter, the renderer retains read-only handles to the embedded
+font memfds after checking all four immutability seals. The private
+link wraps read-only `fopen` and `access(R_OK)` for those exact names.
+It duplicates existing handles and leaves all other calls to libc.
+Only the renderer populates this table. Remove the wrappers when the
+engine accepts font streams directly.
+
+After Blink initializes and before reading the first document byte, the
+renderer installs the pinned filter across all threads with seccomp TSYNC
+and sends the one-byte ready greeting. The renderer can then wait for any
+target's first commit. It reads that document's frame token before creating
+the Blink frame and passes the loader token to Blink at navigation commit.
+No path grants are needed.
+
+Use the comparison commands below with the appliance container settings.
+Both browsers install their own filters. The comparison calls the appliance
+probe at DevTools readiness and after navigation, checks the process group
+and requires the candidate renderer to disappear on Browser.close.
+It checks each candidate thread's filter and capabilities, compares the
+three namespaces with the browser and checks descriptors and environment.
+The script comparison also checks German decimal formatting with Intl.
+
+To compare decisions on Threadripper, prepare the pinned Chromium build
+volume as described in docs/oracle.md, then run from the repository root:
+
+```sh
+export TMPDIR="$PWD/.work/tmp" CARGO_TARGET_DIR="$PWD/.work/tmp/target" RUSTC_WRAPPER=kache
+mkdir -p "$TMPDIR"
+flock /tmp/stuff-build-slot-1.lock make sandbox-harness
+flock /tmp/stuff-build-slot-1.lock cargo build --locked --offline --target x86_64-unknown-linux-musl -p sandbox
+python3 -B oracle/harness/sandbox/control.py check
+flock /tmp/stuff-build-slot-1.lock cargo test --locked --offline --target x86_64-unknown-linux-musl -p sandbox
+```
+
+The harness evaluates the pinned Chromium policies with Chromium's BPF
+verifier. The control compares the Rust decision table against those
+answers for 1,028 syscall numbers and eight argument patterns per role,
+including invalid ABI numbers and high words. It also injects a wrong
+renderer answer. The compiler unit test interprets the generated BPF
+against the Rust decisions. The kernel test installs the renderer filter
+in disposable children on Alpine and requires EPERM for opening a readable
+file and executing root-setuid /bin/su, and SIGSYS for unshare and ptrace
+of a live sibling.
 
 ## Static page screenshots
 

@@ -4,6 +4,9 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 
+#[path = "fonts.rs"]
+mod fonts;
+
 #[path = "paint.rs"]
 mod paint;
 
@@ -20,7 +23,8 @@ struct Navigation {
 unsafe extern "C" {
     fn manganese_blink_resources(frame: *mut c_void, state: *mut c_void,
         fetch: unsafe extern "C" fn(*mut c_void, bool, *const u8, usize, *mut u8, usize) -> usize);
-    fn manganese_blink_run(icu: i32, snapshot: i32, script: bool, frame_id: *const i8, host: *mut c_void,
+    fn manganese_blink_run(icu: i32, snapshot: i32, script: bool,
+        prepare: Option<unsafe extern "C" fn(*mut c_void, *mut [u8; 32]) -> i32>, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, input: *const Navigation, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
@@ -69,20 +73,87 @@ fn asset(name: &std::ffi::CStr, data: &[u8]) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub(super) fn serve(script: bool) -> io::Result<()> {
+#[derive(Debug)]
+pub(super) enum Role {
+    Launcher(bool),
+    Renderer(bool),
+}
+
+fn launch(script: bool) -> io::Result<()> {
+    // SAFETY: getuid has no arguments or preconditions.
+    let uid = unsafe { libc::getuid() };
+    // SAFETY: getgid has no arguments or preconditions.
+    let gid = unsafe { libc::getgid() };
+    rustix::thread::set_no_new_privs(true)?;
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET;
+    // SAFETY: the single-threaded launcher changes only its own namespace membership.
+    if unsafe { libc::unshare(flags) } != 0 { return Err(io::Error::last_os_error()); }
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("1000 {uid} 1"))?;
+    std::fs::write("/proc/self/gid_map", format!("1000 {gid} 1"))?;
+    let mut child = std::process::Command::new("/proc/self/exe");
+    child.arg("--type=renderer").env_clear();
+    if !script { child.arg("--disable-javascript"); }
+    let status = child.status()?;
+    if !status.success() { return Err(io::Error::other(format!("renderer exited with {status}"))); }
+    Ok(())
+}
+
+fn confine() -> io::Result<()> {
+    fonts::prepare()?;
+    let mut instructions = sandbox::Role::Renderer.filter(std::process::id());
+    let program = libc::sock_fprog {
+        len: u16::try_from(instructions.len()).map_err(io::Error::other)?,
+        filter: instructions.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies the program and its live instruction slice synchronously.
+    let result = unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER,
+        libc::SECCOMP_FILTER_FLAG_TSYNC, &raw const program) };
+    if result < 0 { return Err(io::Error::last_os_error()); }
+    if result != 0 { return Err(io::Error::other(format!("unsynchronized renderer thread {result}"))); }
+    Ok(())
+}
+
+pub(super) fn serve(role: Role) -> io::Result<()> {
+    let script = match role {
+        Role::Launcher(script) => return launch(script),
+        Role::Renderer(script) => script,
+    };
+    // SAFETY: the parent-death signal takes a signal number and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if std::process::id() != 1 { return Err(io::Error::other("expected renderer PID namespace")); }
     let icu = asset(c"icu", include_bytes!(env!("BLINK_ICU_DATA")))?;
     let snapshot = asset(c"snapshot", include_bytes!(env!("BLINK_V8_SNAPSHOT")))?;
     let mut socket = services::Channel::attach_stdin()?.into_stream();
-    let frame_id = CString::new(field(&mut socket, 32)?)?;
-    // SAFETY: Blink owns the two descriptors and borrows the frame ID and socket until it returns.
-    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), script, frame_id.as_ptr(),
+    // SAFETY: Blink owns the two descriptors and borrows the socket until it returns.
+    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), script, Some(prepare),
         (&raw mut socket).cast(), drive) };
     if code != 0 { return Err(io::Error::other(format!("Blink renderer exited with {code}"))); }
     Ok(())
 }
 
+unsafe extern "C" fn prepare(host: *mut c_void, frame_id: *mut [u8; 32]) -> i32 {
+    // SAFETY: serve lends the live socket exclusively for this synchronous callback.
+    let socket = unsafe { &mut *host.cast::<UnixStream>() };
+    // SAFETY: the bridge lends an initialized, writable 32-byte array disjoint from the socket.
+    let frame_id = unsafe { &mut *frame_id };
+    let mut prepare = || -> io::Result<bool> {
+        confine()?;
+        socket.write_all(&[1])?;
+        if socket.read(&mut frame_id[..1])? == 0 { return Ok(false); }
+        socket.read_exact(&mut frame_id[1..])?;
+        Ok(true)
+    };
+    match prepare() {
+        Ok(ready) => i32::from(ready),
+        Err(error) => { eprintln!("renderer: {error}"); -1 }
+    }
+}
+
 unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
-    // SAFETY: serve lends its live socket to this single synchronous callback.
+    // SAFETY: serve lends its live socket to this synchronous callback.
     let socket = unsafe { &mut *host.cast::<UnixStream>() };
     match run(socket, frame) {
         Ok(()) => 0,
@@ -161,8 +232,7 @@ unsafe extern "C" fn fetch(state: *mut c_void, css: bool, url: *const u8, length
 }
 
 fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
-    let mut status = [0; 4];
-    socket.read_exact(&mut status)?;
+    let status = i32::from_le_bytes(word(socket)?);
     let loader_id = CString::new(field(socket, 32)?)?;
     let url = CString::new(field(socket, 65535)?)?;
     let mime = CString::new(field(socket, 8192)?)?;
@@ -175,7 +245,7 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     }
     let mut lifecycle = Lifecycle { url, events: Vec::new(), title: Vec::new() };
     let input = Navigation { url: lifecycle.url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(),
-        length: body.len(), status: i32::from_le_bytes(status), loader_id: loader_id.as_ptr() };
+        length: body.len(), status, loader_id: loader_id.as_ptr() };
     // SAFETY: the factory detaches before commit returns, while socket is still borrowed.
     unsafe { manganese_blink_resources(frame, std::ptr::from_mut(socket).cast(), fetch) };
     // SAFETY: drive owns the frame borrow and all navigation buffers outlive the synchronous commit.

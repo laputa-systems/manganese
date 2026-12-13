@@ -16,7 +16,7 @@ pub(super) enum Launch {
     Browser(Browser),
     Network(SocketAddr),
     #[cfg(feature = "blink-renderer")]
-    Renderer { script: bool },
+    Renderer { script: super::renderer::Role },
 }
 
 #[derive(Debug)]
@@ -41,13 +41,18 @@ impl Launch {
     pub(super) fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let first = arguments.next().ok_or_else(|| invalid("expected the fixture trust anchor path"))?;
         #[cfg(feature = "blink-renderer")]
-        if first == "--renderer-role" {
+        if first == "--renderer-role" || first == "--type=renderer" {
             let script = match arguments.next() {
                 None => true,
                 Some(value) if value == "--disable-javascript" => false,
                 _ => return Err(invalid("unexpected renderer argument")),
             };
             if arguments.next().is_some() { return Err(invalid("unexpected renderer argument")); }
+            let script = if first == "--renderer-role" {
+                super::renderer::Role::Launcher(script)
+            } else {
+                super::renderer::Role::Renderer(script)
+            };
             return Ok(Self::Renderer { script });
         }
         if first == "--network-role" {
@@ -98,6 +103,13 @@ impl Launch {
     }
 }
 
+#[cfg(feature = "blink-renderer")]
+impl Drop for Browser {
+    fn drop(&mut self) {
+        asm_headless_fetch::NavigationService::close_unused_renderer();
+    }
+}
+
 impl Browser {
     pub(super) fn network_command(&self) -> io::Result<Command> {
         let mut command = Command::new(asm_headless_fetch::role_executable()?);
@@ -109,6 +121,8 @@ impl Browser {
         let hsts_preloads = environment.hsts_preload.map(|path| {
             Ok::<_, Box<dyn std::error::Error>>(HstsPreloads::from_hydrogen_snapshot(&std::fs::read(path)?)?)
         }).transpose()?;
+        #[cfg(feature = "blink-renderer")]
+        asm_headless_fetch::NavigationService::prepare_renderer()?;
         Ok(NavigationProfile {
             directory: self.profile.clone(),
             disk_cache_root: Some(self.cache.clone()),

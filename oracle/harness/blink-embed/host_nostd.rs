@@ -22,7 +22,8 @@ struct NavigationInput {
 unsafe extern "C" {
     #[cfg(feature = "std")]
     safe fn manganese_blink_in_brp_pool(address: usize) -> bool;
-    fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool, frame_id: *const u8, host: *mut c_void,
+    fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool,
+        prepare: Option<unsafe extern "C" fn(*mut c_void, *mut [u8; 32]) -> i32>, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
@@ -262,5 +263,5 @@ pub unsafe extern "C" fn run(argc: i32, argv: *const *const u8) -> i32 {
     let Ok(snapshot) = EmbeddedFile::new(c"manganese-v8-snapshot", V8_SNAPSHOT) else { return 1; };
     // SAFETY: the bridge owns both descriptors and synchronously drives documents before releasing its frame.
     unsafe { manganese_blink_run(icu.into_raw(), snapshot.into_raw(), matches!(documents, Documents::Script | Documents::SessionScript),
-        core::ptr::null(), (&raw mut documents).cast(), drive) }
+        None, (&raw mut documents).cast(), drive) }
 }

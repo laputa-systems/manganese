@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <utility>
 #include <vector>
@@ -371,8 +373,9 @@ extern "C" bool manganese_blink_in_brp_pool(uintptr_t address) {
 }
 
 using FrameDriver = int (*)(void*, void*);
+using FramePreparation = int (*)(void*, char (*)[32]);
 extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_script,
-    const char* frame_id, void* host, FrameDriver drive) {
+    FramePreparation prepare, void* host, FrameDriver drive) {
   base::File snapshot(snapshot_fd);
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
@@ -422,6 +425,20 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   blink::Partitions::BufferFree(buffer_probe);
   std::fprintf(stderr, "blink allocator: BackupRefPtr active in malloc and Blink buffer roots\n");
   content::ChildMemoryCoordinator memory_coordinator;
+  std::optional<base::UnguessableToken> token;
+  if (prepare) {
+    char frame_id[32]{};
+    const int status = prepare(host, &frame_id);
+    if (status > 0)
+      token = base::UnguessableToken::DeserializeFromString(std::string_view(frame_id, sizeof(frame_id)));
+    if (!token) {
+      scheduler->Shutdown();
+      io_thread.Stop();
+      return status == 0 ? 0 : -4;
+    }
+  } else {
+    token = base::UnguessableToken::Create();
+  }
   std::fprintf(stderr, "blink phase: create view\n");
   auto agent = scheduler->CreateWebAgentGroupScheduler();
   auto* view = blink::WebView::Create(nullptr, false, nullptr, std::nullopt, false, true,
@@ -434,9 +451,6 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   view->GetSettings()->SetDefaultFixedFontSize(13);
 #endif
   std::fprintf(stderr, "blink phase: create frame\n");
-  auto token = frame_id ? base::UnguessableToken::DeserializeFromString(frame_id)
-                        : std::make_optional(base::UnguessableToken::Create());
-  if (!token) return -4;
   FrameClient client(*token);
   auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},
       blink::LocalFrameToken(), blink::DocumentToken(), blink::InitiatorStateToken(),

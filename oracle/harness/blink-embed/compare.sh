@@ -23,7 +23,7 @@ if [ ! -x "$hydrogen/chrome" ]; then
     echo "Missing verified Hydrogen executable at $hydrogen/chrome" >&2
     exit 1
 fi
-exec docker run --rm --network none --user "$(id -u):$(id -g)" \
+exec docker run --rm --network none --security-opt seccomp=unconfined --user "$(id -u):$(id -g)" \
     -v "$PWD:/lane:ro" -v "$TMPDIR:/scratch" -v "$hydrogen:$browser:ro" -e HOME=/scratch -e TMPDIR=/scratch \
     -e FONTCONFIG_PATH="$browser/fontconfig" -e FONTCONFIG_FILE="$browser/fontconfig/fonts.conf" \
     --entrypoint python3 sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \

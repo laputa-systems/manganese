@@ -16,8 +16,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/harness/blink-embed'))
-from renderer import Cdp, RelayPage, run_interruptible, start
-from cdp import CdpError
+sys.path.insert(0, str(ROOT / 'oracle/launch'))
+from cdp import Cdp, CdpError
+from hydrogen import run_interruptible, start
+from renderer import RelayPage
 
 
 def reply(client: Cdp, command: dict[str, object]) -> str:
