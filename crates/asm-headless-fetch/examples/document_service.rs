@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(network_role::serve_with_inherited_trust_anchor(relay)?);
         }
     };
+    asm_headless_fetch::initialize_role_executable()?;
     let environment = startup::Environment::read()?;
     let trace_network = environment.trace_network;
     let profile = browser.navigation_profile(environment)?;
@@ -30,7 +31,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let directory = Path::new("/etc/chromium/policies/managed");
     let policy = managed_policy(directory)?;
     let anchor = std::fs::read(&browser.trust_anchor)?;
-    let role = NetworkRole::spawn_with_managed_ca_certificates(browser.network_command(), &anchor,
+    let role = NetworkRole::spawn_with_managed_ca_certificates(browser.network_command()?, &anchor,
         &policy.certificates, policy.auth_schemes.as_deref())?;
     let service = if browser.restore { NavigationService::restore_with_profile_and_network_role(browser.debugger, profile, role)? }
         else { NavigationService::start_with_profile_and_network_role(browser.debugger, profile, role)? };
