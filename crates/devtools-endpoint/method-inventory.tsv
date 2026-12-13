@@ -38,7 +38,8 @@ Fetch.continueRequest	native	harness:http-auth/witness.py
 Fetch.continueWithAuth	native	harness:http-auth/witness.py
 Fetch.disable	native	trace
 Fetch.enable	native	trace
-Fetch.fulfillRequest	pending	trace	Synthetic intercepted responses have no handler
+Fetch.failRequest	native	harness:devtools-endpoint/document_interception.py
+Fetch.fulfillRequest	native	trace
 Input.dispatchKeyEvent	renderer	trace
 Input.dispatchMouseEvent	renderer	trace
 Input.insertText	renderer	trace

@@ -285,7 +285,7 @@ fn disk_cache_recovers_after_browser_death_in_both_transports() {
 #[derive(Clone, Copy)]
 enum DiskCacheProbe { Plain, Gzip, Stacked, CookieVary, LegacyVary, Sparse, Truncated { changed_etag: bool, candidate_first: bool } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CacheProbeTransport { Local, Process }
 
 fn network_witness_role(relay: SocketAddr) -> NetworkRole {
@@ -965,7 +965,7 @@ fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {
             service.wait_for_shutdown().unwrap();
             assert_eq!(counter.active(), 0);
         }
-        assert!(fixture.0.wait().unwrap().success());
+        assert!(fixture.0.wait().unwrap().success(), "the browsers differ over the {transport:?} transport");
     }
 }
 

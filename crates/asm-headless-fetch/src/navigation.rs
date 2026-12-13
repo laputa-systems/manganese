@@ -231,7 +231,17 @@ impl PageNetwork {
         let mut guard = crate::https::CdpRequestGuard::new(cdp);
         let authorized = match cdp.document_request(url, &mut expected, &mut request).await? {
             crate::cdp::DocumentAction::Send { authorized } => authorized,
-            crate::cdp::DocumentAction::Fulfilled(response) => { guard.disarm(); return Ok(response); }
+            crate::cdp::DocumentAction::Fulfill(response) => {
+                if process.uses_cookie_owner() {
+                    let values = response.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
+                        .filter_map(|(_, value)| String::from_utf8(value.clone()).ok()).collect();
+                    process.manage_cookies(crate::debugger_cookies::Operation::Receive { url: url.to_owned(), values }).await
+                        .map_err(|error| FetchError::NetworkRole(RequestError::Control(error)))?;
+                }
+                let response = cdp.fulfill_document(response).await;
+                guard.disarm();
+                return response;
+            }
         };
         let intercept_head = cdp.needs_authentication_head();
         let cache = headers.cache.as_ref().filter(|_| !authorized && !intercept_head);
@@ -1504,8 +1514,7 @@ async fn navigate(
                     if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
                 } else {
                     if hops < MAX_DOCUMENT_REQUESTS
-                        && matches!(result, Err(FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)
-                            | FetchError::NetworkRole(RequestError::Network(_))))
+                        && result.as_ref().is_err_and(permits_http_fallback)
                         && let Some(UpgradeAttempt { original, .. }) = fallback.take() {
                         network.https_upgrades.allow_fallback(&original);
                         redirect_response = Some(synthetic_redirect(&cdp, &head_rx, &original, NavigationRedirect::HttpsUpgrades));
@@ -1562,6 +1571,13 @@ async fn navigate(
         });
     }
     let _ = wake.try_send(());
+}
+
+/// Chromium returns an upgraded navigation to HTTP after any network failure except a local block.
+fn permits_http_fallback(error: &FetchError) -> bool {
+    matches!(error, FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)
+        | FetchError::NetworkRole(RequestError::Network(_)) | FetchError::Interception(_))
+        && error.net_error() != Some(crate::cdp::ERR_BLOCKED_BY_CLIENT)
 }
 
 enum NavigationRedirect {

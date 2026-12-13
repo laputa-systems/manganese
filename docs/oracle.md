@@ -1298,8 +1298,9 @@ release-input lock identifies the Chromium source bytes and license. OCI generat
 verifies the digest before loading the table. The frozen browser reports its preload
 build time as 2026-10-28 20:20:02 UTC. Both implementations use the 70-day lifetime
 from that timestamp. The native comparison covers exact and inherited matches and
-negative controls. It disables Chromium's separate `HttpsUpgrades` feature to isolate
-HSTS. The release build still needs to embed the snapshot.
+negative controls with both browsers' default features. A preloaded host makes one
+HSTS redirect and never falls back. A host without a rule is upgraded and returns to
+HTTP. The release build still needs to embed the snapshot.
 
 ```sh
 MANGANESE_HSTS_PRELOAD=$(scripts/artifact fetch transport_security_state_static.json)
@@ -1313,9 +1314,11 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 
 The document service attempts HTTPS for public HTTP destinations on the default
 port. It keeps the loader across the two `HttpsUpgrades` redirects and makes a
-failed attempt provisional until a response or fallback is chosen. If its TLS
-peer stalls, the three-second navigation timer closes that connection and
-permits the original HTTP URL. A failed attempt grants the exact host a
+failed attempt provisional until a response or fallback is chosen. Every network
+failure except a local block returns the navigation to the original HTTP URL
+without an interstitial, as does a redirect back to an already upgraded URL. The
+three-second navigation timer does the same for a stalled TLS peer or a debugger
+pause that is never answered. A failed attempt grants the exact host a
 15-day allowance and later use renews it. HSTS remains mandatory even when
 an allowance exists. The default storage partition uses Chromium's
 `profile.content_settings.exceptions.http_allowed` in `Default/Preferences`.
@@ -1324,9 +1327,13 @@ An unreadable Preferences file leaves the new allowance in memory and retains
 the original file.
 
 The frozen comparison covers initial and repeated navigation after a failed
-upgrade, a stalled TLS peer, explicit HTTPS, non-default ports, unknown registry
+upgrade, a stalled TLS peer, a peer that answers TLS with plain HTTP, an
+untrusted certificate, explicit HTTPS, non-default ports, unknown registry
 suffixes, a single-label address, loopback and public and reserved addresses.
-Both browsers use one loopback relay and send identical address sequences.
+Both browsers use one loopback relay and send identical address sequences. The
+document interception comparison below covers the debugger-failed, redirect-loop
+and unanswered-pause triggers. Each comparison runs the in-process and
+network-process transports.
 
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
@@ -2602,13 +2609,35 @@ GPU instrumentation remains open. [Chrome JSON trace format](https://perfetto.de
 
 ### Document request interception
 
-The live DevTools service supports pausing a top-level document with plain
-`Fetch.enable` and continuing it unchanged with `Fetch.continueRequest`. The
-`Fetch.requestPaused` event follows `Network.requestWillBeSent` and carries its
-Network ID when the session enabled Network. An attached session owns its
-pause. Disabling Fetch or detaching that session lets the request continue. The
-native test checks that SOCKS stays untouched until continuation and confirms
+The live DevTools service pauses a top-level document at the request stage for
+`Fetch.enable` with no patterns or with `urlPattern` globs. `Fetch.continueRequest`
+continues it unchanged, `Fetch.fulfillRequest` answers it and `Fetch.failRequest`
+fails it. The `Fetch.requestPaused` event follows `Network.requestWillBeSent` and
+carries its Network ID when the session enabled Network. An attached session owns
+its pause. Disabling Fetch or detaching that session lets the request continue.
+The native test checks that SOCKS stays untouched until continuation and confirms
 the continued URL on the wire using both transports.
+
+A fulfilled response follows the network path for redirects, MIME sniffing and
+`Set-Cookie`, which the network role stores when it owns the cookie jar. It does
+not install HSTS or enter the cache.
+
+The frozen comparison runs one scenario list in Hydrogen and in Manganese over
+both transports and requires equal Network and Fetch event traces, response
+bodies, cookies, parameter errors and SOCKS destinations. It covers the URL
+wildcards, fulfilled redirects and headers, every `errorReason` class, and
+interception of an upgraded navigation.
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session document_interception -- --ignored --test-threads=1
+```
+
+Only document navigations started by the browser pause. Subresources, frames,
+page-initiated navigations, response-stage patterns and modified
+`Fetch.continueRequest` fields remain open. The first two need renderer
+integration, which the frozen `appliance-native` and audio workloads also need.
 
 With `handleAuthRequests` enabled, a Basic 401 pauses before the body is read.
 `Fetch.authRequired` reuses the interception ID and request metadata from the

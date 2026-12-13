@@ -22,7 +22,7 @@ def learn(client: Cdp, host: str) -> None:
         raise ValueError(f'could not learn the authenticated rule: {result}')
 
 
-def check(client: Cdp, host: str, expected_error: str | None, *, upgrade: bool = True) -> None:
+def check(client: Cdp, host: str, expected_error: str | None, *, rule: bool = True) -> None:
     page = client.page()
     client.send('Network.enable', session=page)
     initial = f'http://{host}/hsts-probe'
@@ -32,10 +32,13 @@ def check(client: Cdp, host: str, expected_error: str | None, *, upgrade: bool =
         raise ValueError(f'expected {expected_error}, got {result}')
     requests = [event['params'] for event in client.events
                 if event.get('method') == 'Network.requestWillBeSent' and event.get('sessionId') == page]
-    expected_urls = [initial, upgraded] if upgrade else [initial]
+    expected_urls = [initial, upgraded] if rule else [initial, upgraded, initial]
     if [event['request']['url'] for event in requests] != expected_urls:
         raise ValueError(f'expected {expected_urls}, got {requests}')
-    if not upgrade:
+    if not rule:
+        reasons = [event['redirectResponse']['headers'].get('Non-Authoritative-Reason') for event in requests[1:]]
+        if reasons != ['HttpsUpgrades', 'HttpsUpgrades']:
+            raise ValueError(f'a host without a rule should only be upgraded and fall back: {requests}')
         return
     if requests[0].get('loaderId') != result['loaderId'] or requests[1].get('loaderId') != result['loaderId']:
         raise ValueError('the HSTS redirect must retain the navigation loader')
@@ -128,13 +131,13 @@ def preloads(root: Path, chrome: Path) -> None:
         try:
             for browser in (chrome, None):
                 profile = root / ('native' if browser is not None else 'profile')
-                with browser_session(browser, profile, root / 'disk', address, disable_features=('HttpsUpgrades',)) as client:
-                    for host, upgrade in cases:
-                        check(client, host, 'net::ERR_SOCKS_CONNECTION_FAILED', upgrade=upgrade)
+                with browser_session(browser, profile, root / 'disk', address) as client:
+                    for host, preloaded in cases:
+                        check(client, host, 'net::ERR_SOCKS_CONNECTION_FAILED', rule=preloaded)
         finally:
             relay.shutdown()
             worker.join()
-    expected = [(host, 443 if upgrade else 80) for host, upgrade in cases] * 2
+    expected = [(host, port) for host, preloaded in cases for port in ((443,) if preloaded else (443, 80))] * 2
     requests = [json.loads(line) for line in fixture.LOG.read_text().splitlines()]
     endpoints = [(row['host'], row['port']) for row in requests]
     if endpoints != expected:

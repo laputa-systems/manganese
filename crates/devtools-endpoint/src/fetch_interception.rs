@@ -59,7 +59,7 @@ pub(crate) enum RequestDecision {
 /// A debugger-supplied response to a paused document request.
 pub struct FulfilledDocument {
     pub status: u16,
-    pub phrase: Option<String>,
+    pub phrase: String,
     pub headers: Vec<(Vec<u8>, Vec<u8>)>,
     pub body: Vec<u8>,
 }
@@ -162,23 +162,33 @@ impl PausedRequest {
     }
 }
 
+/// Chromium's `base::MatchPattern`: `*` matches any run, `?` matches at most one character
+/// and a backslash makes the next character literal.
 fn matches_url(mut pattern: &[u8], mut url: &[u8]) -> bool {
-    let mut wildcard = None;
-    while let Some((&byte, rest)) = url.split_first() {
-        match pattern {
-            [b'*', after @ ..] => { wildcard = Some((after, url)); pattern = after; }
-            [b'\\', escaped, after @ ..] if *escaped == byte => { pattern = after; url = rest; }
-            [b'?', after @ ..] => { pattern = after; url = rest; }
-            [literal, after @ ..] if *literal == byte && *literal != b'\\' => { pattern = after; url = rest; }
-            _ => {
-                let Some((after, [_, remaining @ ..])) = wildcard else { return false; };
-                wildcard = Some((after, remaining));
-                pattern = after;
-                url = remaining;
-            }
-        }
+    loop {
+        let wildcards = pattern.iter().take_while(|byte| matches!(byte, b'*' | b'?')).count();
+        let (skipped, rest) = pattern.split_at(wildcards);
+        let reach = if skipped.contains(&b'*') { url.len() } else { skipped.len().min(url.len()) };
+        let Some((next_pattern, next_url)) = (0..=reach).find_map(|skip| match_literal(rest, &url[skip..])) else { return false; };
+        if next_pattern.is_empty() { return true; }
+        (pattern, url) = (next_pattern, next_url);
     }
-    pattern.iter().all(|byte| *byte == b'*')
+}
+
+/// Matches up to the next wildcard. A pattern without one must consume the whole URL.
+fn match_literal<'p, 'u>(mut pattern: &'p [u8], mut url: &'u [u8]) -> Option<(&'p [u8], &'u [u8])> {
+    loop {
+        let expected = match pattern {
+            [] => return url.is_empty().then_some((pattern, url)),
+            [b'*' | b'?', ..] => return Some((pattern, url)),
+            [b'\\', escaped, rest @ ..] => { pattern = rest; *escaped }
+            [b'\\'] => { pattern = &[]; continue; }
+            [literal, rest @ ..] => { pattern = rest; *literal }
+        };
+        let (&byte, rest) = url.split_first()?;
+        if byte != expected { return None; }
+        url = rest;
+    }
 }
 
 impl DocumentInterception {
@@ -228,6 +238,34 @@ impl Drop for PendingPause {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.upgrade() {
             sink.fetch.lock().expect("fetch session state is not poisoned").pending.take_if(|request| request.id == self.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::matches_url;
+
+    #[test]
+    fn url_patterns_follow_chromium_wildcards() {
+        for (pattern, url, matched) in [
+            ("*", "https://a.test/", true),
+            ("https://a.test/q?x", "https://a.test/qx", true),
+            ("https://a.test/q?x", "https://a.test/qax", true),
+            ("https://a.test/q?x", "https://a.test/qaax", false),
+            ("https://a.test/q??x", "https://a.test/qaax", true),
+            ("https://a.test/p?", "https://a.test/p", true),
+            ("https://a.test/p?", "https://a.test/pab", false),
+            (r"https://a.test/l\?v=*", "https://a.test/l?v=1", true),
+            (r"https://a.test/l\?v=*", "https://a.test/lxv=1", false),
+            (r"*\*", "https://a.test/*", true),
+            ("*/tail*", "https://a.test/a/tail", true),
+            ("*/tail*", "https://a.test/a/tai", false),
+            ("*ab*ab", "https://a.test/abab", true),
+            ("https://a.test", "https://a.test/", false),
+            ("", "https://a.test/", false),
+        ] {
+            assert_eq!(matches_url(pattern.as_bytes(), url.as_bytes()), matched, "{pattern} against {url}");
         }
     }
 }

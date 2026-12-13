@@ -961,7 +961,11 @@ async fn https_request_through(
             }
             _ => match cdp.document_request(url, &mut info, &mut request).await? {
                 crate::cdp::DocumentAction::Send { authorized } => authorized,
-                crate::cdp::DocumentAction::Fulfilled(response) => { cdp_guard.disarm(); return Ok(response); }
+                crate::cdp::DocumentAction::Fulfill(response) => {
+                    let response = cdp.fulfill_document(response).await;
+                    cdp_guard.disarm();
+                    return response;
+                }
             },
         };
         let cache = cache.as_ref().filter(|_| !authorized && !cdp.intercepts_authentication());

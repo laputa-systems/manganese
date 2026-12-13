@@ -18,6 +18,8 @@ pub(crate) enum Operation {
     All,
     Set { cookies: Vec<CookieRow>, single: bool },
     Delete(Option<DeleteFilter>),
+    /// The `Set-Cookie` fields of a response the debugger supplied for a navigation.
+    Receive { url: String, values: Vec<String> },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,6 +239,10 @@ impl Operation {
                     included &= jar.set_debugger_cookie(row.try_into()?);
                 }
                 if single { Reply::Success(included) } else { Reply::Done }
+            }
+            Self::Receive { url, values } => {
+                for value in values { jar.set_from_navigation(&url, &value); }
+                Reply::Done
             }
             Self::Delete(filter) => {
                 jar.delete_matching(usize::MAX, |cookie| filter.as_ref().is_none_or(|filter| filter.matches(cookie)));

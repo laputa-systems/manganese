@@ -104,17 +104,26 @@ fn auto_attach_defaults_to_supported_targets_and_rejects_unimplemented_wait() {
 fn unchanged_appliance_native_workload_reaches_the_next_unsupported_command() {
     let mut config = launch::config();
     config.protocol = ProtocolSource::Bytes(FIXTURE.to_vec());
-    let (endpoint, _navigation) = Endpoint::start_browser(
+    let (endpoint, navigation) = Endpoint::start_browser(
         SocketAddr::from(([127, 0, 0, 1], 0)), config,
         launch::registry(Box::new(SequenceIds::new())),
     ).expect("the browser endpoint starts");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = std::process::Command::new("python3").arg("-B").arg(root.join("oracle/launch/contract/native.py"))
+    let workload = std::process::Command::new("python3").arg("-B").arg(root.join("oracle/launch/contract/native.py"))
         .env("PYTHONPATH", root.join("oracle/launch"))
-        .env("CDP_ENDPOINT", format!("http://{}", endpoint.local_addr())).output().unwrap();
+        .env("CDP_ENDPOINT", format!("http://{}", endpoint.local_addr()))
+        .stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let request = smol::block_on(smol::future::or(navigation.recv(), async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        None
+    })).expect("the workload navigates");
+    let frame_id = request.target_id().to_owned();
+    assert!(request.commit_loader(request.url(), None, "loader"));
+    assert!(request.respond(NavigationResult { frame_id, loader_id: Some("loader".into()), error_text: None, is_download: false }));
+    let output = workload.wait_with_output().unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("Fetch.enable: Unsupported request interception options (-32602)"), "{error}");
+    assert!(error.contains("Runtime.evaluate: 'Runtime.evaluate' wasn't found (-32601)"), "{error}");
 }
 
 fn endpoint() -> Endpoint {
