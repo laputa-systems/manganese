@@ -34,9 +34,58 @@ def main() -> None:
                 for peer in peers:
                     if peer.ask(header + draws) != expected:
                         raise ValueError(f'{peer.role} differs for {mask=} {full=}')
+        request = bytes([129,1,0,0,16,16, 128,192,64,128, 255,0,255,255]) + corpus.QUAD
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                red = (1 + (15.5-x)/16)/4
+                green = (y+0.5)/16 * 3/8
+                expected.extend([int(red*15+0.5)*17, int(green*15+0.5)*17, 68, 255])
+        for peer in peers:
+            actual = peer.ask(request)
+            if actual != expected:
+                i = next(i for i, pair in enumerate(zip(actual, expected)) if pair[0] != pair[1])
+                raise ValueError(f'{peer.role} transformed byte {i}: {actual[i]} != {expected[i]}')
+        clear = bytes([2,3,8,9])
+        request = bytes([66,1,0,0,16,16]) + clear + bytes([255,0,0,128, 0,0,255,128])
+        for flags in (4+8+16+32, 1+8+64):
+            request += bytes([flags]) + corpus.QUAD[1:7] + bytes([flags]) + corpus.QUAD[8:]
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                if 2 <= x < 10 and 3 <= y < 12:
+                    src = [255,0,0,128] if x < 8 else [0,0,255,128]
+                    expected.extend(round((s*128+d*127)/255) for s,d in zip(src, clear))
+                else:
+                    expected.extend([0,0,255,128] if x < 8 else [255,0,0,128])
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on scissored depth and blending')
+        detail = bytes(c for j in range(4) for i in range(4) for c in (0,0,i*64,j*64))
+        request = bytes([36,4,0,0,16,16,0,0,0,0]) + detail[::-1] + corpus.QUAD
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                s = ((x+0.5)/2-2) % 4
+                t = 4-abs(((y+0.5)/2-2) % 8-4)
+                phase = (s-0.5) % 4
+                blue = 64*phase if phase <= 3 else 192*(4-phase)
+                alpha = 64*min(3,max(0,t-0.5))
+                expected.extend([(3-y//4)*64, (3-x//4)*64, int(blue), int(alpha)])
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on dual texture gradients')
+        for kind in range(6):
+            indices = ([0,1,2,0,2,3], [0,1,3,2,2,2], [0,1,2,3,3,3])[kind%3]
+            request = bytes([19]) + header[1:] + bytes([0,kind, 0,0, 16,0, 16,16, 0,16, *indices])
+            expected = bytes([1]) + b''.join(
+                texels[(2*y+1)*5//32 * 3 + (2*x+1)*3//32] for y in range(16) for x in range(16))
+            for peer in peers:
+                if peer.ask(request) != expected:
+                    raise ValueError(f'{peer.role} differs on indexed quad {kind=}')
         for peer in peers:
             peer.finish()
-    print('anchor 8 exact readbacks, 2048 RGBA pixels')
+    print('anchor 17 exact readbacks, 4352 RGBA pixels')
 
 
 if __name__ == '__main__':

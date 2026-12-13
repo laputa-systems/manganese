@@ -1,20 +1,69 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use webgl::{Context, Texture};
+use webgl::{Context, Elements, Filter, Primitive, Program, Texture, Wrap};
 
 const MAX_RECORD: usize = 512;
 
 fn render(request: &[u8]) -> Option<Vec<u8>> {
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
+    let transformed = w & 128 != 0;
+    let state = w & 64 != 0;
+    let dual = w & 32 != 0;
+    if transformed && dual { return None; }
+    let indexed = w & 16 != 0;
+    let w = w & 15;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
+    if dual {
+        let mut program = Program::link(include_str!("triangle.vert"), include_str!("dual.frag"))?;
+        program.sampler("detail", 1)?;
+        let pixels: Vec<_> = rgba.iter().rev().copied().cycle().take(64).collect();
+        let mut detail = Texture::rgba8(4, 4, &pixels)?;
+        detail.sampling(Filter::Linear, [Wrap::Repeat, Wrap::MirroredRepeat])?;
+        context.bind_texture(1, detail)?;
+        context.use_program(program);
+    }
+    if transformed {
+        let mut program = Program::link(include_str!("transform.vert"), include_str!("modulate.frag"))?;
+        program.uniform("transform", &[0.,1.,0.,0., -1.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])?;
+        program.uniform("tint", &[r,g,b,a].map(|v| f32::from(v)/256.))?;
+        program.uniform("probe", &[-1., 1.0001220703125, 1., 0.9998779296875])?;
+        context.use_program(program);
+    }
     context.clear([r,g,b,a]);
-    let (triangles, tail) = draws.as_chunks::<7>();
-    if !tail.is_empty() { return None; }
-    for &[flags, ax, ay, bx, by, cx, cy] in triangles {
-        if flags > 3 { return None; }
-        context.draw_triangle([[ax,ay], [bx,by], [cx,cy]], [flags & 1 != 0, flags & 2 != 0])?;
+    let groups = draws.chunks_exact(if indexed { 16 } else { 7 });
+    if !groups.remainder().is_empty() { return None; }
+    for draw in groups {
+        let flags = draw[0];
+        if flags > if state { 127 } else { 3 } { return None; }
+        if state {
+            context.blend(flags & 4 != 0);
+            context.depth_test(flags & 8 != 0);
+            context.scissor((flags & 16 != 0).then_some([r%16,g%16,b%17,a%17]));
+            let z = f32::from(flags >> 5) / 4.;
+            context.depth_range(z, z)?;
+        }
+        let flip = [flags & 1 != 0, flags & 2 != 0];
+        if indexed {
+            let mode = match draw[1] {
+                0 | 3 => Primitive::Triangles,
+                1 | 4 => Primitive::TriangleStrip,
+                2 | 5 => Primitive::TriangleFan,
+                _ => return None,
+            };
+            let points = draw[2..10].as_chunks::<2>().0;
+            if points.iter().flatten().any(|&v| v > 16) { return None; }
+            let indices = &draw[10..];
+            if draw[1] < 3 {
+                context.draw_elements(mode, points, flip, Elements::Bytes(indices))?;
+            } else {
+                let words = indices.first_chunk::<6>()?.map(u16::from);
+                context.draw_elements(mode, points, flip, Elements::Shorts(&words))?;
+            }
+        } else {
+            context.draw_triangle(*draw[1..].as_chunks::<2>().0.first_chunk()?, flip)?;
+        }
     }
     let mut output = vec![1];
     output.extend(context.read_pixels([x,y,rw,rh])?);
