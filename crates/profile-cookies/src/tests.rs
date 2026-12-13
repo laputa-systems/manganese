@@ -62,6 +62,24 @@ fn execute(path: &Path, sql: &str) {
     db.close();
 }
 
+#[test]
+fn failed_cookie_index_creation_leaves_no_partial_schema() {
+    let path = scratch("schema-rollback");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    execute(&path, "CREATE TABLE fixture(id INTEGER); CREATE INDEX cookies_unique_index ON fixture(id)");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    assert!(matches!(CookieStore::open_and_load_until(&path, config(SessionCookies::Discard), deadline),
+        Err(StoreError::Schema)));
+    assert!(query(&path, "SELECT name FROM sqlite_schema WHERE name IN ('meta','cookies')").is_empty());
+
+    execute(&path, "DROP TABLE fixture");
+    let (store, _) = CookieStore::open_and_load_until(&path, config(SessionCookies::Discard),
+        std::time::Instant::now() + std::time::Duration::from_secs(15)).unwrap();
+    store.close().unwrap();
+    assert_eq!(query(&path, "SELECT name FROM sqlite_schema WHERE name='cookies_unique_index'").len(), 1);
+}
+
 fn cookie(name: &str, domain: &str) -> CanonicalCookie {
     CanonicalCookie {
         name: name.to_string(),

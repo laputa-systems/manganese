@@ -70,14 +70,12 @@ def run(binary: str, mode: str, source: Path, root: Path, *, trusted: bool) -> N
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               start_new_session=True, text=True, env=environment) as process:
             try:
-                client = peer.Cdp.connect_when_ready(checkpoint.witness_line(process))
+                client = checkpoint.connect_candidate(process)
                 try:
                     client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': peer.DOWNLOAD_PATH, 'eventsEnabled': True})
                     if (fixture / 'connections.jsonl').exists():
                         raise ValueError('browser restart opened TLS before explicit Resume')
-                    process.stdin.write(guid + '\n')
-                    process.stdin.flush()
-                    result = checkpoint.witness_line(process)
+                    result = checkpoint.submit_resume(process, guid)
                     if trusted and result != 'resumed':
                         raise ValueError(f'trusted TLS Resume failed: {result}')
                     if not trusted and (not result.startswith('resume rejected:')

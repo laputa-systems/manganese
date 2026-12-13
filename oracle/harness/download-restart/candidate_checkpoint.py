@@ -21,6 +21,7 @@ from witness_signals import run_interruptible
 
 
 STARTUP_TIMEOUT = 45
+RESUME_TIMEOUT = 45
 
 
 def latest(profile: Path, guid: str, *, include_receipt: bool = False) -> dict:
@@ -46,7 +47,7 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool, *, durable: bool =
         with subprocess.Popen([binary, f'--download-profile-{mode}', relay, profile, downloads],
                               stdout=subprocess.PIPE, start_new_session=True, text=True) as process:
             try:
-                client = peer.Cdp.connect_when_ready(witness_line(process, expected='endpoint', timeout=STARTUP_TIMEOUT))
+                client = connect_candidate(process)
                 try:
                     client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': peer.DOWNLOAD_PATH, 'eventsEnabled': True})
                     navigation = client.send('Page.navigate', {'url': 'http://forms.test/attachment'}, session=client.page())
@@ -184,14 +185,12 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               start_new_session=True, text=True, env=environment) as process:
             try:
-                client = peer.Cdp.connect_when_ready(witness_line(process, expected='endpoint', timeout=STARTUP_TIMEOUT))
+                client = connect_candidate(process)
                 try:
                     client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': peer.DOWNLOAD_PATH, 'eventsEnabled': True})
                     if (files / 'requests.jsonl').exists():
                         raise ValueError('browser restart sent a request before explicit Resume')
-                    process.stdin.write(guid + '\n')
-                    process.stdin.flush()
-                    result = witness_line(process, timeout=45)
+                    result = submit_resume(process, guid)
                     if case == 'clean':
                         retry_guid = retry_canceled_download(client, guid, result, files)
                     elif case == 'symlink':
@@ -319,7 +318,18 @@ def verify_retry(downloads: Path, canceled: dict, guid: str, requests: list[str]
         raise ValueError(f'new download History differs: {complete}')
 
 
-def witness_line(process: subprocess.Popen[str], *, expected: str = 'result', timeout: float = 15) -> str:
+def connect_candidate(process: subprocess.Popen[str]) -> peer.Cdp:
+    return peer.Cdp.connect_when_ready(witness_line(process, expected='endpoint', timeout=STARTUP_TIMEOUT))
+
+
+def submit_resume(process: subprocess.Popen[str], guid: str) -> str:
+    assert process.stdin is not None
+    process.stdin.write(guid + '\n')
+    process.stdin.flush()
+    return witness_line(process, expected='Resume result', timeout=RESUME_TIMEOUT)
+
+
+def witness_line(process: subprocess.Popen[str], *, expected: str, timeout: float) -> str:
     stdout = process.stdout
     assert stdout is not None
     if not select.select([stdout], [], [], timeout)[0]:
