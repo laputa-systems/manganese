@@ -10,6 +10,7 @@ import tempfile
 from typing import TypedDict
 
 from compare import ROOT, frozen, origin
+from ec_cases import cases_for as ec_cases
 from okp_cases import cases_for as okp_cases
 
 
@@ -85,8 +86,8 @@ def fuzz_count() -> int:
     return count
 
 
-def compare_suite(lane: str, label: str, browser: Path, short: Path, fixture: str, example: str,
-                  cases: list[AesCase] | list[dict[str, object]]) -> None:
+def hydrogen_results(browser: Path, short: Path, fixture: str,
+                     cases: list[AesCase] | list[dict[str, object]]) -> list[object]:
     actual: list[object] = []
     with origin() as url:
         for start in range(0, len(cases), 1000):
@@ -96,17 +97,57 @@ def compare_suite(lane: str, label: str, browser: Path, short: Path, fixture: st
             if not isinstance(batch, list):
                 raise TypeError('Hydrogen returned an invalid observation list')
             actual.extend(batch)
+    return actual
+
+
+def rust_results(example: str, cases: list[AesCase] | list[dict[str, object]]) -> list[object]:
     candidate = subprocess.run(
         ['cargo', 'run', '--quiet', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
          '-p', 'web-crypto', '--example', example],
         cwd=ROOT, input=json.dumps(cases), check=True, stdout=subprocess.PIPE, text=True, timeout=120,
     )
-    expected = json.loads(candidate.stdout)
+    result = json.loads(candidate.stdout)
+    if not isinstance(result, list):
+        raise TypeError('Rust returned an invalid observation list')
+    return result
+
+
+def compare_results(lane: str, label: str, cases: list[AesCase] | list[dict[str, object]],
+                    expected: list[object], actual: list[object]) -> None:
     differences = [f'{index} {cases[index]}: Rust={rust}, Hydrogen={hydrogen}'
                    for index, (rust, hydrogen) in enumerate(zip(expected, actual, strict=True)) if rust != hydrogen]
     if differences:
         raise AssertionError(f'{lane} {label}: {len(differences)} differences, first cases:\n' + '\n'.join(differences[:5]))
     print(f'web-crypto {lane}: matched {len(cases)} {label} Hydrogen observations')
+
+
+def compare_suite(lane: str, label: str, browser: Path, short: Path, fixture: str, example: str,
+                  cases: list[AesCase] | list[dict[str, object]]) -> None:
+    compare_results(lane, label, cases, rust_results(example, cases), hydrogen_results(browser, short, fixture, cases))
+
+
+def compare_ec(lane: str, browser: Path, short: Path, cases: list[dict[str, object]]) -> None:
+    expected = rust_results('ec_parity', cases)
+    cross = [index for index, case in enumerate(cases) if case['operation'] == 'cross_sign']
+    for index in cross:
+        result = expected[index]
+        if not isinstance(result, dict) or not isinstance(result.get('ok'), list):
+            raise AssertionError(f'{lane} Rust ECDSA signing failed in case {index}: {result}')
+        cases[index]['signature'] = result['ok']
+    actual = hydrogen_results(browser, short, 'ec.js', cases)
+    from_hydrogen = []
+    for index in cross:
+        result = actual[index]
+        if not isinstance(result, dict) or not isinstance(result.get('ok'), dict):
+            raise AssertionError(f'{lane} Hydrogen ECDSA signing failed in case {index}: {result}')
+        signed = result['ok']
+        from_hydrogen.append({**cases[index], 'signature': signed['signature']})
+        actual[index] = {'ok': {'valid': signed['valid'], 'tampered': signed['tampered']}}
+    for index, result in zip(cross, rust_results('ec_parity', from_hydrogen), strict=True):
+        if result != {'ok': {'valid': True, 'tampered': False}}:
+            raise AssertionError(f'{lane} Rust rejected valid Hydrogen ECDSA evidence in case {index}: {result}')
+        expected[index] = result
+    compare_results(lane, 'ECDSA and ECDH', cases, expected, actual)
 
 
 def main() -> None:
@@ -123,6 +164,7 @@ def main() -> None:
         compare_suite(lane, 'AES-CTR and AES-KW', browser, short, 'aes-modes.js', 'aes_modes_parity', cases_for(lane))
         count = fuzz_count() if lane == 'fuzz' else 80
         compare_suite(lane, 'Ed25519 and X25519', browser, short, 'okp.js', 'okp_parity', okp_cases(lane, count))
+        compare_ec(lane, browser, short, ec_cases(lane, count))
     finally:
         short.unlink()
 

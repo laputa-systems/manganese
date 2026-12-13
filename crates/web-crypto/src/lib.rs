@@ -13,12 +13,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aes_modes;
 mod derived_key;
+mod ec;
 mod jwk;
 mod okp;
 #[doc(inline)]
 pub use aes_modes::{AesCtrKey, AesKwKey};
 #[doc(inline)]
 pub use derived_key::{DerivedKey, DerivedKeyAlgorithm};
+#[doc(inline)]
+pub use ec::{EcAlgorithm, EcJsonWebKey, EcKeyPair, EcPrivateKey, EcPublicKey, NamedCurve};
 pub use jwk::JsonWebKey;
 #[doc(inline)]
 pub use okp::{OkpAlgorithm, OkpJsonWebKey, OkpKeyPair, OkpPrivateKey, OkpPublicKey};

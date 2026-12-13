@@ -2713,6 +2713,13 @@ public, SPKI, PKCS#8 and JWK import/export with malformed DER, mismatched JWK
 public coordinates and low-order X25519 peers. Native musl tests use the RFC
 8032 and RFC 7748 known answers.
 
+The P-256 and P-384 ECDSA/ECDH lanes compare raw compressed and uncompressed
+points, SPKI, PKCS#8 and JWK, including strict DER boundaries and invalid point
+and private/public combinations. Hydrogen verifies signatures made by Rust and
+Rust verifies signatures made by Hydrogen for SHA-1 and SHA-2. ECDH compares
+derived bits and AES keys byte for byte. The native tests anchor verification
+with RFC 6979 and check the P-384 generator's shared x-coordinate.
+
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   python3 -B oracle/harness/web-crypto/compare.py
