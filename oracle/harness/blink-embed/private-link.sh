@@ -2,6 +2,9 @@
 set -eu
 
 d=${BLINK_ENGINE:?set BLINK_ENGINE to the absolute private-engine output path}
+output=${BLINK_LINK_OUTPUT:-$d}
+archive=${BLINK_ENGINE_ARCHIVE:-$d/engine.a}
+mkdir -p "$output"
 count=0
 for arg do
     shift
@@ -22,11 +25,11 @@ fi
 while read -r public private; do
     set -- "$@" "-Wl,-y,$public,-y,$private"
 done < "$d/combined.symbols"
-cc -Wall -Werror -fPIC -fno-builtin -c "${0%/*}/private-libc.c" -o "$d/private-libc.o"
-if ! cc "$@" "$d/private-libc.o" -Wl,--whole-archive "$d/engine.a" -Wl,--no-whole-archive \
+cc -Wall -Werror -fPIC -fno-builtin -c "${0%/*}/private-libc.c" -o "$output/private-libc.o"
+if ! cc "$@" "$output/private-libc.o" -Wl,--whole-archive "$archive" -Wl,--no-whole-archive \
     -Wl,-y,_Unwind_Resume,-y,_Unwind_RaiseException,-y,_Unwind_DeleteException \
-    -Wl,-Map="$d/final.map" > "$d/trace" 2>&1; then
-    tail -n 40 "$d/trace" >&2
+    -Wl,-Map="$output/final.map" > "$output/trace" 2>&1; then
+    tail -n 40 "$output/trace" >&2
     exit 1
 fi
-exec python3 -B "${0%/*}/bindings.py" "$d"
+exec python3 -B "${0%/*}/bindings.py" "$d" "$output" "$archive"

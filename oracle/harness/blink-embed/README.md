@@ -262,6 +262,7 @@ case " $* " in
             set -- "$@" "-Wl,-u,$name"
         done < "$TMPDIR/filtered/allocator.symbols"
         set -- "$@" -Wl,-u,manganese_blink_dispatch -Wl,-u,manganese_blink_resources \
+            -Wl,-u,manganese_blink_wait -Wl,-u,manganese_blink_detach \
             -Wl,-u,manganese_blink_paint "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
 esac
 exec /opt/chromium-llvm/bin/clang++ "$@"
@@ -278,7 +279,7 @@ export PATH=/opt/chromium-llvm/bin:$PATH
 mkdir "$TMPDIR/exe-lto"
 chmod +x "$TMPDIR/exe-cxx"
 ln -s /opt/chromium-llvm/bin/llvm-objcopy "$TMPDIR/llvm-objcopy"
-python3 -B /lane/oracle/harness/blink-embed/reference.py --cargo-host --quick-link --gn-output "$TMPDIR/blink-gn/out/blink-noglib" --output "$TMPDIR/exe-witness" --rustc /rust-toolchain/bin/rustc --cxx "$TMPDIR/exe-cxx" --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind --static-expat "$TMPDIR/blink-libexpat.a" --font-assets "$TMPDIR/font-match/assets"
+python3 -B /lane/oracle/harness/blink-embed/reference.py --cargo-host --gn-output "$TMPDIR/blink-gn/out/blink-noglib" --output "$TMPDIR/exe-witness" --rustc /rust-toolchain/bin/rustc --cxx "$TMPDIR/exe-cxx" --readelf /opt/chromium-llvm/bin/llvm-readelf --static-unwind /static-unwind --static-expat "$TMPDIR/blink-libexpat.a" --font-assets "$TMPDIR/font-match/assets"
 set -eu
 cd "$TMPDIR/exe-lto"
 cp "$TMPDIR/filtered/allocator.symbols" .
@@ -368,15 +369,23 @@ Each completed top-level response starts a fresh, unsandboxed renderer
 for its page. The browser sends the final URL, HTTP status, MIME type
 and body through a private socket. Blink's frame callbacks establish
 DOMContentLoaded and load order. The browser accepts the events and
-attaches the command queue only for the current loader. One retained
-DevTools session per document handles Runtime.evaluate, DOM.getDocument
-and DOM.getOuterHTML. The bridge implements Blink's DevToolsAgent client
-and registers the main-thread V8 inspector and InspectorDOMAgent. Blink's
+attaches the command queue only for the current loader. Each attached
+CDP client gets a fully trusted inspector session on its first renderer
+command. The bridge forwards inspector notifications to that session,
+including while waiting for the next command. The bridge implements
+Blink's DevToolsAgent client and registers the main-thread V8 inspector
+and InspectorDOMAgent. Blink's
 full WebDevToolsAgentImpl also constructs InspectorOverlayAgent, which
 dereferences the layer-tree debug state even though a non-composited
-widget returns null. The bridge disposes the agent before closing the view.
-Replacing the loader or closing the target retires
-the session. Per-client inspector isolation remains open.
+widget returns null. Detaching the CDP client retires its inspector.
+Replacing the loader or closing the target retires the document and
+disposes its remaining inspectors before closing the view.
+
+For a comparison with shared read-only inputs, set `BLINK_ENGINE` to the
+prepared engine directory and `BLINK_HYDROGEN` to the verified browser
+directory. When rebuilding the bridge locally, set `BLINK_ENGINE_ARCHIVE`
+to the rebuilt archive. `compare.sh renderer` writes its link outputs
+under the lane's scratch directory.
 
 ## Static page screenshots
 

@@ -15,6 +15,14 @@
 namespace {
 namespace protocol = blink::mojom::blink;
 
+using InspectorNotify = bool (*)(void*, uint32_t, const uint8_t*, size_t);
+
+struct InspectorOutput {
+  void* state = nullptr;
+  InspectorNotify notify = nullptr;
+  bool failed = false;
+};
+
 // WebDevToolsAgentImpl also installs Overlay, which requires a composited widget.
 class DocumentClient final : public blink::GarbageCollected<DocumentClient>,
                              public blink::DevToolsAgent::Client {
@@ -40,7 +48,8 @@ class DocumentClient final : public blink::GarbageCollected<DocumentClient>,
 
 class Inspector final : public protocol::DevToolsSessionHost {
  public:
-  Inspector(blink::WebLocalFrame* frame, v8::Isolate* isolate) {
+  Inspector(blink::WebLocalFrame* frame, v8::Isolate* isolate, uint32_t owner,
+            InspectorOutput& output) : owner_(owner), output_(output) {
     auto* impl = static_cast<blink::WebLocalFrameImpl*>(frame);
     auto* root = impl->GetFrame();
     auto* frames = blink::MakeGarbageCollected<blink::InspectedFrames>(root);
@@ -59,7 +68,7 @@ class Inspector final : public protocol::DevToolsSessionHost {
     state->browser_originating_session_state->paused_in_debugger_message = "";
     agent_->AttachDevToolsSession(receiver_.BindNewEndpointAndPassRemote(),
         session_.BindNewEndpointAndPassReceiver(), io_.BindNewPipeAndPassReceiver(),
-        std::move(state), false, false, "", false);
+        std::move(state), false, true, "", false);
     base::RunLoop().RunUntilIdle();
   }
 
@@ -76,7 +85,7 @@ class Inspector final : public protocol::DevToolsSessionHost {
     session_->DispatchProtocolCommand(id, blink::String(method), cbor, "");
     loop.Run();
     done_.Reset();
-    if (reply_.empty() || reply_.size() > capacity) return -1;
+    if (output_.failed || reply_.empty() || reply_.size() > capacity) return -1;
     std::memcpy(output, reply_.data(), reply_.size());
     return static_cast<int>(reply_.size());
   }
@@ -89,13 +98,18 @@ class Inspector final : public protocol::DevToolsSessionHost {
       reply_.assign(reinterpret_cast<const char*>(message->data.data()), message->data.size());
     done_.Run();
   }
-  void DispatchProtocolNotification(protocol::DevToolsMessagePtr,
-      protocol::RendererOriginatingSessionStatePtr) override {}
+  void DispatchProtocolNotification(protocol::DevToolsMessagePtr message,
+      protocol::RendererOriginatingSessionStatePtr) override {
+    if (output_.notify && !output_.failed)
+      output_.failed = !output_.notify(output_.state, owner_, message->data.data(), message->data.size());
+  }
 
   blink::Persistent<blink::DevToolsAgent> backend_;
   int expected_ = 0;
   base::RepeatingClosure done_;
   std::string reply_;
+  const uint32_t owner_;
+  InspectorOutput& output_;
   mojo::PendingAssociatedReceiver<protocol::DevToolsAgentHost> agent_host_;
   mojo::AssociatedRemote<protocol::DevToolsAgent> agent_;
   mojo::AssociatedReceiver<protocol::DevToolsSessionHost> receiver_{this};

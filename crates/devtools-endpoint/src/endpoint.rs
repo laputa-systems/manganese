@@ -358,7 +358,7 @@ pub struct EventPublisher(Weak<Handler>);
 /// One inspector command bound to its originating DevTools session.
 pub struct RendererCommand {
     pub id: i32,
-    pub method: &'static str,
+    pub method: String,
     pub message: Vec<u8>,
     pub(crate) sink: Weak<SessionSink>,
 }
@@ -369,7 +369,31 @@ impl std::fmt::Debug for RendererCommand {
     }
 }
 
+/// The CDP session owning a renderer inspector connection.
+#[derive(Clone, Debug)]
+pub struct RendererClient(Weak<SessionSink>);
+
+impl RendererClient {
+    /// Checks whether both handles refer to the same CDP attachment.
+    pub fn same_session(&self, other: &Self) -> bool { self.0.ptr_eq(&other.0) }
+
+    /// Waits for the CDP attachment to close without retaining the attachment.
+    pub async fn wait_closed(&self) {
+        if let Some(closed) = self.0.upgrade().map(|sink| sink.closed()) {
+            let _ = closed.recv().await;
+        }
+    }
+
+    /// Routes an inspector notification through the originating session's event queue.
+    pub fn notify(&self, message: &[u8]) {
+        if let Some(sink) = self.0.upgrade() { sink.push(message); }
+    }
+}
+
 impl RendererCommand {
+    /// Identifies the CDP attachment that supplied this command.
+    pub fn client(&self) -> RendererClient { RendererClient(self.sink.clone()) }
+
     /// Routes a validated inspector reply to the requesting session.
     pub fn respond(mut self, message: &[u8]) {
         if let Some(sink) = std::mem::take(&mut self.sink).upgrade() { sink.push(message); }

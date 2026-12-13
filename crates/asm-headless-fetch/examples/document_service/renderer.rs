@@ -1,6 +1,7 @@
 use std::ffi::{CString, c_void};
 use std::io::{self, Read, Write};
-use std::os::fd::IntoRawFd;
+use std::net::Shutdown;
+use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 
 #[path = "paint.rs"]
@@ -22,8 +23,33 @@ unsafe extern "C" {
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, input: *const Navigation, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
-    fn manganese_blink_dispatch(frame: *mut c_void, id: i32, method: *const i8, data: *const u8,
-        length: usize, output: *mut u8, capacity: usize) -> i32;
+    fn manganese_blink_dispatch(frame: *mut c_void, client: u32, id: i32, method: *const i8, data: *const u8,
+        length: usize, output: *mut u8, capacity: usize, state: *mut c_void,
+        notify: InspectorNotify) -> i32;
+    fn manganese_blink_wait(frame: *mut c_void, fd: i32, state: *mut c_void, notify: InspectorNotify) -> bool;
+    fn manganese_blink_detach(frame: *mut c_void, client: u32);
+}
+
+type InspectorNotify = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize) -> bool;
+
+fn inspector_frame(socket: &mut UnixStream, kind: u8, client: u32, message: &[u8]) -> io::Result<()> {
+    let length = u32::try_from(message.len()).map_err(io::Error::other)?;
+    socket.write_all(&[kind])?;
+    socket.write_all(&client.to_le_bytes())?;
+    socket.write_all(&length.to_le_bytes())?;
+    socket.write_all(message)
+}
+
+unsafe extern "C" fn notify(state: *mut c_void, client: u32, message: *const u8, length: usize) -> bool {
+    // SAFETY: dispatch and wait lend the socket for this synchronous callback.
+    let socket = unsafe { &mut *state.cast::<UnixStream>() };
+    if (1..=32 << 20).contains(&length) && !message.is_null() {
+        // SAFETY: Blink provides the message bytes for the duration of the callback.
+        let message = unsafe { std::slice::from_raw_parts(message, length) };
+        if inspector_frame(socket, 1, client, message).is_ok() { return true; }
+    }
+    let _ = socket.shutdown(Shutdown::Both);
+    false
 }
 
 fn asset(name: &std::ffi::CStr, data: &[u8]) -> io::Result<std::fs::File> {
@@ -114,24 +140,39 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     socket.write_all(&lifecycle.1)?;
     let mut reply = vec![0; 32 << 20];
     loop {
+        // SAFETY: wait borrows the frame and socket synchronously and stops watching before returning.
+        if !unsafe { manganese_blink_wait(frame, socket.as_raw_fd(), std::ptr::from_mut(socket).cast(), notify) } {
+            return Err(io::Error::other("inspector notification failed"));
+        }
+        let mut kind = [0];
+        if socket.read(&mut kind)? == 0 { return Ok(()); }
+        let mut client = [0; 4];
+        socket.read_exact(&mut client)?;
+        let client = u32::from_le_bytes(client);
+        match kind[0] {
+            0 => (),
+            1 => {
+                // SAFETY: drive owns the live frame until the socket loop returns.
+                unsafe { manganese_blink_detach(frame, client) };
+                continue;
+            }
+            _ => return Err(io::Error::other("invalid renderer request")),
+        }
         let mut id = [0; 4];
-        let n = socket.read(&mut id)?;
-        if n == 0 { return Ok(()); }
-        socket.read_exact(&mut id[n..])?;
+        socket.read_exact(&mut id)?;
         let method = CString::new(field(socket, 128)?)?;
         let data = field(socket, 32 << 20)?;
         if method.as_bytes() == b"Page.captureScreenshot" {
             // SAFETY: drive holds the live frame exclusively until the socket loop returns.
             let response = unsafe { paint::capture(frame, i32::from_le_bytes(id), &data) }?;
-            socket.write_all(&(response.len() as u32).to_le_bytes())?;
-            socket.write_all(&response)?;
+            inspector_frame(socket, 0, client, &response)?;
             continue;
         }
-        // SAFETY: the session lives on frame, borrows both inputs and writes at most reply.len() bytes.
-        let count = unsafe { manganese_blink_dispatch(frame, i32::from_le_bytes(id), method.as_ptr(),
-            data.as_ptr(), data.len(), reply.as_mut_ptr(), reply.len()) };
+        // SAFETY: the session borrows the inputs and socket during dispatch and writes at most reply.len() bytes.
+        let count = unsafe { manganese_blink_dispatch(frame, client, i32::from_le_bytes(id), method.as_ptr(),
+            data.as_ptr(), data.len(), reply.as_mut_ptr(), reply.len(),
+            std::ptr::from_mut(socket).cast(), notify) };
         if count <= 0 { return Err(io::Error::other("no inspector response")); }
-        socket.write_all(&count.to_le_bytes())?;
-        socket.write_all(&reply[..count as usize])?;
+        inspector_frame(socket, 0, client, &reply[..count as usize])?;
     }
 }

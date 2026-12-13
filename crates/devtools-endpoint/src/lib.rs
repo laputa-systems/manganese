@@ -17,6 +17,7 @@ pub mod json_parser;
 pub mod launch;
 pub mod local_storage;
 mod lifecycle;
+mod method_inventory;
 pub mod read_buffer;
 pub mod registry;
 pub mod rename;

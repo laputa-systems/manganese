@@ -5,6 +5,7 @@ use crate::dispatchable::FieldValue;
 use crate::dispatchable::deserialize_params;
 use crate::json::protocol_string;
 use crate::json_parser::to_cbor;
+use crate::method_inventory::{self, Route};
 use crate::registry::Registry;
 use crate::registry::Target;
 use crate::registry::DiscoveryFilter;
@@ -297,12 +298,24 @@ pub(crate) struct NavigateRequest {
     pub(crate) referrer: Option<crate::endpoint::NavigationReferrer>,
 }
 
-pub(crate) fn inspector_command(message: &[u8]) -> Option<(i32, &'static str)> {
+pub(crate) fn unsupported_method(message: &[u8], attached: bool) -> Option<Answer> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    let method = ["Runtime.evaluate", "DOM.getDocument", "DOM.getOuterHTML", "DOM.getBoxModel", "Page.captureScreenshot"].into_iter()
-        .find(|method| method.as_bytes() == command.method())?;
-    Some((command.call_id()?, method))
+    if !attached && !command.session_id().is_empty() { return None; }
+    let method = String::from_utf8_lossy(command.method());
+    if method_inventory::route(&method).is_some() { return None; }
+    let reply = method_not_found(command.call_id()?, &method).serialize();
+    Some(Answer { reply, enabled_network: false })
+}
+
+pub(crate) fn inspector_command(message: &[u8]) -> Option<(i32, String)> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    let method = std::str::from_utf8(command.method()).ok()?;
+    match method_inventory::route(method) {
+        Some(Route::Renderer | Route::Inspector) => Some((command.call_id()?, method.to_owned())),
+        _ => None,
+    }
 }
 
 pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Result<NavigateRequest, Vec<u8>>> {
@@ -418,6 +431,10 @@ fn with_params(call_id: i32, params: Option<&[u8]>, fields: &[Field], run: impl 
     }
 }
 
+fn method_not_found(call_id: i32, method: &str) -> Reply {
+    Reply::error(Some(call_id), METHOD_NOT_FOUND, format!("'{method}' wasn't found"))
+}
+
 fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity, current_target: Option<&str>) -> (Reply, bool) {
     let reply = match method {
         "Network.getCertificate" if current_target.is_some() => with_params(call_id, params, &[Field { name: "origin", kind: FieldKind::String, optional: false }], |values| {
@@ -498,7 +515,7 @@ fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut
             out.push('}');
             Ok(out)
         }),
-        _ => Reply::error(Some(call_id), METHOD_NOT_FOUND, format!("'{method}' wasn't found")),
+        _ => method_not_found(call_id, method),
     };
     (reply, false)
 }
