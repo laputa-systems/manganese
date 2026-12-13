@@ -1,0 +1,9 @@
+[package]
+name = "profile-login-data"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+profile-cookies = { path = "../profile-cookies" }
+sqlite = { path = "../sqlite" }

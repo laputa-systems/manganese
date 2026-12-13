@@ -3109,6 +3109,30 @@ fixture key to test forward compatibility, and republishes it through the Rust
 writer. Hydrogen starts on that profile, retains the fixture key and profile
 order, and updates its browser bookkeeping. The Rust reader opens the rewrite.
 
+### Device Login Data
+
+`profile-login-data` opens an existing Linux `Default/Login Data` database with
+schema version 43 and compatible version 40. The offline owner looks up one HTML
+credential by exact sign-on realm and username. It refuses an ambiguous match
+and an unsupported password encoding. A password replacement updates only the
+encrypted password and its modification time in one SQLite statement, guarded
+by the old row identity and value. It uses the existing basic POSIX `v10` codec
+without the cookie-specific domain hash. This is legacy format compatibility
+for the appliance's `--password-store=basic` launch switch.
+
+`make assembly A=profile-handoff` asks the frozen Hydrogen password manager to
+save a synthetic device credential. Rust reads the saved password and replaces
+it. Hydrogen opens that database and its password manager reads the changed
+Unicode password. Rust reopens the Hydrogen result. The native probe reports
+boolean observations and keeps the fixture passwords out of command arguments
+and output. The witness also checks exact realm matching and absence of the
+replacement plaintext on disk.
+
+This API is for offline handoff. Live password saving and form filling still
+need a renderer form protocol and browser-side credential selection. The account
+store, desktop key providers, database creation and migrations are outside the
+qualified schema and provider.
+
 ### What remains for the full M3 `profile-format` box
 
 - IndexedDB: the store does not migrate

@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 import launch
 
-FRESH = {'write', 'cookie-write', 'idb-write'}
-COPIED_OUT = FRESH | {'cookie-read', 'idb-append', 'idb-recover', 'preferences'}
+FRESH = {'write', 'cookie-write', 'idb-write', 'login-write'}
+COPIED_OUT = FRESH | {'cookie-read', 'idb-append', 'idb-recover', 'login-read', 'preferences'}
 MODES = COPIED_OUT | {'read', 'idb-read'}
 
 
