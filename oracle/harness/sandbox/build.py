@@ -3,13 +3,15 @@ import pathlib
 import re
 import shlex
 import subprocess
+import sys
+from export import instrument
 
 out = pathlib.Path("/work/out/chromium-wayland-release")
 scratch = pathlib.Path("/lane/.work/tmp/sandbox")
 env = dict(os.environ, TMPDIR=str(scratch))
 clang = "/opt/chromium-llvm/bin/clang++"
 
-def variables(path, indent, names):
+def variables(path: pathlib.Path, indent: str, names: tuple[str, ...]) -> dict[str, list[str]]:
     result = {}
     for line in path.read_text().splitlines():
         match = re.match(rf"^{indent}(\w+) = (.*)", line)
@@ -23,9 +25,16 @@ compile_flags = [flag for key in compile_keys for flag in settings[key]
                  if not flag.startswith("-fcrash-diagnostics-dir=")]
 sources = ("/lane/oracle/harness/sandbox/harness.cc",
            "../../src/sandbox/linux/bpf_dsl/verifier.cc")
+binary = "oracle"
+if sys.argv[1:] == ["export"]:
+    binary = "export"
+    compiler = scratch / "policy_compiler.cc"
+    instrument(out / "../../src/sandbox/linux/bpf_dsl/policy_compiler.cc", compiler)
+    sources += (str(compiler),)
+    compile_flags.append("-DEXPORT_RULES")
 objects = []
 for source in sources:
-    obj = str(scratch / (pathlib.Path(source).stem + ".o"))
+    obj = str(scratch / (binary + "-" + pathlib.Path(source).stem + ".o"))
     subprocess.run([clang, *compile_flags, "-isystem",
                     "../../src/build/config/musl-compat/include",
                     "-c", source, "-o", obj], cwd=out, env=env, check=True)
@@ -45,7 +54,7 @@ link_inputs = [item for item in inputs if item.endswith((".a", ".o"))
 required = ["obj/sandbox/policy/libpolicy.a",
             "obj/sandbox/linux/libseccomp_bpf.a",
             "obj/services/network/network_sandbox_hook/network_sandbox_hook_linux.o"]
-subprocess.run([clang, *ldflags, "-Wl,--thinlto-jobs=4", "-o", str(scratch / "oracle"),
+subprocess.run([clang, *ldflags, "-Wl,--thinlto-jobs=4", "-o", str(scratch / binary),
                 *objects, "-Wl,--start-group", *required, *link_inputs,
                 *settings["rlibs"], "-Wl,--end-group",
                 *("-l:libcap.so.2" if lib == "-lcap" else lib for lib in settings["libs"])],

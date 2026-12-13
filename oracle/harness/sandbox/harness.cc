@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <string>
 
 #include "base/at_exit.h"
 #include "base/command_line.h"
@@ -13,12 +14,16 @@
 #include "sandbox/linux/bpf_dsl/trap_registry.h"
 #include "sandbox/linux/bpf_dsl/verifier.h"
 #include "sandbox/linux/syscall_broker/broker_client.h"
+#include "sandbox/linux/syscall_broker/broker_permission_list.h"
 #include "sandbox/policy/linux/bpf_gpu_policy_linux.h"
 #include "sandbox/policy/linux/bpf_network_policy_linux.h"
 #include "sandbox/policy/linux/bpf_renderer_policy_linux.h"
 #include "sandbox/policy/linux/bpf_utility_policy_linux.h"
 #include "sandbox/policy/linux/sandbox_linux.h"
 #include "services/network/network_sandbox_hook_linux.h"
+#ifdef EXPORT_RULES
+#include "export.h"
+#endif
 
 namespace {
 
@@ -46,7 +51,13 @@ class Traps final : public TrapRegistry {
 
 CodeGen::Program Compile(const Policy& policy) {
   Traps traps;
+#ifdef EXPORT_RULES
+  PolicyCompiler compiler(&policy, &traps);
+  Export(policy, compiler);
+  return {};
+#else
   return PolicyCompiler(&policy, &traps).Compile();
+#endif
 }
 
 CodeGen::Program CompileGpu() {
@@ -56,6 +67,7 @@ CodeGen::Program CompileGpu() {
   return Compile(GpuProcessPolicy(MremapPolicy::kBlock));
 }
 
+#ifndef EXPORT_RULES
 uint64_t ReadLittleEndian(const unsigned char* bytes, size_t size) {
   uint64_t result = 0;
   for (size_t i = 0; i < size; ++i)
@@ -64,6 +76,9 @@ uint64_t ReadLittleEndian(const unsigned char* bytes, size_t size) {
 }
 
 int Serve(const std::array<CodeGen::Program, 4>& programs) {
+  const BrokerPermissionList permissions(EACCES, {
+      BrokerFilePermission::ReadOnly("/etc/hosts"),
+      BrokerFilePermission::ReadWriteCreateRecursive("/profile/")});
   constexpr std::array<unsigned char, 4> magic{'M', 'G', 'B', '1'};
   std::array<unsigned char, 4> header;
   if (fread(header.data(), 1, header.size(), stdin) != header.size() ||
@@ -77,8 +92,31 @@ int Serve(const std::array<CodeGen::Program, 4>& programs) {
     std::array<unsigned char, 53> request;
     if (count != header.size() || header != std::array<unsigned char, 4>{0, 0, 0, 53} ||
         fread(request.data(), 1, request.size(), stdin) != request.size() ||
-        request[0] >= programs.size())
+        request[0] > 6)
       return 1;
+    if (request[0] >= programs.size()) {
+      const int mode = static_cast<int>(ReadLittleEndian(request.data() + 1, 4));
+      const std::string path(reinterpret_cast<const char*>(request.data() + 5), 48);
+      const char* name = path.c_str();
+      bool grant = false;
+      switch (request[0]) {
+        case 4:
+          grant = permissions.GetFileNameIfAllowedToAccess(name, mode) != nullptr;
+          break;
+        case 5:
+          grant = permissions.GetFileNameIfAllowedToOpen(name, mode).first != nullptr;
+          break;
+        case 6:
+          grant = permissions.GetFileNameIfAllowedToStat(name) != nullptr;
+          break;
+      }
+      const std::array<unsigned char, 8> response{
+          0, 0, 0, 4, static_cast<unsigned char>(grant ? 0 : EACCES), 0, 0, 0};
+      if (fwrite(response.data(), 1, response.size(), stdout) != response.size() ||
+          fflush(stdout))
+        return 1;
+      continue;
+    }
     arch_seccomp_data data{};
     data.arch = kAuditArchX86_64;
     data.nr = static_cast<int32_t>(ReadLittleEndian(request.data() + 1, 4));
@@ -102,8 +140,9 @@ int Serve(const std::array<CodeGen::Program, 4>& programs) {
   }
   return ferror(stdin);
 }
+#endif
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
   base::AtExitManager exit_manager;
@@ -117,6 +156,10 @@ int main(int argc, char** argv) {
   auto gpu = CompileGpu();
   network::NetworkPreSandboxHook({"/profile"}, SandboxLinux::Options());
   auto network = Compile(NetworkProcessPolicy());
+#ifdef EXPORT_RULES
+  return fflush(stdout) != 0;
+#else
   return Serve({std::move(renderer), std::move(network), std::move(gpu),
                 std::move(utility)});
+#endif
 }
