@@ -3094,6 +3094,21 @@ byte equality is not the consumer. The [document adblock witness](#offline-docum
 exercises the live toggle. Contract 6.4 still requires the candidate's renderer no-cors path.
 The crate reads the whole document into the accepted JSON stack and refuses files outside JSON.
 
+### Local State
+
+The appliance allows a browser-owned `Local State` JSON object at the root of
+the profile. `profile_preferences::LocalState` reads it as an optional file and
+can republish the entire document atomically during an exclusive offline handoff.
+It preserves the file mode and all decoded keys and values, including those
+Manganese does not use. An absent file stays absent, and a malformed or non-object
+document produces a typed error and retains the original bytes. Ordinary browser
+startup does not need to rewrite this file.
+
+`make assembly A=profile-handoff` opens a Hydrogen-written `Local State`, adds a
+fixture key to test forward compatibility, and republishes it through the Rust
+writer. Hydrogen starts on that profile, retains the fixture key and profile
+order, and updates its browser bookkeeping. The Rust reader opens the rewrite.
+
 ### What remains for the full M3 `profile-format` box
 
 - IndexedDB: the store does not migrate
