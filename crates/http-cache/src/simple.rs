@@ -2,6 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,6 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use graviola::hashing::{Hash, Sha256};
 use rustix::fs::{self as fs_sys, AtFlags, Mode, OFlags};
 use sha1::{Digest, Sha1};
+
+mod index;
+
+use index::Record;
 
 const INITIAL: u64 = 0xfcfb6d1ba7725c30;
 const FINAL: u64 = 0xf4fa6f45970d41d8;
@@ -22,6 +27,14 @@ const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const HIGH_WATERMARK: u64 = MAX_CACHE_BYTES - MAX_CACHE_BYTES / 20;
 const LOW_WATERMARK: u64 = MAX_CACHE_BYTES - 2 * (MAX_CACHE_BYTES / 20);
 const ESTIMATED_ENTRY_OVERHEAD: u64 = 512;
+const PRIORITIZED_SECONDS: u64 = 24 * 60 * 60;
+const PRIORITY_FACTOR: u64 = 10;
+const MAX_INDEX_FILE: usize = 1_000_000 * 24;
+const INDEX_DIRECTORY: &str = "index-dir";
+const INDEX_FILE: &str = "the-real-index";
+const PENDING_INDEX_FILE: &str = "temp-index";
+const BACKEND_MARKER: &str = "index";
+const BACKEND_VERSION: u32 = 9;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,8 +62,11 @@ pub struct SparseStreams {
 }
 
 /// Exclusive access to a Chromium Simple Cache directory through one instance.
-/// The cache directory path follows symlinks. The `index-dir` path component and entry
-/// reads reject symlinks. Removal acts on entry links themselves.
+/// Last use is kept in Chromium's index, which orders eviction for both browsers.
+/// Reads, writes and removals publish it, and fail if they cannot, except in a
+/// brokered directory that has been moved from its path, which keeps no index.
+/// The cache directory path follows symlinks. The `index-dir` path component, the
+/// index and entry reads reject symlinks. Removal acts on entry links themselves.
 /// A completed replacement is atomic but is not guaranteed durable across a crash.
 #[derive(Debug)]
 pub struct SimpleCache {
@@ -65,7 +81,7 @@ impl SimpleCache {
     }
 
     /// Uses an existing absolute directory pinned by a file broker. The broker
-    /// must reject symlink traversal on open and absolute unlink, including index-dir.
+    /// must reject symlink traversal on open, rename and absolute unlink, including index-dir.
     /// The worker must exclude exec while setting close-on-exec on new staging files.
     ///
     /// # Errors
@@ -85,11 +101,13 @@ impl SimpleCache {
     /// Returns an I/O error if an existing entry cannot be opened, read or decoded.
     pub fn read(&self, key: &str) -> io::Result<Option<Streams>> {
         let _operation = self.begin_operation()?;
-        self.read_dense(key)
+        let streams = self.read_dense(key)?;
+        if streams.is_some() { self.record_use(entry_hash(key))?; }
+        Ok(streams)
     }
 
     fn read_dense(&self, key: &str) -> io::Result<Option<Streams>> {
-        read_file(&self.entry_path(key, "0"), self.brokered, |file, bytes| {
+        read_file(&self.entry_path(key, "0"), self.brokered, MAX_ENTRY_FILE, |file, bytes| {
             let streams = decode(key.as_bytes(), bytes)?;
             let _ = file.set_times(fs::FileTimes::new().set_accessed(SystemTime::now()));
             Ok(streams)
@@ -103,14 +121,15 @@ impl SimpleCache {
     pub fn read_sparse(&self, key: &str) -> io::Result<Option<SparseStreams>> {
         let _operation = self.begin_operation()?;
         let Some(streams) = self.read_dense(key)? else { return Ok(None); };
-        read_file(&self.entry_path(key, "s"), self.brokered, |_, bytes| {
+        self.record_use(entry_hash(key))?;
+        read_file(&self.entry_path(key, "s"), self.brokered, MAX_ENTRY_FILE, |_, bytes| {
             if !streams.body.is_empty() || streams.metadata.len() + bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
             let ranges = decode_sparse(key.as_bytes(), bytes)?;
             Ok(SparseStreams { metadata: streams.metadata, ranges })
         })
     }
 
-    /// Replaces a complete entry and invalidates Chromium's persisted index.
+    /// Replaces a complete entry and records it in Chromium's index.
     ///
     /// # Errors
     /// Returns an I/O error if the entry exceeds the budget or cannot be replaced.
@@ -121,12 +140,15 @@ impl SimpleCache {
         let _operation = self.begin_operation()?;
         self.ensure_directory()?;
         self.check_replacement(key)?;
-        self.make_room(key, bytes.len())?;
+        let target = entry_hash(key);
+        let mut entries = self.survey()?;
+        self.make_room(&mut entries, target, bytes.len() as u64)?;
         self.invalidate_index()?;
         for suffix in ["1", "s"] {
             remove_if_present(&self.entry_path(key, suffix))?;
         }
-        self.stage(key, &bytes)?.publish(&self.entry_path(key, "0"))
+        self.stage(key, &bytes)?.publish(&self.entry_path(key, "0"))?;
+        self.record_replacement(entries, target, bytes.len() as u64)
     }
 
     /// Replaces stream zero and the ordered, non-overlapping ranges of a sparse entry.
@@ -142,7 +164,10 @@ impl SimpleCache {
         let _operation = self.begin_operation()?;
         self.ensure_directory()?;
         self.check_replacement(key)?;
-        self.make_room(key, sparse.len() + dense.len())?;
+        let target = entry_hash(key);
+        let size = (sparse.len() + dense.len()) as u64;
+        let mut entries = self.survey()?;
+        self.make_room(&mut entries, target, size)?;
         let pending_sparse = self.stage(key, &sparse)?;
         let pending_metadata = self.stage(key, &dense)?;
         self.invalidate_index()?;
@@ -150,7 +175,8 @@ impl SimpleCache {
         remove_if_present(&self.entry_path(key, "1"))?;
         remove_if_present(&metadata_path)?;
         pending_sparse.publish(&self.entry_path(key, "s"))?;
-        pending_metadata.publish(&metadata_path)
+        pending_metadata.publish(&metadata_path)?;
+        self.record_replacement(entries, target, size)
     }
 
     /// Removes an entry and its associated streams.
@@ -160,11 +186,16 @@ impl SimpleCache {
     pub fn doom(&self, key: &str) -> io::Result<()> {
         let _operation = self.begin_operation()?;
         self.check_replacement(key)?;
+        let mut entries = match self.survey() {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            entries => entries?,
+        };
+        let Some(doomed) = entries.remove(&entry_hash(key)) else { return Ok(()); };
         self.invalidate_index()?;
-        for suffix in ["0", "1", "s"] {
-            remove_if_present(&self.entry_path(key, suffix))?;
+        for path in doomed.paths {
+            remove_if_present(&path)?;
         }
-        Ok(())
+        self.publish_index(&records(entries))
     }
 
     /// Removes entry files and invalidates the persisted index, preserving other files.
@@ -195,7 +226,7 @@ impl SimpleCache {
     }
 
     fn check_replacement(&self, key: &str) -> io::Result<()> {
-        read_file(&self.entry_path(key, "0"), self.brokered, |_, bytes| {
+        read_file(&self.entry_path(key, "0"), self.brokered, MAX_ENTRY_FILE, |_, bytes| {
             if let Some(stored) = stored_key(bytes)
                 && stored != key && filename(stored) == filename(key) {
                 return Err(invalid());
@@ -205,9 +236,9 @@ impl SimpleCache {
         Ok(())
     }
 
-    fn make_room(&self, key: &str, new_size: usize) -> io::Result<()> {
-        let target = filename(key);
-        let mut entries = BTreeMap::<String, EvictionEntry>::new();
+    fn survey(&self) -> io::Result<BTreeMap<u64, StoredEntry>> {
+        let known = self.current_index()?.unwrap_or_default();
+        let mut entries = BTreeMap::<u64, StoredEntry>::new();
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -216,35 +247,137 @@ impl SimpleCache {
                 remove_if_present(&entry.path())?;
                 continue;
             }
-            if !is_entry_filename(name) || &name[..16] == target.as_bytes() {
+            if !is_entry_filename(name) {
                 continue;
             }
             let info = fs::symlink_metadata(entry.path())?;
             if !info.is_file() { return Err(invalid()); }
             let hash = std::str::from_utf8(&name[..16]).expect("entry hashes are ASCII");
-            let group = entries.entry(hash.to_ascii_lowercase()).or_default();
-            let last_used = info.accessed().or_else(|_| info.modified()).unwrap_or(UNIX_EPOCH);
-            group.last_used = group.last_used.max(seconds_since_epoch(last_used));
-            group.size = group.size.checked_add(info.len()).ok_or_else(storage_full)?;
-            group.paths.push(entry.path());
+            let hash = u64::from_str_radix(hash, 16).expect("entry hashes are hexadecimal");
+            let stored = entries.entry(hash).or_default();
+            let accessed = info.accessed().or_else(|_| info.modified()).unwrap_or(UNIX_EPOCH);
+            stored.record.last_used = stored.record.last_used.max(seconds_since_epoch(accessed));
+            stored.record.size = stored.record.size.checked_add(info.len()).ok_or_else(storage_full)?;
+            stored.paths.push(entry.path());
         }
-        let mut size = entries.values().try_fold(accounted_size(new_size as u64), |total, entry| {
-            total.checked_add(accounted_size(entry.size))
+        for (hash, stored) in &mut entries {
+            stored.record.size = accounted_size(stored.record.size);
+            if let Some(record) = known.get(hash) {
+                stored.record.last_used = record.last_used;
+                stored.record.hint = record.hint;
+            }
+        }
+        Ok(entries)
+    }
+
+    fn make_room(&self, entries: &mut BTreeMap<u64, StoredEntry>, target: u64, new_size: u64) -> io::Result<()> {
+        let others = entries.iter().filter(|(hash, _)| **hash != target);
+        let mut size = others.clone().try_fold(accounted_size(new_size), |total, (_, entry)| {
+            total.checked_add(entry.record.size)
         }).ok_or_else(storage_full)?;
         if size <= HIGH_WATERMARK { return Ok(()); }
         self.invalidate_index()?;
         let now = seconds_since_epoch(SystemTime::now());
-        let mut oldest: Vec<_> = entries.into_iter().collect();
-        oldest.sort_unstable_by_key(|(_, entry)| {
-            let score = now.saturating_sub(entry.last_used).saturating_mul(accounted_size(entry.size).saturating_add(ESTIMATED_ENTRY_OVERHEAD));
-            (Reverse(score), entry.last_used)
-        });
-        for (_, entry) in oldest {
+        let mut oldest: Vec<_> = others.map(|(hash, entry)| (*hash, entry.record)).collect();
+        oldest.sort_unstable_by_key(|(_, record)| (Reverse(eviction_score(now, record)), record.last_used));
+        for (hash, record) in oldest {
             if size <= LOW_WATERMARK { break; }
-            for path in entry.paths { remove_if_present(&path)?; }
-            size -= accounted_size(entry.size);
+            for path in entries.remove(&hash).into_iter().flat_map(|entry| entry.paths) {
+                remove_if_present(&path)?;
+            }
+            size -= record.size;
         }
         Ok(())
+    }
+
+    fn record_use(&self, hash: u64) -> io::Result<()> {
+        let mut records = match self.current_index()? {
+            Some(records) if records.contains_key(&hash) => records,
+            _ => records(self.survey()?),
+        };
+        if let Some(record) = records.get_mut(&hash) {
+            record.last_used = seconds_since_epoch(SystemTime::now());
+        }
+        self.publish_index(&records)
+    }
+
+    fn record_replacement(&self, mut entries: BTreeMap<u64, StoredEntry>, target: u64, size: u64) -> io::Result<()> {
+        let replaced = entries.entry(target).or_default();
+        replaced.record = Record {
+            last_used: seconds_since_epoch(SystemTime::now()),
+            size: accounted_size(size),
+            hint: replaced.record.hint & index::HIGH_PRIORITY,
+        };
+        self.publish_index(&records(entries))
+    }
+
+    fn current_index(&self) -> io::Result<Option<BTreeMap<u64, Record>>> {
+        self.reject_linked_index_directory()?;
+        let index = match read_file(&self.index_path(INDEX_FILE), self.brokered, MAX_INDEX_FILE, |_, bytes| Ok(index::decode(bytes))) {
+            Ok(index) => index.flatten(),
+            Err(error) if error.kind() == ErrorKind::InvalidData || self.displaced(&error) => None,
+            Err(error) => return Err(error),
+        };
+        let Some(index) = index else { return Ok(None); };
+        Ok((self.directory_modified()? <= index.directory_modified).then_some(index.records))
+    }
+
+    fn publish_index(&self, records: &BTreeMap<u64, Record>) -> io::Result<()> {
+        self.mark_backend()?;
+        match self.replace_index(records) {
+            Err(error) if self.displaced(&error) => Ok(()),
+            result => result,
+        }
+    }
+
+    /// The broker retains a moved cache directory for its own files but reaches
+    /// inside index-dir by path, which then names another directory or nothing.
+    fn displaced(&self, error: &io::Error) -> bool {
+        self.brokered && (error.kind() == ErrorKind::NotFound || error.kind() == ErrorKind::StaleNetworkFileHandle)
+    }
+
+    fn replace_index(&self, records: &BTreeMap<u64, Record>) -> io::Result<()> {
+        match fs::create_dir(self.directory.join(INDEX_DIRECTORY)) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        self.reject_linked_index_directory()?;
+        let bytes = index::encode(records, self.directory_modified()?);
+        let pending = self.index_path(PENDING_INDEX_FILE);
+        remove_if_present(&pending)?;
+        self.stage_at(pending, &bytes)?.publish(&self.index_path(INDEX_FILE))
+    }
+
+    /// Chromium creates this file in a directory that lacks it, which would leave
+    /// an index written beforehand older than the directory.
+    fn mark_backend(&self) -> io::Result<()> {
+        let path = self.directory.join(BACKEND_MARKER);
+        if read_file(&path, self.brokered, MAX_ENTRY_FILE, |_, _| Ok(()))?.is_some() {
+            return Ok(());
+        }
+        let mut marker = [0; 24];
+        marker[..8].copy_from_slice(&INITIAL.to_le_bytes());
+        marker[8..12].copy_from_slice(&BACKEND_VERSION.to_le_bytes());
+        self.stage(BACKEND_MARKER, &marker)?.publish(&path)
+    }
+
+    fn directory_modified(&self) -> io::Result<i64> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let info = fs::File::from(fs_sys::open(&self.directory, flags, Mode::empty())?).metadata()?;
+        Ok(index::chromium_time(info.mtime(), info.mtime_nsec()))
+    }
+
+    fn index_path(&self, name: &str) -> PathBuf {
+        self.directory.join(INDEX_DIRECTORY).join(name)
+    }
+
+    fn reject_linked_index_directory(&self) -> io::Result<()> {
+        if self.brokered { return Ok(()); }
+        match fs::symlink_metadata(self.directory.join(INDEX_DIRECTORY)) {
+            Ok(info) if !info.is_dir() => Err(invalid()),
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
     }
 
     fn entry_path(&self, key: &str, suffix: &str) -> PathBuf {
@@ -253,6 +386,10 @@ impl SimpleCache {
 
     fn stage(&self, key: &str, bytes: &[u8]) -> io::Result<PendingFile> {
         let path = self.directory.join(format!("todelete_{}_{}_{}", filename(key), std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
+        self.stage_at(path, bytes)
+    }
+
+    fn stage_at(&self, path: PathBuf, bytes: &[u8]) -> io::Result<PendingFile> {
         let mut file = if self.brokered {
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
             let fd = fs_sys::open(&path, flags, Mode::RUSR | Mode::WUSR)?;
@@ -268,15 +405,15 @@ impl SimpleCache {
 
     fn invalidate_index(&self) -> io::Result<()> {
         if self.brokered {
-            return remove_if_present(&self.directory.join("index-dir/the-real-index"));
+            return remove_if_present(&self.index_path(INDEX_FILE));
         }
-        let directory = match fs_sys::open(self.directory.join("index-dir"),
+        let directory = match fs_sys::open(self.directory.join(INDEX_DIRECTORY),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
             Ok(directory) => directory,
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        match fs_sys::unlinkat(&directory, "the-real-index", AtFlags::empty()) {
+        match fs_sys::unlinkat(&directory, INDEX_FILE, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -294,10 +431,19 @@ impl Drop for PendingFile {
 }
 
 #[derive(Default)]
-struct EvictionEntry {
-    last_used: u64,
-    size: u64,
+struct StoredEntry {
+    record: Record,
     paths: Vec<PathBuf>,
+}
+
+fn records(entries: BTreeMap<u64, StoredEntry>) -> BTreeMap<u64, Record> {
+    entries.into_iter().map(|(hash, entry)| (hash, entry.record)).collect()
+}
+
+fn eviction_score(now: u64, record: &Record) -> u64 {
+    let age = now.saturating_sub(record.last_used);
+    let score = age.saturating_mul(record.size.saturating_add(ESTIMATED_ENTRY_OVERHEAD));
+    if age < PRIORITIZED_SECONDS && record.hint & index::HIGH_PRIORITY != 0 { score / PRIORITY_FACTOR } else { score }
 }
 
 fn accounted_size(bytes: u64) -> u64 {
@@ -308,7 +454,8 @@ fn seconds_since_epoch(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn read_file<T>(path: &Path, brokered: bool, decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
+fn read_file<T>(path: &Path, brokered: bool, limit: usize,
+    decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
     let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     if !brokered { flags |= OFlags::NOFOLLOW; }
     let file = match fs_sys::open(path, flags, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
@@ -317,10 +464,10 @@ fn read_file<T>(path: &Path, brokered: bool, decode: impl FnOnce(&fs::File, &[u8
         Err(error) => return Err(error),
     };
     let info = file.metadata()?;
-    if !info.is_file() || info.len() > MAX_ENTRY_FILE as u64 { return Err(invalid()); }
+    if !info.is_file() || info.len() > limit as u64 { return Err(invalid()); }
     let mut bytes = Vec::new();
-    (&file).take(MAX_ENTRY_FILE as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
+    (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit { return Err(invalid()); }
     decode(&file, &bytes).map(Some)
 }
 
@@ -346,11 +493,12 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn filename(key: &str) -> String {
+fn entry_hash(key: &str) -> u64 {
     let digest = Sha1::digest(key.as_bytes());
-    let hash = u64::from_le_bytes(digest[..8].try_into().unwrap());
-    format!("{hash:016x}")
+    u64::from_le_bytes(digest[..8].try_into().unwrap())
 }
+
+fn filename(key: &str) -> String { format!("{:016x}", entry_hash(key)) }
 
 fn invalid() -> io::Error { io::Error::new(ErrorKind::InvalidData, "invalid Chromium Simple Cache entry") }
 
@@ -502,6 +650,102 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("simple-cache-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
     }
 
+    fn entry_files(directory: &Path) -> usize {
+        fs::read_dir(directory).unwrap()
+            .filter(|entry| is_entry_filename(entry.as_ref().unwrap().file_name().as_encoded_bytes()))
+            .count()
+    }
+
+    fn recorded(directory: &Path) -> index::Index {
+        index::decode(&fs::read(directory.join("index-dir/the-real-index")).unwrap()).unwrap()
+    }
+
+    fn aged_record(age: u64, size: u64, hint: u8) -> Record {
+        Record { last_used: seconds_since_epoch(SystemTime::now()) - age, size, hint }
+    }
+
+    #[test]
+    fn evicts_by_the_recorded_last_use_over_the_file_access_time() {
+        let directory = directory();
+        let cache = SimpleCache::new(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let size = HIGH_WATERMARK / 2 - 512;
+        let records = BTreeMap::from([(1, aged_record(100, size, 0)), (2, aged_record(50, size, 0))]);
+        for (hash, access_age) in [(1u64, 0), (2, 1000)] {
+            let file = fs::File::create(directory.join(format!("{hash:016x}_0"))).unwrap();
+            file.set_len(size).unwrap();
+            file.set_times(fs::FileTimes::new().set_accessed(SystemTime::now() - std::time::Duration::from_secs(access_age))).unwrap();
+        }
+        cache.publish_index(&records).unwrap();
+        cache.write("new", b"", &vec![0; 2048]).unwrap();
+        assert!(!directory.join("0000000000000001_0").exists());
+        assert!(directory.join("0000000000000002_0").exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_read_records_the_use_and_keeps_the_hint() {
+        let directory = directory();
+        let cache = SimpleCache::new(&directory);
+        cache.write("first", b"", b"first").unwrap();
+        cache.write("second", b"", b"second").unwrap();
+        cache.publish_index(&BTreeMap::from([
+            (entry_hash("first"), aged_record(100, 256, index::HIGH_PRIORITY)),
+            (entry_hash("second"), aged_record(50, 256, 0)),
+        ])).unwrap();
+        let before = seconds_since_epoch(SystemTime::now());
+        SimpleCache::new(&directory).read("first").unwrap().unwrap();
+        let index = recorded(&directory);
+        let first = index.records[&entry_hash("first")];
+        assert!(first.last_used >= before);
+        assert_eq!(first.hint, index::HIGH_PRIORITY);
+        assert!(index.records[&entry_hash("second")].last_used < before);
+        assert!(index.directory_modified >= cache.directory_modified().unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_recently_used_high_priority_entry_outlasts_a_newer_ordinary_one() {
+        let now = seconds_since_epoch(SystemTime::now());
+        let document = aged_record(100, 4096, index::HIGH_PRIORITY);
+        let resource = aged_record(50, 4096, 0);
+        assert!(eviction_score(now, &document) < eviction_score(now, &resource));
+        let stale_document = aged_record(PRIORITIZED_SECONDS, 4096, index::HIGH_PRIORITY);
+        assert!(eviction_score(now, &stale_document) > eviction_score(now, &resource));
+    }
+
+    #[test]
+    fn an_index_older_than_the_directory_is_not_trusted() {
+        let directory = directory();
+        let cache = SimpleCache::new(&directory);
+        cache.write("key", b"", b"body").unwrap();
+        let records = recorded(&directory).records;
+        fs::write(directory.join("index-dir/the-real-index"), index::encode(&records, 0)).unwrap();
+        assert_eq!(cache.current_index().unwrap(), None);
+        cache.publish_index(&records).unwrap();
+        assert_eq!(cache.current_index().unwrap(), Some(records));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn reads_and_rewrites_a_frozen_chromium_index() {
+        let bytes = include_bytes!("../tests/fixtures/chromium-simple-index");
+        let index = index::decode(bytes).unwrap();
+        assert_eq!(index.records.len(), 1);
+        let record = index.records[&0x74e3feb59aea8f5d];
+        assert_eq!((record.size, record.hint), (768, index::HIGH_PRIORITY));
+        assert!(record.last_used > 1_700_000_000);
+        let rewritten = index::encode(&index.records, index.directory_modified);
+        assert_eq!(index::decode(&rewritten).unwrap(), index);
+        assert_eq!(rewritten.len(), bytes.len());
+        for damaged in [&bytes[..bytes.len() - 1], &[bytes.as_slice(), b"x"].concat()] {
+            assert_eq!(index::decode(damaged), None);
+        }
+        let mut flipped = bytes.to_vec();
+        flipped[40] ^= 1;
+        assert_eq!(index::decode(&flipped), None);
+    }
+
     #[test]
     fn reads_a_frozen_chromium_document_entry() {
         let key = "1/0/_dk_http://forms.test http://forms.test http://forms.test/manganese-cache";
@@ -537,10 +781,11 @@ mod tests {
         fs::create_dir_all(directory.join("index-dir")).unwrap();
         fs::write(directory.join("index-dir/the-real-index"), b"old index").unwrap();
         cache.write(key, b"headers", b"body\0bytes").unwrap();
-        assert!(!directory.join("index-dir/the-real-index").exists());
+        assert!(recorded(&directory).records.contains_key(&entry_hash(key)));
         assert_eq!(SimpleCache::new(&directory).read(key).unwrap(), Some(Streams { metadata: b"headers".to_vec(), body: b"body\0bytes".to_vec() }));
         cache.doom(key).unwrap();
         assert_eq!(cache.read(key).unwrap(), None);
+        assert!(recorded(&directory).records.is_empty());
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -628,6 +873,7 @@ mod tests {
             file.set_times(fs::FileTimes::new().set_accessed(old_time)).unwrap();
         }
         fs::write(directory.join("unrelated"), b"keep").unwrap();
+        fs::remove_file(directory.join("index-dir/the-real-index")).unwrap();
         SimpleCache::new(&directory).write("new", b"headers", b"body").unwrap();
         assert_eq!(cache.read("old").unwrap(), None);
         assert!(!cache.entry_path("old", "1").exists());
@@ -650,7 +896,7 @@ mod tests {
         for index in 0..40 { fs::write(directory.join(format!("{index:016x}_0")), b"x").unwrap(); }
         cache.write("new", b"", b"body").unwrap();
         assert!(!large.exists());
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 41);
+        assert_eq!(entry_files(&directory), 41);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -688,7 +934,7 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         for index in 0..2000 { fs::write(directory.join(format!("{index:016x}_0")), b"x").unwrap(); }
         cache.write("new", b"", b"body").unwrap();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2001);
+        assert_eq!(entry_files(&directory), 2001);
         assert_eq!(cache.read("new").unwrap().unwrap().body, b"body");
         cache.clear().unwrap();
         assert_eq!(cache.write("new", b"", &vec![0; 4 * 1024 * 1024]).unwrap_err().kind(), ErrorKind::InvalidInput);
@@ -720,7 +966,9 @@ mod tests {
         std::os::unix::fs::symlink(&other, profile_cache.join("index-dir")).unwrap();
         let cache = SimpleCache::new(&profile_cache);
         assert!(cache.clear().is_err());
+        assert!(cache.write("one", b"metadata", b"body").is_err());
         assert_eq!(fs::read(other.join("the-real-index")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 }

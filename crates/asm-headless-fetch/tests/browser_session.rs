@@ -158,17 +158,32 @@ fn disk_cache_reopens_in_both_frozen_and_candidate_browsers() {
 #[test]
 #[ignore = "requires MANGANESE_FROZEN_BROWSER"]
 fn disk_cache_hands_off_documents_and_resources_with_recovery() {
+    run_disk_profile_witness(ProfileWitness::Handoff);
+}
+
+#[test]
+#[ignore = "requires MANGANESE_FROZEN_BROWSER"]
+fn disk_cache_evicts_in_chromium_order_after_hits_in_either_browser() {
+    run_disk_profile_witness(ProfileWitness::Recency);
+}
+
+#[derive(Clone, Copy)]
+enum ProfileWitness { Handoff, Recency }
+
+fn run_disk_profile_witness(witness: ProfileWitness) {
     use asm_headless_fetch::{DocumentResourceRequest, ResourceMode, ResourceRedirectMode, ResourceResponse};
     use net_policy::cors::CredentialsMode;
 
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("select the verified Hydrogen executable");
     let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let mut failures = Vec::new();
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
         let name = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
         let root = work.join(".work/tmp").join(format!("disk-profile-{}-{name}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let mut child = SessionProbe(Command::new("python3").arg("-B").arg(work.join("oracle/harness/http-cache-profile/witness.py"))
-            .arg(&root).arg(&browser).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+            .arg(&root).arg(&browser)
+            .args(match witness { ProfileWitness::Handoff => None, ProfileWitness::Recency => Some("--recency") }).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
         let mut input = child.0.stdin.take().unwrap();
         let output = BufReader::new(child.0.stdout.take().unwrap());
         let mut current_case = None;
@@ -210,9 +225,13 @@ fn disk_cache_hands_off_documents_and_resources_with_recovery() {
                 _ => panic!("unexpected profile witness command {line:?}"),
             }
         }
-        assert!(child.0.wait().unwrap().success(), "{name} profile handoff failed in {}", root.display());
-        std::fs::remove_dir_all(root).unwrap();
+        if child.0.wait().unwrap().success() {
+            std::fs::remove_dir_all(root).unwrap();
+        } else {
+            failures.push(format!("{name} profile handoff failed in {}", root.display()));
+        }
     }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

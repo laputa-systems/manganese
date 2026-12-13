@@ -735,7 +735,7 @@ uses the resulting descriptors for removal. A timed-out operation kills
 and reaps the child. Releasing the grant closes the channel and reaps it.
 The network worker owns Simple Cache. The browser sends keys, metadata and
 body bytes or sparse ranges over the same bounded storage channel as downloads.
-The worker reads, replaces, evicts and clears entries and invalidates
+The worker reads, replaces, evicts and clears entries and keeps
 `index-dir/the-real-index` by absolute path through the broker. The browser
 retains partition selection, validation policy and in-flight coordination.
 Local transport keeps the in-process cache and directory-relative index removal.
@@ -743,7 +743,9 @@ Local transport keeps the in-process cache and directory-relative index removal.
 The plain HTTP process restart test moves the pinned directory after each
 candidate startup and puts a decoy at the old path. The broker verifies the
 directory when granting access. Reads, clearing and publication continue in
-that directory after the move. Each shutdown leaves the decoy untouched and
+that directory after the move. The broker reaches files inside `index-dir` by
+path, so a moved cache directory keeps no index and Chromium restores one from
+the entry files. Each shutdown leaves the decoy untouched and
 the test restores the original path before reopening. The first response must
 survive a restart without an origin request. After clearing, only the second
 response survives. The sandbox probe also checks that an index directory
@@ -763,8 +765,22 @@ The Simple Cache backend uses Chromium's age-and-size score and its 95% and 90%
 byte watermarks with the service's 32 MiB disk budget. Associated stream files
 evict together. There is no entry count limit, and each entry counts in whole
 256-byte blocks, as in Chromium. A torn entry
-fails the stream checks and an origin refill can replace it. Mutations remove
-the persisted index so Hydrogen rebuilds it from the surviving streams on reopen.
+fails the stream checks and an origin refill can replace it.
+
+Last use is kept in Chromium's index, in its format. The network sandbox denies
+`utimensat`, so file access times cannot carry it. Manganese trusts an index no
+older than the cache directory, as Chromium does, and falls back to access times
+otherwise. A cache hit, a write and a removal each republish the index, keeping
+Chromium's priority hint for main-frame documents and shared resources. A
+recently used entry with that hint scores a tenth as much for eviction.
+Mutations remove the index first, so an interrupted one leaves Chromium to
+restore it from the surviving streams. Manganese also writes Chromium's `index`
+marker file: Chromium would otherwise create it on first open and judge the
+index stale. Manganese does not set the priority hint on its own documents.
+Publishing rewrites the whole index, so a hit costs time proportional to the
+entry count. Manganese sizes an entry by its files, while Chromium's index
+counts a header, key and footer for each of three streams until it restores
+from disk.
 The [frozen profile witness](../oracle/harness/http-cache-profile/witness.py)
 exercises the document and resource API in both writer orders and both candidate
 transports. It checks the origin sequence and response bodies for two documents,
@@ -775,8 +791,10 @@ either writer, the other browser adds a resource beside 300 small entries withou
 evicting any, and both count 256-byte blocks when a write reaches the high
 watermark. `Network.clearBrowserCache` removes a cached document and resource,
 leaves the profile cookie, and the other browser refetches both after reopening.
-Chromium keeps recency in its index, which Manganese drops without reading, so
-Manganese orders a Hydrogen-written cache by file access time.
+The recency cases write two large entries, hit the older one again after the
+younger one was used, then fill the cache. In every split of writer, hitter and
+evictor between the browsers, both evict the younger entry. A further case
+checks that Manganese keeps a Hydrogen main-frame document over a newer resource.
 [Chromium Simple Cache eviction](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_index.cc)
 
 Run the witness with the verified Hydrogen executable. If the worktree path
@@ -793,7 +811,7 @@ MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \
   --test browser_session disk_cache_hands_off_documents_and_resources_with_recovery -- --ignored --exact
 ```
 
-Run all nine disk cache cases with the extracted `hydrogen-r2-amd64` executable.
+Run all ten disk cache cases with the extracted `hydrogen-r2-amd64` executable.
 
 ```sh
 MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome TMPDIR="$HOME/.s" \

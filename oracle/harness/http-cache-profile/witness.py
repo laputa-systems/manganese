@@ -1,7 +1,7 @@
 """Compare documents and fetched resources across Simple Cache profile handoffs."""
 
 from argparse import ArgumentParser
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 import gzip
 import hashlib
 import json
@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'devtools-endpoint'))
 from document_cache_restart import Cdp, browser_session, fixture, run_interruptible
@@ -22,6 +22,7 @@ CACHE_BYTES = 32 * 1024 * 1024
 SMALL_ENTRIES = 300
 HIGH_WATERMARK = CACHE_BYTES - CACHE_BYTES // 20
 PRESSURE_BODY = b'<!-- eviction -->' * (3 * 1024 * 1024 // len(b'<!-- eviction -->'))
+PRESSURE_DOCUMENT = b'<!--' + b'x' * (len(PRESSURE_BODY) - len(b'<!---->')) + b'-->'
 
 
 def open_page(client: Cdp, frozen: Path | None) -> str:
@@ -214,7 +215,89 @@ def clear(root: Path, clearer: Path | None, peer: Path | None, relay: str,
           file=sys.stderr, flush=True)
 
 
-def run(root: Path, browser: Path, candidate_first: bool) -> None:
+def cache_session(browser: Path | None, root: Path, relay: str) -> AbstractContextManager[Cdp]:
+    return browser_session(browser, root / 'profile', root / 'disk', relay, disk_size=CACHE_BYTES)
+
+
+def pressure(client: Cdp, page: str, document: dict[str, object], evictor: Path | None) -> None:
+    for index in range(8):
+        fetch(client, page, document, evictor, f'pressure-{index}', 'en', len(PRESSURE_BODY))
+    fetch(client, page, document, evictor, 'pressure-trigger', 'en', 1024 * 1024)
+
+
+def evicted_entries(root: Path, candidates: tuple[str, ...]) -> list[str]:
+    cache = root / 'disk/Default/Cache/Cache_Data'
+    stored = ('second', *candidates, *(f'pressure-{i}' for i in range(8)), 'pressure-trigger')
+    return [path for path in stored if not entry_path(cache, path).is_file()]
+
+
+def recency(root: Path, writer: Path | None, hitter: Path | None, evictor: Path | None, relay: str,
+            requests: list[tuple[str, str | None, str | None]]) -> list[str]:
+    (root / 'profile/Default').mkdir(parents=True)
+    print('case', root, relay, flush=True)
+    older, younger = 'pressure-older', 'pressure-younger'
+    with cache_session(writer, root, relay) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', False)
+        for path in (older, younger):
+            for _ in range(2):
+                fetch(client, page, document, writer, path, 'en', len(PRESSURE_BODY))
+            sleep(2)
+    with cache_session(hitter, root, relay) as client:
+        page = open_page(client, hitter)
+        document = navigate(client, page, 'second', True)
+        for _ in range(3):
+            fetch(client, page, document, hitter, older, 'en', len(PRESSURE_BODY))
+    with cache_session(evictor, root, relay) as client:
+        page = open_page(client, evictor)
+        pressure(client, page, navigate(client, page, 'second', True), evictor)
+    fillers = tuple(f'pressure-{i}' for i in range(8))
+    assert requests == [(path, None, None) for path in ('second', older, younger, *fillers, 'pressure-trigger')], requests
+    return evicted_entries(root, (older, younger))
+
+
+def priority(root: Path, writer: Path, evictor: Path | None, relay: str) -> list[str]:
+    (root / 'profile/Default').mkdir(parents=True)
+    print('case', root, relay, flush=True)
+    large_document, younger = 'pressure-document', 'pressure-younger'
+    with cache_session(writer, root, relay) as client:
+        page = open_page(client, writer)
+        loader = client.send('Page.navigate', {'url': f'{ORIGIN}/{large_document}'}, session=page, timeout=5)['loaderId']
+        document_event(client, page, 'Network.loadingFinished', loader)
+        sleep(2)
+        document = navigate(client, page, 'second', False)
+        fetch(client, page, document, writer, younger, 'en', len(PRESSURE_BODY))
+    sleep(2)
+    with cache_session(evictor, root, relay) as client:
+        page = open_page(client, evictor)
+        pressure(client, page, navigate(client, page, 'second', True), evictor)
+    return evicted_entries(root, (large_document, younger))
+
+
+def browser_name(browser: Path | None) -> str:
+    return 'Hydrogen' if browser else 'Manganese'
+
+
+def eviction_order(root: Path, writer: Path | None, reader: Path | None, frozen: Path, relay: str,
+                   requests: list[tuple[str, str | None, str | None]]) -> None:
+    splits = [(writer, reader), (reader, writer)]
+    if writer:
+        splits.insert(0, (writer, writer))
+    results = {}
+    for hitter, evictor in splits:
+        requests.clear()
+        label = f'{browser_name(writer)} writes, {browser_name(hitter)} hits the older entry, {browser_name(evictor)} evicts'
+        results[label] = recency(root / f'recency-{len(results)}', writer, hitter, evictor, relay, requests)
+        print(f'{label}: evicted {results[label]}', file=sys.stderr, flush=True)
+    if writer:
+        label = f'{browser_name(writer)} stores a main-frame document, {browser_name(reader)} evicts'
+        results[label] = priority(root / 'priority', frozen, reader, relay)
+        print(f'{label}: evicted {results[label]}', file=sys.stderr, flush=True)
+    wrong = {label: evicted for label, evicted in results.items() if evicted != ['pressure-younger']}
+    assert not wrong, f'eviction order differs from Chromium: {wrong}'
+
+
+def run(root: Path, browser: Path, candidate_first: bool, recency_only: bool) -> None:
     profile, disk = root / 'profile', root / 'disk'
     (profile / 'Default').mkdir(parents=True)
     fixture.LOG = root / 'relays.jsonl'
@@ -243,11 +326,11 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
             if path == 'vary':
                 self.send_header('Vary', 'Accept-Language, Cookie')
             if pressure:
-                self.send_header('Content-Type', 'text/plain')
+                self.send_header('Content-Type', 'text/html' if path == 'pressure-document' else 'text/plain')
                 size = (int(path.removeprefix('pressure-fill-')) if path.startswith('pressure-fill-')
                         else 1 if path == 'pressure-tiny' or path.startswith('pressure-small-')
                         else 1024 * 1024 if path == 'pressure-trigger' else None)
-                wire = PRESSURE_BODY[:size]
+                wire = PRESSURE_DOCUMENT if path == 'pressure-document' else PRESSURE_BODY[:size]
             elif path in DOCUMENTS:
                 self.send_header('Content-Type', 'text/html')
                 if path == 'first':
@@ -275,6 +358,9 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
         relay = f'127.0.0.1:{socks.server_address[1]}'
         print('case', root, relay, flush=True)
         writer, reader = (None, browser) if candidate_first else (browser, None)
+        if recency_only:
+            eviction_order(root, writer, reader, browser, relay, requests)
+            return
         for phase, implementation in enumerate((writer, reader, writer)):
             with browser_session(implementation, profile, disk, relay) as client:
                 page = open_page(client, implementation)
@@ -295,8 +381,7 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
                 assert f'{ORIGIN}/torn'.encode() in stored, entry
                 entry.write_bytes(stored[:-12])
                 index = cache / 'index-dir/the-real-index'
-                assert index.is_file() is (writer is not None), index
-                index.parent.mkdir(exist_ok=True)
+                assert index.is_file(), index
                 index.write_bytes(b'damaged Simple Cache index')
 
         expected = [('first', None, None), ('vary', 'en', None), ('second', None, None),
@@ -319,9 +404,18 @@ def main() -> None:
                             'Ctrl-C closes the witness and exits by SIGINT. A second Ctrl-C forces exit.')
     parser.add_argument('root', type=Path, help='fresh scratch directory')
     parser.add_argument('browser', type=Path, help='verified Hydrogen executable')
+    parser.add_argument('--recency', action='store_true', help='compare eviction order after cache hits')
     args = parser.parse_args()
+    failures = []
     for candidate_first in (False, True):
-        run(args.root / ('candidate-first' if candidate_first else 'frozen-first'), args.browser, candidate_first)
+        try:
+            run(args.root / ('candidate-first' if candidate_first else 'frozen-first'), args.browser, candidate_first,
+                args.recency)
+        except AssertionError as error:
+            if not args.recency:
+                raise
+            failures.append(str(error))
+    assert not failures, '\n'.join(failures)
 
 
 if __name__ == '__main__':
