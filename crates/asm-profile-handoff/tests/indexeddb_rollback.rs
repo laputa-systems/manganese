@@ -1,8 +1,9 @@
 use std::path::Path;
+use std::process::Command;
 
 use asm_profile_handoff::{
-    IDB_DATABASE, browser, copy_profile, hydrogen_idb_profile, idb_dump, indexeddb_db, open_idb,
-    record_line, repo_root, scratch,
+    IDB_DATABASE, browser, change_idb, copy_profile, hydrogen_idb_profile, idb_dump, indexeddb_db,
+    open_idb, record_line, repo_root, scratch,
 };
 use leveldb::engine::WriteBatch;
 use profile_indexeddb::{Key, Value, coding, leveldb_options};
@@ -74,4 +75,33 @@ fn indexeddb_scope_undo_deletes_one_key_and_an_exclusive_range_in_both_readers()
     let recovered = browser(&root, "idb-read", &profile, None);
     assert!(recovered.ok, "{}", recovered.detail());
     assert_eq!(recovered.idb_lines(), expected, "Hydrogen reopens the Manganese recovery");
+}
+
+#[test]
+fn indexeddb_full_disk_fails_explicitly_and_preserves_the_profile() {
+    let root = repo_root();
+    let (profile, hydrogen_written) = hydrogen_idb_profile(&root);
+    let (manganese, _) = hydrogen_idb_profile(&root);
+    let manganese_written = change_idb(&manganese);
+    for (writer, source, expected) in [("hydrogen", profile, hydrogen_written), ("manganese", manganese, manganese_written)] {
+        let mount = scratch(&format!("idb-full-{writer}-tmpfs"));
+        let recovered = scratch(&format!("idb-full-{writer}-recovered"));
+        let output = Command::new("unshare").args(["-Urm", "sh", "-ec", r#"
+            mount -t tmpfs -o size=2m tmpfs "$1"
+            mkdir "$1/Default"
+            cp -R "$2/Default/IndexedDB" "$1/Default"
+            "$3" "$1" --full-disk
+            cp -R "$1/." "$4"
+        "#, "sh"])
+            .arg(&mount).arg(&source).arg(env!("CARGO_BIN_EXE_interrupted-idb-commit")).arg(&recovered)
+            .output().expect("run the bounded disk exhaustion witness");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+        let rust = scratch(&format!("idb-full-{writer}-rust"));
+        copy_profile(&recovered, &rust);
+        assert_eq!(idb_dump(&rust), expected, "Rust reopens the committed records");
+        let reopened = browser(&root, "idb-read", &recovered, None);
+        assert!(reopened.ok, "{}", reopened.detail());
+        assert_eq!(reopened.idb_lines(), expected, "Hydrogen reopens the committed records");
+    }
 }

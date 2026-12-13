@@ -3050,6 +3050,14 @@ and its existence entry. An image without undo retains all four added records.
 Each reader rolls back the first three and preserves the record at the exclusive
 end of the range. Both readers reopen the profile recovered by the other.
 
+The same assembly places an IndexedDB store on a private 2 MiB tmpfs, first
+with Hydrogen's records and then with Rust-written changes. The Rust writer
+confirms disk exhaustion before attempting the next batch. The batch reports
+an I/O error, and Hydrogen and Rust both reopen the exact committed records
+after the space is released. This probes the backing store's full-disk path.
+The candidate launcher still needs the live IndexedDB bridge to qualify
+renderer-visible errors on a full appliance profile.
+
 ### Preferences
 
 The consumer is `crates/profile-preferences`, which reads and writes Chromium's `Default/Preferences`
