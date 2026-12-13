@@ -20,6 +20,9 @@ from witness import history
 from witness_signals import run_interruptible
 
 
+STARTUP_TIMEOUT = 45
+
+
 def latest(profile: Path, guid: str, *, include_receipt: bool = False) -> dict:
     log = next((profile / 'Default/shared_proto_db').glob('*.log'))
     return download_records(log, guid, include_receipt=include_receipt)[-1]
@@ -43,9 +46,7 @@ def observe(binary: str, mode: str, root: Path, abrupt: bool, *, durable: bool =
         with subprocess.Popen([binary, f'--download-profile-{mode}', relay, profile, downloads],
                               stdout=subprocess.PIPE, start_new_session=True, text=True) as process:
             try:
-                if not select.select([process.stdout], [], [], 15)[0]:
-                    raise ValueError('candidate did not publish its endpoint')
-                client = peer.Cdp.connect_when_ready(process.stdout.readline().strip())
+                client = peer.Cdp.connect_when_ready(witness_line(process, expected='endpoint', timeout=STARTUP_TIMEOUT))
                 try:
                     client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': peer.DOWNLOAD_PATH, 'eventsEnabled': True})
                     navigation = client.send('Page.navigate', {'url': 'http://forms.test/attachment'}, session=client.page())
@@ -183,7 +184,7 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               start_new_session=True, text=True, env=environment) as process:
             try:
-                client = peer.Cdp.connect_when_ready(witness_line(process))
+                client = peer.Cdp.connect_when_ready(witness_line(process, expected='endpoint', timeout=STARTUP_TIMEOUT))
                 try:
                     client.send('Browser.setDownloadBehavior', {'behavior': 'allow', 'downloadPath': peer.DOWNLOAD_PATH, 'eventsEnabled': True})
                     if (files / 'requests.jsonl').exists():
@@ -318,10 +319,15 @@ def verify_retry(downloads: Path, canceled: dict, guid: str, requests: list[str]
         raise ValueError(f'new download History differs: {complete}')
 
 
-def witness_line(process: subprocess.Popen[str], *, timeout: float = 15) -> str:
-    if not select.select([process.stdout], [], [], timeout)[0]:
-        raise ValueError(f'candidate did not report its result within {timeout}s')
-    return process.stdout.readline().strip()
+def witness_line(process: subprocess.Popen[str], *, expected: str = 'result', timeout: float = 15) -> str:
+    stdout = process.stdout
+    assert stdout is not None
+    if not select.select([stdout], [], [], timeout)[0]:
+        raise ValueError(f'candidate did not report its {expected} within {timeout}s')
+    line = stdout.readline()
+    if not line:
+        raise ValueError(f'candidate closed stdout before reporting its {expected}')
+    return line.strip()
 
 
 def main() -> None:
