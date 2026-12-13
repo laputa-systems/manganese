@@ -1,0 +1,168 @@
+use std::mem::offset_of;
+
+use libc::{self as bpf, seccomp_data, sock_filter};
+use super::{AUDIT_ARCH_X86_64, Role, Rule, rules};
+
+#[derive(Default)]
+struct Compiler {
+    code: Vec<sock_filter>,
+    jumps: Vec<(usize, u16)>,
+}
+
+impl Compiler {
+    fn emit(&mut self, opcode: u32, value: u32) {
+        self.code.push(sock_filter { code: opcode as u16, k: value, jt: 0, jf: 0 });
+    }
+
+    fn load(&mut self, offset: usize) {
+        self.emit(bpf::BPF_LD | bpf::BPF_W | bpf::BPF_ABS, offset as u32);
+    }
+
+    fn branch(&mut self, comparison: u32, value: u32, pass: u8, fail: u8) {
+        self.code.push(sock_filter {
+            code: (bpf::BPF_JMP | comparison | bpf::BPF_K) as u16,
+            k: value, jt: pass, jf: fail,
+        });
+    }
+
+    fn jump(&mut self, target: u16) {
+        self.jumps.push((self.code.len(), target));
+        self.emit(bpf::BPF_JMP | bpf::BPF_JA, 0);
+    }
+
+    fn finish(&mut self, action: u32) {
+        self.emit(bpf::BPF_RET | bpf::BPF_K, action);
+    }
+
+    fn check_width(&mut self, offset: usize) {
+        self.load(offset + 4);
+        self.branch(bpf::BPF_JEQ, 0, 4, 0);
+        self.branch(bpf::BPF_JEQ, u32::MAX, 0, 2);
+        self.load(offset);
+        self.branch(bpf::BPF_JSET, 1 << 31, 1, 0);
+        self.finish(bpf::SECCOMP_RET_KILL_THREAD);
+    }
+
+    fn compare(&mut self, offset: usize, mask: u32, value: u32, fail: u16) {
+        if mask == 0 {
+            return;
+        }
+        self.load(offset);
+        if mask != u32::MAX {
+            self.emit(bpf::BPF_ALU | bpf::BPF_AND | bpf::BPF_K, mask);
+        }
+        self.branch(bpf::BPF_JEQ, value, 1, 0);
+        self.jump(fail);
+    }
+
+    fn rule(&mut self, rule: Rule, pid: u32) {
+        match rule {
+            Rule::Leaf(action) => self.finish(action),
+            Rule::Match(arg, width, mask, operand, yes, no) => {
+                let offset = offset_of!(seccomp_data, args) + arg * size_of::<u64>();
+                let value = operand.resolve(pid);
+                if width == 4 {
+                    self.check_width(offset);
+                }
+                self.compare(offset + 4, (mask >> 32) as u32, (value >> 32) as u32, no);
+                self.compare(offset, mask as u32, value as u32, no);
+                self.jump(yes);
+            }
+        }
+    }
+
+    fn compile(mut self, role: Role, pid: u32) -> Vec<sock_filter> {
+        self.load(offset_of!(seccomp_data, arch));
+        self.branch(bpf::BPF_JEQ, AUDIT_ARCH_X86_64, 1, 0);
+        self.finish(bpf::SECCOMP_RET_KILL_THREAD);
+        self.load(offset_of!(seccomp_data, nr));
+        self.branch(bpf::BPF_JSET, 1 << 30, 0, 1);
+        self.finish(bpf::SECCOMP_RET_KILL_THREAD);
+
+        let roots = &rules::ROOTS[role as usize];
+        for (i, &target) in roots.iter().enumerate() {
+            if roots.get(i + 1) != Some(&target) {
+                self.branch(bpf::BPF_JGT, i as u32, 1, 0);
+                self.jump(target);
+            }
+        }
+        self.jump(rules::INVALID[role as usize]);
+        let mut positions = vec![None; rules::RULES.len()];
+        for (index, &rule) in rules::RULES.iter().enumerate().rev() {
+            if self.jumps.iter().any(|&(_, target)| usize::from(target) == index) {
+                positions[index] = Some(self.code.len());
+                self.rule(rule, pid);
+            }
+        }
+        for (source, target) in self.jumps {
+            let destination = positions[usize::from(target)].expect("reachable decision");
+            self.code[source].k = u32::try_from(destination - source - 1).expect("forward jump");
+        }
+        assert!(self.code.len() <= 4096);
+        self.code
+    }
+}
+
+impl Role {
+    /// Generate a Linux x86-64 conformance filter for this process ID.
+    /// Trap payload 1 denotes broker dispatch. Other traps use payload 0.
+    /// Installation requires matching signal handlers. The live worker uses its own payloads.
+    pub fn filter(self, pid: u32) -> Vec<sock_filter> {
+        Compiler::default().compile(self, pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Decision;
+
+    fn evaluate(code: &[sock_filter], number: u32, args: [u64; 6]) -> Decision {
+        let mut words = vec![0; size_of::<seccomp_data>() / 4];
+        words[0] = number;
+        words[1] = AUDIT_ARCH_X86_64;
+        for (pair, arg) in words[4..].chunks_exact_mut(2).zip(args) {
+            pair[0] = arg as u32;
+            pair[1] = (arg >> 32) as u32;
+        }
+        let mut pc = 0;
+        let mut value = 0;
+        loop {
+            let op = code[pc];
+            pc += 1;
+            match u32::from(op.code) & 7 {
+                bpf::BPF_LD => value = words[op.k as usize / 4],
+                bpf::BPF_RET if op.k == bpf::SECCOMP_RET_KILL_THREAD => return Decision::Kill,
+                bpf::BPF_RET => return Decision::from_action(op.k),
+                bpf::BPF_ALU => value &= op.k,
+                bpf::BPF_JMP => {
+                    let pass = match u32::from(op.code) & 0xf0 {
+                        bpf::BPF_JA => {
+                            pc += op.k as usize;
+                            continue;
+                        }
+                        bpf::BPF_JGT => value > op.k,
+                        bpf::BPF_JSET => value & op.k != 0,
+                        bpf::BPF_JEQ => value == op.k,
+                        _ => panic!("unexpected comparison"),
+                    };
+                    pc += usize::from(if pass { op.jt } else { op.jf });
+                }
+                _ => panic!("unexpected instruction"),
+            }
+        }
+    }
+
+    #[test]
+    fn filters_preserve_role_decisions() {
+        for role in [Role::Renderer, Role::Network, Role::Gpu, Role::Utility] {
+            let code = role.filter(17);
+            for number in (0..=1025).chain([1 << 30, u32::MAX]) {
+                for arg in [0, 1, 2, 17, 0x8000_0000, 1 << 32, u64::MAX, 0xffff_ffff_0000_0000] {
+                    let args = [arg; 6];
+                    assert_eq!(evaluate(&code, number, args), role.decide(17, number, args));
+                }
+            }
+        }
+    }
+}

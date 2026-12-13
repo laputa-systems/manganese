@@ -568,6 +568,22 @@ clean:
 	done
 	rm -rf -- ./target
 
+.PHONY: sandbox-harness sandbox-record sandbox-anchor sandbox-rules
+sandbox-record:
+	python3 -B oracle/harness/sandbox/record.py
+
+sandbox-anchor:
+	python3 -B oracle/harness/sandbox/anchor.py
+
+sandbox-rules:
+	mkdir -p .work/tmp/sandbox
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src="$(CURDIR)",dst=/lane -e TMPDIR=/lane/.work/tmp/sandbox "$$tag" python3 -B /lane/oracle/harness/sandbox/build.py export
+	python3 -B oracle/harness/sandbox/generate.py
+
+sandbox-harness:
+	mkdir -p .work/tmp/sandbox
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none --user "$$(id -u):$$(id -g)" --mount type=volume,src=manganese-oracle-work-amd64,dst=/work,readonly --mount type=bind,src="$(CURDIR)",dst=/lane -e TMPDIR=/lane/.work/tmp/sandbox "$$tag" python3 -B /lane/oracle/harness/sandbox/build.py
+
 .PHONY: glyph-outlines-harness glyph-outlines-record glyph-outlines-anchor
 glyph-outlines-harness:
 	mkdir -p .work/tmp/glyph-outlines
