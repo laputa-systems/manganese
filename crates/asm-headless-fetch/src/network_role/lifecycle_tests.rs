@@ -186,7 +186,7 @@ fn shutdown_during_body_streaming() {
     relay.stop_and_join();
 }
 
-fn shutdown_during_cookie_persistence(database: &std::path::Path) {
+fn shutdown_during_cookie_persistence(database: &std::path::Path, persistence_times_out: bool) {
     use devtools_endpoint::cookie_access::CookieMethod;
 
     let config = StoreConfig::new(SessionCookies::Restore, None);
@@ -210,17 +210,35 @@ fn shutdown_during_cookie_persistence(database: &std::path::Path) {
             let _ = request.as_mut().await;
             panic!("cookie management completed while SQLite was paused");
         }).await;
+        let shutdown_started = Instant::now();
         documents.close();
         assert!(!worker.is_finished());
-        release.send(()).unwrap();
-        request.await.unwrap();
-        worker.await.unwrap();
+        if persistence_times_out {
+            let error = worker.await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let Err(error) = request.await else { panic!("accepted a cookie after shutdown timed out"); };
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+            let elapsed = shutdown_started.elapsed();
+            let timeout = super::SHUTDOWN_TIMEOUT;
+            assert!(elapsed >= timeout && elapsed < timeout + Duration::from_secs(2), "{elapsed:?}");
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            request.await.unwrap();
+            worker.await.unwrap();
+        }
     })));
     smol::block_on(cleanup.finish()).unwrap();
     let mut reopened = CookieStore::open(database, config).unwrap();
     let rows = reopened.load().unwrap().cookies;
-    assert_eq!(rows.iter().map(|cookie| cookie.name.as_str()).collect::<Vec<_>>(), ["drained"]);
+    let expected: &[&str] = if persistence_times_out { &[] } else { &["drained"] };
+    assert_eq!(rows.iter().map(|cookie| cookie.name.as_str()).collect::<Vec<_>>(), expected);
     reopened.close().unwrap();
+    if persistence_times_out {
+        println!("cookie persistence deadline: waiter got TimedOut, reopened store had no expired write");
+    } else {
+        println!("cookie persistence drain: acknowledged write survived reopen");
+    }
 }
 
 fn startup_under_sqlite_lease(root: &std::path::Path, database: &str, process: bool) {
@@ -291,7 +309,9 @@ fn isolated_teardown() {
     assert_eq!(Resources::settled(&baseline), baseline, "after SOCKS connect");
     shutdown_during_body_streaming();
     assert_eq!(Resources::settled(&baseline), baseline, "after body streaming");
-    shutdown_during_cookie_persistence(&root.join("Cookies"));
+    shutdown_during_cookie_persistence(&root.join("Cookies"), false);
     assert_eq!(Resources::settled(&baseline), baseline, "after cookie persistence");
+    shutdown_during_cookie_persistence(&root.join("ExpiredCookies"), true);
+    assert_eq!(Resources::settled(&baseline), baseline, "after timed-out cookie persistence");
     fs::remove_dir_all(root).unwrap();
 }

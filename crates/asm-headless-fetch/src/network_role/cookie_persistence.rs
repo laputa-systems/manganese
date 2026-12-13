@@ -255,6 +255,7 @@ impl BrowserStore {
                         let _ = reply.try_send(result);
                     }
                     StoreCommand::Apply(changes, reply) => {
+                        if reply.is_closed() { continue; }
                         let mutations: Vec<_> = changes.iter().map(cookies::CookieChange::as_mutation).collect();
                         let result = store.apply_atomic(&mutations).map_err(io::Error::other);
                         let _ = reply.try_send(result);
