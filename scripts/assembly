@@ -4,6 +4,9 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root"
 id=${1:?usage: scripts/assembly ID}
 case $id in *[!a-z0-9_-]*|'') echo "invalid assembly id" >&2; exit 2 ;; esac
+if [ "$id" = static-renderer ]; then
+    exec sh oracle/harness/blink-embed/compare.sh static_renderer
+fi
 if [ ! -f "crates/asm-$id/Cargo.toml" ]; then
     echo "unknown assembly: $id" >&2
     exit 1

@@ -146,6 +146,19 @@ impl fmt::Debug for SoftwareSurface {
 }
 
 impl SoftwareSurface {
+    /// Composites a full raster over an opaque white page background.
+    /// The rasterizer bounds this readback to 4096 pixels per side.
+    ///
+    /// # Errors
+    /// Returns an error if the backing cannot represent the raster dimensions.
+    pub fn from_page(image: &raster_2d::Image) -> Result<Self, InvalidFrame> {
+        let mut backing = Pixmap::new(image.width(), image.height()).ok_or(InvalidFrame)?;
+        let bounds = Rect { x: 0, y: 0, width: image.width(), height: image.height() };
+        fill(&mut backing, bounds, [255; 4], 1.0, N32Blend::Source);
+        composite_pixels(&mut backing, bounds, image.pixels(), image.width(), [0; 2], 1.0, Filter::None);
+        Ok(Self { backing, has_frame: true })
+    }
+
     /// Allocates an initially unreadable software backing.
     ///
     /// # Errors
@@ -310,7 +323,11 @@ fn draw_picture(target: &mut Pixmap, state: Properties, bounds: Rect, side: u32,
 }
 
 fn composite(target: &mut Pixmap, rect: Rect, source: &Pixmap, origin: [i32; 2], opacity: f32, filter: Filter) {
-    let source_stride = source.width() as usize * 4;
+    composite_pixels(target, rect, source.data(), source.width(), origin, opacity, filter);
+}
+
+fn composite_pixels(target: &mut Pixmap, rect: Rect, pixels: &[u8], width: u32, origin: [i32; 2], opacity: f32, filter: Filter) {
+    let source_stride = width as usize * 4;
     let target_stride = target.width() as usize * 4;
     let bytes = target.data_mut();
     // Skia's N32 image blitter converts paint alpha to a 1..=256 scale.
@@ -318,7 +335,7 @@ fn composite(target: &mut Pixmap, rect: Rect, source: &Pixmap, origin: [i32; 2],
     for y in rect.y..rect.bottom() {
         for x in rect.x..rect.right() {
             let start = (y - origin[1]) as usize * source_stride + (x - origin[0]) as usize * 4;
-            let mut src: Rgba = source.data()[start..start + 4].try_into().expect("RGBA pixel");
+            let mut src: Rgba = pixels[start..start + 4].try_into().expect("RGBA pixel");
             if filter == Filter::BrightnessZero {
                 src[..3].fill(0);
             }

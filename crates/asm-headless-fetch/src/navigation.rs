@@ -35,7 +35,7 @@ enum FirstNavigationResult {
     Finished(Result<NetworkResponse, FetchError>),
 }
 
-struct PageNetwork {
+pub(crate) struct PageNetwork {
     #[cfg(feature = "blink-renderer")]
     renderers: RefCell<HashMap<String, smol::Task<()>>>,
     executor: std::rc::Weak<smol::LocalExecutor<'static>>,
@@ -1092,6 +1092,25 @@ impl PageNetwork {
         }
     }
 
+    #[cfg(feature = "blink-renderer")]
+    pub(crate) async fn renderer_resource(&self, frame: &str, loader: &str, url: String, mime: &str) -> Option<Vec<u8>> {
+        let document = self.publisher.committed_document(frame, loader)?;
+        let destination = url::Url::parse(&url).ok()?;
+        if destination.origin() != url::Url::parse(document.url()).ok()?.origin()
+            || !destination.username().is_empty() || destination.password().is_some() { return None; }
+        let request = ResourceRequest {
+            url, method: http::Method::GET, headers: http::HeaderMap::new(), body: Vec::new(), upload: None,
+            credentials: net_policy::cors::CredentialsMode::SameOrigin, mode: ResourceMode::SameOrigin,
+            redirect: ResourceRedirectMode::Error,
+        };
+        let response = smol::future::or(async { document.wait_closed().await; None },
+            async { self.resource(&document, request, None).await.ok() }).await?;
+        let ResourceResponse::Readable(response) = response else { return None; };
+        let (_, content_type) = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))?;
+        (response.status == 200 && response.body.len() <= 1 << 20 &&
+            crate::cdp::media_type(content_type).eq_ignore_ascii_case(mime)).then_some(response.body)
+    }
+
     async fn resource(
         &self, document: &CommittedDocument, mut request: ResourceRequest, stream: Option<&ResponseStream>,
     ) -> Result<ResourceResponse, DocumentResourceError> {
@@ -1498,7 +1517,7 @@ async fn navigate(
         #[cfg(feature = "blink-renderer")]
         if let Ok(response) = &result && !matches!(response.status, 204 | 205 | 304)
             && let Some(executor) = network.executor.upgrade() {
-            match crate::renderer::commit(&executor, &network.publisher, &frame_id, &loader_id, &url, response).await {
+            match crate::renderer::commit(&executor, &network.publisher, &network, &frame_id, &loader_id, &url, response).await {
                 Ok(Some(task)) => {
                     let mut renderers = network.renderers.borrow_mut();
                     renderers.retain(|_, task| !task.is_finished());

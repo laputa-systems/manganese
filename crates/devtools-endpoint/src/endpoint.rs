@@ -391,6 +391,17 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Resolves a renderer request only while its page and loader are current.
+    pub fn committed_document(&self, frame_id: &str, loader_id: &str) -> Option<CommittedDocument> {
+        let handler = self.0.upgrade()?;
+        let registry = handler.registry();
+        let page = registry.get(frame_id)?;
+        let target = TargetLifetime(page.closed());
+        if target.is_closed() { return None; }
+        let replaced = page.lifecycle.document_lifetime(loader_id)?;
+        Some(CommittedDocument { url: page.url.clone(), replaced, target })
+    }
+
     /// Installs the inspector only while the renderer's loader remains current.
     pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2]) -> bool {
         let Some(handler) = self.0.upgrade() else { return false; };
@@ -679,12 +690,7 @@ impl Endpoint {
 
     /// Resolves the current committed document for this page and loader.
     pub fn committed_document(&self, frame_id: &str, loader_id: &str) -> Option<CommittedDocument> {
-        let registry = self.handler.registry();
-        let page = registry.get(frame_id)?;
-        let target = TargetLifetime(page.closed());
-        if target.is_closed() { return None; }
-        let replaced = page.lifecycle.document_lifetime(loader_id)?;
-        Some(CommittedDocument { url: page.url.clone(), replaced, target })
+        self.event_publisher().committed_document(frame_id, loader_id)
     }
 
     /// Starts navigation for pages restored in the initial registry.

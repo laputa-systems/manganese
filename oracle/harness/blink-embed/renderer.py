@@ -1,5 +1,6 @@
 """Compare the same two HTML documents in Hydrogen and the Cargo launcher."""
 import argparse
+from collections.abc import Callable
 import os
 from pathlib import Path
 import signal
@@ -68,7 +69,8 @@ def observe(client: Cdp, origin: str) -> list[object]:
     return results
 
 
-def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool) -> list[object]:
+def compare[T](binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool,
+               inspect: Callable[[Cdp, str], T], script: bool = True) -> T:
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         profile = Path(directory)
         if hydrogen:
@@ -80,12 +82,12 @@ def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: 
             process = subprocess.Popen([binary, ROOT / 'crates/asm-headless-fetch/data/root.der',
                 f'--user-data-dir={profile}', f'--disk-cache-dir={profile}/cache',
                 f'--remote-debugging-port={port}', f'--proxy-server=socks5://127.0.0.1:{server.server_port}'],
-                start_new_session=True)
+                start_new_session=True, env={**os.environ, 'MANGANESE_JAVASCRIPT': str(int(script))})
             client = None
         try:
             if client is None:
                 client = Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
-            result = observe(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
+            result = inspect(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
             client.send('Browser.close')
             if process.wait(timeout=5) != 0:
                 raise RuntimeError('browser shutdown failed')
@@ -113,8 +115,8 @@ def main() -> None:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            expected = compare(args.hydrogen, args.scratch, server, True)
-            actual = compare(args.launcher, args.scratch, server, False)
+            expected = compare(args.hydrogen, args.scratch, server, True, observe)
+            actual = compare(args.launcher, args.scratch, server, False, observe)
             for index, (left, right) in enumerate(zip(expected, actual, strict=True)):
                 if left != right:
                     raise ValueError(f'observation {index}: {left!r} != {right!r}')
