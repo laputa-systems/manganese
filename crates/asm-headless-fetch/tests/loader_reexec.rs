@@ -2,12 +2,25 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 struct Browser(Child);
 
 struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn create() -> std::io::Result<Self> {
+        for attempt in 0..100 {
+            let path = std::env::temp_dir().join(format!("manganese-loader-reexec-{}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate a unique loader test directory"))
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -57,7 +70,7 @@ fn readiness(port: u16, deadline: Instant, child: &mut Child) -> String {
             response.read_exact(&mut body).unwrap();
             return String::from_utf8(body).unwrap();
         }
-        sleep(Duration::from_millis(50));
+        std::thread::yield_now();
     }
 }
 
@@ -86,8 +99,7 @@ fn launcher_started_through_musl_loader_reaches_cdp_and_shuts_down() {
     let executable = std::env::var_os("CARGO_BIN_EXE_document-service").unwrap();
     let executable = std::path::PathBuf::from(executable);
     let anchor = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/root.der");
-    let scratch = Scratch(std::env::temp_dir().join(format!("manganese-loader-reexec-{}", std::process::id())));
-    std::fs::create_dir_all(&scratch.0).unwrap();
+    let scratch = Scratch::create().unwrap();
     let port = free_port();
     let mut browser = Browser(Command::new("/lib/ld-musl-x86_64.so.1")
         .arg(&executable)
@@ -125,6 +137,6 @@ fn launcher_started_through_musl_loader_reaches_cdp_and_shuts_down() {
             break;
         }
         assert!(Instant::now() < deadline, "Browser.close did not stop the launcher");
-        sleep(Duration::from_millis(20));
+        std::thread::yield_now();
     }
 }
