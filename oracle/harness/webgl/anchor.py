@@ -46,8 +46,23 @@ def main() -> None:
             if actual != expected:
                 i = next(i for i, pair in enumerate(zip(actual, expected)) if pair[0] != pair[1])
                 raise ValueError(f'{peer.role} transformed byte {i}: {actual[i]} != {expected[i]}')
+        clear = bytes([2,3,8,9])
+        request = bytes([66,1,0,0,16,16]) + clear + bytes([255,0,0,128, 0,0,255,128])
+        for flags in (4+8+16+32, 1+8+64):
+            request += bytes([flags]) + corpus.QUAD[1:7] + bytes([flags]) + corpus.QUAD[8:]
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                if 2 <= x < 10 and 3 <= y < 12:
+                    src = [255,0,0,128] if x < 8 else [0,0,255,128]
+                    expected.extend(round((s*128+d*127)/255) for s,d in zip(src, clear))
+                else:
+                    expected.extend([0,0,255,128] if x < 8 else [255,0,0,128])
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on scissored depth and blending')
             peer.finish()
-    print('anchor 9 exact readbacks, 2304 RGBA pixels')
+    print('anchor 10 exact readbacks, 2560 RGBA pixels')
 
 
 if __name__ == '__main__':

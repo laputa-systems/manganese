@@ -25,8 +25,8 @@ interpolation, clipping and perspective division remain unqualified.
 The MGB1 payload starts with ten bytes giving texture width and height, read
 rectangle x, y, width and height, and the four clear components. Bit 7 of
 width selects the rotated program with tint equal to clear bytes / 256.
-The texture
-follows in RGBA order, first row at v=0, with one through eight texels per axis.
+Bit 6 enables per-draw state. The texture follows in RGBA order, first row
+at v=0, with one through eight texels per axis.
 Each remaining seven-byte group is one drawArrays call. Its first byte reflects
 u (bit 0) and v (bit 1) independently. The six remaining bytes are three
 integer window positions (x,y) in [0,16]. Each position p produces clip xy
@@ -34,8 +34,13 @@ integer window positions (x,y) in [0,16]. Each position p produces clip xy
 The Rust rasterizer uses doubled window coordinates for half-pixel centers,
 normalizes winding, assigns shared edges once and interpolates UVs with
 integer edge weights and f32 accumulation at w=1. The selected
-texture level uses NEAREST and CLAMP_TO_EDGE. Each draw overwrites previous
-fragments. The response starts with 1 followed by the nonempty in-bounds
+texture level uses NEAREST and CLAMP_TO_EDGE. With state enabled, bit 2 of
+each mask enables SRC_ALPHA / ONE_MINUS_SRC_ALPHA blending for all channels,
+bit 3 enables LESS testing and depth writes, and bit 4 enables scissor.
+The scissor origin is clear RG modulo 16 and extent is BA modulo 17.
+Bits 5 and 6 give both depth range endpoints in quarters. The harness
+clears depth to one and resets state before every request. Only constant
+depth at these four values is qualified. The response starts with 1 followed by the nonempty in-bounds
 rectangle in increasing y order. Malformed payloads return a single zero.
 The transport rejects frames over 512 bytes.
 
@@ -74,4 +79,5 @@ clearing the drawing buffer each time. Seen uses power-of-two textures and
 holdout uses disjoint non-power-of-two sizes. The anchor compares both peers
 with an independent calculation for a 3 by 5 texture, four orientations and
 half and full viewport coverage, plus a rotated full viewport with a
-magenta texture and analytically computed tint, gradient and alpha.
+magenta texture and analytically computed tint, gradient and alpha, and
+overlapping quads with scissored blending and depth rejection.

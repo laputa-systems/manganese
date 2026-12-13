@@ -1,7 +1,7 @@
 (basicVertex, basicFragment, transform, modulate) => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 16;
-    const gl = canvas.getContext('webgl', {antialias: false, depth: false, preserveDrawingBuffer: true});
+    const gl = canvas.getContext('webgl', {antialias: false, depth: true, preserveDrawingBuffer: true});
     if (!gl) throw Error('WebGL1 unavailable');
     const renderer = gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
     if (!renderer.includes('ANGLE') || !renderer.includes('SwiftShader')) throw Error(renderer);
@@ -29,6 +29,8 @@
     gl.uniform4f(gl.getUniformLocation(rotated, 'probe'), -1, 1+1/8192, 1, 1-1/8192);
     const tint = gl.getUniformLocation(rotated, 'tint');
     gl.disable(gl.DITHER);
+    if (!gl.getParameter(gl.DEPTH_BITS)) throw Error('missing depth buffer');
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     for (const [index, offset] of [[0, 0], [1, 8]]) {
         gl.enableVertexAttribArray(index);
@@ -42,17 +44,31 @@
         gl.texParameteri(target, wrap, gl.CLAMP_TO_EDGE);
     window.draw = data => {
         const [flags,h,x,y,rw,rh] = data;
-        const w = flags & 127;
+        const w = flags & 63;
+        const state = flags & 64;
         const start = 10 + 4*w*h;
         if (data.length < 10 || !w || !h || w > 8 || h > 8 || !rw || !rh ||
             x+rw > 16 || y+rh > 16 || data.length < start || (data.length-start)%7 ||
-            data.slice(start).some((v,i) => v > (i%7 === 0 ? 3 : 16))) return [0];
+            data.slice(start).some((v,i) => v > (i%7 === 0 ? (state ? 127 : 3) : 16))) return [0];
+        gl.disable(gl.SCISSOR_TEST);
+        gl.disable(gl.BLEND);
+        gl.disable(gl.DEPTH_TEST);
+        gl.depthRange(0,1);
         gl.useProgram(flags & 128 ? rotated : basic);
         if (flags & 128) gl.uniform4fv(tint, data.slice(6,10).map(v => v/256));
         gl.clearColor(...data.slice(6,10).map(v => v/255));
-        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.scissor(data[6]%16, data[7]%16, data[8]%17, data[9]%17);
         gl.texImage2D(target, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.slice(10,start)));
         for (let i=start; i<data.length; i+=7) {
+            if (state) {
+                for (const [bit, cap] of [[4,gl.BLEND], [8,gl.DEPTH_TEST], [16,gl.SCISSOR_TEST]]) {
+                    if (data[i] & bit) gl.enable(cap);
+                    else gl.disable(cap);
+                }
+                const z = (data[i] >> 5)/4;
+                gl.depthRange(z,z);
+            }
             const vertices = [];
             for (let j=i+1; j<i+7; j+=2) {
                 const u = data[j]/16, v = data[j+1]/16;

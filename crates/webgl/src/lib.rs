@@ -26,6 +26,11 @@ pub struct Context {
     pixels: [[Pixel; SIDE]; SIDE],
     texture: Texture,
     program: Program,
+    depth: [[f32; SIDE]; SIDE],
+    depth_range: [f32; 2],
+    depth_test: bool,
+    blend: bool,
+    scissor: Option<[u8; 4]>,
 }
 
 /// A tightly packed RGBA8 level with NEAREST minification and magnification.
@@ -66,7 +71,11 @@ impl Context {
     /// Initialize to transparent black, with depth, blending and dithering disabled.
     pub fn new(texture: Texture) -> Self {
         let program = Program::link(include_str!("triangle.vert"), include_str!("nearest.frag")).unwrap();
-        Self { texture, program, pixels: [[[0; 4]; SIDE]; SIDE] }
+        Self {
+            texture, program, pixels: [[[0; 4]; SIDE]; SIDE],
+            depth: [[1.; SIDE]; SIDE], depth_range: [0., 1.],
+            depth_test: false, blend: false, scissor: None,
+        }
     }
 
     /// Bind a linked program with its uploaded uniforms.
@@ -74,9 +83,41 @@ impl Context {
         self.program = program;
     }
 
-    /// Replace the entire drawing buffer.
+    /// Enable SRC_ALPHA, ONE_MINUS_SRC_ALPHA for both RGB and alpha.
+    pub fn blend(&mut self, enabled: bool) { self.blend = enabled; }
+
+    /// Enable LESS testing and depth writes together.
+    pub fn depth_test(&mut self, enabled: bool) { self.depth_test = enabled; }
+
+    /// Map normalized depth into a finite ordered interval in [0,1].
+    pub fn depth_range(&mut self, near: f32, far: f32) -> Option<()> {
+        if !(0.0..=far).contains(&near) || far > 1. { return None; }
+        self.depth_range = [near, far];
+        Some(())
+    }
+
+    /// Restrict draws and clears to [x,y,width,height] or disable scissoring.
+    pub fn scissor(&mut self, rect: Option<[u8; 4]>) { self.scissor = rect; }
+
+    fn bounds(&self) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let [x,y,w,h] = self.scissor.unwrap_or([0,0,16,16]).map(usize::from);
+        (x..(x+w).min(SIDE), y..(y+h).min(SIDE))
+    }
+
+    /// Clear color inside the current scissor.
     pub fn clear(&mut self, color: Pixel) {
-        self.pixels.fill([color; SIDE]);
+        let (xs, ys) = self.bounds();
+        for y in ys {
+            for x in xs.clone() { self.pixels[y][x] = color; }
+        }
+    }
+
+    /// Clear depth to one inside the current scissor.
+    pub fn clear_depth(&mut self) {
+        let (xs, ys) = self.bounds();
+        for y in ys {
+            for x in xs.clone() { self.depth[y][x] = 1.; }
+        }
     }
 
     /// Draw in lower-left window coordinates. The vertex buffer maps the viewport
@@ -98,10 +139,13 @@ impl Context {
     /// positions integral and inside the viewport. Invalid draws write no pixels.
     pub fn draw_arrays(&mut self, attributes: [&[(&str, &[f32])]; 3]) -> Option<()> {
         let mut positions = [[0; 2]; 3];
+        let mut depths = [0.; 3];
         let mut varyings = [const { Vec::new() }; 3];
         for (i, inputs) in attributes.iter().enumerate() {
             let ([x,y,z,w], values) = self.program.vertex(&self.texture, inputs)?;
             if w != 1. || !(-1.0..=1.0).contains(&z) { return None; }
+            let [near, far] = self.depth_range;
+            depths[i] = near + (z+1.)*0.5*(far-near);
             for (dst, coord) in positions[i].iter_mut().zip([x,y]) {
                 let window = (coord+1.)*8.;
                 if !(0.0..=16.0).contains(&window) || window.fract() != 0. { return None; }
@@ -115,16 +159,30 @@ impl Context {
         if area < 0 {
             std::mem::swap(&mut b, &mut c);
             varyings.swap(1, 2);
+            depths.swap(1, 2);
         }
         let inputs = varyings.each_ref().map(Vec::as_slice);
         let edges = [(b,c), (c,a), (a,b)];
         let threshold = edges.map(|(p,q)| i32::from(!inclusive(p,q)));
-        for (y, row) in self.pixels.iter_mut().enumerate() {
-            for (x, pixel) in row.iter_mut().enumerate() {
+        let (xs, ys) = self.bounds();
+        for y in ys {
+            for x in xs.clone() {
                 let center = [2*x as i32 + 1, 2*y as i32 + 1];
                 let weights = edges.map(|(p,q)| edge(p,q,center));
                 if weights.iter().zip(threshold).any(|(&w, min)| w < min) { continue; }
-                let color = self.program.fragment(&self.texture, inputs, weights, area.abs());
+                if self.depth_test {
+                    let z = (0..3).map(|i| weights[i] as f32 * depths[i]).sum::<f32>() / area.abs() as f32;
+                    if z >= self.depth[y][x] { continue; }
+                    self.depth[y][x] = z;
+                }
+                let pixel = &mut self.pixels[y][x];
+                let mut color = self.program.fragment(&self.texture, inputs, weights, area.abs());
+                if self.blend {
+                    let alpha = color[3].clamp(0., 1.);
+                    for (src, dst) in color.iter_mut().zip(*pixel) {
+                        *src = src.clamp(0., 1.) * alpha + (f32::from(dst)/255.) * (1.-alpha);
+                    }
+                }
                 *pixel = color.map(|v| (v*255.).round_ties_even() as u8);
             }
         }

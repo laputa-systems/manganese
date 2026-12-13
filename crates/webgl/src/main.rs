@@ -8,7 +8,8 @@ const MAX_RECORD: usize = 512;
 fn render(request: &[u8]) -> Option<Vec<u8>> {
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
     let transformed = w & 128 != 0;
-    let w = w & 127;
+    let state = w & 64 != 0;
+    let w = w & 63;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
     if transformed {
@@ -22,7 +23,14 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
     let (triangles, tail) = draws.as_chunks::<7>();
     if !tail.is_empty() { return None; }
     for &[flags, ax, ay, bx, by, cx, cy] in triangles {
-        if flags > 3 { return None; }
+        if flags > if state { 127 } else { 3 } { return None; }
+        if state {
+            context.blend(flags & 4 != 0);
+            context.depth_test(flags & 8 != 0);
+            context.scissor((flags & 16 != 0).then_some([r%16,g%16,b%17,a%17]));
+            let z = f32::from(flags >> 5) / 4.;
+            context.depth_range(z, z)?;
+        }
         context.draw_triangle([[ax,ay], [bx,by], [cx,cy]], [flags & 1 != 0, flags & 2 != 0])?;
     }
     let mut output = vec![1];

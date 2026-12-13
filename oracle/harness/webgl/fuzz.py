@@ -17,6 +17,8 @@ def main() -> None:
         data = corpus.generate(rng)
         if rng.randrange(2):
             data = bytes([128 | data[0]]) + data[1:]
+        if rng.randrange(2):
+            data = corpus.stateful(data, rng)
         if rng.randrange(32) == 0:
             return data[:rng.randrange(len(data))]
         return data

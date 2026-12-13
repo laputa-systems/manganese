@@ -19,6 +19,15 @@ def generate(rng: random.Random, sizes: Sequence[int] = range(1, 9), count: int 
     return data
 
 
+def stateful(data: bytes, rng: random.Random) -> bytes:
+    frame = bytearray(data)
+    start = 10 + 4*(data[0] & 63)*data[1]
+    frame[0] |= 64
+    for i in range(start, len(frame), 7):
+        frame[i] |= rng.randrange(32) << 2
+    return bytes(frame)
+
+
 def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
     rng = random.Random(31098 if holdout else 5181)
@@ -35,3 +44,5 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     for i in range(64):
         data = generate(rng, sizes, i%8+1)
         yield lane, f'transform-{i}', bytes([128 | data[0]]) + data[1:]
+    for i in range(32):
+        yield lane, f'state-{i}', stateful(generate(rng, sizes, 8), rng)
