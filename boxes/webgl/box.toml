@@ -1,5 +1,5 @@
-seam = "WebGL1 single-sample RGBA8 drawing buffer, one linked ESSL 1.00 program, clear, texImage2D, drawArrays TRIANGLES and readPixels"
-streaming = "MGB1 payload up to 512 bytes. Ten u8 fields give texture width and height, read x y width height, and clear RGBA. Then tightly packed texture RGBA8 and zero or more seven-byte draws (UV reflection mask, three xy pairs). Reply is zero on malformed payload or one followed by tightly packed RGBA8."
+seam = "WebGL1 single-sample RGBA8 drawing buffer, two interpreted ESSL 1.00 programs, matrix and vector uniforms, clear, texImage2D, drawArrays TRIANGLES and readPixels"
+streaming = "MGB1 payload up to 512 bytes. Ten u8 fields give texture width (bit 7 selects rotation and modulation with tint = clear bytes / 256) and height, read x y width height, and clear RGBA. Then tightly packed texture RGBA8 and zero or more seven-byte draws (UV reflection mask, three xy pairs). Reply is zero on malformed payload or one followed by tightly packed RGBA8."
 reentrancy = "one isolated context per adapter, every request clears and replaces the complete texture"
 callbacks = "none: readPixels synchronizes the result"
 threading = "ordered synchronous calls on one WebGL context"

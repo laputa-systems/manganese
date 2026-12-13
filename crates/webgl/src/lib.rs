@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Single-sample WebGL1 RGBA8 context specialized to triangle.vert and nearest.frag.
+//! Single-sample WebGL1 RGBA8 context with straight-line ESSL 1.00 shaders.
 //!
 //! ```
 //! use webgl::{Context, Texture};
@@ -14,14 +14,18 @@
 //! # assert!(example().is_some());
 //! ```
 
+mod shader;
+pub use shader::Program;
+
 const SIDE: usize = 16;
 type Pixel = [u8; 4];
 
-/// One 16 by 16 drawing buffer with a single bound texture and fixed program.
+/// One 16 by 16 drawing buffer with a single bound texture.
 #[derive(Debug)]
 pub struct Context {
     pixels: [[Pixel; SIDE]; SIDE],
     texture: Texture,
+    program: Program,
 }
 
 /// A tightly packed RGBA8 level with NEAREST minification and magnification.
@@ -42,44 +46,32 @@ impl Texture {
         Some(Self { width, height, rgba: bytes.to_vec() })
     }
 
-    fn nearest(&self, [u, v]: [i32; 2], denominator: i32) -> Pixel {
-        let x = (u as usize * self.width / denominator as usize).min(self.width - 1);
-        let y = (v as usize * self.height / denominator as usize).min(self.height - 1);
+    fn nearest(&self, [u, v]: [f32; 2]) -> Pixel {
+        let x = ((u * self.width as f32) as usize).min(self.width - 1);
+        let y = ((v * self.height as f32) as usize).min(self.height - 1);
         let offset = 4 * (y * self.width + x);
         *self.rgba[offset..].first_chunk().expect("validated complete RGBA8 level")
     }
 }
 
-#[derive(Clone, Copy)]
-struct Vertex {
-    position: [i32; 2],
-    uv: [i32; 2],
-}
-
-impl Vertex {
-    fn new(point: [u8; 2], flip: [bool; 2]) -> Self {
-        let position = point.map(|v| 2 * i32::from(v));
-        let uv = std::array::from_fn(|i| if flip[i] { SIDE as i32 * 2 - position[i] } else { position[i] });
-        Self { position, uv }
-    }
-}
-
-fn edge(a: Vertex, b: Vertex, [x, y]: [i32; 2]) -> i32 {
-    let [ax, ay] = a.position;
-    let [bx, by] = b.position;
+fn edge([ax, ay]: [i32; 2], [bx, by]: [i32; 2], [x, y]: [i32; 2]) -> i32 {
     (bx - ax) * (y - ay) - (by - ay) * (x - ax)
 }
 
-fn inclusive(a: Vertex, b: Vertex) -> bool {
-    let [ax, ay] = a.position;
-    let [bx, by] = b.position;
+fn inclusive([ax, ay]: [i32; 2], [bx, by]: [i32; 2]) -> bool {
     by < ay || (by == ay && bx > ax)
 }
 
 impl Context {
     /// Initialize to transparent black, with depth, blending and dithering disabled.
     pub fn new(texture: Texture) -> Self {
-        Self { texture, pixels: [[[0; 4]; SIDE]; SIDE] }
+        let program = Program::link(include_str!("triangle.vert"), include_str!("nearest.frag")).unwrap();
+        Self { texture, program, pixels: [[[0; 4]; SIDE]; SIDE] }
+    }
+
+    /// Bind a linked program with its uploaded uniforms.
+    pub fn use_program(&mut self, program: Program) {
+        self.program = program;
     }
 
     /// Replace the entire drawing buffer.
@@ -94,10 +86,37 @@ impl Context {
         if points.iter().flatten().any(|&v| usize::from(v) > SIDE) {
             return None;
         }
-        let [a, mut b, mut c] = points.map(|point| Vertex::new(point, flip));
-        let area = edge(a, b, c.position);
+        let positions = points.map(|p| p.map(|v| f32::from(v)/8. - 1.));
+        let uv = points.map(|p| std::array::from_fn::<_, 2, _>(|i| {
+            f32::from(if flip[i] { 16-p[i] } else { p[i] })/16.
+        }));
+        let attributes = [0,1,2].map(|i| [("position", &positions[i][..]), ("texcoord", &uv[i][..])]);
+        self.draw_arrays(attributes.each_ref().map(|a| &a[..]))
+    }
+
+    /// Draw three attribute sets. Clip w must be one, z in range, and projected
+    /// positions integral and inside the viewport. Invalid draws write no pixels.
+    pub fn draw_arrays(&mut self, attributes: [&[(&str, &[f32])]; 3]) -> Option<()> {
+        let mut positions = [[0; 2]; 3];
+        let mut varyings = [const { Vec::new() }; 3];
+        for (i, inputs) in attributes.iter().enumerate() {
+            let ([x,y,z,w], values) = self.program.vertex(&self.texture, inputs)?;
+            if w != 1. || !(-1.0..=1.0).contains(&z) { return None; }
+            for (dst, coord) in positions[i].iter_mut().zip([x,y]) {
+                let window = (coord+1.)*8.;
+                if !(0.0..=16.0).contains(&window) || window.fract() != 0. { return None; }
+                *dst = 2 * window as i32;
+            }
+            varyings[i] = values;
+        }
+        let [a, mut b, mut c] = positions;
+        let area = edge(a, b, c);
         if area == 0 { return Some(()); }
-        if area < 0 { std::mem::swap(&mut b, &mut c); }
+        if area < 0 {
+            std::mem::swap(&mut b, &mut c);
+            varyings.swap(1, 2);
+        }
+        let inputs = varyings.each_ref().map(Vec::as_slice);
         let edges = [(b,c), (c,a), (a,b)];
         let threshold = edges.map(|(p,q)| i32::from(!inclusive(p,q)));
         for (y, row) in self.pixels.iter_mut().enumerate() {
@@ -105,9 +124,8 @@ impl Context {
                 let center = [2*x as i32 + 1, 2*y as i32 + 1];
                 let weights = edges.map(|(p,q)| edge(p,q,center));
                 if weights.iter().zip(threshold).any(|(&w, min)| w < min) { continue; }
-                let [wa, wb, wc] = weights;
-                let uv = std::array::from_fn(|i| wa*a.uv[i] + wb*b.uv[i] + wc*c.uv[i]);
-                *pixel = self.texture.nearest(uv, area.abs() * 2 * SIDE as i32);
+                let color = self.program.fragment(&self.texture, inputs, weights, area.abs());
+                *pixel = color.map(|v| (v*255.).round_ties_even() as u8);
             }
         }
         Some(())

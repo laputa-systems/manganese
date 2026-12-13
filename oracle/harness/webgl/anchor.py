@@ -34,9 +34,20 @@ def main() -> None:
                 for peer in peers:
                     if peer.ask(header + draws) != expected:
                         raise ValueError(f'{peer.role} differs for {mask=} {full=}')
+        request = bytes([129,1,0,0,16,16, 128,192,64,128, 255,0,255,255]) + corpus.QUAD
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                red = (1 + (15.5-x)/16)/4
+                green = (y+0.5)/16 * 3/8
+                expected.extend([int(red*15+0.5)*17, int(green*15+0.5)*17, 68, 255])
         for peer in peers:
+            actual = peer.ask(request)
+            if actual != expected:
+                i = next(i for i, pair in enumerate(zip(actual, expected)) if pair[0] != pair[1])
+                raise ValueError(f'{peer.role} transformed byte {i}: {actual[i]} != {expected[i]}')
             peer.finish()
-    print('anchor 8 exact readbacks, 2048 RGBA pixels')
+    print('anchor 9 exact readbacks, 2304 RGBA pixels')
 
 
 if __name__ == '__main__':

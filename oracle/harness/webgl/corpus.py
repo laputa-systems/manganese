@@ -32,3 +32,6 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     yield lane, 'bad-vertex', base + bytes([0, 17,0, 0,1, 1,0])
     for i in range(64):
         yield lane, f'triangles-{i}', generate(rng, sizes, i%8+1)
+    for i in range(64):
+        data = generate(rng, sizes, i%8+1)
+        yield lane, f'transform-{i}', bytes([128 | data[0]]) + data[1:]

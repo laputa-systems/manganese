@@ -1,14 +1,23 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use webgl::{Context, Texture};
+use webgl::{Context, Program, Texture};
 
 const MAX_RECORD: usize = 512;
 
 fn render(request: &[u8]) -> Option<Vec<u8>> {
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
+    let transformed = w & 128 != 0;
+    let w = w & 127;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
+    if transformed {
+        let mut program = Program::link(include_str!("transform.vert"), include_str!("modulate.frag"))?;
+        program.uniform("transform", &[0.,1.,0.,0., -1.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])?;
+        program.uniform("tint", &[r,g,b,a].map(|v| f32::from(v)/256.))?;
+        program.uniform("probe", &[-1., 1.0001220703125, 1., 0.9998779296875])?;
+        context.use_program(program);
+    }
     context.clear([r,g,b,a]);
     let (triangles, tail) = draws.as_chunks::<7>();
     if !tail.is_empty() { return None; }

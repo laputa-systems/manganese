@@ -1,14 +1,31 @@
 # WebGL1 triangle readback
 
-This box exercises a fixed ESSL 1.00 program and WebGL1 call sequence on a
-16 by 16 RGBA8 drawing buffer. Hydrogen compiles and links the two shaders in
-`crates/webgl/src`. The Rust context specializes their operations to a pass-through
-position and texture coordinate and a single texture lookup.
-No shader compiler or graphics library links into the candidate. Arbitrary
-shader compilation and GPU command buffer decoding remain outside this slice.
+Hydrogen and the Rust interpreter compile the same two ESSL 1.00 programs in
+`crates/webgl/src`. The original pair passes through position and UV and
+samples a texture. The second rotates positions by a mat4, interpolates two
+varyings and combines a swizzled texture sample with a tint and a gradient.
+Its alpha tests whether dot products contract. In Chromium 156 SwiftShader,
+`Pipeline/SpirvShaderArithmetic.cpp` accumulates dot and matrix products in
+component order using Reactor MulAdd. LLVM lowers this through fmuladd.
+With d = 2^-13 the browser returns zero for -1 + (1+d)(1-d), so products
+round before addition here. The mix expression follows
+`Pipeline/SpirvShaderGLSLstd450.cpp` and evaluates a*(y-x)+x.
+
+`Program::link` accepts source strings with straight-line main functions,
+float vectors, square matrices, sampler2D, declarations, assignments,
+constructors, swizzles, arithmetic and selected built-ins. Upload float
+uniforms with `Program::uniform`, bind with `Context::use_program` and
+pass three sets of named attributes to `Context::draw_arrays`. The parser
+limits ASCII source to 16 KiB per stage and expression depth to 48.
+Control flow, user functions, arrays, general preprocessing, precision
+emulation, full language validation and diagnostics remain open. The box
+checks pixel parity for its two programs. Other programs, arbitrary float
+interpolation, clipping and perspective division remain unqualified.
 
 The MGB1 payload starts with ten bytes giving texture width and height, read
-rectangle x, y, width and height, and the four clear components. The texture
+rectangle x, y, width and height, and the four clear components. Bit 7 of
+width selects the rotated program with tint equal to clear bytes / 256.
+The texture
 follows in RGBA order, first row at v=0, with one through eight texels per axis.
 Each remaining seven-byte group is one drawArrays call. Its first byte reflects
 u (bit 0) and v (bit 1) independently. The six remaining bytes are three
@@ -16,7 +33,7 @@ integer window positions (x,y) in [0,16]. Each position p produces clip xy
 `p/8 - 1`, z=0, w=1 and texture coordinates `p/16` before reflection.
 The Rust rasterizer uses doubled window coordinates for half-pixel centers,
 normalizes winding, assigns shared edges once and interpolates UVs with
-integer edge weights. Constant w makes affine interpolation exact. The selected
+integer edge weights and f32 accumulation at w=1. The selected
 texture level uses NEAREST and CLAMP_TO_EDGE. Each draw overwrites previous
 fragments. The response starts with 1 followed by the nonempty in-bounds
 rectangle in increasing y order. Malformed payloads return a single zero.
@@ -56,4 +73,5 @@ Fuzzing reuses the context across requests, replacing the entire texture and
 clearing the drawing buffer each time. Seen uses power-of-two textures and
 holdout uses disjoint non-power-of-two sizes. The anchor compares both peers
 with an independent calculation for a 3 by 5 texture, four orientations and
-half and full viewport coverage.
+half and full viewport coverage, plus a rotated full viewport with a
+magenta texture and analytically computed tint, gradient and alpha.

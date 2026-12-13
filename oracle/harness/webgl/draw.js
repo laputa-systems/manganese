@@ -1,25 +1,36 @@
-(vertex, fragment) => {
+(basicVertex, basicFragment, transform, modulate) => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl', {antialias: false, depth: false, preserveDrawingBuffer: true});
     if (!gl) throw Error('WebGL1 unavailable');
     const renderer = gl.getParameter(gl.getExtension('WEBGL_debug_renderer_info').UNMASKED_RENDERER_WEBGL);
     if (!renderer.includes('ANGLE') || !renderer.includes('SwiftShader')) throw Error(renderer);
-    const program = gl.createProgram();
-    for (const [stage, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-        const shader = gl.createShader(stage);
-        gl.shaderSource(shader, source);
-        gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
-        gl.attachShader(program, shader);
+    function link(vertex, fragment) {
+        const program = gl.createProgram();
+        for (const [stage, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+            const shader = gl.createShader(stage);
+            gl.shaderSource(shader, source);
+            gl.compileShader(shader);
+            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+            gl.attachShader(program, shader);
+        }
+        gl.bindAttribLocation(program, 0, 'position');
+        gl.bindAttribLocation(program, 1, 'texcoord');
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+        gl.useProgram(program);
+        gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
+        return program;
     }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
-    gl.useProgram(program);
+    const basic = link(basicVertex, basicFragment);
+    const rotated = link(transform, modulate);
+    gl.uniformMatrix4fv(gl.getUniformLocation(rotated, 'transform'), false,
+        [0,1,0,0, -1,0,0,0, 0,0,1,0, 0,0,0,1]);
+    gl.uniform4f(gl.getUniformLocation(rotated, 'probe'), -1, 1+1/8192, 1, 1-1/8192);
+    const tint = gl.getUniformLocation(rotated, 'tint');
     gl.disable(gl.DITHER);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    for (const [name, offset] of [['position', 0], ['texcoord', 8]]) {
-        const index = gl.getAttribLocation(program, name);
+    for (const [index, offset] of [[0, 0], [1, 8]]) {
         gl.enableVertexAttribArray(index);
         gl.vertexAttribPointer(index, 2, gl.FLOAT, false, 16, offset);
     }
@@ -29,13 +40,15 @@
         gl.texParameteri(target, filter, gl.NEAREST);
     for (const wrap of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
         gl.texParameteri(target, wrap, gl.CLAMP_TO_EDGE);
-    gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
     window.draw = data => {
-        const [w,h,x,y,rw,rh] = data;
+        const [flags,h,x,y,rw,rh] = data;
+        const w = flags & 127;
         const start = 10 + 4*w*h;
         if (data.length < 10 || !w || !h || w > 8 || h > 8 || !rw || !rh ||
             x+rw > 16 || y+rh > 16 || data.length < start || (data.length-start)%7 ||
             data.slice(start).some((v,i) => v > (i%7 === 0 ? 3 : 16))) return [0];
+        gl.useProgram(flags & 128 ? rotated : basic);
+        if (flags & 128) gl.uniform4fv(tint, data.slice(6,10).map(v => v/256));
         gl.clearColor(...data.slice(6,10).map(v => v/255));
         gl.clear(gl.COLOR_BUFFER_BIT);
         gl.texImage2D(target, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(data.slice(10,start)));
