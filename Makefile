@@ -76,6 +76,10 @@ box-fuzz:
 assembly:
 	sh scripts/assembly "$(A)"
 
+.PHONY: abi-check
+abi-check:
+	sh scripts/assembly "$(A)" abi-check
+
 .PHONY: capability-probes
 capability-probes:
 	python3 -B oracle/probes/capability/run.py $(PROBE_ARGS)
