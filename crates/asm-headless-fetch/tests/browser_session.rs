@@ -4,7 +4,7 @@ use download::{DownloadProbeProfile, run_document_download_probe};
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -285,7 +285,7 @@ fn disk_cache_recovers_after_browser_death_in_both_transports() {
 #[derive(Clone, Copy)]
 enum DiskCacheProbe { Plain, Gzip, Stacked, CookieVary, LegacyVary, Sparse, Truncated { changed_etag: bool, candidate_first: bool } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CacheProbeTransport { Local, Process }
 
 fn network_witness_role(relay: SocketAddr) -> NetworkRole {
@@ -920,52 +920,53 @@ fn hsts_static_preloads_match_frozen_navigation_and_relay_targets() {
 #[test]
 #[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
 fn automatic_https_upgrade_and_fallback_match_frozen_navigation() {
-    let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_https_upgrades.py");
-    let child = Command::new("python3").arg("-B").arg(script).arg(root).arg("--compare")
-        .arg("--frozen-browser").arg(native).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut fixture = FixtureProbe(child);
-    let mut input = fixture.0.stdin.take().unwrap();
-    let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
-    let relay = output.next().expect("probe publishes the refusing SOCKS relay").unwrap().parse().unwrap();
-    assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
-    let counter = Arc::new(ConnectionCounter::default());
-    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
-        Arc::clone(&counter), fixture_tls).unwrap();
-    writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
-    assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
-    service.wait_for_shutdown().unwrap();
-    assert!(fixture.0.wait().unwrap().success());
-    assert_eq!(counter.active(), 0);
+    run_document_policy_probe("document_https_upgrades.py", &["--compare"], &["candidate"]);
 }
 
 #[test]
 #[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
 fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
+    run_document_policy_probe("document_https_upgrades.py", &["--profile-handoff"], &["native", "candidate"]);
+}
+
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn document_interception_matches_frozen_navigation() {
+    run_document_policy_probe("document_interception.py", &[], &["candidate"]);
+}
+
+fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {
     let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("https-allowance-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_https_upgrades.py");
-    let child = Command::new("python3").arg("-B").arg(script).arg(&root).arg("--profile-handoff")
-        .arg("--frozen-browser").arg(native).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-    let mut fixture = FixtureProbe(child);
-    let mut input = fixture.0.stdin.take().unwrap();
-    let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
-    let relay = output.next().expect("probe publishes the refusing SOCKS relay").unwrap().parse().unwrap();
-    for name in ["native", "candidate"] {
-        assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
-        let counter = Arc::new(ConnectionCounter::default());
-        let service = NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)), relay,
-            Arc::clone(&counter), fixture_tls, root.join(name)).unwrap();
-        writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
-        assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
-        service.wait_for_shutdown().unwrap();
-        assert_eq!(counter.active(), 0);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint").join(script);
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        let root = std::env::var_os("TMPDIR").map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp"));
+        let child = Command::new("python3").arg("-B").arg(&script).arg(root).args(args)
+            .arg("--frozen-browser").arg(&native).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut fixture = FixtureProbe(child);
+        let mut input = fixture.0.stdin.take().unwrap();
+        let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
+        let scratch = PathBuf::from(output.next().expect("probe publishes its profile root").unwrap());
+        let relay = output.next().expect("probe publishes the SOCKS relay").unwrap().parse().unwrap();
+        for name in profiles {
+            assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
+            let counter = Arc::new(ConnectionCounter::default());
+            let address = SocketAddr::from(([127, 0, 0, 1], 0));
+            let directory = scratch.join(name);
+            let service = match transport {
+                CacheProbeTransport::Local => NavigationService::start_with_profile(address, relay, Arc::clone(&counter), fixture_tls, directory),
+                CacheProbeTransport::Process => {
+                    let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+                    NavigationService::start_with_profile_and_network_role(address, profile, profile_witness_role(relay))
+                }
+            }.unwrap();
+            writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+            assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
+            service.wait_for_shutdown().unwrap();
+            assert_eq!(counter.active(), 0);
+        }
+        assert!(fixture.0.wait().unwrap().success(), "the browsers differ over the {transport:?} transport");
     }
-    assert!(fixture.0.wait().unwrap().success());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

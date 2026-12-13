@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-const SNIFF_LIMIT: usize = 1024;
+pub(crate) const SNIFF_LIMIT: usize = 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum SniffHint { Unknown, PlainText }
@@ -21,7 +21,7 @@ impl SniffHint {
         }
     }
 
-    fn detect(self, bytes: &[u8]) -> (&'static str, bool) {
+    pub(crate) fn detect(self, bytes: &[u8]) -> (&'static str, bool) {
         let unknown = matches!(self, Self::Unknown);
         if unknown {
             let markup = bytes[..bytes.len().min(512)].trim_ascii_start();

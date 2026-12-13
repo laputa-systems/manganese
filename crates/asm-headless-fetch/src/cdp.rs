@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
-use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentCapture, DocumentInterception, DocumentRequest, EventPublisher};
+use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentCapture, DocumentDecision, DocumentInterception, DocumentRequest, EventPublisher, FulfilledDocument};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
@@ -25,9 +25,21 @@ pub const ERR_FAILED: i32 = -2;
 pub const ERR_ABORTED: i32 = -3;
 pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
 pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
+const ERR_BLOCKED_BY_RESPONSE: i32 = -27;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
 pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
+
+pub(crate) enum DocumentAction {
+    Send { authorized: bool },
+    Fulfill(FulfilledDocument),
+}
+
+struct LoadingFailure {
+    error_text: String,
+    canceled: bool,
+    blocked_reason: Option<&'static str>,
+}
 
 #[derive(Debug)]
 struct Request {
@@ -61,7 +73,7 @@ struct NavigationEvents {
     validation: RefCell<Validation>,
     cache_completion: Cell<CacheCompletion>,
     failure_deferred: Cell<bool>,
-    deferred_failure: RefCell<Option<(String, bool)>>,
+    deferred_failure: RefCell<Option<LoadingFailure>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -384,8 +396,8 @@ impl Cdp {
     pub(crate) fn publish_deferred_failure(&self) {
         let Some(navigation) = &self.navigation else { return; };
         navigation.failure_deferred.set(false);
-        if let Some((text, canceled)) = navigation.deferred_failure.take() {
-            self.publish_loading_failed(&text, canceled);
+        if let Some(failure) = navigation.deferred_failure.take() {
+            self.publish_loading_failed(&failure);
         }
     }
 
@@ -404,12 +416,12 @@ impl Cdp {
     pub(crate) fn connect_fetch(&mut self, publisher: EventPublisher) { self.fetch_publisher = Some(publisher); }
 
     pub(crate) async fn document_request(&self, url: &str, info: &mut http1::request::RequestInfo, request: &mut http1::client::PreparedRequest)
-        -> Result<bool, crate::FetchError> {
-        if matches!(*self.authentication.borrow(), Authentication::Retried) { return Ok(false); }
+        -> Result<DocumentAction, crate::FetchError> {
+        if matches!(*self.authentication.borrow(), Authentication::Retried) { return Ok(DocumentAction::Send { authorized: false }); }
         let method = std::str::from_utf8(&info.method).expect("a navigation method is ASCII");
         let Some(navigation) = &self.navigation else {
             self.request_will_be_sent(method, url);
-            return self.authorize_document_request(info, request);
+            return Ok(DocumentAction::Send { authorized: self.authorize_document_request(info, request)? });
         };
         let mut names: Vec<&[u8]> = info.caller_headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"authorization"))
             .map(|(name, _)| name.as_slice()).collect();
@@ -421,12 +433,39 @@ impl Cdp {
         let headers: Vec<_> = names.into_iter().filter_map(|name| request.header(name).map(|value| (name, value))).collect();
         let body = match &info.upload { http1::request::UploadBody::Bytes(bytes) => Some(bytes.as_slice()), _ => None };
         self.navigation_request_will_be_sent(method, url, &headers, body);
-        if let Some(publisher) = &self.fetch_publisher
-            && let Some(interception) = publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
+        if let Some(publisher) = &self.fetch_publisher {
+            match publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
                 loader: &navigation.loader_id, url, headers: &headers }).await {
-            self.authentication.replace(Authentication::Intercepted(interception));
+                DocumentDecision::Continue(Some(interception)) => { self.authentication.replace(Authentication::Intercepted(interception)); }
+                DocumentDecision::Continue(None) => (),
+                DocumentDecision::Fulfill(response) => return Ok(DocumentAction::Fulfill(response)),
+                DocumentDecision::Fail(code) => {
+                    let blocked_reason = match code {
+                        ERR_BLOCKED_BY_CLIENT => Some("inspector"),
+                        ERR_BLOCKED_BY_RESPONSE => Some("other"),
+                        _ => None,
+                    };
+                    self.publish_failure(LoadingFailure { error_text: error_text(code), canceled: code == ERR_ABORTED, blocked_reason });
+                    return Err(crate::FetchError::Interception(code));
+                }
+            }
         }
-        self.authorize_document_request(info, request)
+        Ok(DocumentAction::Send { authorized: self.authorize_document_request(info, request)? })
+    }
+
+    pub(crate) async fn fulfill_document(&self, response: FulfilledDocument) -> Result<crate::NetworkResponse, crate::FetchError> {
+        let status = i32::from(response.status);
+        let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+        let mime = fulfilled_media_type(&fields, &response.body);
+        let redirect = self.publish_response_head(status, &mime, "http/1.1", false, &response.phrase, &fields);
+        let mut body = Vec::new();
+        if !redirect {
+            self.receive_chunk(&response.body, &mut body).await
+                .map_err(|error| crate::FetchError::Http1(error.map_connect(crate::https::HttpsDialError::Connect)))?;
+            self.finish_download().await;
+            self.body_finished(response.body.len(), &fields, &body);
+        }
+        Ok(crate::NetworkResponse { status, headers: response.headers, body })
     }
 
     pub(crate) fn intercepts_authentication(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Intercepted(_)) }
@@ -707,7 +746,7 @@ impl Cdp {
             } else { None };
             let response = ResponseHead { status, is_download, set_cookies, redirect, referrer_policy, verified_chain: self.verified_chain.borrow().clone() };
             if !following && self.navigation.is_some() && response.aborts_document() {
-                self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
+                self.publish_loading_failed(&LoadingFailure { error_text: error_text(ERR_ABORTED), canceled: true, blocked_reason: None });
             }
             head.try_send(response).expect("the response head has a waiting receiver");
         }
@@ -807,17 +846,23 @@ impl Cdp {
     }
 
     pub fn loading_failed(&self, error_text: &str, canceled: bool) {
-        if self.navigation.as_ref().is_some_and(|nav| nav.detached.get()) { return; }
-        self.terminal("Network.loadingFailed", &format!(",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
-        if let Some(navigation) = &self.navigation && navigation.failure_deferred.get() {
-            navigation.deferred_failure.replace(Some((error_text.into(), canceled)));
-            return;
-        }
-        self.publish_loading_failed(error_text, canceled);
+        self.publish_failure(LoadingFailure { error_text: error_text.into(), canceled, blocked_reason: None });
     }
 
-    fn publish_loading_failed(&self, error_text: &str, canceled: bool) {
-        self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":{canceled}", string(error_text)));
+    fn publish_failure(&self, failure: LoadingFailure) {
+        if self.navigation.as_ref().is_some_and(|nav| nav.detached.get()) { return; }
+        self.terminal("Network.loadingFailed", &format!(",\"errorText\":{},\"canceled\":{}", string(&failure.error_text), failure.canceled));
+        if let Some(navigation) = &self.navigation && navigation.failure_deferred.get() {
+            navigation.deferred_failure.replace(Some(failure));
+            return;
+        }
+        self.publish_loading_failed(&failure);
+    }
+
+    fn publish_loading_failed(&self, failure: &LoadingFailure) {
+        let LoadingFailure { error_text, canceled, blocked_reason } = failure;
+        let blocked_reason = blocked_reason.map_or_else(String::new, |reason| format!(",\"blockedReason\":{}", string(reason)));
+        self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":{canceled}{blocked_reason}", string(error_text)));
     }
 
     pub(crate) fn cancel_if_pending(&self) {
@@ -831,7 +876,7 @@ impl Cdp {
             state.terminal = true;
             state.events.push(line);
             drop(state);
-            self.publish_terminal("Network.loadingFailed", &format!(",\"type\":\"Document\",\"errorText\":{},\"canceled\":true", string(&error_text(ERR_ABORTED))));
+            self.publish_loading_failed(&LoadingFailure { error_text: error_text(ERR_ABORTED), canceled: true, blocked_reason: None });
         }
     }
 
@@ -906,6 +951,17 @@ pub(crate) fn navigation_started(publisher: &devtools_endpoint::endpoint::EventP
 }
 
 /// Chromium's `response.mimeType`: the lowercased `Content-Type` media type without parameters, empty when absent.
+/// A debugger-supplied body is complete, so an untyped one is sniffed before the response head.
+fn fulfilled_media_type(fields: &[(&[u8], &[u8])], body: &[u8]) -> String {
+    let declared = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+        .map_or_else(String::new, |(_, value)| media_type(value));
+    match crate::download_type::SniffHint::from_headers(&declared, fields) {
+        Some(hint) if !body.is_empty() => hint.detect(&body[..body.len().min(crate::download_type::SNIFF_LIMIT)]).0.into(),
+        _ if declared.is_empty() => "text/plain".into(),
+        _ => declared,
+    }
+}
+
 pub fn media_type(value: &[u8]) -> String {
     String::from_utf8_lossy(value).split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
 }
@@ -931,8 +987,11 @@ fn error_name(code: i32) -> &'static str {
         ERR_ABORTED => "ERR_ABORTED",
         ERR_BLOCKED_BY_CLIENT => "ERR_BLOCKED_BY_CLIENT",
         -7 => "ERR_TIMED_OUT",
+        -10 => "ERR_ACCESS_DENIED",
         -15 => "ERR_SOCKET_NOT_CONNECTED",
         -102 => "ERR_CONNECTION_REFUSED",
+        -104 => "ERR_CONNECTION_FAILED",
+        -105 => "ERR_NAME_NOT_RESOLVED",
         -106 => "ERR_INTERNET_DISCONNECTED",
         -107 => "ERR_SSL_PROTOCOL_ERROR",
         -109 => "ERR_ADDRESS_UNREACHABLE",
@@ -943,6 +1002,7 @@ fn error_name(code: i32) -> &'static str {
         -125 => "ERR_SSL_DECOMPRESSION_FAILURE_ALERT",
         -126 => "ERR_SSL_BAD_RECORD_MAC_ALERT",
         -130 => "ERR_PROXY_CONNECTION_FAILED",
+        -27 => "ERR_BLOCKED_BY_RESPONSE",
         -153 => "ERR_SSL_DECRYPT_ERROR_ALERT",
         -159 => "ERR_SSL_UNRECOGNIZED_NAME_ALERT",
         -167 => "ERR_SSL_SERVER_CERT_BAD_FORMAT",

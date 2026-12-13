@@ -12,6 +12,7 @@ use crate::registry::DiscoveryFilter;
 use crate::cbor::{Token, Tokenizer};
 use url_parser::Url;
 use base64::Engine as _;
+use crate::fetch_interception::{FetchSettings, FulfilledDocument, RequestDecision};
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -268,11 +269,22 @@ pub(crate) fn extra_headers_command(message: &[u8], attached: bool) -> Option<Re
 }
 
 pub(crate) enum FetchCommand {
-    Enable { handle_auth: bool },
+    Enable(FetchSettings),
     Disable,
-    Continue(String),
+    Resolve { request: String, decision: RequestDecision },
     ContinueWithAuth { request: String, response: crate::endpoint::AuthenticationResponse },
 }
+
+const FETCH_PATTERN: FieldKind = FieldKind::ObjectWith(&[
+    Field { name: "urlPattern", kind: FieldKind::String, optional: true },
+    Field { name: "resourceType", kind: FieldKind::String, optional: true },
+    Field { name: "requestStage", kind: FieldKind::String, optional: true },
+]);
+
+const FETCH_HEADER: FieldKind = FieldKind::ObjectWith(&[
+    Field { name: "name", kind: FieldKind::String, optional: false },
+    Field { name: "value", kind: FieldKind::String, optional: false },
+]);
 
 pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i32, FetchCommand), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
@@ -281,7 +293,7 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
     let id = command.call_id()?;
     let fields = match command.method() {
         b"Fetch.enable" => &[
-            Field { name: "patterns", kind: FieldKind::Array, optional: true },
+            Field { name: "patterns", kind: FieldKind::ArrayOf(&FETCH_PATTERN), optional: true },
             Field { name: "handleAuthRequests", kind: FieldKind::Bool, optional: true },
         ][..],
         b"Fetch.disable" => &[],
@@ -297,6 +309,18 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
             Field { name: "requestId", kind: FieldKind::String, optional: false },
             Field { name: "authChallengeResponse", kind: FieldKind::Object, optional: false },
         ][..],
+        b"Fetch.fulfillRequest" => &[
+            Field { name: "requestId", kind: FieldKind::String, optional: false },
+            Field { name: "responseCode", kind: FieldKind::Int, optional: false },
+            Field { name: "responseHeaders", kind: FieldKind::ArrayOf(&FETCH_HEADER), optional: true },
+            Field { name: "binaryResponseHeaders", kind: FieldKind::String, optional: true },
+            Field { name: "body", kind: FieldKind::String, optional: true },
+            Field { name: "responsePhrase", kind: FieldKind::String, optional: true },
+        ][..],
+        b"Fetch.failRequest" => &[
+            Field { name: "requestId", kind: FieldKind::String, optional: false },
+            Field { name: "errorReason", kind: FieldKind::String, optional: false },
+        ][..],
         _ => return None,
     };
     let values = match deserialize_params(command.params(), fields) {
@@ -304,11 +328,17 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
         Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
     };
     let result = match command.method() {
-        b"Fetch.enable" if values[0].is_none() => Ok(FetchCommand::Enable { handle_auth: values[1] == Some(FieldValue::Bool(true)) }),
+        b"Fetch.enable" => fetch_settings(values.first().and_then(Option::as_ref), values[1] == Some(FieldValue::Bool(true)))
+            .map(FetchCommand::Enable).map_err(|message| Reply::error(Some(id), INVALID_PARAMS, message).serialize()),
         b"Fetch.disable" => Ok(FetchCommand::Disable),
         b"Fetch.continueRequest" if values[1..5].iter().all(Option::is_none) && values[5] != Some(FieldValue::Bool(true)) => {
-            Ok(FetchCommand::Continue(string_field(&values, 0).expect("the request ID is required").to_owned()))
+            Ok(fetch_resolution(&values, RequestDecision::Continue))
         }
+        b"Fetch.fulfillRequest" => fulfilled_document(&values).map(|response| fetch_resolution(&values, RequestDecision::Fulfill(response)))
+            .map_err(|message| Reply::error(Some(id), INVALID_PARAMS, message).serialize()),
+        b"Fetch.failRequest" => string_field(&values, 1).and_then(fetch_failure)
+            .map(|code| fetch_resolution(&values, RequestDecision::Fail(code)))
+            .ok_or_else(|| Reply::error(Some(id), INVALID_PARAMS, "Unknown errorReason").serialize()),
         b"Fetch.continueWithAuth" => {
             let request = string_field(&values, 0).expect("the request ID is required").to_owned();
             let Some(FieldValue::Object(ref auth)) = values[1] else { unreachable!("the response object is required"); };
@@ -318,6 +348,109 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
         _ => Err(Reply::error(Some(id), INVALID_PARAMS, "Unsupported request interception options").serialize()),
     };
     Some(result.map(|action| (id, action)))
+}
+
+const FETCH_RESOURCE_TYPES: [&str; 12] = ["Document", "Stylesheet", "Image", "Media", "Font", "Script",
+    "XHR", "Fetch", "EventSource", "CSPViolationReport", "Ping", "Other"];
+
+fn fetch_settings(value: Option<&FieldValue>, handle_auth: bool) -> Result<FetchSettings, String> {
+    let Some(FieldValue::List(patterns)) = value else { return Ok(FetchSettings { handle_auth, documents: vec!["*".into()] }); };
+    let mut documents = Vec::new();
+    for entry in patterns {
+        let FieldValue::Record(fields) = entry else { unreachable!("the pattern is a record"); };
+        let resource_type = string_field(fields, 1).unwrap_or_default();
+        if !resource_type.is_empty() && !FETCH_RESOURCE_TYPES.contains(&resource_type) {
+            return Err(format!("Unknown resource type in fetch filter: '{resource_type}'"));
+        }
+        if !matches!(string_field(fields, 2), None | Some("Request")) {
+            return Err("Unsupported request interception options".into());
+        }
+        if matches!(resource_type, "" | "Document") { documents.push(string_field(fields, 0).unwrap_or("*").into()); }
+    }
+    if patterns.is_empty() && handle_auth { return Err("Can't specify empty patterns with handleAuth set".into()); }
+    Ok(FetchSettings { handle_auth, documents })
+}
+
+fn fetch_resolution(values: &[Option<FieldValue>], decision: RequestDecision) -> FetchCommand {
+    FetchCommand::Resolve { request: string_field(values, 0).expect("the request ID is required").into(), decision }
+}
+
+fn fulfilled_document(values: &[Option<FieldValue>]) -> Result<FulfilledDocument, String> {
+    const INVALID_STATUS: &str = "Invalid http status code or phrase";
+    let Some(FieldValue::Int(code)) = values[1] else { unreachable!("a response code is required"); };
+    let status = u16::try_from(code).ok().filter(|status| (100..=599).contains(status)).ok_or(INVALID_STATUS)?;
+    let phrase = string_field(values, 5).map(str::to_owned).unwrap_or_else(|| reason_phrase(status).into());
+    if phrase.is_empty() || !valid_response_value(phrase.as_bytes()) { return Err(INVALID_STATUS.into()); }
+    let decode = |text| base64::engine::general_purpose::STANDARD.decode(text).map_err(|_| "Invalid base64");
+    let body = string_field(values, 4).map(decode).transpose()?.unwrap_or_default();
+    let headers = match (&values[2], string_field(values, 3)) {
+        (Some(_), Some(_)) => return Err("Only one of responseHeaders or binaryHeaders may be present".into()),
+        (Some(FieldValue::List(headers)), None) => headers.iter().map(|entry| {
+            let FieldValue::Record(fields) = entry else { unreachable!("a header is a record"); };
+            (string_field(fields, 0).expect("a header has a name").as_bytes().to_vec(),
+                string_field(fields, 1).expect("a header has a value").as_bytes().to_vec())
+        }).collect(),
+        (None, Some(encoded)) => {
+            let raw = decode(encoded)?;
+            raw.split(|&byte| byte == 0).filter(|line| !line.is_empty()).map(|line| {
+                let colon = line.iter().position(|&byte| byte == b':').ok_or("Invalid binary response header")?;
+                Ok((line[..colon].to_vec(), line[colon + 1..].trim_ascii().to_vec()))
+            }).collect::<Result<Vec<_>, &str>>()?
+        }
+        _ => Vec::new(),
+    };
+    if let Some((name, _)) = headers.iter().find(|(name, value)| {
+        name.is_empty() || !name.iter().all(|&byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || !valid_response_value(value)
+    }) { return Err(format!("Invalid header: {}", String::from_utf8_lossy(name))); }
+    Ok(FulfilledDocument { status, phrase, headers, body })
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        100 => "Continue", 101 => "Switching Protocols", 102 => "Processing", 103 => "Early Hints",
+        200 => "OK", 201 => "Created", 202 => "Accepted", 203 => "Non-Authoritative Information", 204 => "No Content",
+        205 => "Reset Content", 206 => "Partial Content", 207 => "Multi-Status", 208 => "Already Reported", 226 => "IM Used",
+        300 => "Multiple Choices", 301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified",
+        305 => "Use Proxy", 307 => "Temporary Redirect", 308 => "Permanent Redirect",
+        400 => "Bad Request", 401 => "Unauthorized", 402 => "Payment Required", 403 => "Forbidden", 404 => "Not Found",
+        405 => "Method Not Allowed", 406 => "Not Acceptable", 407 => "Proxy Authentication Required", 408 => "Request Timeout",
+        409 => "Conflict", 410 => "Gone", 411 => "Length Required", 412 => "Precondition Failed",
+        413 => "Request Entity Too Large", 414 => "Request-URI Too Long", 415 => "Unsupported Media Type",
+        416 => "Requested Range Not Satisfiable", 417 => "Expectation Failed", 418 => "Invalid XPrivet Token",
+        421 => "Misdirected Request", 422 => "Unprocessable Content", 423 => "Locked", 424 => "Failed Dependency",
+        425 => "Too Early", 426 => "Upgrade Required", 428 => "Precondition Required", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", 451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable",
+        504 => "Gateway Timeout", 505 => "HTTP Version Not Supported", 506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage", 508 => "Loop Detected", 510 => "Not Extended (Obsoleted)",
+        511 => "Network Authentication Required",
+        _ => "",
+    }
+}
+
+fn valid_response_value(value: &[u8]) -> bool {
+    !value.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n'))
+}
+
+fn fetch_failure(reason: &str) -> Option<i32> {
+    Some(match reason {
+        "Failed" => -2,
+        "Aborted" => -3,
+        "TimedOut" => -7,
+        "AccessDenied" => -10,
+        "ConnectionClosed" => -100,
+        "ConnectionReset" => -101,
+        "ConnectionRefused" => -102,
+        "ConnectionAborted" => -103,
+        "ConnectionFailed" => -104,
+        "NameNotResolved" => -105,
+        "InternetDisconnected" => -106,
+        "AddressUnreachable" => -109,
+        "BlockedByClient" => -20,
+        "BlockedByResponse" => -27,
+        _ => return None,
+    })
 }
 
 fn auth_response(auth: &[u8]) -> Result<crate::endpoint::AuthenticationResponse, String> {

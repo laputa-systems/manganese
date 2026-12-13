@@ -146,6 +146,10 @@ class Cdp:
                 raise TimeoutError(f"no {method} in {timeout} s")
             self.events.append(self._receive(deadline))
 
+    def next_message(self, deadline: float) -> dict[str, object]:
+        """The oldest buffered event, or the next message the browser sends before the deadline."""
+        return self.events.popleft() if self.events else self._receive(deadline)
+
     def _receive(self, deadline: float) -> dict[str, object]:
         self.socket.connection.settimeout(max(0.01, deadline - time.monotonic()))
         text = self.socket.receive_text()

@@ -15,7 +15,7 @@ use rustix::net::{self, AddressFamily, SocketType, ipproto};
 use smol::Async;
 
 pub use crate::downloads::DownloadCancellation;
-pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentInterception, DocumentRequest};
+pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentDecision, DocumentInterception, DocumentRequest, FulfilledDocument};
 use crate::connection::Connection;
 use crate::connection::BrowserClose;
 use crate::handler::Config;
@@ -491,13 +491,16 @@ impl EventPublisher {
 
     /// Waits for the first Fetch-enabled session on the target to continue this request.
     /// Disabling Fetch, detaching the session or closing the endpoint releases the pause.
-    pub async fn pause_document_request(&self, request: DocumentRequest<'_>) -> Option<DocumentInterception> {
+    pub async fn pause_document_request(&self, request: DocumentRequest<'_>) -> DocumentDecision {
         let paused = self.0.upgrade().and_then(|handler| {
             handler.subscribers(&Session::Page(request.frame.to_owned())).iter().find_map(|sink| {
                 crate::fetch_interception::PausedRequest::begin(sink, &handler.fetch_id, &request)
             })
         });
-        paused?.wait().await
+        match paused {
+            Some(paused) => paused.wait().await,
+            None => DocumentDecision::Continue(None),
+        }
     }
 
     /// The download override in effect for new attachments.

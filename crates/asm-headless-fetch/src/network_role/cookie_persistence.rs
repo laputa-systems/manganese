@@ -481,6 +481,13 @@ impl Actor {
                 }
                 if single { Reply::Success(included) } else { Reply::Done }
             }
+            Operation::Receive { url, values } => {
+                for value in values {
+                    let pending = self.jar.set_from_navigation(&url, &value).map_err(io::Error::other)?;
+                    persist(socket, pending).await?;
+                }
+                Reply::Done
+            }
             Operation::Delete(filter) => {
                 loop {
                     let pending = self.jar.delete_matching(debugger_cookies::DELETE_BATCH,
