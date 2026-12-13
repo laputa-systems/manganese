@@ -41,15 +41,29 @@ fn gcm_aad_and_long_key_known_answer() {
 #[test]
 fn usage_and_capability_errors_are_distinct() {
     assert!(matches!(AesGcmKey::import_raw(&[0; 15], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Data)));
-    assert!(matches!(AesGcmKey::import_raw(&[0; 24], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Unsupported)));
+    assert!(matches!(AesGcmKey::import_raw(&[0; 24], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Operation)));
     assert!(matches!(AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[KeyUsage::Sign]), Err(Error::Syntax)));
     assert!(matches!(AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[]), Err(Error::Syntax)));
     let key = AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[KeyUsage::Encrypt]).unwrap();
     assert_eq!(key.export_raw().unwrap(), [0; 16]);
     assert_eq!(key.decrypt(&[0; 12], &[], 128, &[]), Err(Error::InvalidAccess));
     assert_eq!(key.encrypt(&[0; 12], &[], 127, &[]), Err(Error::Operation));
-    assert_eq!(key.encrypt(&[0; 12], &[], 96, &[]), Err(Error::Unsupported));
-    assert_eq!(key.encrypt(&[0; 8], &[], 128, &[]), Err(Error::Unsupported));
+    assert_eq!(key.encrypt(&[0; 12], &[], 96, &[]).unwrap(), hex("58e2fccefa7e3061367f1d57"));
+    assert_eq!(key.encrypt(&[], &[], 128, &[]), Err(Error::Operation));
+}
+
+#[test]
+fn gcm_nist_nonstandard_iv_and_truncated_tag() {
+    let key = AesGcmKey::import_raw(&hex("feffe9928665731c6d6a8f9467308308"), Extractability::Extractable,
+        &[KeyUsage::Encrypt, KeyUsage::Decrypt]).unwrap();
+    let iv = hex("cafebabefacedbad");
+    let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+    let message = hex(concat!("d9313225f88406e5a55909c5aff5269a", "86a7a9531534f7da2e4c303d8a318a72",
+        "1c3c0c95956809532fcf0e2449a6b525", "b16aedf5aa0de657ba637b39"));
+    let ciphertext = hex(concat!("61353b4c2806934a777ff51fa22a4755", "699b2a714fcdc6f83766e5f97b6c7423",
+        "73806900e49f24b22b097544d4896b42", "4989b5e1ebac0f07c23f4598", "3612d2e79e3b0785561be14aac"));
+    assert_eq!(key.encrypt(&iv, &aad, 104, &message).unwrap(), ciphertext);
+    assert_eq!(key.decrypt(&iv, &aad, 104, &ciphertext).unwrap(), message);
 }
 
 #[test]
@@ -77,8 +91,19 @@ fn hkdf_rfc5869_and_policy() {
     assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 42 * 8).unwrap(), hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
     assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 7), Err(Error::Operation));
     assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 256 * 32 * 8), Err(Error::Operation));
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha512, &salt, &info, 8), Err(Error::Unsupported));
     assert!(matches!(HkdfKey::import_raw(b"secret", Extractability::Extractable, &[KeyUsage::DeriveBits]), Err(Error::Syntax)));
     let key = HkdfKey::import_raw(b"secret", Extractability::NonExtractable, &[KeyUsage::DeriveKey]).unwrap();
     assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 8), Err(Error::InvalidAccess));
+}
+
+#[test]
+fn hkdf_rfc5869_sha1_known_answer() {
+    use web_crypto::HkdfKey;
+    let key = HkdfKey::import_raw(&[0x0b; 11], Extractability::NonExtractable, &[KeyUsage::DeriveBits]).unwrap();
+    let salt = hex("000102030405060708090a0b0c");
+    let info = hex("f0f1f2f3f4f5f6f7f8f9");
+    assert_eq!(key.derive_bits(HashAlgorithm::Sha1, &salt, &info, 42 * 8).unwrap(),
+        hex("085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896"));
+    assert!(key.derive_bits(HashAlgorithm::Sha512, &salt, &info, 16_320 * 8).is_ok());
+    assert_eq!(key.derive_bits(HashAlgorithm::Sha512, &salt, &info, 16_321 * 8), Err(Error::Operation));
 }

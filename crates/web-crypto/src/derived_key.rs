@@ -50,7 +50,6 @@ impl DerivedKeyAlgorithm {
         match self {
             Self::AesCbc(_) => AesCbcKey::import_raw(bytes, extractable, usages).map(DerivedKey::AesCbc),
             Self::AesCtr(_) => AesCtrKey::import_raw(bytes, extractable, usages).map(DerivedKey::AesCtr),
-            Self::AesGcm(192) => Err(Error::Operation),
             Self::AesGcm(_) => AesGcmKey::import_raw(bytes, extractable, usages).map(DerivedKey::AesGcm),
             Self::AesKw(_) => AesKwKey::import_raw(bytes, extractable, usages).map(DerivedKey::AesKw),
             Self::Hmac { hash, length_bits } => HmacKey::import_raw_with_length(bytes, hash, length_bits, extractable, usages).map(DerivedKey::Hmac),

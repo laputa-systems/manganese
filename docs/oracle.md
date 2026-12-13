@@ -2669,11 +2669,10 @@ witness also checks quoted commas and the Basic or Digest authorization on the w
 
 ### Symmetric Web Crypto
 
-The backend uses the pinned Graviola provider for SHA-2, HMAC and AES-GCM. It routes
-HKDF-SHA256 and HKDF-SHA384 through the pinned Rustls provider. Keys retain their
-usage and extractability settings. AES-GCM supports AES-128 and AES-256 with a
-96-bit IV and a 128-bit tag. Other standard-permitted parameters have an explicit
-unsupported result.
+The backend uses the pinned Graviola provider for SHA-2, HMAC and AES-GCM's
+96-bit IV and 128-bit tag path. It uses RustCrypto AES and GHASH for the other
+IV and tag sizes that Hydrogen accepts. AES-GCM authenticates before releasing
+plaintext. Keys retain their usage and extractability settings.
 
 The native Hydrogen fixture runs Web Crypto on a secure loopback origin and
 compares 15 observations with the Rust backend, including a rejected authentication
@@ -2690,13 +2689,15 @@ AES-CBC uses the pinned Graviola provider and PKCS#7 padding. The native fixture
 matches 25 observations of 128-bit and 256-bit keys, raw and JWK input, key generation,
 usage checks, ciphertext, and rejected IVs, lengths and padding. AES-192 import and
 generation return the same `OperationError` as the frozen browser.
-Raw PBKDF2 keys derive bits and AES-GCM, AES-CBC or HMAC keys. SHA-2 uses Graviola
-HMAC; SHA-1 uses the RustCrypto SHA-1 primitive already used by Graviola's TLS-CBC
-component and RustCrypto HMAC. The secure-origin fixture compares 72 generated
+Raw HKDF and PBKDF2 keys derive bits and AES-CBC, AES-CTR, AES-GCM, AES-KW or HMAC
+keys. SHA-2 uses Graviola HMAC. SHA-1 uses the RustCrypto SHA-1 primitive already
+used by Graviola's TLS-CBC component and RustCrypto HMAC. The original PBKDF2 fixture compares 72 generated
 observations with Hydrogen, including all four PBKDF2 hashes, supported key targets,
 multiple output blocks, empty inputs, and rejection rules for lengths and usages.
-Blink and V8 bindings, additional algorithms and formats, origin isolation and the
-full qualification corpus remain open.
+The box lanes extend this coverage to HKDF with all four hashes, the remaining KDF
+targets, AES-CBC and AES-GCM wrapping, GCM authentication failure with each tag size,
+and the version and variant bits of `crypto.randomUUID()`. Native musl tests anchor
+the extra AES-GCM and HKDF parameters to NIST SP 800-38D and RFC 5869 vectors.
 
 The AES-CTR and AES-KW box lanes run the same input cases through native Hydrogen
 and the Rust backend. They compare ciphertext and wrapped bytes, successful
@@ -2705,7 +2706,7 @@ round trips. The CTR cases exercise counter rollover without changing the nonce
 prefix and reject inputs that would reuse a counter block. The KW cases include
 malformed lengths and invalid integrity checks. Hydrogen rejects 192-bit keys
 for both modes. Native musl tests anchor the primitives to NIST SP 800-38A and
-RFC 3394. Browser bindings and origin isolation wait on the engine archive.
+RFC 3394.
 
 The same lanes compare Ed25519 signing and verification and X25519 agreement,
 including partial-bit output and AES key derivation. The fixtures exercise raw
@@ -2729,6 +2730,9 @@ Web Crypto format. The backend caps RSA moduli at the provider's 8192-bit
 limit. Native musl tests replay the test-only RSA anchors from Hydrogen.
 `make box BOX=web-crypto LANE=record-rsa-anchors` emits a fresh test key and
 its observations using the same secure loopback origin.
+
+Blink and V8 bindings and origin isolation wait on the engine archive. Credential
+persistence and full Web Crypto WPT and adversarial-corpus qualification remain open.
 
 ```sh
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \

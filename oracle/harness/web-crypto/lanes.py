@@ -13,6 +13,7 @@ from compare import ROOT, frozen, origin
 from ec_cases import cases_for as ec_cases
 from okp_cases import cases_for as okp_cases
 from rsa_cases import cases_for as rsa_cases
+from symmetric_cases import cases_for as symmetric_cases
 
 
 class AesCase(TypedDict):
@@ -177,6 +178,8 @@ def main() -> None:
         anchors = json.loads((ROOT / 'crates/web-crypto/tests/data/rsa-hydrogen.json').read_text())
         compare_cross(lane, 'RSA-PSS, RSASSA-PKCS1-v1_5 and RSA-OAEP', browser, short, 'rsa.js', 'rsa_parity',
                       rsa_cases(lane, count), anchors)
+        compare_suite(lane, 'symmetric parameter and UUID', browser, short, 'symmetric-parameters.js',
+                      'symmetric_parameters_parity', symmetric_cases(lane, count))
     finally:
         short.unlink()
 

@@ -9,13 +9,13 @@ const CTR_USAGES: &[KeyUsage] = &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage
 const KW_USAGES: &[KeyUsage] = &[KeyUsage::WrapKey, KeyUsage::UnwrapKey];
 const KW_IV: [u8; 8] = [0xa6; 8];
 
-enum Aes {
+pub(crate) enum Aes {
     Bits128(Aes128),
     Bits256(Aes256),
 }
 
 impl Aes {
-    fn new(bytes: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn new(bytes: &[u8]) -> Result<Self, Error> {
         match bytes.len() {
             16 => Ok(Self::Bits128(Aes128::new_from_slice(bytes).map_err(|_| Error::Data)?)),
             32 => Ok(Self::Bits256(Aes256::new_from_slice(bytes).map_err(|_| Error::Data)?)),
@@ -23,7 +23,7 @@ impl Aes {
         }
     }
 
-    fn encrypt(&self, block: &mut Block<Aes128>) {
+    pub(crate) fn encrypt(&self, block: &mut Block<Aes128>) {
         match self {
             Self::Bits128(cipher) => cipher.encrypt_block(block),
             Self::Bits256(cipher) => cipher.encrypt_block(block),
@@ -34,6 +34,19 @@ impl Aes {
         match self {
             Self::Bits128(cipher) => cipher.decrypt_block(block),
             Self::Bits256(cipher) => cipher.decrypt_block(block),
+        }
+    }
+
+    pub(crate) fn apply_counter(&self, mut counter: u128, mask: u128, output: &mut [u8]) {
+        let prefix = counter & !mask;
+        for chunk in output.chunks_mut(16) {
+            let mut stream = Block::<Aes128>::from(counter.to_be_bytes());
+            self.encrypt(&mut stream);
+            for (byte, pad) in chunk.iter_mut().zip(stream.iter()) {
+                *byte ^= pad;
+            }
+            stream[..].zeroize();
+            counter = prefix | (counter.wrapping_add(1) & mask);
         }
     }
 }
@@ -142,22 +155,13 @@ impl AesCtrKey {
     }
 
     fn apply(&self, counter: &[u8], length: u8, input: &[u8]) -> Result<Vec<u8>, Error> {
-        let mut counter = u128::from_be_bytes(counter.try_into().map_err(|_| Error::Operation)?);
+        let counter = u128::from_be_bytes(counter.try_into().map_err(|_| Error::Operation)?);
         if !(1..=128).contains(&length) { return Err(Error::Operation); }
         let mask = u128::MAX >> (128 - length);
         if input.len().div_ceil(16) as u128 > mask.saturating_add(1) { return Err(Error::Data); }
-        let prefix = counter & !mask;
         let aes = Aes::new(&self.0.bytes)?;
         let mut output = input.to_vec();
-        for chunk in output.chunks_mut(16) {
-            let mut stream = Block::<Aes128>::from(counter.to_be_bytes());
-            aes.encrypt(&mut stream);
-            for (byte, pad) in chunk.iter_mut().zip(stream.iter()) {
-                *byte ^= pad;
-            }
-            stream[..].zeroize();
-            counter = prefix | (counter.wrapping_add(1) & mask);
-        }
+        aes.apply_counter(counter, mask, &mut output);
         Ok(output)
     }
 }
