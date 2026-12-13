@@ -147,10 +147,10 @@ fn basic_authentication_retries_without_consuming_the_challenge_body() {
         assert_eq!(debugger.read_text(), r#"{"id":1,"result":{}}"#);
         debugger.send_text(br#"{"id":2,"method":"Fetch.enable","params":{"handleAuthRequests":true}}"#);
         assert_eq!(debugger.read_text(), r#"{"id":2,"result":{}}"#);
-        for (port, credentials, expected_status) in [
-            (443, serde_json_lenient::json!({"response":"ProvideCredentials","username":"user","password":"pass"}), 200),
-            (444, serde_json_lenient::json!({"response":"CancelAuth"}), 401),
-            (445, serde_json_lenient::json!({"response":"Default"}), 401),
+        for (port, credentials, expected_status, refused) in [
+            (443, serde_json_lenient::json!({"response":"ProvideCredentials","username":"user","password":"pass"}), 200, false),
+            (444, serde_json_lenient::json!({"response":"CancelAuth"}), 401, false),
+            (445, serde_json_lenient::json!({"response":"Default"}), 401, true),
         ] {
             let origin = if port == 443 { "https://verified.https.test".to_owned() } else { format!("https://verified.https.test:{port}") };
             let url = format!("{origin}/protected");
@@ -168,7 +168,7 @@ fn basic_authentication_retries_without_consuming_the_challenge_body() {
                     "requestId":request_id,"authChallengeResponse":{"response":"Default"},
                 }});
                 debugger.send_text(premature.to_string().as_bytes());
-                assert!(read(&mut debugger)["error"]["message"].as_str().unwrap().contains("Invalid InterceptionId"));
+                assert_eq!(read(&mut debugger)["error"]["message"], "authChallengeResponse not expected.");
             }
             let resume = serde_json_lenient::json!({"id":4,"method":"Fetch.continueRequest","params":{"requestId":request_id}});
             debugger.send_text(resume.to_string().as_bytes());
@@ -185,7 +185,7 @@ fn basic_authentication_retries_without_consuming_the_challenge_body() {
             assert!(!relay.observations().request.lock().unwrap().to_ascii_lowercase().contains("\r\nauthorization:"));
             if expected_status == 200 {
                 debugger.send_text(resume.to_string().as_bytes());
-                assert!(read(&mut debugger)["error"]["message"].as_str().unwrap().contains("Invalid InterceptionId"));
+                assert_eq!(read(&mut debugger)["error"]["message"], "authChallengeResponse required.");
             }
             let answer = serde_json_lenient::json!({"id":5,"method":"Fetch.continueWithAuth","params":{
                 "requestId":request_id,"authChallengeResponse":credentials,
@@ -198,17 +198,28 @@ fn basic_authentication_retries_without_consuming_the_challenge_body() {
             while !(completed && continued && responded) {
                 let response = read(&mut debugger);
                 assert!(!response.to_string().contains("dXNlcjpwYXNz"));
-                if response["id"] == 3 { responded = response.get("result").is_some(); }
+                if response["id"] == 3 {
+                    responded = response.get("result").is_some();
+                    assert_eq!(response["result"]["errorText"].as_str(), refused.then_some("net::ERR_INVALID_AUTH_CREDENTIALS"));
+                }
                 if response["id"] == 5 { continued = response.get("result").is_some(); }
                 match response["method"].as_str() {
                     Some("Network.responseReceived") => statuses.push(response["params"]["response"]["status"].as_i64().unwrap()),
-                    Some("Network.loadingFinished") => completed = true,
+                    Some("Network.loadingFinished") => { assert!(!refused); completed = true; }
+                    Some("Network.loadingFailed") => {
+                        assert!(refused);
+                        assert_eq!(response["params"]["errorText"], "net::ERR_INVALID_AUTH_CREDENTIALS");
+                        completed = true;
+                    }
                     Some("Network.requestWillBeSent" | "Fetch.requestPaused" | "Fetch.authRequired") => panic!("the retry created another interception"),
                     _ => {}
                 }
             }
             assert_eq!(statuses, [expected_status]);
-            assert_eq!(i64::from(completion(&service).outcome.unwrap().status), expected_status);
+            match completion(&service).outcome {
+                Ok(response) => assert_eq!((i64::from(response.status), refused), (expected_status, false)),
+                Err(error) => assert_eq!((error.net_error(), refused), (Some(-338), true)),
+            }
             let request = relay.observations().request.lock().unwrap().clone();
             assert_eq!(request.contains("\r\nAuthorization: Basic dXNlcjpwYXNz\r\n"), expected_status == 200);
             if expected_status == 200 {

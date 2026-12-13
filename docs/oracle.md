@@ -2710,23 +2710,62 @@ page-initiated navigations, response-stage patterns and modified
 `Fetch.continueRequest` fields remain open. The first two need renderer
 integration, which the frozen `appliance-native` and audio workloads also need.
 
-With `handleAuthRequests` enabled, a Basic 401 pauses before the body is read.
-`Fetch.authRequired` reuses the interception ID and request metadata from the
-first pause. The same session can provide credentials for one retry to the
-challenged URL. Cancel and default deliver the original 401. The TLS fixture
-holds the 401 body open during the authorized retry and checks the exact
-Authorization field at the origin, the challenge cookie carried on the retry,
-and the absence of Authorization at another origin. Both transports pass.
+A server's Basic or Digest 401 on a document navigation is handled before the
+body is read, in the order Chromium's `HttpAuthController` uses:
 
-The pinned Hydrogen witness under `oracle/harness/http-auth/` verifies these
-Fetch decisions independently. The protection-space variant runs against both
-Hydrogen and the candidate. Basic credentials stay in browser memory and are
-reused within the challenged origin and directory. The fixture checks nested
-paths, similar prefixes, siblings, a different port, removal after rejection and
-the absence of the credentials from the request-pause event. The browser keeps
-at most 20 realms and 10 paths per realm. Additional Basic retries and the full
-Network extra-info event sequence remain open.
+1. Renew a stale Digest nonce, once per request.
+2. Drop the rejected identity from the cache.
+3. Send the URL's own `user:password`, once.
+4. Send the cached identity for the same origin, scheme and realm.
+5. Ask the session that paused the request with `handleAuthRequests`.
+
+`Fetch.authRequired` reuses the interception ID and request metadata from the
+first pause, and fires again after every rejected answer. `CancelAuth` delivers
+the 401 document. `Default`, `Fetch.disable`, a detached session and a navigation
+with no handler fail with `net::ERR_INVALID_AUTH_CREDENTIALS` after
+`Network.responseReceived`, as headless Hydrogen does; such a failure does not
+return an HTTPS-upgraded navigation to HTTP. An unsupported scheme delivers the
+401 document. A 407 from an origin fails with `net::ERR_UNEXPECTED_PROXY_AUTH`;
+the only egress is SOCKS5, so there is no HTTP proxy to authenticate to.
+
+Credentials stay in browser memory, shared by every page. A request in a
+challenged directory sends them before any challenge, unless its URL names a
+user. The browser keeps at most 20 realms and 10 paths per realm. As Hydrogen
+does, a URL carrying credentials appears as written in CDP events and in
+navigation history; the request line, cookies and the disk cache never see them.
 [Chromium authentication cache](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_cache.h)
+
+`oracle/harness/devtools-endpoint/document_auth.py` runs one scenario list in
+Hydrogen and in Manganese over both transports and requires equal Network and
+Fetch event traces, response bodies, command errors and origin `Authorization`
+fields:
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session document_authentication -- --ignored --test-threads=1
+```
+
+The older witnesses under `oracle/harness/http-auth/` and the TLS fixture in
+`cdp_delivery` still cover protection-space reuse and an authorized retry while
+the origin holds the 401 body open.
+
+Known differences from Hydrogen:
+
+- Manganese refuses a username containing a colon, and control characters in
+  either field, and treats that answer as `Default`. Hydrogen sends them.
+- A wrong-stage command returns Hydrogen's error, but Hydrogen then answers
+  every further command for that request with `Invalid state for
+  continueInterceptedRequest` and leaves it paused. Manganese keeps the pause
+  answerable.
+- The `Network.*ExtraInfo` events are not emitted.
+- Not specific to authentication: an empty response body has an empty
+  `mimeType` where Hydrogen reports `text/plain`, an empty 4xx or 5xx commits
+  where Hydrogen fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, and
+  `Page.stopLoading` is not implemented.
+
+Subresource, frame and `EventSource` challenges neither send cached credentials
+nor raise `Fetch.authRequired`; that needs renderer integration.
 
 The Digest fixture runs through the same request-pause and challenge path. It
 checks MD5, SHA-256, both session variants, username hashing, the default
@@ -2740,9 +2779,7 @@ challenged directory. Closing a paused target before egress leaves that count
 untouched. The origin holds a stale 401 body open until the browser retries
 with the replacement nonce and count 1. The following request uses count 2.
 Requests outside the protection space carry no Digest header. Both transports
-match the pinned browser. The live service allows one automatic nonce renewal
-per navigation. Authentication beyond
-top-level server requests remain open.
+match the pinned browser.
 [Chromium Digest handler](https://raw.githubusercontent.com/chromium/chromium/156.0.8078.79/net/http/http_auth_handler_digest.cc)
 
 ```sh

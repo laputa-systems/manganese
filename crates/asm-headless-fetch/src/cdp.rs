@@ -10,7 +10,7 @@ use net_policy::http_auth::BasicCredentials;
 
 use crate::content_decoding::{self, BodyMode};
 use crate::document_cache::{MAX_ENTRY_BYTES, Validated};
-use crate::http_auth::{Challenge, CredentialCache, Identity};
+use crate::http_auth::{Challenge, ChallengeAnswer, CredentialCache, RequestAuthentication};
 use crate::network_role::{BodyDelivery, DocumentTransfer, MAX_DOCUMENT_BYTES, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
 
@@ -26,6 +26,7 @@ pub const ERR_ABORTED: i32 = -3;
 pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
 pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 const ERR_BLOCKED_BY_RESPONSE: i32 = -27;
+pub(crate) const ERR_INVALID_AUTH_CREDENTIALS: i32 = -338;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
 pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
@@ -118,6 +119,7 @@ impl std::fmt::Debug for NavigationEvents {
 #[derive(Debug)]
 pub(crate) struct ResponseHead {
     pub status: i32,
+    pub refused_authentication: bool,
     pub is_download: bool,
     pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
@@ -126,8 +128,11 @@ pub(crate) struct ResponseHead {
 }
 
 impl ResponseHead {
-    pub(crate) fn aborts_document(&self) -> bool {
-        self.is_download || matches!(self.status, 204 | 205 | 304)
+    /// The net error that ends the navigation at this head, if it produces no document.
+    pub(crate) fn navigation_error(&self) -> Option<i32> {
+        if self.refused_authentication { Some(ERR_INVALID_AUTH_CREDENTIALS) }
+        else if self.is_download || matches!(self.status, 204 | 205 | 304) { Some(ERR_ABORTED) }
+        else { None }
     }
 }
 
@@ -176,6 +181,7 @@ pub struct Cdp {
     live_document: Cell<bool>,
     fetch_publisher: Option<EventPublisher>,
     authentication: RefCell<Authentication>,
+    challenger: Challenger,
     credentials: RefCell<Option<CredentialBinding>>,
     navigation: Option<NavigationEvents>,
     redirect_response: RefCell<Option<String>>,
@@ -185,13 +191,28 @@ pub struct Cdp {
     tls_parameters: Cell<Option<(u16, u16)>>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Authentication {
     #[default]
-    Unintercepted,
-    Intercepted(DocumentInterception),
-    Retry(String),
+    Unchallenged,
+    Retry(Authorization),
     Retried,
+    /// Nothing answered the challenge, so the navigation fails as headless Chromium's does.
+    Refused,
+}
+
+/// The debugger session that answers this request's challenges.
+#[derive(Default)]
+struct Challenger(RefCell<Option<DocumentInterception>>);
+
+impl std::fmt::Debug for Challenger {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.debug_struct("Challenger").finish_non_exhaustive() }
+}
+
+struct Authorization(String);
+
+impl std::fmt::Debug for Authorization {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str("redacted") }
 }
 
 #[derive(Default)]
@@ -215,25 +236,13 @@ impl std::fmt::Debug for CacheBodyCapture {
 }
 
 struct CredentialBinding {
-    cache: Rc<RefCell<CredentialCache>>,
-    url: url::Url,
-    used: Option<Rc<Identity>>,
+    request: RequestAuthentication,
+    displayed_url: String,
 }
 
 impl std::fmt::Debug for CredentialBinding {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("CredentialBinding").finish_non_exhaustive()
-    }
-}
-
-impl std::fmt::Debug for Authentication {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Unintercepted => "Unintercepted",
-            Self::Intercepted(_) => "Intercepted",
-            Self::Retry(_) => "Retry",
-            Self::Retried => "Retried",
-        })
     }
 }
 
@@ -257,7 +266,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), challenger: Challenger::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -418,6 +427,8 @@ impl Cdp {
     pub(crate) async fn document_request(&self, url: &str, info: &mut http1::request::RequestInfo, request: &mut http1::client::PreparedRequest)
         -> Result<DocumentAction, crate::FetchError> {
         if matches!(*self.authentication.borrow(), Authentication::Retried) { return Ok(DocumentAction::Send { authorized: false }); }
+        let displayed = self.credentials.borrow().as_ref().map(|binding| binding.displayed_url.clone());
+        let url = displayed.as_deref().unwrap_or(url);
         let method = std::str::from_utf8(&info.method).expect("a navigation method is ASCII");
         let Some(navigation) = &self.navigation else {
             self.request_will_be_sent(method, url);
@@ -436,7 +447,7 @@ impl Cdp {
         if let Some(publisher) = &self.fetch_publisher {
             match publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
                 loader: &navigation.loader_id, url, headers: &headers }).await {
-                DocumentDecision::Continue(Some(interception)) => { self.authentication.replace(Authentication::Intercepted(interception)); }
+                DocumentDecision::Continue(Some(interception)) => { self.challenger.0.replace(Some(interception)); }
                 DocumentDecision::Continue(None) => (),
                 DocumentDecision::Fulfill(response) => return Ok(DocumentAction::Fulfill(response)),
                 DocumentDecision::Fail(code) => {
@@ -468,71 +479,79 @@ impl Cdp {
         Ok(crate::NetworkResponse { status, headers: response.headers, body })
     }
 
-    pub(crate) fn intercepts_authentication(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Intercepted(_)) }
+    pub(crate) fn intercepts_authentication(&self) -> bool { self.challenger.0.borrow().is_some() }
 
     pub(crate) fn needs_authentication_head(&self) -> bool {
-        self.intercepts_authentication() || (!matches!(*self.authentication.borrow(), Authentication::Retried)
-            && self.credentials.borrow().as_ref().and_then(|binding| binding.used.as_deref()).is_some_and(Identity::can_renew))
+        self.intercepts_authentication() || self.credentials.borrow().as_ref().is_some_and(|binding| binding.request.may_renew())
     }
 
     pub(crate) fn has_auth_retry(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Retry(_)) }
 
+    pub(crate) fn authentication_refused(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Refused) }
+
     pub(crate) fn take_auth_retry(&self) -> Option<String> {
         if !self.has_auth_retry() { return None; }
-        let Authentication::Retry(retry) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
+        let Authentication::Retry(Authorization(retry)) = self.authentication.replace(Authentication::Retried) else { unreachable!() };
         Some(retry)
     }
 
-    pub(crate) fn bind_credentials(&self, url: url::Url, cache: &Rc<RefCell<CredentialCache>>) {
-        self.credentials.replace(Some(CredentialBinding { cache: Rc::clone(cache), url, used: None }));
+    /// Binds the browser's credentials to a request and returns the address to fetch,
+    /// which never carries the URL's own credentials.
+    pub(crate) fn bind_credentials(&self, address: &str, url: url::Url, cache: &Rc<RefCell<CredentialCache>>) -> String {
+        let carries_credentials = !url.username().is_empty() || url.password().is_some();
+        let request = RequestAuthentication::new(Rc::clone(cache), url);
+        let fetched = if carries_credentials { request.url().to_string() } else { address.to_owned() };
+        self.credentials.replace(Some(CredentialBinding { request, displayed_url: address.to_owned() }));
+        fetched
     }
 
     fn authorize_document_request(&self, info: &mut http1::request::RequestInfo, request: &mut http1::client::PreparedRequest)
         -> Result<bool, crate::FetchError> {
-        let mut credentials = self.credentials.borrow_mut();
-        let Some(binding) = credentials.as_mut() else { return Ok(false); };
-        let Some(identity) = binding.cache.borrow_mut().lookup_by_path(&binding.url) else { return Ok(false); };
-        let Some(authorization) = identity.authorization(&binding.url) else { return Ok(false); };
+        let Some(authorization) = self.credentials.borrow_mut().as_mut().and_then(|binding| binding.request.preemptive()) else { return Ok(false); };
         info.caller_headers.push((b"Authorization".to_vec(), authorization.into_bytes()));
         *request = http1::client::PreparedRequest::new(info).map_err(|_| crate::FetchError::InvalidTarget)?;
-        binding.used = Some(identity);
         Ok(true)
     }
 
     pub(crate) async fn authenticate_response(&self, prefs: crate::http_auth::AuthPreferences, status: i32, fields: &[(&[u8], &[u8])]) -> HeadAction {
         if status != 401 { return HeadAction::Read; }
-        let (cache, url, used) = {
-            let mut credentials = self.credentials.borrow_mut();
-            let Some(binding) = credentials.as_mut() else { return HeadAction::Read; };
-            if binding.used.is_none() && !self.intercepts_authentication() { return HeadAction::Read; }
-            (Rc::clone(&binding.cache), binding.url.clone(), binding.used.take())
+        let answer = match self.credentials.borrow_mut().as_mut() {
+            Some(binding) => binding.request.challenged(prefs, fields),
+            None => return HeadAction::Read,
         };
-        let mut offered = Challenge::offered_by_preference(prefs, &url, fields);
-        let Some(challenge) = offered.next() else { return HeadAction::Read; };
-        if let Some(used) = used {
-            if !matches!(*self.authentication.borrow(), Authentication::Retried)
-                && let Some((identity, field)) = cache.borrow_mut().renew(&used, &url, &challenge) {
-                return self.retry_with(identity, field);
-            }
-            if used.matches_scope(&challenge) || offered.any(|alternative| used.matches_scope(&alternative)) {
-                cache.borrow_mut().forget(&used);
-            }
+        match answer {
+            ChallengeAnswer::Deliver => HeadAction::Read,
+            ChallengeAnswer::Retry(authorization) => self.retry_with(authorization),
+            ChallengeAnswer::Ask(challenge) => self.ask_debugger(challenge).await,
         }
-        if !self.intercepts_authentication() { return HeadAction::Read; }
-        let origin = url.origin().ascii_serialization();
-        let (realm, scheme) = challenge.scope();
-        let Authentication::Intercepted(interception) = self.authentication.take() else { unreachable!() };
-        if let AuthenticationResponse::Credentials { username, password } = interception.authenticate(&origin, realm, scheme).await
-            && let Some(credentials) = BasicCredentials::new(&username, &password)
-            && let Some((identity, field)) = cache.borrow_mut().remember(&url, challenge, credentials) {
-            return self.retry_with(identity, field);
+    }
+
+    async fn ask_debugger(&self, challenge: Challenge) -> HeadAction {
+        let interception = self.challenger.0.take();
+        let response = match &interception {
+            Some(interception) => {
+                let origin = self.credentials.borrow().as_ref().expect("a challenge has a credential binding").request.url().origin().ascii_serialization();
+                let (realm, scheme) = challenge.scope();
+                interception.authenticate(&origin, realm, scheme).await
+            }
+            None => AuthenticationResponse::Default,
+        };
+        self.challenger.0.replace(interception);
+        match response {
+            AuthenticationResponse::Cancel => return HeadAction::Read,
+            AuthenticationResponse::Credentials { username, password } => {
+                let authorization = BasicCredentials::new(&username, &password).and_then(|credentials|
+                    self.credentials.borrow_mut().as_mut().expect("a challenge has a credential binding").request.answer(challenge, credentials));
+                if let Some(authorization) = authorization { return self.retry_with(authorization); }
+            }
+            AuthenticationResponse::Default => (),
         }
+        if self.navigation.is_some() { self.authentication.replace(Authentication::Refused); }
         HeadAction::Read
     }
 
-    fn retry_with(&self, identity: Rc<Identity>, authorization: String) -> HeadAction {
-        self.credentials.borrow_mut().as_mut().expect("challenge has a credential cache").used = Some(identity);
-        self.authentication.replace(Authentication::Retry(authorization));
+    fn retry_with(&self, authorization: String) -> HeadAction {
+        self.authentication.replace(Authentication::Retry(Authorization(authorization)));
         HeadAction::Finish
     }
 
@@ -588,6 +607,7 @@ impl Cdp {
         let auth = self.authenticate_response(Default::default(), status, fields).await;
         if matches!(auth, HeadAction::Finish) { return auth; }
         if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }
+        if self.authentication_refused() { return HeadAction::Finish; }
         if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
         let action = self.await_transport_head_decision().await;
         let native_redirect = self.native_target.as_ref().filter(|_| http1::redirect::is_redirect_status(status)).and_then(|target| {
@@ -744,9 +764,10 @@ impl Cdp {
                 headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
                     .find_map(|(_, value)| fetch::referrer::from_header(value))
             } else { None };
-            let response = ResponseHead { status, is_download, set_cookies, redirect, referrer_policy, verified_chain: self.verified_chain.borrow().clone() };
-            if !following && self.navigation.is_some() && response.aborts_document() {
-                self.publish_loading_failed(&LoadingFailure { error_text: error_text(ERR_ABORTED), canceled: true, blocked_reason: None });
+            let response = ResponseHead { status, is_download, set_cookies, redirect, referrer_policy, verified_chain: self.verified_chain.borrow().clone(),
+                refused_authentication: self.authentication_refused() };
+            if !following && self.navigation.is_some() && let Some(error) = response.navigation_error() {
+                self.publish_loading_failed(&LoadingFailure { error_text: error_text(error), canceled: error == ERR_ABORTED, blocked_reason: None });
             }
             head.try_send(response).expect("the response head has a waiting receiver");
         }
@@ -1003,6 +1024,7 @@ fn error_name(code: i32) -> &'static str {
         -126 => "ERR_SSL_BAD_RECORD_MAC_ALERT",
         -130 => "ERR_PROXY_CONNECTION_FAILED",
         -27 => "ERR_BLOCKED_BY_RESPONSE",
+        -338 => "ERR_INVALID_AUTH_CREDENTIALS",
         -153 => "ERR_SSL_DECRYPT_ERROR_ALERT",
         -159 => "ERR_SSL_UNRECOGNIZED_NAME_ALERT",
         -167 => "ERR_SSL_SERVER_CERT_BAD_FORMAT",

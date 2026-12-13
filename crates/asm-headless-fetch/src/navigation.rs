@@ -181,18 +181,25 @@ impl PageNetwork {
             _ => url,
         };
         let auth_url = url::Url::parse(url).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-        if let Some(url) = auth_url { cdp.bind_credentials(url, &self.credentials); }
+        let fetched = auth_url.map(|parsed| cdp.bind_credentials(url, parsed, &self.credentials));
+        let url = fetched.as_deref().unwrap_or(url);
         let referrer = headers.referrer.clone();
         let extra_headers = headers.extra_headers.clone();
         let cache_load = headers.cache_load;
-        let result = self.transport_request(url, headers, log, cdp).await;
-        let Some(authorization) = cdp.take_auth_retry() else { return result; };
-        let original = result?;
-        self.save_cookies(url, original.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
-            .map(|(_, value)| value.as_slice()));
-        let retry = crate::DocumentHeaders { download: None, cache: None, cache_load, referrer, authorization: Some(authorization),
-            cookie_line: self.local_navigation_cookie_header(url), extra_headers };
-        self.transport_request(url, retry, log, cdp).await
+        let mut result = self.transport_request(url, headers, log, cdp).await;
+        while let Some(authorization) = cdp.take_auth_retry() {
+            let challenge = result?;
+            self.save_cookies(url, challenge.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie"))
+                .map(|(_, value)| value.as_slice()));
+            let retry = crate::DocumentHeaders { download: None, cache: None, cache_load, referrer: referrer.clone(),
+                authorization: Some(authorization), cookie_line: self.local_navigation_cookie_header(url), extra_headers: extra_headers.clone() };
+            result = self.transport_request(url, retry, log, cdp).await;
+        }
+        if cdp.authentication_refused() {
+            result?;
+            return Err(FetchError::InvalidAuthCredentials);
+        }
+        result
     }
 
     async fn transport_request(&self, url: &str, headers: crate::DocumentHeaders, log: &NetLog, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
@@ -312,10 +319,10 @@ impl PageNetwork {
                 let action = cdp.authenticate_response(response.auth_preferences.unwrap_or_default(), head.status, &fields).await;
                 if matches!(action, HeadAction::Finish) { return Ok(action); }
                 cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
-                Ok(if cdp.finish_at_download_recovery_head() { HeadAction::Finish } else { HeadAction::Read })
+                Ok(if cdp.authentication_refused() || cdp.finish_at_download_recovery_head() { HeadAction::Finish } else { HeadAction::Read })
             }, |chunk| async move { cdp.receive_download_chunk(&chunk).await }).await;
             match reply {
-                Ok(reply) if cdp.has_auth_retry() => {
+                Ok(reply) if cdp.has_auth_retry() || cdp.authentication_refused() => {
                     guard.disarm();
                     return Ok(reply.response);
                 }
@@ -1634,14 +1641,14 @@ fn referrer_policy_for_navigation(policy: NavigationReferrerPolicy) -> u8 {
 }
 
 fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture) -> bool {
-    let aborted = head.aborts_document();
-    if !aborted && head.status >= 200 {
+    let error = head.navigation_error();
+    if error.is_none() && head.status >= 200 {
         if !command.commit_loader(url, head.verified_chain, loader_id) { return false; }
         capture.commit();
     }
     command.respond(NavigationResult {
         frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),
-        error_text: aborted.then(|| crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: head.is_download,
+        error_text: error.map(crate::cdp::error_text), is_download: head.is_download,
     });
     true
 }

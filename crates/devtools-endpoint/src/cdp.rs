@@ -343,7 +343,10 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
             let request = string_field(&values, 0).expect("the request ID is required").to_owned();
             let Some(FieldValue::Object(ref auth)) = values[1] else { unreachable!("the response object is required"); };
             auth_response(auth).map(|response| FetchCommand::ContinueWithAuth { request, response })
-                .map_err(|data| Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())
+                .map_err(|error| match error {
+                    AuthResponseError::Parameters(data) => Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize(),
+                    AuthResponseError::Unrecognized => Reply::error(Some(id), INVALID_PARAMS, "Unrecognized authChallengeResponse").serialize(),
+                })
         }
         _ => Err(Reply::error(Some(id), INVALID_PARAMS, "Unsupported request interception options").serialize()),
     };
@@ -453,27 +456,32 @@ fn fetch_failure(reason: &str) -> Option<i32> {
     })
 }
 
-fn auth_response(auth: &[u8]) -> Result<crate::endpoint::AuthenticationResponse, String> {
+enum AuthResponseError {
+    Parameters(String),
+    Unrecognized,
+}
+
+fn auth_response(auth: &[u8]) -> Result<crate::endpoint::AuthenticationResponse, AuthResponseError> {
     use crate::endpoint::AuthenticationResponse;
     let fields = [
         Field { name: "response", kind: FieldKind::String, optional: false },
         Field { name: "username", kind: FieldKind::String, optional: true },
         Field { name: "password", kind: FieldKind::String, optional: true },
     ];
-    let values = deserialize_params(Some(auth), &fields)?;
+    let values = deserialize_params(Some(auth), &fields).map_err(AuthResponseError::Parameters)?;
     match string_field(&values, 0) {
         Some("Default") => Ok(AuthenticationResponse::Default),
         Some("CancelAuth") => Ok(AuthenticationResponse::Cancel),
-        Some("ProvideCredentials") => match (string_field(&values, 1), string_field(&values, 2)) {
-            (Some(username), Some(password)) => Ok(AuthenticationResponse::Credentials { username: username.into(), password: password.into() }),
-            _ => Err("ProvideCredentials requires username and password".into()),
-        },
-        _ => Err("Unsupported AuthChallengeResponse response".into()),
+        Some("ProvideCredentials") => Ok(AuthenticationResponse::Credentials {
+            username: string_field(&values, 1).unwrap_or_default().into(),
+            password: string_field(&values, 2).unwrap_or_default().into(),
+        }),
+        _ => Err(AuthResponseError::Unrecognized),
     }
 }
 
-pub(crate) fn unknown_interception(id: i32) -> Vec<u8> {
-    Reply::error(Some(id), INVALID_PARAMS, "Invalid InterceptionId.").serialize()
+pub(crate) fn unresolved_interception(id: i32, error: crate::fetch_interception::ResolutionError) -> Vec<u8> {
+    Reply::error(Some(id), INVALID_PARAMS, error.message()).serialize()
 }
 
 pub(crate) fn session_control(message: &[u8], attached: bool) -> Option<Result<(i32, SessionControl), Vec<u8>>> {
