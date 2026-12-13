@@ -5,11 +5,15 @@ import pathlib
 import random
 import struct
 import subprocess
+import sys
 import tempfile
 import wave
 from collections.abc import Iterator
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'oracle/harness/media-demux'))
+import mp3gen
+
 FULL_LOCK = ROOT / 'boxes/audio-decode/full.lock'
 SCRATCH = ROOT / '.work/tmp/audio-decode'
 ORACLE = SCRATCH / 'oracle'
@@ -63,6 +67,51 @@ def opus_encode_request(channels: int, bitrate: int, frames: int, period: int) -
     return struct.pack('>BII', 11, channels, bitrate) + struct.pack(f'>{len(samples)}f', *samples)
 
 
+def opus_fixture(channels: int, mode: str, lane: str) -> list[bytes]:
+    bitrates = {'silk': (8000, 12000), 'hybrid': (16000, 24000), 'celt': (64000, 96000)}
+    holdout = lane == 'holdout'
+    record = opus_encode_request(channels, bitrates[mode][holdout], 5, 137 if holdout else 101)
+    reply = subprocess.check_output(
+        [ORACLE, '--opus-fixture'], input=b'MGB1' + struct.pack('>I', len(record)) + record, timeout=20,
+    )
+    if len(reply) < 9 or reply[:4] != b'MGB1' or reply[8] != 1 or int.from_bytes(reply[4:8], 'big') != len(reply) - 8:
+        raise ValueError('invalid Opus fixture reply')
+    packets: list[bytes] = []
+    cursor = 9
+    configs = {'silk': (1, 9), 'hybrid': (13, 15), 'celt': (31,)}
+    while cursor < len(reply):
+        size = struct.unpack_from('>I', reply, cursor)[0]
+        cursor += 4
+        packet = reply[cursor:cursor + size]
+        cursor += size
+        if size <= 2 or size != len(packet):
+            raise ValueError('invalid Opus fixture packet length')
+        if packet[0] >> 3 not in configs[mode] or packet[0] & 7 != (channels - 1) << 2:
+            raise ValueError(f'expected a 20 ms {mode} packet with {channels} encoded channels')
+        packets.append(packet)
+    if len(packets) != 5:
+        raise ValueError(f'expected five Opus packets, got {len(packets)}')
+    return packets
+
+
+def mp3_single_coefficient() -> bytes:
+    side = mp3gen.side_info('2', mp3gen.MONO, [{'part2_3': 5, 'global_gain': 210}])
+    # MPEG Layer III count1 table A codes (+1, 0, 0, 0) as 01110.
+    return b''.join(mp3gen.stream(random.Random(118), 10, version='2', mode=mp3gen.MONO, side=side, body=b'\x70'))
+
+
+def mp3_excerpt(data: bytes) -> bytes:
+    record = packetize(data, 10)
+    cursor = 13 + int.from_bytes(record[9:13], 'big')
+    frames = bytearray()
+    while cursor < len(record):
+        size = struct.unpack_from('>I', record, cursor)[0]
+        cursor += 4
+        frames.extend(record[cursor:cursor + size])
+        cursor += size
+    return bytes(frames)
+
+
 def pcm_bytes(codec: int, samples: int, rng: random.Random) -> bytes:
     if codec == 5:
         edges = (0.0, -0.0, -1.0, 1.0, -0.5, 0.5)
@@ -106,6 +155,14 @@ def cases(lane: str, inputs: dict[str, bytes]) -> Iterator[tuple[str, bytes]]:
             yield f'pcm-{codec}-{channels}', request(codec, rate, channels, packets)
     for name, data in inputs.items():
         yield name, packetize(data, 10)
+    if lane == 'seen':
+        yield 'mp3-single-coefficient', packetize(mp3_single_coefficient(), 10)
+    for mode in ('silk', 'hybrid', 'celt'):
+        for channels in (1, 2):
+            packets = opus_fixture(channels, mode, lane)
+            yield f'opus-{mode}-{channels}', request(9, 48000, channels, packets, opus_head(channels))
+            packets[2] = packets[2][:1]
+            yield f'opus-{mode}-{channels}-loss', request(9, 48000, channels, packets, opus_head(channels))
     for channels in (1, 2):
         rate = 44100 if lane == 'seen' else 48000
         yield f'aac-lc-{channels}', packetize(aac(rate, channels, rng), 0)

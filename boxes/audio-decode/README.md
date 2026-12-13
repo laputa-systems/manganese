@@ -1,8 +1,8 @@
 # Audio decoding
 
-The qualified surface covers native-rate PCM, selected FLAC, Vorbis and
-mono and stereo AAC-LC streams, synthetic silent MP3 and Opus concealment
-before the first good frame. The crate also exposes experimental lossy paths.
+The qualified surface covers native-rate PCM, selected FLAC, Vorbis, AAC-LC,
+MP3, and mono and stereo Opus SILK with and without packet loss. It also covers
+Opus concealment before the first good frame.
 
 The packet candidate consumes path dependencies from play revision
 `25c3c8e72c8ce9f2cc2c313c849671f7b81af9c2`. It uses
@@ -26,15 +26,15 @@ are the packet encoding entry points. Input is interleaved mono or stereo
 48 kHz PCM in 20 ms frames. Container writing and encoder flush padding are
 outside that API.
 
-The source harness links Chromium's compiled FFmpeg and libopus objects,
+The source harness links Chromium's compiled Symphonia MP3, FFmpeg and libopus objects,
 including the x86 SSE4.1 and AVX2 dispatch objects, from the x86-64 builder
 volume. Its adapter is compiled with `-ffp-contract=off`. The reference ran on
 Threadripper's AMD Ryzen 9 9950X with native CPU dispatch. The source packet
 cases cover PCM, FLAC, MP3, Vorbis, Opus and AAC-LC and raw mono and stereo Opus
 encoding. The decode wire compares the number and order of channels and the
-float sample bits. The browser anchor uses same-rate mono and stereo WAV and
-FLAC via `decodeAudioData`, and checks raw WebCodecs `AudioEncoder` packets
-before its extra flush packet.
+float sample bits. The acceptance anchor uses same-rate WAV, FLAC, MP3 and
+Ogg Opus SILK via `decodeAudioData`. A separate diagnostic also checks raw
+WebCodecs `AudioEncoder` packets before its extra flush packet.
 
 Run on Threadripper with the prepared source-oracle builder image and volume,
 the frozen browser archive, and cached Cargo and golden-store inputs.
@@ -53,14 +53,26 @@ the goldens. Keep recorded inputs and outputs in the content-addressed store.
 
 ## Qualification
 
-The exact comparison covers 30 seen cases and 28 holdouts. Fuzzing varies
+The exact comparison covers 35 seen cases and 33 holdouts. Fuzzing varies
 PCM samples and framing, compressed packet prefixes and Opus packets with
-zero or one payload byte. Both recorded Opus streams have one payload byte
-per frame. The old decoder synthesized noise starting at interleaved sample
+zero or one payload byte. Each recorded SILK stream has five 20 ms packets.
+The loss cases replace the third packet's payload with an empty payload,
+preserving its TOC and time slot. The decoder conceals the missing frame and
+continues decoding the last two packets. The separate initial concealment
+streams have one payload byte per frame. The old decoder synthesized noise starting at interleaved sample
 88 and differed by up to 0.001068115234375. With no previous audio, libopus
 returns silence for the duration in the packet header. Both streams now match.
-`make audio-decode-pcm-anchor` checks all four native-rate mono and stereo
-WAV and FLAC digests against frozen Hydrogen.
+`make audio-decode-pcm-anchor` compares seven digests against frozen Hydrogen,
+including a stereo SILK stream with loss and a ten-frame stereo Mozart excerpt.
+
+Chromium 156's `media/filters/audio_file_reader.cc` selects Symphonia for
+MP3 before falling back to FFmpeg. `kSymphoniaMp3Decoding` is enabled by
+default. The frozen browser's Mozart digest matches play's decoder.
+Chromium's pinned FFmpeg at `9db86ce5b5b454dfc96c435f9f0723012980c37f`
+enables fixed-point `mp3` and disables `mp3float`. The oracle's
+`--ffmpeg-mp3` switch exercises that fallback. Its output differed from the
+frozen browser by up to 3.32e-5 on the Mozart excerpt. The box uses the default
+browser route for MP3.
 
 Vorbis and AAC-LC use a split-radix IMDCT with FFmpeg's x86 rotation and
 butterfly rounding order. Vorbis also rounds the window to ten decimal places.
@@ -70,27 +82,21 @@ difference of 2.91e-11 at sample 8384. Matching the window eliminated it.
 AAC-LC additionally matches the FMA reduction of noise-band energy and the
 single-precision angle used by the sine window. All four AAC-LC streams
 match, covering both channel counts at 44.1 and 48 kHz. These comparisons
-are at the packet seam. Browser evidence remains limited to WAV and FLAC.
+are at the packet seam.
 
 ## Out of range
 
-Non-silent MP3 and ordinary Opus have matching packet boundaries, rates,
-channel counts and frame counts on the probes. Both still differ in sample bits.
 The harness removes Opus pre-skip and supplies no container trims. Gapless
 playback remains unqualified.
 
-- **MP3** differs by up to 3.31942e-5. Chromium enables fixed-point MP3 and
-  disables MP3FLOAT. All 23,040 Mozart samples lie on the oracle's asymmetric
-  signed 16-bit grid. Rounding Symphonia's float synthesis to the nearest
-  integer missed 5,273 samples. Carrying the fractional residue in FFmpeg's
-  paired synthesis order still missed 7,264. FFmpeg carries the low bits of
-  an integer window sum across samples. Exact decoding needs the preceding
-  fixed-point stages too.
-- **Opus** differs by up to 8.94e-8 mono and 2.08617e-7 stereo over 2,880
-  frames per channel. Using the exact one-eighth-bin rotation in both CELT
-  transforms reduced the stereo maximum from 8.46e-6. A separate f32
-  butterfly experiment still differed by 2.38e-7 and was discarded.
-  The first remaining internal divergence is unresolved.
+The source harness and frozen browser agree on the four hybrid and CELT
+anchors. The Rust decoder differs from sample zero on both
+`seen-opus-hybrid-1` and `seen-opus-celt-1`. Its CELT transform uses a
+generic mixed-radix FFT in f64. Libopus uses single-precision KISS FFT
+butterflies and a fixed rotation and overlap-add order. The first internal
+divergence remains unresolved. The maximum absolute error rises from
+2.98e-7 to 0.47649 on the seen stereo CELT stream when the third packet is
+concealed. That case also needs the CELT loss and recovery path.
 
 Opus encoding is also out of range. Both encoders use the audio profile,
 variable bitrate, complexity 10 and the same stream bitrate. At 32 kbps
@@ -104,13 +110,14 @@ produces 50 versus 39 bytes in packet one. Frozen WebCodecs matches the source
 encoder in both anchor cases. MediaRecorder multiplexing and browser consumer
 integration remain unqualified.
 
-`make audio-decode-record` preserves all 63 original rows in `full.lock`
-and writes the qualified subset into `goldens.lock`. The following independent
-diagnostics still fail. The first compares all 63 rows and both ordinary Opus
-decodes. The second also checks WebCodecs. The last replays the original fuzz mix.
+`make audio-decode-record` writes all 88 rows into `full.lock` and the
+qualified subset into `goldens.lock`. The diagnostics below run the extended
+packet corpus, the hybrid and CELT browser anchors, and the existing
+WebCodecs encoding and full fuzz probes.
 
 ```sh
 python3 -B oracle/harness/audio-decode/compare.py
+python3 -B oracle/harness/audio-decode/anchor.py --ordinary
 make audio-decode-anchor
 SEED=20261212 CASES=20000 FUZZ_ORACLE=.work/tmp/audio-decode/oracle \
   FUZZ_CANDIDATE=.work/tmp/target/x86_64-unknown-linux-musl/debug/audio-decode \
