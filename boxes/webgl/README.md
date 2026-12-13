@@ -33,13 +33,22 @@ and excludes bit 7. Unit zero supplies RG. Unit one supplies BA from a
 `Pipeline/SamplerCore.cpp`, LINEAR interpolates first horizontally and
 then vertically in float before normalizing the result. The texture follows in RGBA order, first row
 at v=0, with one through eight texels per axis.
-Each remaining seven-byte group is one drawArrays call. Its first byte reflects
+With width bit 4 clear, each remaining seven-byte group is one drawArrays call. Its first byte reflects
 u (bit 0) and v (bit 1) independently. The six remaining bytes are three
 integer window positions (x,y) in [0,16]. Each position p produces clip xy
 `p/8 - 1`, z=0, w=1 and texture coordinates `p/16` before reflection.
+
+Width bit 4 instead selects 16-byte drawElements groups. A group carries
+the same mask, a mode byte, four xy pairs and six indices into those four
+vertices. Modes 0, 1 and 2 select TRIANGLES, TRIANGLE_STRIP and TRIANGLE_FAN
+with UNSIGNED_BYTE. Modes 3 through 5 select the same topologies with
+indices widened to UNSIGNED_SHORT. The box uses offset zero. The Rust
+`Context::draw_elements` API borrows the typed index slice and checks
+all indices before writing any pixels. Points and lines remain open.
+
 The Rust rasterizer uses doubled window coordinates for half-pixel centers,
 normalizes winding, assigns shared edges once and interpolates
-varyings at w=1 with SwiftShader's f32 planes. Renderer::setBatchIndices
+varyings at w=1 with SwiftShader's f32 planes. SwiftShader's `setBatchIndices`
 rotates the last provoking vertex first. SetupRoutine then rotates by
 minimum Y, including both conditional rotations for ties. QuadRasterizer
 adds the Y term before X and multiplies by the reciprocal W plane. The selected
@@ -90,4 +99,5 @@ with an independent calculation for a 3 by 5 texture, four orientations and
 half and full viewport coverage, plus a rotated full viewport with a
 magenta texture and analytically computed tint, gradient and alpha, and
 overlapping quads with scissored blending and depth rejection. A fourth pattern checks both units against independent
-piecewise linear gradients across wrap seams.
+piecewise linear gradients across wrap seams. Six indexed quads check
+both index widths and all three triangle topologies.

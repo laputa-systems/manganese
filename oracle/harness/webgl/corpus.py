@@ -21,10 +21,20 @@ def generate(rng: random.Random, sizes: Sequence[int] = range(1, 9), count: int 
 
 def stateful(data: bytes, rng: random.Random) -> bytes:
     frame = bytearray(data)
-    start = 10 + 4*(data[0] & 31)*data[1]
+    start = 10 + 4*(data[0] & 15)*data[1]
     frame[0] |= 64
-    for i in range(start, len(frame), 7):
+    for i in range(start, len(frame), 16 if data[0] & 16 else 7):
         frame[i] |= rng.randrange(32) << 2
+    return bytes(frame)
+
+
+def indexed(data: bytes, rng: random.Random) -> bytes:
+    start = 10 + 4*(data[0] & 15)*data[1]
+    frame = bytearray(data[:start])
+    frame[0] |= 16
+    for i in range(start, len(data), 7):
+        frame.extend([data[i], rng.randrange(6), *data[i+1:i+7], *rng.choices(range(17), k=2)])
+        frame.extend(rng.sample(range(4), 4) + rng.choices(range(4), k=2))
     return bytes(frame)
 
 
@@ -49,3 +59,6 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     for i in range(32):
         data = generate(rng, sizes, 6)
         yield lane, f'dual-{i}', bytes([32 | data[0]]) + data[1:]
+    for i in range(32):
+        yield lane, f'elements-{i}', indexed(generate(rng, sizes, 5), rng)
+    yield lane, 'bad-index', indexed(base + QUAD, rng)[:-1] + bytes([4])

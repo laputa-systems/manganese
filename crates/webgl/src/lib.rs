@@ -121,6 +121,13 @@ impl Texture {
     }
 }
 
+fn attributes(point: [u8; 2], flip: [bool; 2]) -> Option<([f32; 2], [f32; 2])> {
+    if point.iter().any(|&v| v > 16) { return None; }
+    let position = point.map(|v| f32::from(v)/8. - 1.);
+    let uv = std::array::from_fn(|i| f32::from(if flip[i] { 16-point[i] } else { point[i] })/16.);
+    Some((position, uv))
+}
+
 fn edge([ax, ay]: [i32; 2], [bx, by]: [i32; 2], [x, y]: [i32; 2]) -> i32 {
     (bx - ax) * (y - ay) - (by - ay) * (x - ax)
 }
@@ -129,13 +136,27 @@ fn inclusive([ax, ay]: [i32; 2], [bx, by]: [i32; 2]) -> bool {
     by < ay || (by == ay && bx > ax)
 }
 
+/// Triangle assembly order for indexed draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Primitive { Triangles, TriangleStrip, TriangleFan }
+
+/// WebGL1 element array data in native component order.
+#[derive(Clone, Copy, Debug)]
+pub enum Elements<'a> { Bytes(&'a [u8]), Shorts(&'a [u16]) }
+
+struct Vertex {
+    position: [i32; 2],
+    depth: f32,
+    varyings: Vec<f32>,
+}
+
 struct Plane {
     origin: [i32; 2],
     coefficients: Vec<[f32; 3]>,
 }
 
 impl Plane {
-    fn setup(p: [[i32; 2]; 3], values: &[Vec<f32>; 3]) -> Self {
+    fn setup(p: [[i32; 2]; 3], values: [&[f32]; 3]) -> Self {
         let y = p.map(|xy| xy[1]);
         let min = y[0].min(y[1]).min(y[2]);
         let a = (2 + usize::from(min == y[0]) + 2*usize::from(min == y[1])) % 3;
@@ -227,39 +248,79 @@ impl Context {
     /// to the unit texture square, optionally reflecting either texture axis.
     /// Reject coordinates outside 0..=16 without changing the buffer.
     pub fn draw_triangle(&mut self, points: [[u8; 2]; 3], flip: [bool; 2]) -> Option<()> {
-        if points.iter().flatten().any(|&v| usize::from(v) > SIDE) {
-            return None;
-        }
-        let positions = points.map(|p| p.map(|v| f32::from(v)/8. - 1.));
-        let uv = points.map(|p| std::array::from_fn::<_, 2, _>(|i| {
-            f32::from(if flip[i] { 16-p[i] } else { p[i] })/16.
-        }));
-        let attributes = [0,1,2].map(|i| [("position", &positions[i][..]), ("texcoord", &uv[i][..])]);
+        let [a,b,c] = points.map(|point| attributes(point, flip));
+        let data = [a?,b?,c?];
+        let attributes = data.each_ref().map(|(pos,uv)| [("position", &pos[..]), ("texcoord", &uv[..])]);
         self.draw_arrays(attributes.each_ref().map(|a| &a[..]))
     }
 
     /// Draw three attribute sets. Clip w must be one, z in range, and projected
     /// positions integral and inside the viewport. Invalid draws write no pixels.
     pub fn draw_arrays(&mut self, attributes: [&[(&str, &[f32])]; 3]) -> Option<()> {
-        let mut positions = [[0; 2]; 3];
-        let mut depths = [0.; 3];
-        let mut varyings = [const { Vec::new() }; 3];
-        for (i, inputs) in attributes.iter().enumerate() {
-            let ([x,y,z,w], values) = self.program.vertex(&self.textures, inputs)?;
-            if w != 1. || !(-1.0..=1.0).contains(&z) { return None; }
-            let [near, far] = self.depth_range;
-            depths[i] = near + (z+1.)*0.5*(far-near);
-            for (dst, coord) in positions[i].iter_mut().zip([x,y]) {
-                let window = (coord+1.)*8.;
-                if !(0.0..=16.0).contains(&window) || window.fract() != 0. { return None; }
-                *dst = 2 * window as i32;
-            }
-            varyings[i] = values;
+        let [a,b,c] = attributes;
+        let vertices = [self.vertex(a)?, self.vertex(b)?, self.vertex(c)?];
+        self.rasterize(vertices.each_ref());
+        Some(())
+    }
+
+    /// Draw indexed triangles with the same position and texcoord mapping as
+    /// draw_triangle. Validate the entire element array before writing pixels.
+    pub fn draw_elements(&mut self, mode: Primitive, points: &[[u8; 2]], flip: [bool; 2],
+                         elements: Elements<'_>) -> Option<()> {
+        let indices: Vec<usize> = match elements {
+            Elements::Bytes(bytes) => bytes.iter().copied().map(usize::from).collect(),
+            Elements::Shorts(words) => words.iter().copied().map(usize::from).collect(),
+        };
+        let Some(&last) = indices.iter().max() else { return Some(()) };
+        if last >= points.len() { return None; }
+        let mut vertices = Vec::with_capacity(last+1);
+        vertices.resize_with(last+1, || None);
+        for &index in &indices {
+            if vertices[index].is_some() { continue; }
+            let point = points[index];
+            let (position, uv) = attributes(point, flip)?;
+            vertices[index] = Some(self.vertex(&[("position", &position), ("texcoord", &uv)])?);
         }
+        let mut draw = |order: [usize; 3]| {
+            self.rasterize(order.map(|i| vertices[i].as_ref().expect("validated element")));
+        };
+        match mode {
+            Primitive::Triangles => {
+                for &triangle in indices.as_chunks::<3>().0 { draw(triangle); }
+            }
+            Primitive::TriangleStrip => {
+                for (i, triple) in indices.array_windows::<3>().enumerate() {
+                    draw([triple[i%2], triple[1-i%2], triple[2]]);
+                }
+            }
+            Primitive::TriangleFan => {
+                for &[a,b] in indices[1..].array_windows::<2>() { draw([indices[0],a,b]); }
+            }
+        }
+        Some(())
+    }
+
+    fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
+        let ([x,y,z,w], varyings) = self.program.vertex(&self.textures, inputs)?;
+        if w != 1. || !(-1.0..=1.0).contains(&z) { return None; }
+        let [near, far] = self.depth_range;
+        let depth = near + (z+1.)*0.5*(far-near);
+        let mut position = [0; 2];
+        for (dst, coord) in position.iter_mut().zip([x,y]) {
+            let window = (coord+1.)*8.;
+            if !(0.0..=16.0).contains(&window) || window.fract() != 0. { return None; }
+            *dst = 2 * window as i32;
+        }
+        Some(Vertex { position, depth, varyings })
+    }
+
+    fn rasterize(&mut self, vertices: [&Vertex; 3]) {
+        let positions = vertices.map(|v| v.position);
+        let mut depths = vertices.map(|v| v.depth);
         let [a, mut b, mut c] = positions;
         let area = edge(a, b, c);
-        if area == 0 { return Some(()); }
-        let plane = Plane::setup(positions, &varyings);
+        if area == 0 { return; }
+        let plane = Plane::setup(positions, vertices.map(|v| v.varyings.as_slice()));
         if area < 0 {
             std::mem::swap(&mut b, &mut c);
             depths.swap(1, 2);
@@ -288,7 +349,6 @@ impl Context {
                 *pixel = color.map(|v| (v*255.).round_ties_even() as u8);
             }
         }
-        Some(())
     }
 
     /// Read an in-bounds, nonempty [x, y, width, height] rectangle, lowest row first.
@@ -308,6 +368,15 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_bad_index_rejects_the_whole_draw() {
+        let mut gl = Context::new(Texture::rgba8(1,1,&[255;4]).unwrap());
+        let quad = [[0,0],[16,0],[16,16],[0,16]];
+        let indices = Elements::Shorts(&[0,1,2,0,2,259]);
+        assert!(gl.draw_elements(Primitive::Triangles, &quad, [false;2], indices).is_none());
+        assert_eq!(gl.read_pixels([0,0,16,16]).unwrap(), [0;1024]);
+    }
 
     #[test]
     fn linear_filter_preserves_half_texel_precision_at_repeat_seams() {

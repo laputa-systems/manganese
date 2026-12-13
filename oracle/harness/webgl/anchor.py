@@ -75,8 +75,17 @@ def main() -> None:
         for peer in peers:
             if peer.ask(request) != expected:
                 raise ValueError(f'{peer.role} differs on dual texture gradients')
+        for kind in range(6):
+            indices = ([0,1,2,0,2,3], [0,1,3,2,2,2], [0,1,2,3,3,3])[kind%3]
+            request = bytes([19]) + header[1:] + bytes([0,kind, 0,0, 16,0, 16,16, 0,16, *indices])
+            expected = bytes([1]) + b''.join(
+                texels[(2*y+1)*5//32 * 3 + (2*x+1)*3//32] for y in range(16) for x in range(16))
+            for peer in peers:
+                if peer.ask(request) != expected:
+                    raise ValueError(f'{peer.role} differs on indexed quad {kind=}')
+        for peer in peers:
             peer.finish()
-    print('anchor 11 exact readbacks, 2816 RGBA pixels')
+    print('anchor 17 exact readbacks, 4352 RGBA pixels')
 
 
 if __name__ == '__main__':

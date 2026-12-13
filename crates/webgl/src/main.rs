@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use webgl::{Context, Filter, Program, Texture, Wrap};
+use webgl::{Context, Elements, Filter, Primitive, Program, Texture, Wrap};
 
 const MAX_RECORD: usize = 512;
 
@@ -11,7 +11,8 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
     let state = w & 64 != 0;
     let dual = w & 32 != 0;
     if transformed && dual { return None; }
-    let w = w & 31;
+    let indexed = w & 16 != 0;
+    let w = w & 15;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
     if dual {
@@ -31,9 +32,10 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         context.use_program(program);
     }
     context.clear([r,g,b,a]);
-    let (triangles, tail) = draws.as_chunks::<7>();
-    if !tail.is_empty() { return None; }
-    for &[flags, ax, ay, bx, by, cx, cy] in triangles {
+    let groups = draws.chunks_exact(if indexed { 16 } else { 7 });
+    if !groups.remainder().is_empty() { return None; }
+    for draw in groups {
+        let flags = draw[0];
         if flags > if state { 127 } else { 3 } { return None; }
         if state {
             context.blend(flags & 4 != 0);
@@ -42,7 +44,26 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
             let z = f32::from(flags >> 5) / 4.;
             context.depth_range(z, z)?;
         }
-        context.draw_triangle([[ax,ay], [bx,by], [cx,cy]], [flags & 1 != 0, flags & 2 != 0])?;
+        let flip = [flags & 1 != 0, flags & 2 != 0];
+        if indexed {
+            let mode = match draw[1] {
+                0 | 3 => Primitive::Triangles,
+                1 | 4 => Primitive::TriangleStrip,
+                2 | 5 => Primitive::TriangleFan,
+                _ => return None,
+            };
+            let points = draw[2..10].as_chunks::<2>().0;
+            if points.iter().flatten().any(|&v| v > 16) { return None; }
+            let indices = &draw[10..];
+            if draw[1] < 3 {
+                context.draw_elements(mode, points, flip, Elements::Bytes(indices))?;
+            } else {
+                let words = indices.first_chunk::<6>()?.map(u16::from);
+                context.draw_elements(mode, points, flip, Elements::Shorts(&words))?;
+            }
+        } else {
+            context.draw_triangle(*draw[1..].as_chunks::<2>().0.first_chunk()?, flip)?;
+        }
     }
     let mut output = vec![1];
     output.extend(context.read_pixels([x,y,rw,rh])?);
