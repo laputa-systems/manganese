@@ -26,7 +26,7 @@ while read -r public private; do
     set -- "$@" "-Wl,-y,$public,-y,$private"
 done < "$d/combined.symbols"
 cc -Wall -Werror -fPIC -fno-builtin -c "${0%/*}/private-libc.c" -o "$output/private-libc.o"
-if ! cc "$@" -Wl,--wrap=fopen,--wrap=access "$output/private-libc.o" -Wl,--whole-archive "$archive" -Wl,--no-whole-archive \
+if ! cc "$@" -Wl,--wrap=fopen,--wrap=access,--wrap=recv,--wrap=epoll_ctl,--wrap=signal,--wrap=fcntl "$output/private-libc.o" -Wl,--whole-archive "$archive" -Wl,--no-whole-archive \
     -Wl,-y,_Unwind_Resume,-y,_Unwind_RaiseException,-y,_Unwind_DeleteException \
     -Wl,-Map="$output/final.map" > "$output/trace" 2>&1; then
     tail -n 40 "$output/trace" >&2

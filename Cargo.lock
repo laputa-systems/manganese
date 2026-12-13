@@ -3996,6 +3996,7 @@ dependencies = [
 name = "sqlite"
 version = "0.1.0"
 dependencies = [
+ "services",
  "sha2 0.10.9",
  "turso_core",
  "turso_parser",

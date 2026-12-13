@@ -844,6 +844,23 @@ fn hsts_profile_restarts_and_hands_off_to_the_frozen_browser() {
 }
 
 #[test]
+fn hsts_profile_accepts_relative_user_data_directory() {
+    let root = Path::new("../../.work/tmp").join(format!("hsts-relative-{}", std::process::id()));
+    let default = root.join("Default");
+    std::fs::create_dir_all(&default).unwrap();
+    let path = default.join("TransportSecurity");
+    let relay = spawn_relay(RelayMode::Capture { response: Vec::new() });
+    let start = || NavigationService::start_with_profile(SocketAddr::from(([127, 0, 0, 1], 0)),
+        relay.address(), Arc::clone(relay.counter()), fixture_tls, root.clone());
+    std::fs::write(&path, br#"{"version":3,"sts":[]}"#).unwrap();
+    let error = start().err().expect("relative profile must read existing HSTS state");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    std::fs::write(&path, br#"{"version":2,"sts":[]}"#).unwrap();
+    start().unwrap().shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn hsts_profile_rejects_unreadable_state_without_overwriting_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("hsts-invalid-profile-{}", std::process::id()));

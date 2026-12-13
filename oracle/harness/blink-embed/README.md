@@ -432,8 +432,18 @@ The second exec as a non-root user drops namespace capabilities. The
 renderer gives Blink embedded ICU and snapshot data through memfds.
 Skia reopens Fontconfig's `/proc/self/fd/N` names during layout. Before
 installing the filter, the renderer retains read-only handles to the embedded
-font memfds after checking all four immutability seals. The private
-link wraps read-only `fopen` and `access(R_OK)` for those exact names.
+font memfds and replaces the bridge's writers with read-only handles.
+The bridge seals size and further seal changes. The process-host witness
+checks these seals and the access mode of every renderer font descriptor.
+Until the private archive is rebuilt, the x86-64 link adapter translates the
+old seal request only for the named font memfds. Remove the fcntl adapter
+when the prepared archive contains the updated bridge.
+
+The private link also turns Blink's one-shot input rearm into a delete
+and add with the original event data. It uses read for nonempty zero-flag
+receives and uses the x86-64 kernel SIGPIPE default disposition in the
+fork child. Remove those adapters when the retained pump and Rust spawn
+path issue those operations directly. The link wraps read-only `fopen` and `access(R_OK)` for those exact names.
 It duplicates existing handles and leaves all other calls to libc.
 Only the renderer populates this table. Remove the wrappers when the
 engine accepts font streams directly.

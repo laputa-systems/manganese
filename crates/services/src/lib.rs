@@ -11,6 +11,7 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::net::{RecvFlags, recv};
 
 mod bootstrap;
+pub mod file_task;
 mod exec_fds;
 mod network_greeting;
 mod node_link;

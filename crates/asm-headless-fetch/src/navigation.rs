@@ -381,6 +381,7 @@ struct CompletedNavigation {
 #[derive(Debug)]
 pub struct NavigationProfile {
     /// Chromium's user data directory, which contains `Default`.
+    /// Relative paths resolve against the caller's working directory at startup.
     pub directory: PathBuf,
     /// Chromium's `--disk-cache-dir` override. Without it, cache data lives in the profile.
     pub disk_cache_root: Option<PathBuf>,
@@ -672,8 +673,11 @@ impl NavigationService {
             false, std::time::Instant::now() + timeout)
     }
 
-    fn start_for_profile_until(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf,
+    fn start_for_profile_until(address: SocketAddr, transport: TransportConfig, mut profile: Option<NavigationProfile>, downloads: PathBuf,
         restore: bool, deadline: std::time::Instant) -> io::Result<Self> {
+        if let Some(profile) = &mut profile && profile.directory.is_relative() {
+            profile.directory = std::env::current_dir()?.join(&profile.directory);
+        }
         let session_lease = if restore {
             let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
             Some(profile_sessions::SessionLease::open(&profile.directory)?)

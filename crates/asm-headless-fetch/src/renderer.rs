@@ -1,8 +1,7 @@
 use std::io;
-use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use devtools_endpoint::endpoint::{DocumentScript, EventPublisher, RendererClient, RendererCommand, RendererRequest, monotonic_timestamp};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 use crate::socket_io::SocketReader;
@@ -31,9 +30,20 @@ impl crate::NavigationService {
 
 struct Renderer {
     stream: smol::Async<UnixStream>,
-    process: services::ProcessGuard,
+    _launcher: Launcher,
     clients: Vec<InspectorAttachment>,
     next_client: u32,
+}
+
+struct Launcher(Option<services::ProcessGuard>);
+
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        if let Some(process) = self.0.take()
+            && let Err(error) = process.finish() {
+            eprintln!("waiting for renderer launcher: {error}");
+        }
+    }
 }
 
 enum InspectorMessage {
@@ -72,13 +82,14 @@ impl Renderer {
             _ => (),
         }
         let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
+        let launcher = Launcher(Some(process));
         let socket = channel.into_stream();
         rustix::fs::fcntl_setfl(&socket, rustix::fs::fcntl_getfl(&socket)? | rustix::fs::OFlags::NONBLOCK)?;
         let stream = smol::Async::new_nonblocking(socket)?;
         let mut ready = [0];
         smol::future::or(SocketReader(&stream).read_exact(&mut ready), timeout()).await?;
         if ready != [1] { return Err(io::Error::other("invalid renderer sandbox greeting")); }
-        Ok(Self { stream, process, clients: Vec::new(), next_client: 0 })
+        Ok(Self { stream, _launcher: launcher, clients: Vec::new(), next_client: 0 })
     }
 
     async fn field(mut stream: &smol::Async<UnixStream>, data: &[u8]) -> io::Result<()> {
@@ -200,17 +211,6 @@ impl Renderer {
                     }
                 }
             }
-        }
-    }
-}
-
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        let _ = self.stream.get_ref().shutdown(Shutdown::Both);
-        let deadline = Instant::now() + Duration::from_millis(300);
-        while let Ok(None) = self.process.try_wait() {
-            if Instant::now() >= deadline { break; }
-            let _ = rustix::thread::nanosleep(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 2_000_000 });
         }
     }
 }
