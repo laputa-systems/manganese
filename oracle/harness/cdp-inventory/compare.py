@@ -1,7 +1,8 @@
 """Compare CDP errors, inspector domains and browser navigation against Hydrogen."""
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -134,6 +135,8 @@ class InventoryPage(RelayPage):
                 window.documentAgent = navigator.userAgent;
                 window.documentMetrics = [innerWidth, innerHeight, devicePixelRatio];
                 </script>'''.encode()
+        elif self.path in ('/reopen-first', '/reopen-second', '/reopen-third', '/reopen-branch'):
+            body = b'<!doctype html><p>Session history fixture</p>'
         elif self.path == '/third':
             body = b'<!doctype html><title>Third document</title><p>Third</p>'
         else:
@@ -330,6 +333,81 @@ def history_samples(client: Cdp, origin: str) -> dict:
     return observations
 
 
+def reopen_history_samples(launch: Callable[[bool], AbstractContextManager[Cdp]], origin: str) -> dict:
+    observations = {}
+    ids = Ids()
+
+    def wait_for_document(client: Cdp, page: str, url: str) -> None:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                if client.evaluate(page, '[location.href, document.readyState]') == [url, 'complete']:
+                    return
+            except CdpError as error:
+                if error.error.get('code') not in (-32000, -32601):
+                    raise
+            time.sleep(.05)
+        raise TimeoutError(f'document did not load {url}')
+
+    def select(client: Cdp, page: str, entry: dict) -> None:
+        client.send('Page.navigateToHistoryEntry', {'entryId': entry['id']}, session=page)
+        wait_for_document(client, page, entry['url'])
+
+    def record(client: Cdp, page: str, name: str) -> dict:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                state = client.send('Page.getNavigationHistory', session=page)
+                break
+            except CdpError as error:
+                if time.monotonic() >= deadline or error.error.get('code') != -32000:
+                    raise RuntimeError(f'{name}: {error}') from error
+                time.sleep(.05)
+        observations[name] = {
+            'currentIndex': state['currentIndex'],
+            'entries': [{**entry, 'id': ids('history entry', entry['id'])} for entry in state['entries']],
+        }
+        return state
+
+    def attach(client: Cdp, path: str) -> str:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            targets = client.send('Target.getTargets')['targetInfos']
+            target = next((item for item in targets if item['type'] == 'page' and item['url'] == origin + path), None)
+            if target:
+                page = client.send('Target.attachToTarget', {'targetId': target['targetId'], 'flatten': True})['sessionId']
+                client.send('Page.enable', session=page)
+                wait_for_document(client, page, origin + path)
+                return page
+            time.sleep(.05)
+        raise TimeoutError(f'restored page did not load {path}')
+
+    with launch(False) as client:
+        page = client.page()
+        client.send('Page.enable', session=page)
+        for path in ('/reopen-first', '/reopen-second', '/reopen-third'):
+            client.send('Page.navigate', {'url': origin + path}, session=page)
+            client.wait_event('Page.loadEventFired', page, timeout=15)
+        entries = client.send('Page.getNavigationHistory', session=page)['entries']
+        select(client, page, entries[-2])
+    with launch(True) as client:
+        page = attach(client, '/reopen-second')
+        state = record(client, page, 'reopened on the middle entry')
+        if len(state['entries']) < 3:
+            raise ValueError(f'reopened tab lost back or forward history: {state}')
+        select(client, page, state['entries'][state['currentIndex'] + 1])
+        record(client, page, 'forward after reopening')
+        select(client, page, next(entry for entry in state['entries'] if entry['url'] == origin + '/reopen-first'))
+        record(client, page, 'back after reopening')
+        client.send('Page.navigate', {'url': origin + '/reopen-branch'}, session=page)
+        client.wait_event('Page.loadEventFired', page, timeout=15)
+        record(client, page, 'branched after reopening')
+    ids = Ids()
+    with launch(True) as client:
+        record(client, attach(client, '/reopen-branch'), 'reopened after branching')
+    return observations
+
+
 def script_samples(client: Cdp, origin: str) -> dict:
     page = client.page()
     client.send('Page.enable', session=page)
@@ -472,20 +550,61 @@ def compare_samples(expected, actual) -> None:
     print(f'{len(expected)} replies, notifications and cross-domain observations matched Hydrogen', flush=True)
 
 
+def start_candidate(launcher: Path, profile: Path, relay: int, restore: bool) -> tuple[subprocess.Popen, Cdp]:
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        port = reservation.getsockname()[1]
+    args = [
+        launcher, ROOT / 'crates/asm-headless-fetch/data/root.der',
+        f'--user-data-dir={profile}', f'--disk-cache-dir={profile}/cache',
+        f'--remote-debugging-port={port}', f'--proxy-server=socks5://127.0.0.1:{relay}',
+    ]
+    if restore:
+        args.append('--restore-last-session')
+    process = subprocess.Popen(args, start_new_session=True)
+    try:
+        return process, Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
+    except BaseException:
+        stop(process)
+        raise
+
+
+def compare_reopen(hydrogen: Path, launcher: Path, scratch: Path, relay: int) -> None:
+    @contextmanager
+    def launch(browser: Path, profile: Path, candidate: bool, restore: bool) -> Iterator[Cdp]:
+        process, client = (start_candidate(browser, profile, relay, True) if candidate
+                           else start(browser, profile, restore))
+        try:
+            yield client
+            client.send('Browser.close')
+            if process.wait(timeout=15) != 0:
+                raise RuntimeError(f'{browser.name} did not close cleanly')
+        finally:
+            client.close()
+            stop(process)
+
+    origin = f'http://127.0.0.1:{relay}'
+    with tempfile.TemporaryDirectory(dir=scratch) as expected_profile, tempfile.TemporaryDirectory(dir=scratch) as actual_profile:
+        try:
+            expected = reopen_history_samples(lambda restore: launch(hydrogen, Path(expected_profile), False, restore), origin)
+        except (OSError, CdpError, ValueError) as error:
+            raise RuntimeError(f'Hydrogen history reopen: {error}') from error
+        try:
+            actual = reopen_history_samples(lambda restore: launch(launcher, Path(actual_profile), True, restore), origin)
+        except (OSError, CdpError, ValueError) as error:
+            raise RuntimeError(f'Manganese history reopen: {error}. Hydrogen observations: {expected!r}') from error
+        compare_samples(expected, actual)
+
+
 def compare(hydrogen: Path, launcher: Path, scratch: Path, relay: int, probe: str) -> None:
+    if probe == 'history_reopen':
+        compare_reopen(hydrogen, launcher, scratch, relay)
+        return
     with tempfile.TemporaryDirectory(dir=scratch) as expected_profile, tempfile.TemporaryDirectory(dir=scratch) as actual_profile:
         hydrogen_process, reference = start(hydrogen, Path(expected_profile), False)
         try:
-            with socket.socket() as reservation:
-                reservation.bind(('127.0.0.1', 0))
-                port = reservation.getsockname()[1]
-            candidate_process = subprocess.Popen([
-                launcher, ROOT / 'crates/asm-headless-fetch/data/root.der',
-                f'--user-data-dir={actual_profile}', f'--disk-cache-dir={actual_profile}/cache',
-                f'--remote-debugging-port={port}', f'--proxy-server=socks5://127.0.0.1:{relay}',
-            ], start_new_session=True)
+            candidate_process, candidate = start_candidate(launcher, Path(actual_profile), relay, False)
             try:
-                candidate = Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
                 try:
                     if probe in ('all', 'errors'):
                         error_samples(reference, candidate)
@@ -523,6 +642,8 @@ def compare(hydrogen: Path, launcher: Path, scratch: Path, relay: int, probe: st
         finally:
             reference.close()
             stop(hydrogen_process)
+    if probe == 'all':
+        compare_reopen(hydrogen, launcher, scratch, relay)
 
 
 def main() -> None:
@@ -532,7 +653,7 @@ def main() -> None:
     parser.add_argument('--hydrogen', type=Path, required=True, help='pinned Hydrogen executable')
     parser.add_argument('--launcher', type=Path, required=True, help='Cargo document_service with blink-renderer')
     parser.add_argument('--scratch', type=Path, required=True, help='short writable profile parent directory')
-    parser.add_argument('--probe', choices=('all', 'errors', 'inspector', 'dom', 'history', 'scripts', 'input', 'emulation'), default='all',
+    parser.add_argument('--probe', choices=('all', 'errors', 'inspector', 'dom', 'history', 'history_reopen', 'scripts', 'input', 'emulation'), default='all',
                         help='comparison to run (default: all)')
     if len(sys.argv) == 1:
         parser.print_help()

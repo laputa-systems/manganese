@@ -678,28 +678,24 @@ impl NavigationService {
             let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
             Some(profile_sessions::SessionLease::open(&profile.directory)?)
         } else { None };
-        let restored = session_lease.as_ref().map_or_else(Vec::new, |lease| lease.tabs().to_vec());
-        let has_restored = !restored.is_empty();
+        let has_restored = session_lease.as_ref().is_some_and(|lease| !lease.tabs().is_empty());
         let mut registry = if has_restored { launch::random_restore_registry() } else { launch::random_registry() };
         if let Some(lease) = &session_lease { registry.reserve_window_ids_through(lease.max_id()); }
-        if restore { registry.enable_session_history(); }
-        if has_restored {
-            let selected = session_lease.as_ref().expect("restored tabs have a session lease").selected_windows().clone();
+        if let Some(lease) = &session_lease {
             let mut selected_targets = std::collections::BTreeMap::new();
             let mut window_tabs = std::collections::BTreeMap::<i32, Vec<String>>::new();
-            let bounds = session_lease.as_ref().expect("restored tabs have a session lease").window_bounds().clone();
-            for tab in restored {
+            for (tab, history) in lease.tabs().iter().zip(lease.histories()) {
                 let window = tab.window_id;
-                let target = registry.restore_in_window_with_bounds(&tab.url, tab.namespace, window, bounds.get(&window).copied());
+                let target = registry.restore_history(history.clone(), tab.namespace.clone(), window, lease.window_bounds().get(&window).copied());
                 window_tabs.entry(window).or_default().push(target.id.clone());
             }
-            for (window, index) in selected {
+            for (&window, &index) in lease.selected_windows() {
                 if let Some(id) = window_tabs.get(&window).and_then(|tabs| tabs.get(index)) {
                     registry.activate(id);
                     selected_targets.insert(window, id.clone());
                 }
             }
-            if let Some(active) = session_lease.as_ref().and_then(|lease| lease.active_window()).and_then(|window| selected_targets.get(&window)) {
+            if let Some(active) = lease.active_window().and_then(|window| selected_targets.get(&window)) {
                 registry.activate(active);
             }
         }
@@ -963,7 +959,8 @@ impl NavigationService {
         if let Some(lease) = &self.session_lease {
             let session = self.endpoint.session_pages()?;
             let tabs: Vec<_> = session.pages.into_iter().map(|page| profile_sessions::SessionUpdate {
-                tab: profile_sessions::RestoredTab { window_id: page.window_id, url: page.url, namespace: page.namespace }, navigations: page.navigations,
+                tab: profile_sessions::RestoredTab { window_id: page.window_id, url: page.url, namespace: page.namespace },
+                navigations: profile_sessions::SessionNavigations::Snapshot(page.history),
             }).collect();
             lease.save_updates_with_session_state(&tabs, &session.selected_by_window, session.active_window, &session.window_bounds)?;
         }

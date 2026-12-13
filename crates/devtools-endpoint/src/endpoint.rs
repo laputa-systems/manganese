@@ -324,8 +324,8 @@ pub struct SessionPage {
     pub url: String,
     /// The tab's persisted storage namespace.
     pub namespace: String,
-    /// Navigations committed since restoration.
-    pub navigations: Vec<String>,
+    /// The navigation entries and selected index at shutdown.
+    pub history: profile_sessions::SessionHistory,
 }
 
 /// Pages in creation order and the selected page's index.
@@ -800,7 +800,7 @@ impl Endpoint {
     /// Returns live pages in creation order with window membership and per-window selection.
     ///
     /// # Errors
-    /// Rejects a page whose restore-session navigation sequence exceeded the supported bound.
+    /// Rejects a page whose history exceeds the supported snapshot size.
     pub fn session_pages(&self) -> io::Result<SessionPages> {
         let registry = self.handler.registry();
         let selected = registry.by_activity().into_iter().find(|target| target.kind == crate::registry::TargetKind::Page).map(|target| target.id.clone());
@@ -814,8 +814,8 @@ impl Endpoint {
             selected_by_window.insert(window, local_selected);
         }
         let pages = targets.into_iter().map(|target| {
-            let navigations = target.session_navigations().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
-            Ok(SessionPage { window_id: target.window_id(), url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations })
+            let history = target.session_history().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
+            Ok(SessionPage { window_id: target.window_id(), url: target.url.clone(), namespace: target.session_namespace().to_owned(), history })
         }).collect::<io::Result<Vec<_>>>()?;
         let active_window = (!selected_by_window.is_empty()).then_some(registry.active_window());
         let window_bounds = selected_by_window.keys().filter_map(|window| registry.window_bounds(*window).map(|bounds| (*window, bounds))).collect();
