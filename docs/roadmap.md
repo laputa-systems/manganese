@@ -16,7 +16,6 @@ This is the single plan for this repository: all current and future work, and th
 - **CDP opens (`cdp-domains` row).** History across profile reopen landed (merge `1f4be5ae`): with `--restore-last-session` the browser restores the selected entry and both directions of history, matching all five Hydrogen `history_reopen` observations. File input, JavaScript dialogs, popups, touch, permissions and extensions each need a Blink-side bridge (file-backed blob service, synchronous modal handoff, browser-owned `CreateNewWindow` targets, trusted touch dispatch, a renderer `PermissionService`, the MV3 runtime), so they wait on the rebuilt engine archive above.
 - **Next slice 2: the download-test flake.** Make the two `browser_session` download tests reliable under concurrent load.
 - **Then:**
-- **Known flake.** The download tests in `browser_session` (`downloads_reopen_after_sigkill_and_cancel_on_browser_close`, `a_published_download_is_reconciled_after_the_history_write_fails`) time out under concurrent load and pass alone or on rerun.
 - **Parked branches.** Each needs the owner to lift the video and AVIF pause before it is retried:
   - `origin/lane/avif` (`4fc62203`): AVIF with the retained AV1 decoder.
   - `origin/lane/video-av1` (`a821775c`) and `origin/lane/video-vpx` (`8f5cff26`): Rust decoder attempts kept as reference only (decision 20).
