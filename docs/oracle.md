@@ -142,7 +142,7 @@ The stateful assembly `crates/asm-cookies` drives the accepted `http1` client th
 
 Out of domain: `network::CookieSettings` third-party and blocking policy and the Blink `document.cookie` DOM binding are above the seam and belong to N12; non-ASCII `Domain` attributes abort the frozen net layer and are out of corpus; encrypted on-disk bytes are never compared. The assembly peer covers plain HTTP/1.1 GET on one loopback origin, one response and one follow-up request; TLS, HTTP/2, redirects, DNS, WebSocket schemes, real network policy and cross-site subresource SameSite enforcement are out.
 
-The http-cache box (N10) compares Chromium 156's `net::HttpCache` and `HttpCache::Transaction` over `HttpCache::DefaultBackend::InMemory` (`disk_cache::MemBackendImpl`) behind a recording backend, with `net::HttpTransactionFactory` replaced by a scripted network. Its source harness, `oracle/harness/http-cache/harness.cc`, links the oracle tree's net objects and records the backend operations in order, each network transaction's method, URL and headers, the served status line, headers and body, the cached/network/async flags, and the final stored entries. The candidate, `crates/http-cache`, ports `HttpCache::GenerateCacheKey`, the read/read-write/write/update mode selection, freshness and age, `Cache-Control`/`Expires`/`Pragma`, `Vary`, conditional revalidation and 304 merges, `HEAD`, stored-range service, unsafe-method invalidation, `no-store`, byte budgets with least-recently-used eviction, backend faults and restart. It stores its own compact description bytes, so the cache decisions are compared rather than Chromium's private pickle. The 614 seen / 307 holdout corpus and the 20,000-case fuzz cover the seam. The frozen-browser anchor is pending because no hook exposes `HttpCache` entry operations, revalidation requests or stored bytes; CDP's `responseServedFromCache` reports only whether a response came from cache. The on-disk format and profile compatibility are P05/P08, network policy and routing are N12, and non-canonical URL canonicalization, multi-range, `If-Range`, 416, sparse or truncated resumption, `No-Vary-Search` and zstd cache compression are outside the declared domain.
+The http-cache box (N10) compares Chromium 156's `net::HttpCache` and `HttpCache::Transaction` over `HttpCache::DefaultBackend::InMemory` (`disk_cache::MemBackendImpl`) behind a recording backend, with `net::HttpTransactionFactory` replaced by a scripted network. Its source harness, `oracle/harness/http-cache/harness.cc`, links the oracle tree's net objects and records the backend operations in order, each network transaction's method, URL and headers, the served status line, headers and body, the cached/network/async flags, and the final stored entries. The candidate, `crates/http-cache`, ports `HttpCache::GenerateCacheKey`, the read/read-write/write/update mode selection, freshness and age, `Cache-Control`/`Expires`/`Pragma`, `Vary`, conditional revalidation and 304 merges, `HEAD`, stored-range service, unsafe-method invalidation, `no-store`, byte budgets with least-recently-used eviction, backend faults and restart. It stores its own compact description bytes, so the cache decisions are compared rather than Chromium's private pickle. The 614 seen / 307 holdout corpus and the 20,000-case fuzz cover the seam. The frozen-browser anchor is pending. CDP's `responseServedFromCache` reports only whether a response came from cache, but Hydrogen's `--log-net-log` output records `HTTP_CACHE_OPEN_OR_CREATE_ENTRY` results, Simple Cache entry hashes, info and data reads and writes, and revalidation request headers. An anchor needs a replay of the scripted cases over a real origin, a mapping from those events to the recorded backend operations, and control of the browser clock for the age-dependent cases. The on-disk format and profile compatibility are P05/P08, network policy and routing are N12, and non-canonical URL canonicalization, multi-range, `If-Range`, 416, sparse or truncated resumption, `No-Vary-Search` and zstd cache compression are outside the declared domain.
 
 The net-policy box's first slice (N12) compares Chromium 156's `network::CookieSettings` over scripted `ContentSettingsForOneType` rules. Its source harness, `oracle/harness/net-policy/harness.cc`, constructs `CookieSettings` directly, applies the record's rule lists, scheme allowlists, secure-origin exceptions and third-party blocking flag, and records each request's setting, third-party allow mechanism, `SettingInfo` patterns and source, privacy setting, the four metadata flags, full and storage access, session-only, SameSite bypass and delete-on-exit; a domain query adds the legacy access/scope settings and semantics. The candidate, `crates/net-policy`, ports the content-settings pattern precedence, third-party blocking, scheme allowlists, storage access, legacy semantics, session-only and delete-on-exit, including the incognito/provider ordering the fuzz found. The 1,149 seen / 570 holdout corpus and the 20,000-case fuzz cover the cookie-access subset. The frozen-browser anchor is pending because CDP and the frozen browser expose no content-settings or policy-decision surface; `Network.getAllCookies` and `Storage.getCookies` report jar contents, not `GetCookieSetting`. CORS, CSP, mixed content, HSTS, referrer policy, CORB/ORB, COEP/CORP, private network access, auth and interception are later N12–N14 boxes; the jar's canonical and selection rules stay in `crates/cookies`; `IsCookieAccessible`, the 3PCD annotation, `GetStorageAccessStatus`, nonced or excluded partition keys, opaque top-frame origins and `SiteForCookies`, `file://` patterns, rule-expiry clock advances and URLs whose GURL and url-crate canonical forms differ are outside this request shape.
 
@@ -761,21 +761,31 @@ network request.
 
 The Simple Cache backend uses Chromium's age-and-size score and its 95% and 90%
 byte watermarks with the service's 32 MiB disk budget. Associated stream files
-evict together. The service also caps the disk at 256 entries. A torn entry
+evict together. There is no entry count limit, and each entry counts in whole
+256-byte blocks, as in Chromium. A torn entry
 fails the stream checks and an origin refill can replace it. Mutations remove
 the persisted index so Hydrogen rebuilds it from the surviving streams on reopen.
 The [frozen profile witness](../oracle/harness/http-cache-profile/witness.py)
 exercises the document and resource API in both writer orders and both candidate
 transports. It checks the origin sequence and response bodies for two documents,
 gzip resources, Vary selection by language and cookie, 304 revalidation, and the
-recovery of a torn stream while the index is damaged. Both writers also fill a
-32 MiB cache with uncompressed resources. The next browser observes an origin
-refill for the aged resource and a disk hit for the fresh document.
+recovery of a torn stream while the index is damaged. In a 32 MiB cache both
+writers evict the older of two large entries and keep an older small one. With
+either writer, the other browser adds a resource beside 300 small entries without
+evicting any, and both count 256-byte blocks when a write reaches the high
+watermark. `Network.clearBrowserCache` removes a cached document and resource,
+leaves the profile cookie, and the other browser refetches both after reopening.
+Chromium keeps recency in its index, which Manganese drops without reading, so
+Manganese orders a Hydrogen-written cache by file access time.
 [Chromium Simple Cache eviction](https://chromium.googlesource.com/chromium/src/+/refs/tags/156.0.8078.79/net/disk_cache/simple/simple_index.cc)
 
 Run the witness with the verified Hydrogen executable. If the worktree path
 would exceed Hydrogen's singleton socket limit, give its scratch directory a
-short path under `$HOME/.s/`.
+short path under `$HOME/.s/`. Chromium aborts requests in flight with
+`ERR_NETWORK_CHANGED` when a host interface appears or disappears, as container
+starts do. On such a host, run the live cases in a private network namespace by
+prefixing the command with
+`unshare -Urn sh -c '/sbin/ip link set lo up && exec "$@"' sh`.
 
 ```sh
 MANGANESE_FROZEN_BROWSER=/absolute/path/to/browser/chrome \

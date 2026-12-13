@@ -22,7 +22,6 @@ const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024;
 const HIGH_WATERMARK: u64 = MAX_CACHE_BYTES - MAX_CACHE_BYTES / 20;
 const LOW_WATERMARK: u64 = MAX_CACHE_BYTES - 2 * (MAX_CACHE_BYTES / 20);
 const ESTIMATED_ENTRY_OVERHEAD: u64 = 512;
-const MAX_CACHE_ENTRIES: usize = 256;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,7 +208,6 @@ impl SimpleCache {
     fn make_room(&self, key: &str, new_size: usize) -> io::Result<()> {
         let target = filename(key);
         let mut entries = BTreeMap::<String, EvictionEntry>::new();
-        let mut size = new_size as u64;
         for entry in fs::read_dir(&self.directory)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -229,24 +227,22 @@ impl SimpleCache {
             group.last_used = group.last_used.max(seconds_since_epoch(last_used));
             group.size = group.size.checked_add(info.len()).ok_or_else(storage_full)?;
             group.paths.push(entry.path());
-            size = size.checked_add(info.len()).ok_or_else(storage_full)?;
         }
-        let mut count = entries.len() + 1;
-        if size <= HIGH_WATERMARK && count <= MAX_CACHE_ENTRIES { return Ok(()); }
-        let byte_limit = if size > HIGH_WATERMARK { LOW_WATERMARK } else { HIGH_WATERMARK };
+        let mut size = entries.values().try_fold(accounted_size(new_size as u64), |total, entry| {
+            total.checked_add(accounted_size(entry.size))
+        }).ok_or_else(storage_full)?;
+        if size <= HIGH_WATERMARK { return Ok(()); }
         self.invalidate_index()?;
         let now = seconds_since_epoch(SystemTime::now());
         let mut oldest: Vec<_> = entries.into_iter().collect();
         oldest.sort_unstable_by_key(|(_, entry)| {
-            let rounded = entry.size.saturating_add(255) / 256 * 256;
-            let score = now.saturating_sub(entry.last_used).saturating_mul(rounded.saturating_add(ESTIMATED_ENTRY_OVERHEAD));
+            let score = now.saturating_sub(entry.last_used).saturating_mul(accounted_size(entry.size).saturating_add(ESTIMATED_ENTRY_OVERHEAD));
             (Reverse(score), entry.last_used)
         });
         for (_, entry) in oldest {
-            if size <= byte_limit && count <= MAX_CACHE_ENTRIES { break; }
+            if size <= LOW_WATERMARK { break; }
             for path in entry.paths { remove_if_present(&path)?; }
-            size -= entry.size;
-            count -= 1;
+            size -= accounted_size(entry.size);
         }
         Ok(())
     }
@@ -302,6 +298,10 @@ struct EvictionEntry {
     last_used: u64,
     size: u64,
     paths: Vec<PathBuf>,
+}
+
+fn accounted_size(bytes: u64) -> u64 {
+    bytes.div_ceil(256).saturating_mul(256)
 }
 
 fn seconds_since_epoch(time: SystemTime) -> u64 {
@@ -639,13 +639,29 @@ mod tests {
     }
 
     #[test]
+    fn small_entries_count_as_whole_blocks_against_the_byte_limit() {
+        let directory = directory();
+        let cache = SimpleCache::new(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let large = directory.join("ffffffffffffffff_0");
+        let file = fs::File::create(&large).unwrap();
+        file.set_len(HIGH_WATERMARK - 8192).unwrap();
+        file.set_times(fs::FileTimes::new().set_accessed(SystemTime::now() - std::time::Duration::from_secs(100))).unwrap();
+        for index in 0..40 { fs::write(directory.join(format!("{index:016x}_0")), b"x").unwrap(); }
+        cache.write("new", b"", b"body").unwrap();
+        assert!(!large.exists());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 41);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn replacement_counts_only_the_new_entry_size() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
         cache.write("key", b"headers", b"body").unwrap();
-        let entry_size = fs::metadata(cache.entry_path("key", "0")).unwrap().len();
+        let entry_size = accounted_size(fs::metadata(cache.entry_path("key", "0")).unwrap().len());
         let other = directory.join("0000000000000001_0");
-        fs::File::create(&other).unwrap().set_len(HIGH_WATERMARK - entry_size).unwrap();
+        fs::File::create(&other).unwrap().set_len((HIGH_WATERMARK - entry_size) / 256 * 256).unwrap();
         cache.write("key", b"headers", b"data").unwrap();
         assert_eq!(cache.read("key").unwrap().unwrap().body, b"data");
         assert!(other.exists());
@@ -666,13 +682,13 @@ mod tests {
     }
 
     #[test]
-    fn evicts_at_the_entry_count_limit_and_refuses_oversized_streams() {
+    fn keeps_every_entry_under_the_byte_limit_and_refuses_oversized_streams() {
         let directory = directory();
         let cache = SimpleCache::new(&directory);
         fs::create_dir_all(&directory).unwrap();
-        for index in 0..256 { fs::write(directory.join(format!("{index:016x}_0")), b"").unwrap(); }
+        for index in 0..2000 { fs::write(directory.join(format!("{index:016x}_0")), b"x").unwrap(); }
         cache.write("new", b"", b"body").unwrap();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), MAX_CACHE_ENTRIES);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2001);
         assert_eq!(cache.read("new").unwrap().unwrap().body, b"body");
         cache.clear().unwrap();
         assert_eq!(cache.write("new", b"", &vec![0; 4 * 1024 * 1024]).unwrap_err().kind(), ErrorKind::InvalidInput);

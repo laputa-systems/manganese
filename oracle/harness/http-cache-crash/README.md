@@ -17,6 +17,8 @@ before the interrupted kill. The candidate leaves no stream in this case and
 restarts with an unconditional GET.
 After a completed response, both candidate transports reopen the finalized stream
 without reaching the origin.
+With `MANGANESE_FROZEN_BROWSER` set, the test instead runs both handoffs: one
+browser is killed and the other reopens the profile, in each order.
 
 ```sh
 cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \

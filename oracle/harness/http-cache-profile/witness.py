@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 from threading import Thread
-from time import monotonic
+from time import monotonic, time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'devtools-endpoint'))
 from document_cache_restart import Cdp, browser_session, fixture, run_interruptible
@@ -19,6 +19,8 @@ ORIGIN = 'http://forms.test'
 ETAG = '"resource-revalidation"'
 DOCUMENTS = ('first', 'second')
 CACHE_BYTES = 32 * 1024 * 1024
+SMALL_ENTRIES = 300
+HIGH_WATERMARK = CACHE_BYTES - CACHE_BYTES // 20
 PRESSURE_BODY = b'<!-- eviction -->' * (3 * 1024 * 1024 // len(b'<!-- eviction -->'))
 
 
@@ -86,15 +88,70 @@ def evict(root: Path, writer: Path | None, reader: Path | None, relay: str,
     (profile / 'Default').mkdir(parents=True)
     print('case', root, relay, flush=True)
     cache = disk / 'Default/Cache/Cache_Data'
-    old = 'pressure-old'
+    victim, younger = 'pressure-victim', 'pressure-younger'
+    tiny = 'pressure-tiny'
     with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
         page = open_page(client, writer)
         document = navigate(client, page, 'second', False)
-        fetch(client, page, document, writer, old, 'en', len(PRESSURE_BODY))
-    old_entry = entry_path(cache, old)
-    assert old_entry.stat().st_size > len(PRESSURE_BODY), old_entry
-    os.utime(old_entry, (1, old_entry.stat().st_mtime))
+        for path, size in ((victim, len(PRESSURE_BODY)), (younger, len(PRESSURE_BODY)), (tiny, 1)):
+            fetch(client, page, document, writer, path, 'en', size)
+    for path, atime in ((tiny, 1), (victim, 2), (younger, int(time()) - 3600)):
+        entry = entry_path(cache, path)
+        os.utime(entry, (atime, entry.stat().st_mtime))
     (cache / 'index-dir/the-real-index').unlink(missing_ok=True)
+
+    fillers = [f'pressure-{i}' for i in range(8)]
+    trigger = 'pressure-trigger'
+    with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', True)
+        for path in fillers:
+            fetch(client, page, document, writer, path, 'en', len(PRESSURE_BODY))
+        fetch(client, page, document, writer, trigger, 'en', 1024 * 1024)
+    fetched = ('second', victim, younger, tiny, *fillers, trigger)
+    evicted = [path for path in fetched if not entry_path(cache, path).is_file()]
+    assert evicted == [victim], evicted
+
+    with browser_session(reader, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, reader)
+        document = navigate(client, page, 'second', True)
+        fetch(client, page, document, reader, tiny, 'en', 1)
+        fetch(client, page, document, reader, younger, 'en', len(PRESSURE_BODY))
+        fetch(client, page, document, reader, victim, 'en', len(PRESSURE_BODY))
+    assert requests == [(path, None, None) for path in ('second', victim, younger, tiny, *fillers, trigger, victim)], requests
+    name = 'Hydrogen' if writer else 'Manganese'
+    print(f'{name} eviction at 32 MiB: older large entry removed, oldest small and younger large entries survive',
+          file=sys.stderr, flush=True)
+
+
+def populate(root: Path, writer: Path | None, reader: Path | None, relay: str,
+             requests: list[tuple[str, str | None, str | None]]) -> None:
+    profile, disk = root / 'profile', root / 'disk'
+    (profile / 'Default').mkdir(parents=True)
+    print('case', root, relay, flush=True)
+    cache = disk / 'Default/Cache/Cache_Data'
+    smalls = [f'pressure-small-{i}' for i in range(SMALL_ENTRIES)]
+    extra = 'pressure-small-extra'
+    with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', False)
+        for path in smalls:
+            fetch(client, page, document, writer, path, 'en', 1)
+    with browser_session(reader, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, reader)
+        document = navigate(client, page, 'second', True)
+        fetch(client, page, document, reader, extra, 'en', 1)
+    evicted = [path for path in ('second', *smalls, extra) if not entry_path(cache, path).is_file()]
+    assert not evicted, f'{len(evicted)} of {SMALL_ENTRIES} small entries evicted under the byte limit'
+    with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
+        page = open_page(client, writer)
+        document = navigate(client, page, 'second', True)
+        for path in (smalls[0], smalls[-1], extra):
+            fetch(client, page, document, writer, path, 'en', 1)
+    assert requests == [(path, None, None) for path in ('second', *smalls, extra)], requests[-5:]
+    name = 'Hydrogen' if reader else 'Manganese'
+    print(f'{name} write beside {SMALL_ENTRIES} small entries under 32 MiB: every entry survives',
+          file=sys.stderr, flush=True)
 
     fillers = [f'pressure-{i}' for i in range(10)]
     with browser_session(writer, profile, disk, relay, disk_size=CACHE_BYTES) as client:
@@ -102,19 +159,58 @@ def evict(root: Path, writer: Path | None, reader: Path | None, relay: str,
         document = navigate(client, page, 'second', True)
         for path in fillers:
             fetch(client, page, document, writer, path, 'en', len(PRESSURE_BODY))
-        navigate(client, page, 'first', False)
-    assert not old_entry.exists(), f'{old_entry} survived after writes crossed the byte limit'
-    data_size = sum(entry.stat().st_size for entry in cache.glob('*_0'))
-    assert data_size <= CACHE_BYTES, data_size
-    assert len([path for path in fillers if entry_path(cache, path).is_file()]) >= 7
-
+    (cache / 'index-dir/the-real-index').unlink(missing_ok=True)
+    last_used = int(time()) - 3600
+    for entry in cache.glob('*_0'):
+        os.utime(entry, (last_used, entry.stat().st_mtime))
+    sizes = [entry.stat().st_size for entry in cache.glob('*_0')]
+    raw, rounded = sum(sizes), sum((size + 255) // 256 * 256 for size in sizes)
+    overhead = entry_path(cache, smalls[0]).stat().st_size - 1
+    boundary = HIGH_WATERMARK - raw - (rounded - raw) // 2
+    trigger = f'pressure-fill-{boundary - overhead}'
+    assert rounded < HIGH_WATERMARK and rounded - raw > 8192 and boundary < CACHE_BYTES // 8, (raw, rounded, boundary)
     with browser_session(reader, profile, disk, relay, disk_size=CACHE_BYTES) as client:
         page = open_page(client, reader)
+        document = navigate(client, page, 'second', True)
+        fetch(client, page, document, reader, trigger, 'en', boundary - overhead)
+    stored = raw + entry_path(cache, trigger).stat().st_size
+    evicted = [path for path in ('second', *smalls, extra, *fillers, trigger) if not entry_path(cache, path).is_file()]
+    assert len(evicted) == 1 and evicted[0] in fillers, (evicted, raw, rounded, stored)
+    print(f'{name} rounds entry sizes at the watermark: one large entry evicted',
+          file=sys.stderr, flush=True)
+
+
+def clear(root: Path, clearer: Path | None, peer: Path | None, relay: str,
+          requests: list[tuple[str, str | None, str | None]]) -> None:
+    profile, disk = root / 'profile', root / 'disk'
+    (profile / 'Default').mkdir(parents=True)
+    print('case', root, relay, flush=True)
+    cache = disk / 'Default/Cache/Cache_Data'
+    with browser_session(peer, profile, disk, relay) as client:
+        page = open_page(client, peer)
+        document = navigate(client, page, 'first', False)
+        fetch(client, page, document, peer, 'vary', 'en', 'language=en;cookie=cache=fixture')
+    assert all(entry_path(cache, path).is_file() for path in ('first', 'vary'))
+
+    with browser_session(clearer, profile, disk, relay) as client:
+        page = open_page(client, clearer)
         document = navigate(client, page, 'first', True)
-        fetch(client, page, document, reader, old, 'en', len(PRESSURE_BODY))
-    assert requests == [(path, None, None) for path in ('second', old, *fillers, 'first', old)], requests
-    name = 'Hydrogen' if writer else 'Manganese'
-    print(f'{name} eviction at 32 MiB: aged resource removed, fresh document hits, aged resource refetched',
+        fetch(client, page, document, clearer, 'vary', 'en', 'language=en;cookie=cache=fixture')
+        other_page = open_page(client, clearer)
+        client.send('Network.clearBrowserCache', session=other_page, timeout=5)
+        navigate(client, page, 'second', False)
+    assert not any(entry_path(cache, path).exists() for path in ('first', 'vary'))
+    assert entry_path(cache, 'second').is_file()
+
+    with browser_session(peer, profile, disk, relay) as client:
+        page = open_page(client, peer)
+        document = navigate(client, page, 'second', True)
+        fetch(client, page, document, peer, 'vary', 'en', 'language=en;cookie=cache=fixture')
+        navigate(client, page, 'first', False)
+    assert requests == [('first', None, None), ('vary', 'en', None), ('second', None, None),
+                        ('vary', 'en', None), ('first', None, None)], requests
+    name = 'Hydrogen' if clearer else 'Manganese'
+    print(f'{name} clear: document and resource removed, new document hits after reopen, profile cookie survives',
           file=sys.stderr, flush=True)
 
 
@@ -148,7 +244,10 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
                 self.send_header('Vary', 'Accept-Language, Cookie')
             if pressure:
                 self.send_header('Content-Type', 'text/plain')
-                wire = PRESSURE_BODY
+                size = (int(path.removeprefix('pressure-fill-')) if path.startswith('pressure-fill-')
+                        else 1 if path == 'pressure-tiny' or path.startswith('pressure-small-')
+                        else 1024 * 1024 if path == 'pressure-trigger' else None)
+                wire = PRESSURE_BODY[:size]
             elif path in DOCUMENTS:
                 self.send_header('Content-Type', 'text/html')
                 if path == 'first':
@@ -196,6 +295,7 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
                 assert f'{ORIGIN}/torn'.encode() in stored, entry
                 entry.write_bytes(stored[:-12])
                 index = cache / 'index-dir/the-real-index'
+                assert index.is_file() is (writer is not None), index
                 index.parent.mkdir(exist_ok=True)
                 index.write_bytes(b'damaged Simple Cache index')
 
@@ -204,10 +304,14 @@ def run(root: Path, browser: Path, candidate_first: bool) -> None:
                     ('stale', None, ETAG), ('torn', None, None)]
         assert requests == expected, (requests, expected)
         writer_name = 'Manganese' if candidate_first else 'Hydrogen'
-        print(f'{writer_name} writer: two documents, Vary miss, 304, torn entry miss, index recovery, final hits',
+        print(f'{writer_name} writer: two documents, Vary miss, 304, torn entry miss, corrupt index, final hits',
               file=sys.stderr, flush=True)
         requests.clear()
         evict(root / 'eviction', writer, reader, relay, requests)
+        requests.clear()
+        populate(root / 'populated', writer, reader, relay, requests)
+        requests.clear()
+        clear(root / 'clear', writer, reader, relay, requests)
 
 
 def main() -> None:
