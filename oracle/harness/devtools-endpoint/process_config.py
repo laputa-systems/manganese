@@ -149,6 +149,7 @@ def verify(frozen: Path, launcher: Path, root: Path) -> None:
         ([str(anchor)], '--proxy-bypass-list=*', 'expected <-loopback>'),
         ([str(anchor)], '--ozone-platform=wayland', 'cannot open a window'),
         ([str(anchor)], 'data:text/plain,start', 'cannot open a data start URL'),
+        ([str(anchor), '--restore-last-session'], 'http://start.invalid/', 'cannot restore the last session and open a start URL'),
         ([str(anchor)], '--remote-debugging-port=0', 'expected a nonzero DevTools port'),
         ([str(anchor)], '--proxy-server=socks5://proxy.invalid:1080', 'expected a numeric SOCKS5 relay address'),
         (['--network-role'], '--user-data-dir=/profile', 'unexpected network role argument'),

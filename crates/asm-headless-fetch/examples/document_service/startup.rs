@@ -129,6 +129,9 @@ impl Launch {
                 _ => (),
             }
         }
+        if browser.restore && browser.start_url.as_ref().is_some_and(|url| url.as_str() != "about:blank") {
+            return Err(invalid("cannot restore the last session and open a start URL"));
+        }
         browser.startup_trace = categories.map(|categories| {
             StartupTraceConfig::from_switches(&categories, duration.as_deref(), format.as_deref(), file.as_deref())
         }).transpose()?;

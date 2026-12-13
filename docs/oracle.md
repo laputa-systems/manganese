@@ -2664,8 +2664,8 @@ no effect yet, including `--force-prefers-reduced-motion` and
 ignoring a value would change what the launch asked for: a relay that is not a
 numeric loopback SOCKS5 address, a proxy bypass list other than `<-loopback>`,
 `--ozone-platform=wayland`, a zero or unreadable DevTools port, a relative
-profile or cache directory, and a start URL that is not `about:blank`, HTTP or
-HTTPS.
+profile or cache directory, a start URL that is not `about:blank`, HTTP or
+HTTPS, and `--restore-last-session` with an HTTP or HTTPS start URL.
 
 SIGTERM shuts down as `Browser.close` does, and the browser exits 0. A second
 SIGTERM kills it. SIGINT and SIGHUP keep their default effect, although
@@ -2673,7 +2673,10 @@ Hydrogen also exits 0 on those. Hydrogen's SIGTERM path does not commit cookies
 set in the last 30 seconds; Manganese commits them.
 
 When the network process dies, the browser logs `Network service crashed or was
-terminated, restarting service.` and starts another, as often as it happens. A
+terminated, restarting service.` and starts another. It waits longer, up to one
+second, each time a replacement dies within ten seconds, and gives up after 16
+such restarts in a row, so a process that cannot stay up does not restart without
+end. A
 navigation still waiting for its response fails with `net::ERR_ABORTED`, a
 response cut off in its body fails with `net::ERR_FAILED`, and committed
 persistent cookies and the disk cache carry over.

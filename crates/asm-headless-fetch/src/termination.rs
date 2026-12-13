@@ -12,7 +12,8 @@ static REQUEST_END: AtomicI32 = AtomicI32::new(-1);
 pub struct Termination(Async<OwnedFd>);
 
 impl Termination {
-    /// Takes over SIGTERM for this process. Call before starting threads, which inherit the mask.
+    /// Takes over SIGTERM for this process and, as Chromium's startup does, clears the inherited
+    /// signal mask. Call before starting threads, which inherit the mask.
     ///
     /// # Errors
     /// Rejects a second installation and reports a failure to open the wake socket or set the

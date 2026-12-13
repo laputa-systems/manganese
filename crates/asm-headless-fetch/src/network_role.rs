@@ -524,7 +524,6 @@ impl NetworkRole {
         Ok(role)
     }
 
-
     /// Starts the supplied executable in its network role, with a private control connection on stdin.
     ///
     /// # Errors

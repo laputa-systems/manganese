@@ -20,10 +20,34 @@ use crate::network_trace::browser_mark;
 use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, NativeNotice, NavigationParcel};
 use crate::network_role::cookie_persistence::{BrowserStore, ManagementRows, ResourceContext, ResourceCookies};
 use crate::network_role::native_service::cookie_list::SameSiteContext;
-use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel};
+use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundParcel, Supervision, storage};
 use crate::debugger_cookies;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
+const RESTARTS_IN_A_ROW: u32 = 16;
+const SETTLED_SESSION: Duration = Duration::from_secs(10);
+const RESTART_BACKOFF: Duration = Duration::from_millis(100);
+const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Bounds the replacement of a network process that keeps dying soon after it starts.
+#[derive(Debug, Default)]
+struct Restarts {
+    in_a_row: u32,
+}
+
+impl Restarts {
+    /// The wait before replacing a session that lasted `lived`, or `None` to give up.
+    fn delay(&mut self, lived: Duration) -> Option<Duration> {
+        if lived >= SETTLED_SESSION { self.in_a_row = 0; }
+        if self.in_a_row == RESTARTS_IN_A_ROW { return None; }
+        let delay = match self.in_a_row.checked_sub(1) {
+            None => Duration::ZERO,
+            Some(doublings) => (RESTART_BACKOFF * (1 << doublings.min(4))).min(MAX_RESTART_BACKOFF),
+        };
+        self.in_a_row += 1;
+        Some(delay)
+    }
+}
 
 /// The session closed before the network process had its cookie state.
 #[derive(Debug)]
@@ -311,7 +335,9 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
     let supervision = role.take_supervision();
     let mut sequence = 0;
     let deadline = OnceCell::new();
+    let mut restarts = Restarts::default();
     let (result, process, broker) = loop {
+        let started = Instant::now();
         let pid = role.pid();
         let storage = role.storage_client();
         let (socket, process, broker, launched_at) = role.into_session();
@@ -353,27 +379,25 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
         if !lost { break (result, process, broker); }
         // A process that closed its socket without exiting is terminated at the deadline.
         let _ = wait_for_worker_exit(process, Instant::now() + EXIT_REPORT_GRACE).await;
-        close_file_broker(broker).await?;
-        let closing = || control_sender.is_closed();
-        if !closing() {
-            browser_log::error(format_args!("Network service crashed or was terminated, restarting service."));
-            for request in active.into_values() {
-                let code = if request.navigation && !request.observed_head { crate::cdp::ERR_ABORTED } else { crate::cdp::ERR_FAILED };
-                let _ = request.result.try_send(Err(RequestError::Network(code).into()));
+        let replacement = match close_file_broker(broker).await {
+            Ok(()) if !control_sender.is_closed() => {
+                restart(&supervision, restarts.delay(started.elapsed()), storage, active, &control_sender).await
             }
-            match supervision.replace(storage).await {
-                Ok(next) if !closing() => { role = next; continue; }
-                Ok(next) => drop(next),
-                Err(error) => {
+            closed => closed.map(|()| None),
+        };
+        match replacement {
+            Ok(Some(next)) if !control_sender.is_closed() => role = next,
+            stopped => {
+                if let Err(error) = &stopped {
                     browser_log::error(format_args!("Network service session failed: {error}"));
-                    close_inboxes(&requests, &native, &cookie_queries, &controls);
-                    return Err(error);
                 }
+                close_inboxes(&requests, &native, &cookie_queries, &controls);
+                let deadline = *deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
+                let closed = close_store(store, deadline).await;
+                stopped.map(drop)?;
+                return closed;
             }
         }
-        close_inboxes(&requests, &native, &cookie_queries, &controls);
-        let deadline = *deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
-        return close_store(store, deadline).await;
     };
     close_inboxes(&requests, &native, &cookie_queries, &controls);
     let result = match result {
@@ -394,6 +418,20 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
     // A supervisor's SIGTERM to the process group ends both processes at once.
     if status.success() || status.signal() == Some(libc::SIGTERM) { Ok(()) }
     else { Err(io::Error::other(format!("network process exited with {status}"))) }
+}
+
+/// Fails what the lost session was carrying and replaces it, unless the browser closes first.
+async fn restart(supervision: &Supervision, delay: Option<Duration>, storage: Option<storage::Client>,
+    active: HashMap<u64, ActiveRequest<'_>>, control_sender: &Sender<Control>) -> io::Result<Option<NetworkRole>> {
+    for request in active.into_values() {
+        let code = if request.navigation && !request.observed_head { crate::cdp::ERR_ABORTED } else { crate::cdp::ERR_FAILED };
+        let _ = request.result.try_send(Err(RequestError::Network(code).into()));
+    }
+    let delay = delay.ok_or_else(|| io::Error::other("the network process keeps dying"))?;
+    browser_log::error(format_args!("Network service crashed or was terminated, restarting service."));
+    let closed = async { control_sender.closed().await; true };
+    if smol::future::or(closed, async { smol::Timer::after(delay).await; false }).await { return Ok(None); }
+    supervision.replace(storage).await.map(Some)
 }
 
 fn close_inboxes(requests: &Receiver<Request>, native: &Receiver<NativeRequest>, cookie_queries: &Receiver<CookieRequest>, controls: &Receiver<Control>) {
@@ -848,6 +886,16 @@ mod tests {
     use std::io::Write as _;
     use std::process::Command;
     use std::time::Duration;
+
+    #[test]
+    fn a_network_process_that_keeps_dying_is_replaced_more_slowly_and_then_left_dead() {
+        let mut restarts = Restarts::default();
+        let mut delays = std::iter::from_fn(|| restarts.delay(Duration::ZERO)).take(100).collect::<Vec<_>>();
+        assert_eq!(delays.len(), RESTARTS_IN_A_ROW as usize);
+        assert_eq!(delays[..3], [Duration::ZERO, RESTART_BACKOFF, RESTART_BACKOFF * 2]);
+        assert_eq!(delays.pop(), Some(MAX_RESTART_BACKOFF));
+        assert_eq!(restarts.delay(SETTLED_SESSION), Some(Duration::ZERO), "a session that stayed up starts the count again");
+    }
 
     #[test]
     fn native_head_restores_filtered_headers_in_their_original_order() {
