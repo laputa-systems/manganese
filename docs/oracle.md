@@ -3146,28 +3146,36 @@ qualified schema and provider.
 
 ### What remains for the full M3 `profile-format` box
 
-- IndexedDB: the store does not migrate
-  schema versions 3 and 4, run version-change transactions (creating, renaming or deleting
-  databases, object stores and indexes), inject generated keys into inline key paths, handle blobs
-  and the blob journals, read values over 64 KiB (blob-wrapped or Snappy-compressed) or value
-  shapes outside the subset above, run the tombstone sweeper or record corruption in
-  `corruption_info.json`. Chromium 156 also has an SQLite IndexedDB backend behind a rollout; the
-  frozen browser used LevelDB for this origin. The vendored engine's memtable `get` matches user
-  keys by bytes rather than by the comparator, which differs from LevelDB only for distinct
-  encodings that `idb_cmp1` calls equal (for example the number keys 0 and -0); no case writes
-  such keys.
-- The Local Storage owner and live cookie jar have bidirectional profile evidence. The full box
-  still needs the browser storage service (P03, P04, P07, P10), including partitioned keys and
-  renderer consumers, and qualification of signed-in profiles.
-- Contract 5.3 also names service workers, cache and signed-in sessions, and contract
-  8.4 names a full profile disk and restart; none of those surfaces are part of this bounded
-  witness. The other SQLite stores in a Hydrogen profile (History, Favicons, Top Sites, Shortcuts,
-  Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
-  Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
-  `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
-  LevelDB stores (`shared_proto_db`, Sync Data, Site Characteristics,
-  BudgetDatabase and the commerce databases) have no consumer yet.
-- The golden-box corpus/scoreboard for `profile-format` is still open.
+- Live IndexedDB needs a renderer factory and transaction bridge to the browser's storage owner.
+  Version changes, generated inline key injection, external objects and their blob journals, and
+  the remaining structured clone values need that boundary before they can be qualified in the
+  candidate launcher. The offline LevelDB owner covers the schema-5 operations above. Older
+  schemas, the alternate SQLite backend, comparator-equivalent key encodings, corruption sidecars
+  and background tombstone cleanup have no fixture in the declared profile handoff.
+- Service-worker registrations and Cache Storage need a worker provider and browser store binding.
+  The current engine bridge constructs an invalid service-worker network provider. File System
+  Access/OPFS and partitioned storage buckets, quota, eviction and persistence grants also need the
+  renderer-to-browser storage and permission protocols (P03 and P04).
+- The [HTTP disk cache](#http-disk-cache-profile-handoff),
+  [download checkpoint](#document-downloads), and [session restore](#local-storage-over-leveldb)
+  handoffs have dedicated bidirectional witnesses. Their remaining workflow and backend gaps stay
+  with their respective owners.
+- The frozen requirements exclude bookmarks from appliance use. P08 makes a bookmark owner
+  conditional on a workflow that needs it. A retained bookmark workflow would require an owner
+  decision and an appliance witness.
+- A real signed-in profile and the headed/headless appliance transition still require the owner's
+  qualified environment and a login workflow with test credentials. Synthetic cookie and device
+  password handoffs cover storage operations. Form save and autofill need the renderer form bridge.
+  Password account storage, WebAuthn, and desktop key providers require a retained workflow and
+  corresponding evidence before broadening the Linux basic device-store qualification.
+- The P05 inventory includes auxiliary databases that the declared handoff does not open, such as
+  Favicons, Top Sites, Shortcuts, Web Data, Account Web Data, Login Data For Account, Network Action
+  Predictor, Trust Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
+  `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`. It also includes
+  the LevelDB stores `shared_proto_db`, Sync Data, Site Characteristics, BudgetDatabase and the
+  commerce databases. A declared consumer and representative native fixture would be needed to
+  qualify updates to any of these stores. The profile-format golden-box corpus and scoreboard also
+  remain open under the frozen-evidence rules.
 
 ## Moving one box to parity
 

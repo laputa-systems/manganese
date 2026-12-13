@@ -145,6 +145,7 @@ impl std::error::Error for Error {
 mod http_allowance;
 mod local_state;
 
+#[doc(inline)]
 pub use local_state::LocalState;
 
 /// A Preferences document loaded from one profile.
