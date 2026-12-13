@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
-case ${1-} in renderer|static_renderer) ;; *) echo "usage: $0 renderer|static_renderer" >&2; exit 2 ;; esac
+case ${1-} in
+    renderer|static_renderer) probe=blink-embed/$1.py ;;
+    cdp_inventory) probe=cdp-inventory/compare.py ;;
+    *) echo "usage: $0 renderer|static_renderer|cdp_inventory [probe options]" >&2; exit 2 ;;
+esac
+shift
 export TMPDIR="$PWD/.work/tmp"
 export BLINK_ENGINE="${BLINK_ENGINE:-$TMPDIR/exe-lto}" CARGO_TARGET_DIR="$TMPDIR/target" RUSTC_WRAPPER=kache
 export BLINK_LINK_OUTPUT="$TMPDIR/blink-link"
@@ -22,5 +27,5 @@ exec docker run --rm --network none --security-opt seccomp=unconfined --user "$(
     -v "$PWD:/lane:ro" -v "$TMPDIR:/scratch" -v "$hydrogen:$browser:ro" -e HOME=/scratch -e TMPDIR=/scratch \
     -e FONTCONFIG_PATH="$browser/fontconfig" -e FONTCONFIG_FILE="$browser/fontconfig/fonts.conf" \
     --entrypoint python3 sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \
-    -B "/lane/oracle/harness/blink-embed/$1.py" --hydrogen "$browser/chrome" \
-    --launcher /scratch/target/x86_64-unknown-linux-musl/debug/examples/document_service --scratch /scratch
+    -B "/lane/oracle/harness/$probe" --hydrogen "$browser/chrome" \
+    --launcher /scratch/target/x86_64-unknown-linux-musl/debug/examples/document_service --scratch /scratch "$@"

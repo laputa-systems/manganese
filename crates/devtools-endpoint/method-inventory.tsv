@@ -1,25 +1,25 @@
 method	route	source	reason
-Accessibility.enable	pending	trace	Accessibility domain has no handler
-Accessibility.getFullAXTree	pending	trace	Accessibility tree extraction has no handler
-Accessibility.getPartialAXTree	pending	trace	Accessibility subtree extraction has no handler
+Accessibility.enable	renderer	trace
+Accessibility.getFullAXTree	renderer	trace
+Accessibility.getPartialAXTree	renderer	trace
 Browser.cancelDownload	native	harness:devtools-endpoint/document_download.py
 Browser.close	native	contract:4.3; S09
 Browser.crash	pending	contract:7.4	Browser crash control has no handler
 Browser.getVersion	native	trace
 Browser.getWindowForTarget	native	harness:session-storage/window_roundtrip.py
 Browser.setDownloadBehavior	native	trace
-DOM.describeNode	pending	trace	Node description is not wired to the renderer
-DOM.enable	pending	trace	DOM notifications are not wired to the endpoint
+DOM.describeNode	renderer	trace
+DOM.enable	renderer	trace
 DOM.getBoxModel	renderer	trace
-DOM.getContentQuads	pending	trace	Content quads are not wired to the renderer
+DOM.getContentQuads	renderer	trace
 DOM.getDocument	renderer	trace
-DOM.getFrameOwner	pending	trace	Frame owner lookup is not wired to the renderer
-DOM.getNodeForLocation	pending	trace	Node hit testing is not wired to the renderer
+DOM.getFrameOwner	renderer	trace
+DOM.getNodeForLocation	renderer	trace
 DOM.getOuterHTML	renderer	harness:blink-embed/renderer.py
-DOM.querySelector	pending	trace	Node selector queries are not wired to the renderer
-DOM.resolveNode	pending	trace	Remote node resolution is not wired to the renderer
-DOM.scrollIntoViewIfNeeded	pending	trace	Node scrolling is not wired to the renderer
-DOM.setFileInputFiles	pending	trace	File input assignment has no handler
+DOM.querySelector	renderer	trace
+DOM.resolveNode	renderer	trace
+DOM.scrollIntoViewIfNeeded	renderer	trace
+DOM.setFileInputFiles	pending	trace	Requires browser-authorized file handles and a renderer blob service
 DOMStorage.clear	native	harness:dom-storage/witness.py
 DOMStorage.disable	native	harness:dom-storage/witness.py
 DOMStorage.enable	native	harness:dom-storage/witness.py
@@ -60,19 +60,19 @@ Network.setCookies	native	harness:https/cookie_management.py
 Network.setExtraHTTPHeaders	native	harness:http-cache-range/witness.py
 Network.setUserAgentOverride	pending	trace	User-agent overrides have no handler
 Network.streamResourceContent	native	harness:network-stream-content/witness.py
-Page.addScriptToEvaluateOnNewDocument	pending	trace	Document-start scripts have no handler
+Page.addScriptToEvaluateOnNewDocument	native	trace
 Page.bringToFront	pending	trace	Page foregrounding has no handler
 Page.captureScreenshot	renderer	trace
-Page.createIsolatedWorld	pending	trace	Isolated world creation has no handler
+Page.createIsolatedWorld	renderer	trace
 Page.disable	native	test:asm-headless-fetch/tests/cdp_delivery.rs
 Page.enable	native	trace
-Page.getFrameTree	pending	trace	Frame tree inspection has no handler
-Page.getNavigationHistory	pending	S03; harness:session-storage/history.py	Navigation history queries have no handler
+Page.getFrameTree	renderer	trace
+Page.getNavigationHistory	native	S03; harness:session-storage/history.py
 Page.handleJavaScriptDialog	pending	trace	JavaScript dialog control has no handler
 Page.navigate	native	trace
-Page.navigateToHistoryEntry	pending	S03; harness:session-storage/history.py	History traversal has no handler
+Page.navigateToHistoryEntry	native	S03; harness:session-storage/history.py
 Page.printToPDF	pending	S08	Printing and PDF are excluded
-Page.reload	pending	S03	Reload has no handler
+Page.reload	native	S03
 Page.setFontFamilies	pending	trace	Font overrides have no handler
 Page.setLifecycleEventsEnabled	native	trace
 Runtime.callFunctionOn	inspector	trace

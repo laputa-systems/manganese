@@ -75,6 +75,7 @@ pub(crate) struct SessionSink {
     download_events: AtomicBool,
     cache_disabled: AtomicBool,
     extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    pub(crate) scripts: Mutex<Vec<crate::endpoint::DocumentScript>>,
     active: AtomicBool,
     closed: Sender<()>,
     closed_receiver: Receiver<()>,
@@ -241,6 +242,7 @@ impl Handler {
             page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             extra_headers: Mutex::default(),
+            scripts: Mutex::default(),
             active: AtomicBool::new(true),
             closed, closed_receiver,
             session_id: None,
@@ -273,7 +275,7 @@ impl Handler {
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let (closed, closed_receiver) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
-            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), active: AtomicBool::new(true),
+            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), scripts: Mutex::default(), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             closed, closed_receiver,
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
@@ -548,7 +550,9 @@ impl Handler {
         if let Some(sender) = &self.navigation
             && (target.url.starts_with("http://") || target.url.starts_with("https://"))
         {
-            let command = NavigationCommand { target_id: target.id.clone(), url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Vec::new(),
+            let command = NavigationCommand { target_id: target.id.clone(), kind: crate::registry::NavigationKind::Initial(target.history.entries[target.history.current].id),
+                reload_script: None,
+                url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Vec::new(),
                 reply: Some(NavigationReply::Initial), target_closed: target.closed(),
                 registry: Arc::downgrade(&self.registry), admission: None };
             if !sender.try_send(command) {
@@ -709,8 +713,16 @@ impl Handler {
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
         let renderer = self.registry().get(target)?.lifecycle.renderer().cloned();
+        if let Some(result) = crate::cdp::document_script(message, sink.session_id.is_some()) {
+            let reply = match result {
+                Ok((id, script, immediate)) => Self::register_document_script(sink, renderer, id, script, immediate),
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         if let Some(sender) = renderer && let Some((id, method)) = crate::cdp::inspector_command(message) {
-            let command = crate::endpoint::RendererCommand { id, method, message: message.to_vec(), sink: Arc::downgrade(sink) };
+            let request = crate::endpoint::RendererRequest::Protocol { method, message: message.to_vec() };
+            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) };
             drop(sender.try_send(command));
             return Some(Answer { reply: Vec::new(), enabled_network: false });
         }
@@ -807,6 +819,13 @@ impl Handler {
 
     pub(crate) fn handle_navigation(&self, session: &Session, sink: &Arc<SessionSink>, message: &[u8]) -> Option<Answer> {
         let (Some(sender), Session::Page(target_id)) = (&self.navigation, session) else { return None; };
+        if let Some(command) = crate::cdp::history_command(message, sink.session_id.is_some()) {
+            let reply = match command {
+                Ok((id, command)) => self.handle_history(sender, target_id, sink, id, command)?,
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         let target_closed = {
             let registry = self.registry();
             let target = registry.get(target_id)?;
@@ -816,12 +835,73 @@ impl Handler {
         match crate::cdp::navigation_request(message, sink.session_id.is_some())? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok(crate::cdp::NavigateRequest { id, url, referrer }) => {
-                let command = NavigationCommand { target_id: target_id.clone(), url, referrer, cache_policy: self.cache_policy(target_id), extra_headers: self.extra_headers(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
+                let command = NavigationCommand { target_id: target_id.clone(), kind: crate::registry::NavigationKind::New,
+                    reload_script: None,
+                    url, referrer, cache_policy: self.cache_policy(target_id), extra_headers: self.extra_headers(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
                     registry: Arc::downgrade(&self.registry), admission: None };
                 let _ = sender.try_send(command);
                 Some(Answer { reply: Vec::new(), enabled_network: false })
             }
         }
+    }
+
+    fn handle_history(&self, sender: &NavigationSender, target_id: &str, sink: &Arc<SessionSink>,
+        id: i32, command: crate::cdp::HistoryCommand) -> Option<Vec<u8>> {
+        use crate::{cdp::HistoryCommand, endpoint::CachePolicy, registry::NavigationKind};
+        let registry = self.registry();
+        let target = registry.get(target_id).filter(|target| target.kind == TargetKind::Page)?;
+        let current = &target.history.entries[target.history.current];
+        let (kind, entry, bypass, reload_script) = match command {
+            HistoryCommand::Read => return Some(crate::cdp::history_reply(id, &target.history)),
+            HistoryCommand::Traverse(entry) => {
+                let Some(entry) = target.history.entries.iter().find(|item| item.id == entry) else {
+                    return Some(crate::cdp::history_invalid(id, "No entry with passed id"));
+                };
+                if entry.id == current.id { return Some(crate::cdp::discovery_reply(id)); }
+                (NavigationKind::Traverse(entry.id), entry, false, None)
+            }
+            HistoryCommand::Reload { bypass, loader, script } => {
+                if loader.as_deref().is_some_and(|loader| target.lifecycle.loader() != Some(loader)) {
+                    return Some(crate::cdp::history_invalid(id, "Reload was discarded because the page already navigated"));
+                }
+                if script.as_ref().is_some_and(|script| script.len() > 1 << 20) {
+                    return Some(crate::cdp::history_invalid(id, "Reload script exceeds the document script limit"));
+                }
+                (NavigationKind::Reload(current.id), current, bypass, script.filter(|script| !script.is_empty()))
+            }
+        };
+        let url = entry.url.clone();
+        let target_closed = target.closed();
+        drop(registry);
+        let cache_policy = match self.cache_policy(target_id) {
+            _ if bypass => CachePolicy::Bypass,
+            CachePolicy::Default if matches!(kind, NavigationKind::Reload(_)) => CachePolicy::Validate,
+            policy => policy,
+        };
+        let command = NavigationCommand { target_id: target_id.to_owned(), kind, reload_script, url, referrer: None, cache_policy,
+            extra_headers: self.extra_headers(target_id), reply: Some(NavigationReply::PageControl { id, sink: Arc::downgrade(sink) }),
+            target_closed, registry: Arc::downgrade(&self.registry), admission: None };
+        let _ = sender.try_send(command);
+        Some(Vec::new())
+    }
+
+    fn register_document_script(sink: &Arc<SessionSink>, renderer: Option<Sender<crate::endpoint::RendererCommand>>,
+        id: i32, mut script: crate::endpoint::DocumentScript, immediate: bool) -> Vec<u8> {
+        let mut scripts = sink.scripts.lock().expect("document scripts are not poisoned");
+        let bytes = scripts.iter().map(|script| script.source.len() + script.world.len()).sum::<usize>();
+        if scripts.len() == 128 || bytes + script.source.len() + script.world.len() > 1 << 20 {
+            return crate::cdp::history_invalid(id, "Document script limit exceeded");
+        }
+        script.identifier = scripts.len() as u32 + 1;
+        let identifier = script.identifier;
+        scripts.push(script.clone());
+        drop(scripts);
+        if let Some(renderer) = renderer.filter(|_| immediate) {
+            let request = crate::endpoint::RendererRequest::AddScript(script);
+            let _ = renderer.try_send(crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) });
+            return Vec::new();
+        }
+        crate::cdp::document_script_reply(id, identifier)
     }
 }
 

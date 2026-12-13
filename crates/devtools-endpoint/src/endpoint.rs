@@ -61,6 +61,8 @@ pub struct NavigationResult {
 pub enum CachePolicy {
     /// Use the normal document request policy.
     Default,
+    /// Revalidate a cached response before reloading the document.
+    Validate,
     /// Bypass cache for the document request.
     Bypass,
 }
@@ -91,6 +93,8 @@ pub struct NavigationReferrer {
 /// Dropping an unanswered debugger command reports an error to its session.
 pub struct NavigationCommand {
     pub(crate) target_id: String,
+    pub(crate) kind: crate::registry::NavigationKind,
+    pub(crate) reload_script: Option<String>,
     pub(crate) url: String,
     pub(crate) referrer: Option<NavigationReferrer>,
     pub(crate) cache_policy: CachePolicy,
@@ -124,6 +128,7 @@ impl NavigationSender {
 
 pub(crate) enum NavigationReply {
     Command { id: i32, sink: Weak<SessionSink> },
+    PageControl { id: i32, sink: Weak<SessionSink> },
     Initial,
 }
 
@@ -224,6 +229,8 @@ impl NavigationCommand {
     pub fn url(&self) -> &str { &self.url }
     /// The referrer supplied by the debugger, if one was supplied.
     pub fn referrer(&self) -> Option<&NavigationReferrer> { self.referrer.as_ref() }
+    /// Script supplied to run in the newly reloaded document.
+    pub fn reload_script(&self) -> Option<&str> { self.reload_script.as_deref() }
     /// The initiating target's current URL, if the target still exists.
     pub fn current_url(&self) -> Option<String> {
         let registry = self.registry.upgrade()?;
@@ -253,7 +260,7 @@ impl NavigationCommand {
     pub fn commit_loader(&self, url: &str, chain: Option<Vec<Vec<u8>>>, loader: &str) -> bool {
         let Some(registry) = self.registry.upgrade() else { return false; };
         let mut registry = registry.lock().expect("the target registry is not poisoned");
-        if !registry.commit_navigation(&self.target_id, &self.target_closed, url, chain) { return false; }
+        if !registry.commit_navigation(&self.target_id, &self.target_closed, self.kind, url, &self.url, chain) { return false; }
         let target = registry.get_mut(&self.target_id).expect("the committed target exists");
         let sinks = target.lifecycle.replace(&self.target_id, loader);
         drop(registry);
@@ -269,6 +276,7 @@ impl NavigationCommand {
     pub fn respond(mut self, result: NavigationResult) -> bool {
         match self.reply.take().expect("a navigation can only be answered once") {
             NavigationReply::Command { id, sink } => sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::navigation_result(id, &result))),
+            NavigationReply::PageControl { id, sink } => sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::discovery_reply(id))),
             NavigationReply::Initial => !self.target_closed.is_closed(),
         }
     }
@@ -276,7 +284,7 @@ impl NavigationCommand {
 
 impl Drop for NavigationCommand {
     fn drop(&mut self) {
-        if let Some(NavigationReply::Command { id, sink }) = self.reply.take() && let Some(sink) = sink.upgrade() {
+        if let Some(NavigationReply::Command { id, sink } | NavigationReply::PageControl { id, sink }) = self.reply.take() && let Some(sink) = sink.upgrade() {
             sink.push(&crate::cdp::navigation_error(id));
         }
     }
@@ -358,14 +366,29 @@ pub struct EventPublisher(Weak<Handler>);
 /// One inspector command bound to its originating DevTools session.
 pub struct RendererCommand {
     pub id: i32,
-    pub method: String,
-    pub message: Vec<u8>,
+    pub request: RendererRequest,
     pub(crate) sink: Weak<SessionSink>,
+}
+
+/// A browser-validated document-start script registered by one DevTools session.
+#[derive(Clone, Debug)]
+pub struct DocumentScript {
+    pub identifier: u32,
+    pub source: String,
+    pub world: String,
+    pub command_line: bool,
+}
+
+/// The commands admitted to a live renderer.
+#[derive(Debug)]
+pub enum RendererRequest {
+    Protocol { method: String, message: Vec<u8> },
+    AddScript(DocumentScript),
 }
 
 impl std::fmt::Debug for RendererCommand {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("RendererCommand").field("id", &self.id).field("method", &self.method).finish_non_exhaustive()
+        formatter.debug_struct("RendererCommand").field("id", &self.id).finish_non_exhaustive()
     }
 }
 
@@ -415,6 +438,16 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Snapshots the live attachments' scripts before starting the document's renderer.
+    pub fn document_scripts(&self, frame: &str) -> Vec<(RendererClient, Vec<DocumentScript>)> {
+        let Some(handler) = self.0.upgrade() else { return Vec::new(); };
+        handler.subscribers(&Session::Page(frame.to_owned())).into_iter().filter_map(|sink| {
+            if !sink.is_active() { return None; }
+            let scripts = sink.scripts.lock().expect("document scripts are not poisoned");
+            (!scripts.is_empty()).then(|| (RendererClient(Arc::downgrade(&sink)), scripts.clone()))
+        }).collect()
+    }
+
     /// Resolves a renderer request only while its page and loader are current.
     pub fn committed_document(&self, frame_id: &str, loader_id: &str) -> Option<CommittedDocument> {
         let handler = self.0.upgrade()?;
@@ -427,12 +460,14 @@ impl EventPublisher {
     }
 
     /// Installs the inspector only while the renderer's loader remains current.
-    pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2]) -> bool {
+    pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2],
+        title: String) -> bool {
         let Some(handler) = self.0.upgrade() else { return false; };
         let page = Session::Page(frame.to_owned());
         let mut registry = handler.registry();
         let Some(target) = registry.get_mut(frame) else { return false; };
         if !target.lifecycle.rendered(frame, loader, commands, times) { return false; }
+        target.history.entries[target.history.current].title = title;
         for (name, time) in ["domContentEventFired", "loadEventFired"].into_iter().zip(times) {
             handler.publish_page(&page, &format!(r#"{{"method":"Page.{name}","params":{{"timestamp":{time}}}}}"#));
         }
@@ -744,7 +779,7 @@ impl Endpoint {
         }
         let pages = targets.into_iter().map(|target| {
             let navigations = target.session_navigations().ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "session navigation limit exceeded"))?;
-            Ok(SessionPage { window_id: target.window_id(), url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations: navigations.to_vec() })
+            Ok(SessionPage { window_id: target.window_id(), url: target.url.clone(), namespace: target.session_namespace().to_owned(), navigations })
         }).collect::<io::Result<Vec<_>>>()?;
         let active_window = (!selected_by_window.is_empty()).then_some(registry.active_window());
         let window_bounds = selected_by_window.keys().filter_map(|window| registry.window_bounds(*window).map(|bounds| (*window, bounds))).collect();

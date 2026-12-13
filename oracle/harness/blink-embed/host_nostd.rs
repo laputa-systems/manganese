@@ -16,12 +16,14 @@ struct NavigationInput {
     body: *const u8,
     body_size: usize,
     status: i32,
+    loader_id: *const u8,
 }
 
 unsafe extern "C" {
     #[cfg(feature = "std")]
     safe fn manganese_blink_in_brp_pool(address: usize) -> bool;
-    fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool, host: *mut c_void,
+    fn manganese_blink_run(icu_fd: i32, snapshot_fd: i32, enable_script: bool,
+        prepare: Option<unsafe extern "C" fn(*mut c_void, *mut [u8; 32]) -> i32>, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, navigation: *const NavigationInput, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
@@ -178,7 +180,7 @@ fn session(frame: &mut Frame, events: bool) -> Result<(), ()> {
         fill(body.get_mut(..body_len).ok_or(())?)?;
         url[url_len] = 0;
         mime[mime_len] = 0;
-        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len, status: 200 };
+        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len, status: 200, loader_id: core::ptr::null() };
         commit(frame, Some(document), false, true, events)?;
     }
 }
@@ -214,7 +216,7 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
                     Err(()) => return 1,
                 }
             }
-            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size, status: 200 };
+            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size, status: 200, loader_id: core::ptr::null() };
             commit(&mut frame, Some(doc), false, false, false)
         }
         Documents::Baseline | Documents::Script => commit(&mut frame, None, matches!(docs, Documents::Script), false, false),
@@ -261,5 +263,5 @@ pub unsafe extern "C" fn run(argc: i32, argv: *const *const u8) -> i32 {
     let Ok(snapshot) = EmbeddedFile::new(c"manganese-v8-snapshot", V8_SNAPSHOT) else { return 1; };
     // SAFETY: the bridge owns both descriptors and synchronously drives documents before releasing its frame.
     unsafe { manganese_blink_run(icu.into_raw(), snapshot.into_raw(), matches!(documents, Documents::Script | Documents::SessionScript),
-        (&raw mut documents).cast(), drive) }
+        None, (&raw mut documents).cast(), drive) }
 }
