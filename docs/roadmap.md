@@ -312,7 +312,7 @@ Blink supplies the DOM, parser, style, layout, paint and Oilpan. V8 supplies Jav
 | `cdp-domains` | S02 to S08, S10, S12 to S14 | |
 | `static-renderer` (*asm*) | M6 | JS-off pages match Hydrogen's screenshots and layout dumps |
 | `renderer-integration` (*asm*) | M6 exit | Retained Blink and V8 drive page requests, storage, input and graphics through their production bindings. The WPT subset, extension suite and CDP DOM and Runtime transcripts qualify the assembled renderer. |
-| `intl` | H07 | Verify observable Intl output against the frozen browser. |
+| `intl` | H07 | Done for headless JS Intl (`lane/intl` `e8c3be5c`): the retained renderer matched frozen Hydrogen on 21,850 `Runtime.evaluate` observations (792 seen, 1,056 holdout, 20,000 seeded fuzz, two persona defaults) with ICU 78.2 and CLDR 48 and identical ICU data; `oracle/harness/intl/compare.py`. Open: Rust-side i18n consumers, headed mode, broader F16 |
 
 The pinned Chromium production graph builds V8's main engine as source sets.
 Its `//v8:v8` group has no standalone archive. The source defines
