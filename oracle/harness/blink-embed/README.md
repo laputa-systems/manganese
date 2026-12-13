@@ -203,8 +203,9 @@ not connected to the ordinary product launcher.
 
 ## Experimental private allocator link
 
-The executable ThinLTO replay links but crashes during the ICU, font and
-snapshot phase. It is a diagnostic only. The filtered relocatable link
+The executable ThinLTO replay supplies the launcher's native archive.
+It needs the libc buffer transfers described below during startup.
+The filtered relocatable link
 alone leaves unresolved references because it retains callers that the
 executable link dropped. For example, the executable discards
 `cookie_access_result.o` and the relocatable route still requires
@@ -354,12 +355,25 @@ python3 -B oracle/harness/blink-embed/renderer.py --hydrogen "$browser/chrome" \
   --scratch /scratch
 ```
 
+The comparison checks seven observations per document. It compares lifecycle
+order and the initial text, reads the same DOM node before and after a V8
+mutation, and checks the mutation result, an awaited promise and a thrown
+exception. The isolated resource test closes one frame without an inspector
+and another after inspecting the title set by an inline script. Each child
+must exit successfully within two seconds and the parent's descriptors,
+role threads and child PIDs must return to baseline.
+
 Each completed top-level response starts a fresh, unsandboxed renderer
 for its page. The browser sends the final URL, HTTP status, MIME type
 and body through a private socket. Blink's frame callbacks establish
 DOMContentLoaded and load order. The browser accepts the events and
 attaches the command queue only for the current loader. One retained
 DevTools session per document handles Runtime.evaluate, DOM.getDocument
-and DOM.getOuterHTML. Replacing the loader or closing the target retires
+and DOM.getOuterHTML. The bridge implements Blink's DevToolsAgent client
+and registers the main-thread V8 inspector and InspectorDOMAgent. Blink's
+full WebDevToolsAgentImpl also constructs InspectorOverlayAgent, which
+dereferences the layer-tree debug state even though a non-composited
+widget returns null. The bridge disposes the agent before closing the view.
+Replacing the loader or closing the target retires
 the session. This slice covers static responses with inline scripts and
 does not provide subresource loading or per-client inspector isolation.

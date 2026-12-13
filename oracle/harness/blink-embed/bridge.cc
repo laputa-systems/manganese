@@ -174,7 +174,7 @@ bool RunPageCallback(LiveFrame& live, std::string& exception) {
 extern "C" int manganese_blink_dispatch(void* handle, int id, const char* method,
     const uint8_t* data, size_t length, char* output, size_t capacity) {
   auto& live = *static_cast<LiveFrame*>(handle);
-  if (!live.inspector) live.inspector = std::make_unique<Inspector>(live.frame);
+  if (!live.inspector) live.inspector = std::make_unique<Inspector>(live.frame, live.agent->Isolate());
   return live.inspector->Send(id, method, data, length, output, capacity);
 }
 #endif
