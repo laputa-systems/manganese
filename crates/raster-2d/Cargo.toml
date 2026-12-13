@@ -9,4 +9,4 @@ tiny-skia = { git = "https://github.com/laputa-systems/tiny-skia", rev = "5d1e69
 
 [dev-dependencies]
 png = "=0.18.1"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
