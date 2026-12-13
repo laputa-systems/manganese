@@ -2,12 +2,13 @@ pub(crate) mod cache;
 
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use smol::Async;
@@ -32,9 +33,7 @@ pub(crate) enum Request {
 
 impl Client {
     pub(crate) fn new(stream: UnixStream) -> io::Result<Self> {
-        let timeout = Some(Duration::from_secs(10));
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+        rustix::fs::fcntl_setfl(&stream, rustix::fs::fcntl_getfl(&stream)? | rustix::fs::OFlags::NONBLOCK)?;
         Ok(Self(Arc::new(Mutex::new(Some(stream)))))
     }
 
@@ -42,13 +41,14 @@ impl Client {
         let bytes = serde_json_lenient::to_vec(&request)?;
         if bytes.len() > LIMIT || data.len() > LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
         let mut slot = self.0.lock().map_err(|_| protocol("network storage stopped"))?;
-        let mut stream = slot.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        stream.write_all(&(bytes.len() as u32).to_le_bytes())?;
-        stream.write_all(&(data.len() as u32).to_le_bytes())?;
-        stream.write_all(&bytes)?;
-        stream.write_all(data)?;
+        let stream = slot.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        send_all(&stream, &(bytes.len() as u32).to_le_bytes(), deadline)?;
+        send_all(&stream, &(data.len() as u32).to_le_bytes(), deadline)?;
+        send_all(&stream, &bytes, deadline)?;
+        send_all(&stream, data, deadline)?;
         let mut header = [0; 4];
-        stream.read_exact(&mut header)?;
+        receive_all(&stream, &mut header, deadline)?;
         let length = i32::from_le_bytes(header);
         if length < 0 {
             *slot = Some(stream);
@@ -56,10 +56,64 @@ impl Client {
         }
         if length as usize > LIMIT { return Err(protocol("oversized storage reply")); }
         let mut reply = vec![0; length as usize];
-        stream.read_exact(&mut reply)?;
+        receive_all(&stream, &mut reply, deadline)?;
         *slot = Some(stream);
         Ok(reply)
     }
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline.checked_duration_since(Instant::now()).ok_or(io::ErrorKind::TimedOut.into())
+}
+
+fn receive_all(stream: &UnixStream, mut bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    while !bytes.is_empty() {
+        let timeout = remaining(deadline)?.try_into().map_err(io::Error::other)?;
+        match rustix::io::read(stream, &mut *bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(rustix::io::Errno::AGAIN) => match poll(&mut [PollFd::new(stream, PollFlags::IN)], Some(&timeout)) {
+                Err(rustix::io::Errno::INTR) => continue,
+                result => { result?; }
+            },
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn send_all(mut stream: &UnixStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    use rustix::event::epoll;
+    let mut writable = None;
+    while !bytes.is_empty() {
+        let timeout = remaining(deadline)?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let fd = match &writable {
+                    Some(fd) => fd,
+                    None => {
+                        let fd = epoll::create(epoll::CreateFlags::empty())?;
+                        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                        epoll::add(&fd, stream, epoll::EventData::new_u64(0), epoll::EventFlags::OUT)?;
+                        writable.insert(fd)
+                    }
+                }.as_raw_fd();
+                let mut event = libc::epoll_event { events: 0, u64: 0 };
+                // SAFETY: one writable event and no signal mask are supplied for the bounded wait.
+                if unsafe { libc::epoll_pwait(fd, &raw mut event, 1, timeout.as_millis() as i32, std::ptr::null()) } < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 impl NetworkRole {
@@ -173,5 +227,24 @@ pub(super) async fn serve(socket: Option<UnixStream>, output: LogOutput) -> io::
             Ok(_) => return Err(protocol("oversized storage response")),
             Err(error) => stream.write_all(&(-error.raw_os_error().unwrap_or(libc::EIO)).to_le_bytes()).await?,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stalled_storage_peer_bounds_both_directions() -> io::Result<()> {
+        let (socket, _idle) = services::role_stream_pair()?;
+        let client = Client::new(socket)?;
+        let slot = client.0.lock().unwrap();
+        let stream = slot.as_ref().unwrap();
+        assert!(rustix::fs::fcntl_getfl(stream)?.contains(rustix::fs::OFlags::NONBLOCK));
+        let deadline = || Instant::now() + Duration::from_millis(25);
+        assert_eq!(receive_all(stream, &mut [0], deadline()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let bytes = vec![0; LIMIT];
+        assert_eq!(send_all(stream, &bytes, deadline()).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        Ok(())
     }
 }

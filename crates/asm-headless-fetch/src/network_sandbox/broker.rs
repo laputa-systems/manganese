@@ -1,6 +1,6 @@
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::io::{self, IoSlice, IoSliceMut, Read};
+use std::io::{self, IoSlice, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -12,9 +12,9 @@ use std::thread::JoinHandle;
 
 use rustix::fs::{self, AtFlags, Mode, OFlags, ResolveFlags};
 use rustix::io::{Errno, retry_on_intr};
-use rustix::net::{AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+use rustix::net::{AddressFamily, AncillaryDrain, RecvAncillaryMessage, RecvFlags,
     SendAncillaryBuffer, SendAncillaryMessage, SendFlags, Shutdown, SocketFlags, SocketType,
-    recvmsg, sendmsg, shutdown, socketpair};
+    sendmsg, shutdown, socketpair};
 use services::shared_memory::{ReadOnlyMapping, ReadOnlyRegion, WritableRegion};
 
 const PATH: usize = libc::PATH_MAX as usize;
@@ -41,16 +41,37 @@ fn send(socket: &OwnedFd, bytes: &[u8], handles: &[BorrowedFd<'_>]) -> rustix::i
 }
 
 fn receive(socket: &OwnedFd, bytes: &mut [u8], handles: &mut [Option<OwnedFd>], flags: RecvFlags) -> rustix::io::Result<usize> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let msg = retry_on_intr(|| recvmsg(socket, &mut [IoSliceMut::new(bytes)], &mut control, flags))?;
+    use rustix::event::{PollFd, PollFlags, poll};
+    #[repr(C)]
+    struct Control {
+        alignment: [libc::cmsghdr; 0],
+        bytes: [u8; rustix::cmsg_space!(ScmRights(2))],
+    }
+    let mut control = Control { alignment: [], bytes: [0; rustix::cmsg_space!(ScmRights(2))] };
+    let mut vector = libc::iovec { iov_base: bytes.as_mut_ptr().cast(), iov_len: bytes.len() };
+    // SAFETY: the optional name and all other msghdr fields admit zero.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut vector;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.bytes.as_mut_ptr().cast();
+    let count = loop {
+        retry_on_intr(|| poll(&mut [PollFd::new(socket, PollFlags::IN)], None))?;
+        msg.msg_controllen = control.bytes.len() as _;
+        // SAFETY: both buffers are writable for their declared lengths until recvmsg returns.
+        let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut msg, flags.bits() as i32 | libc::MSG_DONTWAIT) };
+        if count >= 0 { break count as usize; }
+        let error = last_error();
+        if !matches!(error, Errno::INTR | Errno::AGAIN) { return Err(error); }
+    };
+    // SAFETY: recvmsg initialized this aligned prefix. Drain even rejected records to close all rights.
+    let records = unsafe { AncillaryDrain::parse(&mut control.bytes[..msg.msg_controllen as usize]) };
     let mut slots = handles.iter_mut();
-    for record in control.drain() {
+    for record in records {
         let RecvAncillaryMessage::ScmRights(fds) = record else { return Err(Errno::IO); };
         for fd in fds { *slots.next().ok_or(Errno::IO)? = Some(fd); }
     }
-    if msg.flags.intersects(ReturnFlags::TRUNC | ReturnFlags::CTRUNC) { return Err(Errno::IO); }
-    Ok(msg.bytes)
+    if msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 { return Err(Errno::IO); }
+    Ok(count)
 }
 
 #[derive(Debug)]
@@ -121,7 +142,7 @@ impl Broker {
 
     fn start(policy: Policy) -> io::Result<(Self, OwnedFd)> {
         let (server, client) = pair()?;
-        let (browser, child) = UnixStream::pair()?;
+        let (browser, child) = services::role_stream_pair()?;
         send(&server, b"F", &[child.as_fd()])?;
         let storage = crate::network_role::storage::Client::new(browser)?;
         let policy = Arc::new(policy);
@@ -321,7 +342,11 @@ impl Policy {
                 let flags = OFlags::from_bits_retain(arg as u32) | OFlags::CLOEXEC;
                 let mode = if flags.contains(OFlags::CREATE) { Mode::RUSR | Mode::WUSR } else { Mode::empty() };
                 *opened = Some(if writable {
-                    let fd = fs::openat2(dir, file, flags | OFlags::NONBLOCK, mode, CONFINED)?;
+                    let mut confined = flags | OFlags::NONBLOCK;
+                    if self.cache.get().is_some_and(|cache| path.starts_with(&cache.path)) {
+                        confined |= OFlags::NOFOLLOW;
+                    }
+                    let fd = fs::openat2(dir, file, confined, mode, CONFINED)?;
                     if !flags.contains(OFlags::NONBLOCK) {
                         fs::fcntl_setfl(&fd, fs::fcntl_getfl(&fd)? - OFlags::NONBLOCK)?;
                     }
@@ -512,6 +537,19 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn broker_rejects_truncation_and_surplus_rights() -> io::Result<()> {
+        let (sender, receiver) = pair()?;
+        let flags = RecvFlags::CMSG_CLOEXEC;
+        send(&sender, b"ab", &[])?;
+        assert_eq!(receive(&receiver, &mut [0], &mut [], flags), Err(Errno::IO));
+        send(&sender, b"a", &[sender.as_fd(), sender.as_fd()])?;
+        let mut handles = [None];
+        assert_eq!(receive(&receiver, &mut [0], &mut handles, flags), Err(Errno::IO));
+        assert!(rustix::io::fcntl_getfd(handles[0].as_ref().unwrap())?.contains(rustix::io::FdFlags::CLOEXEC));
+        Ok(())
+    }
 
     #[test]
     fn network_file_grants() -> io::Result<()> {

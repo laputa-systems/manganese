@@ -4,7 +4,7 @@ Base: 9e928387c549fb3c303c902b741918039a4e4dc4 (2026-11-25, 0.9.0-pre.6).
 
 Branch: manganese/chromium-sqlite.
 
-Pushed commit: bf7de009f3 (feat(core): bound UnixIO opens by an optional startup deadline).
+Pushed commit: 15c18f50ccdc0a081e9ec95e0391d379a5cccf77 (fix(core): omit huge page advice for SQLite arenas).
 
 The snapshot holds the crates Manganese builds: core (turso_core), ast (turso_ast), macros (turso_macros), sqlite/parser (turso_parser), sqlite/frontend (turso_sqlite) and extensions/core (turso_ext), with the upstream license files and sqlite/version. Its root manifest lists only those members; every other file in those crates matches the pushed commit.
 
@@ -24,5 +24,6 @@ Fork commits on the branch, oldest first:
 - avg keeps SQLite's plain floating accumulator rather than Turso's compensated sum, and a rollback saves every cursor's position (including an EOF table cursor's seek-past rowid) so other statements' scans continue; update_last_rowid is public so the adapter can restore the caller's rowid after its trigger-sequence introspection.
 - Record byte lengths are read from SQLite record headers without loading cell contents. Rowid lookup rejects tables without an unshadowed intrinsic alias.
 - UnixIO::with_open_deadline opens regular files without blocking and retries a conflicting file lease until a startup deadline; finish_open ends that policy after the caller's initial reads.
+- Buffer pool arenas use anonymous mappings without the optional Linux MADV_HUGEPAGE hint.
 
 The lane branches manganese/rollback-journal, manganese/sqlite-text, manganese/lane-wor, manganese/lane-rename and manganese/lane-text in the local clone hold the original commits that were cherry-picked onto the branch.

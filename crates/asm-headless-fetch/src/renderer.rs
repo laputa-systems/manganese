@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use devtools_endpoint::endpoint::{DocumentScript, EventPublisher, RendererClient, RendererCommand, RendererRequest, monotonic_timestamp};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
+use crate::socket_io::SocketReader;
 
 static INITIAL_RENDERER: std::sync::Mutex<Option<Renderer>> = std::sync::Mutex::new(None);
 
@@ -71,9 +72,11 @@ impl Renderer {
             _ => (),
         }
         let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
-        let mut stream = smol::Async::new(channel.into_stream())?;
+        let socket = channel.into_stream();
+        rustix::fs::fcntl_setfl(&socket, rustix::fs::fcntl_getfl(&socket)? | rustix::fs::OFlags::NONBLOCK)?;
+        let stream = smol::Async::new_nonblocking(socket)?;
         let mut ready = [0];
-        smol::future::or(stream.read_exact(&mut ready), timeout()).await?;
+        smol::future::or(SocketReader(&stream).read_exact(&mut ready), timeout()).await?;
         if ready != [1] { return Err(io::Error::other("invalid renderer sandbox greeting")); }
         Ok(Self { stream, process, clients: Vec::new(), next_client: 0 })
     }
@@ -138,7 +141,7 @@ impl Renderer {
     }
 
     async fn read_inspector(&self) -> io::Result<InspectorMessage> {
-        let mut stream = &self.stream;
+        let mut stream = SocketReader(&self.stream);
         let mut kind = [0];
         let mut owner = [0; 4];
         let mut length = [0; 4];
@@ -207,7 +210,7 @@ impl Drop for Renderer {
         let deadline = Instant::now() + Duration::from_millis(300);
         while let Ok(None) = self.process.try_wait() {
             if Instant::now() >= deadline { break; }
-            std::thread::sleep(Duration::from_millis(2));
+            let _ = rustix::thread::nanosleep(&rustix::time::Timespec { tv_sec: 0, tv_nsec: 2_000_000 });
         }
     }
 }
@@ -246,16 +249,16 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
         for (expected, time) in [1, 2].into_iter().zip(&mut times) {
             let mut kind = [0];
             loop {
-                renderer.stream.read_exact(&mut kind).await?;
+                SocketReader(&renderer.stream).read_exact(&mut kind).await?;
                 let mime = match kind[0] {
                     3 => "text/css",
                     4 => "image/png",
                     _ => break,
                 };
                 let mut length = [0; 2];
-                renderer.stream.read_exact(&mut length).await?;
+                SocketReader(&renderer.stream).read_exact(&mut length).await?;
                 let mut bytes = vec![0; usize::from(u16::from_le_bytes(length))];
-                renderer.stream.read_exact(&mut bytes).await?;
+                SocketReader(&renderer.stream).read_exact(&mut bytes).await?;
                 let url = String::from_utf8(bytes).map_err(io::Error::other)?;
                 let body = network.renderer_resource(frame, loader, url, mime).await;
                 Renderer::field(&renderer.stream, body.as_deref().unwrap_or_default()).await?;
@@ -264,11 +267,11 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
             *time = monotonic_timestamp();
         }
         let mut length = [0; 4];
-        renderer.stream.read_exact(&mut length).await?;
+        SocketReader(&renderer.stream).read_exact(&mut length).await?;
         let length = u32::from_le_bytes(length) as usize;
         if length > 1 << 20 { return Err(io::Error::other("invalid document title size")); }
         let mut title = vec![0; length];
-        renderer.stream.read_exact(&mut title).await?;
+        SocketReader(&renderer.stream).read_exact(&mut title).await?;
         Ok((times, String::from_utf8(title).map_err(io::Error::other)?))
     }, timeout()).await?;
     let (commands, requests) = smol::channel::bounded(16);

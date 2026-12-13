@@ -200,6 +200,12 @@ pub fn set_max_blocking_threads(threads: NonZeroUsize) {
     }
 }
 
+/// Retire blocking workers as soon as the queue drains, without timed waits.
+/// Call before scheduling work. Already sleeping workers retain their current timeout.
+pub fn retire_idle_threads() {
+    Executor::get().inner.lock().unwrap_or_else(PoisonError::into_inner).retire_when_idle = true;
+}
+
 /// The blocking executor.
 struct Executor {
     /// Inner state of the executor.
@@ -211,6 +217,7 @@ struct Executor {
 
 /// Inner state of the blocking executor.
 struct Inner {
+    retire_when_idle: bool,
     /// Number of idle threads in the pool.
     ///
     /// Idle threads are sleeping, waiting to get a task to run.
@@ -253,6 +260,7 @@ impl Executor {
         {
             static EXECUTOR: Executor = Executor {
                 inner: Mutex::new(Inner {
+                    retire_when_idle: false,
                     idle_count: 0,
                     thread_count: 0,
                     queue: VecDeque::new(),
@@ -308,6 +316,11 @@ impl Executor {
 
                 // Re-lock the inner state and continue.
                 inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            }
+
+            if inner.retire_when_idle {
+                inner.thread_count -= 1;
+                break;
             }
 
             // This thread is now becoming idle.

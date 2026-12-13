@@ -80,22 +80,49 @@ pub(super) enum Role {
     Renderer(bool),
 }
 
+struct NamespaceMaps {
+    uid: String,
+    gid: String,
+    script: bool,
+}
+
+extern "C" fn exec_renderer(context: *mut c_void) -> i32 {
+    // SAFETY: clone copied the launcher's address space with the initialized maps.
+    let maps = unsafe { &*context.cast::<NamespaceMaps>() };
+    let null = std::ptr::null::<libc::c_char>();
+    let args = [c"/proc/self/exe".as_ptr(), c"--type=renderer".as_ptr(),
+        if maps.script { null } else { c"--disable-javascript".as_ptr() }, null];
+    if write_mapping("/proc/self/setgroups", "deny").is_ok()
+        && write_mapping("/proc/self/uid_map", &maps.uid).is_ok()
+        && write_mapping("/proc/self/gid_map", &maps.gid).is_ok() {
+        // SAFETY: the child installs its own maps before exec. Both pointer lists end in NULL.
+        unsafe { libc::execve(args[0], args.as_ptr(), [null].as_ptr()); }
+    }
+    127
+}
+
 fn launch(script: bool) -> io::Result<()> {
     // SAFETY: getuid has no arguments or preconditions.
     let uid = unsafe { libc::getuid() };
     // SAFETY: getgid has no arguments or preconditions.
     let gid = unsafe { libc::getgid() };
     rustix::thread::set_no_new_privs(true)?;
-    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET;
-    // SAFETY: the single-threaded launcher changes only its own namespace membership.
-    if unsafe { libc::unshare(flags) } != 0 { return Err(io::Error::last_os_error()); }
-    write_mapping("/proc/self/setgroups", "deny")?;
-    write_mapping("/proc/self/uid_map", &format!("1000 {uid} 1"))?;
-    write_mapping("/proc/self/gid_map", &format!("1000 {gid} 1"))?;
-    let mut child = std::process::Command::new("/proc/self/exe");
-    child.arg("--type=renderer").env_clear();
-    if !script { child.arg("--disable-javascript"); }
-    let status = child.status()?;
+    let mut maps = NamespaceMaps { uid: format!("1000 {uid} 1"), gid: format!("1000 {gid} 1"), script };
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET | libc::SIGCHLD;
+    let mut stack = vec![0u128; 65536];
+    // SAFETY: the child has a private copy of the aligned downward-growing stack and maps.
+    // The single-threaded launcher requests no TID or TLS pointers.
+    let pid = unsafe { libc::clone(exec_renderer, stack.as_mut_ptr_range().end.cast(), flags, (&raw mut maps).cast()) };
+    if pid < 0 { return Err(io::Error::last_os_error()); }
+    let mut raw = 0;
+    loop {
+        // SAFETY: pid identifies our child and raw is writable until waitpid returns.
+        if unsafe { libc::waitpid(pid, &raw mut raw, 0) } >= 0 { break; }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+    }
+    use std::os::unix::process::ExitStatusExt;
+    let status = std::process::ExitStatus::from_raw(raw);
     if !status.success() { return Err(io::Error::other(format!("renderer exited with {status}"))); }
     Ok(())
 }

@@ -42,6 +42,11 @@ pub(crate) fn init() {
 
 /// The main loop for the "async-io" thread.
 fn main_loop(parker: parking::Parker) {
+    if crate::stream_reactor_selected() {
+        loop {
+            Reactor::get().lock().react(None).ok();
+        }
+    }
     #[cfg(feature = "tracing")]
     let span = tracing::trace_span!("async_io::main_loop");
     #[cfg(feature = "tracing")]

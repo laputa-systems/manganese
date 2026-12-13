@@ -171,6 +171,11 @@ impl Reactor {
         REACTOR.get().is_some_and(Self::has_background_driver)
     }
 
+    #[cfg(all(target_os = "linux", not(polling_test_poll_backend)))]
+    pub(crate) fn streams_selected() -> bool {
+        REACTOR.get().is_some_and(|reactor| matches!(reactor.readiness, Readiness::LevelStreams))
+    }
+
     pub(crate) fn assert_driver_thread() {
         if let Some(owner) = REACTOR.get().and_then(|reactor| reactor.driving_thread) {
             assert_eq!(thread::current().id(), owner, "block_on must run on the reactor owner");

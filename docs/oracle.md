@@ -2323,8 +2323,18 @@ findings. The revised run had 49, with no new keys. The browser went from
 from 15 to 13. Both runs exited with make status 2 because the checker
 rejects any remaining difference. A shared entry counts once in the union
 and once per affected role.
-The table preserves the checker keys and their baseline roles. Unprefixed
-keys are flags. The last column gives the closest non-Crashpad operation in
+The second pass started at `4c080595` with those 49 findings. Its final
+process-host trace still failed contract 10.1 (make exit 2).
+
+| Role | Before | After | Entries observed after |
+|---|---:|---:|---:|
+| Browser | 40 | 22 | 157 |
+| Network | 10 | 6 | 129 |
+| Renderer launcher | 6 | 5 | 59 |
+| Renderer | 13 | 9 | 137 |
+| Distinct outside census | 49 | 24 | |
+
+Unprefixed keys are flags. The fourth column gives the closest non-Crashpad operation in
 `oracle/frozen/abi/x86_64.txt`. The census records combinations, so it
 cannot establish identical intent or guarantee a safe substitution.
 
@@ -2351,101 +2361,136 @@ socket pairs. The huge-page calls ended at musl `madvise+0xe` and
 queries the alternate stack. The SIGBUS and SIGSEGV reset pairs in the
 renderer trace precede the new image's startup sequence.
 
-**A** marks a first-party fix. **C** identifies runtime behavior. **D** marks
-open work requiring a mechanism decision or coordination with the CDP
-owner. **A/D** splits fixed and outstanding callers. No dependency revision
-changed. The browser uses the already pinned Smol stream reactor with a
-background driver because more than one thread uses async I/O. Its epoll
-descriptor receives CLOEXEC before the driver starts. The pinned role
-executable and musl loader must now be readable. The renderer opens only
-existing proc mapping files and closes them before spawn.
+**A** means absent in the second pass. **C** means the pinned runtime
+still emits the entry. **D** means an application or engine difference
+remains. The table retains historical roles and updates the two browser
+staging keys to show NOFOLLOW. The remaining recvfrom entry occurs only
+in the browser. The new trace contains no additional path differences.
 
 | Finding | Baseline roles | Caller or trace evidence | Hydrogen operation or gap | Disposition |
 |---|---|---|---|---|
-| `accept4:1=AF_INET;3=SOCK_CLOEXEC` | browser | CDP accept_loop, accept4 success on loopback | accept(AF_INET) then F_SETFD | D |
-| `accept4:3=SOCK_CLOEXEC` | browser | CDP accept_loop, accept4 returning EAGAIN | accept on nonblocking listener | D |
-| `clock_nanosleep:0=CLOCK_MONOTONIC` | browser | Renderer::drop, 2 ms wait between try_wait calls | nanosleep with remaining time | D |
+| `accept4:1=AF_INET;3=SOCK_CLOEXEC` | browser | CDP accept_loop, accept4 success on loopback | accept(AF_INET) then F_SETFD | A · acceptfrom and F_SETFD |
+| `accept4:3=SOCK_CLOEXEC` | browser | CDP accept_loop, accept4 returning EAGAIN | accept on nonblocking listener | A · nonblocking accept |
+| `clock_nanosleep:0=CLOCK_MONOTONIC` | browser | Renderer::drop, 2 ms wait between try_wait calls | nanosleep with remaining time | A · nanosleep and deadline recheck |
 | `epoll_create1:0=EPOLL_CLOEXEC` | browser | polling::epoll::Poller::new | epoll_create1(0) then F_SETFD | A |
 | `epoll_ctl:1=EPOLL_CTL_ADD;3=EPOLLERR\|EPOLLHUP\|EPOLLIN\|EPOLLONESHOT\|EPOLLPRI` | browser | Poller notification eventfd ADD | ADD EPOLLIN | A |
 | `epoll_ctl:1=EPOLL_CTL_ADD;3=EPOLLONESHOT` | browser | Poller idle stream and timer ADD | defer ADD until IN or OUT | A |
 | `epoll_ctl:1=EPOLL_CTL_MOD;3=EPOLLERR\|EPOLLHUP\|EPOLLIN\|EPOLLONESHOT\|EPOLLPRI` | browser | Poller::modify, eventfd and stream rearm | MOD EPOLLIN or IN plus OUT | A |
-| `epoll_ctl:1=EPOLL_CTL_MOD;3=EPOLLIN\|EPOLLONESHOT` | renderer | Blink MessagePumpEpoll::WatchFileDescriptor, fd 5 | ADD IN plus ONESHOT or MOD IN, coordinate rearm in Blink | D |
-| `fcntl:1=F_ADD_SEALS;2=F_SEAL_GROW\|F_SEAL_SEAL\|F_SEAL_SHRINK\|F_SEAL_WRITE` | browser, renderer | WritableRegion::into_read_only and fonts::prepare | size and seal locks only, no equivalent write lock | D |
-| `fcntl:1=F_GET_SEALS` | browser, network, renderer | Region::receive and fonts::prepare | no seal query, keep validation | D |
-| `fcntl:1=F_SETFL;2=O_LARGEFILE\|O_WRONLY` | browser | Policy::execute clearing NONBLOCK on staging fd | F_SETFL on RDWR only, avoid the toggle on exclusive creation | D |
-| `futex:1=FUTEX_WAIT_BITSET_PRIVATE;4=FUTEX_BITSET_MATCH_ANY` | browser | async_io::driver::main_loop → Parker::park_timeout → Condvar::wait_timeout | untimed WAIT_BITSET_PRIVATE, move deadlines to epoll_pwait | C |
-| `getsockopt:1=SOL_SOCKET;2=SO_DOMAIN` | browser | Broker::start checking reply family | SO_PEERCRED identifies peer only, retain family check | D |
-| `getsockopt:1=SOL_SOCKET;2=SO_TYPE` | browser | Broker::start checking reply type | SEQPACKET creation, no equivalent type query | D |
-| `ioctl:1=FIONBIO` | browser, network | storage::serve (fixed), Renderer::launch and CDP Async::new (open) | F_GETFL then F_SETFL with NONBLOCK | A/D |
-| `madvise:2=MADV_HUGEPAGE` | browser | Turso buffer_pool allocation, madvise on 3145728 and 3164160 bytes | anonymous mmap without huge page hint | D |
+| `epoll_ctl:1=EPOLL_CTL_MOD;3=EPOLLIN\|EPOLLONESHOT` | renderer | Blink MessagePumpEpoll::WatchFileDescriptor, fd 5 | ADD IN plus ONESHOT or MOD IN, coordinate rearm in Blink | D · Blink rearm |
+| `fcntl:1=F_ADD_SEALS;2=F_SEAL_GROW\|F_SEAL_SEAL\|F_SEAL_SHRINK\|F_SEAL_WRITE` | browser, renderer | WritableRegion::into_read_only and fonts::prepare | size and seal locks only, no equivalent write lock | D · immutable aliases and bridge fonts |
+| `fcntl:1=F_GET_SEALS` | browser, network, renderer | Region::receive and fonts::prepare | no seal query, keep validation | D · receiver verifies seals |
+| `fcntl:1=F_SETFL;2=O_LARGEFILE\|O_NOFOLLOW\|O_WRONLY` | browser | Policy::execute clearing NONBLOCK on staging fd | F_SETFL on RDWR only, avoid the toggle on exclusive creation | D · restore requested blocking mode |
+| `futex:1=FUTEX_WAIT_BITSET_PRIVATE;4=FUTEX_BITSET_MATCH_ANY` | browser | async_io helper and blocking-1 idle timeout | untimed WAIT_BITSET_PRIVATE, move deadlines to epoll_pwait | A · epoll deadlines and idle worker retirement |
+| `getsockopt:1=SOL_SOCKET;2=SO_DOMAIN` | browser | Broker::start checking reply family | SO_PEERCRED identifies peer only, retain family check | D · validate received reply socket |
+| `getsockopt:1=SOL_SOCKET;2=SO_TYPE` | browser | Broker::start checking reply type | SEQPACKET creation, no equivalent type query | D · validate received reply socket |
+| `ioctl:1=FIONBIO` | browser, network | storage, renderer and CDP registration | F_GETFL then F_SETFL with NONBLOCK | A · fcntl on all streams |
+| `madvise:2=MADV_HUGEPAGE` | browser | Turso buffer_pool allocation, madvise on 3145728 and 3164160 bytes | anonymous mmap without huge page hint | A · Turso 15c18f50 |
 | `memfd_create:1=MFD_CLOEXEC\|MFD_NOEXEC_SEAL` | renderer | renderer::asset, icu and snapshot | add MFD_ALLOW_SEALING alongside NOEXEC_SEAL | A |
-| `mmap:0=NULL;2=PROT_READ\|PROT_WRITE;3=MAP_ANONYMOUS\|MAP_PRIVATE\|MAP_STACK` | browser, network, renderer, renderer-launcher | std startup alternate stack, mmap before sigaltstack | private anonymous RW mapping without MAP_STACK | C |
+| `mmap:0=NULL;2=PROT_READ\|PROT_WRITE;3=MAP_ANONYMOUS\|MAP_PRIVATE\|MAP_STACK` | browser, network, renderer, renderer-launcher | std startup alternate stack, mmap before sigaltstack | private anonymous RW mapping without MAP_STACK | C · retain overflow diagnostic |
 | `newfstatat:0=AT_FDCWD;2=S_IFREG` | browser | role_executable::is_musl_loader on ld-musl | open then fstat regular file | A |
-| `open:1=O_CLOEXEC\|O_CREAT\|O_EXCL\|O_LARGEFILE\|O_WRONLY` | network | SimpleCache::stage creating todelete files | exclusive WRONLY creation lacks atomic CLOEXEC | D |
-| `open:1=O_CLOEXEC\|O_CREAT\|O_LARGEFILE\|O_NONBLOCK\|O_RDWR` | browser | Turso UnixIO::open_regular_file, Cookies and History journals | RDWR CREATE CLOEXEC, preserve special-file rejection | D |
+| `open:1=O_CLOEXEC\|O_CREAT\|O_EXCL\|O_LARGEFILE\|O_WRONLY` | network | SimpleCache::stage creating todelete files | exclusive WRONLY creation lacks atomic CLOEXEC | A · exclusive create then F_SETFD |
+| `open:1=O_CLOEXEC\|O_CREAT\|O_LARGEFILE\|O_NONBLOCK\|O_RDWR` | browser | Turso UnixIO::open_regular_file, Cookies and History journals | RDWR CREATE CLOEXEC, preserve special-file rejection | D · lease deadline |
 | `open:1=O_CLOEXEC\|O_CREAT\|O_LARGEFILE\|O_TRUNC\|O_WRONLY` | renderer-launcher | renderer::launch writing uid_map, gid_map and setgroups | open WRONLY on existing proc files | A |
 | `open:1=O_CLOEXEC\|O_DIRECTORY\|O_LARGEFILE\|O_NOFOLLOW\|O_RDONLY` | browser | TransportSecurity::open on profile Default | openat AT_FDCWD with identical directory flags | A |
-| `open:1=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY` | network | simple::read_file on cache entries | NOFOLLOW read lacks NONBLOCK, preserve FIFO protection | D |
-| `open:1=O_CLOEXEC\|O_LARGEFILE\|O_NONBLOCK\|O_RDWR` | browser | Turso UnixIO::open_file on journal and tshm | RDWR CLOEXEC, preserve special-file rejection | D |
+| `open:1=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY` | network | simple::read_file on cache entries | NOFOLLOW read lacks NONBLOCK, preserve FIFO protection | A · broker enforces NOFOLLOW |
+| `open:1=O_CLOEXEC\|O_LARGEFILE\|O_NONBLOCK\|O_RDWR` | browser | Turso UnixIO::open_file on journal and tshm | RDWR CLOEXEC, preserve special-file rejection | D · lease deadline |
 | `open:1=O_CLOEXEC\|O_LARGEFILE\|O_PATH\|O_RDONLY` | browser | initialize_role_executable on /proc/self/exe | open RDONLY CLOEXEC | A |
-| `openat2:0=AT_FDCWD;2=O_CLOEXEC\|O_DIRECTORY\|O_PATH\|O_RDONLY\|RESOLVE_NO_SYMLINKS` | browser | Broker::grant_cache root pin | openat directory NOFOLLOW covers only final component | D |
-| `openat2:2=O_CLOEXEC\|O_CREAT\|O_EXCL\|O_LARGEFILE\|O_NONBLOCK\|O_WRONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | Policy::execute on cache staging file | exclusive open, no equivalent resolution constraints | D |
-| `openat2:2=O_CLOEXEC\|O_DIRECTORY\|O_PATH\|O_RDONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | grant_cache and context_parent directory walk | directory openat lacks mount confinement | D |
-| `openat2:2=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | Policy::execute on cache entry | NOFOLLOW open lacks beneath and mount checks | D |
+| `openat2:0=AT_FDCWD;2=O_CLOEXEC\|O_DIRECTORY\|O_PATH\|O_RDONLY\|RESOLVE_NO_SYMLINKS` | browser | Broker::grant_cache root pin | openat directory NOFOLLOW covers only final component | D · pin root without symlink traversal |
+| `openat2:2=O_CLOEXEC\|O_CREAT\|O_EXCL\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_WRONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | Policy::execute on cache staging file | exclusive open, no equivalent resolution constraints | D · exclusive stage in pinned parent |
+| `openat2:2=O_CLOEXEC\|O_DIRECTORY\|O_PATH\|O_RDONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | grant_cache and context_parent directory walk | directory openat lacks mount confinement | D · forbid bind mounts |
+| `openat2:2=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY\|RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_XDEV` | browser | Policy::execute on cache entry | NOFOLLOW open lacks beneath and mount checks | D · forbid bind mounts and blocking opens |
 | `openat:0=AT_FDCWD;2=O_CLOEXEC\|O_LARGEFILE\|O_RDONLY` | browser | Policy::execute reopening /proc/self/fd/10 for shared memory | absolute open RDONLY CLOEXEC | A |
-| `openat:2=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY` | browser | transport_security::read_state on TransportSecurity | NOFOLLOW open lacks pinned directory and NONBLOCK | D |
-| `prctl:0=PR_SET_PDEATHSIG;1=SIGKILL` | renderer | renderer::serve setting parent death signal | kill(SIGKILL) lacks automatic parent-death semantics | D |
-| `recvfrom:3=0;4=NULL;5=NULL` | browser, network, renderer | storage::serve and renderer::run (fixed), browser Renderer and CDP streams (open) | read on stream descriptors | A/D |
+| `openat:2=O_CLOEXEC\|O_LARGEFILE\|O_NOFOLLOW\|O_NONBLOCK\|O_RDONLY` | browser | transport_security::read_state on TransportSecurity | NOFOLLOW open lacks pinned directory and NONBLOCK | D · pinned parent and FIFO protection |
+| `prctl:0=PR_SET_PDEATHSIG;1=SIGKILL` | renderer | renderer::serve setting parent death signal | kill(SIGKILL) lacks automatic parent-death semantics | D · launcher lifetime |
+| `recvfrom:3=0;4=NULL;5=NULL` | browser, network, renderer | 8-byte read on the std spawn status socket after stream conversions | read on stream descriptors | D · browser spawn acknowledgement only |
 | `recvmsg:1=0;2=MSG_DONTWAIT` | browser | network_greeting::receive requesting peer address | receive_chunk with null name, CMSG_CLOEXEC and DONTWAIT | A |
-| `recvmsg:1=MSG_CMSG_CLOEXEC;2=MSG_CMSG_CLOEXEC` | browser, network | broker::receive, plain reply | null name with CMSG_CLOEXEC and DONTWAIT, wait for readiness | D |
-| `recvmsg:1=MSG_CMSG_CLOEXEC\|SCM_RIGHTS\|SOL_SOCKET;2=MSG_CMSG_CLOEXEC` | browser, network | broker::receive, SCM_RIGHTS transfer | same null-name receive with rights and readiness wait | D |
-| `rt_sigaction:0=SIGBUS;1=NULL;2=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO` | renderer | musl spawn before renderer exec, inherited BUS handler query | query ONSTACK handler with 0x800 | C |
+| `recvmsg:1=MSG_CMSG_CLOEXEC;2=MSG_CMSG_CLOEXEC` | browser, network | broker::receive, plain reply | null name with CMSG_CLOEXEC and DONTWAIT, wait for readiness | A · poll and null-name receive |
+| `recvmsg:1=MSG_CMSG_CLOEXEC\|SCM_RIGHTS\|SOL_SOCKET;2=MSG_CMSG_CLOEXEC` | browser, network | broker::receive, SCM_RIGHTS transfer | same null-name receive with rights and readiness wait | A · poll and null-name receive with rights |
+| `rt_sigaction:0=SIGBUS;1=NULL;2=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO` | renderer | musl spawn before renderer exec, inherited BUS handler query | query ONSTACK handler with 0x800 | A · direct exec after clone |
 | `rt_sigaction:0=SIGBUS;1=NULL;2=SIG_DFL\|0` | browser, network, renderer, renderer-launcher | std startup SIGBUS default query | query installed BUS handler with 0x800 | C |
 | `rt_sigaction:0=SIGBUS;1=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO;2=NULL` | browser, network, renderer, renderer-launcher | std startup SIGBUS handler installation | ONSTACK with 0x800 returning previous disposition | C |
-| `rt_sigaction:0=SIGBUS;1=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO\|SIG_DFL;2=NULL` | renderer | musl spawn resetting inherited SIGBUS | default with RESTORER only | C |
-| `rt_sigaction:0=SIGSEGV;1=NULL;2=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO` | renderer | musl spawn before renderer exec, inherited SEGV handler query | query ONSTACK handler with 0x800 | C |
+| `rt_sigaction:0=SIGBUS;1=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO\|SIG_DFL;2=NULL` | renderer | musl spawn resetting inherited SIGBUS | default with RESTORER only | A · direct exec after clone |
+| `rt_sigaction:0=SIGSEGV;1=NULL;2=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO` | renderer | musl spawn before renderer exec, inherited SEGV handler query | query ONSTACK handler with 0x800 | A · direct exec after clone |
 | `rt_sigaction:0=SIGSEGV;1=NULL;2=SIG_DFL\|0` | browser, network, renderer, renderer-launcher | std startup SIGSEGV default query | query installed SEGV handler with 0x800 | C |
 | `rt_sigaction:0=SIGSEGV;1=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO;2=NULL` | browser, network, renderer, renderer-launcher | std startup SIGSEGV handler installation | ONSTACK with 0x800 returning previous disposition | C |
-| `rt_sigaction:0=SIGSEGV;1=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO\|SIG_DFL;2=NULL` | renderer | musl spawn resetting inherited SIGSEGV | default with RESTORER only | C |
-| `setsockopt:1=SOL_SOCKET;2=SO_RCVTIMEO_OLD` | browser | storage::Client::new, 10 s receive timeout | poll IN with bounded nonblocking reads | D |
-| `setsockopt:1=SOL_SOCKET;2=SO_SNDTIMEO_OLD` | browser | storage::Client::new, 10 s send timeout | epoll_pwait OUT with bounded writes | D |
-| `sigaltstack:0=NULL\|SS_DISABLE;1=NULL` | browser | std alternate-stack teardown, sigaltstack SS_DISABLE | stack install and query only, process exit frees stack | C |
-| `socket:0=AF_INET;1=SOCK_CLOEXEC\|SOCK_STREAM;2=IPPROTO_IP` | browser | CDP Endpoint::start_inner → TcpListener::bind | AF_INET STREAM IPPROTO_TCP then F_SETFD | D |
-| `socketpair:0=AF_UNIX;1=SOCK_CLOEXEC\|SOCK_STREAM;2=0` | browser | services channel and Broker::start storage pair | UNIX STREAM then F_SETFD, serialize with exec | D |
+| `rt_sigaction:0=SIGSEGV;1=SA_ONSTACK\|SA_RESTORER\|SA_SIGINFO\|SIG_DFL;2=NULL` | renderer | musl spawn resetting inherited SIGSEGV | default with RESTORER only | A · direct exec after clone |
+| `setsockopt:1=SOL_SOCKET;2=SO_RCVTIMEO_OLD` | browser | storage::Client::new, 10 s receive timeout | poll IN with bounded nonblocking reads | A · bounded nonblocking read |
+| `setsockopt:1=SOL_SOCKET;2=SO_SNDTIMEO_OLD` | browser | storage::Client::new, 10 s send timeout | epoll_pwait OUT with bounded writes | A · bounded nonblocking write |
+| `sigaltstack:0=NULL\|SS_DISABLE;1=NULL` | browser | std alternate-stack teardown, sigaltstack SS_DISABLE | stack install and query only, process exit frees stack | C · runtime teardown |
+| `socket:0=AF_INET;1=SOCK_CLOEXEC\|SOCK_STREAM;2=IPPROTO_IP` | browser | CDP Endpoint::start_inner → TcpListener::bind | AF_INET STREAM IPPROTO_TCP then F_SETFD | A · TCP then F_SETFD |
+| `socketpair:0=AF_UNIX;1=SOCK_CLOEXEC\|SOCK_STREAM;2=0` | browser | services channel and Broker::start storage pair | UNIX STREAM then F_SETFD, serialize with exec | A · F_SETFD plus child descriptor sweep |
 | `timerfd_create:0=CLOCK_MONOTONIC;1=TFD_CLOEXEC\|TFD_NONBLOCK` | browser | polling::epoll::Poller::new timer creation | epoll_pwait timeout | A |
 | `timerfd_settime:1=0` | browser | Poller wait arming timerfd | epoll_pwait timeout | A |
-| `unshare:0=CLONE_NEWNET\|CLONE_NEWPID\|CLONE_NEWUSER` | renderer-launcher | renderer::launch before writing namespace maps | clone with same namespaces and SIGCHLD | D |
-| ioctl `FIONBIO` | browser, network | storage::serve (fixed), Renderer::launch and Endpoint::start_inner (open) | fcntl NONBLOCK | A/D |
-| madvise `MADV_HUGEPAGE` | browser | Turso buffer_pool allocation → musl madvise | omit optional advice in owned Turso | D |
-| socket `AF_INET,SOCK_STREAM\|SOCK_CLOEXEC,IPPROTO_IP` | browser | CDP TcpListener::bind | AF_INET STREAM IPPROTO_TCP | D |
-| syscall `accept4` | browser | CDP async_net::TcpListener::accept | accept then F_SETFD | D |
-| syscall `clock_nanosleep` | browser | Renderer::drop → sleep for 2 ms | nanosleep | D |
-| syscall `mkdirat` | browser | Broker::grant_cache creating Default/Cache/Cache_Data | mkdir lacks directory pin | D |
-| syscall `openat2` | browser | Broker::grant_cache, context_parent and Policy::execute | openat lacks equivalent path resolution | D |
-| syscall `pidfd_open` | browser | async_process::reaper::wait::available probing own PID | wait4 or waitid for owned children, use child notification | D |
-| syscall `renameat` | browser | Policy::execute publishing staged cache entry | rename lacks pinned parents | D |
+| `unshare:0=CLONE_NEWNET\|CLONE_NEWPID\|CLONE_NEWUSER` | renderer-launcher | renderer::launch before writing namespace maps | clone with same namespaces and SIGCHLD | A · clone and child self-mapping |
+| ioctl `FIONBIO` | browser, network | storage, renderer and CDP registration | fcntl NONBLOCK | A · fcntl |
+| madvise `MADV_HUGEPAGE` | browser | Turso buffer_pool allocation → musl madvise | omit optional advice in owned Turso | A · Turso 15c18f50 |
+| socket `AF_INET,SOCK_STREAM\|SOCK_CLOEXEC,IPPROTO_IP` | browser | CDP TcpListener::bind | AF_INET STREAM IPPROTO_TCP | A · explicit TCP |
+| syscall `accept4` | browser | CDP async_net::TcpListener::accept | accept then F_SETFD | A · acceptfrom |
+| syscall `clock_nanosleep` | browser | Renderer::drop → sleep for 2 ms | nanosleep | A · nanosleep |
+| syscall `mkdirat` | browser | Broker::grant_cache creating Default/Cache/Cache_Data | mkdir lacks directory pin | D · pinned parent |
+| syscall `openat2` | browser | Broker::grant_cache, context_parent and Policy::execute | openat lacks equivalent path resolution | D · mount confinement |
+| syscall `pidfd_open` | browser | async_process::reaper::wait::available probing own PID | wait4 or waitid for owned children, use child notification | A · defer unused process driver |
+| syscall `renameat` | browser | Policy::execute publishing staged cache entry | rename lacks pinned parents | D · pinned parents |
 | syscall `timerfd_create` | browser | Poller::new monotonic timer | epoll_pwait | A |
 | syscall `timerfd_settime` | browser | Poller wait rearming timer | epoll_pwait | A |
 
-The stock runtime installs its handlers before main. Resetting them at
-entry would leave the original calls in the trace and lose the stack
-overflow diagnostic. Keep the pinned runtime pending an owner decision
-on the adapted startup described above. A caller-driven reactor needs
-one driving thread, so moving the browser to it also requires deciding
-which thread owns all browser I/O.
+The application uses the Smolith stream reactor with an epoll descriptor
+made close-on-exec before the driver starts. A filtered trace after the
+driver change still showed timed FUTEX_WAIT_BITSET_PRIVATE on the thread
+named `blocking-1`. Retiring idle blocking workers removes that second
+source. Async-process starts its own driver only on use. The browser
+launches roles through std. Its remaining zero-flag recvfrom reads eight
+bytes on each SOCK_SEQPACKET status socket after fork, before the browser
+closes that socket. Replacing it needs a spawn implementation preserving
+pre-exec signal resets, descriptor cleanup, child error propagation and
+reaping. The stream reads themselves use read(2).
 
-For the launcher, the census includes `clone` with NEWUSER, NEWPID,
-NEWNET and SIGCHLD. Switching requires a parent/child handshake for
-namespace maps before renderer exec and a lifetime protocol covering
-launcher death. Retain the current mapping order and parent-death
-guarantee until that path has equivalent failure controls. Likewise,
-replacing the broker's directory-relative operations with string paths
-would lose confinement across renames. The owner needs to choose between
-a different broker protocol and appliance support for those operations.
-Keep write sealing and receiver verification until a replacement proves
-immutable transfers. The CDP and browser renderer owners can switch
-the listener and streams to the indicated operations while preventing
-inheritance across concurrent exec.
+CDP and role sockets set CLOEXEC with fcntl. The fork child's private
+descriptor sweep covers a concurrent role launch between creation and
+fcntl. Only the sandboxed network worker uses brokered cache staging.
+It cannot exec and sets CLOEXEC before writing. The broker enforces
+NOFOLLOW on cache reads while both sides keep NONBLOCK. Storage RPCs
+now have one ten-second deadline across all writes and reads. Timeout
+discards the connection. Broker receipts use readiness waits and a null
+source address, drain SCM_RIGHTS and reject truncated records. Each
+request still supplies its own reply descriptor. Without SO_DOMAIN and
+SO_TYPE the browser cannot establish that this is a Unix seqpacket
+socket. A broker-owned response channel would need independent routing
+for concurrent requests and descriptor transfers.
+
+The renderer launcher uses clone with NEWUSER, NEWPID, NEWNET and SIGCHLD.
+The child writes its own maps before exec, so it cannot race a parent
+writer. The launcher waits for that PID. IPC EOF requires Blink to reach
+a read. It cannot replace SIGKILL on launcher death during a non-returning
+script. The retained MessagePumpEpoll rearm needs a Blink change. Font
+sealing also originates in the native bridge. The census permits size
+locks but neither WRITE nor GET_SEALS. The services test
+`read_only_adoption_rejects_a_writable_alias_until_the_kernel_seals_it`
+exercises a retained writer. Removing the checks would invalidate the
+immutable slice contract.
+
+An experimental C main with `#![no_main]` removed the Rust startup calls.
+It had to validate descriptors 0 through 2, pass the original argv directly
+to the parser and loader pin, and install SIGPIPE policy explicitly.
+It also skipped main-thread registration, overflow setup for Rust threads
+and normal Rust runtime cleanup. A musl probe built with panic=abort
+returned shell status 134 for panic but 139 without a diagnostic when
+recursing with a live 16 KiB frame. The guarded-thread test requires
+SIGABRT and a diagnostic. Keep the pinned runtime until a supported
+startup path provides both without rebuilding std.
+
+A component walk using NOFOLLOW and repeated device/inode comparisons
+pinned the grant root. Resolving mkdir, rename and exclusive creation
+through those pinned descriptors introduced nine uncensused procfs paths
+in one capture, including the random profile parent. Direct relative
+openat with DIRECTORY and NOFOLLOW also lacks a census entry except at
+AT_FDCWD. Equal devices do not rule out same-filesystem bind mounts.
+Retain the atomic NO_XDEV and beneath-root checks, mkdirat and renameat
+until the appliance supplies equivalent operations or the owner approves
+a different storage protocol. The pinned TransportSecurity read still
+needs FIFO-safe open. Turso startup keeps nonblocking opens because a
+conflicting file lease can block an otherwise regular file past the
+startup deadline.
 
 ### Network diagnostics
 
