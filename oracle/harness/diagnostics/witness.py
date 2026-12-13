@@ -200,8 +200,15 @@ def summarize_trace(path: Path, scenario: Scenario, browser: int, network: int, 
     }
 
 
-def observe(subject: Subject, scenario: Scenario) -> tuple[dict[str, object], dict[str, object]]:
-    """Returns the observations both browsers must share and those recorded without comparison."""
+def compared_message(message: str, work: Path) -> str:
+    """The message without the parts that name one launch: the startup trace's path and cause."""
+    if message.startswith('Startup tracing failed: '):
+        message = message.split(' (')[0].split(',')[0]
+    return message.replace(str(work), '{work}')
+
+
+def observe(subject: Subject, scenario: Scenario) -> tuple[dict[str, object], list[str]]:
+    """Returns the observations both browsers must share and every error line the browser logged."""
     with tempfile.TemporaryDirectory() as directory, serving_relay() as relay_port:
         work = Path(directory)
         port = free_port()
@@ -258,35 +265,30 @@ def observe(subject: Subject, scenario: Scenario) -> tuple[dict[str, object], di
         shared |= {
             'banner_is_the_browser_url': banners == [browser_url],
             'banner_follows_a_blank_line': '\nDevTools listening on ' in stderr_text,
-            'errors': [match[3].split(' (')[0].split(',')[0].replace(str(work), '{work}') for match in reported],
+            'errors': [compared_message(match[3], work) for match in reported],
             'errors_come_from_the_browser_process': all(int(match[1]) == child.pid for match in reported),
             'trace': summarize_trace(trace, scenario, child.pid, network, (window_start, monotonic_us()))
             if trace.is_file() else None,
         }
-        unshared = {'exit_status': status, 'error_lines': [match[0] for match in errors]}
-        if scenario.end is None and scenario.network_signal is None:
-            shared['exit_status'] = status
-        return shared, unshared
+        shared['exit_status'] = status
+        return shared, [match[0] for match in errors]
 
 
 def compare(reference: Subject, candidate: Subject, scenarios: tuple[Scenario, ...]) -> None:
     failures = []
     for scenario in scenarios:
-        expected, expected_unshared = observe(reference, scenario)
-        actual, actual_unshared = observe(candidate, scenario)
+        expected, _ = observe(reference, scenario)
+        actual, error_lines = observe(candidate, scenario)
         if (expected['trace'] is not None) is not scenario.writes_file:
             raise RuntimeError(f'{scenario.name}: the reference did not behave as the scenario assumes: {expected}')
         differences = {key: (expected.get(key), actual.get(key)) for key in expected.keys() | actual.keys()
                        if expected.get(key) != actual.get(key)}
-        unexplained = [line for line in actual_unshared['error_lines'] if not any(prefix in line for prefix in COMPARED_ERRORS)]
+        unexplained = [line for line in error_lines if not any(prefix in line for prefix in COMPARED_ERRORS)]
         if differences or unexplained:
             failures.append(scenario.name)
             print(f'DIFF {scenario.name}: (reference, candidate)={differences} unexplained={unexplained}')
         else:
             print(f'ok   {scenario.name}: {json.dumps(actual, sort_keys=True)}')
-        if scenario.end is not None or scenario.network_signal is not None:
-            print(f'     not compared: exit status reference={expected_unshared["exit_status"]} '
-                  f'candidate={actual_unshared["exit_status"]}')
     if failures:
         raise SystemExit(f'{len(failures)} of {len(scenarios)} scenarios differ: {", ".join(failures)}')
     print(f'{len(scenarios)} of {len(scenarios)} scenarios match')

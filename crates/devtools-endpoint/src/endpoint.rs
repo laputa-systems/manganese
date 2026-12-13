@@ -785,6 +785,9 @@ impl Endpoint {
         self.handler.browser_url(self.address)
     }
 
+    /// Waits until the endpoint stops serving the browser.
+    pub async fn wait_for_shutdown(&self) { let _ = self.stopped.recv().await; }
+
     /// Stop accepting debugger connections and signal the navigation consumer to shut down.
     pub fn request_shutdown(&self) {
         self.stopped.close();

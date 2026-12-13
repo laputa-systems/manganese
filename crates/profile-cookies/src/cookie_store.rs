@@ -518,7 +518,25 @@ impl CookieStore {
         }
     }
 
+    /// Loads every host's cookies again, for a consumer that lost what [`Self::load`] gave it.
+    /// Session cookies are left in the database and, when the store discards them, not returned.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be read.
+    pub fn reload(&mut self) -> Result<Loaded, StoreError> {
+        self.queue_every_host()?;
+        self.load()
+    }
+
     fn initialize(&mut self) -> Result<(), StoreError> {
+        self.queue_every_host()?;
+        if self.config.session_cookies == SessionCookies::Discard {
+            self.session_cleanup_failed = !self.db.execute(DELETE_SESSION);
+        }
+        Ok(())
+    }
+
+    fn queue_every_host(&mut self) -> Result<(), StoreError> {
         let select = self.db.unique_statement(SELECT_HOSTS);
         if !self.db.is_valid(select) {
             self.db.finalize(select);
@@ -532,9 +550,6 @@ impl CookieStore {
         for host in hosts {
             let key = cookie_key(&host, self.config.registrable_domain);
             self.hosts_to_load.entry(key).or_default().insert(host);
-        }
-        if self.config.session_cookies == SessionCookies::Discard {
-            self.session_cleanup_failed = !self.db.execute(DELETE_SESSION);
         }
         Ok(())
     }

@@ -1,0 +1,77 @@
+use std::io;
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+use smol::Async;
+
+static REQUEST_END: AtomicI32 = AtomicI32::new(-1);
+
+/// SIGTERM's request that the browser shut down in order. A second SIGTERM kills the process.
+#[derive(Debug)]
+pub struct Termination(Async<OwnedFd>);
+
+impl Termination {
+    /// Takes over SIGTERM for this process. Call before starting threads, which inherit the mask.
+    ///
+    /// # Errors
+    /// Rejects a second installation and reports a failure to open the wake socket or set the
+    /// signal's disposition and mask.
+    pub fn install() -> io::Result<Self> {
+        let (requested, request) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
+        REQUEST_END.compare_exchange(-1, request.as_raw_fd(), Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| io::Error::from(io::ErrorKind::AlreadyExists))?;
+        // The handler may write at any time, so this end stays open for the life of the process.
+        let _ = request.into_raw_fd();
+        // Every receive passes MSG_DONTWAIT, so the descriptor keeps its blocking mode.
+        let requested = Async::new_nonblocking(requested)?;
+        set_disposition(request_termination as *const () as usize)?;
+        // SAFETY: an all-zero sigset_t is the empty set on Linux, and no old mask is requested.
+        let masked = unsafe {
+            let empty: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut())
+        };
+        if masked != 0 { return Err(io::Error::from_raw_os_error(masked)); }
+        Ok(Self(requested))
+    }
+
+    /// Waits for SIGTERM.
+    ///
+    /// # Errors
+    /// Returns an I/O error if the reactor cannot watch the wake socket.
+    pub async fn requested(&self) -> io::Result<()> {
+        loop {
+            self.0.readable().await?;
+            match rustix::net::recv(self.0.get_ref(), &mut [0u8; 1], rustix::net::RecvFlags::DONTWAIT) {
+                Ok(_) => return Ok(()),
+                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn set_disposition(handler: usize) -> io::Result<()> {
+    // SAFETY: an all-zero sigaction has valid null pointers, masks and flags.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler;
+    // SAFETY: the handler is SIG_DFL or makes only async-signal-safe calls, and no old action is requested.
+    if unsafe { libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+extern "C" fn request_termination(_: libc::c_int) {
+    // SAFETY: errno is thread-local and always addressable.
+    let errno = unsafe { libc::__errno_location() };
+    // SAFETY: the pointer refers to this thread's errno.
+    let saved = unsafe { *errno };
+    // Failing to restore the default only costs the second SIGTERM its force.
+    let _ = set_disposition(libc::SIG_DFL);
+    // SAFETY: send is async-signal-safe and reads one byte of a static. The empty socket cannot
+    // block the one message a delivery sends.
+    unsafe { libc::send(REQUEST_END.load(Ordering::Acquire), b"t".as_ptr().cast(), 1, libc::MSG_NOSIGNAL) };
+    // SAFETY: the pointer refers to this thread's errno.
+    unsafe { *errno = saved };
+}

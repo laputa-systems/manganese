@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use asm_headless_fetch::network_role::{self, NetworkRole};
-use asm_headless_fetch::{NavigationService, StartupTrace, chrome_request_event};
+use asm_headless_fetch::{InitialPages, NavigationService, StartupTrace, Termination, chrome_request_event};
 
 #[path = "startup.rs"]
 mod startup;
@@ -52,6 +52,7 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn
     rustix::io::fcntl_setfd(&epoll, rustix::io::FdFlags::CLOEXEC)?;
     smol::initialize_stream_reactor_with_epoll(epoll)?;
     smol::retire_idle_threads();
+    let termination = Termination::install()?;
     let environment = startup::Environment::read()?;
     let trace_network = environment.trace_network;
     if trace_network && browser.startup_trace.is_some() {
@@ -62,15 +63,19 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn
     let directory = Path::new("/etc/chromium/policies/managed");
     let policy = managed_policy(directory)?;
     let anchor = std::fs::read(&browser.trust_anchor)?;
-    let command = browser.network_command()?;
-    let role = timed(&mut startup_trace, "NetworkProcessLaunch", || NetworkRole::spawn_with_managed_ca_certificates(command, &anchor,
-        &policy.certificates, policy.auth_schemes.as_deref()))?;
+    let launch_network = browser.network_launcher(anchor, policy.certificates, policy.auth_schemes);
+    let role = timed(&mut startup_trace, "NetworkProcessLaunch", || NetworkRole::supervised(launch_network))?;
     let network_process = role.pid();
+    let pages = if browser.restore { InitialPages::Restored } else {
+        match browser.start_url.take() {
+            Some(url) if url.as_str() != "about:blank" => InitialPages::At(url),
+            _ => InitialPages::Blank,
+        }
+    };
     let service = timed(&mut startup_trace, "NavigationServiceStart", || {
-        if browser.restore { NavigationService::restore_with_profile_and_network_role(browser.debugger, profile, role) }
-        else { NavigationService::start_with_profile_and_network_role(browser.debugger, profile, role) }
+        NavigationService::start_browser(browser.debugger, profile, role, pages)
     })?;
-    let startup_trace = startup_trace.map(|trace| {
+    let mut startup_trace = startup_trace.map(|trace| {
         let requests = service.enable_network_diagnostics()
             .ok_or_else(|| io::Error::other("the startup trace needs a network process"))?;
         trace.start_writer(network_process, requests)
@@ -80,7 +85,12 @@ fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(), Box<dyn
         service.enable_network_diagnostics()
     } else { None };
     if browser.cookie_witness { cookie_cross_site_witness(&service)?; }
-    let stopped = service.wait_for_shutdown();
+    let stopped = service.wait_for_shutdown_or(async {
+        termination.requested().await?;
+        // The frozen browser writes no startup trace when a signal ends it first.
+        if let Some(trace) = startup_trace.take() { trace.abandon(); }
+        Ok(())
+    });
     drop(startup_trace);
     stopped?;
     if let Some(trace) = trace { write_network_trace(trace.take())?; }

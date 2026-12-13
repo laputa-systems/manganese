@@ -37,6 +37,14 @@ impl Client {
         Ok(Self(Arc::new(Mutex::new(Some(stream)))))
     }
 
+    /// Moves `replacement`'s connection into this client, which every holder of a clone then uses.
+    fn reconnect(&self, replacement: &Self) -> io::Result<()> {
+        let stream = replacement.0.lock().map_err(|_| protocol("network storage stopped"))?.take()
+            .ok_or(io::ErrorKind::BrokenPipe)?;
+        *self.0.lock().map_err(|_| protocol("network storage stopped"))? = Some(stream);
+        Ok(())
+    }
+
     pub(crate) fn call(&self, request: Request, data: &[u8]) -> io::Result<Vec<u8>> {
         let bytes = serde_json_lenient::to_vec(&request)?;
         if bytes.len() > LIMIT || data.len() > LIMIT { return Err(io::ErrorKind::InvalidInput.into()); }
@@ -125,11 +133,22 @@ impl NetworkRole {
         self.file_broker.as_ref().ok_or_else(|| protocol("missing network broker"))
     }
 
+    /// Makes this fresh worker serve the storage channel that a dead worker's clients still hold.
+    pub(super) fn adopt_storage(&mut self, existing: Client) -> io::Result<()> {
+        self.storage_broker()?;
+        let broker = self.file_broker.as_mut().ok_or_else(|| protocol("missing network broker"))?;
+        existing.reconnect(&broker.storage)?;
+        broker.storage = existing;
+        Ok(())
+    }
+
     pub(crate) fn disk_cache(&mut self, root: &Path) -> io::Result<cache::Disk> {
         let broker = self.storage_broker()?;
         let directory = broker.grant_cache(root)?;
         broker.storage.call(Request::Cache(cache::Operation::Configure(directory.into_os_string().into_vec())), &[])?;
-        Ok(cache::Disk::Worker(broker.storage.clone()))
+        let disk = cache::Disk::Worker(broker.storage.clone());
+        self.supervision.disk_cache_root = Some(root.to_owned());
+        Ok(disk)
     }
 
     pub(crate) fn downloads(&mut self, path: &Path) -> io::Result<Destination> {
@@ -144,7 +163,9 @@ impl NetworkRole {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
             Err(error) => return Err(error),
         }
-        Ok(Destination::Worker(broker.storage.clone()))
+        let destination = Destination::Worker(broker.storage.clone());
+        self.supervision.download_directory = Some(path.to_owned());
+        Ok(destination)
     }
 
     /// Starts the network service's verifier event log at an exact file path.

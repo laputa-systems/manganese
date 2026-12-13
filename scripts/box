@@ -69,9 +69,12 @@ if [ "$box" = diagnostics ]; then
         --no-default-features --example document_service
     # The browser's singleton socket path must fit in sockaddr_un.sun_path.
     mkdir -p "$HOME/.s"
-    TMPDIR=$HOME/.s exec unshare -Urn sh -c '/sbin/ip link set lo up && exec "$@"' sh \
-        python3 -B oracle/harness/diagnostics/witness.py "$mode" "$hydrogen/chrome" \
-        "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+    for witness in witness launcher; do
+        TMPDIR=$HOME/.s unshare -Urn sh -c '/sbin/ip link set lo up && exec "$@"' sh \
+            python3 -B "oracle/harness/diagnostics/$witness.py" "$mode" "$hydrogen/chrome" \
+            "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+    done
+    exit
 fi
 cargo build --locked --offline --target x86_64-unknown-linux-musl -p goldens
 runner=$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/goldens

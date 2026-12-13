@@ -2,6 +2,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -23,6 +24,20 @@ use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundPar
 use crate::debugger_cookies;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
+
+/// The session closed before the network process had its cookie state.
+#[derive(Debug)]
+pub(crate) struct StartupCancelled;
+
+impl std::fmt::Display for StartupCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("cookie startup cancelled")
+    }
+}
+
+impl std::error::Error for StartupCancelled {}
+
+fn startup_cancelled() -> io::Error { io::Error::new(io::ErrorKind::Interrupted, StartupCancelled) }
 const EXIT_REPORT_GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) struct ProcessDocuments {
@@ -72,6 +87,7 @@ struct ActiveRequest<'a> {
     response: InboundResponse,
     cancelled: bool,
     waits_for_decision: bool,
+    navigation: bool,
     download: DownloadState,
     document_capture: Option<DocumentCapture>,
     trace: Option<&'a Collector>,
@@ -290,54 +306,79 @@ impl Drop for ProcessDocuments {
 }
 
 async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, cookie_queries: Receiver<CookieRequest>, controls: Receiver<Control>,
-    control_sender: Sender<Control>, role: NetworkRole,
+    control_sender: Sender<Control>, mut role: NetworkRole,
     diagnostics: Arc<OnceLock<Collector>>, mut store: Option<BrowserStore>) -> io::Result<()> {
-    let pid = role.pid();
-    let (socket, process, broker, sequence) = role.into_session();
-    let initialized = if let Some(owner) = &store {
-        let cancelled = async {
-            let _ = controls.recv().await;
-            Err(io::Error::new(io::ErrorKind::Interrupted, "cookie profile startup cancelled"))
+    let supervision = role.take_supervision();
+    let mut sequence = 0;
+    let deadline = OnceCell::new();
+    let (result, process, broker) = loop {
+        let pid = role.pid();
+        let storage = role.storage_client();
+        let (socket, process, broker, launched_at) = role.into_session();
+        sequence = sequence.max(launched_at);
+        let initialized = if let Some(owner) = &store {
+            let cancelled = async {
+                control_sender.closed().await;
+                Err(startup_cancelled())
+            };
+            smol::future::or(owner.initialize(&socket), cancelled).await
+        } else { Ok(()) };
+        let mut active = HashMap::new();
+        let mut management_pending = HashMap::new();
+        let result = if let Err(error) = initialized { Err(error) } else {
+            let executor = smol::LocalExecutor::new();
+            let (send, replies) = smol::channel::bounded(1);
+            let read = executor.spawn(socket.forward(send));
+            let watch_shutdown = async {
+                control_sender.closed().await;
+                smol::Timer::at(*deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT)).await;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "network control session did not shut down"))
+            };
+            executor.run(async {
+                let dispatch = dispatch(&socket, &requests, &native, &cookie_queries, &controls, &control_sender, replies, &mut sequence, pid,
+                    &diagnostics, store.as_ref(), &mut active, &mut management_pending, &deadline);
+                let result = smol::future::or(dispatch, watch_shutdown).await;
+                read.cancel().await;
+                result
+            }).await
         };
-        smol::future::or(owner.initialize(&socket), cancelled).await
-    } else { Ok(()) };
-    let mut management_pending = HashMap::new();
-    let result = if let Err(error) = initialized { Err(error) } else {
-        let executor = smol::LocalExecutor::new();
-        let (send, replies) = smol::channel::bounded(1);
-        let read = executor.spawn(socket.forward(send));
-        let deadline = OnceCell::new();
-        let watch_shutdown = async {
-            control_sender.closed().await;
-            smol::Timer::at(*deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT)).await;
-            Err(io::Error::new(io::ErrorKind::TimedOut, "network control session did not shut down"))
-        };
-        executor.run(async {
-            let dispatch = dispatch(&socket, &requests, &native, &cookie_queries, &controls, replies, sequence, pid,
-                &diagnostics, store.as_ref(), &mut management_pending, &deadline);
-            let result = smol::future::or(dispatch, watch_shutdown).await;
-            read.cancel().await;
-            result
-        }).await
+        let lost = supervision.restarts() && result.as_ref().is_err_and(peer_closed);
+        if let Err(error) = &result {
+            for pending in management_pending.into_values() {
+                let kind = if error.kind() == io::ErrorKind::TimedOut { io::ErrorKind::TimedOut } else { io::ErrorKind::ConnectionAborted };
+                let _ = pending.result.try_send(Err(cookie_management_unacknowledged(kind)));
+            }
+        }
+        drop(socket);
+        if !lost { break (result, process, broker); }
+        // A process that closed its socket without exiting is terminated at the deadline.
+        let _ = wait_for_worker_exit(process, Instant::now() + EXIT_REPORT_GRACE).await;
+        close_file_broker(broker).await?;
+        let closing = || control_sender.is_closed();
+        if !closing() {
+            browser_log::error(format_args!("Network service crashed or was terminated, restarting service."));
+            for request in active.into_values() {
+                let code = if request.navigation && !request.observed_head { crate::cdp::ERR_ABORTED } else { crate::cdp::ERR_FAILED };
+                let _ = request.result.try_send(Err(RequestError::Network(code).into()));
+            }
+            match supervision.replace(storage).await {
+                Ok(next) if !closing() => { role = next; continue; }
+                Ok(next) => drop(next),
+                Err(error) => {
+                    browser_log::error(format_args!("Network service session failed: {error}"));
+                    close_inboxes(&requests, &native, &cookie_queries, &controls);
+                    return Err(error);
+                }
+            }
+        }
+        close_inboxes(&requests, &native, &cookie_queries, &controls);
+        let deadline = *deadline.get_or_init(|| Instant::now() + SHUTDOWN_TIMEOUT);
+        return close_store(store, deadline).await;
     };
-    crate::close_inbox(&requests);
-    crate::close_inbox(&native);
-    crate::close_inbox(&cookie_queries);
-    crate::close_inbox(&controls);
-    if let Err(error) = &result {
-        for pending in management_pending.into_values() {
-            let kind = if error.kind() == io::ErrorKind::TimedOut { io::ErrorKind::TimedOut } else { io::ErrorKind::ConnectionAborted };
-            let _ = pending.result.try_send(Err(cookie_management_unacknowledged(kind)));
-        }
-    }
-    drop(socket);
+    close_inboxes(&requests, &native, &cookie_queries, &controls);
     let result = match result {
-        Ok(deadline) if store.is_some() => {
-            let owner = store.as_mut().expect("cookie profile is open");
-            let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie profile close timed out")) };
-            smol::future::or(owner.close(), timeout).await.map(|()| deadline)
-        }
-        other => other,
+        Ok(deadline) => close_store(store.take(), deadline).await.map(|()| deadline),
+        Err(error) => Err(error),
     };
     drop(store);
     let exited = match result {
@@ -350,13 +391,31 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
     let closed = close_file_broker(broker).await;
     let status = exited?;
     closed?;
-    if status.success() { Ok(()) } else { Err(io::Error::other(format!("network process exited with {status}"))) }
+    // A supervisor's SIGTERM to the process group ends both processes at once.
+    if status.success() || status.signal() == Some(libc::SIGTERM) { Ok(()) }
+    else { Err(io::Error::other(format!("network process exited with {status}"))) }
+}
+
+fn close_inboxes(requests: &Receiver<Request>, native: &Receiver<NativeRequest>, cookie_queries: &Receiver<CookieRequest>, controls: &Receiver<Control>) {
+    crate::close_inbox(requests);
+    crate::close_inbox(native);
+    crate::close_inbox(cookie_queries);
+    crate::close_inbox(controls);
+}
+
+async fn close_store(store: Option<BrowserStore>, deadline: Instant) -> io::Result<()> {
+    let Some(mut store) = store else { return Ok(()) };
+    let timeout = async { smol::Timer::at(deadline).await; Err(io::Error::new(io::ErrorKind::TimedOut, "cookie profile close timed out")) };
+    smol::future::or(store.close(), timeout).await
+}
+
+fn peer_closed(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted)
 }
 
 async fn report_failed_session(process: services::ProcessGuard, error: &io::Error) {
-    let peer_closed = matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
-        | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted);
-    let exit = if peer_closed {
+    let exit = if peer_closed(error) {
         wait_for_worker_exit(process, Instant::now() + EXIT_REPORT_GRACE).await.ok()
     } else {
         let _ = smol::unblock(move || process.terminate()).await;
@@ -381,18 +440,19 @@ enum Event {
     Persist(io::Result<()>),
 }
 
-async fn dispatch(socket: &Socket, requests: &Receiver<Request>, native: &Receiver<NativeRequest>, cookie_queries: &Receiver<CookieRequest>, controls: &Receiver<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
-    mut sequence: u64, pid: u32, diagnostics: &OnceLock<Collector>, store: Option<&BrowserStore>,
-    management_pending: &mut HashMap<u64, PendingCookieManagement>, deadline: &OnceCell<Instant>) -> io::Result<Instant> {
-    let mut active: HashMap<u64, ActiveRequest<'_>> = HashMap::new();
+async fn dispatch<'trace>(socket: &Socket, requests: &Receiver<Request>, native: &Receiver<NativeRequest>, cookie_queries: &Receiver<CookieRequest>,
+    controls: &Receiver<Control>, control_sender: &Sender<Control>, replies: Receiver<io::Result<Option<ServerMessage>>>,
+    sequence: &mut u64, pid: u32, diagnostics: &'trace OnceLock<Collector>, store: Option<&BrowserStore>,
+    active: &mut HashMap<u64, ActiveRequest<'trace>>, management_pending: &mut HashMap<u64, PendingCookieManagement>,
+    deadline: &OnceCell<Instant>) -> io::Result<Instant> {
     let mut documents = HashMap::<u64, BrowserNative>::new();
     let mut native_cookies = false;
     let mut navigations = HashMap::<u64, BrowserNavigation>::new();
     let mut persistence: Option<std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + '_>>> = None;
     let manager = if store.is_some() {
         let cancelled = async {
-            let _ = controls.recv().await;
-            Err(io::Error::new(io::ErrorKind::Interrupted, "CookieManager startup cancelled"))
+            control_sender.closed().await;
+            Err(startup_cancelled())
         };
         Some(smol::future::or(socket.bind_cookie_manager(), cancelled).await?)
     } else { None };
@@ -484,7 +544,9 @@ async fn dispatch(socket: &Socket, requests: &Receiver<Request>, native: &Receiv
                     continue;
                 }
                 if store.is_some() && let RequestParameters::Document { fields, .. } = &mut parameters { fields.use_cookie_owner(); }
-                sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
+                *sequence = sequence.checked_add(1).ok_or_else(|| io::Error::other("network request IDs exhausted"))?;
+                let id = *sequence;
+                let navigation = matches!(&parameters, RequestParameters::Document { .. });
                 let waits_for_decision = parameters.waits_for_head_decision();
                 let expects_cookie_snapshot = store.is_some() && matches!(&parameters,
                     RequestParameters::Document { fields, .. }
@@ -494,22 +556,22 @@ async fn dispatch(socket: &Socket, requests: &Receiver<Request>, native: &Receiv
                 let download = if parameters.has_stream_credit() { DownloadState::Available } else { DownloadState::Unsupported };
                 let response = InboundResponse::for_request(&parameters);
                 let trace = diagnostics.get();
-                if let Some(collector) = trace { browser_mark(collector, sequence, "browser.request_submitted"); }
+                if let Some(collector) = trace { browser_mark(collector, id, "browser.request_submitted"); }
                 let native = match (&parameters, socket.document_context()) {
                     (RequestParameters::Document { fields, transfer, capture_cache_body }, Some(context)) => fields.factory_payload(&url, context, *transfer)
-                        .map(|payload| (payload, crate::network_role::DocumentCompanion { id: sequence, transfer: *transfer,
+                        .map(|payload| (payload, crate::network_role::DocumentCompanion { id, transfer: *transfer,
                             capture_cache_body: *capture_cache_body, cookie_line: fields.cookie_line().to_vec(), cookie_owner: store.is_some(),
                             cookie_expectation: fields.cookie_expectation(), trace: trace.is_some() })),
                     _ => None,
                 };
                 if let Some((payload, companion)) = native {
                     let (loader, client) = socket.start_document_with_companion(&payload, Some(companion)).await?;
-                    navigations.insert(loader, BrowserNavigation::new(sequence, loader, client, url));
+                    navigations.insert(loader, BrowserNavigation::new(id, loader, client, url));
                 } else {
-                    socket.send(&ClientMessage::Fetch { id: sequence, url, parameters, trace: trace.is_some() }).await?;
+                    socket.send(&ClientMessage::Fetch { id, url, parameters, trace: trace.is_some() }).await?;
                 }
-                active.insert(sequence, ActiveRequest { notices, result, response, cancelled: false,
-                    waits_for_decision, download, document_capture, trace, native_info: None, cookie_snapshot_changed: false, expects_cookie_snapshot, observed_head: false, upload });
+                active.insert(id, ActiveRequest { notices, result, response, cancelled: false,
+                    waits_for_decision, navigation, download, document_capture, trace, native_info: None, cookie_snapshot_changed: false, expects_cookie_snapshot, observed_head: false, upload });
             }
             Event::Native(Ok(request)) => {
                 if store.is_some() { return Err(protocol("standalone native cookie observer conflicts with owner")); }
@@ -783,6 +845,7 @@ mod tests {
     use crate::{Cdp, navigation_request_info};
     use crate::test_support::{RelayMode, fixture_tls, spawn_relay};
     use crate::network_role::{NetworkRole, RequestFields, RequestParameters};
+    use std::io::Write as _;
     use std::process::Command;
     use std::time::Duration;
 
@@ -863,6 +926,47 @@ mod tests {
         command.args(["--ignored", "--exact", "process_documents::tests::resource_stream_child", "--nocapture"])
             .env("MANGANESE_RESOURCE_TEST_RELAY", address.to_string());
         NetworkRole::spawn(command).unwrap()
+    }
+
+    #[test]
+    fn a_killed_network_process_is_replaced_and_keeps_serving_the_browser_storage() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("replaced-network-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
+        let address = relay.address();
+        let launched = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let processes = Arc::clone(&launched);
+        let mut network = NetworkRole::supervised(move || {
+            let role = role(address);
+            processes.lock().unwrap().push(role.pid());
+            Ok(role)
+        }).unwrap();
+        let disk = network.disk_cache(&root).unwrap();
+        let downloads = network.downloads(&root).unwrap();
+        disk.write("kept", b"metadata", b"body").unwrap();
+        let executor = smol::LocalExecutor::new();
+        smol::block_on(executor.run(async {
+            let (documents, worker) = ProcessDocuments::start(&executor, network, Arc::default());
+            let first = launched.lock().unwrap()[0];
+            // SAFETY: kill takes no pointer, and the child cannot be reaped before this runs.
+            assert_eq!(unsafe { libc::kill(first as libc::pid_t, libc::SIGKILL) }, 0);
+            smol::future::or(async {
+                while launched.lock().unwrap().len() < 2 { smol::Timer::after(Duration::from_millis(10)).await; }
+            }, async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                panic!("no replacement network process");
+            }).await;
+            let url = "http://forms.test/";
+            let response = documents.request(url, parameters(url), |_| Ok(HeadAction::Finish)).await.unwrap();
+            assert_eq!(response.response.status, 200);
+            assert_eq!(disk.read("kept").unwrap().expect("the entry written before the kill").body, b"body");
+            downloads.open().unwrap().create("after").unwrap().write_all(b"after").unwrap();
+            assert_eq!(std::fs::read(root.join("after")).unwrap(), b"after");
+            documents.close();
+            worker.await.unwrap();
+        }));
+        relay.stop_and_join();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

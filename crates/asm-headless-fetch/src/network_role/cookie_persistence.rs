@@ -250,7 +250,7 @@ impl BrowserStore {
             while let Ok(command) = incoming.recv_blocking() {
                 match command {
                     StoreCommand::Load(reply) => {
-                        let result = match initial.take() { Some(loaded) => Ok(loaded.cookies), None => store.load().map(|loaded| loaded.cookies).map_err(io::Error::other) };
+                        let result = match initial.take() { Some(loaded) => Ok(loaded.cookies), None => store.reload().map(|loaded| loaded.cookies).map_err(io::Error::other) };
                         // A cancelled browser request may no longer need the result.
                         let _ = reply.try_send(result);
                     }

@@ -77,7 +77,10 @@ pub use resource_fetch::{CorsRequest, CorsResourceError, CorsResponse, ResourceC
 pub use event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEvent, EventSourceRequest, EventSourceStream};
 #[doc(inline)]
 pub use navigation::CookieProfileOpenTimeout;
-pub use navigation::{DocumentResourceError, DocumentResourceRequest, DocumentStreamedResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
+pub use navigation::{DocumentResourceError, DocumentResourceRequest, DocumentStreamedResourceRequest, InitialPages, NavigationCompletion, NavigationProfile, NavigationService};
+mod termination;
+#[doc(inline)]
+pub use termination::Termination;
 #[doc(inline)]
 pub use role_executable::{initialize_role_executable, role_executable};
 

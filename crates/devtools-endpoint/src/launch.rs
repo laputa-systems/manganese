@@ -54,13 +54,13 @@ fn config_with_protocol(protocol: ProtocolSource) -> Config {
 
 /// A page on `about:blank` and the two omnibox popups, listed in the order the browser reports them.
 pub fn registry(ids: Box<dyn IdSource>) -> Registry {
-    registry_with_startup_page(ids, true)
+    registry_with_startup_page(ids, Some("about:blank"))
 }
 
-fn registry_with_startup_page(ids: Box<dyn IdSource>, startup_page: bool) -> Registry {
+fn registry_with_startup_page(ids: Box<dyn IdSource>, startup_page: Option<&str>) -> Registry {
     let mut targets = Vec::new();
-    if startup_page {
-        targets.push(Target::new(PAGE_ID, TargetKind::Page, "about:blank", "about:blank").used_at(3));
+    if let Some(url) = startup_page {
+        targets.push(Target::new(PAGE_ID, TargetKind::Page, url, url).used_at(3));
     }
     targets.extend([
         Target::new(OMNIBOX_AIM_ID, TargetKind::BrowserUi, "Omnibox Popup", "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html").used_at(1),
@@ -77,7 +77,12 @@ pub fn random_registry() -> Registry {
     registry(Box::new(RandomIds))
 }
 
+/// Starts with its page on `url`, which the caller still has to load.
+pub fn random_registry_on(url: &str) -> Registry {
+    registry_with_startup_page(Box::new(RandomIds), Some(url))
+}
+
 /// Starts with browser UI targets while the caller restores the saved page windows.
 pub fn random_restore_registry() -> Registry {
-    registry_with_startup_page(Box::new(RandomIds), false)
+    registry_with_startup_page(Box::new(RandomIds), None)
 }
