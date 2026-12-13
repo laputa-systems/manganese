@@ -1,4 +1,4 @@
-# WebGL1 triangle readback
+# WebGL1 shader and primitive readback
 
 Hydrogen and the Rust interpreter compile the same five ESSL 1.00 programs in
 `crates/webgl/src`. The original pair passes through position and UV and
@@ -89,6 +89,26 @@ clears depth to one and resets state before every request. Only constant
 depth at these four values is qualified. The response starts with 1 followed by the nonempty in-bounds
 rectangle in increasing y order. Malformed payloads return a single zero.
 The transport rejects frames over 512 bytes.
+
+## Separate blending and depth state
+
+Prefix 253 precedes the draw header or the projection prefix. Each draw
+then ends with two three-byte operations (RGB then alpha) and a mask.
+Each operation gives the equation (0 add, 1 subtract, 2 reverse subtract),
+source factor and destination factor. Factors 0 and 1 mean zero and one.
+Even codes 2 through 12 select source color, destination color, source
+alpha, destination alpha, constant color and constant alpha in that order.
+The next odd code selects the complement. Code 14 selects source alpha
+saturate for source factors only. The constant is clear RGBA divided by
+256. Mixing constant color and constant alpha in an operation is rejected.
+
+Mask bits 0 through 3 enable RGBA writes independently. Bit 4 enables
+depth writes. The upper three bits select NEVER, LESS, EQUAL, LEQUAL,
+GREATER, NOTEQUAL, GEQUAL or ALWAYS. Blend and depth enablement still
+come from the draw flags. Both masks apply to clears in the Rust API.
+The harness restores masks and comparison state before the next request.
+The anchor combines subtract and reverse subtract, masked writes and a
+rejected GREATER draw. The core equations exclude extension MIN and MAX.
 
 ## Reproduction on Threadripper
 

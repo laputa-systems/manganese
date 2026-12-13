@@ -1,9 +1,31 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use webgl::{Context, Elements, Filter, Primitive, Program, Texture, Wrap};
+use webgl::{Blend, DepthFunc, Equation, Factor, Context, Elements, Filter, Primitive, Program, Texture, Wrap};
 
 const MAX_RECORD: usize = 512;
+
+fn configure(context: &mut Context, bytes: &[u8], constant: [u8;4]) -> Option<()> {
+    use Factor::{Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor,
+        SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, ConstantColor,
+        OneMinusConstantColor, ConstantAlpha, OneMinusConstantAlpha, SrcAlphaSaturate};
+    let factors = [Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor,
+        SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, ConstantColor,
+        OneMinusConstantColor, ConstantAlpha, OneMinusConstantAlpha, SrcAlphaSaturate];
+    let equations = [Equation::Add, Equation::Subtract, Equation::ReverseSubtract];
+    let operation = |data: &[u8]| Some(Blend {
+        equation: *equations.get(data[0] as usize)?,
+        source: *factors.get(data[1] as usize)?,
+        destination: *factors.get(data[2] as usize)?,
+    });
+    context.blend_separate(operation(bytes)?, operation(&bytes[3..])?, constant.map(|v| f32::from(v)/256.))?;
+    let mask = bytes[6];
+    context.color_mask(std::array::from_fn(|i| mask & (1<<i) != 0));
+    context.depth_mask(mask & 16 != 0);
+    context.depth_func([DepthFunc::Never, DepthFunc::Less, DepthFunc::Equal, DepthFunc::LessEqual,
+        DepthFunc::Greater, DepthFunc::NotEqual, DepthFunc::GreaterEqual, DepthFunc::Always][usize::from(mask >> 5)]);
+    Some(())
+}
 
 fn render(request: &[u8]) -> Option<Vec<u8>> {
     if let Some(source) = request.strip_prefix(&[255]) {
@@ -13,6 +35,8 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         return Some(Program::status(vs, fs).into_iter()
             .flat_map(|(ok, log)| [ok as u8, log as u8]).collect());
     }
+    let extended = request.first() == Some(&253);
+    let request = if extended { &request[1..] } else { request };
     let perspective = request.first() == Some(&254);
     let request = if perspective { &request[1..] } else { request };
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
@@ -46,9 +70,14 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         context.use_program(program);
     }
     context.clear([r,g,b,a]);
-    let groups = draws.chunks_exact(if indexed { 16 } else { 7 });
+    let stride = if indexed { 16 } else { 7 };
+    let groups = draws.chunks_exact(stride + if extended { 7 } else { 0 });
     if !groups.remainder().is_empty() { return None; }
     for draw in groups {
+        let draw = if extended {
+            configure(&mut context, &draw[stride..], [r,g,b,a])?;
+            &draw[..stride]
+        } else { draw };
         let flags = draw[0];
         if flags > if state { 127 } else { 3 } { return None; }
         if state {

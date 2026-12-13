@@ -118,9 +118,16 @@ def main() -> None:
             for peer in peers:
                 if peer.ask(request) != expected:
                     raise ValueError(f'{peer.role} differs on {mode=}')
+        request = bytes([253,65,1,0,0,16,16, 40,100,20,240, 100,50,200,180])
+        for flags, state in [(12,[1,1,1,2,1,1,233]), (76,[0,1,0,0,1,0,54]), (44,[0,1,0,0,1,0,159])]:
+            for triangle in (corpus.QUAD[1:7], corpus.QUAD[8:]):
+                request += bytes([flags]) + triangle + bytes(state)
+        expected = bytes([1]) + bytes([60,50,200,60])*256
         for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on separate equations and write masks')
             peer.finish()
-    print('anchor 27 exact readbacks, 6912 RGBA pixels')
+    print('anchor 28 exact readbacks, 7168 RGBA pixels')
 
 
 if __name__ == '__main__':

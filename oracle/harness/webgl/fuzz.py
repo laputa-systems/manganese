@@ -22,6 +22,8 @@ def main() -> None:
             data = corpus.indexed(data, rng, range(14))
         if rng.randrange(2):
             data = corpus.stateful(data, rng)
+        if not projected and data[0] & 64 and rng.randrange(2):
+            data = corpus.extended(data, rng)
         if projected:
             data = b'\xfe' + data
         if rng.randrange(32) == 0:

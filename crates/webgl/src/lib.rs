@@ -14,7 +14,10 @@
 //! # assert!(example().is_some());
 //! ```
 
+mod output;
 mod shader;
+#[doc(inline)]
+pub use output::{Blend, DepthFunc, Equation, Factor};
 pub use shader::Program;
 
 const SIDE: usize = 16;
@@ -30,6 +33,11 @@ pub struct Context {
     depth_range: [f32; 2],
     depth_test: bool,
     blend: bool,
+    operations: [Blend;2],
+    constant: [f32;4],
+    comparison: DepthFunc,
+    write_depth: bool,
+    channels: [bool;4],
     scissor: Option<[u8; 4]>,
 }
 
@@ -249,6 +257,8 @@ impl Context {
         Self {
             textures: [Some(texture), None], program, pixels: [[[0; 4]; SIDE]; SIDE],
             depth: [[1.; SIDE]; SIDE], depth_range: [0., 1.],
+            operations: [Blend::SOURCE_ALPHA;2], constant: [0.;4],
+            comparison: DepthFunc::Less, write_depth: true, channels: [true;4],
             depth_test: false, blend: false, scissor: None,
         }
     }
@@ -264,10 +274,10 @@ impl Context {
         Some(())
     }
 
-    /// Enable SRC_ALPHA, ONE_MINUS_SRC_ALPHA for both RGB and alpha.
+    /// Toggle blending, initially SRC_ALPHA and ONE_MINUS_SRC_ALPHA.
     pub fn blend(&mut self, enabled: bool) { self.blend = enabled; }
 
-    /// Enable LESS testing and depth writes together.
+    /// Toggle depth testing, initially LESS with writes enabled.
     pub fn depth_test(&mut self, enabled: bool) { self.depth_test = enabled; }
 
     /// Map normalized depth into a finite ordered interval in [0,1].
@@ -289,12 +299,13 @@ impl Context {
     pub fn clear(&mut self, color: Pixel) {
         let (xs, ys) = self.bounds();
         for y in ys {
-            for x in xs.clone() { self.pixels[y][x] = color; }
+            for x in xs.clone() { self.write_color(x, y, color); }
         }
     }
 
     /// Clear depth to one inside the current scissor.
     pub fn clear_depth(&mut self) {
+        if !self.write_depth { return; }
         let (xs, ys) = self.bounds();
         for y in ys {
             for x in xs.clone() { self.depth[y][x] = 1.; }
@@ -418,20 +429,8 @@ impl Context {
                 let center = [SUBPIXELS*x as i32, SUBPIXELS*y as i32];
                 if !covers(&polygon, center) { continue; }
                 let (z, inputs) = plane.at(center);
-                let Some(mut color) = self.program.fragment(&self.textures, inputs) else { continue };
-                if self.depth_test {
-                    if z >= self.depth[y][x] { continue; }
-                    self.depth[y][x] = z;
-                }
-                let pixel = &mut self.pixels[y][x];
-                if self.blend {
-                    let alpha = color[3].clamp(0., 1.);
-                    for (src, dst) in color.iter_mut().zip(*pixel) {
-                        let destination = f32::from(u16::from(dst)*257) * (1./65535.);
-                        *src = src.clamp(0., 1.) * alpha + destination * (1.-alpha);
-                    }
-                }
-                *pixel = color.map(|v| (v*255.).round_ties_even() as u8);
+                let Some(color) = self.program.fragment(&self.textures, inputs) else { continue };
+                self.fragment_output(x, y, z, color);
             }
         }
     }
@@ -453,6 +452,27 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_clears_and_invalid_blend_preserve_state() {
+        let mut gl = Context::new(Texture::rgba8(1,1,&[255;4]).unwrap());
+        gl.clear([1,2,3,4]);
+        gl.color_mask([false,true,false,true]);
+        gl.clear([5,6,7,8]);
+        assert_eq!(gl.pixels[0][0], [1,6,3,8]);
+        gl.depth_test(true);
+        gl.fragment_output(0,0,0.25,[0.;4]);
+        gl.depth_mask(false);
+        gl.clear_depth();
+        assert_eq!(gl.depth[0][0], 0.25);
+        gl.depth_mask(true);
+        gl.clear_depth();
+        assert_eq!(gl.depth[0][0], 1.);
+        let bad = Blend { equation: Equation::Add, source: Factor::ConstantColor, destination: Factor::ConstantAlpha };
+        assert!(gl.blend_separate(bad, Blend::SOURCE_ALPHA, [1.;4]).is_none());
+        assert_eq!(gl.constant, [0.;4]);
+        assert_eq!(gl.operations[0].source, Factor::SrcAlpha);
+    }
 
     #[test]
     fn nonindexed_line_loop_closes_and_points_use_shader_size() {

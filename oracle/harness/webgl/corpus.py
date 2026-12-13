@@ -38,6 +38,20 @@ def indexed(data: bytes, rng: random.Random, modes: range = range(6)) -> bytes:
     return bytes(frame)
 
 
+def extended(data: bytes, rng: random.Random) -> bytes:
+    stride = 16 if data[0] & 16 else 7
+    start = 10 + 4*(data[0] & 15)*data[1]
+    frame = bytearray(b'\xfd' + data[:start])
+    for i in range(start, len(data), stride):
+        frame.extend(data[i:i+stride])
+        constants = [10,11] if rng.randrange(2) else [12,13]
+        factors = list(range(10)) + constants
+        for _ in range(2):
+            frame.extend([rng.randrange(3), rng.choice(factors+[14]), rng.choice(factors)])
+        frame.append(rng.randrange(256))
+    return bytes(frame)
+
+
 def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     lane = 'holdout' if holdout else 'seen'
     rng = random.Random(31098 if holdout else 5181)
@@ -70,6 +84,8 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
         yield lane, f'perspective-{i}', b'\xfe' + generate(rng, sizes, 5)
     for i in range(32):
         yield lane, f'primitives-{i}', indexed(generate(rng, sizes, 4), rng, range(6,14))
+    for i in range(64):
+        yield lane, f'output-{i}', extended(stateful(generate(rng, sizes, 8), rng), rng)
     for i, probe in enumerate(validation(holdout)):
         yield lane, f'status-{i}', probe
 

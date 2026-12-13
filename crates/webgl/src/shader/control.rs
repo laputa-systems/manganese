@@ -1,4 +1,4 @@
-use super::*;
+use super::{Bool, Expr, Int, Op, Parser, Sampler, Storage, Type, Vector, lanes};
 use std::sync::Arc;
 
 pub(super) struct Function {
