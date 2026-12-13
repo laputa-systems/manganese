@@ -310,7 +310,7 @@ Blink supplies the DOM, parser, style, layout, paint and Oilpan. V8 supplies Jav
 | `shell` | R01, R02, R06, R07, R08, R09, B03 | |
 | `extensions` | R05 | Extension suite tests (contract 7.6) |
 | `cdp-domains` | S02 to S08, S10, S12 to S14 | |
-| `static-renderer` (*asm*) | M6 | JS-off pages match Hydrogen's screenshots and layout dumps |
+| `static-renderer` (*asm*) | M6 | First slice done (`lane/static-renderer`, tip `58575833`): Blink's committed frame paints through Rust rasterization and software composition into `Page.captureScreenshot` PNGs with no Chromium patch. Five Hydrogen pages (JS-off block and inline layout, frozen Noto Sans, borders and backgrounds, network-loaded CSS and PNG, opacity, translation, clipping, scripted scroll) matched box models and all 1,536,000 RGBA pixels exactly at 640×480; `make assembly A=static-renderer`. Open: general transforms, more glyph paths, cross-origin and post-load subresources |
 | `renderer-integration` (*asm*) | M6 exit | Retained Blink and V8 drive page requests, storage, input and graphics through their production bindings. The WPT subset, extension suite and CDP DOM and Runtime transcripts qualify the assembled renderer. |
 | `intl` | H07 | Done for headless JS Intl (`lane/intl` `e8c3be5c`): the retained renderer matched frozen Hydrogen on 21,850 `Runtime.evaluate` observations (792 seen, 1,056 holdout, 20,000 seeded fuzz, two persona defaults) with ICU 78.2 and CLDR 48 and identical ICU data; `oracle/harness/intl/compare.py`. Open: Rust-side i18n consumers, headed mode, broader F16 |
 
