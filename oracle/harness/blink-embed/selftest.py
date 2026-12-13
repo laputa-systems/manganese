@@ -84,10 +84,19 @@ class AllocatorProviders(unittest.TestCase):
             baseline += ''.join(
                 f'trace-symbol: {engine}(shim.o): definition of mn_pa_{symbol}\n'
                 f'trace-symbol: {engine}(blink.o): reference to mn_pa_{symbol}\n' for symbol in names)
+            wrapper = Path(directory) / 'private-libc.o'
+            baseline += ''.join(
+                f'trace-symbol: /lib/libc.so: definition of {symbol}\n'
+                f'trace-symbol: {wrapper}: definition of mn_pa_{symbol}\n'
+                f'trace-symbol: {engine}(blink.o): reference to mn_pa_{symbol}\n' for symbol in bindings.WRAPPED)
+            baseline += ''.join(f'trace-symbol: {wrapper}: reference to {symbol}\n'
+                                for symbol in bindings.WRAPPED | {'free', 'mn_pa_malloc'})
             trace.write_text(baseline)
             bindings.check_private_bindings(trace, engine, names)
             for leak in ('/host-std.rlib(std.o): reference to mn_pa_malloc',
-                         f'{engine}(blink.o): reference to free'):
+                         f'{engine}(blink.o): reference to free',
+                         f'{engine}(fontconfig.o): reference to strdup',
+                         f'{wrapper}: reference to mn_pa_free'):
                 trace.write_text(baseline + f'trace-symbol: {leak}\n')
                 with self.assertRaisesRegex(ValueError, 'cross-domain allocator reference'):
                     bindings.check_private_bindings(trace, engine, names)

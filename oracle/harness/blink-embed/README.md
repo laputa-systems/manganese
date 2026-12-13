@@ -285,7 +285,8 @@ printf '%s\n' lto.o* > native.rsp
 tr ' ' '\n' < "$TMPDIR/filtered/native.rsp" > old.rsp
 awk '!/\/objects\/lto/ {sub("/tmp[^/]+/engine/members/", "/filtered/members/");print}' old.rsp >> native.rsp
 llvm-ar rcS native.a @native.rsp
-llvm-objcopy --redefine-syms=allocator.symbols native.a engine.a
+cat allocator.symbols /lane/oracle/harness/blink-embed/libc.symbols > combined.symbols
+llvm-objcopy --redefine-syms=combined.symbols native.a engine.a
 ```
 
 Back on Threadripper, run the diagnostic Cargo link from the repository
@@ -293,6 +294,11 @@ root. Use one writer per engine directory for the link trace and map.
 The linker checks the pinned std archives, traces references and
 definitions on both sides of the allocator boundary and checks the
 campaign unwinder. Native preparation remains outside Cargo.
+The four libc functions in `libc.symbols` can return musl allocations
+that the engine releases with PartitionAlloc. The linker builds
+`private-libc.c` separately so only this object can transfer those
+buffers. Caller-provided path buffers stay with their caller. The bridge
+writes into Rust-provided storage and borrows callback bytes synchronously.
 
 ```sh
 export TMPDIR="$PWD/.work/tmp"

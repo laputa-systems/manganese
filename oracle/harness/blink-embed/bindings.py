@@ -3,12 +3,16 @@
 from pathlib import Path
 import sys
 
+WRAPPED = {'getcwd', 'realpath', 'strdup', 'vasprintf'}
+
 
 def check_private_bindings(trace: Path, engine: Path, names: set[str]) -> None:
     required = {'malloc', 'calloc', 'realloc', 'free', 'posix_memalign'}
     host_calls: set[str] = set()
     native_calls: set[str] = set()
     providers: set[str] = set()
+    transfers: set[str] = set()
+    names = names | WRAPPED
     with trace.open() as rows:
         for row in rows:
             if not row.startswith('trace-symbol: '):
@@ -21,7 +25,11 @@ def check_private_bindings(trace: Path, engine: Path, names: set[str]) -> None:
             if symbol.removeprefix('mn_pa_') not in names:
                 continue
             native = source.startswith(f'{engine}(')
+            wrapper = source == str(engine.with_name('private-libc.o'))
             if action == 'reference to':
+                if wrapper and symbol in WRAPPED | {'free', 'mn_pa_malloc'}:
+                    transfers.add(symbol)
+                    continue
                 if private != native:
                     raise ValueError(f'cross-domain allocator reference: {source} -> {symbol}')
                 if native:
@@ -29,7 +37,8 @@ def check_private_bindings(trace: Path, engine: Path, names: set[str]) -> None:
                 elif '/host-std.rlib(' in source:
                     host_calls.add(symbol)
             elif action == 'definition of':
-                if (native if private else source.endswith('/libc.so')) and symbol not in providers:
+                owner = wrapper if symbol.removeprefix('mn_pa_') in WRAPPED else native
+                if (owner if private else source.endswith('/libc.so')) and symbol not in providers:
                     providers.add(symbol)
                 else:
                     raise ValueError(f'unexpected allocator provider: {source} -> {symbol}')
@@ -39,7 +48,11 @@ def check_private_bindings(trace: Path, engine: Path, names: set[str]) -> None:
         raise ValueError(f'missing Rust std calls: {sorted(missing)}')
     if missing := {'mn_pa_malloc', 'mn_pa_free', 'mn_pa__Znwm', 'mn_pa__ZdlPv'} - native_calls:
         raise ValueError(f'missing engine calls: {sorted(missing)}')
-    if missing := (host_calls | native_calls | {f'mn_pa_{name}' for name in names}) - providers:
+    if transfers != WRAPPED | {'free', 'mn_pa_malloc'}:
+        raise ValueError('incomplete libc transfers')
+    if missing := {f'mn_pa_{name}' for name in WRAPPED} - native_calls:
+        raise ValueError(f'missing engine transfers: {sorted(missing)}')
+    if missing := (host_calls | native_calls | transfers | {f'mn_pa_{name}' for name in names}) - providers:
         raise ValueError(f'missing allocator providers: {sorted(missing)}')
 
 

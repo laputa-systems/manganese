@@ -21,8 +21,9 @@ if [ "$count" -ne 1 ]; then
 fi
 while read -r public private; do
     set -- "$@" "-Wl,-y,$public,-y,$private"
-done < "$d/allocator.symbols"
-if ! cc "$@" -Wl,--whole-archive "$d/engine.a" -Wl,--no-whole-archive \
+done < "$d/combined.symbols"
+cc -Wall -Werror -fPIC -fno-builtin -c "${0%/*}/private-libc.c" -o "$d/private-libc.o"
+if ! cc "$@" "$d/private-libc.o" -Wl,--whole-archive "$d/engine.a" -Wl,--no-whole-archive \
     -Wl,-y,_Unwind_Resume,-y,_Unwind_RaiseException,-y,_Unwind_DeleteException \
     -Wl,-Map="$d/final.map" > "$d/trace" 2>&1; then
     tail -n 40 "$d/trace" >&2
