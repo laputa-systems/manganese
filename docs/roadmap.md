@@ -520,3 +520,27 @@ N3 (arm64 parity) is withdrawn by decision 17, so it has no row.
 - File the remaining `Upstream draft:` issues for leveldb-rs `9c32133` and Turso `f7f24ec99e` in their Laputa forks. Replay the empty compressed Zstandard block against the next source oracle before drafting for `7745aae` or reverting it with a regression.
 
 - Move the persona and requirements forward to a newer Chromium: a new manifest version, a new oracle freeze and regenerated goldens.
+
+### Deferred spike: qualify Forge for Manganese
+
+Optional and not started. Keep this off the feature-completion path. Run
+only on Threadripper (Alpine x86-64), not on Cloud or another host. This is
+a Rust backend comparison, not a toolchain migration, native-engine
+rebuild, or release gate.
+
+1. Pin a reviewed Forge backend using the
+   [fleet setup](https://github.com/laputa-systems/forge/tree/085709f08a917db4427607ecbe5382892ba37033/setup)
+   and keep `nightly-2026-11-09` and the existing
+   `x86_64-unknown-linux-musl` target. Run the accepted `color` and
+   `shaping` fixtures against the same code, flags, and goldens under
+   stock Rust and Forge. Disable LLVM fallback for the candidate's Rust
+   code and record any stock sysroot inputs separately.
+2. If those pass, build the Rust side of the `blink-renderer` launcher
+   with Forge. Keep the pinned Blink/V8 and codec artifacts, native
+   ThinLTO and allocator/unwinder bindings, mold link, and frozen Hydrogen
+   oracle unchanged. Require existing renderer lifecycle and DOM behavior
+   to match the stock build, and verify direct and musl-loader startup plus
+   the current ELF contract: musl-only dynamic PIE, no new runtime dependencies.
+3. Record exact inputs and results; send a minimized compiler case upstream
+   if the candidate diverges. Do not relax an oracle, change defaults,
+   resume paused media work, or add a performance gate.
