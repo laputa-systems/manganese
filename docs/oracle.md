@@ -2449,10 +2449,15 @@ Before operating in a directory it checks the device and inode of the
 opened cwd against the retained descriptor. The child cannot change
 the browser's cwd. Exclusive creation rejects existing links. Other opens
 use NOFOLLOW. The broker uses no procfs paths to resolve grants. A
-same-filesystem bind mount is no longer excluded. Same-directory staging
-uses rename. Cross-directory moves still require two pins and renameat
-outside this witness. The original grant boundary and symlink controls
-remain in force.
+same-filesystem bind mount is no longer excluded. The broker uses
+`rename` for same-directory staging. Three paths outside this witness
+still use `renameat`. Cross-directory broker moves need two directory
+pins. HSTS updates to `TransportSecurity` and local download publication
+each rename within one directory. Their publication routines use the
+open directory descriptor directly and can still publish if the parent
+has moved. The broker's private cwd check would require the directory
+to remain reachable at its original path. The original grant boundary
+and symlink controls remain in force.
 
 For Turso startup (`313cbfb801` on `manganese/abi-open`) the browser
 opens each file in a child and receives the
