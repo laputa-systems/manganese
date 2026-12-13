@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+cd "$root"
+mkdir -p .work/tmp/svg
+python3 -B oracle/harness/font-match/assets.py
+image=$(sh oracle/source-oracle image-tag)
+uid=$(id -u)
+gid=$(id -g)
+exec flock /tmp/stuff-build-slot-3.lock docker run --rm --network none \
+    --user "$uid:$gid" -v manganese-oracle-work-amd64:/work:ro \
+    -v "$root:/lane:ro" -v "$root/.work/tmp/svg:/lane/.work/tmp/svg" \
+    "$image" python3 -B /lane/oracle/harness/svg/build.py
