@@ -2808,7 +2808,7 @@ the canonical first-party storage key or origin of the committed frame. Mutation
 before publishing events to enabled sessions at the same origin. An unchanged set and
 a missing removal emit no event. The browser matches Hydrogen's key order by maintaining
 mutation order over the pinned hash table and rebuilding it from encoded keys when it
-opens the database. Both transports pass the 34-case DevTools witness. A separate service
+opens the database. Both transports pass the 48-case DevTools witness. A separate service
 restart reads back the exact lone surrogates written through DevTools. Partitioned
 areas and renderer bindings remain open.
 [DOM Storage witness](../oracle/harness/dom-storage/witness.py)
@@ -2845,16 +2845,25 @@ uses the same command with `--ignored --exact`. Hydrogen selects the first
 of two loaded tabs. Manganese restores both in order, activates the second
 and closes. Hydrogen reopens with the second tab visible.
 
-Run `dom_storage_quota_matches_the_frozen_browser_in_both_transports`
-in the same test binary without `--ignored` for the per-area quota comparison.
-Keys and values count two bytes per UTF-16 code unit. At the 10 MiB limit,
-CDP reports success for an oversized replacement and emits no change event.
-Both transports preserve the previous value and accept a write after shrinking
-the entry. The reference page separately verifies the JavaScript exception.
+Run the live storage-service box with `BLINK_HYDROGEN` pointing to the extracted
+Hydrogen `browser` directory. The box runs the DOM Storage and per-area quota
+witnesses against Hydrogen and both Manganese transports, then runs the
+bidirectional multi-window handoff. Run on Threadripper with loopback available.
 
-The live comparison covered a single window and clean shutdown on a tmpfs
-profile, with both local and process-backed network services. The session
-reader also applies Chromium's front, back and range navigation prune
+```sh
+CARGO_BUILD_JOBS=8 /usr/bin/flock /tmp/stuff-build-slot-2.lock taskset -c 0-7 \
+  unshare -Urn sh -c 'ip link set lo up && exec make -j8 box BOX=storage-service'
+```
+
+Keys and values count two bytes per UTF-16 code unit. At the 10 MiB limit,
+an oversized insertion or replacement receives CDP success and emits no change
+event. The full area retains its value and accepts a write after the entry
+shrinks. A separate Local Storage origin and a separate same-origin Session
+Storage tab can still write while the area is full. Their values survive
+clearing the previously full area. The earlier reference-page comparison also
+checked the JavaScript quota exception in Hydrogen.
+
+The session reader also applies Chromium's front, back and range navigation prune
 commands. On a new navigation after Back, the writer appends a range prune
 before the new entry. To compare the saved history, set
 `MANGANESE_FROZEN_BROWSER` and run:
@@ -2877,11 +2886,15 @@ The launcher requested `/first` and `/third`, in order, and Hydrogen reopened
 the latter with the former as its previous history entry.
 
 The headless multi-window handoff starts with Hydrogen writing two windows
-with two tabs each. Manganese restores the window IDs, tab order, storage
-namespaces, selection and geometry, then closes one tab, navigates another
-and adds a tab. Hydrogen reopens the resulting two windows with the expected
-membership, bounds and visible tabs. The witness runs the process-backed
-Manganese service and checks that a new window after restore uses position 30.
+with two tabs each. One tab comes from `window.open` and inherits a copy of its
+opener's Session Storage. Manganese restores the window IDs, tab order, storage
+namespaces, selection and geometry. It closes one tab, navigates the cloned tab,
+updates its UTF-16 storage independently of its opener, and adds an empty tab.
+Hydrogen reopens the resulting two windows with the expected membership,
+bounds, visible tabs, Session Storage values and the cloned tab's navigation
+history. Both Manganese transports run the handoff and check that a new window
+after restore uses position 30. The DOM Storage witness also checks that
+page-scoped `Target.createTarget` creates a tab with no opener or inherited values.
 Set `MANGANESE_FROZEN_BROWSER` to the verified executable and run in a
 loopback-only network namespace on the supported host:
 
@@ -2891,6 +2904,13 @@ unshare -Urn sh -c 'ip link set lo up && exec "$@"' sh \
   --test browser_session hydrogen_and_manganese_restore_each_others_session_windows \
   -- --ignored --exact --nocapture
 ```
+
+Live opener cloning in Manganese requires the renderer's `CreateNewWindow`
+handoff so the browser can resolve and clone the opener's namespace. Top-level
+site partitioning needs committed child frames and a browser-owned mapping from
+frame identity to storage key. Storage-pressure eviction, buckets and
+persistence grants depend on the quota-managed stores and their usage and
+permission protocols. Those paths remain open.
 
 The capacity witness drives 140 ordinary document navigations after restoring a
 Hydrogen profile, then checks every retained entry and the selected index in

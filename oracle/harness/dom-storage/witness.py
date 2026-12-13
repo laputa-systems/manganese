@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import signal
 import subprocess
 import sys
@@ -17,6 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/launch'))
 from cdp import Cdp, CdpError
+from witness_signals import run_interruptible
 
 
 class Page(BaseHTTPRequestHandler):
@@ -178,12 +179,10 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False, candidat
     call('enable-a', 'enable', {}, {})
     call('after-enable', 'removeDOMStorageItem', {'storageId': aid, 'key': 'after'}, {}, both('domStorageItemRemoved', key='after'))
     if not local_only:
-        target = client.send('Target.getTargetInfo', session=a)['targetInfo']['targetId']
-        closed = client.send('Target.closeTarget', {'targetId': target})
-        assert closed == {'success': True}
-        sessions.remove(a)
-        call('session-close-isolated', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []}, page=c)
-        replacement = client.page()
+        replacement_id = client.send('Target.createTarget', {'url': 'about:blank'}, session=a)['targetId']
+        info = client.send('Target.getTargetInfo', {'targetId': replacement_id})['targetInfo']
+        assert 'openerId' not in info and not info['canAccessOpener'], info
+        replacement = client.send('Target.attachToTarget', {'targetId': replacement_id, 'flatten': True})['sessionId']
         names[replacement] = 'replacement'
         sessions.append(replacement)
         if candidate:
@@ -194,9 +193,16 @@ def exercise(client: Cdp, origins: list[str], local_only: bool = False, candidat
             client.send('Page.enable', session=replacement)
             client.send('Page.navigate', {'url': origins[0] + '/'}, session=replacement)
             client.wait_event('Page.loadEventFired', session=replacement)
+        entries = client.send('DOMStorage.getDOMStorageItems', {'storageId': session_id}, session=replacement)
+        assert entries == {'entries': []}, entries
+        target = client.send('Target.getTargetInfo', session=a)['targetInfo']['targetId']
+        closed = client.send('Target.closeTarget', {'targetId': target})
+        assert closed == {'success': True}
+        sessions.remove(a)
+        call('session-close-isolated', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []}, page=c)
         call('session-close-new-target', 'getDOMStorageItems', {'storageId': session_id}, {'entries': []}, page=replacement)
 
-def main() -> None:
+def main(run: Callable[[Cdp, list[str], bool, bool], None] = exercise, root: Path = ROOT) -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/dom-storage/witness.py /path/to/browser/chrome. Ctrl-C cleans up the browser and servers; a second signal forces exit.')
     parser.add_argument('chrome', nargs='?', type=Path, help='path to the pinned Hydrogen browser')
     parser.add_argument('--candidate', action='store_true', help='read the candidate CDP endpoint from stdin')
@@ -218,11 +224,12 @@ def main() -> None:
             print(*(origin.rsplit(':', 1)[1] for origin in origins), flush=True)
             client = Cdp.connect(sys.stdin.readline().strip())
             stack.callback(client.close)
-            exercise(client, origins, args.local_only, candidate=True)
+            run(client, origins, args.local_only, True)
             client.send('Browser.close')
             return
-        (ROOT / '.work/tmp').mkdir(parents=True, exist_ok=True)
-        profile = stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / '.work/tmp'))
+        scratch = root / '.work/tmp'
+        scratch.mkdir(parents=True, exist_ok=True)
+        profile = stack.enter_context(tempfile.TemporaryDirectory(dir=scratch))
         env = os.environ.copy()
         env['LD_LIBRARY_PATH'] = str(args.chrome.parent / 'lib')
         browser = subprocess.Popen([str(args.chrome), '--headless', '--no-sandbox', '--disable-gpu', '--no-proxy-server',
@@ -238,7 +245,7 @@ def main() -> None:
             port, path = active.read_text().splitlines()[:2]
             client = Cdp(f'ws://127.0.0.1:{port}{path}')
             stack.callback(client.close)
-            exercise(client, origins, args.local_only)
+            run(client, origins, args.local_only, False)
             client.send('Browser.close')
             if browser.wait(timeout=15) != 0:
                 raise RuntimeError('browser did not close cleanly')
@@ -248,22 +255,5 @@ def main() -> None:
             browser.wait(timeout=15)
 
 
-class Interrupted(BaseException):
-    def __init__(self, signum: int) -> None:
-        self.signum = signum
-
-
-def interrupt(signum: int, _frame: object) -> None:
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(sig, signal.SIG_DFL)
-    raise Interrupted(signum)
-
-
 if __name__ == '__main__':
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-        signal.signal(sig, interrupt)
-    try:
-        main()
-    except Interrupted as error:
-        print('interrupted; browser and servers stopped', file=sys.stderr)
-        os.kill(os.getpid(), error.signum)
+    run_interruptible(main, force_on_second=True)

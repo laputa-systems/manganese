@@ -19,6 +19,10 @@ from witness_signals import run_interruptible
 
 SEED = {10: {'A', 'B'}, 20: {'C', 'D'}}
 UPDATED = {10: {'A'}, 20: {'C', 'D2', 'E'}}
+SEED_VALUES = {'A': 'A-λ\udfff', 'B': 'B-λ\udfff', 'C': 'C-λ\udfff', 'D': 'C-λ\udfff'}
+UPDATED_CLONE_VALUE = 'updated-D'
+UPDATED_VALUES = {'A': SEED_VALUES['A'], 'C': SEED_VALUES['C'], 'D2': UPDATED_CLONE_VALUE, 'E': None}
+CDP_SERVER_ERROR = -32000
 
 
 class Page(BaseHTTPRequestHandler):
@@ -84,35 +88,89 @@ def attach(client: Cdp, target: str) -> str:
     return client.send('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
 
 
-def verify_hydrogen(client: Cdp, origin: str, groups: dict[int, set[str]], selected: set[str]) -> None:
+def session_storage(client: Cdp, session: str, origin: str, method: str, **params: str) -> dict:
+    storage_id = {'securityOrigin': origin, 'isLocalStorage': False}
+    deadline = time.monotonic() + 20
+    while True:
+        try:
+            return client.send('DOMStorage.' + method, {'storageId': storage_id, **params}, session=session)
+        except CdpError as error:
+            if error.error.get('code') != CDP_SERVER_ERROR or time.monotonic() >= deadline:
+                raise
+            time.sleep(.05)
+
+
+def check_storage(client: Cdp, session: str, origin: str, value: str | None) -> None:
+    expected = [] if value is None else [['tab', value]]
+    actual = session_storage(client, session, origin, 'getDOMStorageItems')
+    assert actual == {'entries': expected}, (actual, expected)
+
+
+def check_history(client: Cdp, session: str, origin: str) -> None:
+    history = client.send('Page.getNavigationHistory', session=session)
+    assert [entry['url'] for entry in history['entries']] == [origin + '/D', origin + '/D2'], history
+    assert history['currentIndex'] == 1, history
+
+
+def verify_hydrogen(client: Cdp, origin: str, groups: dict[int, set[str]], selected: set[str],
+                    values: dict[str, str | None]) -> None:
     targets = wait_pages(client, origin, set().union(*groups.values()))
     windows = check_windows(client, targets, groups)
-    visible = {path for path, target in targets.items()
-               if wait_document(client, attach(client, target), origin + '/' + path) == 'visible'}
+    visible = set()
+    for path, target in targets.items():
+        session = attach(client, target)
+        if wait_document(client, session, origin + '/' + path) == 'visible':
+            visible.add(path)
+        check_storage(client, session, origin, values[path])
+        if path == 'D2':
+            check_history(client, session, origin)
     assert visible == selected, (visible, selected)
     print(json.dumps({'windows': {left: sorted(group) for left, group in groups.items()},
                       'window_ids': windows, 'visible': sorted(visible)}), file=sys.stderr, flush=True)
 
 
-def phase_create(client: Cdp, origin: str) -> None:
+def phase_create(client: Cdp, origin: str, clone_opener: bool = False) -> None:
     initial, = pages(client)
-    for path in ('A', 'B', 'C', 'D'):
+    for path in ('A', 'B', 'C'):
         client.send('Target.createTarget', {'url': origin + '/' + path, 'newWindow': path == 'C'})
     client.send('Target.closeTarget', {'targetId': initial['targetId']})
+    targets = wait_pages(client, origin, set('ABC'))
+    sessions = {}
+    for path, target in targets.items():
+        session = attach(client, target)
+        sessions[path] = session
+        session_storage(client, session, origin, 'setDOMStorageItem', key='tab', value=SEED_VALUES[path])
+    if clone_opener:
+        opened = client.send('Runtime.evaluate', {'userGesture': True, 'returnByValue': True,
+            'expression': "window.open('/D', '_blank') !== null"}, session=sessions['C'])
+        assert opened['result']['value'] is True, opened
+    else:
+        client.send('Target.createTarget', {'url': origin + '/D'})
     targets = wait_pages(client, origin, set('ABCD'))
     check_windows(client, targets, SEED)
+    child = attach(client, targets['D'])
+    if clone_opener:
+        info = client.send('Target.getTargetInfo', session=child)['targetInfo']
+        assert info['openerId'] == targets['C'] and info['canAccessOpener'], info
+        wait_document(client, child, origin + '/D')
+        assert client.evaluate(child, "sessionStorage.getItem('tab')") == SEED_VALUES['C']
+    else:
+        session_storage(client, child, origin, 'setDOMStorageItem', key='tab', value=SEED_VALUES['D'])
 
 
 def phase_restore(client: Cdp, origin: str) -> None:
     targets = wait_pages(client, origin, set('ABCD'))
     original_windows = check_windows(client, targets, SEED)
+    sessions = {path: attach(client, target) for path, target in targets.items()}
+    for path, session in sessions.items():
+        check_storage(client, session, origin, SEED_VALUES[path])
     extra = client.send('Target.createTarget', {'url': 'about:blank', 'newWindow': True})['targetId']
     check_windows(client, dict(targets, extra=extra), SEED | {30: {'extra'}})
     client.send('Target.closeTarget', {'targetId': extra})
     client.send('Target.activateTarget', {'targetId': targets['A']})
     client.send('Target.activateTarget', {'targetId': targets['C']})
     client.send('Target.closeTarget', {'targetId': targets['B']})
-    session = attach(client, targets['D'])
+    session = sessions['D']
     client.send('Page.enable', session=session)
     client.send('Page.navigate', {'url': origin + '/D2'}, session=session)
     deadline = time.monotonic() + 20
@@ -127,6 +185,11 @@ def phase_restore(client: Cdp, origin: str) -> None:
     assert updated['D2'] == targets['D'], updated
     saved_windows = check_windows(client, updated, UPDATED)
     assert saved_windows == {path: original_windows['A' if path == 'A' else 'C'] for path in updated}, saved_windows
+    check_storage(client, session, origin, SEED_VALUES['D'])
+    session_storage(client, session, origin, 'setDOMStorageItem', key='tab', value=UPDATED_CLONE_VALUE)
+    check_history(client, session, origin)
+    for path, target in updated.items():
+        check_storage(client, session if path == 'D2' else attach(client, target), origin, UPDATED_VALUES[path])
     client.send('Target.activateTarget', {'targetId': targets['D']})
 
 
@@ -157,8 +220,8 @@ def main() -> None:
         print(server.server_port, flush=True)
         if handoff is not None:
             with hydrogen(*handoff, restore=False) as client:
-                phase_create(client, origin)
-                verify_hydrogen(client, origin, SEED, {'B', 'D'})
+                phase_create(client, origin, clone_opener=True)
+                verify_hydrogen(client, origin, SEED, {'B', 'D'}, SEED_VALUES)
             print('seeded', flush=True)
             phases = ('restore',)
         else:
@@ -178,7 +241,7 @@ def main() -> None:
             if sys.stdin.readline().strip() != 'reopen':
                 raise RuntimeError('missing clean Manganese shutdown')
             with hydrogen(*handoff, restore=True) as client:
-                verify_hydrogen(client, origin, UPDATED, {'A', 'D2'})
+                verify_hydrogen(client, origin, UPDATED, {'A', 'D2'}, UPDATED_VALUES)
             print('verified', flush=True)
     finally:
         server.shutdown()

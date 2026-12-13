@@ -332,7 +332,7 @@ fn local_storage_commands_resolve_the_committed_origin_and_broadcast_to_it() {
 
 #[test]
 fn dom_storage_quota_matches_the_frozen_browser_in_both_transports() {
-    run_origin_fixture("dom-storage/quota.py", &[], &[0], 2);
+    run_origin_fixture("dom-storage/quota.py", &[], &[0, 0, 1], 2);
 }
 
 #[test]
@@ -506,28 +506,31 @@ fn ordinary_profile_shutdown_preserves_prior_session_after_multiple_navigations(
 
 #[test]
 fn ordinary_restore_preserves_multiple_windows_through_target_changes() {
-    run_session_windows(None);
+    run_session_windows(None, CacheProbeTransport::Local);
 }
 
 #[test]
 #[ignore = "requires the extracted Hydrogen executable in MANGANESE_FROZEN_BROWSER"]
 fn hydrogen_and_manganese_restore_each_others_session_windows() {
     let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER").expect("the pinned Hydrogen executable");
-    run_session_windows(Some(browser));
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        run_session_windows(Some(&browser), transport);
+    }
 }
 
-fn run_session_windows(browser: Option<std::ffi::OsString>) {
+fn run_session_windows(browser: Option<&std::ffi::OsStr>, transport: CacheProbeTransport) {
     use std::collections::BTreeMap;
 
+    let label = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-        .join(format!("session-windows-roundtrip-{}", std::process::id()));
+        .join(format!("session-windows-roundtrip-{}-{label}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     let profile = root.join("profile");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/session-storage/window_roundtrip.py");
     let mut command = Command::new("python3");
     command.arg("-B").arg(script).current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    if let Some(browser) = &browser {
+    if let Some(browser) = browser {
         // Chromium's singleton socket path must fit in sockaddr_un.sun_path.
         command.arg(browser).arg(&profile)
             .env("TMPDIR", ".work/tmp")
@@ -542,10 +545,9 @@ fn run_session_windows(browser: Option<std::ffi::OsString>) {
     let config = || NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
     let address = SocketAddr::from(([127, 0, 0, 1], 0));
     let start = || {
-        if browser.is_some() {
-            NavigationService::restore_with_profile_and_network_role(address, config(), profile_witness_role(relay.address()))
-        } else {
-            NavigationService::restore_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config())
+        match transport {
+            CacheProbeTransport::Process => NavigationService::restore_with_profile_and_network_role(address, config(), profile_witness_role(relay.address())),
+            CacheProbeTransport::Local => NavigationService::restore_with_profile_storage(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, config()),
         }.expect("Manganese starts with session restore")
     };
     if browser.is_some() {
