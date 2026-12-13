@@ -265,19 +265,27 @@ fn disk_cache_recovers_truncated_documents_in_both_transports() {
 
 #[test]
 fn disk_cache_recovers_after_browser_death_in_both_transports() {
+    let browser = std::env::var_os("MANGANESE_FROZEN_BROWSER");
     let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/http-cache-crash/witness.py");
     for separate_process in [false, true] {
         for complete in [false, true] {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
-                .join(format!("cache-crash-{}-{separate_process}-{complete}", std::process::id()));
-            std::fs::create_dir(&root).unwrap();
-            let mut command = Command::new("python3");
-            command.arg("-B").arg(&harness).arg(&root).arg("--candidate").arg(env!("CARGO_BIN_EXE_network-role-witness"));
-            if separate_process { command.arg("--separate-process"); }
-            if complete { command.arg("--complete"); }
-            let output = command.output().unwrap();
-            assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout));
-            std::fs::remove_dir_all(root).unwrap();
+            let writers: &[bool] = if browser.is_some() { &[false, true] } else { &[true] };
+            for &candidate_writes in writers {
+                let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+                    .join(format!("cache-crash-{}-{separate_process}-{complete}-{candidate_writes}", std::process::id()));
+                std::fs::create_dir(&root).unwrap();
+                let mut command = Command::new("python3");
+                command.arg("-B").arg(&harness).arg(&root).arg("--candidate").arg(env!("CARGO_BIN_EXE_network-role-witness"));
+                if let Some(browser) = &browser {
+                    command.arg("--frozen-browser").arg(browser);
+                    if candidate_writes { command.arg("--candidate-first"); }
+                }
+                if separate_process { command.arg("--separate-process"); }
+                if complete { command.arg("--complete"); }
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout));
+                std::fs::remove_dir_all(root).unwrap();
+            }
         }
     }
 }

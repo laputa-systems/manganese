@@ -86,12 +86,16 @@ def candidate_browser(binary: Path, profile: Path, disk: Path, relay: str, *, se
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog='Example: python3 -B oracle/harness/http-cache-crash/witness.py .work/tmp/crash --frozen-browser /path/to/chrome. Ctrl-C closes the browser and exits by SIGINT.')
     parser.add_argument('root', type=Path, help='fresh scratch directory')
-    browser_options = parser.add_mutually_exclusive_group(required=True)
-    browser_options.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
-    browser_options.add_argument('--candidate', type=Path, help='network-role-witness executable')
+    parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
+    parser.add_argument('--candidate', type=Path, help='network-role-witness executable')
+    parser.add_argument('--candidate-first', action='store_true', help='kill Manganese and reopen in Hydrogen when both are supplied')
     parser.add_argument('--separate-process', action='store_true', help='run the candidate network transport in its child process')
     parser.add_argument('--complete', action='store_true', help='kill after the full transfer completes')
     args = parser.parse_args()
+    if args.frozen_browser is None and args.candidate is None:
+        parser.error('supply --frozen-browser, --candidate, or both')
+    if args.candidate_first and (args.frozen_browser is None or args.candidate is None):
+        parser.error('--candidate-first requires both browser executables')
     if args.separate_process and args.candidate is None:
         parser.error('--separate-process requires --candidate')
     root = args.root.resolve(strict=True)
@@ -100,6 +104,8 @@ def main() -> None:
         raise ValueError('profile and disk must not already exist')
     if args.candidate:
         profile.mkdir()
+    candidate_writes = args.candidate is not None and (args.frozen_browser is None or args.candidate_first)
+    candidate_reads = args.candidate is not None and (args.frozen_browser is None or not args.candidate_first)
     fixture.LOG = root / 'relays.jsonl'
     requests = []
     release = Event()
@@ -146,7 +152,7 @@ def main() -> None:
         cleanup.callback(release.set)
         relay = f'127.0.0.1:{socks.server_address[1]}'
         def open_browser(*, abrupt: bool):
-            if args.candidate:
+            if candidate_writes if abrupt else candidate_reads:
                 return candidate_browser(args.candidate.resolve(strict=True), profile, disk, relay,
                                          separate_process=args.separate_process, abrupt=abrupt)
             browser = args.frozen_browser.resolve(strict=True)
@@ -189,7 +195,7 @@ def main() -> None:
                               'contains_key': b'http://forms.test/entity' in content,
                               'prefix_offset': content.find(ENTITY[:PREFIX])})
         streams = [path for path in disk.rglob('*_0') if b'http://forms.test/entity' in path.read_bytes()]
-        expected_streams = 0 if args.candidate and not args.complete else 1
+        expected_streams = 0 if candidate_writes and not args.complete else 1
         if len(streams) != expected_streams:
             raise ValueError(f'expected {expected_streams} cache streams, got {streams}')
         layout = None
