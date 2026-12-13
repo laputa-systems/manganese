@@ -3,16 +3,20 @@ use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Type {
+    Bool,
+    Int,
     Vector(usize),
     Matrix(usize),
     Sampler,
 }
 
-use Type::{Matrix, Sampler, Vector};
+use Type::{Bool, Int, Matrix, Sampler, Vector};
 
 impl Type {
     fn parse(token: &str) -> Option<Self> {
         Some(match token {
+            "bool" => Bool,
+            "int" => Int,
             "float" => Vector(1),
             "vec2" => Vector(2),
             "vec3" => Vector(3),
@@ -29,7 +33,7 @@ impl Type {
         match self {
             Vector(n) => n,
             Matrix(n) => n*n,
-            Sampler => 1,
+            Sampler | Bool | Int => 1,
         }
     }
 }
@@ -39,31 +43,51 @@ type Units = [Option<Texture>; 2];
 type Eval = Box<dyn Fn(&[Value], &Units) -> Value + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Storage { Attribute, Uniform, Varying, Local, Output }
+enum Storage { Attribute, Uniform, Varying, Local, Index, Output }
 
+#[derive(Clone)]
 struct Variable {
+    elements: Vec<Option<usize>>,
     storage: Storage,
     ty: Type,
     slot: Option<usize>,
 }
 
+enum Op {
+    Set(usize, Eval),
+    Branch(usize, Vec<Op>, Vec<Op>),
+    Call(std::sync::Arc<[Op]>),
+    Discard,
+}
+
+fn execute(code: &[Op], values: &mut [Value], texture: &Units) -> Option<()> {
+    for op in code {
+        match op {
+            Op::Set(slot, eval) => values[*slot] = eval(values, texture),
+            Op::Branch(test, yes, no) =>
+                execute(if values[*test][0] != 0. { yes } else { no }, values, texture)?,
+            Op::Call(body) => execute(body, values, texture)?,
+            Op::Discard => return None,
+        }
+    }
+    Some(())
+}
+
 struct Stage {
     vars: HashMap<String, Variable>,
-    code: Vec<(usize, Eval)>,
+    code: Vec<Op>,
     values: Vec<Value>,
     output: usize,
 }
 
 impl Stage {
-    fn run(&mut self, texture: &Units) -> [f32; 4] {
-        for (slot, eval) in &self.code {
-            self.values[*slot] = eval(&self.values, texture);
-        }
-        *self.values[self.output].first_chunk().unwrap()
+    fn run(&mut self, texture: &Units) -> Option<[f32; 4]> {
+        execute(&self.code, &mut self.values, texture)?;
+        Some(*self.values[self.output].first_chunk().unwrap())
     }
 }
 
-/// A linked pair of straight-line ESSL 1.00 shaders. Samplers initially use unit zero.
+/// A linked pair of ESSL 1.00 shaders. Samplers initially use unit zero.
 pub struct Program {
     vertex: Stage,
     fragment: Stage,
@@ -99,6 +123,14 @@ impl Program {
         Some(Self { vertex, fragment, varyings })
     }
 
+    /// Compile and link status paired with error-log presence for the bounded dialect.
+    pub fn status(vertex: &str, fragment: &str) -> [(bool, bool); 3] {
+        let vs = Parser::compile(vertex, true).is_some();
+        let fs = Parser::compile(fragment, false).is_some();
+        let linked = vs && fs && Self::link(vertex, fragment).is_some();
+        [vs, fs, linked].map(|ok| (ok, !ok))
+    }
+
     /// Select unit zero or one for a declared sampler.
     pub fn sampler(&mut self, name: &str, unit: usize) -> Option<()> {
         if unit > 1 { return None; }
@@ -129,7 +161,7 @@ impl Program {
     }
 
     pub(super) fn vertex(&mut self, texture: &Units, attributes: &[(&str, &[f32])])
-        -> Option<([f32; 4], Vec<f32>)>
+        -> Option<([f32; 4], Vec<f32>, f32)>
     {
         let stage = &mut self.vertex;
         for (name, var) in &stage.vars {
@@ -139,16 +171,17 @@ impl Program {
             if matches.next().is_some() || values.len() != var.ty.len() { return None; }
             stage.values[var.slot?][..values.len()].copy_from_slice(values);
         }
-        let position = stage.run(texture);
+        let position = stage.run(texture)?;
         let mut data = Vec::new();
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
         }
-        Some((position, data))
+        let size = stage.vars["gl_PointSize"].slot.map_or(1., |slot| stage.values[slot][0]);
+        Some((position, data, size))
     }
 
     pub(super) fn fragment(&mut self, texture: &Units, mut inputs: impl Iterator<Item=f32>)
-        -> [f32; 4]
+        -> Option<[f32; 4]>
     {
         for &(_, dst, len) in &self.varyings {
             for value in &mut self.fragment.values[dst][..len] {
@@ -188,13 +221,20 @@ fn tokens(mut text: &str) -> Option<Vec<&str>> {
                 while n < bytes.len() && bytes[n].is_ascii_digit() { n += 1; }
             }
         }
+        if matches!(text.get(..2), Some("<=" | ">=" | "!=" | "==" | "++" | "--" | "+=" | "-=" | "*=" | "/=" | "&&" | "||")) {
+            n = 2;
+        }
         result.push(&text[..n]);
         text = &text[n..];
     }
     Some(result)
 }
 
+mod control;
+
 struct Parser<'a> {
+    functions: HashMap<&'a str, control::Function>,
+    budget: usize,
     rest: &'a [&'a str],
     stage: Stage,
     vertex: bool,
@@ -208,13 +248,20 @@ impl<'a> Parser<'a> {
         let tokens = tokens(source)?;
         let mut p = Parser {
             rest: &tokens,
+            functions: HashMap::new(),
+            budget: 8192,
             vertex,
             stage: Stage { vars: HashMap::new(), code: Vec::new(), values: Vec::new(), output: 0 },
         };
         if p.eat("#") { p.expect("version")?; p.expect("100")?; }
         let output = if vertex { "gl_Position" } else { "gl_FragColor" };
+        if vertex { p.declare("gl_PointSize", Storage::Output, Vector(1))?; }
         p.declare(output, Storage::Output, Vector(4))?;
         while !p.eat("void") {
+            if Type::parse(p.rest.first()?).is_some() {
+                p.function()?;
+                continue;
+            }
             if p.eat("precision") {
                 p.precision()?;
                 p.expect("float")?;
@@ -241,24 +288,7 @@ impl<'a> Parser<'a> {
         p.eat("void");
         p.expect(")")?;
         p.expect("{")?;
-        while !p.eat("}") {
-            p.precision();
-            let first = p.next()?;
-            let name = if let Some(ty) = Type::parse(first) {
-                if ty == Sampler { return None; }
-                let name = p.next()?;
-                p.declare(name, Storage::Local, ty)?;
-                if p.eat(";") { continue; }
-                name
-            } else { first };
-            p.expect("=")?;
-            let expr = p.expression(0, 0)?;
-            let var = p.stage.vars.get_mut(name)?;
-            if var.ty != expr.ty || !matches!(var.storage, Storage::Output | Storage::Local)
-                && !(vertex && var.storage == Storage::Varying) { return None; }
-            var.slot = Some(expr.slot);
-            p.expect(";")?;
-        }
+        while !p.eat("}") { p.statement(0)?; }
         p.stage.output = p.stage.vars[output].slot?;
         p.rest.is_empty().then_some(p.stage)
     }
@@ -282,7 +312,7 @@ impl<'a> Parser<'a> {
             Storage::Varying if !self.vertex => Some(self.alloc()),
             _ => None,
         };
-        self.stage.vars.insert(name.to_owned(), Variable { storage, ty, slot }).is_none().then_some(())
+        self.stage.vars.insert(name.to_owned(), Variable { storage, ty, slot, elements: Vec::new() }).is_none().then_some(())
     }
 
     fn alloc(&mut self) -> usize {
@@ -294,11 +324,12 @@ impl<'a> Parser<'a> {
     fn emit(&mut self, ty: Type, eval: impl Fn(&[Value], &Units) -> Value
         + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static) -> Expr {
         let slot = self.alloc();
-        self.stage.code.push((slot, Box::new(eval)));
+        self.stage.code.push(Op::Set(slot, Box::new(eval)));
         Expr { ty, slot }
     }
 
     fn expression(&mut self, min: u8, depth: usize) -> Option<Expr> {
+        self.budget = self.budget.checked_sub(1)?;
         if depth > 48 { return None; }
         let token = self.next()?;
         let mut lhs = match token {
@@ -308,29 +339,42 @@ impl<'a> Parser<'a> {
                 value
             }
             "-" | "+" => {
-                let arg = self.expression(3, depth+1)?;
-                if arg.ty == Sampler { return None; }
+                let arg = self.expression(7, depth+1)?;
+                if matches!(arg.ty, Bool | Sampler) { return None; }
                 if token == "-" { self.emit(arg.ty, move |v, _| v[arg.slot].map(|x| -x)) } else { arg }
             }
             name if self.eat("(") => {
                 let mut args = Vec::new();
-                loop {
+                if !self.eat(")") { loop {
                     args.push(self.expression(0, depth+1)?);
                     if self.eat(")") { break; }
                     self.expect(",")?;
-                }
+                }}
                 self.call(name, &args)?
             }
             name if self.stage.vars.contains_key(name) => {
+                let element = self.element(name)?;
                 let var = &self.stage.vars[name];
-                Expr { ty: var.ty, slot: var.slot? }
+                Expr { ty: var.ty, slot: match element {
+                    Some(i) => var.elements[i]?,
+                    None => var.slot?,
+                } }
+            }
+            "true" | "false" => {
+                let slot = self.alloc();
+                self.stage.values[slot][0] = if token == "true" { 1. } else { 0. };
+                Expr { ty: Bool, slot }
             }
             literal => {
                 let value = literal.parse::<f32>().ok()?;
                 if !value.is_finite() { return None; }
                 let slot = self.alloc();
                 self.stage.values[slot][0] = value;
-                Expr { ty: Vector(1), slot }
+                let ty = if literal.contains(['.', 'e', 'E']) { Vector(1) } else {
+                    literal.parse::<i32>().ok()?;
+                    Int
+                };
+                Expr { ty, slot }
             }
         };
         while self.eat(".") {
@@ -342,20 +386,31 @@ impl<'a> Parser<'a> {
             lhs = self.emit(Vector(mask.len()), move |v, _| lanes(indices.len(), |i| v[lhs.slot][indices[i]]));
         }
         loop {
-            let (op, precedence) = match self.rest.first()? {
-                &"+" => ('+', 1), &"-" => ('-', 1), &"*" => ('*', 2), &"/" => ('/', 2),
+            let op = *self.rest.first()?;
+            let precedence = match op {
+                "||" => 1, "&&" => 2, "==" | "!=" => 3,
+                "<" | "<=" | ">" | ">=" => 4,
+                "+" | "-" => 5, "*" | "/" => 6,
                 _ => break,
             };
             if precedence < min { break; }
             self.next()?;
+            let start = self.stage.code.len();
             let rhs = self.expression(precedence+1, depth+1)?;
-            lhs = self.binary(op, lhs, rhs)?;
+            if matches!(op, "&&" | "||") {
+                let code = self.stage.code.split_off(start);
+                let (yes, no) = if op == "&&" { (code, Vec::new()) } else { (Vec::new(), code) };
+                self.stage.code.push(Op::Branch(lhs.slot, yes, no));
+            }
+            lhs = if precedence <= 4 { self.compare(op, lhs, rhs)? }
+                else { self.binary(op.chars().next()?, lhs, rhs)? };
         }
         Some(lhs)
     }
 
     fn binary(&mut self, op: char, a: Expr, b: Expr) -> Option<Expr> {
-        if a.ty == Sampler || b.ty == Sampler { return None; }
+        if matches!(a.ty, Bool | Sampler) || matches!(b.ty, Bool | Sampler)
+            || (a.ty == Int) != (b.ty == Int) { return None; }
         if op == '*' {
             let product = match (a.ty, b.ty) {
                 (Matrix(n), Vector(m)) | (Vector(n), Matrix(m)) if n == m => Some((Vector(n), n)),
@@ -380,11 +435,19 @@ impl<'a> Parser<'a> {
         Some(self.emit(ty, move |v, _| lanes(ty.len(), |i| {
             let x = a.component(v, i);
             let y = b.component(v, i);
-            match op { '+' => x+y, '-' => x-y, '*' => x*y, '/' => x/y, _ => unreachable!() }
+            match op { '+' => x+y, '-' => x-y, '*' => x*y, '/' if ty == Int => (x/y).trunc(), '/' => x/y, _ => unreachable!() }
         })))
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Option<Expr> {
+        if self.functions.contains_key(name) { return self.invoke(name, args); }
+        if let ("float" | "int", &[x]) = (name, args) && matches!(x.ty, Int | Vector(1)) {
+            let ty = Type::parse(name)?;
+            return Some(self.emit(ty, move |v, _| lanes(1, |_| {
+                let value = v[x.slot][0];
+                if ty == Int { value.trunc() } else { value }
+            })));
+        }
         if let ("texture2D", &[sampler, uv]) = (name, args) {
             if sampler.ty != Sampler || uv.ty != Vector(2) { return None; }
             return Some(self.emit(Vector(4), move |v, texture| {
@@ -533,6 +596,35 @@ mod tests {
         }
         let nested = format!("void main(){{gl_FragColor={}vec4(0.);}}", "- ".repeat(500));
         assert!(Program::link(VERTEX, &nested).is_none());
+    }
+
+    #[test]
+    fn calls_preserve_results_and_short_circuit_discard() {
+        let mut p = Program::link(VERTEX, "
+            precision highp float;
+            bool stop() { discard; return true; }
+            float sum(float x) {
+                float a[2];
+                a[0]=x;
+                a[1]=x*2.;
+                float s=0.;
+                for(int i=1;i>=0;i--) s+=a[i];
+                return s;
+            }
+            void main(){
+                if(false && stop()) discard;
+                gl_FragColor=vec4(sum(.125),sum(.25),0.,1.);
+            }").unwrap();
+        assert_eq!(p.fragment(&[None,None], std::iter::empty()), Some([0.375,0.75,0.,1.]));
+    }
+
+    #[test]
+    fn reject_nonconstant_bounds_index_writes_and_unbounded_expansion() {
+        for header in ["i<n;i++", "i<2;i=i+1", "i<2;i--", "i<257;i++"] {
+            let source = format!("precision highp float;void main(){{int n=2;
+                for(int i=0;{header}){{gl_FragColor=vec4(1.);}}}}");
+            assert!(Program::link(VERTEX, &source).is_none());
+        }
     }
 
     #[test]

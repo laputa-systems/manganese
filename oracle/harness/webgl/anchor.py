@@ -83,9 +83,51 @@ def main() -> None:
             for peer in peers:
                 if peer.ask(request) != expected:
                     raise ValueError(f'{peer.role} differs on indexed quad {kind=}')
+        request = bytes([225,1,0,0,16,16, 1,2,3,4, 40,80,120,255])
+        for flags in (8, 42):
+            request += bytes([flags]) + corpus.QUAD[1:7] + bytes([flags]) + corpus.QUAD[8:]
+        expected = bytes([1]) + b''.join(
+            bytes([80,80,80,255] if x < 8 else [60,60,120,255])
+            for _ in range(16) for x in range(16))
         for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on discard and depth')
+        request = bytes([254,3,1,0,0,16,16]) + clear + b''.join(texels[:3]) + corpus.QUAD
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                u = (2*x+17)/(79-2*x)
+                expected.extend(texels[int(3*u)] if 3*abs(x+y-15) <= 32 else clear)
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on perspective clipping')
+        corners = [(4,4),(12,4),(12,12),(4,12)]
+        for mode in range(6,14):
+            request = bytes([17,1,0,0,16,16]) + clear + texels[0]
+            request += bytes([0,mode, 4,4,12,4,12,12,4,12, 0,1,2,3,3,3])
+            expected = bytearray([1])
+            kind = (mode-6)%4
+            for y in range(16):
+                for x in range(16):
+                    if kind == 0:
+                        hit = any(abs(x+0.5-u) < 0.5+u/8 and abs(y+0.5-v) < 0.5+u/8 for u,v in corners)
+                    else:
+                        hit = (4 <= x < 12 and y in (3,11)) or (
+                            4 <= y < 12 and ((kind >= 2 and x == 11) or (kind == 3 and x == 3)))
+                    expected.extend(texels[0] if hit else clear)
+            for peer in peers:
+                if peer.ask(request) != expected:
+                    raise ValueError(f'{peer.role} differs on {mode=}')
+        request = bytes([253,65,1,0,0,16,16, 40,100,20,240, 100,50,200,180])
+        for flags, state in [(12,[1,1,1,2,1,1,233]), (76,[0,1,0,0,1,0,54]), (44,[0,1,0,0,1,0,159])]:
+            for triangle in (corpus.QUAD[1:7], corpus.QUAD[8:]):
+                request += bytes([flags]) + triangle + bytes(state)
+        expected = bytes([1]) + bytes([60,50,200,60])*256
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on separate equations and write masks')
             peer.finish()
-    print('anchor 17 exact readbacks, 4352 RGBA pixels')
+    print('anchor 28 exact readbacks, 7168 RGBA pixels')
 
 
 if __name__ == '__main__':

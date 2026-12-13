@@ -28,13 +28,27 @@ def stateful(data: bytes, rng: random.Random) -> bytes:
     return bytes(frame)
 
 
-def indexed(data: bytes, rng: random.Random) -> bytes:
+def indexed(data: bytes, rng: random.Random, modes: range = range(6)) -> bytes:
     start = 10 + 4*(data[0] & 15)*data[1]
     frame = bytearray(data[:start])
     frame[0] |= 16
     for i in range(start, len(data), 7):
-        frame.extend([data[i], rng.randrange(6), *data[i+1:i+7], *rng.choices(range(17), k=2)])
+        frame.extend([data[i], rng.choice(modes), *data[i+1:i+7], *rng.choices(range(17), k=2)])
         frame.extend(rng.sample(range(4), 4) + rng.choices(range(4), k=2))
+    return bytes(frame)
+
+
+def extended(data: bytes, rng: random.Random) -> bytes:
+    stride = 16 if data[0] & 16 else 7
+    start = 10 + 4*(data[0] & 15)*data[1]
+    frame = bytearray(b'\xfd' + data[:start])
+    for i in range(start, len(data), stride):
+        frame.extend(data[i:i+stride])
+        constants = [10,11] if rng.randrange(2) else [12,13]
+        factors = list(range(10)) + constants
+        for _ in range(2):
+            frame.extend([rng.randrange(3), rng.choice(factors+[14]), rng.choice(factors)])
+        frame.append(rng.randrange(256))
     return bytes(frame)
 
 
@@ -62,3 +76,36 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     for i in range(32):
         yield lane, f'elements-{i}', indexed(generate(rng, sizes, 5), rng)
     yield lane, 'bad-index', indexed(base + QUAD, rng)[:-1] + bytes([4])
+
+    for i in range(32):
+        data = generate(rng, sizes, 6)
+        yield lane, f'control-{i}', stateful(bytes([160 | data[0]]) + data[1:], rng)
+    for i in range(32):
+        yield lane, f'perspective-{i}', b'\xfe' + generate(rng, sizes, 5)
+    for i in range(32):
+        yield lane, f'primitives-{i}', indexed(generate(rng, sizes, 4), rng, range(6,14))
+    for i in range(64):
+        yield lane, f'output-{i}', extended(stateful(generate(rng, sizes, 8), rng), rng)
+    for i, probe in enumerate(validation(holdout)):
+        yield lane, f'status-{i}', probe
+
+
+def validation(holdout: bool) -> Iterator[bytes]:
+    n = 3 if holdout else 2
+    vs = 'varying highp vec2 p;void main(){p=vec2(1.);gl_Position=vec4(1.);}'
+    if holdout:
+        vs = vs.replace('vec4(1.)', 'vec4(p,0.,1.)')
+    fs = 'precision highp float;void main(){gl_FragColor=vec4(1.);}'
+    for body in [
+        f'float a[{n}];a[0]=1.;',
+        f'float a[{n}];a[{n}]=1.;',
+        f'for(int i=0;i<{n};i++){{i=0;}}',
+        f'for(int i=0;i<{n};i++){{if(i==1)discard;}}',
+        f'if({n})discard;',
+        f'float a=vec{n}(1.);',
+        'missing(1.);',
+        'while(false)discard;',
+    ]:
+        yield b'\xff' + (vs + '\0' + fs.replace('{', '{'+body)).encode()
+    yield b'\xff' + (vs.replace('{', '{discard;') + '\0' + fs).encode()
+    yield b'\xff' + (vs + '\0varying highp vec3 p;' + fs.replace('vec4(1.)', 'vec4(p,1.)')).encode()

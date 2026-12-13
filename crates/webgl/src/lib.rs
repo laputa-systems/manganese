@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Single-sample WebGL1 RGBA8 context with straight-line ESSL 1.00 shaders.
+//! Single-sample WebGL1 RGBA8 context with bounded ESSL 1.00 shaders.
 //!
 //! ```
 //! use webgl::{Context, Texture};
@@ -14,7 +14,10 @@
 //! # assert!(example().is_some());
 //! ```
 
+mod output;
 mod shader;
+#[doc(inline)]
+pub use output::{Blend, DepthFunc, Equation, Factor};
 pub use shader::Program;
 
 const SIDE: usize = 16;
@@ -30,6 +33,11 @@ pub struct Context {
     depth_range: [f32; 2],
     depth_test: bool,
     blend: bool,
+    operations: [Blend;2],
+    constant: [f32;4],
+    comparison: DepthFunc,
+    write_depth: bool,
+    channels: [bool;4],
     scissor: Option<[u8; 4]>,
 }
 
@@ -98,11 +106,16 @@ impl Texture {
             Wrap::Clamp => coord.clamp(0., 1.),
             Wrap::MirroredRepeat => (coord - 2.*(coord*0.5).round_ties_even()).abs(),
         };
+        if self.filter == Filter::Nearest {
+            let index = |coord, mode, size: usize| {
+                let fixed = (coordinate(coord, mode) * 65536.).min(65535.) as usize;
+                ((fixed * size) >> 16) as i32
+            };
+            return self.texel(index(u, self.wrap[0], self.width), index(v, self.wrap[1], self.height))
+                .map(|c| f32::from(c) * (1./255.));
+        }
         let x = coordinate(u, self.wrap[0]) * self.width as f32;
         let y = coordinate(v, self.wrap[1]) * self.height as f32;
-        if self.filter == Filter::Nearest {
-            return self.texel(x.floor() as i32, y.floor() as i32).map(|c| f32::from(c) * (1./255.));
-        }
         let x = x - 0.5;
         let y = y - 0.5;
         let i = x.floor() as i32;
@@ -128,60 +141,112 @@ fn attributes(point: [u8; 2], flip: [bool; 2]) -> Option<([f32; 2], [f32; 2])> {
     Some((position, uv))
 }
 
-fn edge([ax, ay]: [i32; 2], [bx, by]: [i32; 2], [x, y]: [i32; 2]) -> i32 {
-    (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+fn reciprocal(w: f32) -> f32 {
+    if w == 0. { 1. } else { w.recip() }
 }
 
-fn inclusive([ax, ay]: [i32; 2], [bx, by]: [i32; 2]) -> bool {
-    by < ay || (by == ay && bx > ax)
+const SUBPIXELS: i32 = 16;
+
+fn project([x,y,_,w]: [f32; 4]) -> [i32; 2] {
+    [x,y].map(|v| ((7.5 + v*reciprocal(w)*8.)*SUBPIXELS as f32).round_ties_even() as i32)
 }
 
-/// Triangle assembly order for indexed draws.
+fn clip(mut polygon: Vec<[f32; 4]>) -> Vec<[i32; 2]> {
+    for (axis, sign) in [(2,1.), (2,-1.), (0,1.), (0,-1.), (1,-1.), (1,1.)] {
+        let distance = |v: [f32; 4]| v[3] + sign*v[axis];
+        if polygon.iter().all(|&v| distance(v) >= 0.) { continue; }
+        let mut next = Vec::with_capacity(polygon.len()+1);
+        for (&a,&b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+            let (da,db) = (distance(a),distance(b));
+            if da >= 0. { next.push(a); }
+            if da < 0. && db > 0. || da > 0. && db < 0. {
+                let inv = (db-da).recip();
+                next.push(std::array::from_fn(|k| (db*a[k]-da*b[k])*inv));
+            }
+        }
+        polygon = next;
+    }
+    polygon.into_iter().map(project).collect()
+}
+
+fn covers(polygon: &[[i32; 2]], [x,y]: [i32; 2]) -> bool {
+    let mut inside = false;
+    for (&[ax,ay], &[bx,by]) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        if (ay > y) != (by > y) {
+            let side = (bx-ax)*(y-ay) - (by-ay)*(x-ax);
+            if (side > 0 && by > ay) || (side < 0 && by < ay) { inside = !inside; }
+        }
+    }
+    inside
+}
+
+/// Primitive assembly order for indexed draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Primitive { Triangles, TriangleStrip, TriangleFan }
+pub enum Primitive { Points, Lines, LineStrip, LineLoop, Triangles, TriangleStrip, TriangleFan }
 
 /// WebGL1 element array data in native component order.
 #[derive(Clone, Copy, Debug)]
 pub enum Elements<'a> { Bytes(&'a [u8]), Shorts(&'a [u16]) }
 
 struct Vertex {
-    position: [i32; 2],
-    depth: f32,
+    size: f32,
+    clip: [f32; 4],
     varyings: Vec<f32>,
 }
 
 struct Plane {
     origin: [i32; 2],
+    depth: [f32; 3],
     coefficients: Vec<[f32; 3]>,
 }
 
 impl Plane {
-    fn setup(p: [[i32; 2]; 3], values: [&[f32]; 3]) -> Self {
-        let y = p.map(|xy| xy[1]);
+    fn setup(vertices: [&Vertex; 3], [near,far]: [f32; 2], mode: Primitive) -> Self {
+        let mut p = vertices.map(|v| project(v.clip));
+        let w = vertices.map(|v| v.clip[3]);
+        let values = vertices.map(|v| v.varyings.as_slice());
+        let y = vertices.map(|v| v.clip[1]);
         let min = y[0].min(y[1]).min(y[2]);
-        let a = (2 + usize::from(min == y[0]) + 2*usize::from(min == y[1])) % 3;
+        let first = (2 + usize::from(min == y[0]) + 2*usize::from(min == y[1])) % 3;
+        let max = w[0].max(w[1]).max(w[2]);
+        let a = match mode {
+            Primitive::Lines => {
+                let [x,y] = p[1];
+                p[2] = [x.wrapping_add(y.wrapping_sub(p[0][1])), y.wrapping_add(p[0][0].wrapping_sub(x))];
+                0
+            }
+            Primitive::Points => 0,
+            _ => (first + usize::from(max == w[(first+1)%3]) + 2*usize::from(max == w[(first+2)%3])) % 3,
+        };
         let b = (a+1)%3;
         let c = (a+2)%3;
-        let delta = |i: usize| [(p[i][0]-p[a][0]) as f32, (p[i][1]-p[a][1]) as f32];
-        let [x1,y1] = delta(b);
-        let [x2,y2] = delta(c);
-        let inv = (x1*y2-x2*y1).recip();
-        let dx = [(y1-y2)*inv, y2*inv, -y1*inv];
-        let dy = [(x2-x1)*inv, -x2*inv, x1*inv];
-        let mut coefficients = vec![[dx[0]+dx[1]+dx[2],dy[0]+dy[1]+dy[2],1.]];
+        let delta = |i: usize| std::array::from_fn(|j| p[i][j].wrapping_sub(p[a][j]) as f32 / SUBPIXELS as f32);
+        let [u,v] = delta(b);
+        let [s,t] = delta(c);
+        let (x1,y1,x2,y2) = (w[b]*u,w[b]*v,w[c]*s,w[c]*t);
+        let area = x1*y2-x2*y1;
+        let inv = if area == 0. { 0. } else { area.recip() };
+        let r = reciprocal(w[a]);
+        let dx = [(y1*w[c]-y2*w[b])*(inv*r), y2*inv, -y1*inv];
+        let dy = [(x2*w[b]-x1*w[c])*(inv*r), -x2*inv, x1*inv];
+        let mut coefficients = vec![[dx[0]+dx[1]+dx[2],dy[0]+dy[1]+dy[2],r]];
         for i in 0..values[a].len() {
             let sum = |v: [f32; 3]| values[a][i]*v[0] + values[b][i]*v[1] + values[c][i]*v[2];
-            coefficients.push([sum(dx), sum(dy), values[a][i]]);
+            coefficients.push([sum(dx), sum(dy), values[a][i]*r]);
         }
-        Self { origin: p[a], coefficients }
+        let z = vertices.map(|v| (v.clip[2]+v.clip[3])*0.5*reciprocal(v.clip[3]));
+        let d = if mode == Primitive::Points { 0. } else { (far-near)/(u*t-s*v) };
+        let (z1,z2) = (z[b]-z[a],z[c]-z[a]);
+        let depth = [(t*z1-v*z2)*d, (u*z2-s*z1)*d, z[a]*(far-near)+near];
+        Self { origin: p[a], coefficients, depth }
     }
 
-    fn at(&self, center: [i32; 2]) -> impl Iterator<Item=f32> + '_ {
-        let x = (center[0] - self.origin[0]) as f32;
-        let y = (center[1] - self.origin[1]) as f32;
+    fn at(&self, center: [i32; 2]) -> (f32, impl Iterator<Item=f32> + '_) {
+        let x = center[0].wrapping_sub(self.origin[0]) as f32 / SUBPIXELS as f32;
+        let y = center[1].wrapping_sub(self.origin[1]) as f32 / SUBPIXELS as f32;
         let eval = move |&[a,b,c]: &[f32;3]| x*a + (c+y*b);
         let rhw = eval(&self.coefficients[0]).recip();
-        self.coefficients[1..].iter().map(move |v| eval(v)*rhw)
+        (eval(&self.depth), self.coefficients[1..].iter().map(move |v| eval(v)*rhw))
     }
 }
 
@@ -192,6 +257,8 @@ impl Context {
         Self {
             textures: [Some(texture), None], program, pixels: [[[0; 4]; SIDE]; SIDE],
             depth: [[1.; SIDE]; SIDE], depth_range: [0., 1.],
+            operations: [Blend::SOURCE_ALPHA;2], constant: [0.;4],
+            comparison: DepthFunc::Less, write_depth: true, channels: [true;4],
             depth_test: false, blend: false, scissor: None,
         }
     }
@@ -207,10 +274,10 @@ impl Context {
         Some(())
     }
 
-    /// Enable SRC_ALPHA, ONE_MINUS_SRC_ALPHA for both RGB and alpha.
+    /// Toggle blending, initially SRC_ALPHA and ONE_MINUS_SRC_ALPHA.
     pub fn blend(&mut self, enabled: bool) { self.blend = enabled; }
 
-    /// Enable LESS testing and depth writes together.
+    /// Toggle depth testing, initially LESS with writes enabled.
     pub fn depth_test(&mut self, enabled: bool) { self.depth_test = enabled; }
 
     /// Map normalized depth into a finite ordered interval in [0,1].
@@ -232,12 +299,13 @@ impl Context {
     pub fn clear(&mut self, color: Pixel) {
         let (xs, ys) = self.bounds();
         for y in ys {
-            for x in xs.clone() { self.pixels[y][x] = color; }
+            for x in xs.clone() { self.write_color(x, y, color); }
         }
     }
 
     /// Clear depth to one inside the current scissor.
     pub fn clear_depth(&mut self) {
+        if !self.write_depth { return; }
         let (xs, ys) = self.bounds();
         for y in ys {
             for x in xs.clone() { self.depth[y][x] = 1.; }
@@ -254,16 +322,20 @@ impl Context {
         self.draw_arrays(attributes.each_ref().map(|a| &a[..]))
     }
 
-    /// Draw three attribute sets. Clip w must be one, z in range, and projected
-    /// positions integral and inside the viewport. Invalid draws write no pixels.
+    /// Draw three attribute sets with finite homogeneous positions.
     pub fn draw_arrays(&mut self, attributes: [&[(&str, &[f32])]; 3]) -> Option<()> {
-        let [a,b,c] = attributes;
-        let vertices = [self.vertex(a)?, self.vertex(b)?, self.vertex(c)?];
-        self.rasterize(vertices.each_ref());
+        self.draw_primitives(Primitive::Triangles, &attributes)
+    }
+
+    /// Validate all vertices before assembling non-indexed primitives in input order.
+    pub fn draw_primitives(&mut self, mode: Primitive, attributes: &[&[(&str, &[f32])]]) -> Option<()> {
+        let vertices: Vec<_> = attributes.iter().map(|inputs| self.vertex(inputs)).collect::<Option<_>>()?;
+        let indices: Vec<_> = (0..vertices.len()).collect();
+        self.assemble(mode, &indices, |i| &vertices[i]);
         Some(())
     }
 
-    /// Draw indexed triangles with the same position and texcoord mapping as
+    /// Draw indexed primitives with the same position and texcoord mapping as
     /// draw_triangle. Validate the entire element array before writing pixels.
     pub fn draw_elements(&mut self, mode: Primitive, points: &[[u8; 2]], flip: [bool; 2],
                          elements: Elements<'_>) -> Option<()> {
@@ -281,10 +353,27 @@ impl Context {
             let (position, uv) = attributes(point, flip)?;
             vertices[index] = Some(self.vertex(&[("position", &position), ("texcoord", &uv)])?);
         }
+        self.assemble(mode, &indices, |i| vertices[i].as_ref().expect("validated element"));
+        Some(())
+    }
+
+    fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
         let mut draw = |order: [usize; 3]| {
-            self.rasterize(order.map(|i| vertices[i].as_ref().expect("validated element")));
+            self.rasterize(order.map(get));
         };
         match mode {
+            Primitive::Points => {
+                for &i in indices { self.point(get(i)); }
+            }
+            Primitive::Lines => {
+                for &[a,b] in indices.as_chunks::<2>().0 { self.line(get(a), get(b)); }
+            }
+            Primitive::LineStrip | Primitive::LineLoop => {
+                for &[a,b] in indices.array_windows::<2>() { self.line(get(a), get(b)); }
+                if mode == Primitive::LineLoop && indices.len() > 1 {
+                    self.line(get(indices[indices.len()-1]), get(indices[0]));
+                }
+            }
             Primitive::Triangles => {
                 for &triangle in indices.as_chunks::<3>().0 { draw(triangle); }
             }
@@ -297,57 +386,51 @@ impl Context {
                 for &[a,b] in indices[1..].array_windows::<2>() { draw([indices[0],a,b]); }
             }
         }
-        Some(())
     }
 
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
-        let ([x,y,z,w], varyings) = self.program.vertex(&self.textures, inputs)?;
-        if w != 1. || !(-1.0..=1.0).contains(&z) { return None; }
-        let [near, far] = self.depth_range;
-        let depth = near + (z+1.)*0.5*(far-near);
-        let mut position = [0; 2];
-        for (dst, coord) in position.iter_mut().zip([x,y]) {
-            let window = (coord+1.)*8.;
-            if !(0.0..=16.0).contains(&window) || window.fract() != 0. { return None; }
-            *dst = 2 * window as i32;
-        }
-        Some(Vertex { position, depth, varyings })
+        let (clip, varyings, size) = self.program.vertex(&self.textures, inputs)?;
+        clip.iter().all(|v| v.is_finite()).then_some(Vertex { clip, varyings, size })
     }
 
     fn rasterize(&mut self, vertices: [&Vertex; 3]) {
-        let positions = vertices.map(|v| v.position);
-        let mut depths = vertices.map(|v| v.depth);
-        let [a, mut b, mut c] = positions;
-        let area = edge(a, b, c);
-        if area == 0 { return; }
-        let plane = Plane::setup(positions, vertices.map(|v| v.varyings.as_slice()));
-        if area < 0 {
-            std::mem::swap(&mut b, &mut c);
-            depths.swap(1, 2);
-        }
-        let edges = [(b,c), (c,a), (a,b)];
-        let threshold = edges.map(|(p,q)| i32::from(!inclusive(p,q)));
+        self.fill(vertices, Primitive::Triangles, vertices.map(|v| v.clip).to_vec());
+    }
+
+    fn point(&mut self, vertex: &Vertex) {
+        let [x,y,z,w] = vertex.clip;
+        let radius = vertex.size.clamp(1.,1023.)*w/16.;
+        let corners = [[-1.,1.], [1.,1.], [1.,-1.], [-1.,-1.]];
+        self.fill([vertex;3], Primitive::Points, corners.map(|[u,v]| [x+u*radius,y+v*radius,z,w]).to_vec());
+    }
+
+    fn line(&mut self, start: &Vertex, end: &Vertex) {
+        let (a,b) = (end.clip,start.clip);
+        if a[3] <= 0. && b[3] <= 0. { return; }
+        let dx = b[0]/b[3]-a[0]/a[3];
+        let dy = b[1]/b[3]-a[1]/a[3];
+        if dx == 0. && dy == 0. { return; }
+        let axis = usize::from((dx > -dy) == (dx > dy));
+        let offset = |mut p: [f32;4], side: f32| {
+            p[axis] += side*p[3]/16.;
+            p
+        };
+        let corners = vec![offset(a,1.), offset(b,1.), offset(b,-1.), offset(a,-1.)];
+        self.fill([end,start,start], Primitive::Lines, corners);
+    }
+
+    fn fill(&mut self, vertices: [&Vertex; 3], mode: Primitive, corners: Vec<[f32;4]>) {
+        let polygon = clip(corners);
+        if polygon.len() < 3 { return; }
+        let plane = Plane::setup(vertices, self.depth_range, mode);
         let (xs, ys) = self.bounds();
         for y in ys {
             for x in xs.clone() {
-                let center = [2*x as i32 + 1, 2*y as i32 + 1];
-                let weights = edges.map(|(p,q)| edge(p,q,center));
-                if weights.iter().zip(threshold).any(|(&w, min)| w < min) { continue; }
-                if self.depth_test {
-                    let z = (0..3).map(|i| weights[i] as f32 * depths[i]).sum::<f32>() / area.abs() as f32;
-                    if z >= self.depth[y][x] { continue; }
-                    self.depth[y][x] = z;
-                }
-                let pixel = &mut self.pixels[y][x];
-                let mut color = self.program.fragment(&self.textures, plane.at(center));
-                if self.blend {
-                    let alpha = color[3].clamp(0., 1.);
-                    for (src, dst) in color.iter_mut().zip(*pixel) {
-                        let destination = f32::from(u16::from(dst)*257) * (1./65535.);
-                        *src = src.clamp(0., 1.) * alpha + destination * (1.-alpha);
-                    }
-                }
-                *pixel = color.map(|v| (v*255.).round_ties_even() as u8);
+                let center = [SUBPIXELS*x as i32, SUBPIXELS*y as i32];
+                if !covers(&polygon, center) { continue; }
+                let (z, inputs) = plane.at(center);
+                let Some(color) = self.program.fragment(&self.textures, inputs) else { continue };
+                self.fragment_output(x, y, z, color);
             }
         }
     }
@@ -369,6 +452,57 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_clears_and_invalid_blend_preserve_state() {
+        let mut gl = Context::new(Texture::rgba8(1,1,&[255;4]).unwrap());
+        gl.clear([1,2,3,4]);
+        gl.color_mask([false,true,false,true]);
+        gl.clear([5,6,7,8]);
+        assert_eq!(gl.pixels[0][0], [1,6,3,8]);
+        gl.depth_test(true);
+        gl.fragment_output(0,0,0.25,[0.;4]);
+        gl.depth_mask(false);
+        gl.clear_depth();
+        assert_eq!(gl.depth[0][0], 0.25);
+        gl.depth_mask(true);
+        gl.clear_depth();
+        assert_eq!(gl.depth[0][0], 1.);
+        let bad = Blend { equation: Equation::Add, source: Factor::ConstantColor, destination: Factor::ConstantAlpha };
+        assert!(gl.blend_separate(bad, Blend::SOURCE_ALPHA, [1.;4]).is_none());
+        assert_eq!(gl.constant, [0.;4]);
+        assert_eq!(gl.operations[0].source, Factor::SrcAlpha);
+    }
+
+    #[test]
+    fn nonindexed_line_loop_closes_and_points_use_shader_size() {
+        let mut gl = Context::new(Texture::rgba8(1,1,&[255;4]).unwrap());
+        let data = [[4,4],[12,4],[12,12],[4,12]].map(|p| attributes(p, [false;2]).unwrap());
+        let attrs = data.each_ref().map(|(p,t)| [("position", &p[..]), ("texcoord", &t[..])]);
+        let inputs = attrs.each_ref().map(|a| &a[..]);
+        gl.draw_primitives(Primitive::LineStrip, &inputs).unwrap();
+        assert_eq!(gl.pixels[8][3], [0;4]);
+        gl.draw_primitives(Primitive::LineLoop, &inputs).unwrap();
+        assert_eq!(gl.pixels[8][3], [255;4]);
+        gl.clear([0;4]);
+        gl.draw_primitives(Primitive::Points, &inputs).unwrap();
+        assert_eq!(gl.pixels.iter().flatten().filter(|&&p| p == [255;4]).count(), 40);
+    }
+
+    #[test]
+    fn projection_snaps_to_sixteenths_and_clips_all_planes() {
+        assert_eq!(project([1.,-1.,0.,3.]), [163,77]);
+        for axis in 0..3 {
+            for sign in [-1.,1.] {
+                let mut outside = [0.,0.,0.,1.];
+                outside[axis] = sign*2.;
+                assert!(clip(vec![outside; 3]).is_empty());
+                let polygon = clip(vec![outside, [-0.5,0.,0.,1.], [0.,0.5,0.,1.]]);
+                assert_eq!(polygon.len(), 4);
+                assert!(polygon.iter().flatten().all(|v| (-8..=248).contains(v)));
+            }
+        }
+    }
 
     #[test]
     fn fractional_source_alpha_rounds_blended_red_to_even() {

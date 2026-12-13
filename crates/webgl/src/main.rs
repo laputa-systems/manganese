@@ -1,21 +1,59 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
-use webgl::{Context, Elements, Filter, Primitive, Program, Texture, Wrap};
+use webgl::{Blend, DepthFunc, Equation, Factor, Context, Elements, Filter, Primitive, Program, Texture, Wrap};
 
 const MAX_RECORD: usize = 512;
 
+fn configure(context: &mut Context, bytes: &[u8], constant: [u8;4]) -> Option<()> {
+    use Factor::{Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor,
+        SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, ConstantColor,
+        OneMinusConstantColor, ConstantAlpha, OneMinusConstantAlpha, SrcAlphaSaturate};
+    let factors = [Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor,
+        SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha, ConstantColor,
+        OneMinusConstantColor, ConstantAlpha, OneMinusConstantAlpha, SrcAlphaSaturate];
+    let equations = [Equation::Add, Equation::Subtract, Equation::ReverseSubtract];
+    let operation = |data: &[u8]| Some(Blend {
+        equation: *equations.get(data[0] as usize)?,
+        source: *factors.get(data[1] as usize)?,
+        destination: *factors.get(data[2] as usize)?,
+    });
+    context.blend_separate(operation(bytes)?, operation(&bytes[3..])?, constant.map(|v| f32::from(v)/256.))?;
+    let mask = bytes[6];
+    context.color_mask(std::array::from_fn(|i| mask & (1<<i) != 0));
+    context.depth_mask(mask & 16 != 0);
+    context.depth_func([DepthFunc::Never, DepthFunc::Less, DepthFunc::Equal, DepthFunc::LessEqual,
+        DepthFunc::Greater, DepthFunc::NotEqual, DepthFunc::GreaterEqual, DepthFunc::Always][usize::from(mask >> 5)]);
+    Some(())
+}
+
 fn render(request: &[u8]) -> Option<Vec<u8>> {
+    if let Some(source) = request.strip_prefix(&[255]) {
+        if !source.is_ascii() { return None; }
+        let (vs, fs) = std::str::from_utf8(source).ok()?.split_once('\0')?;
+        if fs.contains('\0') { return None; }
+        return Some(Program::status(vs, fs).into_iter()
+            .flat_map(|(ok, log)| [ok as u8, log as u8]).collect());
+    }
+    let extended = request.first() == Some(&253);
+    let request = if extended { &request[1..] } else { request };
+    let perspective = request.first() == Some(&254);
+    let request = if perspective { &request[1..] } else { request };
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
     let transformed = w & 128 != 0;
     let state = w & 64 != 0;
     let dual = w & 32 != 0;
-    if transformed && dual { return None; }
+    let control = transformed && dual;
     let indexed = w & 16 != 0;
     let w = w & 15;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
-    if dual {
+    if perspective {
+        if transformed || dual { return None; }
+        context.use_program(Program::link(include_str!("perspective.vert"), include_str!("nearest.frag"))?);
+    } else if control {
+        context.use_program(Program::link(include_str!("triangle.vert"), include_str!("control.frag"))?);
+    } else if dual {
         let mut program = Program::link(include_str!("triangle.vert"), include_str!("dual.frag"))?;
         program.sampler("detail", 1)?;
         let pixels: Vec<_> = rgba.iter().rev().copied().cycle().take(64).collect();
@@ -24,7 +62,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         context.bind_texture(1, detail)?;
         context.use_program(program);
     }
-    if transformed {
+    if transformed && !control {
         let mut program = Program::link(include_str!("transform.vert"), include_str!("modulate.frag"))?;
         program.uniform("transform", &[0.,1.,0.,0., -1.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])?;
         program.uniform("tint", &[r,g,b,a].map(|v| f32::from(v)/256.))?;
@@ -32,9 +70,14 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         context.use_program(program);
     }
     context.clear([r,g,b,a]);
-    let groups = draws.chunks_exact(if indexed { 16 } else { 7 });
+    let stride = if indexed { 16 } else { 7 };
+    let groups = draws.chunks_exact(stride + if extended { 7 } else { 0 });
     if !groups.remainder().is_empty() { return None; }
     for draw in groups {
+        let draw = if extended {
+            configure(&mut context, &draw[stride..], [r,g,b,a])?;
+            &draw[..stride]
+        } else { draw };
         let flags = draw[0];
         if flags > if state { 127 } else { 3 } { return None; }
         if state {
@@ -47,6 +90,10 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         let flip = [flags & 1 != 0, flags & 2 != 0];
         if indexed {
             let mode = match draw[1] {
+                6 | 10 => Primitive::Points,
+                7 | 11 => Primitive::Lines,
+                8 | 12 => Primitive::LineStrip,
+                9 | 13 => Primitive::LineLoop,
                 0 | 3 => Primitive::Triangles,
                 1 | 4 => Primitive::TriangleStrip,
                 2 | 5 => Primitive::TriangleFan,
@@ -55,7 +102,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
             let points = draw[2..10].as_chunks::<2>().0;
             if points.iter().flatten().any(|&v| v > 16) { return None; }
             let indices = &draw[10..];
-            if draw[1] < 3 {
+            if matches!(draw[1], 0..=2 | 6..=9) {
                 context.draw_elements(mode, points, flip, Elements::Bytes(indices))?;
             } else {
                 let words = indices.first_chunk::<6>()?.map(u16::from);
