@@ -1,17 +1,17 @@
 version 2
 box jxl
-revision f572b74e364c2038fa74c7ebed0679214a4f28f4
+revision 1a2fe053b9a0ca19f0933ee6584f377c48a87b83
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:88238ec1615bf95c2ea4cfa816cd9cb5bb06eae7ec5142b9cc06b9028a65fe0f
 corpus sha256:c5f67d78ac709408db4d2226b0e73d1a416563291d0d559925b99ecf1e1396bf seen 51 holdout 36
 oracle .work/tmp/jxl/oracle sha256:8935669775bfcead596eb02a7502bac5215162e8269bf4ef0fc4b6e6cff0abbe
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/mn-jxl sha256:eb55eb137cc6531fd8f7fe3b5252f2020fe7c2241666eac475bc0db0e047e4e0
-dependencies cargo-lock sha256:155f85cc7cdae1b9e939799dd5859d7cc36f9fd1a1eda0196dbe343a768b5d2a tree sha256:854281bc715f5b8860cc755e8a7b2263283559e1dcc25b6250d7eeec3803052f
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/mn-jxl sha256:d4eb28cd1192ee759191aa9a11dfaec2568fa0ef505cd97bc5359b8ed64a13f3
+dependencies cargo-lock sha256:155f85cc7cdae1b9e939799dd5859d7cc36f9fd1a1eda0196dbe343a768b5d2a tree sha256:ecb4176d1ee14b1584dcb41162c8b8eff5db44f14ed463a7a81e8f25758e0c63
 run seen exit 0 items 51 51
 run holdout exit 0 items 36 36
-run fuzz exit 0 seed 1797128477484803949 requested 20000 completed 20000
+run fuzz exit 0 seed 1797128704526693688 requested 20000 completed 20000
 run anchor make jxl-anchor exit 0
 level source-harness met
 level frozen-browser met: make jxl-anchor
