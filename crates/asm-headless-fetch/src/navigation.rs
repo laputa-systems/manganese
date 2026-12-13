@@ -23,7 +23,7 @@ use crate::event_stream::{EventSourceClose, EventSourceCredentials, EventSourceE
 use crate::http_allowance::HttpAllowance;
 use crate::network_role::{DocumentTransfer, NetworkRole, RequestError, RequestFields, RequestParameters};
 use crate::network_role::cookie_persistence::{BrowserStore, BrowserStoreCleanup};
-use crate::process_documents::ProcessDocuments;
+use crate::process_documents::{ProcessDocuments, StartupCancelled};
 use crate::resource_fetch::{BrowserPreflights, CorsRequest, CorsResourceError, HeadAction, HopOrigin, PreflightPartition, ResourceCookieAccess, ResourceHopPolicy, ResourceMode, ResourceRedirectMode, ResourceResponse, ResourceTransport};
 use crate::transport_security::TransportSecurity;
 
@@ -333,7 +333,8 @@ impl PageNetwork {
                 Err(failure) => {
                     if let (Some(write), Some(body)) = (pending, failure.truncated_body) { write.store_truncated(body); }
                     let error = FetchError::NetworkRole(failure.error);
-                    cdp.loading_failed(&crate::cdp::error_text(error.net_error().unwrap_or(crate::cdp::ERR_FAILED)), false);
+                    let code = error.net_error().unwrap_or(crate::cdp::ERR_FAILED);
+                    cdp.loading_failed(&crate::cdp::error_text(code), code == crate::cdp::ERR_ABORTED);
                     return Err(error);
                 }
             }
@@ -566,6 +567,17 @@ fn cookie_profile_open_timeout_has_a_typed_source() {
     assert!(error.get_ref().is_some_and(|source| source.is::<CookieProfileOpenTimeout>()));
 }
 
+/// The pages a browser shows when it starts.
+#[derive(Debug, Default)]
+pub enum InitialPages {
+    #[default]
+    Blank,
+    /// One page loading this URL.
+    At(url::Url),
+    /// The tabs of the profile's last clean session, or one blank page if it has none.
+    Restored,
+}
+
 /// A DevTools endpoint that loads HTTP and verified HTTPS documents through SOCKS.
 pub struct NavigationService {
     endpoint: Endpoint,
@@ -617,6 +629,15 @@ impl NavigationService {
         Self::start_process_with_profile(address, role, profile, devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into())
     }
 
+    /// Starts the process-backed browser on a persistent profile with the given first pages.
+    /// Restoring requires that no other browser use the profile concurrently.
+    ///
+    /// # Errors
+    /// Returns an error if the listener, profile stores, session records or document service cannot start.
+    pub fn start_browser(address: SocketAddr, profile: NavigationProfile, role: NetworkRole, pages: InitialPages) -> io::Result<Self> {
+        Self::start_for_profile_with_pages(address, TransportConfig::Process(role), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(), pages)
+    }
+
     /// Starts the process-backed browser with a persistent profile and a specified download share.
     ///
     /// # Errors
@@ -660,7 +681,7 @@ impl NavigationService {
     /// # Errors
     /// Rejects unreadable or unsupported session records and startup failures.
     pub fn restore_with_profile_storage(address: SocketAddr, relay: SocketAddr, counter: Arc<ConnectionCounter>, tls: impl FnOnce() -> BrowserTls + Send + 'static, profile: NavigationProfile) -> io::Result<Self> {
-        Self::start_for_profile_with_restore(address, TransportConfig::local(relay, counter, tls), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(), true)
+        Self::start_for_profile_with_pages(address, TransportConfig::local(relay, counter, tls), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(), InitialPages::Restored)
     }
 
     /// Starts the process-backed browser and restores tabs from its last clean session.
@@ -669,15 +690,15 @@ impl NavigationService {
     /// # Errors
     /// Rejects unreadable or unsupported session records and startup failures.
     pub fn restore_with_profile_and_network_role(address: SocketAddr, profile: NavigationProfile, role: NetworkRole) -> io::Result<Self> {
-        Self::start_for_profile_with_restore(address, TransportConfig::Process(role), Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(), true)
+        Self::start_browser(address, profile, role, InitialPages::Restored)
     }
 
     fn start_for_profile(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf) -> io::Result<Self> {
-        Self::start_for_profile_with_restore(address, transport, profile, downloads, false)
+        Self::start_for_profile_with_pages(address, transport, profile, downloads, InitialPages::Blank)
     }
 
-    fn start_for_profile_with_restore(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf, restore: bool) -> io::Result<Self> {
-        Self::start_for_profile_until(address, transport, profile, downloads, restore, std::time::Instant::now() + PROFILE_STARTUP_TIMEOUT)
+    fn start_for_profile_with_pages(address: SocketAddr, transport: TransportConfig, profile: Option<NavigationProfile>, downloads: PathBuf, pages: InitialPages) -> io::Result<Self> {
+        Self::start_for_profile_until(address, transport, profile, downloads, pages, std::time::Instant::now() + PROFILE_STARTUP_TIMEOUT)
     }
 
     #[cfg(test)]
@@ -689,20 +710,28 @@ impl NavigationService {
                 || panic!("profile timeout must precede TLS initialization")),
         };
         Self::start_for_profile_until(address, transport, Some(profile), devtools_endpoint::endpoint::DOWNLOAD_DIRECTORY.into(),
-            false, std::time::Instant::now() + timeout)
+            InitialPages::Blank, std::time::Instant::now() + timeout)
     }
 
     fn start_for_profile_until(address: SocketAddr, transport: TransportConfig, mut profile: Option<NavigationProfile>, downloads: PathBuf,
-        restore: bool, deadline: std::time::Instant) -> io::Result<Self> {
+        pages: InitialPages, deadline: std::time::Instant) -> io::Result<Self> {
         if let Some(profile) = &mut profile && profile.directory.is_relative() {
             profile.directory = std::env::current_dir()?.join(&profile.directory);
         }
-        let session_lease = if restore {
+        let session_lease = if matches!(pages, InitialPages::Restored) {
             let profile = profile.as_ref().ok_or_else(|| io::Error::other("session restore requires a profile"))?;
             Some(profile_sessions::SessionLease::open(&profile.directory)?)
         } else { None };
         let has_restored = session_lease.as_ref().is_some_and(|lease| !lease.tabs().is_empty());
-        let mut registry = if has_restored { launch::random_restore_registry() } else { launch::random_registry() };
+        let start_url = match &pages {
+            InitialPages::At(url) => Some(url.as_str()),
+            InitialPages::Blank | InitialPages::Restored => None,
+        };
+        let mut registry = match start_url {
+            Some(url) => launch::random_registry_on(url),
+            None if has_restored => launch::random_restore_registry(),
+            None => launch::random_registry(),
+        };
         if let Some(lease) = &session_lease { registry.reserve_window_ids_through(lease.max_id()); }
         if let Some(lease) = &session_lease {
             let mut selected_targets = std::collections::BTreeMap::new();
@@ -878,6 +907,10 @@ impl NavigationService {
                 let hsts = match writer { Some(writer) => writer.await, None => Ok(()) };
                 let allowance = match allowance_writer { Some(writer) => writer.await, None => Ok(()) };
                 let process = match process_worker { Some(worker) => worker.await, None => Ok(()) };
+                // The browser's own shutdown may reach a session that is still starting.
+                let process = process.or_else(|error| {
+                    if error.get_ref().is_some_and(|source| source.is::<StartupCancelled>()) { Ok(()) } else { Err(error) }
+                });
                 let storage = storage_worker.await;
                 hsts.and(allowance).and(process).and(storage)
             }));
@@ -891,7 +924,7 @@ impl NavigationService {
             let _ = worker.join();
             return Err(error);
         }
-        if has_restored && let Err(error) = endpoint.navigate_initial_pages() {
+        if (has_restored || start_url.is_some()) && let Err(error) = endpoint.navigate_initial_pages() {
             endpoint.request_shutdown();
             let _ = worker.join();
             return Err(error);
@@ -993,6 +1026,21 @@ impl NavigationService {
             lease.save_updates_with_session_state(&tabs, &session.selected_by_window, session.active_window, &session.window_bounds)?;
         }
         Ok(())
+    }
+
+    /// Serves until a client closes the browser or `interrupt` completes, then shuts down the
+    /// same way for both.
+    ///
+    /// # Errors
+    /// Returns the interrupt's error, a worker shutdown error or a session persistence error.
+    pub fn wait_for_shutdown_or(self, interrupt: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+        let interrupted = smol::block_on(smol::future::or(
+            async { self.endpoint.wait_for_shutdown().await; Ok(()) },
+            interrupt,
+        ));
+        self.endpoint.request_shutdown();
+        self.wait_for_shutdown()?;
+        interrupted
     }
 
     /// Requests browser shutdown and waits for the endpoint, document worker and profile writes to finish.
@@ -1578,11 +1626,12 @@ async fn navigate(
     let _ = wake.try_send(());
 }
 
-/// Chromium returns an upgraded navigation to HTTP after any network failure except a local block.
+/// Chromium returns an upgraded navigation to HTTP after any network failure except a local block
+/// or an abort.
 fn permits_http_fallback(error: &FetchError) -> bool {
     matches!(error, FetchError::Http1(_) | FetchError::Http2(_) | FetchError::SharedDocument(_)
         | FetchError::NetworkRole(RequestError::Network(_)) | FetchError::Interception(_))
-        && error.net_error() != Some(crate::cdp::ERR_BLOCKED_BY_CLIENT)
+        && !matches!(error.net_error(), Some(crate::cdp::ERR_BLOCKED_BY_CLIENT | crate::cdp::ERR_ABORTED))
 }
 
 enum NavigationRedirect {

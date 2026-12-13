@@ -2644,8 +2644,10 @@ make box BOX=diagnostics LANE=holdout
 ```
 
 Both lanes run Hydrogen and the `document_service` example with the same
-switches, scenario by scenario, and require equal observations of the trace
-file, the DevTools banner and the error lines. The box has no fuzz lane.
+switches, scenario by scenario, and require equal observations. `witness.py`
+compares the trace file, the DevTools banner, the error lines and the exit
+status. `launcher.py` compares [launch and shutdown](#launch-and-shutdown). The
+box has no fuzz lane.
 
 `--trace-startup=CATEGORIES --trace-startup-format=json
 --trace-startup-file=PATH` writes a Chrome JSON trace, mode 0600, that replaces
@@ -2668,15 +2670,39 @@ milestones of the browser and network processes under `toplevel`. It does not
 reproduce Chromium's scheduler, Mojo or renderer events. As in Hydrogen, the
 network process is named only when `toplevel` is recorded.
 
-The browser prints `DevTools listening on ws://…` to stderr after startup. A
-network process that dies logs `Network service crashed or was terminated` with
-its exit status in Chromium's log line format. Hydrogen then restarts the
-service and exits 0 at `Browser.close`; Manganese does not restart it and exits
-1. The comparison prints both exit statuses in that case, and after SIGTERM,
-without comparing them.
+The browser prints `DevTools listening on ws://…` to stderr after startup.
 
-`--metrics-recording-only` and `--disable-breakpad` are accepted and change
-nothing: Manganese has no metrics upload or crash reporter.
+#### Launch and shutdown
+
+The launcher takes Chromium's switch syntax: one or two leading dashes, the last
+occurrence wins, and `--` ends the switches. It ignores switches it does not
+know, which includes most of the appliance's headless list. Those switches have
+no effect yet, including `--force-prefers-reduced-motion` and
+`--hide-scrollbars`, which a renderer has to honour. It refuses to start when
+ignoring a value would change what the launch asked for: a relay that is not a
+numeric loopback SOCKS5 address, a proxy bypass list other than `<-loopback>`,
+`--ozone-platform=wayland`, a zero or unreadable DevTools port, a relative
+profile or cache directory, a start URL that is not `about:blank`, HTTP or
+HTTPS, and `--restore-last-session` with an HTTP or HTTPS start URL.
+
+SIGTERM shuts down as `Browser.close` does, and the browser exits 0. A second
+SIGTERM kills it. SIGINT and SIGHUP keep their default effect, although
+Hydrogen also exits 0 on those. Hydrogen's SIGTERM path does not commit cookies
+set in the last 30 seconds; Manganese commits them.
+
+When the network process dies, the browser logs `Network service crashed or was
+terminated, restarting service.` and starts another, and tries again if the
+replacement fails to start. It waits longer, up to one
+second, each time a replacement dies within ten seconds, and gives up after 16
+such restarts in a row, so a process that cannot stay up does not restart without
+end. A
+navigation still waiting for its response fails with `net::ERR_ABORTED`, a
+response cut off in its body fails with `net::ERR_FAILED`, and committed
+persistent cookies and the disk cache carry over.
+
+The reference runs without the appliance's `NetworkServiceInProcess2` feature
+in this comparison, so it has a network process to kill. The comparison does not
+read page titles, which need a renderer.
 
 ### Document request interception
 

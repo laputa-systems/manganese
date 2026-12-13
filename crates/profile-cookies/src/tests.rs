@@ -362,6 +362,22 @@ fn opening_without_session_restore_deletes_session_rows() {
 }
 
 #[test]
+fn a_reload_returns_the_committed_persistent_cookies_again() {
+    let path = scratch("reload");
+    write(&path, &[]);
+    let mut store = CookieStore::open(&path, config(SessionCookies::Discard)).expect("the store opens");
+    assert!(store.load().expect("the store loads").cookies.is_empty());
+    let kept = variety().into_iter().filter(CanonicalCookie::is_persistent).collect::<Vec<_>>();
+    for cookie in variety() { store.add(&cookie).expect("queued"); }
+    store.flush().expect("committed");
+    assert!(store.load().expect("a second load").cookies.is_empty(), "a load hands each host over once");
+    let reloaded = store.reload().expect("the store reloads");
+    assert!(reloaded.problems.is_empty(), "{:?}", reloaded.problems);
+    assert_eq!(sorted(reloaded.cookies), sorted(kept));
+    store.close().expect("the store closes");
+}
+
+#[test]
 fn a_row_that_cannot_load_drops_its_registrable_domain_group() {
     for (label, damage, problem) in [
         ("unhashed", 0, RowProblem::HashFailed),

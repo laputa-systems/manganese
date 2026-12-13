@@ -109,13 +109,13 @@ impl StartupTrace {
     /// # Errors
     /// Returns an error if the writer thread cannot start.
     pub fn start_writer(self, network_process: u32, requests: Collector) -> io::Result<StartupTraceWriter> {
-        let (close, closed) = mpsc::channel::<()>();
+        let (close, closed) = mpsc::channel::<Abandon>();
         let thread = std::thread::Builder::new().name("startup-trace".into()).spawn(move || {
-            match self.config.duration.and_then(|duration| self.began.checked_add(duration)) {
-                Some(deadline) => { let _ = closed.recv_timeout(deadline.saturating_duration_since(Instant::now())); }
-                None => { let _ = closed.recv(); }
-            }
-            self.write(network_process, requests.take());
+            let abandoned = match self.config.duration.and_then(|duration| self.began.checked_add(duration)) {
+                Some(deadline) => closed.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok(),
+                None => closed.recv().is_ok(),
+            };
+            if !abandoned { self.write(network_process, requests.take()); }
         })?;
         Ok(StartupTraceWriter { open: Some((close, thread)) })
     }
@@ -166,11 +166,24 @@ impl StartupTrace {
     }
 }
 
+#[derive(Debug)]
+struct Abandon;
+
 /// Dropping this writes the trace, unless its duration already has, and waits for the file.
 #[derive(Debug)]
 #[must_use]
 pub struct StartupTraceWriter {
-    open: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    open: Option<(mpsc::Sender<Abandon>, JoinHandle<()>)>,
+}
+
+impl StartupTraceWriter {
+    /// Ends collection without writing a trace that its duration has not already written.
+    pub fn abandon(self) {
+        if let Some((close, _)) = &self.open {
+            // A writer that already finished has nothing left to abandon.
+            let _ = close.send(Abandon);
+        }
+    }
 }
 
 impl Drop for StartupTraceWriter {

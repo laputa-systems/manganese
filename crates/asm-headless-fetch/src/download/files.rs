@@ -77,7 +77,7 @@ fn directory(path: &Path) -> io::Result<File> {
 }
 
 impl Destination {
-    pub(super) fn open(&self) -> io::Result<Directory> {
+    pub(crate) fn open(&self) -> io::Result<Directory> {
         match self {
             Self::Local(path) => Ok(Directory::Local(directory(path)?)),
             Self::Worker(client) => Ok(Directory::Worker(client.clone())),
@@ -100,7 +100,7 @@ impl Directory {
         }
     }
 
-    pub(super) fn create(&self, name: &str) -> io::Result<DownloadFile> {
+    pub(crate) fn create(&self, name: &str) -> io::Result<DownloadFile> {
         match self {
             Self::Local(dir) => Ok(DownloadFile::Local(sys::openat(dir, name, CREATE, Mode::RUSR | Mode::WUSR)?.into())),
             Self::Worker(client) => client.open_download(Operation::Create(name.into())),

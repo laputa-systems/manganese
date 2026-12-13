@@ -1,10 +1,12 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use asm_headless_fetch::network_role::NetworkRole;
 use asm_headless_fetch::{NavigationProfile, StartupTraceConfig};
 use net_policy::hsts::HstsPreloads;
 
@@ -26,6 +28,7 @@ pub(super) struct Browser {
     pub restore: bool,
     pub cookie_witness: bool,
     pub startup_trace: Option<StartupTraceConfig>,
+    pub start_url: Option<url::Url>,
     profile: PathBuf,
     cache: PathBuf,
     adblock_seed: Option<PathBuf>,
@@ -74,6 +77,7 @@ impl Launch {
             restore: false,
             cookie_witness: false,
             startup_trace: None,
+            start_url: None,
             adblock_seed: None,
             relay: RELAY,
         };
@@ -81,34 +85,52 @@ impl Launch {
         let mut duration = None;
         let mut format = None;
         let mut file = None;
+        let mut switches_ended = false;
         for argument in arguments {
-            match argument.to_str() {
-                Some("--restore-last-session") => browser.restore = true,
-                Some("--cookie-cross-site-witness") => browser.cookie_witness = true,
-                Some(switch) if switch.starts_with("--") => {
-                    let (name, value) = switch.split_once('=').unwrap_or((switch, ""));
-                    match name {
-                        "--user-data-dir" => browser.profile = directory(value)?,
-                        "--disk-cache-dir" => browser.cache = directory(value)?,
-                        "--remote-debugging-port" => browser.debugger.set_port(value.parse::<NonZeroU16>()
-                            .map_err(|_| invalid("expected a nonzero DevTools port"))?.get()),
-                        "--proxy-server" => browser.relay = parse_relay(value)?,
-                        "--proxy-bypass-list" if value == "<-loopback>" => (),
-                        "--trace-startup" => categories = Some(value.to_owned()),
-                        "--trace-startup-duration" => duration = Some(value.to_owned()),
-                        "--trace-startup-format" => format = Some(value.to_owned()),
-                        "--trace-startup-file" => file = Some(value.to_owned()),
-                        "--metrics-recording-only" | "--disable-breakpad" if value.is_empty() => (),
-                        _ => return Err(invalid(format!("unsupported browser switch {name}"))),
-                    }
-                }
-                _ => {
+            let bytes = argument.as_bytes();
+            if !switches_ended && bytes == b"--" {
+                switches_ended = true;
+                continue;
+            }
+            if switches_ended || bytes.len() < 2 || bytes[0] != b'-' {
+                if let Some(url) = argument.to_str().map(start_url).transpose()?.flatten() {
+                    browser.start_url = Some(url);
+                } else {
                     require_path(&argument)?;
                     if browser.adblock_seed.replace(argument.into()).is_some() {
                         return Err(invalid("expected at most one adblock seed directory"));
                     }
                 }
+                continue;
             }
+            let (name, value) = match bytes.iter().position(|&byte| byte == b'=') {
+                Some(separator) => (&bytes[..separator], OsStr::from_bytes(&bytes[separator + 1..])),
+                None => (bytes, OsStr::new("")),
+            };
+            // Chromium's command line accepts one dash or two before a switch name on Linux.
+            let name = name.strip_prefix(b"--").unwrap_or(&name[1..]);
+            let text = || value.to_str().ok_or_else(|| invalid("expected a UTF-8 switch value"));
+            match name {
+                b"restore-last-session" => browser.restore = true,
+                b"cookie-cross-site-witness" => browser.cookie_witness = true,
+                b"user-data-dir" => browser.profile = directory(value)?,
+                b"disk-cache-dir" => browser.cache = directory(value)?,
+                b"remote-debugging-port" => browser.debugger.set_port(text()?.parse::<NonZeroU16>()
+                    .map_err(|_| invalid("expected a nonzero DevTools port"))?.get()),
+                b"proxy-server" => browser.relay = parse_relay(text()?)?,
+                b"proxy-bypass-list" if value != "<-loopback>" => {
+                    return Err(invalid("every destination goes through the relay; expected <-loopback>"));
+                }
+                b"ozone-platform" if value == "wayland" => return Err(invalid("this browser cannot open a window")),
+                b"trace-startup" => categories = Some(text()?.to_owned()),
+                b"trace-startup-duration" => duration = Some(text()?.to_owned()),
+                b"trace-startup-format" => format = Some(text()?.to_owned()),
+                b"trace-startup-file" => file = Some(text()?.to_owned()),
+                _ => (),
+            }
+        }
+        if browser.restore && browser.start_url.as_ref().is_some_and(|url| url.as_str() != "about:blank") {
+            return Err(invalid("cannot restore the last session and open a start URL"));
         }
         browser.startup_trace = categories.map(|categories| {
             StartupTraceConfig::from_switches(&categories, duration.as_deref(), format.as_deref(), file.as_deref())
@@ -125,10 +147,15 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    pub(super) fn network_command(&self) -> io::Result<Command> {
-        let mut command = Command::new(asm_headless_fetch::role_executable()?);
-        command.arg("--network-role").arg(format!("--proxy-server=socks5://{}", self.relay)).env_clear();
-        Ok(command)
+    /// Starts one network process after another with the same trust and authentication settings.
+    pub(super) fn network_launcher(&self, anchor: Vec<u8>, managed: Vec<Vec<u8>>, schemes: Option<String>)
+        -> impl Fn() -> io::Result<NetworkRole> + Send + Sync + 'static {
+        let relay = self.relay;
+        move || {
+            let mut command = Command::new(asm_headless_fetch::role_executable()?);
+            command.arg("--network-role").arg(format!("--proxy-server=socks5://{relay}")).env_clear();
+            NetworkRole::spawn_with_managed_ca_certificates(command, &anchor, &managed, schemes.as_deref())
+        }
     }
 
     pub(super) fn navigation_profile(&self, environment: Environment) -> Result<NavigationProfile, Box<dyn std::error::Error>> {
@@ -169,7 +196,17 @@ fn require_path(value: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
-fn directory(value: &str) -> io::Result<PathBuf> {
+/// The page to open for a positional argument that is a URL, or `None` for a path.
+fn start_url(argument: &str) -> io::Result<Option<url::Url>> {
+    let Ok(url) = url::Url::parse(argument) else { return Ok(None) };
+    match url.scheme() {
+        "http" | "https" => Ok(Some(url)),
+        _ if argument == "about:blank" => Ok(Some(url)),
+        scheme => Err(invalid(format!("cannot open a {scheme} start URL"))),
+    }
+}
+
+fn directory(value: &OsStr) -> io::Result<PathBuf> {
     let path = Path::new(value);
     if !path.is_absolute() { return Err(invalid("expected an absolute browser directory")); }
     Ok(path.into())

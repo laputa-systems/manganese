@@ -23,6 +23,10 @@ from witness_signals import run_interruptible
 
 DEFAULT_HOST = 'process-config.example.com'
 ALLOWED_HOST = 'configured.example.org'
+IGNORED_SWITCHES = (
+    '--variations-server-url=https://variations.example.com', '--force-fieldtrials=Remote/Enabled/',
+    '--enable-features=OptimizationHints', '--disable-sync',
+)
 
 
 class Origin(fixture.HTTP):
@@ -142,10 +146,10 @@ def verify(frozen: Path, launcher: Path, root: Path) -> None:
     installed.chmod(0o700)
     anchor = Path(__file__).resolve().parents[3] / 'crates/asm-headless-fetch/data/root.der'
     for prefix, argument, diagnostic in [
-        ([str(anchor)], '--variations-server-url=https://example.com', 'unsupported browser switch'),
-        ([str(anchor)], '--force-fieldtrials=Remote/Enabled/', 'unsupported browser switch'),
-        ([str(anchor)], '--enable-features=OptimizationHints', 'unsupported browser switch'),
-        ([str(anchor)], '--disable-sync', 'unsupported browser switch'),
+        ([str(anchor)], '--proxy-bypass-list=*', 'expected <-loopback>'),
+        ([str(anchor)], '--ozone-platform=wayland', 'cannot open a window'),
+        ([str(anchor)], 'data:text/plain,start', 'cannot open a data start URL'),
+        ([str(anchor), '--restore-last-session'], 'http://start.invalid/', 'cannot restore the last session and open a start URL'),
         ([str(anchor)], '--remote-debugging-port=0', 'expected a nonzero DevTools port'),
         ([str(anchor)], '--proxy-server=socks5://proxy.invalid:1080', 'expected a numeric SOCKS5 relay address'),
         (['--network-role'], '--user-data-dir=/profile', 'unexpected network role argument'),
@@ -157,7 +161,7 @@ def verify(frozen: Path, launcher: Path, root: Path) -> None:
                             capture_output=True, timeout=5, check=False)
     if result.returncode != 1 or b'MANGANESE_NETWORK_TRACE must be 0 or 1' not in result.stderr:
         raise ValueError(f'launch accepted a malformed trace setting: {result}')
-    print('Browser and network roles refused stale switches and variation overrides', flush=True)
+    print('Browser and network roles refused settings they cannot honour', flush=True)
 
     with ExitStack() as cleanup:
         origin = cleanup.enter_context(fixture.Server(('127.0.0.1', 0), Origin))
@@ -194,7 +198,7 @@ def verify(frozen: Path, launcher: Path, root: Path) -> None:
         os.mkfifo(pipe, 0o600)
         actual = observe([
             str(installed), str(pipe), proxy, bypass, f'--remote-debugging-port={candidate_port}',
-            f'--user-data-dir={profile}', f'--disk-cache-dir={cache}',
+            f'--user-data-dir={profile}', f'--disk-cache-dir={cache}', *IGNORED_SWITCHES,
         ], blank, candidate_port, {
             'PATH': str(blank), 'LD_LIBRARY_PATH': str(blank), 'MANGANESE_PROTOCOL_JSON': str(blank / 'unpacked.json'),
         }, anchor=anchor.read_bytes())
@@ -204,7 +208,8 @@ def verify(frozen: Path, launcher: Path, root: Path) -> None:
             raise ValueError('browser did not use the configured profile and disk cache')
         print(f'Frozen NetLog switch anchor and HTTP defaults matched: {actual!r}', flush=True)
         print('Both browsers tried HTTPS by default and HTTP first for the host allowed by profile preferences', flush=True)
-        print('Manganese started its network role after unlinking the browser image and made only requested connections', flush=True)
+        print('Manganese ignored the variation switches, started its network role after unlinking the browser image '
+              'and made only requested connections', flush=True)
 
 
 def main() -> None:

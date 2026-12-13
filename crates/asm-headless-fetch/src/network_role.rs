@@ -473,9 +473,57 @@ pub struct NetworkRole {
     process: services::ProcessGuard,
     file_broker: Option<Broker>,
     sequence: u64,
+    supervision: Supervision,
+}
+
+type Launcher = std::sync::Arc<dyn Fn() -> io::Result<NetworkRole> + Send + Sync>;
+
+/// What a replacement network process needs when this one dies.
+#[derive(Default)]
+pub(crate) struct Supervision {
+    launcher: Option<Launcher>,
+    pub(crate) disk_cache_root: Option<std::path::PathBuf>,
+    pub(crate) download_directory: Option<std::path::PathBuf>,
+}
+
+impl fmt::Debug for Supervision {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Supervision").field("restarts", &self.restarts())
+            .field("disk_cache_root", &self.disk_cache_root).field("download_directory", &self.download_directory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Supervision {
+    pub(crate) fn restarts(&self) -> bool { self.launcher.is_some() }
+
+    /// Launches the next network process and gives it `storage`, the channel the browser's disk
+    /// cache and downloads already hold.
+    pub(crate) async fn replace(&self, storage: Option<storage::Client>) -> io::Result<NetworkRole> {
+        let launcher = self.launcher.clone().ok_or_else(|| protocol("the network process is not supervised"))?;
+        let (cache, downloads) = (self.disk_cache_root.clone(), self.download_directory.clone());
+        smol::unblock(move || {
+            let mut role = launcher()?;
+            if let Some(storage) = storage { role.adopt_storage(storage)?; }
+            if let Some(root) = &cache { role.disk_cache(root)?; }
+            if let Some(directory) = &downloads { role.downloads(directory)?; }
+            Ok(role)
+        }).await
+    }
 }
 
 impl NetworkRole {
+    /// Starts a network role whose session launches a replacement with `launch` whenever the
+    /// process dies.
+    ///
+    /// # Errors
+    /// Returns the error of the first launch.
+    pub fn supervised(launch: impl Fn() -> io::Result<NetworkRole> + Send + Sync + 'static) -> io::Result<Self> {
+        let mut role = launch()?;
+        role.supervision.launcher = Some(std::sync::Arc::new(launch));
+        Ok(role)
+    }
+
     /// Starts the supplied executable in its network role, with a private control connection on stdin.
     ///
     /// # Errors
@@ -552,7 +600,7 @@ impl NetworkRole {
     fn from_process(worker: services::NetworkProcess) -> io::Result<Self> {
         let (channel, process) = worker.into_parts();
         let socket = Socket::new(channel)?;
-        Ok(Self { socket, process, file_broker: None, sequence: 0 })
+        Ok(Self { socket, process, file_broker: None, sequence: 0, supervision: Supervision::default() })
     }
 
     /// Returns the network process ID.
@@ -646,6 +694,12 @@ impl NetworkRole {
 
     pub(crate) fn into_session(self) -> (Socket, services::ProcessGuard, Option<Broker>, u64) {
         (self.socket, self.process, self.file_broker, self.sequence)
+    }
+
+    pub(crate) fn take_supervision(&mut self) -> Supervision { std::mem::take(&mut self.supervision) }
+
+    pub(crate) fn storage_client(&self) -> Option<storage::Client> {
+        self.file_broker.as_ref().map(|broker| broker.storage.clone())
     }
 }
 
