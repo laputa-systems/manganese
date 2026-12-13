@@ -153,7 +153,12 @@ The witness covers Network and Storage reads, writes, deletion, clearing and
 parameter failures through flattened sessions and the browser socket. It
 compares complete cookie records and errors. It sorts the `Network.getCookies`
 array by cookie identity because Chromium emits that method's results from a
-hash map. The profile-backed candidate serializes cookie management with its
+hash map. Each malformed input runs against a freshly seeded store. The
+witness checks that a rejected command leaves every cookie record intact,
+including batches with an invalid entry beyond the worker's first write
+chunk. For oversized expiration timestamps, it checks that expiry falls
+exactly 400 days after the command's measured start-to-reply window.
+The profile-backed candidate serializes cookie management with its
 network worker. The browser persists mutation batches before the worker
 releases a successful reply. Large all-cookie reads return in bounded IPC
 chunks under the same profile row and byte limits used at startup.

@@ -379,12 +379,14 @@ fn has_valid_host_prefix_attributes(url: Option<&Url>, secure: bool, domain: &st
         return false;
     }
     match url {
-        Some(url) => {
-            domain.is_empty()
-                || (matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) && url.host_str() == Some(domain))
-        }
+        Some(url) => has_host_prefix_domain(url, domain),
         None => !domain.is_empty() && !domain.starts_with('.'),
     }
+}
+
+fn has_host_prefix_domain(url: &Url, domain: &str) -> bool {
+    domain.is_empty()
+        || (matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))) && url.host_str() == Some(domain))
 }
 
 fn has_valid_http_prefix_attributes(url: Option<&Url>, secure: bool, http_only: bool) -> bool {
@@ -701,26 +703,30 @@ fn is_canonical(cookie: &CanonicalCookie) -> bool {
     is_canonical_for_from_storage(cookie)
 }
 
-/// Validates debugger cookie attributes and normalizes them against the source URL.
+/// Validates debugger cookie attributes against the synthesized origin.
+/// The origin uses the path and host from the debugger's domain string. Its
+/// port defaults to the standard port for the cookie's secure attribute.
 pub fn sanitize_debugger_cookie(url: &Url, mut cookie: CanonicalCookie, now: ChromeTime) -> Option<CanonicalCookie> {
     let mut status = InclusionStatus::default();
+    let prefix = get_cookie_prefix(&cookie.name);
     if cookie.name.len().saturating_add(cookie.value.len()) > 4096 || cookie.domain.len() > 1024
         || cookie.name.is_empty() && cookie.value.is_empty()
         || !value_matches_parsed_value(&cookie.domain) || !value_matches_parsed_value(&cookie.path)
-        || !is_cookie_prefix_valid(get_cookie_prefix(&cookie.name), Some(url), cookie.secure, cookie.http_only, &cookie.domain, &cookie.path) {
+        || matches!(prefix, Prefix::Host | Prefix::HostHttp)
+            && (cookie.path != "/" || !has_host_prefix_domain(url, &cookie.domain)) {
         return None;
     }
     cookie.domain = get_cookie_domain_with_string(url, &cookie.domain, &mut status)?;
-    cookie.path = canon_path_with_string(url, &cookie.path);
-    let mut path_url = url.clone();
-    path_url.set_path(&cookie.path);
-    cookie.path = path_url[url_parser::Position::BeforePath..url_parser::Position::AfterPath].to_owned();
+    let path = canon_path_with_string(url, &cookie.path).replace('\t', "%09");
+    let mut path_url = Url::parse("https://localhost/").expect("a valid base for debugger cookie paths");
+    path_url.set_path(&path);
+    cookie.path = path_url.path().to_owned();
     if cookie.path.len() > 1024 { return None; }
     cookie.creation = now;
     cookie.expiry = ChromeTime::from_windows_epoch_micros(validate_and_adjust_expiry_date(
         cookie.expiry.windows_epoch_micros(), now.windows_epoch_micros()));
     cookie.source_scheme = if cookie.secure { SourceScheme::Secure } else { SourceScheme::NonSecure };
-    cookie.source_port = get_and_adjust_port_for_trustworthy_urls(url, cookie.secure);
+    cookie.source_port = url.port().map_or(if cookie.secure { 443 } else { 80 }, i32::from);
     (status.is_include() && is_canonical(&cookie)).then_some(cookie)
 }
 
@@ -884,7 +890,14 @@ pub fn is_set_permitted_in_context(cookie: &CanonicalCookie, source_url: &Url, o
     if !is_domain_match(&cookie.domain, host) {
         status.add_exclusion(exclusion::DOMAIN_MISMATCH);
     }
-    let access_scheme = provisional_access_scheme(source_url);
+    set_access(cookie, options, now, status, provisional_access_scheme(source_url))
+}
+
+pub(crate) fn debugger_set_access(cookie: &CanonicalCookie, options: &CookieOptions, now: i64) -> AccessResult {
+    set_access(cookie, options, now, InclusionStatus::default(), 2)
+}
+
+fn set_access(cookie: &CanonicalCookie, options: &CookieOptions, now: i64, mut status: InclusionStatus, access_scheme: u8) -> AccessResult {
     let mut allowed_secure = false;
     match access_scheme {
         0 => {

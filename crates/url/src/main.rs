@@ -1,9 +1,8 @@
-use manganese_url::{self, RegistryPolicy};
+use manganese_url::{self, RegistryPolicy, filesystem_url};
 use std::io::{self, Read, Write};
 use url_parser::{Origin, Position, Url};
 
 mod file_url;
-mod filesystem_url;
 mod host;
 mod setter;
 
