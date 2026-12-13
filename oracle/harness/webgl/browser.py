@@ -54,7 +54,7 @@ def frozen_browser() -> Path:
 def run(directory: Path) -> int:
     shaders = Path('crates/webgl/src')
     sources = [json.dumps((shaders / name).read_text()) for name in
-               ('triangle.vert', 'nearest.frag', 'transform.vert', 'modulate.frag', 'dual.frag')]
+               ('triangle.vert', 'nearest.frag', 'transform.vert', 'modulate.frag', 'dual.frag', 'control.frag')]
     setup = f"({(HERE / 'draw.js').read_text()})({','.join(sources)})"
     browser = frozen_browser()
     appliance.HEADLESS_SWITCHES = tuple(s for s in appliance.HEADLESS_SWITCHES if s != '--disable-gpu') + (

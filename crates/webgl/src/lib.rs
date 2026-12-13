@@ -333,13 +333,13 @@ impl Context {
                 let center = [2*x as i32 + 1, 2*y as i32 + 1];
                 let weights = edges.map(|(p,q)| edge(p,q,center));
                 if weights.iter().zip(threshold).any(|(&w, min)| w < min) { continue; }
+                let Some(mut color) = self.program.fragment(&self.textures, plane.at(center)) else { continue };
                 if self.depth_test {
                     let z = (0..3).map(|i| weights[i] as f32 * depths[i]).sum::<f32>() / area.abs() as f32;
                     if z >= self.depth[y][x] { continue; }
                     self.depth[y][x] = z;
                 }
                 let pixel = &mut self.pixels[y][x];
-                let mut color = self.program.fragment(&self.textures, plane.at(center));
                 if self.blend {
                     let alpha = color[3].clamp(0., 1.);
                     for (src, dst) in color.iter_mut().zip(*pixel) {

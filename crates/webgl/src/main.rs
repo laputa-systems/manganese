@@ -6,16 +6,25 @@ use webgl::{Context, Elements, Filter, Primitive, Program, Texture, Wrap};
 const MAX_RECORD: usize = 512;
 
 fn render(request: &[u8]) -> Option<Vec<u8>> {
+    if let Some(source) = request.strip_prefix(&[255]) {
+        if !source.is_ascii() { return None; }
+        let (vs, fs) = std::str::from_utf8(source).ok()?.split_once('\0')?;
+        if fs.contains('\0') { return None; }
+        return Some(Program::status(vs, fs).into_iter()
+            .flat_map(|(ok, log)| [ok as u8, log as u8]).collect());
+    }
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
     let transformed = w & 128 != 0;
     let state = w & 64 != 0;
     let dual = w & 32 != 0;
-    if transformed && dual { return None; }
+    let control = transformed && dual;
     let indexed = w & 16 != 0;
     let w = w & 15;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
-    if dual {
+    if control {
+        context.use_program(Program::link(include_str!("triangle.vert"), include_str!("control.frag"))?);
+    } else if dual {
         let mut program = Program::link(include_str!("triangle.vert"), include_str!("dual.frag"))?;
         program.sampler("detail", 1)?;
         let pixels: Vec<_> = rgba.iter().rev().copied().cycle().take(64).collect();
@@ -24,7 +33,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         context.bind_texture(1, detail)?;
         context.use_program(program);
     }
-    if transformed {
+    if transformed && !control {
         let mut program = Program::link(include_str!("transform.vert"), include_str!("modulate.frag"))?;
         program.uniform("transform", &[0.,1.,0.,0., -1.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])?;
         program.uniform("tint", &[r,g,b,a].map(|v| f32::from(v)/256.))?;

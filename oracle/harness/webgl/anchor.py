@@ -83,9 +83,17 @@ def main() -> None:
             for peer in peers:
                 if peer.ask(request) != expected:
                     raise ValueError(f'{peer.role} differs on indexed quad {kind=}')
+        request = bytes([225,1,0,0,16,16, 1,2,3,4, 40,80,120,255])
+        for flags in (8, 42):
+            request += bytes([flags]) + corpus.QUAD[1:7] + bytes([flags]) + corpus.QUAD[8:]
+        expected = bytes([1]) + b''.join(
+            bytes([80,80,80,255] if x < 8 else [60,60,120,255])
+            for _ in range(16) for x in range(16))
         for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on discard and depth')
             peer.finish()
-    print('anchor 17 exact readbacks, 4352 RGBA pixels')
+    print('anchor 18 exact readbacks, 4608 RGBA pixels')
 
 
 if __name__ == '__main__':

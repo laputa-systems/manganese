@@ -15,7 +15,7 @@ def main() -> None:
 
     def generate(_oracle: fuzzdriver.Peer) -> bytes:
         data = corpus.generate(rng)
-        data = bytes([rng.choice((0, 32, 128)) | data[0]]) + data[1:]
+        data = bytes([rng.choice((0, 32, 128, 160)) | data[0]]) + data[1:]
         if rng.randrange(2):
             data = corpus.indexed(data, rng)
         if rng.randrange(2):

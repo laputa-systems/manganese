@@ -1,6 +1,6 @@
 # WebGL1 triangle readback
 
-Hydrogen and the Rust interpreter compile the same three ESSL 1.00 programs in
+Hydrogen and the Rust interpreter compile the same four ESSL 1.00 programs in
 `crates/webgl/src`. The original pair passes through position and UV and
 samples a texture. The second rotates positions by a mat4, interpolates two
 varyings and combines a swizzled texture sample with a tint and a gradient.
@@ -11,22 +11,32 @@ With d = 2^-13 the browser returns zero for -1 + (1+d)(1-d), so products
 round before addition here. The mix expression follows
 `Pipeline/SpirvShaderGLSLstd450.cpp` and evaluates a*(y-x)+x.
 
-`Program::link` accepts source strings with straight-line main functions,
+`Program::link` accepts source strings with main functions,
 float vectors, square matrices, sampler2D, declarations, assignments,
 constructors, swizzles, arithmetic and selected built-ins. Upload float
 uniforms with `Program::uniform`, bind with `Context::use_program` and
 pass three sets of named attributes to `Context::draw_arrays`. The parser
 limits ASCII source to 16 KiB per stage and expression depth to 48.
-Control flow, user functions, arrays, general preprocessing, precision
-emulation, full language validation and diagnostics remain open. The box
-checks pixel parity for its three programs. Other programs, arbitrary float
-interpolation, clipping and perspective division remain unqualified.
+The fourth program uses if/else, discard, an input-only function with
+a final return and a local array indexed by an integer loop variable.
+Loops unroll at compile time with literal bounds and postfix increments,
+decrements or compound steps. Limits are 256 iterations or array entries,
+32 levels of statements, 32 functions and an expansion budget of 8192
+statements, expressions and array elements per stage. Discard suppresses
+both depth and color writes. General preprocessing, precision emulation,
+other Appendix A expressions, overloads and full validation remain open.
+
+A leading 255 selects ASCII vertex and fragment sources separated by one
+NUL. The response contains success and nonempty log flags for vertex
+compilation, fragment compilation and linking in order. The checked
+diagnostics cover errors and clean successes. Warnings on successful
+compilation and exact diagnostic text are outside this subset.
 
 The MGB1 payload starts with ten bytes giving texture width and height, read
 rectangle x, y, width and height, and the four clear components. Bit 7 of
 width selects the rotated program with tint equal to clear bytes / 256.
 Bit 6 enables per-draw state. Bit 5 selects the dual sampler program
-and excludes bit 7. Unit zero supplies RG. Unit one supplies BA from a
+alone. Together bits 5 and 7 select the control program. Unit zero supplies RG. Unit one supplies BA from a
 4 by 4 level filled by cycling the reversed upload bytes. It samples
 2*uv-0.5 with REPEAT on S and MIRRORED_REPEAT on T. Chromium enables
 `SWIFTSHADER_HIGH_PRECISION_FILTERING`. As in SwiftShader's
@@ -100,4 +110,5 @@ half and full viewport coverage, plus a rotated full viewport with a
 magenta texture and analytically computed tint, gradient and alpha, and
 overlapping quads with scissored blending and depth rejection. A fourth pattern checks both units against independent
 piecewise linear gradients across wrap seams. Six indexed quads check
-both index widths and all three triangle topologies.
+both index widths and all three triangle topologies. An overlapping pair
+of quads checks that discarded fragments leave depth untouched.
