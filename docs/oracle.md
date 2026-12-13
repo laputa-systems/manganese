@@ -15,6 +15,9 @@ This document explains how Manganese proves parity with the frozen oracle and ho
 | `goldens.lock` | Digests of every corpus item and golden output. |
 | `scripts/` | POSIX shell entry points: host bootstrap, artifact fetch and publish, checks. |
 
+The codec and media-fixture license inventory is in [Media implementation and
+test asset licensing](media-licensing.md).
+
 ## The frozen oracle
 
 The browser-level oracle is the frozen qualified x86_64 archive, not a rebuild. Chromium builds are not reproducible, so a rebuilt `chrome` is a slightly different browser. Its digests are in [the requirements](requirements.md) (A01) and `oracle/frozen/artifacts.lock`.
