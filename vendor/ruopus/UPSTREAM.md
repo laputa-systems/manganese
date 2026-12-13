@@ -36,14 +36,14 @@ RFC rule identifiers in packet documentation are plain text for rustdoc.
 ## CELT and hybrid decode
 
 The decoder changes come from [play PR #60](https://github.com/joshuarli/play/pull/60)
-at `6af47e0938c9a7287f0dfeba990ba8861ec72583`, stacked on #59.
+at `8e8111365ecb10478e887ae7ee7cd5c8c22f7ace`, stacked on #59.
 Each repository keeps its existing forward MDCT.
 
 - CELT decoding follows Chromium 156's float libopus order for spreading,
   pulse normalization, stereo mixing, folded bands and anti-collapse. The
   standard inverse MDCT uses the rotations from `celt/static_modes_float.h`
   and the single-precision butterfly order from `celt/kiss_fft.c` (see
-  `LICENSE.opus`). The forward transform keeps its existing backend.
+  `LICENSE.opus`). The generic FFT imports `alloc::vec` without `std`.
 - Match libopus's postfilter partial sums, de-emphasis, transient noise
   floor and loss recovery slope. Pitch concealment reproduces the x86
   reductions in portable Rust, using fused operations only for the

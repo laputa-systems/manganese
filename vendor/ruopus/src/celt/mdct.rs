@@ -15,6 +15,8 @@
 mod inverse;
 mod rotations;
 
+#[cfg(not(feature = "std"))]
+use alloc::vec;
 use alloc::vec::Vec;
 
 #[cfg(not(feature = "std"))]
