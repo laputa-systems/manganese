@@ -222,6 +222,10 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
     let frame_id: &[u8; 32] = frame.as_bytes().try_into().map_err(io::Error::other)?;
     let mut renderer = Renderer::spawn().await?;
     let (detached, closures) = smol::channel::bounded(16);
+    let mut overrides = Vec::new();
+    for (client, message) in publisher.renderer_overrides(frame) {
+        overrides.push((renderer.attach(client, &detached)?, message));
+    }
     let mut scripts = Vec::new();
     for (client, entries) in publisher.document_scripts(frame) {
         let owner = renderer.attach(client, &detached)?;
@@ -239,6 +243,12 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
         Renderer::field(&renderer.stream, url.as_bytes()).await?;
         Renderer::field(&renderer.stream, mime.as_bytes()).await?;
         Renderer::field(&renderer.stream, &response.body).await?;
+        let count = u32::try_from(overrides.len()).map_err(io::Error::other)?;
+        renderer.stream.write_all(&count.to_le_bytes()).await?;
+        for (owner, message) in &overrides {
+            renderer.stream.write_all(&owner.to_le_bytes()).await?;
+            Renderer::field(&renderer.stream, message).await?;
+        }
         let count = u32::try_from(scripts.len()).map_err(io::Error::other)?;
         renderer.stream.write_all(&count.to_le_bytes()).await?;
         for (owner, script) in &scripts {

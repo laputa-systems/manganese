@@ -109,9 +109,35 @@ def stop(process: subprocess.Popen[bytes]) -> None:
 
 class InventoryPage(RelayPage):
     def do_GET(self) -> None:
-        if self.path != '/third':
+        if self.path == '/input':
+            body = b'''<!doctype html><title>CDP input</title>
+                <style>html {scrollbar-width: none} body {height: 1600px}</style>
+                <input style="position:absolute;left:20px;top:20px;width:200px;height:30px">
+                <script>
+                window.inputEvents = [];
+                const field = document.querySelector('input');
+                field.addEventListener('click', e => inputEvents.push([
+                    e.type, e.isTrusted, navigator.userActivation.isActive,
+                    navigator.userActivation.hasBeenActive]));
+                for (const name of ['keydown', 'keypress', 'keyup'])
+                    field.addEventListener(name, e => inputEvents.push([name, e.key, e.isTrusted]));
+                window.addEventListener('wheel', e => {
+                    inputEvents.push([e.type, e.deltaY, e.isTrusted]);
+                    if (window.cancelWheel) e.preventDefault();
+                }, {passive: false});
+                </script>'''
+        elif self.path == '/emulation':
+            agent = json.dumps(self.headers.get('User-Agent')).replace('<', r'\u003c')
+            body = f'''<!doctype html><title>CDP emulation</title><meta name=viewport content="width=device-width">
+                <script>
+                window.requestAgent = {agent};
+                window.documentAgent = navigator.userAgent;
+                window.documentMetrics = [innerWidth, innerHeight, devicePixelRatio];
+                </script>'''.encode()
+        elif self.path == '/third':
+            body = b'<!doctype html><title>Third document</title><p>Third</p>'
+        else:
             return super().do_GET()
-        body = b'<!doctype html><title>Third document</title><p>Third</p>'
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
         self.send_header('Content-Length', str(len(body)))
@@ -324,6 +350,118 @@ def script_samples(client: Cdp, origin: str) -> dict:
     return observations
 
 
+def input_samples(client: Cdp, origin: str) -> dict:
+    page = client.page()
+    client.send('Page.enable', session=page)
+    client.send('Page.navigate', {'url': origin + '/input'}, session=page)
+    client.wait_event('Page.loadEventFired', page, timeout=10)
+
+    initial_activation = client.evaluate(page, 'navigator.userActivation.hasBeenActive')
+    client.evaluate(page, "document.querySelector('input').click(); true")
+    synthetic_click = client.evaluate(page, 'inputEvents.splice(0)')
+    client.send('Page.bringToFront', session=page)
+    for kind in ('mousePressed', 'mouseReleased'):
+        client.send('Input.dispatchMouseEvent', dict(type=kind, x=35, y=35, button='left', clickCount=1),
+                    session=page)
+    click = client.evaluate(page, 'inputEvents.splice(0)')
+    if initial_activation or synthetic_click != [['click', False, False, False]] or click != [['click', True, True, True]]:
+        raise ValueError(f'Click activation differs from the input contract: {initial_activation}, {synthetic_click}, {click}')
+
+    for kind in ('rawKeyDown', 'char', 'keyUp'):
+        key = dict(type=kind, key='a', code='KeyA', windowsVirtualKeyCode=65)
+        if kind == 'char':
+            key.update(text='a', unmodifiedText='a', windowsVirtualKeyCode=97)
+        client.send('Input.dispatchKeyEvent', key, session=page)
+    keys = client.evaluate(page, 'inputEvents.splice(0)')
+    if keys != [[event, 'a', True] for event in ('keydown', 'keypress', 'keyup')]:
+        raise ValueError(f'Expected trusted keydown, keypress and keyup in order, got {keys}')
+    client.send('Input.insertText', {'text': 'é🌱'}, session=page)
+    text = client.evaluate(page, 'document.activeElement.value')
+    if text != 'aé🌱':
+        raise ValueError(f'Expected inserted text after the key event, got {text!r}')
+    wheel_params = dict(type='mouseWheel', x=350, y=100, deltaX=0, deltaY=120)
+    client.send('Input.dispatchMouseEvent', wheel_params, session=page)
+    deadline = time.monotonic() + 3
+    scroll, wheel = client.evaluate(page, '[scrollY, inputEvents.slice()]')
+    while (scroll != 120 or not wheel) and time.monotonic() < deadline:
+        time.sleep(0.02)
+        scroll, wheel = client.evaluate(page, '[scrollY, inputEvents.slice()]')
+    if wheel != [['wheel', 120, True]]:
+        raise ValueError(f'Expected a trusted wheel event, got {wheel}')
+    if scroll != 120:
+        raise ValueError(f'Expected the wheel event to scroll 120 pixels, got {scroll}')
+    client.evaluate(page, 'window.cancelWheel = true; inputEvents.length = 0;')
+    client.send('Input.dispatchMouseEvent', wheel_params, session=page)
+    deadline = time.monotonic() + 2
+    canceled_wheel = client.evaluate(page, 'inputEvents.slice()')
+    while not canceled_wheel and time.monotonic() < deadline:
+        time.sleep(0.02)
+        canceled_wheel = client.evaluate(page, 'inputEvents.slice()')
+    time.sleep(0.15)
+    if canceled_wheel != wheel or client.evaluate(page, 'scrollY') != scroll:
+        raise ValueError('Canceling a trusted wheel event did not suppress default scrolling')
+    return dict(activation=initial_activation, synthetic_click=synthetic_click, click=click, keys=keys,
+                text=text, wheel=wheel, scroll=scroll, canceled_wheel=canceled_wheel)
+
+
+def emulation_samples(client: Cdp, origin: str) -> dict:
+    page = client.page()
+    client.send('Page.enable', session=page)
+    client.send('Inspector.enable', session=page)
+    agent = 'Manganese-CDP-witness/1'
+    client.send('Network.setUserAgentOverride', {'userAgent': agent}, session=page)
+    client.send('Emulation.setDeviceMetricsOverride', dict(width=360, height=240, deviceScaleFactor=1.5, mobile=False),
+                session=page)
+    client.send('Page.navigate', {'url': origin + '/emulation'}, session=page)
+    client.wait_event('Page.loadEventFired', page, timeout=10)
+    client.send('Emulation.setDeviceMetricsOverride', dict(width=400, height=300, deviceScaleFactor=2, mobile=False),
+                session=page)
+    client.send('Emulation.setEmulatedMedia', dict(media='print',
+                features=[dict(name='prefers-color-scheme', value='dark')]), session=page)
+    client.send('Emulation.setLocaleOverride', {'locale': 'fr-FR'}, session=page)
+    client.send('Emulation.setTimezoneOverride', {'timezoneId': 'Asia/Kathmandu'}, session=page)
+    client.send('Emulation.setFocusEmulationEnabled', {'enabled': True}, session=page)
+    client.send('Page.setFontFamilies', {'fontFamilies': {'standard': 'Arimo'}}, session=page)
+    client.send('Log.enable', session=page)
+    counters = client.send('Memory.getDOMCounters', session=page)
+    if counters['documents'] <= 0 or counters['nodes'] <= 0:
+        raise ValueError(f'Missing the live document or its nodes in DOM counters: {counters}')
+    try:
+        client.send('SystemInfo.getProcessInfo', session=page)
+    except CdpError as error:
+        if error.error != dict(code=-32000, message='SystemInfo.getProcessInfo is only supported on the browser target'):
+            raise
+    else:
+        raise ValueError('SystemInfo.getProcessInfo accepted a page session')
+    processes = client.send('SystemInfo.getProcessInfo')['processInfo']
+    for entry in processes:
+        if entry['id'] <= 0 or entry['cpuTime'] < 0:
+            raise ValueError(f'Invalid process ID or CPU time: {entry}')
+    process_types = {entry['type'] for entry in processes}
+    required_process_types = {'browser', 'renderer', 'network.mojom.NetworkService'}
+    if not required_process_types <= process_types:
+        raise ValueError(f'Missing browser, renderer or network process: {process_types}')
+    observations = {
+        'document metrics': client.evaluate(page, 'window.documentMetrics'),
+        'viewport': client.evaluate(page, '[innerWidth, innerHeight, devicePixelRatio]'),
+        'media': client.evaluate(page, """[matchMedia('print').matches,
+            matchMedia('(prefers-color-scheme: dark)').matches, matchMedia('(resolution: 2dppx)').matches]"""),
+        'locale': client.evaluate(page, 'new Intl.NumberFormat().resolvedOptions().locale'),
+        'timezone': client.evaluate(page, 'new Intl.DateTimeFormat().resolvedOptions().timeZone'),
+        'offset': client.evaluate(page, "new Date('2026-01-01T00:00:00Z').getTimezoneOffset()"),
+        'focus': client.evaluate(page, 'document.hasFocus()'),
+        'agent': client.evaluate(page, '[navigator.userAgent, window.documentAgent, window.requestAgent]'),
+        'counters': sorted(key for key, value in counters.items() if isinstance(value, int) and value >= 0),
+    }
+    expected = dict(viewport=[400, 300, 2], media=[True, True, False], locale='fr-FR', timezone='Asia/Katmandu',
+                    offset=-345, focus=True, agent=[agent, agent, agent],
+                    counters=['documents', 'jsEventListeners', 'nodes'])
+    expected['document metrics'] = [360, 240, 1.5]
+    if observations != expected:
+        raise ValueError(f'Emulation effects differ from the fixture contract: {observations}')
+    return observations
+
+
 def compare_samples(expected, actual) -> None:
     if expected.keys() != actual.keys():
         raise ValueError(f'Observation keys differ: Hydrogen {list(expected)}, Manganese {list(actual)}')
@@ -374,6 +512,10 @@ def compare(hydrogen: Path, launcher: Path, scratch: Path, relay: int, probe: st
                         compare_samples(expected, actual)
                     if probe in ('all', 'scripts'):
                         compare_samples(script_samples(reference, origin), script_samples(candidate, origin))
+                    if probe in ('all', 'input'):
+                        compare_samples(input_samples(reference, origin), input_samples(candidate, origin))
+                    if probe in ('all', 'emulation'):
+                        compare_samples(emulation_samples(reference, origin), emulation_samples(candidate, origin))
                 finally:
                     candidate.close()
             finally:
@@ -390,7 +532,7 @@ def main() -> None:
     parser.add_argument('--hydrogen', type=Path, required=True, help='pinned Hydrogen executable')
     parser.add_argument('--launcher', type=Path, required=True, help='Cargo document_service with blink-renderer')
     parser.add_argument('--scratch', type=Path, required=True, help='short writable profile parent directory')
-    parser.add_argument('--probe', choices=('all', 'errors', 'inspector', 'dom', 'history', 'scripts'), default='all',
+    parser.add_argument('--probe', choices=('all', 'errors', 'inspector', 'dom', 'history', 'scripts', 'input', 'emulation'), default='all',
                         help='comparison to run (default: all)')
     if len(sys.argv) == 1:
         parser.print_help()

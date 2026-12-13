@@ -1098,8 +1098,15 @@ impl PageNetwork {
         let destination = url::Url::parse(&url).ok()?;
         if destination.origin() != url::Url::parse(document.url()).ok()?.origin()
             || !destination.username().is_empty() || destination.password().is_some() { return None; }
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in self.publisher.renderer_resource_headers(frame) {
+            let name = http::HeaderName::from_bytes(&name).ok()?;
+            if matches!(name, http::header::USER_AGENT | http::header::ACCEPT_LANGUAGE) {
+                headers.insert(name, http::HeaderValue::from_bytes(&value).ok()?);
+            }
+        }
         let request = ResourceRequest {
-            url, method: http::Method::GET, headers: http::HeaderMap::new(), body: Vec::new(), upload: None,
+            url, method: http::Method::GET, headers, body: Vec::new(), upload: None,
             credentials: net_policy::cors::CredentialsMode::SameOrigin, mode: ResourceMode::SameOrigin,
             redirect: ResourceRedirectMode::Error,
         };

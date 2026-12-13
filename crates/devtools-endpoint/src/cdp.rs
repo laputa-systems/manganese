@@ -131,6 +131,103 @@ pub(crate) enum SessionControl {
     LifecycleEnabled(bool),
 }
 
+#[derive(Clone)]
+pub(crate) struct UserAgentOverride {
+    pub(crate) agent: String,
+    pub(crate) language: Option<String>,
+    pub(crate) message: Vec<u8>,
+}
+
+pub(crate) const USER_AGENT_METHOD: &str = "Network.setUserAgentOverride";
+pub(crate) const DEVICE_METRICS_METHOD: &str = "Emulation.setDeviceMetricsOverride";
+
+pub(crate) fn device_metrics_command(message: &[u8], attached: bool) -> Option<Result<i32, Vec<u8>>> {
+    use FieldKind::{Bool, Double, Int, Object, String as Text};
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != DEVICE_METRICS_METHOD.as_bytes() || (!attached && !command.session_id().is_empty()) { return None; }
+    let id = command.call_id()?;
+    let fields = [
+        Field { name: "width", kind: Int, optional: false },
+        Field { name: "height", kind: Int, optional: false },
+        Field { name: "deviceScaleFactor", kind: Double, optional: false },
+        Field { name: "mobile", kind: Bool, optional: false },
+        Field { name: "scale", kind: Double, optional: true },
+        Field { name: "screenWidth", kind: Int, optional: true },
+        Field { name: "screenHeight", kind: Int, optional: true },
+        Field { name: "positionX", kind: Int, optional: true },
+        Field { name: "positionY", kind: Int, optional: true },
+        Field { name: "dontSetVisibleSize", kind: Bool, optional: true },
+        Field { name: "screenOrientation", kind: Object, optional: true },
+        Field { name: "viewport", kind: Object, optional: true },
+        Field { name: "displayFeature", kind: Object, optional: true },
+        Field { name: "devicePosture", kind: Object, optional: true },
+        Field { name: "scrollbarType", kind: Text, optional: true },
+        Field { name: "screenOrientationLockEmulation", kind: Bool, optional: true },
+        Field { name: "viewportMeta", kind: Text, optional: true },
+        Field { name: "textLayoutMode", kind: Text, optional: true },
+    ];
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    let int = |index: usize| match values[index] { Some(FieldValue::Int(n)) => n, _ => 0 };
+    let double = |index: usize, default| match values[index] { Some(FieldValue::Double(n)) => n, _ => default };
+    let (width, height, screen_width, screen_height) = (int(0), int(1), int(5), int(6));
+    let (x, y, scale, ratio) = (int(7), int(8), double(4, 1.0), double(2, 0.0));
+    let supported = |value: i32| (0..=10_000_000).contains(&value);
+    let error = if !supported(screen_width) || !supported(screen_height) {
+        "Screen width and height values must be positive, not greater than 10000000"
+    } else if !(0..=screen_width).contains(&x) || !(0..=screen_height).contains(&y) {
+        "View position should be on the screen"
+    } else if !supported(width) || !supported(height) {
+        "Width and height values must be positive, not greater than 10000000"
+    } else if ratio < 0.0 || !(ratio as f32).is_finite() {
+        "deviceScaleFactor must be non-negative"
+    } else if scale <= 0.0 || scale > 10.0 {
+        "scale must be positive, not greater than 10"
+    } else if message.len() > 32 << 10 {
+        "Device metrics override is too large"
+    } else if screen_width != 0 || screen_height != 0 || x != 0 || y != 0
+        || matches!(values[9], Some(FieldValue::Bool(true))) || values[10..].iter().any(Option::is_some) {
+        "Unsupported device metrics option"
+    } else {
+        return Some(Ok(id));
+    };
+    Some(Err(Reply::error(Some(id), INVALID_PARAMS, error).serialize()))
+}
+
+pub(crate) fn user_agent_command(message: &[u8], attached: bool) -> Option<Result<(i32, UserAgentOverride), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != USER_AGENT_METHOD.as_bytes() || (!attached && !command.session_id().is_empty()) { return None; }
+    let id = command.call_id()?;
+    let fields = [
+        Field { name: "userAgent", kind: FieldKind::String, optional: false },
+        Field { name: "acceptLanguage", kind: FieldKind::String, optional: true },
+        Field { name: "platform", kind: FieldKind::String, optional: true },
+        Field { name: "userAgentMetadata", kind: FieldKind::Object, optional: true },
+    ];
+    let values = match deserialize_params(command.params(), &fields) {
+        Ok(values) => values,
+        Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
+    };
+    let agent = string_field(&values, 0).expect("userAgent is required");
+    let language = string_field(&values, 1);
+    for (value, name) in [(Some(agent), "userAgent"), (language, "acceptLanguage")] {
+        if value.is_some_and(|value| value.bytes().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))) {
+            return Some(Err(Reply::error(Some(id), INVALID_PARAMS, format!("Invalid characters found in {name}")).serialize()));
+        }
+    }
+    if agent.is_empty() && values[3].is_some() {
+        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "Empty userAgent invalid with userAgentMetadata provided").serialize()));
+    }
+    if message.len() > 32 << 10 {
+        return Some(Err(Reply::error(Some(id), INVALID_PARAMS, "User-agent override is too large").serialize()));
+    }
+    Some(Ok((id, UserAgentOverride { agent: agent.to_owned(), language: language.map(str::to_owned), message: message.to_vec() })))
+}
+
 pub(crate) fn extra_headers_command(message: &[u8], attached: bool) -> Option<Result<(i32, Vec<(Vec<u8>, Vec<u8>)>), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
@@ -520,6 +617,19 @@ fn method_not_found(call_id: i32, method: &str) -> Reply {
 
 fn run_command(call_id: i32, method: &str, params: Option<&[u8]>, registry: &mut Registry, identity: &Identity, current_target: Option<&str>) -> (Reply, bool) {
     let reply = match method {
+        "Page.bringToFront" if current_target.is_some() => with_params(call_id, params, &[], |_| {
+            registry.activate(current_target.expect("page target"));
+            Ok("{}".to_owned())
+        }),
+        "Inspector.enable" if current_target.is_some() => with_params(call_id, params, &[], |_| Ok("{}".to_owned())),
+        "SystemInfo.getProcessInfo" => with_params(call_id, params, &[], |_| {
+            if current_target.is_some() {
+                return Err((-32000, "SystemInfo.getProcessInfo is only supported on the browser target".to_owned()));
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(result) = crate::process_info::snapshot() { return Ok(result); }
+            Err((-32000, "Process information unavailable".to_owned()))
+        }),
         "Network.getCertificate" if current_target.is_some() => with_params(call_id, params, &[Field { name: "origin", kind: FieldKind::String, optional: false }], |values| {
             let requested = string_field(values, 0).and_then(|value| Url::parse(value).ok());
             let target = current_target.and_then(|id| registry.get(id));

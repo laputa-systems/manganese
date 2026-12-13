@@ -26,11 +26,11 @@ DOMStorage.enable	native	harness:dom-storage/witness.py
 DOMStorage.getDOMStorageItems	native	harness:dom-storage/witness.py
 DOMStorage.removeDOMStorageItem	native	harness:dom-storage/witness.py
 DOMStorage.setDOMStorageItem	native	harness:dom-storage/witness.py
-Emulation.setDeviceMetricsOverride	pending	trace	Device metrics overrides have no handler
-Emulation.setEmulatedMedia	pending	trace	Media emulation has no handler
-Emulation.setFocusEmulationEnabled	pending	trace	Focus emulation has no handler
-Emulation.setLocaleOverride	pending	trace	Locale emulation has no handler
-Emulation.setTimezoneOverride	pending	trace	Timezone emulation has no handler
+Emulation.setDeviceMetricsOverride	renderer	trace
+Emulation.setEmulatedMedia	renderer	trace
+Emulation.setFocusEmulationEnabled	renderer	trace
+Emulation.setLocaleOverride	renderer	trace
+Emulation.setTimezoneOverride	renderer	trace
 Extensions.getExtensions	pending	trace	Extension enumeration has no handler
 Extensions.loadUnpacked	pending	trace	Unpacked extension loading has no handler
 Extensions.triggerAction	pending	trace	Extension action dispatch has no handler
@@ -39,12 +39,12 @@ Fetch.continueWithAuth	native	harness:http-auth/witness.py
 Fetch.disable	native	trace
 Fetch.enable	native	trace
 Fetch.fulfillRequest	pending	trace	Synthetic intercepted responses have no handler
-Input.dispatchKeyEvent	pending	trace	Key event dispatch has no handler
-Input.dispatchMouseEvent	pending	trace	Mouse event dispatch has no handler
-Input.insertText	pending	trace	Text input has no handler
-Inspector.enable	pending	trace	Inspector lifecycle events have no handler
-Log.enable	pending	trace	Log subscriptions have no handler
-Memory.getDOMCounters	pending	trace	DOM counters have no handler
+Input.dispatchKeyEvent	renderer	trace
+Input.dispatchMouseEvent	renderer	trace
+Input.insertText	renderer	trace
+Inspector.enable	native	trace
+Log.enable	renderer	trace
+Memory.getDOMCounters	renderer	trace
 Network.clearBrowserCache	native	harness:devtools-endpoint/document_cache.py
 Network.clearBrowserCookies	native	harness:https/cookie_management.py
 Network.deleteCookies	native	harness:https/cookie_management.py
@@ -58,22 +58,22 @@ Network.setCacheDisabled	native	trace
 Network.setCookie	native	trace
 Network.setCookies	native	harness:https/cookie_management.py
 Network.setExtraHTTPHeaders	native	harness:http-cache-range/witness.py
-Network.setUserAgentOverride	pending	trace	User-agent overrides have no handler
+Network.setUserAgentOverride	native	trace
 Network.streamResourceContent	native	harness:network-stream-content/witness.py
 Page.addScriptToEvaluateOnNewDocument	native	trace
-Page.bringToFront	pending	trace	Page foregrounding has no handler
+Page.bringToFront	native	trace
 Page.captureScreenshot	renderer	trace
 Page.createIsolatedWorld	renderer	trace
 Page.disable	native	test:asm-headless-fetch/tests/cdp_delivery.rs
 Page.enable	native	trace
 Page.getFrameTree	renderer	trace
 Page.getNavigationHistory	native	S03; harness:session-storage/history.py
-Page.handleJavaScriptDialog	pending	trace	JavaScript dialog control has no handler
+Page.handleJavaScriptDialog	pending	trace	The renderer does not report pending JavaScript dialogs
 Page.navigate	native	trace
 Page.navigateToHistoryEntry	native	S03; harness:session-storage/history.py
 Page.printToPDF	pending	S08	Printing and PDF are excluded
 Page.reload	native	S03
-Page.setFontFamilies	pending	trace	Font overrides have no handler
+Page.setFontFamilies	renderer	trace
 Page.setLifecycleEventsEnabled	native	trace
 Runtime.callFunctionOn	inspector	trace
 Runtime.enable	inspector	trace
@@ -86,7 +86,7 @@ Storage.clearCookies	native	harness:https/cookie_management.py
 Storage.getCookies	native	harness:https/cookie_management.py
 Storage.getStorageKeyForFrame	native	harness:dom-storage/witness.py
 Storage.setCookies	native	harness:https/cookie_management.py
-SystemInfo.getProcessInfo	pending	trace	Process diagnostics have no handler
+SystemInfo.getProcessInfo	native	trace
 Target.activateTarget	native	trace
 Target.attachToTarget	native	trace
 Target.closeTarget	native	trace

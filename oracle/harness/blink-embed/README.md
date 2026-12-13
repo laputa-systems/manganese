@@ -376,7 +376,7 @@ CDP client gets a fully trusted inspector session on its first renderer
 command. The bridge forwards inspector notifications to that session,
 including while waiting for the next command. The bridge implements
 Blink's DevToolsAgent client and registers the main-thread V8 inspector
-and the DOM, Page and Accessibility agents. Blink's
+and the DOM, Page, Accessibility, Emulation, Log and Memory agents. Blink's
 full WebDevToolsAgentImpl also constructs InspectorOverlayAgent, which
 dereferences the layer-tree debug state even though a non-composited
 widget returns null. Detaching the CDP client retires its inspector.
@@ -397,6 +397,8 @@ flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_
 flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe history
 flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe errors
 flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe inspector
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe input
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe emulation
 ```
 
 The DOM probe uses one HTTP origin for both browsers. The candidate reaches
@@ -409,6 +411,14 @@ maps opaque navigation-entry IDs the same way. The script witness checks
 that registration IDs are distinct and that the scripts run in order
 before document load, survive a loader replacement and run immediately
 when requested in a live document.
+
+The input comparison checks activation from a widget click, trusted keyboard
+and wheel events, wheel scrolling and cancellation, and IME text insertion. The emulation comparison checks
+the viewport at document start and after a live resize, media queries, focus,
+Intl locale, Date timezone, and the user-agent string in JavaScript and the
+navigation request. The non-composited widget supports the CSS viewport and
+device pixel ratio. Screen geometry and compositor transforms need a
+composited widget.
 
 ## Renderer confinement on Linux x86-64
 

@@ -75,6 +75,8 @@ pub(crate) struct SessionSink {
     download_events: AtomicBool,
     cache_disabled: AtomicBool,
     extra_headers: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    pub(crate) user_agent: Mutex<Option<crate::cdp::UserAgentOverride>>,
+    pub(crate) device_metrics: Mutex<Option<Vec<u8>>>,
     pub(crate) scripts: Mutex<Vec<crate::endpoint::DocumentScript>>,
     active: AtomicBool,
     closed: Sender<()>,
@@ -242,6 +244,8 @@ impl Handler {
             page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false),
             cache_disabled: AtomicBool::new(false),
             extra_headers: Mutex::default(),
+            user_agent: Mutex::default(),
+            device_metrics: Mutex::default(),
             scripts: Mutex::default(),
             active: AtomicBool::new(true),
             closed, closed_receiver,
@@ -275,7 +279,7 @@ impl Handler {
         let info = crate::cdp::target_info(registry.get(target)?, registry.context_id());
         let (closed, closed_receiver) = smol::channel::bounded(1);
         let sink = Arc::new(SessionSink {
-            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), scripts: Mutex::default(), active: AtomicBool::new(true),
+            network: Mutex::new(None), fetch: Mutex::default(), page_enabled: AtomicBool::new(false), local_storage_enabled: AtomicBool::new(false), download_events: AtomicBool::new(false), cache_disabled: AtomicBool::new(false), extra_headers: Mutex::default(), user_agent: Mutex::default(), device_metrics: Mutex::default(), scripts: Mutex::default(), active: AtomicBool::new(true),
             session_id: Some(id.clone()), attachment_count: Some(count),
             closed, closed_receiver,
             attachment_target: Some((target.to_owned(), Arc::downgrade(&self.registry))), queue: Arc::clone(&root.queue),
@@ -669,7 +673,7 @@ impl Handler {
         }
     }
 
-    fn extra_headers(&self, target: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    pub(crate) fn extra_headers(&self, target: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut sessions = self.sessions.lock().expect("no code panics while holding the session registry");
         sessions.retain(|(_, sink)| sink.strong_count() > 0);
         let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -681,6 +685,19 @@ impl Handler {
                     *entry = (name.clone(), value.clone());
                 } else {
                     headers.push((name.clone(), value.clone()));
+                }
+            }
+        }
+        if let Some(agent) = sessions.iter().rev().find_map(|(session, sink)| {
+            if !matches!(session, Session::Page(id) if id == target) { return None; }
+            let sink = sink.upgrade().filter(|sink| sink.is_active())?;
+            sink.user_agent.lock().expect("user-agent override is not poisoned").clone()
+        }) {
+            for (name, value) in [(b"User-Agent".as_slice(), Some(agent.agent.as_str())),
+                                  (b"Accept-Language".as_slice(), agent.language.as_deref())] {
+                if let Some(value) = value.filter(|value| !value.is_empty()) {
+                    headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
+                    headers.push((name.to_vec(), value.as_bytes().to_vec()));
                 }
             }
         }
@@ -713,6 +730,28 @@ impl Handler {
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
         let renderer = self.registry().get(target)?.lifecycle.renderer().cloned();
+        if let Some(result) = crate::cdp::device_metrics_command(message, sink.session_id.is_some()) {
+            let reply = match result {
+                Ok(id) => {
+                    Self::dispatch_renderer_override(sink, renderer, id, crate::cdp::DEVICE_METRICS_METHOD, message, || {
+                        *sink.device_metrics.lock().expect("device metrics are not poisoned") = Some(message.to_vec());
+                    })
+                }
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
+        if let Some(result) = crate::cdp::user_agent_command(message, sink.session_id.is_some()) {
+            let reply = match result {
+                Ok((id, agent)) => {
+                    Self::dispatch_renderer_override(sink, renderer, id, crate::cdp::USER_AGENT_METHOD, message, || {
+                        *sink.user_agent.lock().expect("user-agent override is not poisoned") = Some(agent);
+                    })
+                }
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         if let Some(result) = crate::cdp::document_script(message, sink.session_id.is_some()) {
             let reply = match result {
                 Ok((id, script, immediate)) => Self::register_document_script(sink, renderer, id, script, immediate),
@@ -883,6 +922,19 @@ impl Handler {
             target_closed, registry: Arc::downgrade(&self.registry), admission: None };
         let _ = sender.try_send(command);
         Some(Vec::new())
+    }
+
+    fn dispatch_renderer_override(sink: &Arc<SessionSink>, renderer: Option<Sender<crate::endpoint::RendererCommand>>,
+        id: i32, method: &str, message: &[u8], remember: impl FnOnce()) -> Vec<u8> {
+        if let Some(sender) = renderer {
+            let request = crate::endpoint::RendererRequest::Protocol { method: method.to_owned(), message: message.to_vec() };
+            let command = crate::endpoint::RendererCommand { id, request, sink: Arc::downgrade(sink) };
+            if sender.try_send(command).is_ok() { remember(); }
+            Vec::new()
+        } else {
+            remember();
+            crate::cdp::discovery_reply(id)
+        }
     }
 
     fn register_document_script(sink: &Arc<SessionSink>, renderer: Option<Sender<crate::endpoint::RendererCommand>>,

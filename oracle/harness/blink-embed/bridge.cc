@@ -51,6 +51,7 @@
 #include "third_party/blink/public/web/web_non_composited_widget_client.h"
 #include "third_party/blink/public/web/web_settings.h"
 #include "third_party/blink/public/web/web_view.h"
+#include "third_party/blink/public/web/web_view_client.h"
 #include "third_party/blink/renderer/platform/wtf/allocator/partitions.h"
 #include "url/gurl.h"
 #include "ui/gfx/geometry/rect.h"
@@ -60,6 +61,7 @@
 #include "base/files/file_descriptor_watcher_posix.h"
 #include "content/renderer/service_worker/service_worker_network_provider_for_frame.h"
 #include "inspector.h"
+#include "input.h"
 #include "third_party/blink/public/common/frame/frame_ad_evidence.h"
 #include "third_party/blink/public/resources/grit/blink_resources.h"
 #include "third_party/blink/public/platform/web_font_render_style.h"
@@ -279,6 +281,21 @@ extern "C" int manganese_blink_dispatch(void* handle, uint32_t client, int id, c
     InspectorNotify notify) {
   auto& live = *static_cast<LiveFrame*>(handle);
   base::AutoReset scoped(&live.inspector_output, InspectorOutput{state, notify});
+  const std::string_view name(method);
+  if (name.starts_with("Input.") || name == "Emulation.setDeviceMetricsOverride")
+    return WidgetCommand(*live.frame, *live.widget, name, id,
+                         {reinterpret_cast<const char*>(data), length}, output, capacity);
+  if (name == "Network.setUserAgentOverride") {
+    auto request = base::JSONReader::ReadDict(
+        {reinterpret_cast<const char*>(data), length}, base::JSON_PARSE_RFC);
+    if (!request) return -1;
+    constexpr char alias[] = "Emulation.setUserAgentOverride";
+    request->Set("method", alias);
+    const auto json = base::WriteJson(*request);
+    if (!json) return -1;
+    return live.InspectorFor(client).Send(id, alias,
+        reinterpret_cast<const uint8_t*>(json->data()), json->size(), output, capacity);
+  }
   return live.InspectorFor(client).Send(id, method, data, length, output, capacity);
 }
 
@@ -441,7 +458,8 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   }
   std::fprintf(stderr, "blink phase: create view\n");
   auto agent = scheduler->CreateWebAgentGroupScheduler();
-  auto* view = blink::WebView::Create(nullptr, false, nullptr, std::nullopt, false, true,
+  blink::WebViewClient view_client;
+  auto* view = blink::WebView::Create(&view_client, false, nullptr, std::nullopt, false, true,
       nullptr, {}, *agent, {}, std::nullopt, base::UnguessableToken::Create(), nullptr, 0, 0);
   view->GetSettings()->SetJavaScriptEnabled(enable_script);
 #ifdef MANGANESE_RENDERER
@@ -460,7 +478,11 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   auto* widget = frame->InitializeFrameWidget({}, {}, {}, {}, viz::FrameSinkId(1, 1));
   widget->InitializeNonCompositing(&widget_client);
   view->DidAttachLocalMainFrame();
+#ifdef MANGANESE_RENDERER
+  widget->Resize(gfx::Size(kViewportWidth, kViewportHeight));
+#else
   widget->Resize(gfx::Size(640, 480));
+#endif
 #ifdef MANGANESE_RENDERER
   view->SetIsActive(true);
   widget->SetFocus(true);
