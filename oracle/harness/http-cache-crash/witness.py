@@ -104,8 +104,8 @@ def main() -> None:
         raise ValueError('profile and disk must not already exist')
     if args.candidate:
         profile.mkdir()
-    candidate_writes = args.candidate is not None and (args.frozen_browser is None or args.candidate_first)
-    candidate_reads = args.candidate is not None and (args.frozen_browser is None or not args.candidate_first)
+    writing_candidate = args.candidate if args.frozen_browser is None or args.candidate_first else None
+    reading_candidate = args.candidate if args.frozen_browser is None or not args.candidate_first else None
     fixture.LOG = root / 'relays.jsonl'
     requests = []
     release = Event()
@@ -152,8 +152,9 @@ def main() -> None:
         cleanup.callback(release.set)
         relay = f'127.0.0.1:{socks.server_address[1]}'
         def open_browser(*, abrupt: bool):
-            if candidate_writes if abrupt else candidate_reads:
-                return candidate_browser(args.candidate.resolve(strict=True), profile, disk, relay,
+            candidate = writing_candidate if abrupt else reading_candidate
+            if candidate is not None:
+                return candidate_browser(candidate.resolve(strict=True), profile, disk, relay,
                                          separate_process=args.separate_process, abrupt=abrupt)
             browser = args.frozen_browser.resolve(strict=True)
             return killable_browser(browser, profile, disk, relay) if abrupt else browser_session(browser, profile, disk, relay)
@@ -195,7 +196,7 @@ def main() -> None:
                               'contains_key': b'http://forms.test/entity' in content,
                               'prefix_offset': content.find(ENTITY[:PREFIX])})
         streams = [path for path in disk.rglob('*_0') if b'http://forms.test/entity' in path.read_bytes()]
-        expected_streams = 0 if candidate_writes and not args.complete else 1
+        expected_streams = 0 if writing_candidate is not None and not args.complete else 1
         if len(streams) != expected_streams:
             raise ValueError(f'expected {expected_streams} cache streams, got {streams}')
         layout = None
