@@ -12,6 +12,8 @@ edition = "2024"
 rustls = { version = "=0.24.0-dev.3", default-features = false, features = ["std"] }
 
 [patch.crates-io]
+tiny-skia = { git = "https://github.com/laputa-systems/tiny-skia", rev = "5d1e693400eac5b0812308a77df12fca915aad54" }
+tiny-skia-path = { git = "https://github.com/laputa-systems/tiny-skia", rev = "5d1e693400eac5b0812308a77df12fca915aad54" }
 rustls = { git = "https://github.com/laputa-systems/rustls", rev = "9ab295979ebb3f653368e8a1d4ae38e54ef161fe" }
 
 [profile.dev.package.asm-headless-fetch]

@@ -720,3 +720,13 @@ compositor-record:
 
 compositor-anchor:
 	python3 -B oracle/harness/compositor/anchor.py
+
+.PHONY: svg-harness svg-record svg-anchor
+svg-harness:
+	sh oracle/harness/svg/build
+
+svg-record:
+	python3 -B oracle/harness/svg/record.py
+
+svg-anchor:
+	python3 -B oracle/harness/svg/anchor.py
