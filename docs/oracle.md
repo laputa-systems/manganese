@@ -283,6 +283,28 @@ flock /tmp/stuff-build-slot-3.lock cargo rustc --locked --offline \
 llvm-readelf -d "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/network-role-witness"
 ```
 
+### Cargo renderer inputs
+
+The locked x86-64 Hydrogen runtime supplies ICU data and the V8 snapshot.
+It lacks the relocatable objects and LLVM bitcode needed to repeat the
+[executable ThinLTO link](../oracle/harness/blink-embed/README.md#experimental-private-allocator-link).
+The local `.work/tmp/exe-lto/engine.a` already incorporates member selection
+and allocator renaming. Using it as a Cargo input would skip both steps.
+
+The proposed release input is a self-contained x86-64 musl bundle from the
+no-GLib oracle build. Include the ordered link response with relative paths,
+all referenced native objects and bitcode (including thin archive members),
+the full allocator shim, static Expat and the renderer bridge compiled from
+the matching sources and headers. Record source, configuration, toolchain
+and member digests. Pin the published bundle in `oracle/release-inputs.lock`
+so `scripts/artifact fetch` can stage it before Cargo runs offline.
+
+Cargo would replay executable selection with the renderer and allocator
+roots, exclude Chromium's unwinder and rewrite the individual native objects
+after ThinLTO. Keep the libc transfer object separate. Check the final
+link with `bindings.py` for private engine allocation, musl allocation from
+Rust and the single GCC unwinder before running the renderer gates.
+
 ### Renderer allocation domains
 
 The x86-64 no-GLib Cargo renderer witness retains Hydrogen's PartitionAlloc
