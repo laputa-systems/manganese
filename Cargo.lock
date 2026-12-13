@@ -19,7 +19,7 @@ dependencies = [
  "percent-encoding",
  "precomputed-hash",
  "regex",
- "rustc-hash",
+ "rustc-hash 2.1.3",
  "seahash",
  "selectors",
  "serde",
@@ -383,7 +383,7 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
 dependencies = [
- "bit-vec",
+ "bit-vec 0.8.0",
 ]
 
 [[package]]
@@ -1072,7 +1072,7 @@ version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "998b056554fbe42e03ae0e152895cd1a7e1002aec800fdc6635d20270260c46f"
 dependencies = [
- "bit-set",
+ "bit-set 0.8.0",
  "regex-automata",
  "regex-syntax",
 ]
@@ -3661,7 +3661,7 @@ dependencies = [
  "phf",
  "phf_codegen",
  "precomputed-hash",
- "rustc-hash",
+ "rustc-hash 2.1.3",
  "servo_arc",
  "smallvec",
 ]
@@ -4490,7 +4490,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "roaring",
- "rustc-hash",
+ "rustc-hash 2.1.3",
  "rustix",
  "ryu",
  "serde_json",
@@ -4914,6 +4914,10 @@ dependencies = [
  "sha1",
  "zeroize",
 ]
+
+[[package]]
+name = "webgl"
+version = "0.1.0"
 
 [[package]]
 name = "webp"

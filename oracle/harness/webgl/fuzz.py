@@ -1,0 +1,26 @@
+#!/usr/bin/env -S python3 -B
+import random
+import sys
+from pathlib import Path
+
+import corpus
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import fuzzdriver
+
+
+def main() -> None:
+    seed, cases = fuzzdriver.budget()
+    rng = random.Random(seed)
+
+    def generate(_oracle: fuzzdriver.Peer) -> bytes:
+        data = corpus.generate(rng)
+        if rng.randrange(32) == 0:
+            return data[:rng.randrange(len(data))]
+        return data
+
+    fuzzdriver.run('webgl', seed, cases, generate)
+
+
+if __name__ == '__main__':
+    main()

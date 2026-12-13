@@ -1,0 +1,18 @@
+version 2
+box webgl
+revision 81c3205b5e63f70b49469a62fbf2f1b852c9c9a1
+arch x86_64
+target x86_64-unknown-linux-musl
+spec sha256:cfbbca7d47178cdeb909fc2fa231b67143c2ffd51bddda07aa93b033a4455759
+corpus sha256:29ab415e0a480e1b9c7c313b84fa0b250fc34dda2e5d7d999322091cf1a3cdc4 seen 71 holdout 71
+oracle .work/tmp/webgl/oracle sha256:814c1acf90554ae8266b7adf0aa29cc16410e39dd35921f397385185089b483f
+oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/webgl sha256:ce44fb980193d972e227f1ecb924258df1150c44d72b66623b6ec914d82aa6d8
+dependencies cargo-lock sha256:04f264a7ce8dbbe38bb23a0a18a18c8f457ed805a4122147d654c96b461e853c tree sha256:5f65c263b4b6fbe75fb366efd90e78ade76d9e77ed7bbfa616b9c67758155853
+run seen exit 0 items 71 71
+run holdout exit 0 items 71 71
+run fuzz exit 0 seed 1797148753396644211 requested 20000 completed 20000
+run anchor make webgl-anchor exit 0
+level source-harness met
+level frozen-browser met: make webgl-anchor
+level integration pending: make closure has not run
