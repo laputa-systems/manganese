@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ impl TransportSecurity {
         let result = (|| -> io::Result<_> {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             let directory_fd = File::from(fs::openat(fs::CWD, directory, flags, Mode::empty())?);
-            let state = read_state(&directory_fd)?;
+            let state = read_state(directory, &directory_fd)?;
             let (changes, pending) = smol::channel::bounded(1);
             Ok((Self { state: RefCell::new(state), preloads, changes: Some(changes) },
                 Writer { directory: Arc::new(directory_fd), path: directory.join(NAME), pending }))
@@ -80,9 +81,9 @@ fn unix_seconds() -> io::Result<f64> {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs_f64()).map_err(io::Error::other)
 }
 
-fn read_state(directory: &File) -> io::Result<HstsState> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut file = match fs::openat(directory, NAME, flags, Mode::empty()) {
+fn read_state(path: &Path, directory: &File) -> io::Result<HstsState> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut file = match services::file_task::Parent::new(path, directory.as_fd())?.open(c"TransportSecurity", flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) => return Ok(HstsState::default()),
         Err(error) => return Err(error.into()),

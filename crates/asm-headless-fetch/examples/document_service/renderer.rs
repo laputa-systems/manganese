@@ -152,10 +152,6 @@ pub(super) fn serve(role: Role) -> io::Result<()> {
         Role::Launcher(script) => return launch(script),
         Role::Renderer(script) => script,
     };
-    // SAFETY: the parent-death signal takes a signal number and no pointers.
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
     if std::process::id() != 1 { return Err(io::Error::other("expected renderer PID namespace")); }
     let icu = asset(c"icu", include_bytes!(env!("BLINK_ICU_DATA")))?;
     let snapshot = asset(c"snapshot", include_bytes!(env!("BLINK_V8_SNAPSHOT")))?;

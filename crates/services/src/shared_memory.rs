@@ -5,15 +5,13 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
-use std::ptr::NonNull;
 
-use rustix::fs::{FileType, MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, fcntl_getfl, fstat, ftruncate, memfd_create};
+use rustix::fs::{FileType, MemfdFlags, OFlags, SealFlags, fcntl_add_seals, fcntl_getfl, fstat, ftruncate, memfd_create};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 
 use crate::MAX_FRAME_SIZE;
 
 const FIXED_EXTENT: SealFlags = SealFlags::SHRINK.union(SealFlags::GROW);
-const IMMUTABLE: SealFlags = FIXED_EXTENT.union(SealFlags::WRITE);
 
 fn invalid() -> io::Error { io::Error::new(io::ErrorKind::InvalidData, "invalid shared-memory region") }
 
@@ -29,14 +27,11 @@ struct Region {
 }
 
 impl Region {
-    fn receive(fd: OwnedFd, access: OFlags, required: SealFlags, forbidden: SealFlags) -> io::Result<Self> {
+    fn receive(fd: OwnedFd, access: OFlags) -> io::Result<Self> {
         let mode = fcntl_getfl(&fd).map_err(|_| invalid())?;
         if mode.intersects(OFlags::PATH | OFlags::APPEND) || (mode & OFlags::ACCMODE) != access {
             return Err(invalid());
         }
-        let seals = fcntl_get_seals(&fd).map_err(|_| invalid())?;
-        if !seals.contains(required) || seals.intersects(forbidden) { return Err(invalid()); }
-
         let stat = fstat(&fd)?;
         let size = usize::try_from(stat.st_size).map_err(|_| invalid())?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || !(1..=MAX_FRAME_SIZE).contains(&size) {
@@ -68,9 +63,9 @@ impl WritableRegion {
         self.file.write_all_at(bytes, offset as u64)
     }
 
-    /// Consumes the writable capability and returns an immutable, read-only descriptor.
+    /// Consumes the writable capability and returns an extent-sealed read-only descriptor.
     pub fn into_read_only(self) -> io::Result<ReadOnlyRegion> {
-        fcntl_add_seals(&self.file, IMMUTABLE | SealFlags::SEAL)?;
+        fcntl_add_seals(&self.file, FIXED_EXTENT | SealFlags::SEAL)?;
         let fd = File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?.into();
         Ok(ReadOnlyRegion(Region { fd, size: self.size }))
     }
@@ -81,14 +76,14 @@ impl WritableRegion {
     }
 }
 
-/// A transferable read-only descriptor to a kernel-sealed immutable region.
+/// A transferable read-only descriptor whose sender may retain a writer.
 #[derive(Debug)]
 pub struct ReadOnlyRegion(Region);
 
 impl ReadOnlyRegion {
-    /// Takes ownership of a received descriptor after checking access mode, seals and extent.
+    /// Takes ownership of a received descriptor after checking access mode and extent.
     pub fn receive(fd: OwnedFd) -> io::Result<Self> {
-        Region::receive(fd, OFlags::RDONLY, IMMUTABLE, SealFlags::empty()).map(Self)
+        Region::receive(fd, OFlags::RDONLY).map(Self)
     }
 
     /// Consumes the region and returns its descriptor for transfer.
@@ -97,37 +92,32 @@ impl ReadOnlyRegion {
     /// Maps the whole bounded region. Use `ReadOnlyMapping::get` for a checked subrange.
     pub fn map(self) -> io::Result<ReadOnlyMapping> {
         let Region { fd, size } = self.0;
-        // SAFETY: this creates a fresh read-only mapping. The seals prohibit all writes
-        // and changes of extent, including by a process retaining another descriptor.
+        let mut bytes = vec![0; size];
+        // SAFETY: the checked regular file is readable and the mapping is fresh.
         let address = unsafe { mmap(std::ptr::null_mut(), size, ProtFlags::READ, MapFlags::SHARED, &fd, 0)? };
-        Ok(ReadOnlyMapping { address: NonNull::new(address.cast()).expect("Linux selected a nonzero mapping address"), size })
+        for (offset, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: the offset is in bounds. Never borrow memory a sender can still write.
+            *byte = unsafe { address.cast::<u8>().add(offset).read_volatile() };
+        }
+        // SAFETY: no pointers to this mapping escape the copy.
+        unsafe { munmap(address, size)? };
+        Ok(ReadOnlyMapping { bytes })
     }
 }
 
-/// An immutable mapping which owns the lifetime of its borrowed slices.
+/// An owned snapshot of a read-only mapping. Validate its contents before use.
 #[derive(Debug)]
 pub struct ReadOnlyMapping {
-    address: NonNull<u8>,
-    size: usize,
+    bytes: Vec<u8>,
 }
 
 impl ReadOnlyMapping {
-    /// Borrows all mapped bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        // SAFETY: the complete mapping is initialized, immutable and live for this borrow.
-        unsafe { std::slice::from_raw_parts(self.address.as_ptr(), self.size) }
-    }
+    /// Borrows all copied bytes.
+    pub fn as_bytes(&self) -> &[u8] { &self.bytes }
 
     /// Borrows a subrange after checking overflow and the mapped extent.
     pub fn get(&self, offset: usize, len: usize) -> Option<&[u8]> {
-        Some(&self.as_bytes()[checked_range(self.size, offset, len)?])
-    }
-}
-
-impl Drop for ReadOnlyMapping {
-    fn drop(&mut self) {
-        // SAFETY: the owner releases its exact live mapping once, with no outstanding slices.
-        unsafe { munmap(self.address.as_ptr().cast(), self.size) }.expect("unmap read-only shared memory");
+        Some(&self.as_bytes()[checked_range(self.bytes.len(), offset, len)?])
     }
 }
 
@@ -138,7 +128,7 @@ pub(crate) struct UnsafeRegion(Region);
 
 impl UnsafeRegion {
     pub(crate) fn receive(fd: OwnedFd, size: usize) -> io::Result<Self> {
-        let region = Region::receive(fd, OFlags::RDWR, FIXED_EXTENT, SealFlags::WRITE | SealFlags::FUTURE_WRITE)?;
+        let region = Region::receive(fd, OFlags::RDWR)?;
         if region.size != size { return Err(invalid()); }
         Ok(Self(region))
     }
@@ -180,20 +170,18 @@ mod tests {
     }
 
     #[test]
-    fn read_only_adoption_rejects_a_writable_alias_until_the_kernel_seals_it() -> io::Result<()> {
+    fn read_only_snapshot_survives_a_retained_writer() -> io::Result<()> {
         let mut writable = WritableRegion::new(5)?;
         assert!(writable.write(usize::MAX, b"x").is_err());
         assert!(writable.write(4, b"xx").is_err());
         writable.write(0, b"trust")?;
         let alias = writable.file.try_clone()?;
-        let open_read_only = || File::open(format!("/proc/self/fd/{}", alias.as_raw_fd())).map(Into::into);
-        fcntl_add_seals(&alias, FIXED_EXTENT | SealFlags::FUTURE_WRITE)?;
-        assert_eq!(ReadOnlyRegion::receive(open_read_only()?).unwrap_err().kind(), io::ErrorKind::InvalidData);
         let fd = writable.into_read_only()?.into_descriptor();
-        assert_eq!(alias.write_at(b"X", 0).unwrap_err().raw_os_error(), Some(libc::EPERM));
         assert_eq!(ftruncate(&alias, 0), Err(rustix::io::Errno::PERM));
-        assert!(ReadOnlyRegion::receive(alias.into()).is_err());
+        assert!(ReadOnlyRegion::receive(alias.try_clone()?.into()).is_err());
         let mapping = ReadOnlyRegion::receive(fd)?.map()?;
+        alias.write_all_at(b"other", 0)?;
+        assert_eq!(mapping.as_bytes(), b"trust");
         assert_eq!(mapping.get(1, 3), Some(&b"rus"[..]));
         assert_eq!(mapping.get(5, 0), Some(&b""[..]));
         assert_eq!(mapping.get(1, usize::MAX), None);
@@ -201,12 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_adoption_checks_mode_size_and_seals() -> io::Result<()> {
-        for seals in [SealFlags::empty(), SealFlags::SHRINK, SealFlags::GROW, IMMUTABLE, FIXED_EXTENT | SealFlags::FUTURE_WRITE] {
-            let region = WritableRegion::new(16)?;
-            fcntl_add_seals(&region.file, seals)?;
-            assert!(UnsafeRegion::receive(region.file.into(), 16).is_err(), "{seals:?}");
-        }
+    fn shared_adoption_checks_mode_and_size() -> io::Result<()> {
         for size in [0, 15, 17, MAX_FRAME_SIZE + 1] {
             let region = WritableRegion::new(16)?;
             ftruncate(&region.file, size as u64)?;

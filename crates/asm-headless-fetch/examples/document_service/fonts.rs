@@ -19,12 +19,18 @@ pub(super) fn prepare() -> io::Result<()> {
         };
         if target != Path::new("/memfd:manganese-font (deleted)") { continue; }
         let file = File::open(&path)?;
-        let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
-        // SAFETY: F_GET_SEALS reads flags from the borrowed descriptor without a third argument.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-        if flags < 0 { return Err(io::Error::last_os_error()); }
-        if flags & seals != seals {
-            return Err(io::Error::other("unsealed renderer font"));
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(io::Error::other("invalid renderer font"));
+        }
+        let original = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        // SAFETY: the bridge retains its font descriptors until Blink exits. Replace
+        // each writer with a read-only description before enabling renderer IPC.
+        if unsafe { libc::dup2(file.as_raw_fd(), original) } < 0 { return Err(io::Error::last_os_error()); }
+        // SAFETY: original still belongs to the bridge and F_SETFD takes an integer.
+        if unsafe { libc::fcntl(original, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
         }
         fonts.push((path, file));
     }

@@ -5,6 +5,7 @@ from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,10 +43,21 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
     if not witness['ok'] or not isinstance(renderer, int):
         raise RuntimeError(f'4.2 failed: {witness}')
     print(f'4.2 renderer {witness}')
-    members = [(pid, argv) for item in probe.processes()
-               if isinstance(pid := item['pid'], int) and os.getpgid(pid) == group
-               and isinstance(argv := item['argv'], list) and argv]
-    browser, = [pid for pid, argv in members if argv[0] == str(binary)]
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            members = [(pid, argv) for item in probe.processes()
+                       if isinstance(pid := item['pid'], int) and os.getpgid(pid) == group
+                       and isinstance(argv := item['argv'], list) and argv]
+        except ProcessLookupError:
+            if time.monotonic() >= deadline:
+                raise
+            continue
+        browsers = [pid for pid, argv in members if argv[0] == str(binary)]
+        if len(browsers) == 1 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    browser, = browsers
     network, = [pid for pid, argv in members if argv[1:2] == ['--network-role']]
     for pid in (browser, network, renderer):
         if os.getpgid(pid) != group or not binary.samefile(f'/proc/{pid}/exe'):
@@ -55,10 +67,14 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
         status = dict(line.split(':', 1) for line in (thread / 'status').read_text().splitlines())
         if int(status['Seccomp']) != 2 or int(status['NoNewPrivs']) != 1:
             raise RuntimeError(f'unconfined network thread {thread.name}')
-    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+    seals = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
     fonts = 0
     for fd in Path(f'/proc/{renderer}/fd').iterdir():
         if str(fd.readlink()) == '/memfd:manganese-font (deleted)':
+            info = Path(f'/proc/{renderer}/fdinfo/{fd.name}').read_text()
+            flags = next(line.split()[1] for line in info.splitlines() if line.startswith('flags:'))
+            if int(flags, 8) & os.O_ACCMODE != os.O_RDONLY:
+                raise RuntimeError('writable renderer font')
             with fd.open('rb') as font:
                 if fcntl.fcntl(font, fcntl.F_GET_SEALS) & seals != seals:
                     raise RuntimeError('unsealed font')
@@ -143,6 +159,25 @@ def compare(root: Path, binary: Path) -> None:
         raise SystemExit(1)
 
 
+def renderer_hangup(binary: Path) -> None:
+    browser, renderer = socket.socketpair()
+    with browser, renderer:
+        process = subprocess.Popen([binary, '--renderer-role'], stdin=renderer, start_new_session=True)
+        try:
+            renderer.close()
+            browser.settimeout(5)
+            if browser.recv(1) != b'\x01':
+                raise RuntimeError('missing confined renderer greeting')
+            browser.close()
+            if process.wait(timeout=5):
+                raise RuntimeError('renderer failed after IPC hangup')
+            print('renderer exited on IPC hangup with launcher alive')
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
 def main() -> None:
     mode, launcher = sys.argv[1:]
     binary = Path(launcher)
@@ -154,6 +189,8 @@ def main() -> None:
         if mode == 'abi-check':
             trace = root / 'abi/page'
             trace.mkdir(parents=True)
+        else:
+            renderer_hangup(binary)
         with ThreadingHTTPServer(('127.0.0.1', 0), RelayPage) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()

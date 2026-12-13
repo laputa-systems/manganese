@@ -14,12 +14,11 @@ static ROLE_EXECUTABLE: OnceLock<File> = OnceLock::new();
 ///
 /// Returns an error if the executable cannot be opened, or initialization has
 /// already completed.
-pub fn initialize_role_executable() -> io::Result<()> {
+pub fn initialize_role_executable(argv0: &std::ffi::OsStr) -> io::Result<()> {
     let image = File::open("/proc/self/exe")?;
     let image = if is_musl_loader(&image)? {
         // Under `ld-musl-x86_64.so.1 <product>`, /proc/self/exe names the loader and argv[0] names the product.
-        let path = std::env::args_os().next().ok_or_else(|| io::Error::other("missing product executable argument"))?;
-        File::open(path)?
+        File::open(argv0)?
     } else { image };
     ROLE_EXECUTABLE.set(image).map_err(|_| io::Error::other("product executable is already initialized"))
 }

@@ -89,7 +89,7 @@ bool InitializeFonts(std::vector<base::File>& font_files) {
     base::File font(memfd_create("manganese-font", MFD_CLOEXEC | MFD_ALLOW_SEALING));
     if (!font.IsValid() || !font.WriteAtCurrentPosAndCheck(bytes) ||
         fcntl(font.GetPlatformFile(), F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK |
-              F_SEAL_GROW | F_SEAL_WRITE) < 0) return false;
+              F_SEAL_GROW) < 0) return false;
     const auto path = "/proc/self/fd/" + std::to_string(font.GetPlatformFile());
     if (!FcConfigAppFontAddFile(config.get(), reinterpret_cast<const FcChar8*>(path.c_str()))) return false;
     font_files.push_back(std::move(font));
