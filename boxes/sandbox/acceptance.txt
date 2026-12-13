@@ -1,17 +1,17 @@
 version 2
 box sandbox
-revision 9a41452244042d5838f05d431f58c05a45ba9047
+revision 29d32a2cceb00cff17672ee51eac0a430f74706f
 arch x86_64
 target x86_64-unknown-linux-musl
 spec sha256:845d4619cfd0712ca4780719f098c0566dfa5041bfedad418d4712dd7904f2c4
 corpus sha256:364e32ddb6ebd1916f7cc0c4a9aa21cbea08442b1481e124a3538c58131f6773 seen 203 holdout 134
 oracle .work/tmp/sandbox/oracle sha256:7aa5f7809736d55d31cf6d146fd966f815e924c3d771298cedef81b336bf0873
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/sandbox sha256:81b2a991e25a0fc5e3f8d9637445e3e8bd76fafbe9fc9aa228b828fd77dccc48
-dependencies cargo-lock sha256:e0fa71778209bdbe6573b1defc9b8f01275f48fc6d71f8de945861fe0418a17a tree sha256:e82b5cfd469004fb670548a6995e470c31a19d9b840521c945fd70618bf3746e
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/sandbox sha256:38f6023ead8760503fdd1631319002d377738ccbb3a91821f6b4c28ff83d4b81
+dependencies cargo-lock sha256:17cc9ca3eb12b090971e35c26d4f33666ab2354b91b5902e045e411482b98e36 tree sha256:3086698d044e75e065f1af9b78499bb71eea33626a36b50c13d5f75de3d67554
 run seen exit 0 items 203 203
 run holdout exit 0 items 134 134
-run fuzz exit 0 seed 1797126156267803857 requested 20000 completed 20000
+run fuzz exit 0 seed 1797126257969134331 requested 20000 completed 20000
 run improvement boxes/sandbox/improvement exit 0
 run anchor make sandbox-anchor exit 0
 level source-harness met
