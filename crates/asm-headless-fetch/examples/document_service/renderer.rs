@@ -4,6 +4,9 @@ use std::net::Shutdown;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::net::UnixStream;
 
+#[path = "fonts.rs"]
+mod fonts;
+
 #[path = "paint.rs"]
 mod paint;
 
@@ -59,7 +62,57 @@ fn asset(name: &std::ffi::CStr, data: &[u8]) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub(super) fn serve(script: bool) -> io::Result<()> {
+#[derive(Debug)]
+pub(super) enum Role {
+    Launcher(bool),
+    Renderer(bool),
+}
+
+fn launch(script: bool) -> io::Result<()> {
+    // SAFETY: getuid has no arguments or preconditions.
+    let uid = unsafe { libc::getuid() };
+    // SAFETY: getgid has no arguments or preconditions.
+    let gid = unsafe { libc::getgid() };
+    rustix::thread::set_no_new_privs(true)?;
+    let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET;
+    // SAFETY: the single-threaded launcher changes only its own namespace membership.
+    if unsafe { libc::unshare(flags) } != 0 { return Err(io::Error::last_os_error()); }
+    std::fs::write("/proc/self/setgroups", "deny")?;
+    std::fs::write("/proc/self/uid_map", format!("1000 {uid} 1"))?;
+    std::fs::write("/proc/self/gid_map", format!("1000 {gid} 1"))?;
+    let mut child = std::process::Command::new("/proc/self/exe");
+    child.arg("--type=renderer").env_clear();
+    if !script { child.arg("--disable-javascript"); }
+    let status = child.status()?;
+    if !status.success() { return Err(io::Error::other(format!("renderer exited with {status}"))); }
+    Ok(())
+}
+
+fn confine() -> io::Result<()> {
+    fonts::prepare()?;
+    let mut instructions = sandbox::Role::Renderer.filter(std::process::id());
+    let program = libc::sock_fprog {
+        len: u16::try_from(instructions.len()).map_err(io::Error::other)?,
+        filter: instructions.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies the program and its live instruction slice synchronously.
+    let result = unsafe { libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER,
+        libc::SECCOMP_FILTER_FLAG_TSYNC, &raw const program) };
+    if result < 0 { return Err(io::Error::last_os_error()); }
+    if result != 0 { return Err(io::Error::other(format!("unsynchronized renderer thread {result}"))); }
+    Ok(())
+}
+
+pub(super) fn serve(role: Role) -> io::Result<()> {
+    let script = match role {
+        Role::Launcher(script) => return launch(script),
+        Role::Renderer(script) => script,
+    };
+    // SAFETY: the parent-death signal takes a signal number and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if std::process::id() != 1 { return Err(io::Error::other("expected renderer PID namespace")); }
     let icu = asset(c"icu", include_bytes!(env!("BLINK_ICU_DATA")))?;
     let snapshot = asset(c"snapshot", include_bytes!(env!("BLINK_V8_SNAPSHOT")))?;
     let mut socket = services::Channel::attach_stdin()?.into_stream();
@@ -73,7 +126,7 @@ pub(super) fn serve(script: bool) -> io::Result<()> {
 unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
     // SAFETY: serve lends its live socket to this single synchronous callback.
     let socket = unsafe { &mut *host.cast::<UnixStream>() };
-    match run(socket, frame) {
+    match confine().and_then(|()| run(socket, frame)) {
         Ok(()) => 0,
         Err(error) => { eprintln!("renderer: {error}"); 1 }
     }
@@ -124,8 +177,11 @@ unsafe extern "C" fn fetch(state: *mut c_void, css: bool, url: *const u8, length
 }
 
 fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
+    socket.write_all(&[1])?;
     let mut status = [0; 4];
-    socket.read_exact(&mut status)?;
+    let n = socket.read(&mut status)?;
+    if n == 0 { return Ok(()); }
+    socket.read_exact(&mut status[n..])?;
     let url = CString::new(field(socket, 65535)?)?;
     let mime = CString::new(field(socket, 8192)?)?;
     let body = field(socket, 64 << 20)?;

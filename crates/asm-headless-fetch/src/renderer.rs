@@ -6,7 +6,27 @@ use std::time::{Duration, Instant};
 use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererCommand, monotonic_timestamp};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
-enum RendererSandbox { Unconfined }
+static INITIAL_RENDERER: std::sync::Mutex<Option<Renderer>> = std::sync::Mutex::new(None);
+
+impl crate::NavigationService {
+    /// Start the first document's renderer before exposing the browser endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the slot is occupied or the sandbox greeting fails.
+    pub fn prepare_renderer() -> io::Result<()> {
+        let renderer = smol::block_on(Renderer::launch())?;
+        let mut initial = INITIAL_RENDERER.lock().map_err(|_| io::Error::other("renderer lock poisoned"))?;
+        if initial.is_some() { return Err(io::Error::other("renderer already prepared")); }
+        *initial = Some(renderer);
+        Ok(())
+    }
+
+    /// Close the initial renderer if the browser exits before navigating.
+    pub fn close_unused_renderer() {
+        let unused = INITIAL_RENDERER.lock().unwrap_or_else(|error| error.into_inner()).take();
+        drop(unused);
+    }
+}
 
 struct Renderer {
     stream: smol::Async<UnixStream>,
@@ -34,7 +54,15 @@ enum InspectorActivity {
 }
 
 impl Renderer {
-    fn spawn(sandbox: RendererSandbox) -> io::Result<Self> {
+    async fn spawn() -> io::Result<Self> {
+        let initial = INITIAL_RENDERER.lock().map_err(|_| io::Error::other("renderer lock poisoned"))?.take();
+        match initial {
+            Some(renderer) => Ok(renderer),
+            None => Self::launch().await,
+        }
+    }
+
+    async fn launch() -> io::Result<Self> {
         let mut command = Command::new(crate::role_executable()?);
         command.arg("--renderer-role").env_clear();
         match std::env::var_os("MANGANESE_JAVASCRIPT").as_deref() {
@@ -42,9 +70,11 @@ impl Renderer {
             Some(value) if value != "1" => return Err(io::Error::other("expected MANGANESE_JAVASCRIPT=0 or 1")),
             _ => (),
         }
-        match sandbox { RendererSandbox::Unconfined => () }
         let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
-        let stream = smol::Async::new(channel.into_stream())?;
+        let mut stream = smol::Async::new(channel.into_stream())?;
+        let mut ready = [0];
+        smol::future::or(stream.read_exact(&mut ready), timeout()).await?;
+        if ready != [1] { return Err(io::Error::other("invalid renderer sandbox greeting")); }
         Ok(Self { stream, process, clients: Vec::new(), next_client: 0 })
     }
 
@@ -169,7 +199,7 @@ impl Drop for Renderer {
 pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &EventPublisher,
     network: &crate::navigation::PageNetwork,
     frame: &str, loader: &str, url: &str, response: &crate::NetworkResponse) -> io::Result<Option<smol::Task<()>>> {
-    let mut renderer = Renderer::spawn(RendererSandbox::Unconfined)?;
+    let mut renderer = Renderer::spawn().await?;
     let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
         .map(|(_, value)| crate::cdp::media_type(value)).unwrap_or_default();
     let times = smol::future::or(async {
