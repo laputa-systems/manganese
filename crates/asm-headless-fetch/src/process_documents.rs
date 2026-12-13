@@ -381,7 +381,7 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
         let _ = wait_for_worker_exit(process, Instant::now() + EXIT_REPORT_GRACE).await;
         let replacement = match close_file_broker(broker).await {
             Ok(()) if !control_sender.is_closed() => {
-                restart(&supervision, restarts.delay(started.elapsed()), storage, active, &control_sender).await
+                restart(&supervision, &mut restarts, started.elapsed(), storage, active, &control_sender).await
             }
             closed => closed.map(|()| None),
         };
@@ -421,17 +421,24 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
 }
 
 /// Fails what the lost session was carrying and replaces it, unless the browser closes first.
-async fn restart(supervision: &Supervision, delay: Option<Duration>, storage: Option<storage::Client>,
+async fn restart(supervision: &Supervision, restarts: &mut Restarts, lived: Duration, storage: Option<storage::Client>,
     active: HashMap<u64, ActiveRequest<'_>>, control_sender: &Sender<Control>) -> io::Result<Option<NetworkRole>> {
     for request in active.into_values() {
         let code = if request.navigation && !request.observed_head { crate::cdp::ERR_ABORTED } else { crate::cdp::ERR_FAILED };
         let _ = request.result.try_send(Err(RequestError::Network(code).into()));
     }
-    let delay = delay.ok_or_else(|| io::Error::other("the network process keeps dying"))?;
-    browser_log::error(format_args!("Network service crashed or was terminated, restarting service."));
-    let closed = async { control_sender.closed().await; true };
-    if smol::future::or(closed, async { smol::Timer::after(delay).await; false }).await { return Ok(None); }
-    supervision.replace(storage).await.map(Some)
+    let mut delay = restarts.delay(lived);
+    loop {
+        let wait = delay.ok_or_else(|| io::Error::other("the network process keeps dying"))?;
+        browser_log::error(format_args!("Network service crashed or was terminated, restarting service."));
+        let closed = async { control_sender.closed().await; true };
+        if smol::future::or(closed, async { smol::Timer::after(wait).await; false }).await { return Ok(None); }
+        match supervision.replace(storage.clone()).await {
+            Ok(next) => return Ok(Some(next)),
+            Err(error) => browser_log::error(format_args!("Network service failed to restart: {error}")),
+        }
+        delay = restarts.delay(Duration::ZERO);
+    }
 }
 
 fn close_inboxes(requests: &Receiver<Request>, native: &Receiver<NativeRequest>, cookie_queries: &Receiver<CookieRequest>, controls: &Receiver<Control>) {
@@ -977,14 +984,16 @@ mod tests {
     }
 
     #[test]
-    fn a_killed_network_process_is_replaced_and_keeps_serving_the_browser_storage() {
+    fn a_killed_network_process_is_replaced_despite_a_failed_attempt_and_keeps_serving_the_browser_storage() {
         let root = std::env::temp_dir().canonicalize().unwrap().join(format!("replaced-network-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let mut relay = spawn_relay(RelayMode::Capture { response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec() });
         let address = relay.address();
         let launched = Arc::new(std::sync::Mutex::new(Vec::new()));
         let processes = Arc::clone(&launched);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
         let mut network = NetworkRole::supervised(move || {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 { return Err(io::ErrorKind::BrokenPipe.into()); }
             let role = role(address);
             processes.lock().unwrap().push(role.pid());
             Ok(role)

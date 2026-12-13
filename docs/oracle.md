@@ -2673,7 +2673,8 @@ Hydrogen also exits 0 on those. Hydrogen's SIGTERM path does not commit cookies
 set in the last 30 seconds; Manganese commits them.
 
 When the network process dies, the browser logs `Network service crashed or was
-terminated, restarting service.` and starts another. It waits longer, up to one
+terminated, restarting service.` and starts another, and tries again if the
+replacement fails to start. It waits longer, up to one
 second, each time a replacement dies within ten seconds, and gives up after 16
 such restarts in a row, so a process that cannot stay up does not restart without
 end. A
