@@ -204,6 +204,10 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
   return fits && page_ok && !script_result && lifecycle_ok ? static_cast<int>(result.size()) : -1;
 }
 
+extern "C" bool manganese_blink_in_brp_pool(uintptr_t address) {
+  return partition_alloc::IsManagedByPartitionAllocBRPPool(address);
+}
+
 using FrameDriver = int (*)(void*, void*);
 extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_script,
     void* host, FrameDriver drive) {

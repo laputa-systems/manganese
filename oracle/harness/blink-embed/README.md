@@ -62,6 +62,21 @@ for unexpected libraries before publishing the output. See the
 The link map also gates the allocator providers. Each launch checks
 BackupRefPtr pool membership for a `malloc` allocation and a Blink buffer
 allocation. See the [allocation domains](../../../docs/oracle.md#renderer-allocation-domains).
+The Cargo host also reports whether a 64-byte Rust `Box` lies in the
+BackupRefPtr pool before argument parsing and again with a live frame.
+The first sample is outside the pool and the second is inside it. Pool
+membership measures allocator configuration. A negative result alone
+cannot identify musl as the provider.
+
+To check the binding independently, locate the campaign `host-std.rlib`
+entry for `__rustc::__rdl_alloc` in `blink-host.map`. Disassemble that
+address range with `objdump -d` and look up the indirect jump and call
+slots in `readelf -rW blink-host`. Their relative relocation addends
+match the executable's own `malloc` and `posix_memalign` addresses in
+`llvm-nm -D blink-host`. The link map attributes both to Chromium.
+Re-executing this ELF with a different role preserves those bindings,
+including for code that never starts Blink.
+
 The retained ThinLTO cache is
 under `.work/tmp/blink-thinlto-cache`.
 
