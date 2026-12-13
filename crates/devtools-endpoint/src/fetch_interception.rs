@@ -12,8 +12,9 @@ pub(crate) struct FetchSession {
     pending: Option<PendingRequest>,
 }
 
-struct FetchSettings {
-    handle_auth: bool,
+pub(crate) struct FetchSettings {
+    pub(crate) handle_auth: bool,
+    pub(crate) documents: Vec<String>,
 }
 
 struct PendingRequest {
@@ -22,13 +23,13 @@ struct PendingRequest {
 }
 
 enum InterceptionPhase {
-    BeforeRequest(Sender<()>),
+    BeforeRequest(Sender<RequestDecision>),
     Authentication(Sender<AuthenticationResponse>),
 }
 
 impl FetchSession {
-    pub(crate) fn enable(&mut self, handle_auth: bool) {
-        self.settings = Some(Arc::new(FetchSettings { handle_auth }));
+    pub(crate) fn enable(&mut self, settings: FetchSettings) {
+        self.settings = Some(Arc::new(settings));
     }
 
     pub(crate) fn disable(&mut self) {
@@ -36,10 +37,10 @@ impl FetchSession {
         self.pending.take();
     }
 
-    pub(crate) fn resume(&mut self, id: &str) -> bool {
+    pub(crate) fn resume(&mut self, id: &str, decision: RequestDecision) -> bool {
         let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::BeforeRequest(_)));
         let Some(PendingRequest { phase: InterceptionPhase::BeforeRequest(resume), .. }) = pending else { return false; };
-        resume.try_send(()).is_ok()
+        resume.try_send(decision).is_ok()
     }
 
     pub(crate) fn respond_to_auth(&mut self, id: &str, response: AuthenticationResponse) -> bool {
@@ -47,6 +48,27 @@ impl FetchSession {
         let Some(PendingRequest { phase: InterceptionPhase::Authentication(resume), .. }) = pending else { return false; };
         resume.try_send(response).is_ok()
     }
+}
+
+pub(crate) enum RequestDecision {
+    Continue,
+    Fulfill(FulfilledDocument),
+    Fail(i32),
+}
+
+/// A debugger-supplied response to a paused document request.
+pub struct FulfilledDocument {
+    pub status: u16,
+    pub phrase: Option<String>,
+    pub headers: Vec<(Vec<u8>, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+/// The outcome of the debugger's request-stage pause.
+pub enum DocumentDecision {
+    Continue(Option<DocumentInterception>),
+    Fulfill(FulfilledDocument),
+    Fail(i32),
 }
 
 /// The request fields exposed by the Fetch domain for a document navigation.
@@ -92,7 +114,7 @@ pub struct DocumentInterception {
 
 pub(crate) struct PausedRequest {
     interception: DocumentInterception,
-    continuation: Receiver<()>,
+    continuation: Receiver<RequestDecision>,
     _pending: PendingPause,
 }
 
@@ -106,7 +128,9 @@ impl PausedRequest {
         let (id, settings, continuation) = {
             let mut state = sink.fetch.lock().expect("fetch session state is not poisoned");
             if state.pending.is_some() || !sink.is_active() { return None; }
-            let settings = Arc::downgrade(state.settings.as_ref()?);
+            let settings = state.settings.as_ref()?;
+            if !settings.documents.iter().any(|pattern| matches_url(pattern.as_bytes(), document.url.as_bytes())) { return None; }
+            let settings = Arc::downgrade(settings);
             let sequence = identities.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
             let id = format!("interception-job-{sequence}.0");
             let (resume, continuation) = smol::channel::bounded(1);
@@ -127,10 +151,34 @@ impl PausedRequest {
         paused._pending.publish(sink, &event).then_some(paused)
     }
 
-    pub(crate) async fn wait(self) -> Option<DocumentInterception> {
-        self.continuation.recv().await.ok()?;
-        if self.interception.settings.upgrade()?.handle_auth { Some(self.interception) } else { None }
+    pub(crate) async fn wait(self) -> DocumentDecision {
+        match self.continuation.recv().await {
+            Ok(RequestDecision::Fulfill(response)) => DocumentDecision::Fulfill(response),
+            Ok(RequestDecision::Fail(code)) => DocumentDecision::Fail(code),
+            Ok(RequestDecision::Continue) if self.interception.settings.upgrade().is_some_and(|settings| settings.handle_auth) =>
+                DocumentDecision::Continue(Some(self.interception)),
+            Ok(RequestDecision::Continue) | Err(_) => DocumentDecision::Continue(None),
+        }
     }
+}
+
+fn matches_url(mut pattern: &[u8], mut url: &[u8]) -> bool {
+    let mut wildcard = None;
+    while let Some((&byte, rest)) = url.split_first() {
+        match pattern {
+            [b'*', after @ ..] => { wildcard = Some((after, url)); pattern = after; }
+            [b'\\', escaped, after @ ..] if *escaped == byte => { pattern = after; url = rest; }
+            [b'?', after @ ..] => { pattern = after; url = rest; }
+            [literal, after @ ..] if *literal == byte && *literal != b'\\' => { pattern = after; url = rest; }
+            _ => {
+                let Some((after, [_, remaining @ ..])) = wildcard else { return false; };
+                wildcard = Some((after, remaining));
+                pattern = after;
+                url = remaining;
+            }
+        }
+    }
+    pattern.iter().all(|byte| *byte == b'*')
 }
 
 impl DocumentInterception {

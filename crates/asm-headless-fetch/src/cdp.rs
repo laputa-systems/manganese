@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use devtools_endpoint::endpoint::monotonic_timestamp as timestamp;
-use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentCapture, DocumentInterception, DocumentRequest, EventPublisher};
+use devtools_endpoint::endpoint::{AuthenticationResponse, DocumentCapture, DocumentDecision, DocumentInterception, DocumentRequest, EventPublisher, FulfilledDocument};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use http1::response_headers::HttpResponseHeaders;
@@ -28,6 +28,11 @@ pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
 pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
+
+pub(crate) enum DocumentAction {
+    Send { authorized: bool },
+    Fulfilled(crate::NetworkResponse),
+}
 
 #[derive(Debug)]
 struct Request {
@@ -404,12 +409,12 @@ impl Cdp {
     pub(crate) fn connect_fetch(&mut self, publisher: EventPublisher) { self.fetch_publisher = Some(publisher); }
 
     pub(crate) async fn document_request(&self, url: &str, info: &mut http1::request::RequestInfo, request: &mut http1::client::PreparedRequest)
-        -> Result<bool, crate::FetchError> {
-        if matches!(*self.authentication.borrow(), Authentication::Retried) { return Ok(false); }
+        -> Result<DocumentAction, crate::FetchError> {
+        if matches!(*self.authentication.borrow(), Authentication::Retried) { return Ok(DocumentAction::Send { authorized: false }); }
         let method = std::str::from_utf8(&info.method).expect("a navigation method is ASCII");
         let Some(navigation) = &self.navigation else {
             self.request_will_be_sent(method, url);
-            return self.authorize_document_request(info, request);
+            return Ok(DocumentAction::Send { authorized: self.authorize_document_request(info, request)? });
         };
         let mut names: Vec<&[u8]> = info.caller_headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(b"authorization"))
             .map(|(name, _)| name.as_slice()).collect();
@@ -421,12 +426,37 @@ impl Cdp {
         let headers: Vec<_> = names.into_iter().filter_map(|name| request.header(name).map(|value| (name, value))).collect();
         let body = match &info.upload { http1::request::UploadBody::Bytes(bytes) => Some(bytes.as_slice()), _ => None };
         self.navigation_request_will_be_sent(method, url, &headers, body);
-        if let Some(publisher) = &self.fetch_publisher
-            && let Some(interception) = publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
+        if let Some(publisher) = &self.fetch_publisher {
+            match publisher.pause_document_request(DocumentRequest { frame: &navigation.frame_id,
                 loader: &navigation.loader_id, url, headers: &headers }).await {
-            self.authentication.replace(Authentication::Intercepted(interception));
+                DocumentDecision::Continue(Some(interception)) => { self.authentication.replace(Authentication::Intercepted(interception)); }
+                DocumentDecision::Continue(None) => (),
+                DocumentDecision::Fulfill(response) => return self.fulfill_document(response).await.map(DocumentAction::Fulfilled),
+                DocumentDecision::Fail(code) => {
+                    self.loading_failed(&error_text(code), code == ERR_ABORTED);
+                    return Err(crate::FetchError::Interception(code));
+                }
+            }
         }
-        self.authorize_document_request(info, request)
+        Ok(DocumentAction::Send { authorized: self.authorize_document_request(info, request)? })
+    }
+
+    async fn fulfill_document(&self, response: FulfilledDocument) -> Result<crate::NetworkResponse, crate::FetchError> {
+        let status = i32::from(response.status);
+        let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
+        let mime = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+            .map_or_else(String::new, |(_, value)| media_type(value));
+        let standard = http::StatusCode::from_u16(response.status).ok().and_then(|status| status.canonical_reason());
+        let reason = response.phrase.as_deref().or(standard).unwrap_or_default();
+        let redirect = self.publish_response_head(status, &mime, "http/1.1", false, reason, &fields);
+        let mut body = Vec::new();
+        if !redirect {
+            self.receive_chunk(&response.body, &mut body).await
+                .map_err(|error| crate::FetchError::Http1(error.map_connect(crate::https::HttpsDialError::Connect)))?;
+            self.finish_download().await;
+            self.body_finished(response.body.len(), &fields, &body);
+        }
+        Ok(crate::NetworkResponse { status, headers: response.headers, body })
     }
 
     pub(crate) fn intercepts_authentication(&self) -> bool { matches!(*self.authentication.borrow(), Authentication::Intercepted(_)) }
@@ -931,8 +961,11 @@ fn error_name(code: i32) -> &'static str {
         ERR_ABORTED => "ERR_ABORTED",
         ERR_BLOCKED_BY_CLIENT => "ERR_BLOCKED_BY_CLIENT",
         -7 => "ERR_TIMED_OUT",
+        -10 => "ERR_ACCESS_DENIED",
         -15 => "ERR_SOCKET_NOT_CONNECTED",
         -102 => "ERR_CONNECTION_REFUSED",
+        -104 => "ERR_CONNECTION_FAILED",
+        -105 => "ERR_NAME_NOT_RESOLVED",
         -106 => "ERR_INTERNET_DISCONNECTED",
         -107 => "ERR_SSL_PROTOCOL_ERROR",
         -109 => "ERR_ADDRESS_UNREACHABLE",
@@ -943,6 +976,7 @@ fn error_name(code: i32) -> &'static str {
         -125 => "ERR_SSL_DECOMPRESSION_FAILURE_ALERT",
         -126 => "ERR_SSL_BAD_RECORD_MAC_ALERT",
         -130 => "ERR_PROXY_CONNECTION_FAILED",
+        -27 => "ERR_BLOCKED_BY_RESPONSE",
         -153 => "ERR_SSL_DECRYPT_ERROR_ALERT",
         -159 => "ERR_SSL_UNRECOGNIZED_NAME_ALERT",
         -167 => "ERR_SSL_SERVER_CERT_BAD_FORMAT",

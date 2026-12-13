@@ -1,8 +1,9 @@
-"""Compare automatic HTTPS navigation and fallback over a refusing SOCKS peer."""
+"""Compare automatic HTTPS navigation and fallback over a scripted SOCKS peer."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import socket
@@ -39,25 +40,48 @@ class ProbeSocks(fixture.Socks):
                 while self.request.recv(8192):
                     pass
                 type(self).closed_tls_peers += 1
+            elif host == 'example.io' and port in (80, 443):
+                self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
+                if port == 443:
+                    self.request.recv(8192)
+                    self.request.sendall(b'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+                    return
+                with self.request.makefile('rb') as request:
+                    if request.readline() != b'GET /works HTTP/1.1\r\n':
+                        return
+                    for line in request:
+                        if line == b'\r\n':
+                            break
+                self.request.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 27\r\n'
+                                     b'Connection: close\r\n\r\n<title>Fallback OK</title>\n')
             else:
                 self.request.sendall(b'\x05\x02\x00\x01\x00\x00\x00\x00\x00\x00')
         except (OSError, ValueError):
             return
 
 
-def navigation(client: Cdp, urls: tuple[str, ...]) -> None:
+def navigation(client: Cdp, urls: tuple[str, ...], *, success: bool = False) -> None:
     page = client.page()
     client.send('Network.enable', session=page, timeout=5)
     result = client.send('Page.navigate', {'url': urls[0]}, session=page, timeout=8)
-    terminal = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+    loader = result['loaderId']
+    if success:
+        response = client.wait_event('Network.responseReceived', session=page, timeout=5)
+        terminal = client.wait_event('Network.loadingFinished', session=page, timeout=5)
+        body = client.send('Network.getResponseBody', {'requestId': loader}, session=page, timeout=5)
+        content = base64.b64decode(body['body']) if body['base64Encoded'] else body['body'].encode()
+        if ('errorText' in result or response['response']['status'] != 200
+                or response['response']['url'] != urls[-1] or content != b'<title>Fallback OK</title>\n'):
+            raise ValueError(f'fallback did not serve the HTTP document: {result}, {response}, {body}')
+    else:
+        terminal = client.wait_event('Network.loadingFailed', session=page, timeout=5)
+        if result.get('errorText') != 'net::ERR_SOCKS_CONNECTION_FAILED' or terminal.get('errorText') != result['errorText']:
+            raise ValueError(f'unexpected final network failure: {result}, {terminal}')
     events = [event['params'] for event in client.events
               if event.get('method') == 'Network.requestWillBeSent' and event.get('sessionId') == page]
     actual = tuple(event['request']['url'] for event in events)
     if actual != urls:
         raise ValueError(f'expected {urls}, got {actual}')
-    if result.get('errorText') != 'net::ERR_SOCKS_CONNECTION_FAILED' or terminal.get('errorText') != result['errorText']:
-        raise ValueError(f'unexpected final network failure: {result}, {terminal}')
-    loader = result['loaderId']
     if any(event['loaderId'] != loader for event in events) or terminal.get('requestId') != loader:
         raise ValueError('the upgrade and fallback must retain the document loader')
     for index, event in enumerate(events[1:], start=1):
@@ -83,7 +107,7 @@ def probe(chrome: Path, root: Path, *, compare: bool) -> None:
     transports = (('example.com', 443), ('example.com', 80), ('example.com', 80),
                   ('example.org', 8080), ('example.net', 443), ('update.test', 80), ('intranet', 80),
                   ('127.0.0.1', 80), ('198.51.100.44', 80), ('192.31.196.44', 443), ('192.31.196.44', 80),
-                  ('example.edu', 443), ('example.edu', 80))
+                  ('example.edu', 443), ('example.edu', 80), ('example.io', 443), ('example.io', 80))
     fixture.LOG = root / 'relay.jsonl'
     fixture.READY = root / 'unused-readiness'
     with fixture.Server(('127.0.0.1', 0), ProbeSocks) as relay:
@@ -99,6 +123,8 @@ def probe(chrome: Path, root: Path, *, compare: bool) -> None:
                 with browser_session(browser, profile, root / 'disk', address) as client:
                     for urls in cases:
                         navigation(client, urls)
+                    navigation(client, ('http://example.io/works', 'https://example.io/works',
+                                        'http://example.io/works'), success=True)
         finally:
             relay.shutdown()
             worker.join()
@@ -145,9 +171,10 @@ if __name__ == '__main__':
     mode.add_argument('--profile-handoff', action='store_true')
     args = parser.parse_args()
     source = args.frozen_browser.resolve(strict=True)
-    root = args.scratch.resolve(strict=True)
-    if args.profile_handoff:
-        profile_handoff(source, root)
-    else:
-        with TemporaryDirectory(prefix='https-upgrades-', dir=root) as scratch:
+    with TemporaryDirectory(prefix='https-upgrades-', dir=args.scratch.absolute()) as scratch:
+        if args.profile_handoff or args.compare:
+            print(scratch, flush=True)
+        if args.profile_handoff:
+            profile_handoff(source, Path(scratch))
+        else:
             probe(source, Path(scratch), compare=args.compare)

@@ -229,7 +229,10 @@ impl PageNetwork {
         headers.apply(&mut expected);
         let mut request = http1::client::PreparedRequest::new(&expected).map_err(|_| FetchError::InvalidTarget)?;
         let mut guard = crate::https::CdpRequestGuard::new(cdp);
-        let authorized = cdp.document_request(url, &mut expected, &mut request).await?;
+        let authorized = match cdp.document_request(url, &mut expected, &mut request).await? {
+            crate::cdp::DocumentAction::Send { authorized } => authorized,
+            crate::cdp::DocumentAction::Fulfilled(response) => { guard.disarm(); return Ok(response); }
+        };
         let intercept_head = cdp.needs_authentication_head();
         let cache = headers.cache.as_ref().filter(|_| !authorized && !intercept_head);
         for attempt in 0..3 {

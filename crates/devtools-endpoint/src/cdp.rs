@@ -12,6 +12,7 @@ use crate::registry::DiscoveryFilter;
 use crate::cbor::{Token, Tokenizer};
 use url_parser::Url;
 use base64::Engine as _;
+use crate::fetch_interception::{FetchSettings, FulfilledDocument, RequestDecision};
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -268,11 +269,22 @@ pub(crate) fn extra_headers_command(message: &[u8], attached: bool) -> Option<Re
 }
 
 pub(crate) enum FetchCommand {
-    Enable { handle_auth: bool },
+    Enable(FetchSettings),
     Disable,
-    Continue(String),
+    Resolve { request: String, decision: RequestDecision },
     ContinueWithAuth { request: String, response: crate::endpoint::AuthenticationResponse },
 }
+
+const FETCH_PATTERN: FieldKind = FieldKind::ObjectWith(&[
+    Field { name: "urlPattern", kind: FieldKind::String, optional: true },
+    Field { name: "resourceType", kind: FieldKind::String, optional: true },
+    Field { name: "requestStage", kind: FieldKind::String, optional: true },
+]);
+
+const FETCH_HEADER: FieldKind = FieldKind::ObjectWith(&[
+    Field { name: "name", kind: FieldKind::String, optional: false },
+    Field { name: "value", kind: FieldKind::String, optional: false },
+]);
 
 pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i32, FetchCommand), Vec<u8>>> {
     let cbor = to_cbor(message).ok()?;
@@ -281,7 +293,7 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
     let id = command.call_id()?;
     let fields = match command.method() {
         b"Fetch.enable" => &[
-            Field { name: "patterns", kind: FieldKind::Array, optional: true },
+            Field { name: "patterns", kind: FieldKind::ArrayOf(&FETCH_PATTERN), optional: true },
             Field { name: "handleAuthRequests", kind: FieldKind::Bool, optional: true },
         ][..],
         b"Fetch.disable" => &[],
@@ -297,6 +309,18 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
             Field { name: "requestId", kind: FieldKind::String, optional: false },
             Field { name: "authChallengeResponse", kind: FieldKind::Object, optional: false },
         ][..],
+        b"Fetch.fulfillRequest" => &[
+            Field { name: "requestId", kind: FieldKind::String, optional: false },
+            Field { name: "responseCode", kind: FieldKind::Int, optional: false },
+            Field { name: "responseHeaders", kind: FieldKind::ArrayOf(&FETCH_HEADER), optional: true },
+            Field { name: "binaryResponseHeaders", kind: FieldKind::String, optional: true },
+            Field { name: "body", kind: FieldKind::String, optional: true },
+            Field { name: "responsePhrase", kind: FieldKind::String, optional: true },
+        ][..],
+        b"Fetch.failRequest" => &[
+            Field { name: "requestId", kind: FieldKind::String, optional: false },
+            Field { name: "errorReason", kind: FieldKind::String, optional: false },
+        ][..],
         _ => return None,
     };
     let values = match deserialize_params(command.params(), fields) {
@@ -304,11 +328,18 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
         Err(data) => return Some(Err(Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize())),
     };
     let result = match command.method() {
-        b"Fetch.enable" if values[0].is_none() => Ok(FetchCommand::Enable { handle_auth: values[1] == Some(FieldValue::Bool(true)) }),
+        b"Fetch.enable" => Ok(FetchCommand::Enable(FetchSettings {
+            handle_auth: values[1] == Some(FieldValue::Bool(true)), documents: fetch_document_patterns(values.first().and_then(Option::as_ref)),
+        })),
         b"Fetch.disable" => Ok(FetchCommand::Disable),
         b"Fetch.continueRequest" if values[1..5].iter().all(Option::is_none) && values[5] != Some(FieldValue::Bool(true)) => {
-            Ok(FetchCommand::Continue(string_field(&values, 0).expect("the request ID is required").to_owned()))
+            Ok(fetch_resolution(&values, RequestDecision::Continue))
         }
+        b"Fetch.fulfillRequest" => fulfilled_document(&values).map(|response| fetch_resolution(&values, RequestDecision::Fulfill(response)))
+            .map_err(|message| Reply::error(Some(id), INVALID_PARAMS, message).serialize()),
+        b"Fetch.failRequest" => string_field(&values, 1).and_then(fetch_failure)
+            .map(|code| fetch_resolution(&values, RequestDecision::Fail(code)))
+            .ok_or_else(|| Reply::error(Some(id), INVALID_PARAMS, "Unknown error reason").serialize()),
         b"Fetch.continueWithAuth" => {
             let request = string_field(&values, 0).expect("the request ID is required").to_owned();
             let Some(FieldValue::Object(ref auth)) = values[1] else { unreachable!("the response object is required"); };
@@ -318,6 +349,73 @@ pub(crate) fn fetch_command(message: &[u8], attached: bool) -> Option<Result<(i3
         _ => Err(Reply::error(Some(id), INVALID_PARAMS, "Unsupported request interception options").serialize()),
     };
     Some(result.map(|action| (id, action)))
+}
+
+fn fetch_document_patterns(value: Option<&FieldValue>) -> Vec<String> {
+    let Some(FieldValue::List(patterns)) = value else { return vec!["*".into()]; };
+    patterns.iter().filter_map(|entry| {
+        let FieldValue::Record(fields) = entry else { unreachable!("the pattern is a record"); };
+        if !matches!(string_field(fields, 1), None | Some("Document"))
+            || !matches!(string_field(fields, 2), None | Some("Request")) { return None; }
+        Some(string_field(fields, 0).unwrap_or("*").into())
+    }).collect()
+}
+
+fn fetch_resolution(values: &[Option<FieldValue>], decision: RequestDecision) -> FetchCommand {
+    FetchCommand::Resolve { request: string_field(values, 0).expect("the request ID is required").into(), decision }
+}
+
+fn fulfilled_document(values: &[Option<FieldValue>]) -> Result<FulfilledDocument, &'static str> {
+    let Some(FieldValue::Int(code)) = values[1] else { unreachable!("a response code is required"); };
+    if !(100..=599).contains(&code) { return Err("Invalid response code"); }
+    let phrase = string_field(values, 5).map(str::to_owned);
+    let decode = |text| base64::engine::general_purpose::STANDARD.decode(text).map_err(|_| "Invalid base64");
+    let body = string_field(values, 4).map(decode).transpose()?.unwrap_or_default();
+    let headers = match (&values[2], string_field(values, 3)) {
+        (Some(_), Some(_)) => return Err("Conflicting response header encodings"),
+        (Some(FieldValue::List(headers)), None) => headers.iter().map(|entry| {
+            let FieldValue::Record(fields) = entry else { unreachable!("a header is a record"); };
+            (string_field(fields, 0).expect("a header has a name").as_bytes().to_vec(),
+                string_field(fields, 1).expect("a header has a value").as_bytes().to_vec())
+        }).collect(),
+        (None, Some(encoded)) => {
+            let raw = decode(encoded)?;
+            raw.split(|&byte| byte == 0).filter(|line| !line.is_empty()).map(|line| {
+                let colon = line.iter().position(|&byte| byte == b':').ok_or("Invalid binary response header")?;
+                Ok((line[..colon].to_vec(), line[colon + 1..].trim_ascii().to_vec()))
+            }).collect::<Result<Vec<_>, &str>>()?
+        }
+        _ => Vec::new(),
+    };
+    if phrase.as_ref().is_some_and(|text| !valid_response_value(text.as_bytes())) || headers.iter().any(|(name, value)| {
+        name.is_empty() || !name.iter().all(|&byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+            || !valid_response_value(value)
+    }) { return Err("Invalid response headers or phrase"); }
+    Ok(FulfilledDocument { status: code as u16, phrase, headers, body })
+}
+
+fn valid_response_value(value: &[u8]) -> bool {
+    !value.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n'))
+}
+
+fn fetch_failure(reason: &str) -> Option<i32> {
+    Some(match reason {
+        "Failed" => -2,
+        "Aborted" => -3,
+        "TimedOut" => -7,
+        "AccessDenied" => -10,
+        "ConnectionClosed" => -100,
+        "ConnectionReset" => -101,
+        "ConnectionRefused" => -102,
+        "ConnectionAborted" => -103,
+        "ConnectionFailed" => -104,
+        "NameNotResolved" => -105,
+        "InternetDisconnected" => -106,
+        "AddressUnreachable" => -109,
+        "BlockedByClient" => -20,
+        "BlockedByResponse" => -27,
+        _ => return None,
+    })
 }
 
 fn auth_response(auth: &[u8]) -> Result<crate::endpoint::AuthenticationResponse, String> {

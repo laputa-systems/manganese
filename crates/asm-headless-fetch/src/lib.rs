@@ -351,7 +351,10 @@ async fn http_request_through(
         let handles = tasks.clone();
         let spawn = |future: Pin<Box<dyn Future<Output = ()>>>| handles.borrow_mut().push(executor.spawn(future));
         let mut guard = https::CdpRequestGuard::new(cdp);
-        let authorized = cdp.document_request(url, &mut info, &mut request).await?;
+        let authorized = match cdp.document_request(url, &mut info, &mut request).await? {
+            crate::cdp::DocumentAction::Send { authorized } => authorized,
+            crate::cdp::DocumentAction::Fulfilled(response) => { guard.disarm(); return Ok(response); }
+        };
         let cache = cache.filter(|_| !authorized && !cdp.intercepts_authentication());
         let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
             crate::document_cache::Lookup::Hit(response) => return Ok(response),

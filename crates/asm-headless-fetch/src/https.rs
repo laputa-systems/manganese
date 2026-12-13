@@ -86,6 +86,8 @@ pub enum FetchError {
     InvalidTarget,
     /// The profile's request filters blocked the connection before egress.
     BlockedByClient,
+    /// The debugger failed the document at its request-stage pause.
+    Interception(i32),
     /// A document redirect could not be followed.
     Redirect(RedirectFailure),
     /// The form could not be prepared for either protocol.
@@ -187,6 +189,7 @@ impl std::fmt::Display for FetchError {
             FetchError::CancellationSourceClosed => f.write_str("the cancellation source closed before firing"),
             FetchError::InvalidTarget => f.write_str("the request requires a canonical URL for its protocol"),
             FetchError::BlockedByClient => f.write_str("the profile blocked the request"),
+            FetchError::Interception(code) => write!(f, "the debugger failed the request with {}", crate::cdp::error_text(*code)),
             FetchError::Redirect(reason) => write!(f, "document redirect failed with {}", crate::cdp::error_text(reason.net_error())),
             FetchError::InvalidForm(error) => error.fmt(f),
             FetchError::StreamedUpload(error) => error.fmt(f),
@@ -197,7 +200,7 @@ impl std::fmt::Display for FetchError {
 impl std::error::Error for FetchError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            FetchError::Http1(_) | FetchError::SharedDocument(_) => None,
+            FetchError::Http1(_) | FetchError::SharedDocument(_) | FetchError::Interception(_) => None,
             FetchError::NetworkRole(error) => Some(error),
             FetchError::Http2(error) => Some(error),
             FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::BlockedByClient | FetchError::Redirect(_) => None,
@@ -211,7 +214,7 @@ impl FetchError {
     /// Returns the Chromium net error for failures with a known mapping.
     pub fn net_error(&self) -> Option<i32> {
         match self {
-            FetchError::SharedDocument(code) => Some(*code),
+            FetchError::SharedDocument(code) | FetchError::Interception(code) => Some(*code),
             FetchError::NetworkRole(crate::network_role::RequestError::Network(code)) => Some(*code),
             FetchError::NetworkRole(crate::network_role::RequestError::Cancelled) => Some(crate::cdp::ERR_ABORTED),
             FetchError::NetworkRole(crate::network_role::RequestError::Control(_)) => None,
@@ -956,7 +959,10 @@ async fn https_request_through(
                 cdp.fetch_request_will_be_sent(streamed.head.method().as_str(), url);
                 false
             }
-            _ => cdp.document_request(url, &mut info, &mut request).await?,
+            _ => match cdp.document_request(url, &mut info, &mut request).await? {
+                crate::cdp::DocumentAction::Send { authorized } => authorized,
+                crate::cdp::DocumentAction::Fulfilled(response) => { cdp_guard.disarm(); return Ok(response); }
+            },
         };
         let cache = cache.as_ref().filter(|_| !authorized && !cdp.intercepts_authentication());
         let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
