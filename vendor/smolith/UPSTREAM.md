@@ -5,7 +5,7 @@ Base: 20cbbd098753faac48542ea346606fc0a8ccd87d
 Branch: main
 Pushed commits
 
-- `4617a5734d57061e3c13a1276e17785129544b7e` on `lane/manganese-abi-2` for laputa-async-io, laputa-blocking and laputa-smol (2026-12-13).
+- `4617a5734d57061e3c13a1276e17785129544b7e` on `manganese-abi` for laputa-async-io, laputa-blocking and laputa-smol (2026-12-13).
 - `d350f86fc607caab8493b1a448112d25c037c28e` on `main` for laputa-polling (2026-12-02).
 - `fa5abf200b282e6e99faf4002c5226058e672e9b` on `main` for laputa-h2-futures-lite (2026-12-01).
 - `d8d423717b49d2c1a213e5dc5d05028c204254b9` on `lane/manganese-websocket-raw` for h12tiny-web and laputa-fastwebsockets-futures-lite (2026-12-01).

@@ -1,10 +1,12 @@
 """Run inside a private PID namespace with only the witness and its browser tree."""
 from contextlib import closing
 import fcntl
+import json
 from http.server import ThreadingHTTPServer
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -42,10 +44,21 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
     if not witness['ok'] or not isinstance(renderer, int):
         raise RuntimeError(f'4.2 failed: {witness}')
     print(f'4.2 renderer {witness}')
-    members = [(pid, argv) for item in probe.processes()
-               if isinstance(pid := item['pid'], int) and os.getpgid(pid) == group
-               and isinstance(argv := item['argv'], list) and argv]
-    browser, = [pid for pid, argv in members if argv[0] == str(binary)]
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            members = [(pid, argv) for item in probe.processes()
+                       if isinstance(pid := item['pid'], int) and os.getpgid(pid) == group
+                       and isinstance(argv := item['argv'], list) and argv]
+        except ProcessLookupError:
+            if time.monotonic() >= deadline:
+                raise
+            continue
+        browsers = [pid for pid, argv in members if argv[0] == str(binary)]
+        if len(browsers) == 1 or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    browser, = browsers
     network, = [pid for pid, argv in members if argv[1:2] == ['--network-role']]
     for pid in (browser, network, renderer):
         if os.getpgid(pid) != group or not binary.samefile(f'/proc/{pid}/exe'):
@@ -55,10 +68,14 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
         status = dict(line.split(':', 1) for line in (thread / 'status').read_text().splitlines())
         if int(status['Seccomp']) != 2 or int(status['NoNewPrivs']) != 1:
             raise RuntimeError(f'unconfined network thread {thread.name}')
-    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+    seals = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
     fonts = 0
     for fd in Path(f'/proc/{renderer}/fd').iterdir():
         if str(fd.readlink()) == '/memfd:manganese-font (deleted)':
+            info = Path(f'/proc/{renderer}/fdinfo/{fd.name}').read_text()
+            flags = next(line.split()[1] for line in info.splitlines() if line.startswith('flags:'))
+            if int(flags, 8) & os.O_ACCMODE != os.O_RDONLY:
+                raise RuntimeError('writable renderer font')
             with fd.open('rb') as font:
                 if fcntl.fcntl(font, fcntl.F_GET_SEALS) & seals != seals:
                     raise RuntimeError('unsealed font')
@@ -69,7 +86,23 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
     return browser, network, renderer
 
 
-def run_browser(binary: Path, profile: Path, port: int, trace: Path | None) -> None:
+def busy_renderer(client: Cdp, page: str, pid: int) -> None:
+    def user_ticks() -> int:
+        return int(Path(f'/proc/{pid}/task/{pid}/stat').read_text().rsplit(')', 1)[1].split()[11])
+
+    target = user_ticks() + max(1, os.sysconf('SC_CLK_TCK') // 10)
+    client.next_id += 1
+    client.socket.send_text(json.dumps({'id': client.next_id, 'sessionId': page, 'method': 'Runtime.evaluate',
+                                        'params': {'expression': 'for (;;) {}'}}))
+    deadline = time.monotonic() + 3
+    while user_ticks() < target:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('renderer did not enter the busy loop')
+        time.sleep(0.01)
+    print('renderer main thread busy in infinite JavaScript evaluation')
+
+
+def run_browser(binary: Path, profile: Path, port: int, trace: Path | None, *, busy: bool) -> None:
     command = [binary, ROOT / 'crates/asm-headless-fetch/data/root.der',
                f'--user-data-dir={profile}', f'--disk-cache-dir={profile}/cache',
                f'--proxy-server=socks5://127.0.0.1:{port}']
@@ -86,7 +119,7 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None) -> N
         if not isinstance(endpoint, str):
             raise RuntimeError(f'missing browser WebSocket: {version}')
         initial = roles(binary, process.pid)
-        if not trace:
+        if not trace and not busy:
             controls(initial[2], profile, port)
         with closing(Cdp(endpoint)) as client:
             page = client.page()
@@ -98,6 +131,8 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None) -> N
             print('SOCKS redirect committed in Blink and inspected through CDP')
             if roles(binary, process.pid) != initial:
                 raise RuntimeError('initial roles changed during first load')
+            if busy:
+                busy_renderer(client, page, initial[2])
         started = time.monotonic()
         deadline = started + appliance.CLOSE_DEADLINE_SECONDS
         with closing(WebSocket(endpoint)) as socket:
@@ -143,6 +178,25 @@ def compare(root: Path, binary: Path) -> None:
         raise SystemExit(1)
 
 
+def renderer_hangup(binary: Path) -> None:
+    browser, renderer = socket.socketpair()
+    with browser, renderer:
+        process = subprocess.Popen([binary, '--renderer-role'], stdin=renderer, start_new_session=True)
+        try:
+            renderer.close()
+            browser.settimeout(5)
+            if browser.recv(1) != b'\x01':
+                raise RuntimeError('missing confined renderer greeting')
+            browser.close()
+            if process.wait(timeout=5):
+                raise RuntimeError('renderer failed after IPC hangup')
+            print('renderer exited on IPC hangup with launcher alive')
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
 def main() -> None:
     mode, launcher = sys.argv[1:]
     binary = Path(launcher)
@@ -150,20 +204,22 @@ def main() -> None:
         raise RuntimeError('expected a private x86-64 container')
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        trace = None
-        if mode == 'abi-check':
-            trace = root / 'abi/page'
-            trace.mkdir(parents=True)
+        if mode != 'abi-check':
+            renderer_hangup(binary)
         with ThreadingHTTPServer(('127.0.0.1', 0), RelayPage) as server:
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             try:
-                run_browser(binary, root / 'profile', server.server_port, trace)
+                for case in ('page', 'busy'):
+                    trace = root / 'abi' / case if mode == 'abi-check' else None
+                    if trace:
+                        trace.mkdir(parents=True)
+                    run_browser(binary, root / case, server.server_port, trace, busy=case == 'busy')
             finally:
                 server.shutdown()
                 thread.join()
-        if trace:
-            compare(trace.parent, binary)
+        if mode == 'abi-check':
+            compare(root / 'abi', binary)
 
 
 if __name__ == '__main__':

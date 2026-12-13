@@ -59,7 +59,17 @@ impl Engine {
 
     pub(crate) fn open_with_deadline(path: &str, read_only: bool, triggers_enabled: bool, views_enabled: bool,
         deadline: Option<Instant>) -> Result<Self, i32> {
-        let startup_io = deadline.map(|deadline| Arc::new(turso_core::UnixIO::with_open_deadline(deadline)));
+        let startup_io = deadline.map(|deadline| Arc::new(turso_core::UnixIO::with_open_deadline(deadline, |path, flags, limit| {
+            use services::file_task::DatabaseMode;
+            let mode = if flags.contains(OpenFlags::ReadOnly) {
+                DatabaseMode::ReadOnly
+            } else if flags.contains(OpenFlags::Create) {
+                DatabaseMode::OpenOrCreate
+            } else {
+                DatabaseMode::ReadWrite
+            };
+            services::file_task::open_database(path, mode, limit)
+        })));
         let io: Arc<dyn IO> = match &startup_io {
             Some(io) => io.clone(),
             None => Arc::new(PlatformIO::new().map_err(|error| error_code(&error))?),
