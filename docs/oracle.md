@@ -733,10 +733,13 @@ The worker reads, replaces, evicts and clears entries and invalidates
 retains partition selection, validation policy and in-flight coordination.
 Local transport keeps the in-process cache and directory-relative index removal.
 
-The process restart test renames the pinned directory after startup and puts
-a decoy entry at the old path. Reads, clearing and publication must still
-reach the original directory and leave the decoy untouched. The sandbox
-probe also checks that an index directory symlink cannot redirect removal.
+The process restart test first caches a document on the original path. It then
+renames the pinned directory after a later startup and puts a decoy entry at the
+old path. Decision 23 requires the pathname to resolve to the pinned inode, so
+the displaced session fetches from the origin and leaves the decoy untouched.
+After restoring the directory path, the next session reads the original cached
+response, clears the cache, and persists a replacement across restart. The
+sandbox probe also checks that an index directory symlink cannot redirect removal.
 
 The committed-document resource API shares the profile disk cache with navigation.
 Buffered GETs use the committed document's schemeful partition. Cached responses

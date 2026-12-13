@@ -701,6 +701,8 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);
     let mut process = smol::process::Command::new("python3");
     process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+    let can_displace_cache = matches!((transport, fixture), (CacheProbeTransport::Process, DiskCacheProbe::Plain));
+    if can_displace_cache { process.arg("--displace-cache"); }
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
     if matches!(fixture, DiskCacheProbe::Gzip) { process.arg("--gzip"); }
     if matches!(fixture, DiskCacheProbe::Stacked) { process.arg("--stacked"); }
@@ -717,7 +719,11 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
     let relay: SocketAddr = cache_probe_step("SOCKS address", async { responses.next().await.transpose() })
         .expect("the probe publishes its SOCKS address").parse().unwrap();
     while let Some(start) = cache_probe_step("next browser or EOF", async { responses.next().await.transpose() }) {
-        assert_eq!(start, "start");
+        let challenge = match start.as_str() {
+            "start" => false,
+            "start-displaced-cache" if can_displace_cache => true,
+            _ => panic!("unexpected cache probe command {start}"),
+        };
         let counter = Arc::new(ConnectionCounter::default());
         let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")), adblock_seed: None, hsts_preloads: None };
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -725,7 +731,6 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
             CacheProbeTransport::Local => NavigationService::start_with_profile_storage(address, relay, Arc::clone(&counter), fixture_tls, storage),
             CacheProbeTransport::Process => NavigationService::start_with_profile_and_network_role(address, storage, profile_witness_role(relay)),
         }.unwrap();
-        let challenge = matches!((transport, fixture), (CacheProbeTransport::Process, DiskCacheProbe::Plain));
         let directory = root.join("disk/Default/Cache/Cache_Data");
         let pinned = root.join("pinned-cache");
         if challenge {

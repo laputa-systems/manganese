@@ -63,9 +63,9 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disa
 
 @contextmanager
 def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = (),
-                    disk_size: int | None = None, net_log: Path | None = None) -> Iterator[Cdp]:
+                    disk_size: int | None = None, net_log: Path | None = None, displace_cache: bool = False) -> Iterator[Cdp]:
     if browser is None:
-        print('start', flush=True)
+        print('start-displaced-cache' if displace_cache else 'start', flush=True)
         launch = nullcontext(Cdp.connect(input()))
     else:
         launch = frozen_browser(browser, profile, disk, relay, disable_features=disable_features, disk_size=disk_size, net_log=net_log)
@@ -112,12 +112,15 @@ def main() -> None:
     parser.add_argument('root', type=Path, help='isolated scratch directory for the profile and cache')
     parser.add_argument('--frozen-browser', type=Path, help='extracted Hydrogen chrome executable')
     parser.add_argument('--all-frozen', action='store_true', help='use frozen Chromium for every session')
-    coding = parser.add_mutually_exclusive_group()
-    coding.add_argument('--gzip', action='store_true', help='serve gzip-encoded documents')
-    coding.add_argument('--stacked', action='store_true', help='serve gzip then deflate encoded documents')
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument('--gzip', action='store_true', help='serve gzip-encoded documents')
+    variant.add_argument('--stacked', action='store_true', help='serve gzip then deflate encoded documents')
+    variant.add_argument('--displace-cache', action='store_true', help='probe a displaced cache directory in one candidate session')
     args = parser.parse_args()
     if args.all_frozen and args.frozen_browser is None:
         parser.error('--all-frozen requires --frozen-browser')
+    if args.all_frozen and args.displace_cache:
+        parser.error('--displace-cache requires a candidate session')
     root = args.root.resolve(strict=True)
     profile, disk = root / 'profile', root / 'disk'
     fixture.LOG = root / 'relays.jsonl'
@@ -200,6 +203,10 @@ def main() -> None:
                 check_request(client, 'validate', False, 'validate-2', ['/first', '/validate'])
         middle = args.frozen_browser if args.all_frozen else None
         expected = ['/first']
+        if args.displace_cache:
+            expected.append('/first')
+            with browser_session(None, profile, disk, relay, displace_cache=True) as client:
+                check_request(client, 'first', False, 'first-2', expected)
         if encoded_mode:
             check_stored_encoding(b'first-1')
             expected.append('/validate')
