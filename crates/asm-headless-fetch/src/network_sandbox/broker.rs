@@ -326,6 +326,8 @@ impl Policy {
                         fs::fcntl_setfl(&fd, fs::fcntl_getfl(&fd)? - OFlags::NONBLOCK)?;
                     }
                     fd
+                } else if file.to_bytes().starts_with(b"/") {
+                    fs::open(file, flags, mode)?
                 } else {
                     fs::openat(dir, file, flags, mode)?
                 });

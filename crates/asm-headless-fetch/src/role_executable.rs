@@ -15,25 +15,24 @@ static ROLE_EXECUTABLE: OnceLock<File> = OnceLock::new();
 /// Returns an error if the executable cannot be opened, or initialization has
 /// already completed.
 pub fn initialize_role_executable() -> io::Result<()> {
-    let image = open_path("/proc/self/exe")?;
+    let image = File::open("/proc/self/exe")?;
     let image = if is_musl_loader(&image)? {
         // Under `ld-musl-x86_64.so.1 <product>`, /proc/self/exe names the loader and argv[0] names the product.
         let path = std::env::args_os().next().ok_or_else(|| io::Error::other("missing product executable argument"))?;
-        open_path(path)?
+        File::open(path)?
     } else { image };
     ROLE_EXECUTABLE.set(image).map_err(|_| io::Error::other("product executable is already initialized"))
 }
 
-fn open_path(path: impl rustix::path::Arg) -> io::Result<File> {
-    Ok(File::from(rustix::fs::open(path, rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?))
-}
-
 fn is_musl_loader(image: &File) -> io::Result<bool> {
     let image = rustix::fs::fstat(image)?;
-    match rustix::fs::stat("/lib/ld-musl-x86_64.so.1") {
-        Ok(loader) => Ok((image.st_dev, image.st_ino) == (loader.st_dev, loader.st_ino)),
-        Err(rustix::io::Errno::NOENT) => Ok(false),
-        Err(error) => Err(error.into()),
+    match File::open("/lib/ld-musl-x86_64.so.1") {
+        Ok(loader) => {
+            let loader = rustix::fs::fstat(loader)?;
+            Ok((image.st_dev, image.st_ino) == (loader.st_dev, loader.st_ino))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

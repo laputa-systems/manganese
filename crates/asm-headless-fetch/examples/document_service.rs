@@ -24,6 +24,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     asm_headless_fetch::initialize_role_executable()?;
+    let epoll = rustix::event::epoll::create(rustix::event::epoll::CreateFlags::empty())?;
+    rustix::io::fcntl_setfd(&epoll, rustix::io::FdFlags::CLOEXEC)?;
+    smol::initialize_stream_reactor_with_epoll(epoll)?;
     let environment = startup::Environment::read()?;
     let trace_network = environment.trace_network;
     let profile = browser.navigation_profile(environment)?;

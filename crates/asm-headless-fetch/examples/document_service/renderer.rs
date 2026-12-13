@@ -57,7 +57,8 @@ unsafe extern "C" fn notify(state: *mut c_void, client: u32, message: *const u8,
 
 fn asset(name: &std::ffi::CStr, data: &[u8]) -> io::Result<std::fs::File> {
     use rustix::fs::{memfd_create, MemfdFlags};
-    let mut file = std::fs::File::from(memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::NOEXEC_SEAL)?);
+    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING | MemfdFlags::NOEXEC_SEAL;
+    let mut file = std::fs::File::from(memfd_create(name, flags)?);
     file.write_all(data)?;
     Ok(file)
 }
@@ -77,15 +78,20 @@ fn launch(script: bool) -> io::Result<()> {
     let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET;
     // SAFETY: the single-threaded launcher changes only its own namespace membership.
     if unsafe { libc::unshare(flags) } != 0 { return Err(io::Error::last_os_error()); }
-    std::fs::write("/proc/self/setgroups", "deny")?;
-    std::fs::write("/proc/self/uid_map", format!("1000 {uid} 1"))?;
-    std::fs::write("/proc/self/gid_map", format!("1000 {gid} 1"))?;
+    write_mapping("/proc/self/setgroups", "deny")?;
+    write_mapping("/proc/self/uid_map", &format!("1000 {uid} 1"))?;
+    write_mapping("/proc/self/gid_map", &format!("1000 {gid} 1"))?;
     let mut child = std::process::Command::new("/proc/self/exe");
     child.arg("--type=renderer").env_clear();
     if !script { child.arg("--disable-javascript"); }
     let status = child.status()?;
     if !status.success() { return Err(io::Error::other(format!("renderer exited with {status}"))); }
     Ok(())
+}
+
+fn write_mapping(path: &str, value: &str) -> io::Result<()> {
+    let fd = rustix::fs::open(path, rustix::fs::OFlags::WRONLY, rustix::fs::Mode::empty())?;
+    std::fs::File::from(fd).write_all(value.as_bytes())
 }
 
 fn confine() -> io::Result<()> {
@@ -149,13 +155,21 @@ unsafe extern "C" fn manganese_blink_lifecycle(state: *mut c_void, kind: u32, ur
     0
 }
 
+struct Reader<'a>(&'a UnixStream);
+
+impl Read for Reader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        Ok(rustix::io::retry_on_intr(|| rustix::io::read(self.0, &mut *buffer))?)
+    }
+}
+
 fn field(socket: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>> {
     let mut size = [0; 4];
-    socket.read_exact(&mut size)?;
+    Reader(socket).read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
     if size > limit { return Err(io::Error::other("renderer field too large")); }
     let mut bytes = vec![0; size];
-    socket.read_exact(&mut bytes)?;
+    Reader(socket).read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -179,9 +193,9 @@ unsafe extern "C" fn fetch(state: *mut c_void, css: bool, url: *const u8, length
 fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     socket.write_all(&[1])?;
     let mut status = [0; 4];
-    let n = socket.read(&mut status)?;
+    let n = Reader(socket).read(&mut status)?;
     if n == 0 { return Ok(()); }
-    socket.read_exact(&mut status[n..])?;
+    Reader(socket).read_exact(&mut status[n..])?;
     let url = CString::new(field(socket, 65535)?)?;
     let mime = CString::new(field(socket, 8192)?)?;
     let body = field(socket, 64 << 20)?;
@@ -201,9 +215,9 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
             return Err(io::Error::other("inspector notification failed"));
         }
         let mut kind = [0];
-        if socket.read(&mut kind)? == 0 { return Ok(()); }
+        if Reader(socket).read(&mut kind)? == 0 { return Ok(()); }
         let mut client = [0; 4];
-        socket.read_exact(&mut client)?;
+        Reader(socket).read_exact(&mut client)?;
         let client = u32::from_le_bytes(client);
         match kind[0] {
             0 => (),
@@ -215,7 +229,7 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
             _ => return Err(io::Error::other("invalid renderer request")),
         }
         let mut id = [0; 4];
-        socket.read_exact(&mut id)?;
+        Reader(socket).read_exact(&mut id)?;
         let method = CString::new(field(socket, 128)?)?;
         let data = field(socket, 32 << 20)?;
         if method.as_bytes() == b"Page.captureScreenshot" {

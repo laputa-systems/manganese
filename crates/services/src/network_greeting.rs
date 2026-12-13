@@ -1,9 +1,8 @@
-use std::io::{self, IoSliceMut, Write};
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, poll};
-use rustix::net::{RecvAncillaryBuffer, RecvFlags, ReturnFlags, recvmsg};
 use rustix::time::{ClockId, clock_gettime};
 
 const GREETING_BYTES: usize = 80;
@@ -57,16 +56,15 @@ pub(super) fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<u32>
             Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
             result => { result?; }
         }
-        let mut iov = [IoSliceMut::new(pending)];
-        let message = match recvmsg(stream, &mut iov, &mut RecvAncillaryBuffer::default(), RecvFlags::DONTWAIT) {
-            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
+        let (count, handle) = match crate::bootstrap::receive_chunk(stream, pending) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
             result => result?,
         };
-        if message.flags.contains(ReturnFlags::CTRUNC) {
+        if handle.is_some() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected handle on network greeting"));
         }
-        if message.bytes == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
-        pending = &mut pending[message.bytes..];
+        if count == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
+        pending = &mut pending[count..];
     }
     let ticks = i64::from_le_bytes(data[8..16].try_into().expect("channel header timestamp"));
     let portals = u32::from_le_bytes(data[52..56].try_into().expect("initial portal count"));
@@ -108,6 +106,19 @@ mod tests {
         let (mut child, broker) = UnixStream::pair().unwrap();
         child.write_all(&FROZEN[..40]).unwrap();
         assert_eq!(receive(&broker, Duration::from_millis(50)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn rejects_excess_descriptors_without_consuming_the_next_greeting() {
+        let (mut child, broker) = UnixStream::pair().unwrap();
+        let handles = [child.as_fd(); 3];
+        let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
+        let mut control = SendAncillaryBuffer::new(&mut storage);
+        assert!(control.push(SendAncillaryMessage::ScmRights(&handles)));
+        assert_eq!(sendmsg(&child, &[IoSlice::new(FROZEN)], &mut control, SendFlags::NOSIGNAL).unwrap(), FROZEN.len());
+        child.write_all(FROZEN).unwrap();
+        assert_eq!(receive(&broker, Duration::from_secs(1)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        receive(&broker, Duration::from_secs(1)).unwrap();
     }
 
     #[test]
