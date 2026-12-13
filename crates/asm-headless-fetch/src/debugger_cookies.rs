@@ -1,7 +1,7 @@
 use std::io;
 use std::time::SystemTime;
 
-use devtools_endpoint::cookie_access::{CookieDetails, CookieError, CookieMethod, CookieReply};
+use devtools_endpoint::cookie_access::{CookieDetails, CookieError, CookieMethod, CookieReply, MAX_COOKIE_MANAGEMENT_REQUEST};
 use profile_cookies::{CanonicalCookie, ChromeTime, PartitionKey, Priority, SameSite, SourceScheme, SourceType};
 use serde::{Deserialize, Serialize};
 use serde_json_lenient::Value;
@@ -12,12 +12,11 @@ use crate::network_role::cookie_persistence::CookieRow;
 const UNIX_EPOCH_MICROS: i64 = 11_644_473_600_000_000;
 pub(crate) const DELETE_BATCH: usize = 128;
 pub(crate) const SET_BATCH: usize = 32;
-const MAX_MANAGEMENT_REQUEST: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {
     All,
-    Set { cookies: Vec<(CookieRow, String)>, single: bool },
+    Set { cookies: Vec<CookieRow>, single: bool },
     Delete(Option<DeleteFilter>),
 }
 
@@ -49,6 +48,20 @@ impl DeleteFilter {
 struct Partition {
     top_level_site: String,
     has_cross_site_ancestor: bool,
+}
+
+impl Partition {
+    fn site(&self) -> Option<String> {
+        let mut url = Url::parse(&self.top_level_site).ok()?;
+        url = match url.scheme() {
+            "filesystem" => Url::parse(&manganese_url::filesystem_url::parse(&self.top_level_site)?.origin).ok()?,
+            "blob" => Url::parse(&url.origin().ascii_serialization()).ok()?,
+            _ => url,
+        };
+        let site = net_policy::site::SchemefulSite::of_url(&url)?;
+        matches!(site.scheme(), "http" | "https" | "file" | "ftp" | "ws" | "wss")
+            .then(|| format!("{}://{}", site.scheme(), site.host()))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -101,30 +114,48 @@ fn http_url(url: &str) -> Option<Url> {
     matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
+fn debugger_origin(domain: &str, secure: bool) -> Option<Url> {
+    let host = domain.trim_start_matches('.');
+    let scheme = if secure { "https" } else { "http" };
+    if let Some(url) = http_url(&format!("{scheme}://{host}")) {
+        return Some(url);
+    }
+    let mut url = Url::parse(&format!("cookie://{}", host.replace(' ', "%20"))).ok()?;
+    // Chromium accepts escaped spaces in debugger cookie hosts. The URL
+    // parser only preserves them in opaque hosts, which are never requested.
+    let host = url.host_str()?.to_ascii_lowercase();
+    if !host.contains("%20") {
+        return None;
+    }
+    url.set_host(Some(&host)).ok()?;
+    Some(url)
+}
+
 impl SetCookie {
-    fn sanitize(self, now: ChromeTime) -> Result<(CookieRow, String), CookieError> {
+    fn sanitize(self, now: ChromeTime) -> Result<CookieRow, CookieError> {
         let CookieFields { url, mut domain, path, mut secure, http_only, same_site, expires, priority,
             source_scheme, source_port, partition_key } = self.fields;
         if url.is_empty() && domain.is_empty() { return Err(invalid("At least one of the url or domain needs to be specified")); }
         let source = if url.is_empty() { None } else {
-            let url = http_url(&url).ok_or_else(|| invalid("URL must have scheme http or https"))?;
-            secure |= url.scheme() == "https";
-            if domain.is_empty() { domain = url.host_str().unwrap_or_default().to_owned(); }
-            Some(url)
+            let source = http_url(&url);
+            let scheme = source.as_ref().map(Url::scheme)
+                .or_else(|| url.trim_ascii().split_once(':').map(|(scheme, _)| scheme));
+            match scheme {
+                Some(scheme) if scheme.eq_ignore_ascii_case("https") => secure = true,
+                Some(scheme) if scheme.eq_ignore_ascii_case("http") => {}
+                _ => return Err(invalid("URL must have scheme http or https")),
+            }
+            if domain.is_empty() {
+                domain = source.as_ref().and_then(Url::host_str).ok_or_else(|| invalid("Sanitizing cookie failed"))?.to_owned();
+            }
+            source
         };
-        let host = domain.trim_start_matches('.');
-        let scheme = if secure { "https" } else { "http" };
         let sanitized = || invalid("Sanitizing cookie failed");
-        let origin = http_url(&format!("{scheme}://{host}/")).ok_or_else(sanitized)?;
-        if !origin.username().is_empty() || origin.password().is_some() || origin.port().is_some()
-            || origin.path() != "/" || origin.query().is_some() || origin.fragment().is_some() {
-            return Err(sanitized());
-        }
+        let origin = debugger_origin(&domain, secure).ok_or_else(sanitized)?;
         let partition_key = partition_key.filter(|key| !key.top_level_site.is_empty()).map(|key| {
-            let site = http_url(&key.top_level_site).and_then(|url| net_policy::site::SchemefulSite::of_url(&url))
+            let top_level_site = key.site()
                 .ok_or_else(|| invalid("Deserializing cookie partition key failed"))?;
-            Ok(PartitionKey { top_level_site: format!("{}://{}", site.scheme(), site.host()),
-                has_cross_site_ancestor: key.has_cross_site_ancestor })
+            Ok(PartitionKey { top_level_site, has_cross_site_ancestor: key.has_cross_site_ancestor })
         }).transpose()?;
         let zero = ChromeTime::from_windows_epoch_micros(0);
         let expiry = expires.filter(|expiry| *expiry >= 0.0).map_or(zero, |expiry| {
@@ -154,15 +185,13 @@ impl SetCookie {
             }
             cookie.source_port = port;
         }
-        let mut simulated = origin;
-        simulated.set_scheme("https").map_err(|()| sanitized())?;
-        Ok(((&cookie).into(), simulated.into()))
+        Ok((&cookie).into())
     }
 }
 
 impl Operation {
     pub(crate) fn decode(method: CookieMethod, browser: bool, message: &[u8]) -> Result<Self, CookieError> {
-        if message.len() > MAX_MANAGEMENT_REQUEST { return Err(invalid("Cookie command exceeds the request limit")); }
+        if message.len() > MAX_COOKIE_MANAGEMENT_REQUEST { return Err(invalid("Cookie command exceeds the request limit")); }
         let mut message: Value = serde_json_lenient::from_slice(message).map_err(|_| invalid("Invalid parameters"))?;
         let params_value = message.as_object_mut().and_then(|message| message.remove("params")).unwrap_or_else(|| Value::Object(Default::default()));
         if matches!(method, CookieMethod::StorageGet | CookieMethod::StorageSet | CookieMethod::StorageClear)
@@ -177,11 +206,11 @@ impl Operation {
             CookieMethod::Set | CookieMethod::SetMany | CookieMethod::StorageSet => {
                 let single = matches!(method, CookieMethod::Set);
                 let cookies = if single { vec![params::<SetCookie>(params_value)?] } else { params::<SetCookies>(params_value)?.cookies };
-                let now = ChromeTime::from_system_time(SystemTime::now());
-                let cookies = cookies.into_iter().map(|cookie| cookie.sanitize(now)).collect::<Result<_, _>>()
+                let cookies = cookies.into_iter().map(|cookie| cookie.sanitize(ChromeTime::from_system_time(SystemTime::now())))
+                    .collect::<Result<_, _>>()
                     .map_err(|error| if single { error } else { invalid("Invalid cookie fields") })?;
                 let operation = Self::Set { cookies, single };
-                if serde_json_lenient::to_vec(&operation).map_err(|_| CookieError::StoreUnavailable)?.len() > MAX_MANAGEMENT_REQUEST {
+                if serde_json_lenient::to_vec(&operation).map_err(|_| CookieError::StoreUnavailable)?.len() > MAX_COOKIE_MANAGEMENT_REQUEST {
                     return Err(invalid("Cookie command exceeds the request limit"));
                 }
                 Ok(operation)
@@ -204,8 +233,8 @@ impl Operation {
             Self::All => Reply::All(jar.inspect().iter().map(CookieRow::from).collect()),
             Self::Set { cookies, single } => {
                 let mut included = true;
-                for (row, url) in cookies {
-                    included &= jar.set_canonical(row.try_into()?, &Url::parse(&url).map_err(io::Error::other)?);
+                for row in cookies {
+                    included &= jar.set_debugger_cookie(row.try_into()?);
                 }
                 if single { Reply::Success(included) } else { Reply::Done }
             }

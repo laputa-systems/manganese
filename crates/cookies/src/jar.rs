@@ -100,8 +100,17 @@ impl Jar {
         cookies
     }
 
-    pub fn set(&mut self, mut cookie: CanonicalCookie, source_url: &Url, options: &CookieOptions) -> AccessResult {
-        let mut access = is_set_permitted_in_context(&cookie, source_url, options, self.now);
+    pub fn set(&mut self, cookie: CanonicalCookie, source_url: &Url, options: &CookieOptions) -> AccessResult {
+        let access = is_set_permitted_in_context(&cookie, source_url, options, self.now);
+        self.insert(cookie, options, access)
+    }
+
+    pub(crate) fn set_debugger_cookie(&mut self, cookie: CanonicalCookie, options: &CookieOptions) -> AccessResult {
+        let access = crate::cookie::debugger_set_access(&cookie, options, self.now);
+        self.insert(cookie, options, access)
+    }
+
+    fn insert(&mut self, mut cookie: CanonicalCookie, options: &CookieOptions, mut access: AccessResult) -> AccessResult {
         let creation = if cookie.creation.is_null() { ChromeTime::from_windows_epoch_micros(self.now()) } else { cookie.creation };
         cookie.creation = creation;
         let already_expired = is_expired(&cookie, creation.windows_epoch_micros());

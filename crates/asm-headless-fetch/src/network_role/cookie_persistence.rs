@@ -470,13 +470,12 @@ impl Actor {
         Ok(match operation {
             Operation::All => Reply::All(self.jar.inspect().map_err(io::Error::other)?.iter().map(CookieRow::from).collect()),
             Operation::Set { cookies, single } => {
-                let mut cookies = cookies.into_iter().map(|(row, url)| {
-                    Ok((row.try_into()?, url::Url::parse(&url).map_err(io::Error::other)?))
-                }).collect::<io::Result<Vec<_>>>()?.into_iter().peekable();
+                let mut cookies = cookies.into_iter().map(CanonicalCookie::try_from)
+                    .collect::<io::Result<Vec<_>>>()?.into_iter().peekable();
                 let mut included = true;
                 while cookies.peek().is_some() {
                     let batch = cookies.by_ref().take(debugger_cookies::SET_BATCH).collect();
-                    let pending = self.jar.set_canonical(batch).map_err(io::Error::other)?;
+                    let pending = self.jar.set_debugger_cookies(batch).map_err(io::Error::other)?;
                     included &= persist(socket, pending).await?;
                 }
                 if single { Reply::Success(included) } else { Reply::Done }

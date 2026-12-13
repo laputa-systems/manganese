@@ -387,7 +387,7 @@ fn an_invalid_partition_key_deletes_only_its_rows() {
     let path = scratch("partition");
     write(&path, &[cookie("a", "profile.test"), cookie("b", "profile.test")]);
     let mut store = CookieStore::open(&path, config(SessionCookies::Restore)).expect("opens");
-    for site in ["https://sub.top.test", "https://top.test:8443", "https://Top.test", "ftp://top.test"] {
+    for site in ["https://sub.top.test", "https://top.test:8443", "https://Top.test", "ftp://top.test:2121", "data://"] {
         let mut bad = cookie("bad", "profile.test");
         bad.partition_key = Some(PartitionKey { top_level_site: site.to_string(), has_cross_site_ancestor: false });
         store.insert_row(&StoredRow::from_cookie(&bad, Some(&CookieCrypto::posix()))).expect("inserted");
@@ -398,6 +398,19 @@ fn an_invalid_partition_key_deletes_only_its_rows() {
     assert_eq!(loaded, vec![cookie("a", "profile.test"), cookie("b", "profile.test")]);
     let rows = query(&path, "SELECT count(*) FROM cookies");
     assert_eq!(rows[0][0].int64(), 2, "the rows with invalid partition keys were deleted");
+}
+
+#[test]
+fn non_http_debugger_partition_keys_survive_reopen() {
+    let path = scratch("debugger-partitions");
+    let cookies = ["file://", "file://server", "ftp://top.test", "ws://top.test", "wss://top.test"]
+        .map(|site| {
+            let mut cookie = cookie("partitioned", "profile.test");
+            cookie.partition_key = Some(PartitionKey { top_level_site: site.into(), has_cross_site_ancestor: false });
+            cookie
+        });
+    write(&path, &cookies);
+    assert_eq!(reload(&path, SessionCookies::Restore), (sorted(cookies.into()), Vec::new()));
 }
 
 #[test]

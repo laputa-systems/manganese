@@ -253,9 +253,9 @@ def main() -> None:
         name = cases[0]['name']
         want = reference['observed'][name]['cookie_management']
         got = raw['observed'][name]['cookie_management']
-        for label, expected in want.items():
-            if got.get(label) != expected:
-                raise ValueError(f'{label}: expected {expected}, received {got.get(label)}')
+        differences = [label for label in sorted(want.keys() | got.keys()) if got.get(label) != want.get(label)]
+        if differences:
+            raise ValueError(f'{len(differences)} cookie management differences in {result["run_dir"]}: {", ".join(differences)}')
         print(f'Cookie management matched Hydrogen on {len(want)} observations.')
         return
     if cross_site is not None:

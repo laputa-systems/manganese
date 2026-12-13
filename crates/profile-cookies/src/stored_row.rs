@@ -71,7 +71,10 @@ fn text(bytes: &[u8]) -> Result<String, RowProblem> {
 fn is_schemeful_site(site: &[u8], registrable_domain: RegistrableDomain) -> bool {
     let Ok(site) = std::str::from_utf8(site) else { return false };
     let Some((scheme, host)) = site.split_once("://") else { return false };
-    if !matches!(scheme, "http" | "https") || host.is_empty() || host != host.to_ascii_lowercase() {
+    if scheme == "file" && host.is_empty() {
+        return true;
+    }
+    if !matches!(scheme, "http" | "https" | "file" | "ftp" | "ws" | "wss") || host.is_empty() || host != host.to_ascii_lowercase() {
         return false;
     }
     if let Some(literal) = host.strip_prefix('[') {

@@ -113,9 +113,11 @@ pub enum FieldKind {
     Double,
     Array,
     Object,
+    ArrayOf(&'static FieldKind),
+    ObjectWith(&'static [Field]),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: &'static str,
     pub kind: FieldKind,
@@ -131,93 +133,117 @@ pub enum FieldValue {
     Double(f64),
     Array(Vec<u8>),
     Object(Vec<u8>),
+    List(Vec<FieldValue>),
+    Record(Vec<Option<FieldValue>>),
 }
 
 fn failure(path: &[&str], status: Status) -> String {
     let mut message = String::from("Failed to deserialize params");
-    for name in path.iter().rev() {
+    for name in path {
         message.push('.');
         message.push_str(name);
     }
     format!("{message} - {}", status.describe())
 }
 
-fn skip_value(tokenizer: &mut Tokenizer<'_>) {
-    tokenizer.next();
-}
-
 /// Port of crdtp's DeserializerDescriptor. Unrecognized fields are skipped.
 /// The error is the `data` string of the -32602 reply.
 pub fn deserialize_params(params: Option<&[u8]>, fields: &[Field]) -> Result<Vec<Option<FieldValue>>, String> {
-    let mut values: Vec<Option<FieldValue>> = vec![None; fields.len()];
-    let mandatory = |index: usize| !fields[index].optional;
-    let bytes = params.unwrap_or_default();
-    let mut tokenizer = Tokenizer::new(bytes);
+    let mut tokenizer = Tokenizer::new(params.unwrap_or_default());
     if tokenizer.token() == Token::Done && !fields.iter().any(|field| !field.optional) {
-        return Ok(values);
+        return Ok(vec![None; fields.len()]);
     }
+    deserialize_fields(&mut tokenizer, fields, &mut Vec::new())
+}
+
+fn enter(tokenizer: &mut Tokenizer<'_>) {
     if tokenizer.token() == Token::Envelope {
         tokenizer.enter_envelope();
     }
+}
+
+fn deserialize_fields(tokenizer: &mut Tokenizer<'_>, fields: &[Field], path: &mut Vec<&'static str>)
+    -> Result<Vec<Option<FieldValue>>, String>
+{
+    let mut values = vec![None; fields.len()];
+    enter(tokenizer);
     if tokenizer.token() != Token::MapStart {
-        return Err(failure(&[], tokenizer.status(Error::CborMapStartExpected)));
+        return Err(failure(path, tokenizer.status(Error::CborMapStartExpected)));
     }
     tokenizer.next();
     while tokenizer.token() != Token::Stop {
         if tokenizer.token() != Token::String8 {
-            return Err(failure(&[], tokenizer.status(Error::CborInvalidMapKey)));
+            return Err(failure(path, tokenizer.status(Error::CborInvalidMapKey)));
         }
         let key = tokenizer.string8();
         tokenizer.next();
-        match fields.iter().position(|field| field.name.as_bytes() == key) {
-            None => skip_value(&mut tokenizer),
-            Some(index) => {
-                let field = fields[index];
-                let value = match (field.kind, tokenizer.token()) {
-                    (FieldKind::String, Token::String8) => FieldValue::String(String::from_utf8_lossy(tokenizer.string8()).into_owned()),
-                    (FieldKind::String, Token::String16) => FieldValue::String(tokenizer.string16()),
-                    (FieldKind::Utf16, Token::String8) => FieldValue::Utf16(String::from_utf8_lossy(tokenizer.string8()).encode_utf16().collect()),
-                    (FieldKind::Utf16, Token::String16) => FieldValue::Utf16(tokenizer.string16_units()),
-                    (FieldKind::Utf16, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsStringValueExpected))),
-                    (FieldKind::String, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsStringValueExpected))),
-                    (FieldKind::Bool, Token::True) => FieldValue::Bool(true),
-                    (FieldKind::Bool, Token::False) => FieldValue::Bool(false),
-                    (FieldKind::Bool, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsBoolValueExpected))),
-                    (FieldKind::Int, Token::Int32(value)) => FieldValue::Int(value),
-                    (FieldKind::Int, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsInt32ValueExpected))),
-                    (FieldKind::Double, Token::Double(value)) => FieldValue::Double(value),
-                    (FieldKind::Double, Token::Int32(value)) => FieldValue::Double(f64::from(value)),
-                    (FieldKind::Double, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsDoubleValueExpected))),
-                    (FieldKind::Array, Token::Envelope) => {
-                        let bytes = tokenizer.envelope();
-                        let mut array = Tokenizer::new(bytes);
-                        array.enter_envelope();
-                        if array.token() != Token::ArrayStart {
-                            return Err(failure(&[field.name], tokenizer.status(Error::BindingsArrayValueExpected)));
-                        }
-                        FieldValue::Array(bytes.to_vec())
-                    }
-                    (FieldKind::Array, _) => return Err(failure(&[field.name], tokenizer.status(Error::BindingsArrayValueExpected))),
-                    (FieldKind::Object, Token::Envelope) => {
-                        let bytes = tokenizer.envelope();
-                        let mut object = Tokenizer::new(bytes);
-                        object.enter_envelope();
-                        if object.token() != Token::MapStart {
-                            return Err(failure(&[field.name], tokenizer.status(Error::CborMapStartExpected)));
-                        }
-                        FieldValue::Object(bytes.to_vec())
-                    }
-                    (FieldKind::Object, _) => return Err(failure(&[field.name], tokenizer.status(Error::CborMapStartExpected))),
-                };
-                values[index] = Some(value);
-                tokenizer.next();
-            }
+        if let Some(index) = fields.iter().position(|field| field.name.as_bytes() == key) {
+            let field = fields[index];
+            path.push(field.name);
+            values[index] = Some(deserialize_field(tokenizer, field.kind, path)?);
+            path.pop();
         }
+        tokenizer.next();
     }
-    if let Some(index) = (0..fields.len()).find(|index| mandatory(*index) && values[*index].is_none()) {
-        return Err(failure(&[fields[index].name], tokenizer.status(Error::BindingsMandatoryFieldMissing)));
+    if let Some((field, _)) = fields.iter().zip(&values).find(|(field, value)| !field.optional && value.is_none()) {
+        path.push(field.name);
+        return Err(failure(path, tokenizer.status(Error::BindingsMandatoryFieldMissing)));
     }
     Ok(values)
+}
+
+fn deserialize_field(tokenizer: &mut Tokenizer<'_>, kind: FieldKind, path: &mut Vec<&'static str>)
+    -> Result<FieldValue, String>
+{
+    let bad = |tokenizer: &Tokenizer<'_>, error| Err(failure(path, tokenizer.status(error)));
+    Ok(match (kind, tokenizer.token()) {
+        (FieldKind::String, Token::String8) => FieldValue::String(String::from_utf8_lossy(tokenizer.string8()).into_owned()),
+        (FieldKind::String, Token::String16) => FieldValue::String(tokenizer.string16()),
+        (FieldKind::Utf16, Token::String8) => FieldValue::Utf16(String::from_utf8_lossy(tokenizer.string8()).encode_utf16().collect()),
+        (FieldKind::Utf16, Token::String16) => FieldValue::Utf16(tokenizer.string16_units()),
+        (FieldKind::String | FieldKind::Utf16, _) => return bad(tokenizer, Error::BindingsStringValueExpected),
+        (FieldKind::Bool, Token::True) => FieldValue::Bool(true),
+        (FieldKind::Bool, Token::False) => FieldValue::Bool(false),
+        (FieldKind::Bool, _) => return bad(tokenizer, Error::BindingsBoolValueExpected),
+        (FieldKind::Int, Token::Int32(value)) => FieldValue::Int(value),
+        (FieldKind::Int, _) => return bad(tokenizer, Error::BindingsInt32ValueExpected),
+        (FieldKind::Double, Token::Double(value)) => FieldValue::Double(value),
+        (FieldKind::Double, Token::Int32(value)) => FieldValue::Double(f64::from(value)),
+        (FieldKind::Double, _) => return bad(tokenizer, Error::BindingsDoubleValueExpected),
+        (FieldKind::Array | FieldKind::Object, token) => {
+            let (expected, error) = match kind {
+                FieldKind::Array => (Token::ArrayStart, Error::BindingsArrayValueExpected),
+                _ => (Token::MapStart, Error::CborMapStartExpected),
+            };
+            if token != Token::Envelope {
+                return bad(tokenizer, error);
+            }
+            let bytes = tokenizer.envelope();
+            let mut nested = Tokenizer::new(bytes);
+            nested.enter_envelope();
+            if nested.token() != expected {
+                return bad(tokenizer, error);
+            }
+            match kind {
+                FieldKind::Array => FieldValue::Array(bytes.to_vec()),
+                _ => FieldValue::Object(bytes.to_vec()),
+            }
+        }
+        (FieldKind::ObjectWith(fields), _) => FieldValue::Record(deserialize_fields(tokenizer, fields, path)?),
+        (FieldKind::ArrayOf(item), _) => {
+            enter(tokenizer);
+            if tokenizer.token() != Token::ArrayStart {
+                return bad(tokenizer, Error::CborArrayStartExpected);
+            }
+            tokenizer.next();
+            let mut values = Vec::new();
+            while tokenizer.token() != Token::Stop {
+                values.push(deserialize_field(tokenizer, *item, path)?);
+                tokenizer.next();
+            }
+            FieldValue::List(values)
+        }
+    })
 }
 
 #[cfg(test)]

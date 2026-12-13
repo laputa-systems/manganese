@@ -117,10 +117,11 @@ class Cdp:
                     raise
             time.sleep(0.05)
 
-    def send(self, method: str, params: dict[str, object] | None = None, session: str | None = None,
+    def send(self, method: str, params: object = None, session: str | None = None,
              timeout: float = 30.0) -> dict[str, object]:
+        """Sends a CDP command, preserving explicit parameter types for protocol probes."""
         self.next_id += 1
-        message: dict[str, object] = {"id": self.next_id, "method": method, "params": params or {}}
+        message: dict[str, object] = {"id": self.next_id, "method": method, "params": {} if params is None else params}
         if session is not None:
             message["sessionId"] = session
         self.socket.send_text(json.dumps(message))

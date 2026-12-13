@@ -1,4 +1,4 @@
-//! Public suffix queries over Chromium's embedded public suffix list.
+//! Chromium-compatible URL helpers and queries over the embedded public suffix list.
 //!
 //! ```
 //! use manganese_url::{private_domain_and_registry, same_domain_or_host, RegistryPolicy};
@@ -10,6 +10,8 @@
 use publicsuffix::{IcannList, List, Psl};
 use std::sync::OnceLock;
 use url_parser::Host;
+
+pub mod filesystem_url;
 
 const SUFFIX_DATA: &[u8] = include_bytes!("effective_tld_names.dat");
 

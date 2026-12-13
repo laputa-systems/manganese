@@ -111,12 +111,15 @@ impl StagedCookieJar {
         Ok(self.jar.inspect())
     }
 
-    /// Stages a batch of already sanitized debugger cookies with inclusive access options.
-    pub fn set_canonical(&mut self, cookies: Vec<(CanonicalCookie, url_parser::Url)>)
+    /// Stages sanitized debugger cookies as first-party HTTPS writes.
+    ///
+    /// # Errors
+    /// Returns an error if the owner is invalid or the batch exceeds the journal bound.
+    pub fn set_debugger_cookies(&mut self, cookies: Vec<CanonicalCookie>)
         -> Result<PendingCookieOperation<'_, bool>, StagedCookieError> {
         self.begin()?;
         let mut included = true;
-        for (cookie, url) in cookies { included &= self.jar.set_canonical(cookie, &url); }
+        for cookie in cookies { included &= self.jar.set_debugger_cookie(cookie); }
         self.pending(included)
     }
 

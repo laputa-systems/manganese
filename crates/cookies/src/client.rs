@@ -156,10 +156,11 @@ impl CookieJar {
         self.jar.live_cookies()
     }
 
-    /// Stores an already sanitized debugger cookie with inclusive access options.
-    pub fn set_canonical(&mut self, cookie: CanonicalCookie, url: &Url) -> bool {
+    /// Stores a debugger cookie validated against its synthesized origin as a
+    /// first-party HTTPS write. The caller must sanitize the cookie first.
+    pub fn set_debugger_cookie(&mut self, cookie: CanonicalCookie) -> bool {
         self.refresh_time();
-        self.jar.set(cookie, url, &first_party()).status.is_include()
+        self.jar.set_debugger_cookie(cookie, &first_party()).status.is_include()
     }
 
     /// Removes up to `limit` cookies matching the supplied filter.

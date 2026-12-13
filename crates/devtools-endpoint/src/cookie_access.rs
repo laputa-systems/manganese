@@ -2,10 +2,12 @@
 
 use std::sync::{Arc, Weak};
 use smol::channel::Receiver;
-use crate::cbor::{Token, Tokenizer};
 use crate::cdp::Answer;
 use crate::dispatchable::{Dispatchable, Field, FieldKind, FieldValue, deserialize_params};
 use crate::handler::{Handler, Session, SessionSink};
+
+/// Maximum encoded request size for cookie management.
+pub const MAX_COOKIE_MANAGEMENT_REQUEST: usize = 4 * 1024 * 1024;
 
 /// A canonical cookie exposed by Network.getCookies.
 pub struct CookieDetails {
@@ -160,20 +162,22 @@ fn cookies_reply(id: i32, cookies: &[CookieDetails]) -> Vec<u8> {
 
 impl CookieMethod {
     fn validate(self, params: Option<&[u8]>) -> Result<(), String> {
-        use FieldKind::{Array, Bool, Double, Int, Object, String};
-        let required = |name, kind| Field { name, kind, optional: false };
-        let optional = |name, kind| Field { name, kind, optional: true };
-        let location = [optional("url", String), optional("domain", String), optional("path", String)];
-        let context = optional("browserContextId", String);
-        let partition = optional("partitionKey", Object);
-        let cookies = required("cookies", Array);
-        let set = [required("name", String), required("value", String), location[0], location[1], location[2],
+        use FieldKind::{ArrayOf, Bool, Double, Int, ObjectWith, String};
+        const fn required(name: &'static str, kind: FieldKind) -> Field { Field { name, kind, optional: false } }
+        const fn optional(name: &'static str, kind: FieldKind) -> Field { Field { name, kind, optional: true } }
+        const LOCATION: [Field; 3] = [optional("url", String), optional("domain", String), optional("path", String)];
+        const PARTITION: Field = optional("partitionKey", ObjectWith(&[
+            required("hasCrossSiteAncestor", Bool), required("topLevelSite", String),
+        ]));
+        const SET: &[Field] = &[required("name", String), required("value", String), LOCATION[0], LOCATION[1], LOCATION[2],
             optional("secure", Bool), optional("httpOnly", Bool), optional("sameSite", String), optional("expires", Double),
-            optional("priority", String), optional("sourceScheme", String), optional("sourcePort", Int), partition];
-        let delete = [required("name", String), location[0], location[1], location[2], partition];
+            optional("priority", String), optional("sourceScheme", String), optional("sourcePort", Int), PARTITION];
+        let context = optional("browserContextId", String);
+        let cookies = required("cookies", ArrayOf(&ObjectWith(SET)));
+        let delete = [required("name", String), LOCATION[0], LOCATION[1], LOCATION[2], PARTITION];
         let fields: &[Field] = match self {
-            Self::GetAll | Self::Clear => &[],
-            Self::Set => &set,
+            Self::GetAll | Self::Clear => return Ok(()),
+            Self::Set => SET,
             Self::SetMany => &[cookies],
             Self::Delete => &delete,
             Self::StorageGet | Self::StorageClear => &[context],
@@ -215,6 +219,9 @@ impl Handler {
             Session::Browser => return None,
         };
         if let Some(method) = method {
+            if message.len() > MAX_COOKIE_MANAGEMENT_REQUEST {
+                return Some(Answer { reply: error(id, -32602, "Cookie command exceeds the request limit", None), enabled_network: false });
+            }
             if let Err(data) = method.validate(command.params()) {
                 return Some(Answer { reply: error(id, -32602, "Invalid parameters", Some(&data)), enabled_network: false });
             }
@@ -222,27 +229,19 @@ impl Handler {
             drop(sender.try_send(CookieQuery { command, id, sink: Arc::downgrade(sink), closed, session_closed, answered: false }));
             return Some(Answer { reply: Vec::new(), enabled_network: false });
         }
-        let fields = [Field { name: "urls", kind: FieldKind::Array, optional: true }];
-        let values = match deserialize_params(command.params(), &fields) {
+        let fields = [Field { name: "urls", kind: FieldKind::ArrayOf(&FieldKind::String), optional: true }];
+        let mut values = match deserialize_params(command.params(), &fields) {
             Ok(values) => values,
             Err(data) => return Some(Answer { reply: error(id, -32602, "Invalid parameters", Some(&data)), enabled_network: false }),
         };
-        let urls = if let Some(FieldValue::Array(bytes)) = &values[0] {
-            let mut tokenizer = Tokenizer::new(bytes);
-            tokenizer.enter_envelope();
-            tokenizer.next();
-            let mut urls = Vec::new();
-            while tokenizer.token() != Token::Stop {
-                let value = match tokenizer.token() {
-                    Token::String8 => String::from_utf8_lossy(tokenizer.string8()).into_owned(),
-                    Token::String16 => tokenizer.string16(),
-                    _ => return Some(Answer { reply: error(id, -32602, "Invalid parameters", Some("urls must contain strings")), enabled_network: false }),
-                };
-                if urls.len() == 64 { return Some(Answer { reply: error(id, -32602, "Too many cookie URLs", None), enabled_network: false }); }
-                urls.push(value);
-                tokenizer.next();
+        let urls = if let Some(FieldValue::List(items)) = values[0].take() {
+            if items.len() > 64 {
+                return Some(Answer { reply: error(id, -32602, "Too many cookie URLs", None), enabled_network: false });
             }
-            urls
+            items.into_iter().map(|item| {
+                let FieldValue::String(url) = item else { unreachable!("the URL array has string items") };
+                url
+            }).collect()
         } else { vec![page_url.clone()] };
         let command = CookieCommand::Get { urls, page_url };
         let query = CookieQuery { command, id, sink: Arc::downgrade(sink), closed, session_closed, answered: false };

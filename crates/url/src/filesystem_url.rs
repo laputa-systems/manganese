@@ -1,5 +1,9 @@
+//! Canonical components of Chromium's `filesystem:` URLs.
+
 use url_parser::{Origin, Position, Url};
 
+/// The outer path and serialized inner origin of a parsed filesystem URL.
+#[derive(Debug)]
 pub struct FilesystemUrl {
     pub spec: String,
     pub path: String,
@@ -9,6 +13,7 @@ pub struct FilesystemUrl {
     pub opaque: bool,
 }
 
+/// Parses a filesystem URL with a standard inner scheme and a filesystem type.
 pub fn parse(input: &str) -> Option<FilesystemUrl> {
     let input = input.trim_matches(|c: char| c <= ' ');
     if !input.get(..11)?.eq_ignore_ascii_case("filesystem:") { return None; }
