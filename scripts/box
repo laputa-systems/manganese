@@ -10,6 +10,28 @@ TMPDIR=$root/.work/tmp
 CARGO_TARGET_DIR=$root/.work/tmp/target
 RUSTC_WRAPPER=kache
 export TMPDIR CARGO_TARGET_DIR RUSTC_WRAPPER
+if [ "$box" = storage-service ]; then
+    if [ "$mode" != seen ]; then
+        echo "storage-service supports the live browser comparison only" >&2
+        exit 2
+    fi
+    hydrogen=${BLINK_HYDROGEN:-$TMPDIR/browser-roots/0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7/browser}
+    MANGANESE_FROZEN_BROWSER=$hydrogen/chrome
+    export MANGANESE_FROZEN_BROWSER
+    if [ ! -x "$MANGANESE_FROZEN_BROWSER" ]; then
+        echo "storage-service needs the extracted Hydrogen root in BLINK_HYDROGEN" >&2
+        exit 1
+    fi
+    # Chromium's singleton socket path must fit in sockaddr_un.sun_path.
+    TMPDIR=.work/tmp python3 -B oracle/harness/dom-storage/witness.py "$MANGANESE_FROZEN_BROWSER"
+    TMPDIR=.work/tmp python3 -B oracle/harness/dom-storage/quota.py "$MANGANESE_FROZEN_BROWSER"
+    cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session \
+        local_storage_commands_resolve_the_committed_origin_and_broadcast_to_it -- --exact
+    cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session \
+        dom_storage_quota_matches_the_frozen_browser_in_both_transports -- --exact
+    exec cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session \
+        hydrogen_and_manganese_restore_each_others_session_windows -- --ignored --exact --nocapture
+fi
 if [ "$box" = downloads ]; then
     if [ "$mode" != seen ]; then
         echo "downloads supports the live browser comparison only" >&2
