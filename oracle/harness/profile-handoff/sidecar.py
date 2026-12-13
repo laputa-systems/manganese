@@ -226,7 +226,7 @@ IDB_APPEND_SCRIPT = IDB_COMMON + r"""(async () => {
   return {idb: before, generated: describeKey(key)};
 })()"""
 
-IDB_SCRIPTS = {'idb-write': IDB_WRITE_SCRIPT, 'idb-read': IDB_READ_SCRIPT, 'idb-append': IDB_APPEND_SCRIPT}
+IDB_SCRIPTS = {'idb-write': IDB_WRITE_SCRIPT, 'idb-read': IDB_READ_SCRIPT, 'idb-recover': IDB_READ_SCRIPT, 'idb-append': IDB_APPEND_SCRIPT}
 
 MAX_AGE = 30 * 86400
 
@@ -279,6 +279,28 @@ def write_cookies(client: Cdp) -> dict[str, object]:
     return observed_cookies(client, page)
 
 
+def observe_login(client: Cdp, write: bool) -> object:
+    page = client.page('chrome://password-manager/passwords')
+    deadline = time.monotonic() + 10
+    while client.evaluate(page, 'typeof globalThis.chrome?.passwordsPrivate?.addPassword') != 'function':
+        if time.monotonic() >= deadline:
+            raise RuntimeError('Hydrogen did not expose the password manager WebUI')
+        time.sleep(0.05)
+    script = '''(async (write) => {
+      const api = chrome.passwordsPrivate;
+      const url = 'https://profile.test/';
+      const username = 'profile-handoff-fixture';
+      const password = 'Hydrogen-fixture-λ';
+      if (write) await api.addPassword({url, username, password, note: '', useAccountStore: false});
+      const entries = await new Promise(resolve => api.getSavedPasswordList(resolve));
+      const entry = entries.find(entry => entry.username === username);
+      if (!entry) return {found: false};
+      const value = await api.requestPlaintextPassword(entry.id, 'VIEW');
+      return {found: true, initial: value === password, updated: value === 'Manganese-fixture-π'};
+    })'''
+    return client.evaluate(page, f'{script}({json.dumps(write)})')
+
+
 def main() -> int:
     mode = sys.argv[1]
     client = connect_when_ready()
@@ -288,6 +310,9 @@ def main() -> int:
             return 0
         if mode == 'cookie-read':
             print(json.dumps(observed_cookies(client, page_at(client))))
+            return 0
+        if mode in ('login-write', 'login-read'):
+            print(json.dumps(observe_login(client, mode == 'login-write')))
             return 0
         if mode == 'preferences':
             page = page_at(client)

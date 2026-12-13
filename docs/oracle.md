@@ -740,10 +740,14 @@ The worker reads, replaces, evicts and clears entries and invalidates
 retains partition selection, validation policy and in-flight coordination.
 Local transport keeps the in-process cache and directory-relative index removal.
 
-The process restart test renames the pinned directory after startup and puts
-a decoy entry at the old path. Reads, clearing and publication must still
-reach the original directory and leave the decoy untouched. The sandbox
-probe also checks that an index directory symlink cannot redirect removal.
+The plain HTTP process restart test moves the pinned directory after each
+candidate startup and puts a decoy at the old path. The broker verifies the
+directory when granting access. Reads, clearing and publication continue in
+that directory after the move. Each shutdown leaves the decoy untouched and
+the test restores the original path before reopening. The first response must
+survive a restart without an origin request. After clearing, only the second
+response survives. The sandbox probe also checks that an index directory
+symlink cannot redirect removal.
 
 The committed-document resource API shares the profile disk cache with navigation.
 Buffered GETs use the committed document's schemeful partition. Cached responses
@@ -3053,7 +3057,20 @@ adds an interrupted put to a copy of a Hydrogen-written profile. Hydrogen and
 the Rust owner restore the same prior version and exact records. A copy without
 the undo record retains the interrupted version. Rust tests cover malformed
 records, delete and range undo, and resuming partially completed range deletion.
-The Hydrogen comparison covers the put path.
+`make assembly A=profile-handoff` also exercises delete and range undo against
+Hydrogen. The assembly copies a Hydrogen profile with a persisted undo log for
+one single-key delete and one half-open range delete, each covering the record
+and its existence entry. An image without undo retains all four added records.
+Each reader rolls back the first three and preserves the record at the exclusive
+end of the range. Both readers reopen the profile recovered by the other.
+
+The same assembly places an IndexedDB store on a private 2 MiB tmpfs, first
+with Hydrogen's records and then with Rust-written changes. The Rust writer
+confirms disk exhaustion before attempting the next batch. The batch reports
+an I/O error, and Hydrogen and Rust both reopen the exact committed records
+after the space is released. This probes the backing store's full-disk path.
+The candidate launcher still needs the live IndexedDB bridge to qualify
+renderer-visible errors on a full appliance profile.
 
 ### Preferences
 
@@ -3099,30 +3116,77 @@ byte equality is not the consumer. The [document adblock witness](#offline-docum
 exercises the live toggle. Contract 6.4 still requires the candidate's renderer no-cors path.
 The crate reads the whole document into the accepted JSON stack and refuses files outside JSON.
 
+### Local State
+
+The appliance allows a browser-owned `Local State` JSON object at the root of
+the profile. `profile_preferences::LocalState` reads it as an optional file and
+can republish the entire document atomically during an exclusive offline handoff.
+It preserves the file mode and all decoded keys and values, including those
+Manganese does not use. An absent file stays absent, and a malformed or non-object
+document produces a typed error and retains the original bytes. Ordinary browser
+startup does not need to rewrite this file.
+
+`make assembly A=profile-handoff` opens a Hydrogen-written `Local State`, adds a
+fixture key to test forward compatibility, and republishes it through the Rust
+writer. Hydrogen starts on that profile, retains the fixture key and profile
+order, and updates its browser bookkeeping. The Rust reader opens the rewrite.
+
+### Device Login Data
+
+`profile-login-data` opens an existing Linux `Default/Login Data` database with
+schema version 43 and compatible version 40. The offline owner looks up one HTML
+credential by exact sign-on realm and username. It refuses an ambiguous match
+and an unsupported password encoding. A password replacement updates only the
+encrypted password and its modification time in one SQLite statement, guarded
+by the old row identity and value. It uses the existing basic POSIX `v10` codec
+without the cookie-specific domain hash. This is legacy format compatibility
+for the appliance's `--password-store=basic` launch switch.
+
+`make assembly A=profile-handoff` asks the frozen Hydrogen password manager to
+save a synthetic device credential. Rust reads the saved password and replaces
+it. Hydrogen opens that database and its password manager reads the changed
+Unicode password. Rust reopens the Hydrogen result. The native probe reports
+boolean observations and keeps the fixture passwords out of command arguments
+and output. The witness also checks exact realm matching and absence of the
+replacement plaintext on disk.
+
+This API is for offline handoff. Live password saving and form filling still
+need a renderer form protocol and browser-side credential selection. The account
+store, desktop key providers, database creation and migrations are outside the
+qualified schema and provider.
+
 ### What remains for the full M3 `profile-format` box
 
-- IndexedDB: a Hydrogen comparison for delete and range undo remains open. The store does not migrate
-  schema versions 3 and 4, run version-change transactions (creating, renaming or deleting
-  databases, object stores and indexes), inject generated keys into inline key paths, handle blobs
-  and the blob journals, read values over 64 KiB (blob-wrapped or Snappy-compressed) or value
-  shapes outside the subset above, run the tombstone sweeper or record corruption in
-  `corruption_info.json`. Chromium 156 also has an SQLite IndexedDB backend behind a rollout; the
-  frozen browser used LevelDB for this origin. The vendored engine's memtable `get` matches user
-  keys by bytes rather than by the comparator, which differs from LevelDB only for distinct
-  encodings that `idb_cmp1` calls equal (for example the number keys 0 and -0); no case writes
-  such keys.
-- The Local Storage owner and live cookie jar have bidirectional profile evidence. The full box
-  still needs the browser storage service (P03, P04, P07, P10), including partitioned keys and
-  renderer consumers, and qualification of signed-in profiles.
-- Contract 5.3 also names service workers, cache and signed-in sessions, and contract
-  8.4 names a full profile disk and restart; none of those surfaces are part of this bounded
-  witness. The other SQLite stores in a Hydrogen profile (History, Favicons, Top Sites, Shortcuts,
-  Web Data, Account Web Data, Login Data, Login Data For Account, Network Action Predictor, Trust
-  Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
-  `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`) and its other
-  LevelDB stores (`shared_proto_db`, Sync Data, Site Characteristics,
-  BudgetDatabase and the commerce databases) have no consumer yet.
-- The golden-box corpus/scoreboard for `profile-format` is still open.
+- Live IndexedDB needs a renderer factory and transaction bridge to the browser's storage owner.
+  Version changes, generated inline key injection, external objects and their blob journals, and
+  the remaining structured clone values need that boundary before they can be qualified in the
+  candidate launcher. The offline LevelDB owner covers the schema-5 operations above. Older
+  schemas, the alternate SQLite backend, comparator-equivalent key encodings, corruption sidecars
+  and background tombstone cleanup have no fixture in the declared profile handoff.
+- Service-worker registrations and Cache Storage need a worker provider and browser store binding.
+  The current engine bridge constructs an invalid service-worker network provider. File System
+  Access/OPFS and partitioned storage buckets, quota, eviction and persistence grants also need the
+  renderer-to-browser storage and permission protocols (P03 and P04).
+- The [HTTP disk cache](#http-disk-cache-profile-handoff),
+  [download checkpoint](#document-downloads), and [session restore](#local-storage-over-leveldb)
+  handoffs have dedicated bidirectional witnesses. Their remaining workflow and backend gaps stay
+  with their respective owners.
+- The frozen requirements exclude bookmarks from appliance use. P08 makes a bookmark owner
+  conditional on a workflow that needs it. A retained bookmark workflow would require an owner
+  decision and an appliance witness.
+- A real signed-in profile and the headed/headless appliance transition still require the owner's
+  qualified environment and a login workflow with test credentials. Synthetic cookie and device
+  password handoffs cover storage operations. Form save and autofill need the renderer form bridge.
+  Password account storage, WebAuthn, and desktop key providers require a retained workflow and
+  corresponding evidence before broadening the Linux basic device-store qualification.
+- The P05 inventory includes auxiliary databases that the declared handoff does not open, such as
+  Favicons, Top Sites, Shortcuts, Web Data, Account Web Data, Login Data For Account, Network Action
+  Predictor, Trust Tokens, DIPS, Affiliation Database, ServerCertificate, `WebStorage/QuotaManager`,
+  `declarative_performance_observer.db` and `heavy_ad_intervention_opt_out.db`. It also includes
+  the LevelDB stores `shared_proto_db`, Sync Data, Site Characteristics, BudgetDatabase and the
+  commerce databases. A declared consumer and representative native fixture would be needed to
+  qualify updates to any of these stores. The profile-format golden-box corpus and scoreboard also
+  remain open under the frozen-evidence rules.
 
 ## Moving one box to parity
 

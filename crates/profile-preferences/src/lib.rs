@@ -105,7 +105,7 @@ impl fmt::Display for Adblock {
     }
 }
 
-/// A malformed, non-object or unreadable Preferences document, or a failed save.
+/// A malformed, non-object or unreadable profile JSON document, or a failed save.
 #[derive(Debug)]
 pub enum Error {
     Io { path: PathBuf, source: io::Error },
@@ -121,12 +121,12 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
-            Self::Json { path, source } => write!(formatter, "{} is not valid Preferences JSON: {source}", path.display()),
+            Self::Json { path, source } => write!(formatter, "{} is not valid JSON: {source}", path.display()),
             Self::NotObject { path, found } => write!(formatter, "{} holds a JSON {found}, not an object", path.display()),
             Self::AdblockNotObject { found } => write!(formatter, "adblock holds a JSON {found}, not an object"),
             Self::HttpAllowanceNotObject { field, found } => write!(formatter, "{field} holds a JSON {found}, not an object"),
             Self::InvalidHttpAllowance => formatter.write_str("the HTTP allowance has an invalid host or time"),
-            Self::Serialize(source) => write!(formatter, "the Preferences document does not serialize: {source}"),
+            Self::Serialize(source) => write!(formatter, "the profile document does not serialize: {source}"),
         }
     }
 }
@@ -143,6 +143,10 @@ impl std::error::Error for Error {
 }
 
 mod http_allowance;
+mod local_state;
+
+#[doc(inline)]
+pub use local_state::LocalState;
 
 /// A Preferences document loaded from one profile.
 #[derive(Debug)]
@@ -168,18 +172,7 @@ impl Preferences {
     /// Load a Preferences file at an explicit path.
     fn load_file(path: impl Into<PathBuf>) -> Result<Self, Error> {
         let path = path.into();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(source) => return Err(Error::Io { path, source }),
-        };
-        let document = match bytes {
-            None => Map::new(),
-            Some(bytes) => match serde_json_lenient::from_slice(&bytes).map_err(|source| Error::Json { path: path.clone(), source })? {
-                Value::Object(document) => document,
-                value => return Err(Error::NotObject { path, found: ValueKind::of(&value) }),
-            },
-        };
+        let document = load_document(&path)?.unwrap_or_default();
         Ok(Self { path, document })
     }
 
@@ -248,35 +241,49 @@ impl Preferences {
     /// Returns [`Error::Serialize`] if the document cannot be written as JSON and [`Error::Io`]
     /// if the temporary file cannot be created, written or fsynced.
     pub fn stage(&self) -> Result<StagedPreferences, Error> {
-        let bytes = serde_json_lenient::to_vec(&self.document).map_err(Error::Serialize)?;
-        let directory = match self.path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        let name = self.path.file_name().and_then(|name| name.to_str()).unwrap_or("Preferences");
-        let temporary = directory.join(format!(".{name}.tmp.{}.{}", std::process::id(), TEMPORARY.fetch_add(1, Ordering::Relaxed)));
-        let permissions = fs::metadata(&self.path).ok().filter(|metadata| metadata.is_file()).map(|metadata| metadata.permissions());
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        options.mode(permissions.as_ref().map_or(0o600, |permissions| permissions.mode() & 0o777));
-        let staged = match options.open(&temporary) {
-            Ok(mut file) => (|| -> io::Result<()> {
-                file.write_all(&bytes)?;
-                if let Some(permissions) = permissions {
-                    file.set_permissions(permissions)?;
-                }
-                file.flush()?;
-                file.sync_all()
-            })(),
-            Err(source) => Err(source),
-        };
-        if let Err(source) = staged {
-            let _ = fs::remove_file(&temporary);
-            return Err(Error::Io { path: temporary, source });
-        }
-        Ok(StagedPreferences { temporary, target: self.path.clone(), directory })
+        stage_document(&self.path, &self.document)
     }
+}
+
+fn load_document(path: &Path) -> Result<Option<Map<String, Value>>, Error> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(Error::Io { path: path.to_owned(), source }),
+    };
+    match serde_json_lenient::from_slice(&bytes).map_err(|source| Error::Json { path: path.to_owned(), source })? {
+        Value::Object(document) => Ok(Some(document)),
+        value => Err(Error::NotObject { path: path.to_owned(), found: ValueKind::of(&value) }),
+    }
+}
+
+fn stage_document(path: &Path, document: &Map<String, Value>) -> Result<StagedPreferences, Error> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let bytes = serde_json_lenient::to_vec(document).map_err(Error::Serialize)?;
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("Preferences");
+    let temporary = directory.join(format!(".{name}.tmp.{}.{}", std::process::id(), TEMPORARY.fetch_add(1, Ordering::Relaxed)));
+    let permissions = fs::metadata(path).ok().filter(|metadata| metadata.is_file()).map(|metadata| metadata.permissions());
+    let mut file = OpenOptions::new().write(true).create_new(true)
+        .mode(permissions.as_ref().map_or(0o600, |permissions| permissions.mode() & 0o777))
+        .open(&temporary).map_err(|source| Error::Io { path: temporary.clone(), source })?;
+    let staged = (|| -> io::Result<()> {
+        file.write_all(&bytes)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.flush()?;
+        file.sync_all()
+    })();
+    if let Err(source) = staged {
+        let _ = fs::remove_file(&temporary);
+        return Err(Error::Io { path: temporary, source });
+    }
+    Ok(StagedPreferences { temporary, target: path.to_owned(), directory })
 }
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);

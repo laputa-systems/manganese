@@ -302,6 +302,7 @@ dependencies = [
  "profile-history",
  "profile-indexeddb",
  "profile-local-storage",
+ "profile-login-data",
  "profile-preferences",
  "serde_json_lenient",
  "sqlite",
@@ -3078,6 +3079,14 @@ dependencies = [
  "leveldb",
  "rapidhash",
  "url",
+]
+
+[[package]]
+name = "profile-login-data"
+version = "0.1.0"
+dependencies = [
+ "profile-cookies",
+ "sqlite",
 ]
 
 [[package]]
