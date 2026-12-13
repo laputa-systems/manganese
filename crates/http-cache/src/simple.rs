@@ -66,7 +66,8 @@ impl SimpleCache {
     }
 
     /// Uses an existing absolute directory pinned by a file broker. The broker
-    /// must reject symlink traversal on absolute unlink, including index-dir.
+    /// must reject symlink traversal on open and absolute unlink, including index-dir.
+    /// The worker must exclude exec while setting close-on-exec on new staging files.
     ///
     /// # Errors
     /// Returns InvalidInput for a relative directory.
@@ -89,7 +90,7 @@ impl SimpleCache {
     }
 
     fn read_dense(&self, key: &str) -> io::Result<Option<Streams>> {
-        read_file(&self.entry_path(key, "0"), |file, bytes| {
+        read_file(&self.entry_path(key, "0"), self.brokered, |file, bytes| {
             let streams = decode(key.as_bytes(), bytes)?;
             let _ = file.set_times(fs::FileTimes::new().set_accessed(SystemTime::now()));
             Ok(streams)
@@ -103,7 +104,7 @@ impl SimpleCache {
     pub fn read_sparse(&self, key: &str) -> io::Result<Option<SparseStreams>> {
         let _operation = self.begin_operation()?;
         let Some(streams) = self.read_dense(key)? else { return Ok(None); };
-        read_file(&self.entry_path(key, "s"), |_, bytes| {
+        read_file(&self.entry_path(key, "s"), self.brokered, |_, bytes| {
             if !streams.body.is_empty() || streams.metadata.len() + bytes.len() > MAX_ENTRY_FILE { return Err(invalid()); }
             let ranges = decode_sparse(key.as_bytes(), bytes)?;
             Ok(SparseStreams { metadata: streams.metadata, ranges })
@@ -195,7 +196,7 @@ impl SimpleCache {
     }
 
     fn check_replacement(&self, key: &str) -> io::Result<()> {
-        read_file(&self.entry_path(key, "0"), |_, bytes| {
+        read_file(&self.entry_path(key, "0"), self.brokered, |_, bytes| {
             if let Some(stored) = stored_key(bytes)
                 && stored != key && filename(stored) == filename(key) {
                 return Err(invalid());
@@ -256,8 +257,15 @@ impl SimpleCache {
 
     fn stage(&self, key: &str, bytes: &[u8]) -> io::Result<PendingFile> {
         let path = self.directory.join(format!("todelete_{}_{}_{}", filename(key), std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed)));
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut file = if self.brokered {
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+            let fd = fs_sys::open(&path, flags, Mode::RUSR | Mode::WUSR)?;
+            fs::File::from(fd)
+        } else {
+            fs::OpenOptions::new().write(true).create_new(true).open(&path)?
+        };
         let pending = PendingFile(path);
+        if self.brokered { rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::CLOEXEC)?; }
         file.write_all(bytes)?;
         Ok(pending)
     }
@@ -300,8 +308,10 @@ fn seconds_since_epoch(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn read_file<T>(path: &Path, decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
-    let file = match fs_sys::open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
+fn read_file<T>(path: &Path, brokered: bool, decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if !brokered { flags |= OFlags::NOFOLLOW; }
+    let file = match fs_sys::open(path, flags, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),

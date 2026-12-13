@@ -90,6 +90,14 @@ mod reactor;
 pub mod os;
 
 pub use driver::block_on;
+
+/// Returns whether the process selected the Linux level-triggered stream reactor.
+pub fn stream_reactor_selected() -> bool {
+    #[cfg(all(target_os = "linux", not(polling_test_poll_backend)))]
+    return Reactor::streams_selected();
+    #[cfg(not(all(target_os = "linux", not(polling_test_poll_backend))))]
+    false
+}
 pub use reactor::{Readable, ReadableOwned, Writable, WritableOwned};
 
 /// Initializes this process's reactor without a timerfd.

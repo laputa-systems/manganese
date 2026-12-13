@@ -24,6 +24,17 @@ pub use node_link::{DataFragment, NodeLinkMemory, RouterState, RouterTransferRes
 /// Maximum payload length in bytes, excluding the four-byte header.
 pub const MAX_FRAME_SIZE: usize = 8 * 1024 * 1024;
 
+/// Creates a blocking stream pair for roles launched through the pre-exec descriptor sweep.
+///
+/// # Errors
+/// Returns the socket creation or close-on-exec error.
+pub fn role_stream_pair() -> io::Result<(UnixStream, UnixStream)> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    let (a, b) = socketpair(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::empty(), None)?;
+    for fd in [&a, &b] { rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?; }
+    Ok((a.into(), b.into()))
+}
+
 /// Encode a payload length as a four-byte big-endian header.
 pub fn encode_length(length: usize) -> io::Result<[u8; 4]> {
     if length > MAX_FRAME_SIZE {
@@ -203,7 +214,7 @@ impl NetworkProcess {
     /// # Errors
     /// Rejects a relative image path and reports descriptor or process-launch errors.
     pub fn spawn(command: Command) -> io::Result<Self> {
-        let (parent, child_socket) = UnixStream::pair()?;
+        let (parent, child_socket) = role_stream_pair()?;
         Self::spawn_on_channel(command, parent, child_socket)
     }
 
@@ -229,7 +240,7 @@ impl NetworkProcess {
     }
 
     fn launch(command: Command, payload: &[u8], broker: Option<BorrowedFd<'_>>) -> io::Result<Self> {
-        let (parent, child_socket) = UnixStream::pair()?;
+        let (parent, child_socket) = role_stream_pair()?;
         let link = node_link::offer(&parent)?;
         bootstrap::queue(&parent, payload)?;
         if let Some(fd) = broker { bootstrap::send_descriptor(&parent, &[1], fd)?; }

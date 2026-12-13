@@ -5,10 +5,16 @@ Base: 20cbbd098753faac48542ea346606fc0a8ccd87d
 Branch: main
 Pushed commits
 
-- `d350f86fc607caab8493b1a448112d25c037c28e` on `main` for laputa-async-io, laputa-polling and laputa-smol (2026-12-02).
+- `4617a5734d57061e3c13a1276e17785129544b7e` on `lane/manganese-abi-2` for laputa-async-io, laputa-blocking and laputa-smol (2026-12-13).
+- `d350f86fc607caab8493b1a448112d25c037c28e` on `main` for laputa-polling (2026-12-02).
 - `fa5abf200b282e6e99faf4002c5226058e672e9b` on `main` for laputa-h2-futures-lite (2026-12-01).
 - `d8d423717b49d2c1a213e5dc5d05028c204254b9` on `lane/manganese-websocket-raw` for h12tiny-web and laputa-fastwebsockets-futures-lite (2026-12-01).
 - `294d6c3ed53537aa50493c1a0bd20fc82fc37332` on `main` for the other crates (2026-11-26).
+
+The browser uses a background stream driver that waits directly in epoll.
+The stream executor defers the async-process driver until first use. The
+browser calls `retire_idle_threads` so workers exit when their blocking queue
+drains instead of parking on a timed futex.
 
 The network child gives its close-on-exec epoll descriptor to Smol's
 level-triggered stream reactor. The reactor registers read and write interest

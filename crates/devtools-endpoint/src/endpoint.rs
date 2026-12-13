@@ -11,9 +11,8 @@ use base64::Engine as _;
 use smol::{LocalExecutor, Task};
 use smol::channel::Sender;
 use smol::channel::Receiver;
-use smol::net::TcpListener;
-use smol::net::TcpStream;
-use smol::prelude::*;
+use rustix::net::{self, AddressFamily, SocketType, ipproto};
+use smol::Async;
 
 pub use crate::downloads::DownloadCancellation;
 pub use crate::fetch_interception::{AuthenticationResponse, AuthenticationScheme, DocumentInterception, DocumentRequest};
@@ -618,7 +617,21 @@ enum Arrival {
     Wake,
 }
 
-async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown: Option<Sender<()>>) {
+fn nonblocking(socket: std::os::fd::OwnedFd) -> io::Result<Async<std::os::fd::OwnedFd>> {
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::fs::fcntl_setfl(&socket, rustix::fs::fcntl_getfl(&socket)? | rustix::fs::OFlags::NONBLOCK)?;
+    Async::new_nonblocking(socket)
+}
+
+async fn read_socket(stream: &Async<std::os::fd::OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
+    stream.read_with(|fd| Ok(rustix::io::retry_on_intr(|| rustix::io::read(fd, &mut *buffer))?)).await
+}
+
+async fn write_socket(stream: &Async<std::os::fd::OwnedFd>, bytes: &[u8]) -> io::Result<usize> {
+    stream.write_with(|fd| Ok(rustix::io::retry_on_intr(|| net::send(fd, bytes, net::SendFlags::NOSIGNAL))?)).await
+}
+
+async fn serve_connection(stream: Async<std::os::fd::OwnedFd>, handler: Arc<Handler>, shutdown: Option<Sender<()>>) {
     let mut connection = Connection::new();
     if shutdown.is_some() { connection.browser_close = BrowserClose::Available; }
     let mut buffer = vec![0u8; 1024];
@@ -631,9 +644,9 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
             buffer.resize(size, 0);
         }
         let arrival = match connection.wake() {
-            None => Arrival::Read(stream.read(&mut buffer[..size]).await),
+            None => Arrival::Read(read_socket(&stream, &mut buffer[..size]).await),
             Some(wake) => {
-                let read = async { Arrival::Read(stream.read(&mut buffer[..size]).await) };
+                let read = async { Arrival::Read(read_socket(&stream, &mut buffer[..size]).await) };
                 let woken = async {
                     let _ = wake.recv().await;
                     Arrival::Wake
@@ -652,9 +665,9 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
             let mut woken = false;
             while written < outcome.send.len() {
                 let arrival = match connection.wake() {
-                    None => Arrival::Read(stream.write(&outcome.send[written..]).await),
+                    None => Arrival::Read(write_socket(&stream, &outcome.send[written..]).await),
                     Some(wake) => smol::future::or(
-                        async { Arrival::Read(stream.write(&outcome.send[written..]).await) },
+                        async { Arrival::Read(write_socket(&stream, &outcome.send[written..]).await) },
                         async { let _ = wake.recv().await; Arrival::Wake },
                     ).await,
                 };
@@ -676,12 +689,15 @@ async fn serve_connection(mut stream: TcpStream, handler: Arc<Handler>, shutdown
     }
 }
 
-async fn accept_loop(listener: TcpListener, handler: Arc<Handler>, executor: &LocalExecutor<'_>, shutdown: Option<Sender<()>>, stopped: Receiver<()>) {
+async fn accept_loop(listener: Async<std::os::fd::OwnedFd>, handler: Arc<Handler>, executor: &LocalExecutor<'_>, shutdown: Option<Sender<()>>, stopped: Receiver<()>) {
     let mut connections = Vec::<Task<()>>::new();
     loop {
         let accepted = smol::future::or(async { let _ = stopped.recv().await; None },
-            async { listener.accept().await.ok() }).await;
-        let Some((stream, _)) = accepted else { break; };
+            async { listener.read_with(|fd| {
+                let (stream, _) = rustix::io::retry_on_intr(|| net::acceptfrom(fd))?;
+                nonblocking(stream)
+            }).await.ok() }).await;
+        let Some(stream) = accepted else { break; };
         while let Some(index) = connections.iter().position(Task::is_finished) {
             connections.swap_remove(index).await;
         }
@@ -720,10 +736,14 @@ impl Endpoint {
 
     fn start_inner(address: SocketAddr, config: Config, registry: Registry, navigation: Option<NavigationSender>, lifecycle: BrowserClose) -> io::Result<(Self, Receiver<()>)> {
         if !address.ip().is_loopback() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "DevTools address must be loopback")); }
-        let std_listener = StdTcpListener::bind(address)?;
-        std_listener.set_nonblocking(true)?;
+        let family = if address.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
+        let socket = net::socket(family, SocketType::STREAM, Some(ipproto::TCP))?;
+        net::sockopt::set_socket_reuseaddr(&socket, true)?;
+        net::bind(&socket, &address)?;
+        net::listen(&socket, 128)?;
+        let std_listener = StdTcpListener::from(socket);
         let address = std_listener.local_addr()?;
-        let listener = TcpListener::try_from(std_listener)?;
+        let listener = nonblocking(std_listener.into())?;
         let handler = Arc::new(Handler::with_navigation(config, registry, address, navigation));
         let (stop, stopped) = smol::channel::bounded::<()>(1);
         let shutdown = (lifecycle == BrowserClose::Available).then(|| stop.clone());
