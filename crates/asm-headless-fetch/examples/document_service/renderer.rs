@@ -251,6 +251,29 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     let url = CString::new(field(socket, 65535)?)?;
     let mime = CString::new(field(socket, 8192)?)?;
     let body = field(socket, 64 << 20)?;
+    let overrides = u32::from_le_bytes(word(socket)?);
+    if overrides > 4096 { return Err(io::Error::other("too many renderer overrides")); }
+    let mut reply = vec![0; 32 << 20];
+    for _ in 0..overrides {
+        let owner = u32::from_le_bytes(word(socket)?);
+        let message = field(socket, 32 << 10)?;
+        let request: serde_json_lenient::Value = serde_json_lenient::from_slice(&message).map_err(io::Error::other)?;
+        let id = request["id"].as_i64().and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| io::Error::other("missing renderer override call ID"))?;
+        let method = match request["method"].as_str() {
+            Some("Network.setUserAgentOverride") => c"Network.setUserAgentOverride",
+            Some("Emulation.setDeviceMetricsOverride") => c"Emulation.setDeviceMetricsOverride",
+            _ => return Err(io::Error::other("invalid renderer override")),
+        };
+        // SAFETY: drive owns the frame and each buffer remains valid throughout the synchronous call.
+        let count = unsafe { manganese_blink_dispatch(frame, owner, id, method.as_ptr(),
+            message.as_ptr(), message.len(), reply.as_mut_ptr(), reply.len(), std::ptr::null_mut(), ignore_notification) };
+        if count <= 0 { return Err(io::Error::other("no renderer override response")); }
+        let result: serde_json_lenient::Value = serde_json_lenient::from_slice(&reply[..count as usize]).map_err(io::Error::other)?;
+        if let Some(error) = result.get("error") {
+            eprintln!("renderer override rejected: {error}");
+        }
+    }
     let scripts = u32::from_le_bytes(word(socket)?);
     if scripts > 4096 { return Err(io::Error::other("too many document scripts")); }
     for _ in 0..scripts {
@@ -269,7 +292,6 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     socket.write_all(&lifecycle.events)?;
     socket.write_all(&(lifecycle.title.len() as u32).to_le_bytes())?;
     socket.write_all(&lifecycle.title)?;
-    let mut reply = vec![0; 32 << 20];
     loop {
         // SAFETY: wait borrows the frame and socket synchronously and stops watching before returning.
         if !unsafe { manganese_blink_wait(frame, socket.as_raw_fd(), std::ptr::from_mut(socket).cast(), notify) } {
@@ -311,3 +333,5 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
         inspector_frame(socket, 0, client, &reply[..count as usize])?;
     }
 }
+
+unsafe extern "C" fn ignore_notification(_: *mut c_void, _: u32, _: *const u8, _: usize) -> bool { true }

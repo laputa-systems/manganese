@@ -438,6 +438,22 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Returns session overrides to replay before the next document's scripts run.
+    pub fn renderer_overrides(&self, frame: &str) -> Vec<(RendererClient, Vec<u8>)> {
+        let Some(handler) = self.0.upgrade() else { return Vec::new(); };
+        handler.subscribers(&Session::Page(frame.to_owned())).into_iter().filter(|sink| sink.is_active()).flat_map(|sink| {
+            let agent = sink.user_agent.lock().expect("user-agent override is not poisoned").as_ref().map(|agent| agent.message.clone());
+            let metrics = sink.device_metrics.lock().expect("device metrics are not poisoned").clone();
+            let client = RendererClient(Arc::downgrade(&sink));
+            [agent, metrics].into_iter().flatten().map(move |message| (client.clone(), message))
+        }).collect()
+    }
+
+    /// Returns the current page's extra request headers for its renderer resource loader.
+    pub fn renderer_resource_headers(&self, frame: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        self.0.upgrade().map_or_else(Vec::new, |handler| handler.extra_headers(frame))
+    }
+
     /// Snapshots the live attachments' scripts before starting the document's renderer.
     pub fn document_scripts(&self, frame: &str) -> Vec<(RendererClient, Vec<DocumentScript>)> {
         let Some(handler) = self.0.upgrade() else { return Vec::new(); };

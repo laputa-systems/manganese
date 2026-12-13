@@ -18,6 +18,8 @@ pub mod launch;
 pub mod local_storage;
 mod lifecycle;
 mod method_inventory;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod process_info;
 pub mod read_buffer;
 pub mod registry;
 pub mod rename;

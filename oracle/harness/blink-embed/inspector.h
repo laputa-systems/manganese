@@ -7,10 +7,15 @@
 #include "third_party/blink/renderer/core/inspector/devtools_session.h"
 #include "third_party/blink/renderer/core/inspector/inspected_frames.h"
 #include "third_party/blink/renderer/core/inspector/inspector_dom_agent.h"
+#include "third_party/blink/renderer/core/inspector/inspector_emulation_agent.h"
+#include "third_party/blink/renderer/core/inspector/inspector_log_agent.h"
+#include "third_party/blink/renderer/core/inspector/inspector_memory_agent.h"
 #include "third_party/blink/renderer/core/inspector/inspector_page_agent.h"
 #include "third_party/blink/renderer/core/inspector/inspector_resource_content_loader.h"
 #include "third_party/blink/renderer/core/inspector/inspector_task_runner.h"
 #include "third_party/blink/renderer/core/inspector/main_thread_debugger.h"
+#include "third_party/blink/renderer/core/page/page.h"
+#include "third_party/blink/renderer/platform/scheduler/public/page_scheduler.h"
 #include "third_party/blink/renderer/modules/accessibility/inspector_accessibility_agent.h"
 #include "third_party/blink/renderer/platform/heap/persistent.h"
 #include "third_party/inspector_protocol/crdtp/json.h"
@@ -45,6 +50,13 @@ class DocumentClient final : public blink::GarbageCollected<DocumentClient>,
     session->ConnectToV8(debugger->GetV8Inspector(), debugger->ContextGroupId(frames_->Root()));
     auto* dom = session->CreateAndAppend<blink::InspectorDOMAgent>(isolate_, frames_.Get());
     session->CreateAndAppend<blink::InspectorAccessibilityAgent>(frames_.Get(), dom);
+    auto* root = frames_->Root();
+    session->CreateAndAppend<blink::InspectorEmulationAgent>(
+        blink::WebLocalFrameImpl::FromFrame(root),
+        *blink::WebLocalFrameImpl::FromFrame(root)->View()->Scheduler()->GetVirtualTimeController());
+    session->CreateAndAppend<blink::InspectorLogAgent>(
+        &root->GetPage()->GetConsoleMessageStorage(), root->GetPerformanceMonitor());
+    session->CreateAndAppend<blink::InspectorMemoryAgent>(frames_.Get());
     page_ = session->CreateAndAppend<blink::InspectorPageAgent>(frames_.Get(), this, resources_.Get(),
         session->script_to_evaluate_on_load(), session->InjectedScriptManager());
   }
