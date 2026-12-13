@@ -35,6 +35,7 @@ profile-preferences = { path = "../profile-preferences" }
 serde_json_lenient = "=0.2.4"
 serde = { version = "=1.0.229", features = ["derive"] }
 services = { path = "../services" }
+sandbox = { path = "../sandbox" }
 devtools-endpoint = { path = "../devtools-endpoint" }
 diagnostics = { path = "../diagnostics" }
 runtime = { path = "../runtime" }
