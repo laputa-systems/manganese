@@ -17,17 +17,17 @@ FIXTURE_HOST = 'verified.https.test'
 
 def learn(client: Cdp, host: str) -> None:
     page = client.page()
-    result = client.send('Page.navigate', {'url': f'https://{host}/learn'}, session=page, timeout=5)
+    result = client.send('Page.navigate', {'url': f'https://{host}/learn'}, session=page)
     if 'errorText' in result:
         raise ValueError(f'could not learn the authenticated rule: {result}')
 
 
 def check(client: Cdp, host: str, expected_error: str | None, *, upgrade: bool = True) -> None:
     page = client.page()
-    client.send('Network.enable', session=page, timeout=5)
+    client.send('Network.enable', session=page)
     initial = f'http://{host}/hsts-probe'
     upgraded = f'https://{host}/hsts-probe'
-    result = client.send('Page.navigate', {'url': initial}, session=page, timeout=5)
+    result = client.send('Page.navigate', {'url': initial}, session=page)
     if result.get('errorText') != expected_error:
         raise ValueError(f'expected {expected_error}, got {result}')
     requests = [event['params'] for event in client.events

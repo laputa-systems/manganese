@@ -607,6 +607,8 @@ fn run_session_windows(browser: Option<std::ffi::OsString>) {
 
 #[test]
 fn restore_mode_excludes_a_second_browser_for_the_same_profile() {
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp").join(format!("restore-exclusive-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let profile = root.join("profile");
@@ -620,7 +622,32 @@ fn restore_mode_excludes_a_second_browser_for_the_same_profile() {
     let first = start().expect("the first browser owns the session");
     let error = start().expect_err("a second restore browser cannot acquire the same session");
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
-    drop(first);
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let deadline = Some(Duration::from_secs(30));
+    parent.set_read_timeout(deadline).unwrap();
+    child.set_read_timeout(deadline).unwrap();
+    std::thread::scope(|scope| {
+        let child = scope.spawn(move || {
+            let mut command = Command::new("/bin/true");
+            let hold_before_exec = move || {
+                let written = rustix::io::retry_on_intr(|| rustix::io::write(&child, &[1]))?;
+                let read = rustix::io::retry_on_intr(|| rustix::io::read(&child, &mut [0]))?;
+                if written != 1 || read != 1 {
+                    return Err(rustix::io::Errno::IO.into());
+                }
+                Ok(())
+            };
+            // SAFETY: The child only uses async-signal-safe read and write calls on its inherited socket.
+            unsafe { command.pre_exec(hold_before_exec) };
+            command.status().unwrap()
+        });
+        parent.read_exact(&mut [0]).expect("the child has inherited the lock descriptor");
+        drop(first);
+        let reopened = start();
+        parent.write_all(&[1]).unwrap();
+        assert!(child.join().unwrap().success());
+        drop(reopened.expect("the next browser acquires the released lease before the child execs"));
+    });
     assert_eq!(profile_sessions::read(&profile).unwrap(), vec![tab]);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -652,6 +679,9 @@ fn run_origin_fixture(script: &str, arguments: &[&str], routes: &[usize], expect
 }
 
 fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, fixture: DiskCacheProbe) {
+    use smol::io::{AsyncBufReadExt, AsyncWriteExt};
+    use smol::stream::StreamExt;
+
     let mode = match transport { CacheProbeTransport::Local => "local", CacheProbeTransport::Process => "process" };
     let reference = if browser.is_some() { "frozen" } else { "internal" };
     let variant = match fixture {
@@ -669,8 +699,8 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
         DiskCacheProbe::Truncated { .. } => "http-cache-truncated/witness.py",
     };
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness").join(script);
-    let mut process = Command::new("python3");
-    process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut process = smol::process::Command::new("python3");
+    process.arg("-B").arg(probe).arg(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
     if let Some(browser) = browser { process.arg("--frozen-browser").arg(browser); }
     if matches!(fixture, DiskCacheProbe::Gzip) { process.arg("--gzip"); }
     if matches!(fixture, DiskCacheProbe::Stacked) { process.arg("--stacked"); }
@@ -681,12 +711,13 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
         if changed_etag { process.arg("--changed-etag"); }
         if candidate_first { process.arg("--candidate-first"); }
     }
-    let mut peer = FixtureProbe(process.spawn().expect("the cache restart probe starts"));
-    let mut input = peer.0.stdin.take().expect("the cache restart probe accepts commands");
-    let mut responses = BufReader::new(peer.0.stdout.take().expect("the cache restart probe reports its state")).lines();
-    let relay: SocketAddr = responses.next().expect("the probe publishes its SOCKS address").unwrap().parse().unwrap();
-    while let Some(start) = responses.next() {
-        assert_eq!(start.unwrap(), "start");
+    let mut peer = process.spawn().expect("the cache restart probe starts");
+    let mut input = peer.stdin.take().expect("the cache restart probe accepts commands");
+    let mut responses = smol::io::BufReader::new(peer.stdout.take().expect("the cache restart probe reports its state")).lines();
+    let relay: SocketAddr = cache_probe_step("SOCKS address", async { responses.next().await.transpose() })
+        .expect("the probe publishes its SOCKS address").parse().unwrap();
+    while let Some(start) = cache_probe_step("next browser or EOF", async { responses.next().await.transpose() }) {
+        assert_eq!(start, "start");
         let counter = Arc::new(ConnectionCounter::default());
         let storage = NavigationProfile { directory: root.join("profile"), disk_cache_root: Some(root.join("disk")), adblock_seed: None, hsts_preloads: None };
         let address = SocketAddr::from(([127, 0, 0, 1], 0));
@@ -702,8 +733,11 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
             std::fs::create_dir(&directory).unwrap();
             std::fs::write(directory.join("0000000000000000_0"), b"outside grant").unwrap();
         }
-        writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
-        assert_eq!(responses.next().expect("the probe confirms browser shutdown").unwrap(), "closed");
+        let endpoint = format!("http://{}\n", service.endpoint().local_addr());
+        cache_probe_step("DevTools endpoint", input.write_all(endpoint.as_bytes()));
+        let closed = cache_probe_step("browser shutdown acknowledgement", async { responses.next().await.transpose() })
+            .expect("the probe confirms browser shutdown");
+        assert_eq!(closed, "closed");
         service.wait_for_shutdown().unwrap();
         if challenge {
             assert_eq!(std::fs::read(directory.join("0000000000000000_0")).unwrap(), b"outside grant");
@@ -713,8 +747,17 @@ fn run_disk_cache_probe(browser: Option<&Path>, transport: CacheProbeTransport, 
         }
         assert_eq!(counter.active(), 0);
     }
-    assert!(peer.0.wait().unwrap().success(), "the origin and CDP cache results must match across restarts");
+    drop(input);
+    let status = cache_probe_step("probe exit", peer.status());
+    assert!(status.success(), "the origin and CDP cache results must match across restarts: {status}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+fn cache_probe_step<T>(phase: &str, step: impl Future<Output = std::io::Result<T>>) -> T {
+    smol::block_on(smol::future::or(step, async {
+        smol::Timer::after(Duration::from_secs(120)).await;
+        panic!("cache restart probe timed out waiting for {phase}");
+    })).unwrap_or_else(|error| panic!("cache restart probe failed during {phase}: {error}"))
 }
 
 #[test]
@@ -741,19 +784,20 @@ fn navigation_referrers_use_the_frozen_wire_policy() {
 
 #[test]
 fn hsts_navigation_reports_the_frozen_internal_redirect() {
+    let timeout = Duration::from_secs(30);
     let seed = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nStrict-Transport-Security: max-age=120\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nok".to_vec(),
         closing: Closing::CloseNotify,
-    });
+    }).with_read_timeout(timeout);
     let answer = HttpsOrigin::new(OriginScript::Respond {
         response: b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(), closing: Closing::CloseNotify,
-    });
+    }).with_read_timeout(timeout);
     let mut relay = spawn_relay(RelayMode::HttpsSequence(vec![seed, answer]));
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_hsts.py");
     let output = Command::new("python3").arg("-B").arg(script).arg("--candidate").arg(format!("http://{}", service.endpoint().local_addr()))
         .output().expect("the HSTS CDP probe runs");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "{}\nRelay: {:#?}", String::from_utf8_lossy(&output.stderr), relay.observations());
     assert_eq!(*relay.observations().connect_target.lock().unwrap(), "verified.https.test:443");
     drop(service);
     relay.stop_and_join();
@@ -1102,15 +1146,25 @@ fn abandoning_a_resume_closes_the_origin_and_keeps_the_checkpoint() {
             NavigationService::start_process_with_profile(address, profile_witness_role(relay.address()),
                 NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None }, share)
         }.unwrap();
-        let reached = |signal: smol::channel::Receiver<()>| smol::block_on(smol::future::or(
-            async { signal.recv().await.is_ok() }, async { smol::Timer::after(Duration::from_secs(5)).await; false },
-        ));
         let mut resume = Box::pin(service.resume_download(guid));
         assert!(smol::block_on(smol::future::poll_once(resume.as_mut())).is_none());
-        assert!(reached(started), "{mode} reached the held origin");
+        smol::block_on(smol::future::or(async {
+            started.recv().await.unwrap_or_else(|_| panic!("{mode} relay exited before reaching the held origin"));
+        }, smol::future::or(async {
+            let result = resume.as_mut().await;
+            panic!("{mode} resume finished before the held origin: {result:?}");
+        }, async {
+            smol::Timer::after(Duration::from_secs(30)).await;
+            panic!("{mode} did not reach the held origin");
+        })));
         drop(resume);
         release.send(()).unwrap();
-        assert!(reached(left), "{mode} released the held origin");
+        smol::block_on(smol::future::or(async {
+            left.recv().await.unwrap_or_else(|_| panic!("{mode} relay exited before observing cancellation"));
+        }, async {
+            smol::Timer::after(Duration::from_secs(30)).await;
+            panic!("{mode} did not release the held origin");
+        }));
         assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::Acquire), "{mode} stopped the abandoned transfer");
         drop(service);
         relay.stop_and_join();

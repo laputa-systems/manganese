@@ -299,7 +299,26 @@ pub struct SessionLease {
     selected_windows: BTreeMap<i32, usize>,
     window_bounds: BTreeMap<i32, WindowBounds>,
     max_id: i32,
-    _lock: std::fs::File,
+    _lock: RestoreLock,
+}
+
+struct RestoreLock(std::fs::File);
+
+impl Drop for RestoreLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold the open file description.
+        loop {
+            match self.0.unlock() {
+                Ok(()) => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    use std::io::Write as _;
+                    let _ = writeln!(io::stderr(), "could not release the session restore lock: {error}");
+                    return;
+                }
+            }
+        }
+    }
 }
 
 impl SessionLease {
@@ -314,6 +333,7 @@ impl SessionLease {
         let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(default.join(".manganese-session-lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
+        let lock = RestoreLock(lock);
         if snapshot(profile)? != expected { return Err(io::Error::new(ErrorKind::AlreadyExists, "session changed while acquiring restore lease")); }
         let (tabs, max_id, selected, active_window, selected_windows, window_bounds) = match &expected {
             Some((_, bytes)) => { let (tabs, max_id, selected, active, selections, bounds) = replay(bytes)?; (tabs.into_iter().map(|entry| entry.tab).collect(), max_id, selected, active, selections, bounds) }
