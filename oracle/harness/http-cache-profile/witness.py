@@ -160,6 +160,9 @@ def populate(root: Path, writer: Path | None, reader: Path | None, relay: str,
         for path in fillers:
             fetch(client, page, document, writer, path, 'en', len(PRESSURE_BODY))
     (cache / 'index-dir/the-real-index').unlink(missing_ok=True)
+    last_used = int(time()) - 3600
+    for entry in cache.glob('*_0'):
+        os.utime(entry, (last_used, entry.stat().st_mtime))
     sizes = [entry.stat().st_size for entry in cache.glob('*_0')]
     raw, rounded = sum(sizes), sum((size + 255) // 256 * 256 for size in sizes)
     overhead = entry_path(cache, smalls[0]).stat().st_size - 1
