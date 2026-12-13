@@ -746,3 +746,15 @@ svg-record:
 
 svg-anchor:
 	python3 -B oracle/harness/svg/anchor.py
+
+.PHONY: jxl-harness jxl-record jxl-anchor
+jxl-harness:
+	mkdir -p .work/tmp/jxl
+	tag=$$(sh oracle/source-oracle image-tag) && docker run --rm --network none -v manganese-oracle-work-amd64:/work:ro -v "$(CURDIR):/lane" "$$tag" sh -c 'trap "chown -R $$1:$$2 /lane/.work/tmp/jxl" EXIT; python3 -B /lane/oracle/harness/jxl/build.py' sh "$$(id -u)" "$$(id -g)"
+
+jxl-record:
+	python3 -B oracle/harness/jxl/fixtures.py
+	python3 -B oracle/harness/jxl/record.py
+
+jxl-anchor:
+	python3 -B oracle/harness/jxl/anchor.py
