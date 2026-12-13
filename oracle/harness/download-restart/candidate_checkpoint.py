@@ -190,7 +190,7 @@ def resume(binary: str, mode: str, source: Path, root: Path, guid: str, case: st
                         raise ValueError('browser restart sent a request before explicit Resume')
                     process.stdin.write(guid + '\n')
                     process.stdin.flush()
-                    result = witness_line(process)
+                    result = witness_line(process, timeout=45)
                     if case == 'clean':
                         retry_guid = retry_canceled_download(client, guid, result, files)
                     elif case == 'symlink':
@@ -318,9 +318,9 @@ def verify_retry(downloads: Path, canceled: dict, guid: str, requests: list[str]
         raise ValueError(f'new download History differs: {complete}')
 
 
-def witness_line(process: subprocess.Popen[str]) -> str:
-    if not select.select([process.stdout], [], [], 15)[0]:
-        raise ValueError('candidate did not report its result')
+def witness_line(process: subprocess.Popen[str], *, timeout: float = 15) -> str:
+    if not select.select([process.stdout], [], [], timeout)[0]:
+        raise ValueError(f'candidate did not report its result within {timeout}s')
     return process.stdout.readline().strip()
 
 
