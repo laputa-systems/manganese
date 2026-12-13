@@ -298,7 +298,12 @@ def observe_login(client: Cdp, write: bool) -> object:
       const value = await api.requestPlaintextPassword(entry.id, 'VIEW');
       return {found: true, initial: value === password, updated: value === 'Manganese-fixture-π'};
     })'''
-    return client.evaluate(page, f'{script}({json.dumps(write)})')
+    observed = client.evaluate(page, f'{script}({json.dumps(write)})')
+    deadline = time.monotonic() + 10
+    while isinstance(observed, dict) and observed.get('found') is False and time.monotonic() < deadline:
+        time.sleep(0.05)
+        observed = client.evaluate(page, f'{script}(false)')
+    return observed
 
 
 def main() -> int:
