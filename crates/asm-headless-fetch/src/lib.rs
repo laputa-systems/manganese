@@ -72,6 +72,7 @@ pub use event_stream::{EventSourceClose, EventSourceCredentials, EventSourceEven
 #[doc(inline)]
 pub use navigation::CookieProfileOpenTimeout;
 pub use navigation::{DocumentResourceError, DocumentResourceRequest, DocumentStreamedResourceRequest, NavigationCompletion, NavigationProfile, NavigationService};
+#[doc(inline)]
 pub use role_executable::{initialize_role_executable, role_executable};
 
 const MAX_RETAINED_CONNECTIONS: usize = 8;
