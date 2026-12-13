@@ -2617,6 +2617,49 @@ identity and the payload shape. A separate integration test correlates canceled
 and completed requests with the actual relay and browser outcomes. Renderer and
 GPU instrumentation remains open. [Chrome JSON trace format](https://perfetto.dev/docs/getting-started/other-formats#chrome-json-format)
 
+### Browser diagnostics
+
+```sh
+export BLINK_HYDROGEN=/absolute/path/to/extracted/browser
+make box BOX=diagnostics
+make box BOX=diagnostics LANE=holdout
+```
+
+Both lanes run Hydrogen and the `document_service` example with the same
+switches, scenario by scenario, and require equal observations of the trace
+file, the DevTools banner and the error lines. The box has no fuzz lane.
+
+`--trace-startup=CATEGORIES --trace-startup-format=json
+--trace-startup-file=PATH` writes a Chrome JSON trace, mode 0600, that replaces
+any file at `PATH`. `--trace-startup-duration` follows Hydrogen:
+
+| Value | The file is written |
+| --- | --- |
+| Positive seconds | When they expire, or at `Browser.close` if that comes first |
+| Absent, `0` or negative | At `Browser.close` |
+| Not a number | After 5 seconds, or at `Browser.close` if that comes first |
+
+SIGTERM before the write leaves no file. A file that cannot be written logs one
+`ERROR` line and the browser keeps running. The launcher rejects other trace
+formats, category patterns (`*`, `-name`) and a missing
+`--trace-startup-file`, where Hydrogen writes a protobuf trace. It also rejects
+a launch that sets both `--trace-startup` and `MANGANESE_NETWORK_TRACE=1`.
+
+The trace holds browser startup steps under `startup` and the request
+milestones of the browser and network processes under `toplevel`. It does not
+reproduce Chromium's scheduler, Mojo or renderer events. As in Hydrogen, the
+network process is named only when `toplevel` is recorded.
+
+The browser prints `DevTools listening on ws://…` to stderr after startup. A
+network process that dies logs `Network service crashed or was terminated` with
+its exit status in Chromium's log line format. Hydrogen then restarts the
+service and exits 0 at `Browser.close`; Manganese does not restart it and exits
+1. The comparison prints both exit statuses in that case, and after SIGTERM,
+without comparing them.
+
+`--metrics-recording-only` and `--disable-breakpad` are accepted and change
+nothing: Manganese has no metrics upload or crash reporter.
+
 ### Document request interception
 
 The live DevTools service pauses a top-level document at the request stage for

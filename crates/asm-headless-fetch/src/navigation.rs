@@ -899,6 +899,11 @@ impl NavigationService {
         Ok(Self { endpoint, session_lease, completed, resources, resumes, network_diagnostics, worker: Some(worker) })
     }
 
+    /// The browser target's WebSocket URL, as announced to a launching client.
+    pub fn debugger_url(&self) -> String {
+        self.endpoint.browser_url()
+    }
+
     /// Collects future requests in a bounded local trace shared by the browser and network processes.
     /// Each call returns the same collector. An in-process service has no network child to trace.
     pub fn enable_network_diagnostics(&self) -> Option<diagnostics::Collector> {

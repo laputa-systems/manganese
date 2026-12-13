@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use asm_headless_fetch::NavigationProfile;
+use asm_headless_fetch::{NavigationProfile, StartupTraceConfig};
 use net_policy::hsts::HstsPreloads;
 
 const RELAY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
@@ -25,6 +25,7 @@ pub(super) struct Browser {
     pub debugger: SocketAddr,
     pub restore: bool,
     pub cookie_witness: bool,
+    pub startup_trace: Option<StartupTraceConfig>,
     profile: PathBuf,
     cache: PathBuf,
     adblock_seed: Option<PathBuf>,
@@ -72,9 +73,14 @@ impl Launch {
             debugger: DEBUGGER,
             restore: false,
             cookie_witness: false,
+            startup_trace: None,
             adblock_seed: None,
             relay: RELAY,
         };
+        let mut categories = None;
+        let mut duration = None;
+        let mut format = None;
+        let mut file = None;
         for argument in arguments {
             match argument.to_str() {
                 Some("--restore-last-session") => browser.restore = true,
@@ -88,6 +94,11 @@ impl Launch {
                             .map_err(|_| invalid("expected a nonzero DevTools port"))?.get()),
                         "--proxy-server" => browser.relay = parse_relay(value)?,
                         "--proxy-bypass-list" if value == "<-loopback>" => (),
+                        "--trace-startup" => categories = Some(value.to_owned()),
+                        "--trace-startup-duration" => duration = Some(value.to_owned()),
+                        "--trace-startup-format" => format = Some(value.to_owned()),
+                        "--trace-startup-file" => file = Some(value.to_owned()),
+                        "--metrics-recording-only" | "--disable-breakpad" if value.is_empty() => (),
                         _ => return Err(invalid(format!("unsupported browser switch {name}"))),
                     }
                 }
@@ -99,6 +110,9 @@ impl Launch {
                 }
             }
         }
+        browser.startup_trace = categories.map(|categories| {
+            StartupTraceConfig::from_switches(&categories, duration.as_deref(), format.as_deref(), file.as_deref())
+        }).transpose()?;
         Ok(Self::Browser(browser))
     }
 }
