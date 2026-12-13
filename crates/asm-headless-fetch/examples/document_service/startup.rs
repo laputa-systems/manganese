@@ -16,7 +16,7 @@ pub(super) enum Launch {
     Browser(Browser),
     Network(SocketAddr),
     #[cfg(feature = "blink-renderer")]
-    Renderer,
+    Renderer { script: bool },
 }
 
 #[derive(Debug)]
@@ -42,8 +42,13 @@ impl Launch {
         let first = arguments.next().ok_or_else(|| invalid("expected the fixture trust anchor path"))?;
         #[cfg(feature = "blink-renderer")]
         if first == "--renderer-role" {
+            let script = match arguments.next() {
+                None => true,
+                Some(value) if value == "--disable-javascript" => false,
+                _ => return Err(invalid("unexpected renderer argument")),
+            };
             if arguments.next().is_some() { return Err(invalid("unexpected renderer argument")); }
-            return Ok(Self::Renderer);
+            return Ok(Self::Renderer { script });
         }
         if first == "--network-role" {
             let relay = match arguments.next() {

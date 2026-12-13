@@ -7,13 +7,18 @@ publish = false
 [features]
 default = ["test-support"]
 test-support = []
-blink-renderer = []
+blink-renderer = ["dep:compositor", "dep:raster-2d", "dep:img-png", "dep:glyph-masks", "dep:glyph-outlines"]
 
 [[bin]]
 name = "network-role-witness"
 required-features = ["test-support"]
 
 [dependencies]
+compositor = { path = "../compositor", optional = true }
+raster-2d = { path = "../raster-2d", optional = true }
+img-png = { path = "../../vendor/img/codecs/png", optional = true }
+glyph-masks = { path = "../glyph-masks", optional = true }
+glyph-outlines = { path = "../glyph-outlines", optional = true }
 base64 = "=0.22.1"
 graviola = { git = "https://github.com/laputa-systems/graviola", rev = "d86c811bdd41685da344ed16109c7b90c426db8c" }
 percent-encoding = "2.3.2"

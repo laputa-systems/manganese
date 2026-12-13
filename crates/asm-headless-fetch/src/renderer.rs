@@ -17,6 +17,11 @@ impl Renderer {
     fn spawn(sandbox: RendererSandbox) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("--renderer-role").env_clear();
+        match std::env::var_os("MANGANESE_JAVASCRIPT").as_deref() {
+            Some(value) if value == "0" => { command.arg("--disable-javascript"); }
+            Some(value) if value != "1" => return Err(io::Error::other("expected MANGANESE_JAVASCRIPT=0 or 1")),
+            _ => (),
+        }
         match sandbox { RendererSandbox::Unconfined => () }
         let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
         let stream = smol::Async::new(channel.into_stream())?;
@@ -60,6 +65,7 @@ impl Drop for Renderer {
 }
 
 pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &EventPublisher,
+    network: &crate::navigation::PageNetwork,
     frame: &str, loader: &str, url: &str, response: &crate::NetworkResponse) -> io::Result<Option<smol::Task<()>>> {
     let mut renderer = Renderer::spawn(RendererSandbox::Unconfined)?;
     let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
@@ -72,7 +78,21 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
         let mut times = [0.0; 2];
         for (expected, time) in [1, 2].into_iter().zip(&mut times) {
             let mut kind = [0];
-            renderer.stream.read_exact(&mut kind).await?;
+            loop {
+                renderer.stream.read_exact(&mut kind).await?;
+                let mime = match kind[0] {
+                    3 => "text/css",
+                    4 => "image/png",
+                    _ => break,
+                };
+                let mut length = [0; 2];
+                renderer.stream.read_exact(&mut length).await?;
+                let mut bytes = vec![0; usize::from(u16::from_le_bytes(length))];
+                renderer.stream.read_exact(&mut bytes).await?;
+                let url = String::from_utf8(bytes).map_err(io::Error::other)?;
+                let body = network.renderer_resource(frame, loader, url, mime).await;
+                renderer.field(body.as_deref().unwrap_or_default()).await?;
+            }
             if kind != [expected] { return Err(io::Error::other("invalid renderer lifecycle")); }
             *time = monotonic_timestamp();
         }

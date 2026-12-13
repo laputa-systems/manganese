@@ -246,6 +246,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix='.blink-reference-', dir=output.parent) as temporary:
         stage = Path(temporary)
         embed_font_assets(args.font_assets, stage)
+        styles = out / '../../src/third_party/blink/renderer/core/html/resources'
+        (stage / 'ua_styles.h').write_text(''.join(
+            f'static constexpr char {name}_css[] = {{\n#embed "{styles / name}.css"\n}};\n'
+            for name in ('html', 'quirks', 'linux')))
         bridge = stage / 'bridge.o'
         flags = [flag for name in names for flag in compile_flags[name]
                  if flag != '-DINSIDE_BLINK' and not flag.startswith('-fcrash-diagnostics-dir=')]

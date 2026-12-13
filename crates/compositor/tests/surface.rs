@@ -95,3 +95,19 @@ fn premultiplied_pass_uses_skia_image_alpha_rounding() {
     surface.submit(&Frame { damage: bounds, passes: vec![child, output] }).unwrap();
     assert_eq!(surface.pixels(), Some([[208, 92, 172, 255], [178, 79, 153, 255]].as_flattened()));
 }
+
+#[test]
+fn page_readback_preserves_viewport_and_composites_over_white() {
+    use raster_2d::{Blend, Color, PaintOp};
+    let image = raster_2d::replay(640, 480, &[PaintOp::DrawRect {
+        rect: raster_2d::Rect { left: 639, top: 479, right: 640, bottom: 480 },
+        color: Color::new(1.0, 0.0, 0.0, 0.5).unwrap(),
+        blend: Blend::SourceOver,
+    }]).unwrap();
+    let surface = SoftwareSurface::from_page(&image).unwrap();
+    assert_eq!(surface.size(), [640, 480]);
+    let pixels = surface.pixels().unwrap();
+    assert_eq!(pixels.len(), 640 * 480 * 4);
+    assert!(pixels[..pixels.len()-4].iter().all(|&byte| byte == 255));
+    assert_eq!(&pixels[pixels.len()-4..], &[255, 127, 127, 255]);
+}

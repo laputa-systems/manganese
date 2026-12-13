@@ -53,6 +53,10 @@
 #include "ui/gfx/geometry/rect.h"
 #ifdef MANGANESE_RENDERER
 #include "inspector.h"
+#include "third_party/blink/public/resources/grit/blink_resources.h"
+#include "third_party/blink/public/platform/web_font_render_style.h"
+#include "paint.h"
+#include "resources.h"
 #endif
 
 using HostObserver = int (*)(void*, uint32_t, const char*, size_t);
@@ -96,12 +100,29 @@ class BridgePlatform final : public blink::Platform {
  public:
   explicit BridgePlatform(scoped_refptr<base::SingleThreadTaskRunner> io) : io_(std::move(io)) {}
   scoped_refptr<base::SingleThreadTaskRunner> GetIOTaskRunner() const override { return io_; }
+#ifdef MANGANESE_RENDERER
+  std::string GetDataResourceString(int id) override {
+#include "ua_styles.h"
+    switch (id) {
+      case IDR_UASTYLE_HTML_CSS: return {html_css, sizeof(html_css)};
+      case IDR_UASTYLE_QUIRKS_CSS: return {quirks_css, sizeof(quirks_css)};
+      case IDR_UASTYLE_THEME_CHROMIUM_LINUX_CSS: return {linux_css, sizeof(linux_css)};
+      default: return {};
+    }
+  }
+#endif
  private:
   scoped_refptr<base::SingleThreadTaskRunner> io_;
 };
 
 class FrameClient final : public blink::WebLocalFrameClient {
  public:
+#ifdef MANGANESE_RENDERER
+  scoped_refptr<Resources> resources;
+  scoped_refptr<network::SharedURLLoaderFactory> GetURLLoaderFactory() override {
+    return resources;
+  }
+#endif
   void BindToFrame(blink::WebNavigationControl* control) override { control_ = control; }
   blink::WebNavigationControl* control() const { return control_; }
   void SetFrame(blink::WebLocalFrame* frame) { frame_ = frame; }
@@ -171,6 +192,19 @@ bool RunPageCallback(LiveFrame& live, std::string& exception) {
 }
 
 #ifdef MANGANESE_RENDERER
+extern "C" void manganese_blink_resources(void* handle, void* state, FetchResource fetch) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  live.client.resources = base::MakeRefCounted<Resources>(state, fetch);
+}
+
+extern "C" bool manganese_blink_paint(void* handle, void* state, Emit emit) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  auto* frame = static_cast<blink::WebLocalFrameImpl*>(live.frame)->GetFrame();
+  if (!frame || !frame->View() ||
+      !frame->View()->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame)) return false;
+  return RecordWriter(state, emit).Write(frame->View()->GetPaintRecord());
+}
+
 extern "C" int manganese_blink_dispatch(void* handle, int id, const char* method,
     const uint8_t* data, size_t length, char* output, size_t capacity) {
   auto& live = *static_cast<LiveFrame*>(handle);
@@ -204,7 +238,10 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
   if (live.widget_client.TakePending()) live.widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
   std::fprintf(stderr, "blink phase: inspect document\n");
 #ifdef MANGANESE_RENDERER
-  if (!output) return live.client.EndLifecycle() ? 0 : -1;
+  if (!output) {
+    if (live.client.resources) live.client.resources->Detach();
+    return live.client.EndLifecycle() ? 0 : -1;
+  }
 #endif
   std::string exception;
   const bool page_ok = !navigation || !live.enable_script || RunPageCallback(live, exception);
@@ -273,6 +310,11 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   blink::WebRuntimeFeatures::InitializeMojoJSPermissions();
   std::fprintf(stderr, "blink phase: initialization\n");
   blink::Initialize(&platform, &binders, scheduler.get());
+#ifdef MANGANESE_RENDERER
+  blink::WebFontRenderStyle::SetHinting(SkFontHinting::kSlight);
+  blink::WebFontRenderStyle::SetAutoHint(false);
+  blink::WebFontRenderStyle::SetSubpixelPositioning(false);
+#endif
   void* buffer_probe = blink::Partitions::BufferMalloc(64, "Manganese allocator witness");
   CHECK(partition_alloc::IsManagedByPartitionAllocBRPPool(
       reinterpret_cast<uintptr_t>(buffer_probe)));
@@ -284,6 +326,12 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   auto* view = blink::WebView::Create(nullptr, false, nullptr, std::nullopt, false, true,
       nullptr, {}, *agent, {}, std::nullopt, base::UnguessableToken::Create(), nullptr, 0, 0);
   view->GetSettings()->SetJavaScriptEnabled(enable_script);
+#ifdef MANGANESE_RENDERER
+  view->GetSettings()->SetImagesEnabled(true);
+  view->GetSettings()->SetLoadsImagesAutomatically(true);
+  view->GetSettings()->SetDefaultFontSize(16);
+  view->GetSettings()->SetDefaultFixedFontSize(13);
+#endif
   std::fprintf(stderr, "blink phase: create frame\n");
   FrameClient client;
   auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},

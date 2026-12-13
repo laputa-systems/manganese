@@ -3,6 +3,9 @@ use std::io::{self, Read, Write};
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::UnixStream;
 
+#[path = "paint.rs"]
+mod paint;
+
 #[repr(C)]
 struct Navigation {
     url: *const u8,
@@ -13,6 +16,8 @@ struct Navigation {
 }
 
 unsafe extern "C" {
+    fn manganese_blink_resources(frame: *mut c_void, state: *mut c_void,
+        fetch: unsafe extern "C" fn(*mut c_void, bool, *const u8, usize, *mut u8, usize) -> usize);
     fn manganese_blink_run(icu: i32, snapshot: i32, script: bool, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, input: *const Navigation, capture: *mut c_void,
@@ -28,12 +33,12 @@ fn asset(name: &std::ffi::CStr, data: &[u8]) -> io::Result<std::fs::File> {
     Ok(file)
 }
 
-pub(super) fn serve() -> io::Result<()> {
+pub(super) fn serve(script: bool) -> io::Result<()> {
     let icu = asset(c"icu", include_bytes!(env!("BLINK_ICU_DATA")))?;
     let snapshot = asset(c"snapshot", include_bytes!(env!("BLINK_V8_SNAPSHOT")))?;
     let mut socket = services::Channel::attach_stdin()?.into_stream();
     // SAFETY: Blink owns the two descriptors and borrows the socket only during drive.
-    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), true,
+    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), script,
         (&raw mut socket).cast(), drive) };
     if code != 0 { return Err(io::Error::other(format!("Blink renderer exited with {code}"))); }
     Ok(())
@@ -75,6 +80,23 @@ fn field(socket: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+unsafe extern "C" fn fetch(state: *mut c_void, css: bool, url: *const u8, length: usize,
+    output: *mut u8, capacity: usize) -> usize {
+    let Ok(size) = u16::try_from(length) else { return 0; };
+    // SAFETY: commit lends its socket exclusively until the factory detaches.
+    let socket = unsafe { &mut *state.cast::<UnixStream>() };
+    // SAFETY: the factory borrows the URL and a disjoint output allocation during fetch.
+    let url = unsafe { std::slice::from_raw_parts(url, length) };
+    let result = socket.write_all(&[if css { 3 } else { 4 }])
+        .and_then(|()| socket.write_all(&size.to_le_bytes()))
+        .and_then(|()| socket.write_all(url))
+        .and_then(|()| field(socket, capacity));
+    let Ok(body) = result else { return 0; };
+    // SAFETY: field rejects lengths larger than the borrowed buffer.
+    unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), output, body.len()) };
+    body.len()
+}
+
 fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     let mut status = [0; 4];
     socket.read_exact(&mut status)?;
@@ -83,6 +105,8 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     let body = field(socket, 64 << 20)?;
     let mut lifecycle = (url, Vec::<u8>::new());
     let input = Navigation { url: lifecycle.0.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), length: body.len(), status: i32::from_le_bytes(status) };
+    // SAFETY: the factory detaches before commit returns, while socket is still borrowed.
+    unsafe { manganese_blink_resources(frame, std::ptr::from_mut(socket).cast(), fetch) };
     // SAFETY: drive owns the frame borrow and all navigation buffers outlive the synchronous commit.
     let status = unsafe { manganese_blink_commit(frame, &input, std::ptr::null_mut(),
         (&raw mut lifecycle).cast(), std::ptr::null_mut(), 0) };
@@ -96,6 +120,13 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
         socket.read_exact(&mut id[n..])?;
         let method = CString::new(field(socket, 128)?)?;
         let data = field(socket, 32 << 20)?;
+        if method.as_bytes() == b"Page.captureScreenshot" {
+            // SAFETY: drive holds the live frame exclusively until the socket loop returns.
+            let response = unsafe { paint::capture(frame, i32::from_le_bytes(id), &data) }?;
+            socket.write_all(&(response.len() as u32).to_le_bytes())?;
+            socket.write_all(&response)?;
+            continue;
+        }
         // SAFETY: the session lives on frame, borrows both inputs and writes at most reply.len() bytes.
         let count = unsafe { manganese_blink_dispatch(frame, i32::from_le_bytes(id), method.as_ptr(),
             data.as_ptr(), data.len(), reply.as_mut_ptr(), reply.len()) };

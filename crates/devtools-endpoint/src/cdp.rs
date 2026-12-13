@@ -300,7 +300,7 @@ pub(crate) struct NavigateRequest {
 pub(crate) fn inspector_command(message: &[u8]) -> Option<(i32, &'static str)> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;
-    let method = ["Runtime.evaluate", "DOM.getDocument", "DOM.getOuterHTML"].into_iter()
+    let method = ["Runtime.evaluate", "DOM.getDocument", "DOM.getOuterHTML", "DOM.getBoxModel", "Page.captureScreenshot"].into_iter()
         .find(|method| method.as_bytes() == command.method())?;
     Some((command.call_id()?, method))
 }

@@ -261,7 +261,8 @@ case " $* " in
         while read -r name private; do
             set -- "$@" "-Wl,-u,$name"
         done < "$TMPDIR/filtered/allocator.symbols"
-        set -- "$@" -Wl,-u,manganese_blink_dispatch "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
+        set -- "$@" -Wl,-u,manganese_blink_dispatch -Wl,-u,manganese_blink_resources \
+            -Wl,-u,manganese_blink_paint "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
 esac
 exec /opt/chromium-llvm/bin/clang++ "$@"
 ```
@@ -375,5 +376,35 @@ full WebDevToolsAgentImpl also constructs InspectorOverlayAgent, which
 dereferences the layer-tree debug state even though a non-composited
 widget returns null. The bridge disposes the agent before closing the view.
 Replacing the loader or closing the target retires
-the session. This slice covers static responses with inline scripts and
-does not provide subresource loading or per-client inspector isolation.
+the session. Per-client inspector isolation remains open.
+
+## Static page screenshots
+
+Prepare the verified browser root and private engine above in this checkout.
+Rebuild the native inputs whenever the bridge or its headers change. Cargo
+does not track the private archive, so remove the stale launcher with
+`cargo clean --target-dir "$TMPDIR/target" -p asm-headless-fetch` after
+replacing it. On Threadripper, run from the repository root with a free slot.
+
+```sh
+flock /tmp/stuff-build-slot-1.lock make assembly A=static-renderer
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh renderer
+```
+
+The page target accepts `DOM.getBoxModel` and full-viewport
+`Page.captureScreenshot` with no options or `{"format":"png"}`.
+The launcher reads `MANGANESE_JAVASCRIPT=0` to disable scripts in each
+new renderer. The default is enabled. The browser handles same-origin
+stylesheet and PNG GETs during commit through the current loader's
+resource fetch path. Each response must be a nonempty 200 of the requested
+media type within 1 MiB. Redirects and post-load requests are unsupported.
+
+Blink updates the local frame through paint and lends the resulting cc
+record to Rust synchronously. The bridge embeds the pinned HTML, quirks
+and Linux user-agent styles and uses slight hinting at device scale one.
+The renderer replays integer rectangles,
+translations, clips, opacity groups, native-size RGB/RGBA PNGs and
+black identity-transform TrueType masks. Unsupported paint fails the command.
+The compositor blends the page raster over white before PNG encoding.
+The comparison decodes both PNGs and requires every RGBA byte and each
+selected element's entire box model to match at 640 by 480, device scale 1.

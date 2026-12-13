@@ -69,8 +69,8 @@ def observe(client: Cdp, origin: str) -> list[object]:
     return results
 
 
-def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool,
-            observer: Callable[[Cdp, str], list[object]] = observe) -> list[object]:
+def compare[T](binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool,
+               inspect: Callable[[Cdp, str], T], script: bool = True) -> T:
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         profile = Path(directory)
         if hydrogen:
@@ -82,12 +82,12 @@ def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: 
             process = subprocess.Popen([binary, ROOT / 'crates/asm-headless-fetch/data/root.der',
                 f'--user-data-dir={profile}', f'--disk-cache-dir={profile}/cache',
                 f'--remote-debugging-port={port}', f'--proxy-server=socks5://127.0.0.1:{server.server_port}'],
-                start_new_session=True)
+                start_new_session=True, env={**os.environ, 'MANGANESE_JAVASCRIPT': str(int(script))})
             client = None
         try:
             if client is None:
                 client = Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
-            result = observer(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
+            result = inspect(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
             client.send('Browser.close')
             if process.wait(timeout=5) != 0:
                 raise RuntimeError('browser shutdown failed')
