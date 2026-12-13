@@ -1,17 +1,17 @@
 version 2
 box webgl
-revision 581c7ab97aa0bc52d0b6e4aa098b2bacd7f8ee5c
+revision c06f5e3e8a1a5f184d417747fbcf3fbf293f858a
 arch x86_64
 target x86_64-unknown-linux-musl
-spec sha256:c8d59cf4a3546b527baa6ea7b1b1ded00f3d6bce28ac58c14d3d2e954fb4e9a7
-corpus sha256:071b72e68be080b34200afbef57413936b279f8bba8c665ff491bf4d1168d741 seen 338 holdout 338
+spec sha256:9cea9bf4d9ff8c48ffeb3a73e52474e6f29ac387eff206a54b43bd8f778d136b
+corpus sha256:3c4c5f58ecee0f6cf51105486b97ca92c6ff6a31b00d7d3c297df8824cafe561 seen 402 holdout 402
 oracle .work/tmp/webgl/oracle sha256:814c1acf90554ae8266b7adf0aa29cc16410e39dd35921f397385185089b483f
 oracle-builder manganese-oracle-builder:156.0.8078.79-amd64-ee0ab76843b1
-candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/webgl sha256:64f34e1a38b9d646a6a73322e58737fc8ea1893f2423907971c5354813f96059
+candidate .work/tmp/target/x86_64-unknown-linux-musl/debug/webgl sha256:a07b254bcdc3fe3f946dafdab5a1b020b3d87f3a0328a7efca8805aa0bd53e40
 dependencies cargo-lock sha256:11c52f2ebfdd6d8cd1bdf1b44bdb47986030701e0ec40a807607458f8de7ed9d tree sha256:bf57459fbf887b6ccc95dc17cea6d9a1d0cb7f8a328ae500bb98cb603774fe55
-run seen exit 0 items 338 338
-run holdout exit 0 items 338 338
-run fuzz exit 0 seed 1797153614796256762 requested 20000 completed 20000
+run seen exit 0 items 402 402
+run holdout exit 0 items 402 402
+run fuzz exit 0 seed 1797154008228694054 requested 20000 completed 20000
 run anchor make webgl-anchor exit 0
 level source-harness met
 level frozen-browser met: make webgl-anchor
