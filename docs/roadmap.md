@@ -118,7 +118,7 @@ M0 items may add files under `oracle/frozen/<inventory>/` and extend `oracle/fro
 | `webp` | M04 | img (image-webp, webpkit) | Evidence: the frozen-browser level leaves alpha pixels unchecked |
 | `gif` | M05 | img | Evidence: the frozen-browser level covers single static frames only |
 | `avif` | M06 | img's AVIF container reader with the retained AV1 decoder (decision 20) | Paused by owner; parked on `origin/lane/avif` (`4fc62203`) |
-| `jxl` | M07 (conditional on `m0-probes`) | jxl-oxide | — |
+| `jxl` | M07 (conditional on `m0-probes`) | jxl-oxide | Evidence (`lane/jxl`, implementation `f572b74e`, receipt `c1e7d9c4`): the frozen browser decodes `image/jxl` (capability probe), and Chromium 156 ships the Rust `jxl` 0.7.4 decoder, which `mn_jxl` pins; exact on 51 seen, 36 holdout and 20,000 fuzz cases across modular, VarDCT, animation, progressive prefixes, orientation and ICC conversion through `color`; Hydrogen matched seven canvas images and eleven `ImageDecoder` frames. Open: default premultiplied-alpha conversion, `copyTo` RGBA conversion, CMYK, HDR output, consumer integration |
 | `bmp-ico` | M08 | img | Evidence: bounded streaming BMP and ICO/CUR, including indexed, RLE and PNG icon frames; the frozen-browser level covers 11 canvas frames and two rejections |
 | `color` | M10, M11 | skcms port | Evidence: ICC v2/v4 parsing and pixel transforms (matrix/TRC, LUTs, CMYK, PQ/HLG); the frozen-browser level covers 360 canvas pixels from 12 PNGs |
 | `font-sanitize` | H05 | OTS and WOFF2 port | Evidence: in-tree OTS validation of TrueType web fonts with WOFF/WOFF2 decoding; the frozen-browser level covers 8 loads and 2 rejections |
