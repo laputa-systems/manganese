@@ -63,6 +63,12 @@ pub mod network_role;
 mod role_executable;
 mod network_sandbox;
 mod network_trace;
+#[doc(inline)]
+pub use network_trace::chrome_request_event;
+mod browser_log;
+mod startup_trace;
+#[doc(inline)]
+pub use startup_trace::{StartupTrace, StartupTraceConfig, StartupTraceWriter};
 mod process_documents;
 mod resource_fetch;
 mod transport_security;

@@ -498,9 +498,12 @@ impl Handler {
         }
     }
 
+    pub(crate) fn browser_url(&self, host: impl std::fmt::Display) -> String {
+        format!("ws://{host}{BROWSER_PREFIX}/{}", self.registry().browser_id())
+    }
+
     fn version(&self, host: &str) -> Response {
         let identity = &self.config.identity;
-        let browser_id = self.registry().browser_id().to_owned();
         let value = Json::dict([
             ("Browser", Json::str(identity.product.clone())),
             ("File-Path-Style", Json::str("posix")),
@@ -508,7 +511,7 @@ impl Handler {
             ("User-Agent", Json::str(identity.user_agent.clone())),
             ("V8-Version", Json::str(identity.js_version.clone())),
             ("WebKit-Version", Json::str(format!("537.36 ({})", identity.revision))),
-            ("webSocketDebuggerUrl", Json::str(format!("ws://{host}{BROWSER_PREFIX}/{browser_id}"))),
+            ("webSocketDebuggerUrl", Json::str(self.browser_url(host))),
         ]);
         json_response(200, Some(&value), b"")
     }

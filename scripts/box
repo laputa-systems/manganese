@@ -54,6 +54,25 @@ if [ "$box" = downloads ]; then
     cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test initial_document upload
     exec cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session download
 fi
+if [ "$box" = diagnostics ]; then
+    case $mode in
+        seen|holdout) ;;
+        *) echo "diagnostics supports the seen and holdout live browser comparisons" >&2; exit 2 ;;
+    esac
+    hydrogen=${BLINK_HYDROGEN:-$TMPDIR/browser-roots/0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7/browser}
+    if [ ! -x "$hydrogen/chrome" ]; then
+        echo "diagnostics needs the extracted Hydrogen root in BLINK_HYDROGEN" >&2
+        exit 1
+    fi
+    cargo test --locked --offline --target x86_64-unknown-linux-musl -p diagnostics
+    cargo build --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+        --no-default-features --example document_service
+    # The browser's singleton socket path must fit in sockaddr_un.sun_path.
+    mkdir -p "$HOME/.s"
+    TMPDIR=$HOME/.s exec unshare -Urn sh -c '/sbin/ip link set lo up && exec "$@"' sh \
+        python3 -B oracle/harness/diagnostics/witness.py "$mode" "$hydrogen/chrome" \
+        "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+fi
 cargo build --locked --offline --target x86_64-unknown-linux-musl -p goldens
 runner=$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/goldens
 if [ "$box" = selftest ]; then

@@ -780,6 +780,11 @@ impl Endpoint {
         self.address
     }
 
+    /// The browser target's WebSocket URL on the listening address.
+    pub fn browser_url(&self) -> String {
+        self.handler.browser_url(self.address)
+    }
+
     /// Stop accepting debugger connections and signal the navigation consumer to shut down.
     pub fn request_shutdown(&self) {
         self.stopped.close();

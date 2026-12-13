@@ -4,7 +4,7 @@ use std::future::Future;
 use std::io;
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use devtools_endpoint::endpoint::{DocumentCapture, monotonic_timestamp};
 use diagnostics::Collector;
@@ -14,6 +14,7 @@ use crate::network_role::{BODY_FRAME, BodyDelivery, ClientMessage, InboundRespon
     ProcessFailure, ProcessResponse, Progress, RequestError, RequestParameters, SHUTDOWN_TIMEOUT, ServerMessage,
     Socket, TransportHead, close_file_broker, wait_for_worker_exit};
 use crate::resource_fetch::HeadAction;
+use crate::browser_log;
 use crate::network_trace::browser_mark;
 use crate::network_role::browser_binding::{BrowserNative, BrowserNavigation, NativeNotice, NavigationParcel};
 use crate::network_role::cookie_persistence::{BrowserStore, ManagementRows, ResourceContext, ResourceCookies};
@@ -22,6 +23,7 @@ use crate::network_role::{DocumentRedirect, DocumentResponseMetadata, InboundPar
 use crate::debugger_cookies;
 
 const MAX_QUEUED_DOCUMENTS: usize = 32;
+const EXIT_REPORT_GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) struct ProcessDocuments {
     pub(crate) headers: Option<NetworkContextHeaders>,
@@ -341,7 +343,7 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
     let exited = match result {
         Ok(deadline) => wait_for_worker_exit(process, deadline).await,
         Err(error) => {
-            let _ = smol::unblock(move || process.terminate()).await;
+            report_failed_session(process, &error).await;
             Err(error)
         }
     };
@@ -349,6 +351,22 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
     let status = exited?;
     closed?;
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("network process exited with {status}"))) }
+}
+
+async fn report_failed_session(process: services::ProcessGuard, error: &io::Error) {
+    let peer_closed = matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted);
+    let exit = if peer_closed {
+        wait_for_worker_exit(process, Instant::now() + EXIT_REPORT_GRACE).await.ok()
+    } else {
+        let _ = smol::unblock(move || process.terminate()).await;
+        None
+    };
+    match exit.filter(|status| !status.success()) {
+        Some(status) => browser_log::error(format_args!("Network service crashed or was terminated ({status}), not restarting service.")),
+        None if error.kind() == io::ErrorKind::Interrupted => (),
+        None => browser_log::error(format_args!("Network service session failed: {error}")),
+    }
 }
 
 enum Event {

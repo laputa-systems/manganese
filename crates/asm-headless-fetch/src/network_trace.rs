@@ -1,6 +1,9 @@
-use diagnostics::{Collector, Context, Field, Value};
+use std::io;
+
+use diagnostics::{Collector, Context, Field, OwnedValue, Record, Value};
 use rustix::time::{ClockId, clock_gettime};
 use serde::{Deserialize, Serialize};
+use serde_json_lenient::json;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum WorkerPhase {
@@ -41,10 +44,26 @@ impl Stamp {
         Some(Self { thread, time_ns })
     }
 
+    pub(crate) fn thread(&self) -> u64 { self.thread }
+
+    pub(crate) fn time_ns(&self) -> u64 { self.time_ns }
+
     pub(crate) fn record(self, collector: &Collector, process: u32, request: u64, name: &str) {
         let _ = collector.event(Context { process, thread: self.thread, time_ns: self.time_ns }, name,
             &[Field::new("request", Value::Unsigned(request))]);
     }
+}
+
+/// Renders one request milestone as a Chrome JSON instant event.
+///
+/// # Errors
+/// Returns an error unless the record carries exactly its numeric request ID.
+pub fn chrome_request_event(record: &Record, category: &str) -> io::Result<serde_json_lenient::Value> {
+    let [field] = record.fields.as_slice() else { return Err(io::Error::other("expected the network trace request ID")); };
+    let OwnedValue::Unsigned(request) = field.value else { return Err(io::Error::other("expected a numeric network trace request ID")); };
+    Ok(json!({"name": record.name, "cat": category, "ph": "I", "s": "t",
+        "pid": record.context.process, "tid": record.context.thread, "ts": record.context.time_ns / 1000,
+        "args": {"request": request}}))
 }
 
 pub(crate) fn browser_mark(collector: &Collector, request: u64, name: &str) {
