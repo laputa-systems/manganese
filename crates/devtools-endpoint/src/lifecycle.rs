@@ -32,6 +32,8 @@ impl Document {
 }
 
 impl Lifecycle {
+    pub(crate) fn loader(&self) -> Option<&str> { Some(&self.document.as_ref()?.loader) }
+
     pub(crate) fn renderer(&self) -> Option<&smol::channel::Sender<crate::endpoint::RendererCommand>> {
         self.document.as_ref()?.renderer.as_ref()
     }

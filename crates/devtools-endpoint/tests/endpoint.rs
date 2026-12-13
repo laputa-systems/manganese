@@ -206,7 +206,7 @@ fn dispatch_agrees_with_the_method_inventory() {
     }));
     assert!(next_message(&mut page).contains(r#""loaderId":"loader""#));
     let (renderer, commands) = smol::channel::bounded(1);
-    assert!(endpoint.event_publisher().rendered(launch::PAGE_ID, "loader", renderer, [1.0, 2.0]));
+    assert!(endpoint.event_publisher().rendered(launch::PAGE_ID, "loader", renderer, [1.0, 2.0], String::new()));
 
     let inventory = include_str!("../method-inventory.tsv");
     for (id, line) in (10..).zip(inventory.lines().skip(1)) {
@@ -225,9 +225,23 @@ fn dispatch_agrees_with_the_method_inventory() {
                 smol::Timer::after(Duration::from_secs(2)).await;
                 None
             })).unwrap_or_else(|| panic!("{method} did not reach the renderer"));
-            assert_eq!(received.method, method);
-            assert_eq!(received.message, request.as_bytes());
+            let devtools_endpoint::endpoint::RendererRequest::Protocol { method: routed, message } = &received.request else {
+                panic!("{method} did not reach the renderer as a protocol command");
+            };
+            assert_eq!(routed, method);
+            assert_eq!(message, request.as_bytes());
             received.respond(format!(r#"{{"id":{id},"result":{{}}}}"#).as_bytes());
+        }
+        if method == "Page.reload" {
+            let reload = smol::block_on(smol::future::or(navigation.recv(), async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })).expect("reload reached the navigation owner");
+            assert_eq!(reload.url(), "https://fixture.test/");
+            assert!(reload.respond(NavigationResult {
+                frame_id: launch::PAGE_ID.into(), loader_id: Some("reload".into()),
+                error_text: None, is_download: false,
+            }));
         }
         if matches!(method, "Network.getAllCookies" | "Network.getCookies" | "Storage.getCookies" |
             "Network.clearBrowserCookies" | "Storage.clearCookies") {

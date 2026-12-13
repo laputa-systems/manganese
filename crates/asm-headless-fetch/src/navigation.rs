@@ -1325,9 +1325,12 @@ async fn navigate(
     let frame_id = command.target_id().to_owned();
     let cache_load = match command.cache_policy() {
         CachePolicy::Default => http1::request::CacheLoad::Normal,
+        CachePolicy::Validate => http1::request::CacheLoad::ValidateCache,
         CachePolicy::Bypass => http1::request::CacheLoad::BypassCache,
     };
     let target_closed = command.target_lifetime();
+    #[cfg(feature = "blink-renderer")]
+    let reload_script = command.reload_script().map(str::to_owned);
     let extra_headers = command.extra_headers().to_vec();
     let mut url = command.url().to_owned();
     let mut referrer = command.referrer().and_then(|input| {
@@ -1349,6 +1352,16 @@ async fn navigate(
     let mut upgraded_urls = Vec::new();
     let mut fallback: Option<UpgradeAttempt> = None;
     let result = loop {
+        if url == "about:blank" {
+            let command = command.take().expect("the command is pending");
+            if !command.commit_loader(&url, None, &loader_id) {
+                let _ = wake.try_send(());
+                return;
+            }
+            command.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()),
+                error_text: None, is_download: false });
+            break Ok(NetworkResponse::head_only(200, &[(b"Content-Type", b"text/html")]));
+        }
         if let Ok(parsed) = url::Url::parse(&url) {
             let redirect = if let Some(upgraded) = network.transport_security.upgrade(&parsed) {
                 fallback = None;
@@ -1517,7 +1530,7 @@ async fn navigate(
         #[cfg(feature = "blink-renderer")]
         if let Ok(response) = &result && !matches!(response.status, 204 | 205 | 304)
             && let Some(executor) = network.executor.upgrade() {
-            match crate::renderer::commit(&executor, &network.publisher, &network, &frame_id, &loader_id, &url, response).await {
+            match crate::renderer::commit(&executor, &network.publisher, &network, &frame_id, &loader_id, &url, response, reload_script).await {
                 Ok(Some(task)) => {
                     let mut renderers = network.renderers.borrow_mut();
                     renderers.retain(|_, task| !task.is_finished());

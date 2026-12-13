@@ -3,7 +3,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use devtools_endpoint::endpoint::{EventPublisher, RendererClient, RendererCommand, monotonic_timestamp};
+use devtools_endpoint::endpoint::{DocumentScript, EventPublisher, RendererClient, RendererCommand, RendererRequest, monotonic_timestamp};
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
 enum RendererSandbox { Unconfined }
@@ -54,10 +54,9 @@ impl Renderer {
         stream.write_all(data).await
     }
 
-    async fn dispatch(&mut self, command: &RendererCommand, detached: &smol::channel::Sender<u32>) -> io::Result<Vec<u8>> {
-        let client = command.client();
-        let owner = match self.clients.iter().find(|attachment| client.same_session(&attachment.client)) {
-            Some(attachment) => attachment.id,
+    fn attach(&mut self, client: RendererClient, detached: &smol::channel::Sender<u32>) -> io::Result<u32> {
+        match self.clients.iter().find(|attachment| client.same_session(&attachment.client)) {
+            Some(attachment) => Ok(attachment.id),
             None => {
                 let id = self.next_client.checked_add(1).ok_or_else(|| io::Error::other("inspector session ID exhausted"))?;
                 self.next_client = id;
@@ -68,16 +67,32 @@ impl Renderer {
                     let _ = detached.send(id).await;
                 });
                 self.clients.push(InspectorAttachment { id, client, _closure: closure });
-                id
+                Ok(id)
             }
-        };
+        }
+    }
+
+    async fn write_script(mut stream: &smol::Async<UnixStream>, script: &DocumentScript) -> io::Result<()> {
+        stream.write_all(&script.identifier.to_le_bytes()).await?;
+        stream.write_all(&[u8::from(script.command_line)]).await?;
+        Self::field(stream, script.source.as_bytes()).await?;
+        Self::field(stream, script.world.as_bytes()).await
+    }
+
+    async fn dispatch(&mut self, command: &RendererCommand, detached: &smol::channel::Sender<u32>) -> io::Result<Vec<u8>> {
+        let owner = self.attach(command.client(), detached)?;
         let send = async {
             let mut stream = &self.stream;
-            stream.write_all(&[0]).await?;
+            stream.write_all(&[match command.request { RendererRequest::Protocol { .. } => 0, RendererRequest::AddScript(_) => 2 }]).await?;
             stream.write_all(&owner.to_le_bytes()).await?;
             stream.write_all(&command.id.to_le_bytes()).await?;
-            Self::field(stream, command.method.as_bytes()).await?;
-            Self::field(stream, &command.message).await
+            match &command.request {
+                RendererRequest::Protocol { method, message } => {
+                    Self::field(stream, method.as_bytes()).await?;
+                    Self::field(stream, message).await
+                }
+                RendererRequest::AddScript(script) => Self::write_script(stream, script).await,
+            }
         };
         let receive = async {
             loop {
@@ -112,7 +127,8 @@ impl Renderer {
                 Ok(InspectorMessage::Response(owner, value)),
             1 if value["method"].as_str().is_some() && value.get("params").is_none_or(serde_json_lenient::Value::is_object) &&
                 value.get("id").is_none() && value.get("result").is_none() && value.get("error").is_none() => {
-                if let Some(attachment) = self.clients.iter().find(|attachment| attachment.id == owner) {
+                if !value["method"].as_str().is_some_and(|method| method.starts_with("Page.")) &&
+                    let Some(attachment) = self.clients.iter().find(|attachment| attachment.id == owner) {
                     attachment.client.notify(&serde_json_lenient::to_vec(&value).map_err(io::Error::other)?);
                 }
                 Ok(InspectorMessage::Notification)
@@ -121,8 +137,8 @@ impl Renderer {
         }
     }
 
-    async fn serve(&mut self, requests: smol::channel::Receiver<RendererCommand>) -> io::Result<()> {
-        let (detached, closures) = smol::channel::bounded(16);
+    async fn serve(&mut self, requests: smol::channel::Receiver<RendererCommand>,
+        detached: smol::channel::Sender<u32>, closures: smol::channel::Receiver<u32>) -> io::Result<()> {
         loop {
             let activity = smol::future::or(
                 smol::future::or(
@@ -168,15 +184,33 @@ impl Drop for Renderer {
 
 pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &EventPublisher,
     network: &crate::navigation::PageNetwork,
-    frame: &str, loader: &str, url: &str, response: &crate::NetworkResponse) -> io::Result<Option<smol::Task<()>>> {
+    frame: &str, loader: &str, url: &str, response: &crate::NetworkResponse,
+    reload_script: Option<String>) -> io::Result<Option<smol::Task<()>>> {
     let mut renderer = Renderer::spawn(RendererSandbox::Unconfined)?;
+    let (detached, closures) = smol::channel::bounded(16);
+    let mut scripts = Vec::new();
+    for (client, entries) in publisher.document_scripts(frame) {
+        let owner = renderer.attach(client, &detached)?;
+        scripts.extend(entries.into_iter().map(|script| (owner, script)));
+    }
+    if let Some(source) = reload_script {
+        scripts.push((0, DocumentScript { identifier: 1, source, world: String::new(), command_line: false }));
+    }
     let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
         .map(|(_, value)| crate::cdp::media_type(value)).unwrap_or_default();
-    let times = smol::future::or(async {
+    let (times, title) = smol::future::or(async {
+        Renderer::field(&renderer.stream, frame.as_bytes()).await?;
         renderer.stream.write_all(&response.status.to_le_bytes()).await?;
+        Renderer::field(&renderer.stream, loader.as_bytes()).await?;
         Renderer::field(&renderer.stream, url.as_bytes()).await?;
         Renderer::field(&renderer.stream, mime.as_bytes()).await?;
         Renderer::field(&renderer.stream, &response.body).await?;
+        let count = u32::try_from(scripts.len()).map_err(io::Error::other)?;
+        renderer.stream.write_all(&count.to_le_bytes()).await?;
+        for (owner, script) in &scripts {
+            renderer.stream.write_all(&owner.to_le_bytes()).await?;
+            Renderer::write_script(&renderer.stream, script).await?;
+        }
         let mut times = [0.0; 2];
         for (expected, time) in [1, 2].into_iter().zip(&mut times) {
             let mut kind = [0];
@@ -198,12 +232,18 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
             if kind != [expected] { return Err(io::Error::other("invalid renderer lifecycle")); }
             *time = monotonic_timestamp();
         }
-        Ok(times)
+        let mut length = [0; 4];
+        renderer.stream.read_exact(&mut length).await?;
+        let length = u32::from_le_bytes(length) as usize;
+        if length > 1 << 20 { return Err(io::Error::other("invalid document title size")); }
+        let mut title = vec![0; length];
+        renderer.stream.read_exact(&mut title).await?;
+        Ok((times, String::from_utf8(title).map_err(io::Error::other)?))
     }, timeout()).await?;
     let (commands, requests) = smol::channel::bounded(16);
-    if !publisher.rendered(frame, loader, commands, times) { return Ok(None); }
+    if !publisher.rendered(frame, loader, commands, times, title) { return Ok(None); }
     Ok(Some(executor.spawn(async move {
-        if let Err(error) = renderer.serve(requests).await {
+        if let Err(error) = renderer.serve(requests, detached, closures).await {
             eprintln!("renderer dispatch failed: {error}");
         }
     })))

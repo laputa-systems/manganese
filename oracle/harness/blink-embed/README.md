@@ -262,6 +262,7 @@ case " $* " in
             set -- "$@" "-Wl,-u,$name"
         done < "$TMPDIR/filtered/allocator.symbols"
         set -- "$@" -Wl,-u,manganese_blink_dispatch -Wl,-u,manganese_blink_resources \
+            -Wl,-u,manganese_blink_add_script \
             -Wl,-u,manganese_blink_wait -Wl,-u,manganese_blink_detach \
             -Wl,-u,manganese_blink_paint "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
 esac
@@ -374,7 +375,7 @@ CDP client gets a fully trusted inspector session on its first renderer
 command. The bridge forwards inspector notifications to that session,
 including while waiting for the next command. The bridge implements
 Blink's DevToolsAgent client and registers the main-thread V8 inspector
-and InspectorDOMAgent. Blink's
+and the DOM, Page and Accessibility agents. Blink's
 full WebDevToolsAgentImpl also constructs InspectorOverlayAgent, which
 dereferences the layer-tree debug state even though a non-composited
 widget returns null. Detaching the CDP client retires its inspector.
@@ -386,6 +387,25 @@ prepared engine directory and `BLINK_HYDROGEN` to the verified browser
 directory. When rebuilding the bridge locally, set `BLINK_ENGINE_ARCHIVE`
 to the rebuilt archive. `compare.sh renderer` writes its link outputs
 under the lane's scratch directory.
+
+Run the CDP comparisons under the same launcher:
+
+```sh
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe dom
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe scripts
+flock /tmp/stuff-build-slot-1.lock sh oracle/harness/blink-embed/compare.sh cdp_inventory --probe history
+```
+
+The DOM probe uses one HTTP origin for both browsers. The candidate reaches
+it through the fixture's SOCKS5 relay. The comparison maps frame and loader
+tokens, session-local DOM node IDs, document-local backend node IDs, AX node
+IDs, V8 object IDs and V8 context IDs to first-use ordinals within each
+identifier kind. This preserves references across replies and events.
+It compares payload fields and array order exactly. The history comparison
+maps opaque navigation-entry IDs the same way. The script witness checks
+that registration IDs are distinct and that the scripts run in order
+before document load, survive a loader replacement and run immediately
+when requested in a live document.
 
 ## Static page screenshots
 

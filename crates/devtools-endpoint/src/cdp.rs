@@ -298,6 +298,89 @@ pub(crate) struct NavigateRequest {
     pub(crate) referrer: Option<crate::endpoint::NavigationReferrer>,
 }
 
+pub(crate) enum HistoryCommand {
+    Read,
+    Traverse(i32),
+    Reload { bypass: bool, loader: Option<String>, script: Option<String> },
+}
+
+pub(crate) fn document_script(message: &[u8], attached: bool)
+    -> Option<Result<(i32, crate::endpoint::DocumentScript, bool), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Page.addScriptToEvaluateOnNewDocument" ||
+        (!attached && !command.session_id().is_empty()) { return None; }
+    let id = command.call_id()?;
+    let parsed = deserialize_params(command.params(), &[
+        Field { name: "source", kind: FieldKind::String, optional: false },
+        Field { name: "worldName", kind: FieldKind::String, optional: true },
+        Field { name: "includeCommandLineAPI", kind: FieldKind::Bool, optional: true },
+        Field { name: "runImmediately", kind: FieldKind::Bool, optional: true },
+    ]).map(|values| (id, crate::endpoint::DocumentScript {
+        identifier: 0,
+        source: string_field(&values, 0).expect("required source").to_owned(),
+        world: string_field(&values, 1).unwrap_or_default().to_owned(),
+        command_line: matches!(values[2], Some(FieldValue::Bool(true))),
+    }, matches!(values[3], Some(FieldValue::Bool(true)))));
+    Some(parsed.map_err(|data|
+        Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()))
+}
+
+pub(crate) fn document_script_reply(id: i32, identifier: u32) -> Vec<u8> {
+    Reply { call_id: Some(id), body: Ok(format!(r#"{{"identifier":"{identifier}"}}"#)) }.serialize()
+}
+
+pub(crate) fn history_command(message: &[u8], attached: bool) -> Option<Result<(i32, HistoryCommand), Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if !attached && !command.session_id().is_empty() { return None; }
+    let id = command.call_id()?;
+    let parsed = match command.method() {
+        b"Page.getNavigationHistory" => deserialize_params(command.params(), &[]).map(|_| HistoryCommand::Read),
+        b"Page.navigateToHistoryEntry" => deserialize_params(command.params(), &[
+            Field { name: "entryId", kind: FieldKind::Int, optional: false },
+        ]).map(|values| {
+            let Some(FieldValue::Int(entry)) = values[0] else { unreachable!("required entryId") };
+            HistoryCommand::Traverse(entry)
+        }),
+        b"Page.reload" => deserialize_params(command.params(), &[
+            Field { name: "ignoreCache", kind: FieldKind::Bool, optional: true },
+            Field { name: "scriptToEvaluateOnLoad", kind: FieldKind::String, optional: true },
+            Field { name: "loaderId", kind: FieldKind::String, optional: true },
+        ]).map(|values| HistoryCommand::Reload {
+            bypass: matches!(values[0], Some(FieldValue::Bool(true))),
+            script: string_field(&values, 1).map(str::to_owned),
+            loader: string_field(&values, 2).map(str::to_owned),
+        }),
+        _ => return None,
+    };
+    Some(parsed.map(|value| (id, value)).map_err(|data|
+        Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()))
+}
+
+pub(crate) fn history_invalid(id: i32, message: &str) -> Vec<u8> {
+    Reply::error(Some(id), INVALID_PARAMS, message).serialize()
+}
+
+pub(crate) fn history_reply(id: i32, history: &crate::registry::NavigationHistory) -> Vec<u8> {
+    use std::fmt::Write;
+    let mut result = format!(r#"{{"currentIndex":{},"entries":["#, history.current);
+    for (index, entry) in history.entries.iter().enumerate() {
+        if index != 0 { result.push(','); }
+        write!(result, r#"{{"id":{},"url":"#, entry.id).expect("writing a string succeeds");
+        protocol_string(&entry.url, &mut result);
+        result.push_str(r#","userTypedURL":"#);
+        protocol_string(&entry.requested, &mut result);
+        result.push_str(r#","title":"#);
+        protocol_string(&entry.title, &mut result);
+        result.push_str(r#","transitionType":"#);
+        protocol_string(entry.transition, &mut result);
+        result.push('}');
+    }
+    result.push_str("]}");
+    Reply { call_id: Some(id), body: Ok(result) }.serialize()
+}
+
 pub(crate) fn unsupported_method(message: &[u8], attached: bool) -> Option<Answer> {
     let cbor = to_cbor(message).ok()?;
     let command = Dispatchable::parse(&cbor).ok()?;

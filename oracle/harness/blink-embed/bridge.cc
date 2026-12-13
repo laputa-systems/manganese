@@ -39,6 +39,7 @@
 #include "third_party/blink/public/mojom/page/prerender_page_param.mojom.h"
 #include "third_party/blink/public/web/blink.h"
 #include "third_party/blink/public/web/web_document.h"
+#include "third_party/blink/public/web/web_document_loader.h"
 #include "third_party/blink/public/web/web_element.h"
 #include "third_party/blink/public/web/web_frame_widget.h"
 #include "third_party/blink/public/web/web_local_frame.h"
@@ -55,7 +56,9 @@
 #include <map>
 #include "base/auto_reset.h"
 #include "base/files/file_descriptor_watcher_posix.h"
+#include "content/renderer/service_worker/service_worker_network_provider_for_frame.h"
 #include "inspector.h"
+#include "third_party/blink/public/common/frame/frame_ad_evidence.h"
 #include "third_party/blink/public/resources/grit/blink_resources.h"
 #include "third_party/blink/public/platform/web_font_render_style.h"
 #include "paint.h"
@@ -120,10 +123,58 @@ class BridgePlatform final : public blink::Platform {
 
 class FrameClient final : public blink::WebLocalFrameClient {
  public:
+  explicit FrameClient(base::UnguessableToken frame_id, bool child = false)
+      : frame_id_(frame_id), child_(child) {}
+  base::UnguessableToken GetDevToolsFrameToken() override { return frame_id_; }
 #ifdef MANGANESE_RENDERER
   scoped_refptr<Resources> resources;
   scoped_refptr<network::SharedURLLoaderFactory> GetURLLoaderFactory() override {
     return resources;
+  }
+  blink::WebLocalFrame* CreateChildFrame(
+      blink::mojom::TreeScopeType scope, const blink::WebString&, const blink::WebString&,
+      const blink::FramePolicy&, const blink::WebFrameOwnerProperties&,
+      blink::FrameOwnerElementType, blink::WebPolicyContainerBindParams,
+      ukm::SourceId, FinishChildFrameCreationFn complete_creation) override {
+    auto* client = new FrameClient(base::UnguessableToken::Create(), true);
+    client->resources = resources;
+    auto* child = frame_->CreateLocalChild(scope, client, nullptr, blink::LocalFrameToken());
+    client->SetFrame(child);
+    complete_creation(child, blink::DocumentToken(), blink::InitiatorStateToken(), {},
+                      std::make_unique<base::UnguessableToken>(base::UnguessableToken::Create()));
+    auto* parent = static_cast<blink::WebLocalFrameImpl*>(frame_)->GetFrame();
+    blink::FrameAdEvidence evidence(parent->IsAdFrame());
+    if (parent->IsAdScriptInStack())
+      evidence.set_created_by_ad_script(blink::mojom::FrameCreationStackEvidence::kCreatedByAdScript);
+    evidence.set_is_complete();
+    static_cast<blink::WebLocalFrameImpl*>(child)->GetFrame()->SetAdEvidence(evidence);
+    return child;
+  }
+  void BeginNavigation(std::unique_ptr<blink::WebNavigationInfo> info) override {
+    if (!child_ || std::exchange(started_navigation_, true) ||
+        !control_->IsOnInitialEmptyDocument() ||
+        !blink::WebDocumentLoader::WillLoadUrlAsEmpty(info->url_request.Url()) ||
+        !info->url_request.HttpMethod().Equals("GET")) return;
+    auto* parent = frame_->Parent()->ToWebLocalFrame();
+    if (!info->url_request.RequestorOrigin().IsSameOriginWith(parent->GetDocument().GetSecurityOrigin()))
+      return;
+    auto params = blink::WebNavigationParams::CreateFromInfo(*info);
+    params->document_token = frame_->GetDocument().Token();
+    params->initiator_state_token = frame_->GetInitiatorStateToken();
+    params->origin_to_commit = frame_->GetDocument().GetSecurityOrigin();
+    params->is_synchronous_commit_for_bug_778318 = true;
+    params->service_worker_network_provider = content::ServiceWorkerNetworkProviderForFrame::CreateInvalidInstance();
+    if (info->initiator_frame_token) {
+      auto* initiator = blink::WebFrame::FromFrameToken(*info->initiator_frame_token);
+      if (initiator && initiator->IsWebLocalFrame())
+        params->referrer = initiator->ToWebLocalFrame()->GetDocument().Url().GetString();
+    }
+    control_->CommitNavigation(std::move(params), nullptr);
+  }
+  void FrameDetached(blink::DetachReason reason) override {
+    if (!child_) return;
+    frame_->Close(reason);
+    delete this;
   }
 #endif
   void BindToFrame(blink::WebNavigationControl* control) override { control_ = control; }
@@ -140,6 +191,11 @@ class FrameClient final : public blink::WebLocalFrameClient {
     if (manganese_blink_lifecycle(lifecycle_, kind, url.data(), url.size())) lifecycle_ok_ = false;
   }
   blink::WebNavigationControl* control_ = nullptr;
+  const base::UnguessableToken frame_id_;
+  const bool child_;
+#ifdef MANGANESE_RENDERER
+  bool started_navigation_ = false;
+#endif
   blink::WebLocalFrame* frame_ = nullptr;
   void* lifecycle_ = nullptr;
   bool lifecycle_ok_ = true;
@@ -152,6 +208,7 @@ struct NavigationInput {
   const char* body;
   size_t body_size;
   int status;
+  const char* loader_id;
 };
 
 namespace {
@@ -164,6 +221,12 @@ struct LiveFrame {
   FrameClient& client;
   bool enable_script;
 #ifdef MANGANESE_RENDERER
+  Inspector& InspectorFor(uint32_t owner) {
+    auto& inspector = inspectors[owner];
+    if (!inspector)
+      inspector = std::make_unique<Inspector>(frame, agent->Isolate(), owner, inspector_output);
+    return *inspector;
+  }
   InspectorOutput inspector_output{};
   std::map<uint32_t, std::unique_ptr<Inspector>> inspectors{};
 #endif
@@ -214,10 +277,19 @@ extern "C" int manganese_blink_dispatch(void* handle, uint32_t client, int id, c
     InspectorNotify notify) {
   auto& live = *static_cast<LiveFrame*>(handle);
   base::AutoReset scoped(&live.inspector_output, InspectorOutput{state, notify});
-  auto& inspector = live.inspectors[client];
-  if (!inspector)
-    inspector = std::make_unique<Inspector>(live.frame, live.agent->Isolate(), client, live.inspector_output);
-  return inspector->Send(id, method, data, length, output, capacity);
+  return live.InspectorFor(client).Send(id, method, data, length, output, capacity);
+}
+
+extern "C" bool manganese_blink_add_script(void* handle, uint32_t client,
+    const char* identifier, const char* source, size_t source_size, const char* world,
+    size_t world_size, bool command_line, bool immediate, void* state, InspectorNotify notify) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  base::AutoReset scoped(&live.inspector_output, InspectorOutput{state, notify});
+  if (!immediate) live.frame->View()->GetSettings()->SetForceMainWorldInitialization(true);
+  return live.InspectorFor(client).AddScript(blink::String(identifier),
+      blink::String::FromUtf8(std::string_view(source, source_size)),
+      blink::String::FromUtf8(std::string_view(world, world_size)), command_line, immediate) &&
+      !live.inspector_output.failed;
 }
 
 extern "C" bool manganese_blink_wait(void* handle, int fd, void* state, InspectorNotify notify) {
@@ -246,6 +318,11 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
   params->url = blink::WebURL(GURL(navigation ? navigation->url : "https://example.test/"));
 #endif
   params->http_status_code = navigation ? navigation->status : 200;
+  if (navigation && navigation->loader_id) {
+    auto loader = base::UnguessableToken::DeserializeFromString(navigation->loader_id);
+    if (!loader) return -1;
+    params->devtools_navigation_token = *loader;
+  }
   params->policy_container = std::make_unique<blink::WebPolicyContainer>();
   constexpr char html[] = "<!doctype html><p id='proof'>Blink document</p>";
   auto body = navigation ? base::span(navigation->body, navigation->body_size)
@@ -262,7 +339,9 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
 #ifdef MANGANESE_RENDERER
   if (!output) {
     if (live.client.resources) live.client.resources->Detach();
-    return live.client.EndLifecycle() ? 0 : -1;
+    if (!live.client.EndLifecycle()) return -1;
+    const std::string title = live.frame->GetDocument().Title().Utf8();
+    return manganese_blink_lifecycle(lifecycle, 5, title.data(), title.size()) == 0 ? 0 : -1;
   }
 #endif
   std::string exception;
@@ -293,7 +372,7 @@ extern "C" bool manganese_blink_in_brp_pool(uintptr_t address) {
 
 using FrameDriver = int (*)(void*, void*);
 extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_script,
-    void* host, FrameDriver drive) {
+    const char* frame_id, void* host, FrameDriver drive) {
   base::File snapshot(snapshot_fd);
   std::fprintf(stderr, "blink phase: command line\n");
   base::AtExitManager at_exit;
@@ -355,7 +434,10 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   view->GetSettings()->SetDefaultFixedFontSize(13);
 #endif
   std::fprintf(stderr, "blink phase: create frame\n");
-  FrameClient client;
+  auto token = frame_id ? base::UnguessableToken::DeserializeFromString(frame_id)
+                        : std::make_optional(base::UnguessableToken::Create());
+  if (!token) return -4;
+  FrameClient client(*token);
   auto* frame = blink::WebLocalFrame::CreateMainFrame(view, &client, nullptr, {},
       blink::LocalFrameToken(), blink::DocumentToken(), blink::InitiatorStateToken(),
       std::make_unique<blink::WebPolicyContainer>());
@@ -365,6 +447,10 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   widget->InitializeNonCompositing(&widget_client);
   view->DidAttachLocalMainFrame();
   widget->Resize(gfx::Size(640, 480));
+#ifdef MANGANESE_RENDERER
+  view->SetIsActive(true);
+  widget->SetFocus(true);
+#endif
   LiveFrame live{frame, client.control(), widget, widget_client, agent.get(), client, enable_script};
 #ifdef MANGANESE_RENDERER
   base::FileDescriptorWatcher inspector_watcher(io_thread.task_runner());

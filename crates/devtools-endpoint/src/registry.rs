@@ -9,6 +9,61 @@ use crate::handler::SessionSink;
 
 const MAX_PENDING_SESSION_NAVIGATIONS: usize = 128;
 const MAX_PENDING_SESSION_URL_BYTES: usize = 1 << 20;
+const MAX_NAVIGATION_ENTRIES: usize = 50;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NavigationKind {
+    New,
+    Initial(i32),
+    Reload(i32),
+    Traverse(i32),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NavigationEntry {
+    pub(crate) id: i32,
+    pub(crate) url: String,
+    pub(crate) requested: String,
+    pub(crate) title: String,
+    pub(crate) transition: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NavigationHistory {
+    pub(crate) entries: Vec<NavigationEntry>,
+    pub(crate) current: usize,
+    next_id: i32,
+}
+
+impl NavigationHistory {
+    fn new(url: &str) -> Self {
+        Self { entries: vec![NavigationEntry { id: 1, url: url.into(), requested: url.into(),
+            title: String::new(), transition: "auto_toplevel" }],
+            current: 0, next_id: 2 }
+    }
+
+    fn commit(&mut self, kind: NavigationKind, url: &str, requested: &str) -> bool {
+        match kind {
+            NavigationKind::New => {
+                let Some(next_id) = self.next_id.checked_add(1) else { return false; };
+                self.entries.truncate(self.current + 1);
+                self.entries.push(NavigationEntry { id: self.next_id, url: url.into(),
+                    requested: requested.into(), title: String::new(), transition: "typed" });
+                self.next_id = next_id;
+                if self.entries.len() > MAX_NAVIGATION_ENTRIES { self.entries.remove(0); }
+                self.current = self.entries.len() - 1;
+            }
+            NavigationKind::Traverse(id) | NavigationKind::Reload(id) | NavigationKind::Initial(id) => {
+                let Some(index) = self.entries.iter().position(|entry| entry.id == id) else { return false; };
+                if !matches!(kind, NavigationKind::Traverse(_)) && index != self.current { return false; }
+                self.current = index;
+                self.entries[index].url = url.into();
+                if matches!(kind, NavigationKind::Reload(_)) { self.entries[index].transition = "reload"; }
+            }
+        }
+        true
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DiscoveryFilter(pub Vec<(Option<String>, bool)>);
@@ -60,7 +115,8 @@ pub struct Target {
     activity: u64,
     window_id: i32,
     session_namespace: String,
-    session_navigations: Vec<String>,
+    pub(crate) history: NavigationHistory,
+    session_navigations: Vec<(i32, String)>,
     session_navigation_overflow: bool,
     session_navigation_bytes: usize,
     closed: smol::channel::Receiver<()>,
@@ -73,15 +129,17 @@ impl Target {
     pub fn new(id: &str, kind: TargetKind, title: &str, url: &str) -> Self {
         let (close, closed) = smol::channel::bounded(1);
         let initial = (kind == TargetKind::Page && url == "about:blank").then(|| RandomIds.target_id());
-        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), session_navigations: Vec::new(), session_navigation_overflow: false, session_navigation_bytes: 0, close, closed,
+        Self { lifecycle: crate::lifecycle::Lifecycle::new(initial), id: id.to_owned(), kind, title: title.to_owned(), url: url.to_owned(), description: String::new(), activity: 0, window_id: 1, session_namespace: RandomIds.browser_id().replace('-', "_"), history: NavigationHistory::new(url), session_navigations: Vec::new(), session_navigation_overflow: false, session_navigation_bytes: 0, close, closed,
             attachments: Arc::new(AtomicUsize::new(0)), verified_chain: None }
     }
 
     /// The persistent namespace associated with this tab.
     pub fn session_namespace(&self) -> &str { &self.session_namespace }
     pub fn window_id(&self) -> i32 { self.window_id }
-    pub(crate) fn session_navigations(&self) -> Option<&[String]> {
-        (!self.session_navigation_overflow).then_some(self.session_navigations.as_slice())
+    pub(crate) fn session_navigations(&self) -> Option<Vec<String>> {
+        let current = self.history.entries[self.history.current].id;
+        (!self.session_navigation_overflow).then(|| self.session_navigations.iter()
+            .take_while(|(id, _)| *id <= current).map(|(_, url)| url.clone()).collect())
     }
 
     pub(crate) fn closed(&self) -> smol::channel::Receiver<()> { self.closed.clone() }
@@ -206,22 +264,29 @@ impl Registry {
     /// Tracks a bounded navigation sequence for a restore session.
     pub fn enable_session_history(&mut self) { self.session_history = true; }
 
-    pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>, url: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
+    pub(crate) fn commit_navigation(&mut self, id: &str, lifetime: &smol::channel::Receiver<()>,
+        kind: NavigationKind, url: &str, requested: &str, chain: Option<Vec<Vec<u8>>>) -> bool {
         let session_history = self.session_history;
         let Some(target) = self.targets.iter_mut().find(|target| target.id == id) else { return false; };
         if target.kind != TargetKind::Page || !target.closed.same_channel(lifetime) || target.closed.is_closed() {
             return false;
         }
+        let last_id = target.history.entries[target.history.current].id;
+        if !target.history.commit(kind, url, requested) { return false; }
         let changed = target.url != url;
         target.url = url.to_owned();
-        if session_history {
+        if session_history && matches!(kind, NavigationKind::New) {
+            while target.session_navigations.last().is_some_and(|(id, _)| *id > last_id) {
+                let (_, removed) = target.session_navigations.pop().expect("a forward entry exists");
+                target.session_navigation_bytes -= removed.len();
+            }
             if target.session_navigations.len() == MAX_PENDING_SESSION_NAVIGATIONS {
-                target.session_navigation_bytes -= target.session_navigations.remove(0).len();
+                target.session_navigation_bytes -= target.session_navigations.remove(0).1.len();
             }
             let bytes = target.session_navigation_bytes.checked_add(url.len());
             if bytes.is_some_and(|size| size <= MAX_PENDING_SESSION_URL_BYTES) {
                 target.session_navigation_bytes = bytes.expect("the checked byte count exists");
-                target.session_navigations.push(url.to_owned());
+                target.session_navigations.push((target.history.entries[target.history.current].id, url.to_owned()));
             } else { target.session_navigation_overflow = true; }
         }
         target.verified_chain = chain;
@@ -454,13 +519,40 @@ mod tests {
         registry.enable_session_history();
         let lifetime = registry.get("1").unwrap().closed();
         for index in 0..=MAX_PENDING_SESSION_NAVIGATIONS {
-            assert!(registry.commit_navigation("1", &lifetime, &format!("https://example.test/{index}"), None));
+            let url = format!("https://example.test/{index}");
+            assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, &url, &url, None));
         }
         let urls = registry.get("1").unwrap().session_navigations().unwrap();
         assert_eq!(urls.len(), MAX_PENDING_SESSION_NAVIGATIONS);
         assert_eq!(urls[0], "https://example.test/1");
-        assert!(registry.commit_navigation("1", &lifetime, &"x".repeat(MAX_PENDING_SESSION_URL_BYTES + 1), None));
+        let url = "x".repeat(MAX_PENDING_SESSION_URL_BYTES + 1);
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, &url, &url, None));
         assert!(registry.get("1").unwrap().session_navigations().is_none());
+    }
+
+    #[test]
+    fn history_traversal_preserves_entry_ids_until_a_new_branch_commits() {
+        let mut registry = launch();
+        registry.enable_session_history();
+        let lifetime = registry.get("1").unwrap().closed();
+        let [first, second, third] = ["https://example.test/first", "https://example.test/second", "https://example.test/third"];
+        for url in [first, second] {
+            assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, url, url, None));
+        }
+        let history = &registry.get("1").unwrap().history;
+        let first_id = history.entries.iter().find(|entry| entry.url == first).unwrap().id;
+        let second_id = history.entries[history.current].id;
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(first_id), first, first, None));
+        assert_eq!(registry.get("1").unwrap().session_navigations().unwrap(), [first]);
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(second_id), second, second, None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Reload(second_id), second, second, None));
+        assert_eq!(registry.get("1").unwrap().session_navigations().unwrap(), [first, second]);
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(first_id), first, first, None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New, third, third, None));
+        assert!(!registry.commit_navigation("1", &lifetime, NavigationKind::Traverse(second_id), second, second, None));
+        let target = registry.get("1").unwrap();
+        assert_eq!(target.history.entries[target.history.current].url, third);
+        assert_eq!(target.session_navigations().unwrap(), [first, third]);
     }
 
     #[test]
@@ -469,7 +561,8 @@ mod tests {
         let original = registry.get("1").expect("the first page").closed();
         assert!(registry.close("1"));
         registry.targets.push(Target::new("1", TargetKind::Page, "new", "about:blank"));
-        assert!(!registry.commit_navigation("1", &original, "https://old.test/", Some(vec![vec![1]])));
+        assert!(!registry.commit_navigation("1", &original, NavigationKind::New,
+            "https://old.test/", "https://old.test/", Some(vec![vec![1]])));
         assert_eq!(registry.get("1").expect("the replacement page").url, "about:blank");
     }
 
@@ -477,9 +570,11 @@ mod tests {
     fn a_new_document_clears_the_previous_verified_chain() {
         let mut registry = launch();
         let lifetime = registry.get("1").unwrap().closed();
-        assert!(registry.commit_navigation("1", &lifetime, "https://verified.test/", Some(vec![vec![1]])));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New,
+            "https://verified.test/", "https://verified.test/", Some(vec![vec![1]])));
         assert!(registry.get("1").unwrap().verified_chain.is_some());
-        assert!(registry.commit_navigation("1", &lifetime, "http://other.test/", None));
+        assert!(registry.commit_navigation("1", &lifetime, NavigationKind::New,
+            "http://other.test/", "http://other.test/", None));
         assert!(registry.get("1").unwrap().verified_chain.is_none());
     }
 }

@@ -14,12 +14,13 @@ struct Navigation {
     body: *const u8,
     length: usize,
     status: i32,
+    loader_id: *const i8,
 }
 
 unsafe extern "C" {
     fn manganese_blink_resources(frame: *mut c_void, state: *mut c_void,
         fetch: unsafe extern "C" fn(*mut c_void, bool, *const u8, usize, *mut u8, usize) -> usize);
-    fn manganese_blink_run(icu: i32, snapshot: i32, script: bool, host: *mut c_void,
+    fn manganese_blink_run(icu: i32, snapshot: i32, script: bool, frame_id: *const i8, host: *mut c_void,
         drive: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32) -> i32;
     fn manganese_blink_commit(frame: *mut c_void, input: *const Navigation, capture: *mut c_void,
         lifecycle: *mut c_void, output: *mut u8, capacity: usize) -> i32;
@@ -28,9 +29,18 @@ unsafe extern "C" {
         notify: InspectorNotify) -> i32;
     fn manganese_blink_wait(frame: *mut c_void, fd: i32, state: *mut c_void, notify: InspectorNotify) -> bool;
     fn manganese_blink_detach(frame: *mut c_void, client: u32);
+    fn manganese_blink_add_script(frame: *mut c_void, client: u32, identifier: *const i8,
+        source: *const u8, source_size: usize, world: *const u8, world_size: usize,
+        command_line: bool, immediate: bool, state: *mut c_void, notify: InspectorNotify) -> bool;
 }
 
 type InspectorNotify = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize) -> bool;
+
+struct Lifecycle {
+    url: CString,
+    events: Vec<u8>,
+    title: Vec<u8>,
+}
 
 fn inspector_frame(socket: &mut UnixStream, kind: u8, client: u32, message: &[u8]) -> io::Result<()> {
     let length = u32::try_from(message.len()).map_err(io::Error::other)?;
@@ -63,8 +73,9 @@ pub(super) fn serve(script: bool) -> io::Result<()> {
     let icu = asset(c"icu", include_bytes!(env!("BLINK_ICU_DATA")))?;
     let snapshot = asset(c"snapshot", include_bytes!(env!("BLINK_V8_SNAPSHOT")))?;
     let mut socket = services::Channel::attach_stdin()?.into_stream();
-    // SAFETY: Blink owns the two descriptors and borrows the socket only during drive.
-    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), script,
+    let frame_id = CString::new(field(&mut socket, 32)?)?;
+    // SAFETY: Blink owns the two descriptors and borrows the frame ID and socket until it returns.
+    let code = unsafe { manganese_blink_run(icu.into_raw_fd(), snapshot.into_raw_fd(), script, frame_id.as_ptr(),
         (&raw mut socket).cast(), drive) };
     if code != 0 { return Err(io::Error::other(format!("Blink renderer exited with {code}"))); }
     Ok(())
@@ -86,13 +97,18 @@ extern "C" fn manganese_blink_host_observe(_: *mut c_void, _: u32, _: *const u8,
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn manganese_blink_lifecycle(state: *mut c_void, kind: u32, url: *const u8, length: usize) -> i32 {
-    // SAFETY: commit supplies a live event vector and borrows the document URL for this callback.
-    let (expected, events) = unsafe { &mut *state.cast::<(CString, Vec<u8>)>() };
-    if length != expected.as_bytes().len() || url.is_null() || events.len() >= 2 { return 1; }
-    // SAFETY: the bridge's URL remains readable for length bytes through the call.
-    if unsafe { std::slice::from_raw_parts(url, length) } != expected.as_bytes() { return 1; }
-    if kind != events.len() as u32 + 1 { return 1; }
-    events.push(kind as u8);
+    // SAFETY: commit supplies its exclusive lifecycle borrow and lends the string bytes for this callback.
+    let lifecycle = unsafe { &mut *state.cast::<Lifecycle>() };
+    if url.is_null() || length > 1 << 20 { return 1; }
+    // SAFETY: the bridge lends a string buffer with at least length readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(url, length) };
+    if kind == 5 && lifecycle.events == [1, 2] {
+        lifecycle.title.extend_from_slice(bytes);
+        return 0;
+    }
+    if bytes != lifecycle.url.as_bytes() || lifecycle.events.len() >= 2 ||
+        kind != lifecycle.events.len() as u32 + 1 { return 1; }
+    lifecycle.events.push(kind as u8);
     0
 }
 
@@ -104,6 +120,27 @@ fn field(socket: &mut UnixStream, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; size];
     socket.read_exact(&mut bytes)?;
     Ok(bytes)
+}
+
+fn word(socket: &mut UnixStream) -> io::Result<[u8; 4]> {
+    let mut word = [0; 4];
+    socket.read_exact(&mut word)?;
+    Ok(word)
+}
+
+fn add_script(socket: &mut UnixStream, frame: *mut c_void, owner: u32, immediate: bool) -> io::Result<u32> {
+    let identifier = u32::from_le_bytes(word(socket)?);
+    let name = CString::new(identifier.to_string())?;
+    let mut command_line = [0];
+    socket.read_exact(&mut command_line)?;
+    let source = field(socket, 1 << 20)?;
+    let world = field(socket, 1 << 20)?;
+    // SAFETY: drive owns the frame and lends the buffers and socket only during registration.
+    if !unsafe { manganese_blink_add_script(frame, owner, name.as_ptr(), source.as_ptr(), source.len(),
+        world.as_ptr(), world.len(), command_line[0] == 1, immediate, std::ptr::from_mut(socket).cast(), notify) } {
+        return Err(io::Error::other("Blink rejected a document script"));
+    }
+    Ok(identifier)
 }
 
 unsafe extern "C" fn fetch(state: *mut c_void, css: bool, url: *const u8, length: usize,
@@ -126,18 +163,28 @@ unsafe extern "C" fn fetch(state: *mut c_void, css: bool, url: *const u8, length
 fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
     let mut status = [0; 4];
     socket.read_exact(&mut status)?;
+    let loader_id = CString::new(field(socket, 32)?)?;
     let url = CString::new(field(socket, 65535)?)?;
     let mime = CString::new(field(socket, 8192)?)?;
     let body = field(socket, 64 << 20)?;
-    let mut lifecycle = (url, Vec::<u8>::new());
-    let input = Navigation { url: lifecycle.0.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), length: body.len(), status: i32::from_le_bytes(status) };
+    let scripts = u32::from_le_bytes(word(socket)?);
+    if scripts > 4096 { return Err(io::Error::other("too many document scripts")); }
+    for _ in 0..scripts {
+        let owner = u32::from_le_bytes(word(socket)?);
+        add_script(socket, frame, owner, false)?;
+    }
+    let mut lifecycle = Lifecycle { url, events: Vec::new(), title: Vec::new() };
+    let input = Navigation { url: lifecycle.url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(),
+        length: body.len(), status: i32::from_le_bytes(status), loader_id: loader_id.as_ptr() };
     // SAFETY: the factory detaches before commit returns, while socket is still borrowed.
     unsafe { manganese_blink_resources(frame, std::ptr::from_mut(socket).cast(), fetch) };
     // SAFETY: drive owns the frame borrow and all navigation buffers outlive the synchronous commit.
     let status = unsafe { manganese_blink_commit(frame, &input, std::ptr::null_mut(),
         (&raw mut lifecycle).cast(), std::ptr::null_mut(), 0) };
-    if status != 0 || lifecycle.1 != [1, 2] { return Err(io::Error::other("incomplete Blink lifecycle")); }
-    socket.write_all(&lifecycle.1)?;
+    if status != 0 || lifecycle.events != [1, 2] { return Err(io::Error::other("incomplete Blink lifecycle")); }
+    socket.write_all(&lifecycle.events)?;
+    socket.write_all(&(lifecycle.title.len() as u32).to_le_bytes())?;
+    socket.write_all(&lifecycle.title)?;
     let mut reply = vec![0; 32 << 20];
     loop {
         // SAFETY: wait borrows the frame and socket synchronously and stops watching before returning.
@@ -146,9 +193,7 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
         }
         let mut kind = [0];
         if socket.read(&mut kind)? == 0 { return Ok(()); }
-        let mut client = [0; 4];
-        socket.read_exact(&mut client)?;
-        let client = u32::from_le_bytes(client);
+        let client = u32::from_le_bytes(word(socket)?);
         match kind[0] {
             0 => (),
             1 => {
@@ -156,20 +201,26 @@ fn run(socket: &mut UnixStream, frame: *mut c_void) -> io::Result<()> {
                 unsafe { manganese_blink_detach(frame, client) };
                 continue;
             }
+            2 => {
+                let id = i32::from_le_bytes(word(socket)?);
+                let identifier = add_script(socket, frame, client, true)?;
+                let response = format!(r#"{{"id":{id},"result":{{"identifier":"{identifier}"}}}}"#);
+                inspector_frame(socket, 0, client, response.as_bytes())?;
+                continue;
+            }
             _ => return Err(io::Error::other("invalid renderer request")),
         }
-        let mut id = [0; 4];
-        socket.read_exact(&mut id)?;
+        let id = i32::from_le_bytes(word(socket)?);
         let method = CString::new(field(socket, 128)?)?;
         let data = field(socket, 32 << 20)?;
         if method.as_bytes() == b"Page.captureScreenshot" {
             // SAFETY: drive holds the live frame exclusively until the socket loop returns.
-            let response = unsafe { paint::capture(frame, i32::from_le_bytes(id), &data) }?;
+            let response = unsafe { paint::capture(frame, id, &data) }?;
             inspector_frame(socket, 0, client, &response)?;
             continue;
         }
         // SAFETY: the session borrows the inputs and socket during dispatch and writes at most reply.len() bytes.
-        let count = unsafe { manganese_blink_dispatch(frame, client, i32::from_le_bytes(id), method.as_ptr(),
+        let count = unsafe { manganese_blink_dispatch(frame, client, id, method.as_ptr(),
             data.as_ptr(), data.len(), reply.as_mut_ptr(), reply.len(),
             std::ptr::from_mut(socket).cast(), notify) };
         if count <= 0 { return Err(io::Error::other("no inspector response")); }
