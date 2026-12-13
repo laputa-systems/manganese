@@ -142,7 +142,7 @@ pub(super) fn with_head(mut bytes: Vec<u8>, pointer: usize, response: &NativeDoc
     let headers = &response.headers;
     let raw = headers.serialize_for_mojo();
     let content_type = headers.normalized_header(b"content-type").unwrap_or_default();
-    let mime = crate::cdp::media_type(&content_type);
+    let mime = &response.mime_type;
     let charset = charset(&content_type);
     if raw.len() + mime.len() + charset.len() + 2048 > services::MAX_FRAME_SIZE {
         return Err(protocol("document head exceeds channel capacity"));
@@ -428,7 +428,8 @@ mod tests {
         assert_eq!(metadata.mime_type, "text/html");
         assert_eq!(metadata.charset, "utf-8");
         let time = ResponseTime { wall: 1, ticks: 2 };
-        let head = NativeDocumentHead { headers: metadata.headers.clone(), header_bytes: crate::cdp::encoded_data_length(&metadata.headers, 0) as u64, session: None };
+        let head = NativeDocumentHead { headers: metadata.headers.clone(), mime_type: metadata.mime_type.clone(),
+            header_bytes: crate::cdp::encoded_data_length(&metadata.headers, 0) as u64, session: None };
         let encoded = response_message(&head, "127.0.0.1:1080".parse().unwrap(), time, time).unwrap();
         let decoded = DocumentResponseMetadata::decode(&encoded).unwrap();
         assert_eq!(decoded.headers.serialize_for_mojo(), metadata.headers.serialize_for_mojo());

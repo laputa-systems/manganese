@@ -69,9 +69,17 @@ pub struct CompletedDownload<'a> {
     pub interruption: DownloadInterruption,
 }
 
-/// A document download canceled as part of a clean browser shutdown.
+/// Why a download ended without publishing its file.
+#[derive(Debug, Clone, Copy)]
+pub enum DownloadStop {
+    UserCanceled,
+    BrowserShutdown,
+    BadServerContent,
+}
+
+/// A canceled or interrupted document download.
 #[derive(Debug)]
-pub struct ShutdownCanceledDownload<'a> {
+pub struct StoppedDownload<'a> {
     pub guid: &'a str,
     pub target_path: &'a str,
     pub urls: &'a [String],
@@ -80,6 +88,7 @@ pub struct ShutdownCanceledDownload<'a> {
     pub etag: &'a [u8],
     pub last_modified: &'a [u8],
     pub total_bytes: i64,
+    pub stop: DownloadStop,
     /// Start time in microseconds since 1601-01-01 UTC.
     pub start_micros: i64,
 }
@@ -241,15 +250,22 @@ impl HistoryStore {
         self.db.commit_transaction().then_some(()).ok_or(Error::Transaction)
     }
 
-    /// Stores a shutdown-canceled document download and its redirect chain atomically.
+    /// Stores a stopped document download and its redirect chain atomically.
     ///
     /// # Errors
     /// Returns an error for a missing GUID or URL chain, invalid bytes or time, or a database failure.
-    pub fn record_shutdown_cancellation(&mut self, item: &ShutdownCanceledDownload<'_>) -> Result<(), Error> {
+    pub fn record_stopped_download(&mut self, item: &StoppedDownload<'_>) -> Result<(), Error> {
         if item.guid.is_empty() || item.urls.is_empty() || item.total_bytes < 0 || item.start_micros <= 0 { return Err(Error::InvalidDownload); }
+        let (state, reason) = match item.stop {
+            DownloadStop::UserCanceled => (2, 40),
+            DownloadStop::BrowserShutdown => (2, 41),
+            DownloadStop::BadServerContent => (4, 33),
+        };
         if !self.db.begin_transaction() { return Err(Error::Transaction); }
-        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,2,4,41,X'',0,0,0,0,'','',?5,?6,'','','','','',?7,?8,?9,?9)",
-            &[text(item.guid), text(item.target_path), integer(item.start_micros), integer(item.total_bytes), SqlValue::Text(vec![10, 8, 10, 0, 18, 0, 24, 0, 32, 0]), text(item.tab_url), SqlValue::Text(item.etag.to_vec()), SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert shutdown-canceled download")
+        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,?5,4,?6,X'',0,0,0,0,'','',?7,?8,'','','','','',?9,?10,?11,?11)",
+            &[text(item.guid), text(item.target_path), integer(item.start_micros), integer(item.total_bytes), integer(state), integer(reason),
+              SqlValue::Text(vec![10, 8, 10, 0, 18, 0, 24, 0, 32, 0]), text(item.tab_url), SqlValue::Text(item.etag.to_vec()),
+              SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert stopped download")
             .and_then(|()| self.insert_download_urls(item.urls));
         if let Err(error) = result {
             self.db.rollback_transaction();

@@ -1604,7 +1604,8 @@ fn cache_override_combines_live_sessions_and_clears_on_disable_or_detach() {
 
 #[test]
 fn an_http2_attachment_publishes_the_data_frames_in_the_appliance_share() {
-    run_https_download_probe("local-h2", h2_download_origin(), |address, relay, downloads| {
+    let origin = h2_download_origin(Some(b"attachment; filename=observation.bin"), [b"part", b" two\x00"]);
+    run_https_download_probe("local-h2", origin, "observation.bin", b"part two\x00", |address, relay, downloads| {
         NavigationService::start_with_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, downloads).unwrap()
     });
 }
@@ -1615,8 +1616,14 @@ fn process_backed_downloads_publish_verified_http1_and_http2_responses() {
         response: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=observation.bin\r\nContent-Length: 9\r\nConnection: close\r\n\r\npart two\x00".to_vec(),
         closing: Closing::CloseNotify,
     });
-    for (name, origin) in [("process-h1", h1), ("process-h2", h2_download_origin())] {
-        run_https_download_probe(name, origin, |address, relay, downloads| {
+    let h2 = h2_download_origin(Some(b"attachment; filename=observation.bin"), [b"part", b" two\x00"]);
+    let sniffed = h2_download_origin(None, [b"%PD", b"F-1.7\n"]);
+    for (name, origin, filename, body) in [
+        ("process-h1", h1, "observation.bin", b"part two\x00"),
+        ("process-h2", h2, "observation.bin", b"part two\x00"),
+        ("process-h2-sniff", sniffed, "transfer.pdf", b"%PDF-1.7\n"),
+    ] {
+        run_https_download_probe(name, origin, filename, body, |address, relay, downloads| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
             command.arg("--network-role").arg(relay.address().to_string());
             let role = NetworkRole::spawn(command).unwrap();
@@ -1625,13 +1632,15 @@ fn process_backed_downloads_publish_verified_http1_and_http2_responses() {
     }
 }
 
-fn h2_download_origin() -> HttpsOrigin {
-    let disposition = b"attachment; filename=observation.bin";
-    let mut fields = vec![0x88, 0x0f, 10, disposition.len() as u8];
-    fields.extend(disposition);
+fn h2_download_origin(disposition: Option<&[u8]>, body: [&[u8]; 2]) -> HttpsOrigin {
+    let mut fields = vec![0x88];
+    if let Some(disposition) = disposition {
+        fields.extend([0x0f, 10, disposition.len() as u8]);
+        fields.extend(disposition);
+    }
     let mut frames = vec![0, 0, fields.len() as u8, 1, 4, 0, 0, 0, 1];
     frames.extend(fields);
-    for (flags, bytes) in [(0, &b"part"[..]), (1, &b" two\x00"[..])] {
+    for (flags, bytes) in [0, 1].into_iter().zip(body) {
         frames.extend([0, 0, bytes.len() as u8, 0, flags, 0, 0, 0, 1]);
         frames.extend(bytes);
     }
@@ -1640,7 +1649,7 @@ fn h2_download_origin() -> HttpsOrigin {
     origin
 }
 
-fn run_https_download_probe(name: &str, origin: HttpsOrigin,
+fn run_https_download_probe(name: &str, origin: HttpsOrigin, filename: &str, body: &[u8],
     start: impl FnOnce(SocketAddr, &asm_headless_fetch::test_support::Relay, std::path::PathBuf) -> NavigationService) {
     let share = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
         .join(format!("https-download-{name}-{}", std::process::id()));
@@ -1654,13 +1663,13 @@ fn run_https_download_probe(name: &str, origin: HttpsOrigin,
     let mut page = Client::open(address, &format!("/devtools/page/{}", launch::PAGE_ID));
     page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/transfer"}}"#);
     assert!(page.read_text().contains(r#""isDownload":true"#));
-    assert!(browser.read_text().contains(r#""suggestedFilename":"observation.bin""#));
+    assert!(browser.read_text().contains(&format!(r#""suggestedFilename":"{filename}""#)));
     loop {
         let progress = browser.read_text();
         if progress.contains(r#""state":"completed""#) { break; }
         assert!(progress.contains(r#""state":"inProgress""#), "{progress}");
     }
-    assert_eq!(std::fs::read(share.join("observation.bin")).unwrap(), b"part two\x00");
+    assert_eq!(std::fs::read(share.join(filename)).unwrap(), body);
     assert_eq!(std::fs::read_dir(&share).unwrap().count(), 1);
     page.close_and_expect_shutdown();
     browser.close_and_expect_shutdown();

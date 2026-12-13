@@ -2,6 +2,8 @@
 
 from cdp import Cdp, CdpError
 
+MULTIPLE_DISPOSITIONS = 'attachment; filename="a,b.txt", inline; filename=second.txt'
+
 CASES = [
     ('application/octet-stream', None, 'report%20name', 'report name'),
     ('application/octet-stream', 'inline; filename=mine.bin', 'report', 'mine.bin'),
@@ -24,6 +26,40 @@ CASES = [
     ('application/xml', None, 'report', None),
     ('text/x-unknown', None, 'report', None),
     ('application/ogg', None, 'report', None),
+    ('application/octet-stream', 'attachment; filename="one;two\\.txt"', 'report', 'one;two.txt'),
+    ('application/octet-stream', "attachment; filename=old.txt; filename*=ISO-8859-1'en'caf%E9.txt", 'report', 'café.txt'),
+    ('application/octet-stream', "attachment; filename=old.txt; filename*=UTF-8''broken%ZZ.txt", 'report', 'broken%ZZ.txt'),
+    ('application/octet-stream', 'attachment; filename=caf%E9.txt', 'report', 'report'),
+    ('application/octet-stream', 'attachment; filename=caf%C3%A9.txt', 'report', 'café.txt'),
+    ('application/octet-stream', 'attachment; filename="../../escape.txt"', 'report', '_.._escape.txt'),
+    ('application/octet-stream', 'attachment; filename=first.txt; filename=second.txt', 'report', 'first.txt'),
+    ('application/octet-stream', 'attachment', 'report', 'report'),
+    ('application/pdf', None, 'report.PDF?v=2', 'report.pdf'),
+    ('application/pdf', 'filename=missing-type.pdf', 'report', 'missing-type.pdf'),
+    ('text/plain', 'attachment; filename="a,b.txt"', 'report', 'a,b.txt'),
+    ('text/plain', MULTIPLE_DISPOSITIONS, 'report', None),
+    ('application/octet-stream', 'attachment; filename=""; filename=second.txt', 'report', 'second.txt'),
+    ('application/octet-stream', 'attachment; filename=ordinary.txt; filename*="UTF-8\'\'extended.txt"', 'report', 'ordinary.txt'),
+]
+
+SNIFF_CASES = [
+    (None, None, b'plain text\n', False, None),
+    (None, None, b'plain text\x00', False, 'report'),
+    ('text/plain', None, b'plain text\x00', False, 'report'),
+    ('text/plain', None, b'plain text\x00', True, None),
+    (None, 'attachment', b'plain text\n', False, 'report.txt'),
+    (None, 'attachment', b'%PDF-1.7\n', False, 'report.pdf'),
+    ('application/octet-stream', 'attachment', b'%PDF-1.7\n', False, 'report'),
+    (None, None, b'%PDF-1.7\n', False, 'report.pdf'),
+    (None, None, b'%PDF-1.7\n', True, None),
+    (None, None, b'PK\x03\x04\x00\x00', False, 'report.zip'),
+    (None, None, b'\x1f\x8b\x08\x00', False, 'report.gz'),
+    (None, None, b'%!PS-Adobe-3.0\n', False, 'report.ps'),
+    (None, 'attachment', b'\x89PNG\r\n\x1a\n', False, 'report.png'),
+    (None, 'attachment', b'GIF89a', False, 'report.gif'),
+    (None, 'attachment', b'\xff\xd8\xff', False, 'report.jpeg'),
+    ('text/plain', 'attachment', b'<html>plain</html>', False, 'report.txt'),
+    (None, 'attachment', b'   <html>document</html>', False, 'report.html'),
 ]
 
 
@@ -36,18 +72,33 @@ def close_target(client: Cdp, target: str) -> None:
 
 
 def compare_types(client: Cdp, base: str) -> None:
+    client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': False})
+    page = client.page()
+    target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
+    try:
+        disabled = client.send('Page.navigate', {'url': base + '/media/0/events-disabled'}, session=page)
+        if not disabled.get('isDownload'):
+            raise ValueError(f'disabling events changed download delivery: {disabled}')
+    finally:
+        close_target(client, target)
+
     client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': True})
-    for index, (mime, _, tail, expected) in enumerate(CASES):
+    cases = [(mime, disposition, f'/media/{index}/{tail}', expected)
+             for index, (mime, disposition, tail, expected) in enumerate(CASES)]
+    cases.extend((mime, disposition, f'/sniff/{index}/report', expected)
+                 for index, (mime, disposition, _, _, expected) in enumerate(SNIFF_CASES))
+    differences = []
+    for mime, disposition, path, expected in cases:
         page = client.page()
         target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
         try:
-            result = client.send('Page.navigate', {'url': f'{base}/media/{index}/{tail}'}, session=page)
-            if result.get('isDownload') != (expected is not None):
-                raise ValueError(f'{mime}: wrong document delivery {result}')
-            if expected is not None:
+            result = client.send('Page.navigate', {'url': base + path}, session=page)
+            observed = None
+            if result.get('isDownload'):
                 begin = client.wait_event('Browser.downloadWillBegin', timeout=10)
-                if result.get('errorText') != 'net::ERR_ABORTED' or begin['suggestedFilename'] != expected:
-                    raise ValueError(f'{mime}: expected {expected}, got {begin}')
+                if result.get('errorText') != 'net::ERR_ABORTED' or begin['url'] != base + path or begin['frameId'] != result['frameId']:
+                    raise ValueError(f'{path}: download did not abort its own navigation: {result}, {begin}')
+                observed = begin['suggestedFilename']
                 while True:
                     progress = client.wait_event('Browser.downloadProgress', timeout=10)
                     if progress['guid'] != begin['guid']:
@@ -56,5 +107,11 @@ def compare_types(client: Cdp, base: str) -> None:
                         if progress['state'] != 'canceled':
                             raise ValueError(f'{mime}: deny did not cancel {progress}')
                         break
+            if observed != expected:
+                differences.append(f'{path} ({mime}): expected {expected!r}, got {observed!r}')
+            if disposition == MULTIPLE_DISPOSITIONS and result.get('errorText') != 'net::ERR_RESPONSE_HEADERS_MULTIPLE_CONTENT_DISPOSITION':
+                differences.append(f'{path}: multiple dispositions did not fail with their network error: {result}')
         finally:
             close_target(client, target)
+    if differences:
+        raise ValueError('\n'.join(differences))

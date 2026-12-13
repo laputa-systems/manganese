@@ -217,7 +217,13 @@ impl PageNetwork {
         if process.uses_cookie_owner() {
             headers.cookie_line = process.navigation_cookie_header(url).await.map_err(|error| FetchError::NetworkRole(error.into()))?.into_bytes();
         }
-        let transfer = if headers.download.is_some() { DocumentTransfer::DownloadRecovery } else { DocumentTransfer::Navigation };
+        let transfer = if headers.download.is_some() {
+            DocumentTransfer::DownloadRecovery
+        } else if cdp.sniffs_downloads() {
+            DocumentTransfer::NavigationWithDownloadSniffing
+        } else {
+            DocumentTransfer::Navigation
+        };
         let (agent, language) = crate::network_role::NetworkContextHeaders::values(process.headers.as_ref());
         let mut expected = crate::navigation_info_with_defaults(url, agent.as_bytes(), language.as_bytes());
         headers.apply(&mut expected);

@@ -1146,7 +1146,10 @@ impl HttpsExchange<'_, '_> {
                             crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
                         }
                     }
-                    match cdp.http1_head_decision(&response.headers).await {
+                    let mime = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+                    let hint = cdp.navigation_sniff_hint(response.headers.response_code(), &mime, &response.headers.header_lines());
+                    let mut sniffed = crate::download_type::SniffedBody::read(hint, async || response.next_chunk().await).await;
+                    match cdp.http1_head_decision(&response.headers, sniffed.mime.unwrap_or(&mime)).await {
                         crate::resource_fetch::HeadAction::Read => {}
                         crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
                         crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
@@ -1155,7 +1158,7 @@ impl HttpsExchange<'_, '_> {
                     let mut transferred = 0;
                     loop {
                         log.begin(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
-                        let next = response.next_chunk().await;
+                        let next = sniffed.next(async || response.next_chunk().await).await;
                         log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_BODY");
                         match next {
                             Some(Ok(chunk)) => {
@@ -1317,10 +1320,16 @@ async fn complete_h2_response(
         Some(gate) => gate(status, &headers, "h2", "").resolve().await,
         None => crate::resource_fetch::HeadAction::Read,
     };
+    let hint = if matches!(action, crate::resource_fetch::HeadAction::Read) {
+        cdp.navigation_sniff_hint(status, &mime_type, &headers)
+    } else { None };
+    let mut sniffed = crate::download_type::SniffedBody::read(hint, async || response.next_chunk().await).await;
+    let effective_mime = sniffed.mime.unwrap_or(&mime_type);
+    let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
     let action = match action {
-        crate::resource_fetch::HeadAction::Read if !cdp.h2_native_head(status, &headers, response.encoded_header_length()).await =>
+        crate::resource_fetch::HeadAction::Read if !cdp.h2_native_head(status, &headers, effective_mime, response.encoded_header_length()).await =>
             crate::resource_fetch::HeadAction::Reject,
-        crate::resource_fetch::HeadAction::Read => cdp.response_head_decision(status, &mime_type, "h2", "", &headers).await,
+        crate::resource_fetch::HeadAction::Read => cdp.response_head_decision(status, effective_mime, "h2", "", &headers).await,
         action => action,
     };
     match action {
@@ -1335,7 +1344,7 @@ async fn complete_h2_response(
         }
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.next_chunk().await {
+    while let Some(chunk) = sniffed.next(async || response.next_chunk().await).await {
         match chunk {
             Ok(chunk) => cdp.receive_chunk(&chunk, &mut body).await.map_err(body_error)?,
             Err(error) if error.kind() == h2_client::ErrorKind::StreamReset

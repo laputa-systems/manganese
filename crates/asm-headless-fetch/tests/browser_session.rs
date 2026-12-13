@@ -1,6 +1,6 @@
 #[path = "support/download.rs"]
 mod download;
-use download::run_document_download_probe;
+use download::{DownloadProbeProfile, run_document_download_probe};
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -968,15 +968,16 @@ fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
 
 #[test]
 fn the_appliance_client_saves_received_attachments_in_its_download_share() {
-    run_document_download_probe("local", 0, |address, relay, downloads| {
-        NavigationService::start_with_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, downloads).unwrap()
+    run_document_download_probe("local", 0, DownloadProbeProfile::VerifyHistory, |address, relay, downloads, profile| {
+        NavigationService::start_with_profile_and_download_directory(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, profile, downloads).unwrap()
     });
 }
 
 #[test]
 fn the_network_process_streams_downloads_and_recovers_interrupted_responses() {
-    run_document_download_probe("process", 0, |address, relay, downloads| {
-        NavigationService::start_with_network_role_and_download_directory(address, network_witness_role(relay.address()), downloads).unwrap()
+    run_document_download_probe("process", 0, DownloadProbeProfile::VerifyHistory, |address, relay, downloads, directory| {
+        let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+        NavigationService::start_process_with_profile(address, profile_witness_role(relay.address()), profile, downloads).unwrap()
     });
 }
 

@@ -147,7 +147,7 @@ impl RequestParameters {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub(crate) enum DocumentTransfer { Navigation, DownloadRecovery }
+pub(crate) enum DocumentTransfer { Navigation, NavigationWithDownloadSniffing, DownloadRecovery }
 
 #[derive(Debug)]
 pub(crate) struct OutgoingChunk {
@@ -236,7 +236,7 @@ impl RequestFields {
         if self.method != b"GET" || !matches!(&self.upload, RequestBody::None) { return None; }
         let original = self.clone().into_info(url, Some(context)).ok()?;
         let payload = match transfer {
-            DocumentTransfer::Navigation => context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
+            DocumentTransfer::Navigation | DocumentTransfer::NavigationWithDownloadSniffing => context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
                 original.referrer.as_deref(), original.cache_load),
             DocumentTransfer::DownloadRecovery => {
                 if !matches!(original.cache_load, CacheLoad::Normal) { return None; }
@@ -358,7 +358,9 @@ pub(crate) enum Progress {
 impl InboundResponse {
     pub(crate) fn for_request(parameters: &RequestParameters) -> Self {
         Self { cache_body: parameters.captures_cache_body().then(Vec::new),
-            can_stream_document: matches!(parameters, RequestParameters::Document { transfer: DocumentTransfer::Navigation, .. }),
+            can_stream_document: matches!(parameters, RequestParameters::Document {
+                transfer: DocumentTransfer::Navigation | DocumentTransfer::NavigationWithDownloadSniffing, ..
+            }),
             can_stream_resource: matches!(parameters, RequestParameters::StreamedResource { .. }), ..Self::default() }
     }
 

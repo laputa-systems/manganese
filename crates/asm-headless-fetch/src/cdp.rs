@@ -16,6 +16,7 @@ use crate::resource_fetch::HeadAction;
 
 pub(crate) struct NativeDocumentHead {
     pub headers: HttpResponseHeaders,
+    pub mime_type: String,
     pub header_bytes: u64,
     pub session: Option<Rc<tls_client::SessionInfo>>,
 }
@@ -505,7 +506,7 @@ impl Cdp {
 
     pub(crate) fn observes_native_document(&self) -> bool { self.native_head.is_some() }
 
-    pub(crate) async fn h2_native_head(&self, status: i32, fields: &[(&[u8], &[u8])], header_bytes: u64) -> bool {
+    pub(crate) async fn h2_native_head(&self, status: i32, fields: &[(&[u8], &[u8])], mime_type: &str, header_bytes: u64) -> bool {
         let Some(native) = &self.native_head else { return true; };
         let mut raw = format!("HTTP/1.1 {status}\0").into_bytes();
         for &(name, value) in fields {
@@ -516,19 +517,30 @@ impl Cdp {
         }
         raw.push(0);
         let Some(headers) = HttpResponseHeaders::from_mojo(&raw) else { return false; };
-        let head = NativeDocumentHead { headers, header_bytes, session: self.native_session.borrow().clone() };
+        let head = NativeDocumentHead { headers, mime_type: mime_type.to_owned(), header_bytes, session: self.native_session.borrow().clone() };
         native.send(head).await.is_ok()
     }
 
-    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders) -> HeadAction {
+    pub(crate) fn sniffs_downloads(&self) -> bool {
+        self.navigation.is_some() && self.download.as_ref().is_some_and(|download| download.uses_download_manager())
+    }
+
+    pub(crate) fn navigation_sniff_hint(&self, status: i32, mime: &str, fields: &[(&[u8], &[u8])]) -> Option<crate::download_type::SniffHint> {
+        if !matches!(status, 200 | 206) || !(self.sniffs_downloads() || self.transport_body.as_ref()
+            .is_some_and(|body| matches!(body.transfer, Some(DocumentTransfer::NavigationWithDownloadSniffing)))) {
+            return None;
+        }
+        crate::download_type::SniffHint::from_headers(mime, fields).filter(|_| !crate::download::already_named_attachment(fields))
+    }
+
+    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders, mime_type: &str) -> HeadAction {
         if let Some(native) = &self.native_head {
-            let head = NativeDocumentHead { headers: headers.clone(), header_bytes: encoded_data_length(headers, 0) as u64,
+            let head = NativeDocumentHead { headers: headers.clone(), mime_type: mime_type.to_owned(), header_bytes: encoded_data_length(headers, 0) as u64,
                 session: self.native_session.borrow().clone() };
             if native.send(head).await.is_err() { return HeadAction::Reject; }
         }
-        let mime_type = media_type(&headers.normalized_header(b"content-type").unwrap_or_default());
         let (protocol, status_text) = crate::resource_fetch::http1_response_identity(headers);
-        self.response_head_decision(headers.response_code(), &mime_type, &protocol,
+        self.response_head_decision(headers.response_code(), mime_type, &protocol,
             &status_text, &headers.header_lines()).await
     }
 
@@ -621,8 +633,8 @@ impl Cdp {
         if let Some(sender) = &self.transport_head {
             let delivery = self.transport_body.as_ref().map_or(BodyDelivery::Buffered, |body| {
                 let delivery = match body.transfer {
-                    Some(DocumentTransfer::Navigation) if starts_download => BodyDelivery::Download,
-                    Some(DocumentTransfer::Navigation) if live_document => BodyDelivery::Document,
+                    Some(DocumentTransfer::Navigation | DocumentTransfer::NavigationWithDownloadSniffing) if starts_download => BodyDelivery::Download,
+                    Some(DocumentTransfer::Navigation | DocumentTransfer::NavigationWithDownloadSniffing) if live_document => BodyDelivery::Document,
                     Some(DocumentTransfer::DownloadRecovery) if matches!(status, 200 | 206) => BodyDelivery::Download,
                     None => BodyDelivery::Resource,
                     _ => BodyDelivery::Buffered,
@@ -667,7 +679,7 @@ impl Cdp {
                 ",\"securityState\":\"secure\""
             } else { "" };
             let transfer = if from_disk_cache { ",\"encodedDataLength\":0" } else { "" };
-            if status == 200 && !from_disk_cache {
+            if status == 200 && !from_disk_cache && !starts_download {
                 let info = crate::document_cache::ResponseInfo {
                     protocol: protocol.to_owned(), status_text: status_text.to_owned(), mime_type: mime_type.to_owned(),
                     chain: self.verified_chain.borrow().clone(),

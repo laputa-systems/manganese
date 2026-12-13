@@ -21,34 +21,43 @@ use crate::DownloadResumeError;
 
 pub(crate) fn is_download(status: i32, fields: &[(&[u8], &[u8])], mime: &str) -> bool {
     let disposition = field(fields, b"content-disposition").unwrap_or_default();
-    let kind = disposition.split(|&b| b == b';').next().unwrap_or_default().trim_ascii();
-    let attachment = !kind.is_empty() && http1::http_util::is_token(kind) && !kind.eq_ignore_ascii_case(b"inline");
-    attachment || ((200..300).contains(&status) && !matches!(status, 204 | 205) && crate::download_type::requires_download(mime))
+    attachment(disposition) || ((200..300).contains(&status) && !matches!(status, 204 | 205) && crate::download_type::requires_download(mime))
 }
 
-fn filename(fields: &[(&[u8], &[u8])], url: &str, mime: &str) -> String {
+pub(crate) fn already_named_attachment(fields: &[(&[u8], &[u8])]) -> bool {
     let disposition = field(fields, b"content-disposition").unwrap_or_default();
+    attachment(disposition) && disposition_filename(disposition).is_some()
+}
+
+fn disposition_kind(disposition: &[u8]) -> Option<&[u8]> {
+    disposition.split(|&byte| byte == b';').next().map(<[u8]>::trim_ascii).filter(|value| http1::http_util::is_token(value))
+}
+
+fn attachment(disposition: &[u8]) -> bool {
+    disposition_kind(disposition).is_some_and(|kind| !kind.eq_ignore_ascii_case(b"inline"))
+}
+
+fn disposition_filename(disposition: &[u8]) -> Option<String> {
     let mut ordinary = None;
     let mut extended = None;
-    for (a, b) in http1::http_util::quoted_values(disposition, b';').into_iter().skip(1) {
+    for (a, b) in http1::http_util::quoted_values(disposition, b';').into_iter().skip(usize::from(disposition_kind(disposition).is_some())) {
         let field = &disposition[a..b];
         let Some(at) = field.iter().position(|&b| b == b'=') else { continue; };
         let name = field[..at].trim_ascii();
         let value = field[at + 1..].trim_ascii();
         if name.eq_ignore_ascii_case(b"filename*") && extended.is_none() {
-            let mut parts = value.splitn(3, |&b| b == b'\'');
-            if parts.next().is_some_and(|charset| charset.eq_ignore_ascii_case(b"utf-8")) && parts.next().is_some()
-                && let Some(encoded) = parts.next() {
-                extended = percent_decode(encoded).decode_utf8().ok().map(|v| v.into_owned());
-            }
+            extended = extended_filename(value).filter(|name| !name.is_empty());
         } else if name.eq_ignore_ascii_case(b"filename") && ordinary.is_none() {
-            let value = value.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(value);
-            ordinary = Some(String::from_utf8_lossy(value).into_owned());
+            ordinary = ordinary_filename(value).filter(|name| !name.is_empty());
         }
     }
+    extended.or(ordinary)
+}
+
+fn filename(fields: &[(&[u8], &[u8])], url: &str, mime: &str) -> String {
+    let explicit = disposition_filename(field(fields, b"content-disposition").unwrap_or_default());
     let fallback = url.split(['?', '#']).next().unwrap_or_default().split_once("://")
         .and_then(|(_, authority)| authority.split_once('/')).map_or("", |(_, path)| path.rsplit('/').next().unwrap_or_default());
-    let explicit = extended.filter(|s| !s.is_empty()).or(ordinary.filter(|s| !s.is_empty()));
     let from_header = explicit.is_some();
     let decoded = explicit.unwrap_or_else(|| percent_decode(fallback.as_bytes()).decode_utf8_lossy().into_owned());
     let name: String = decoded.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\') { '_' } else { c }).collect();
@@ -62,6 +71,36 @@ fn filename(fields: &[(&[u8], &[u8])], url: &str, mime: &str) -> String {
         return format!("{stem}.{preferred}");
     }
     name.to_owned()
+}
+
+fn extended_filename(value: &[u8]) -> Option<String> {
+    if !value.is_ascii() || value.contains(&b'"') { return None; }
+    let mut parts = value.splitn(3, |&byte| byte == b'\'');
+    let charset = parts.next()?;
+    parts.next()?;
+    let encoded = parts.next()?;
+    if encoded.contains(&b'\'') { return None; }
+    if charset.eq_ignore_ascii_case(b"utf-8") {
+        return percent_decode(encoded).decode_utf8().ok().map(|name| name.into_owned());
+    }
+    if charset.eq_ignore_ascii_case(b"iso-8859-1") {
+        return Some(percent_decode(encoded).map(char::from).collect());
+    }
+    None
+}
+
+fn ordinary_filename(value: &[u8]) -> Option<String> {
+    let mut unquoted = Vec::new();
+    let value = if let Some(inner) = value.strip_prefix(b"\"").and_then(|value| value.strip_suffix(b"\"")) {
+        let mut bytes = inner.iter().copied();
+        while let Some(byte) = bytes.next() {
+            unquoted.push(if byte == b'\\' { bytes.next()? } else { byte });
+        }
+        unquoted.as_slice()
+    } else {
+        value
+    };
+    percent_decode(value).decode_utf8().ok().map(|name| name.into_owned())
 }
 
 fn field<'a>(fields: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
@@ -310,6 +349,7 @@ struct Transfer {
     receipt: Option<Receipt>,
     digest: Option<<Sha256 as Hash>::Context>,
     completed: bool,
+    stop: Option<profile_history::DownloadStop>,
     restored: bool,
     last_progress: Option<std::time::Instant>,
     _lifetime: Sender<()>,
@@ -417,15 +457,25 @@ impl Drop for Transfer {
     fn drop(&mut self) {
         self.publisher.end_download(&self.guid);
         if !self.completed {
-            if self.cancellation.is_canceled() {
+            let discard = self.cancellation.discards_partial();
+            let stop = if discard {
+                Some(if self.cancellation.was_canceled_on_shutdown() {
+                    profile_history::DownloadStop::BrowserShutdown
+                } else {
+                    profile_history::DownloadStop::UserCanceled
+                })
+            } else {
+                self.stop
+            };
+            if stop.is_some() || self.cancellation.is_canceled() {
                 self.received = 0;
-                if self.cancellation.discards_partial() && let Some(staging) = &mut self.staging { staging.retain = false; }
+                if discard && let Some(staging) = &mut self.staging { staging.retain = false; }
             }
             let retained = self.staging.as_ref().is_some_and(|staged| staged.retain);
             if !self.restored && !retained { self.cancellation.cancel(); }
             drop(self.staging.take());
-            if self.cancellation.was_canceled_on_shutdown() && let Err(error) = self.record_shutdown_cancellation() {
-                eprintln!("recording download canceled during shutdown: {error}");
+            if let Some(stop) = stop && let Err(error) = self.record_stop(stop) {
+                eprintln!("recording stopped download: {error}");
             }
             self.progress("canceled", None);
         }
@@ -433,15 +483,15 @@ impl Drop for Transfer {
 }
 
 impl Transfer {
-    fn record_shutdown_cancellation(&self) -> Result<(), profile_history::Error> {
+    fn record_stop(&self, stop: profile_history::DownloadStop) -> Result<(), profile_history::Error> {
         let Some(receipt) = &self.receipt else { return Ok(()); };
         let target_path = self.destination.as_ref().map_or_else(String::new, |name| format!("{DOWNLOAD_DIRECTORY}/{name}"));
-        let row = profile_history::ShutdownCanceledDownload {
+        let row = profile_history::StoppedDownload {
             guid: &self.guid, target_path: &target_path, urls: &receipt.urls, tab_url: &receipt.tab_url, mime: &receipt.mime,
             etag: &receipt.etag, last_modified: &receipt.last_modified, total_bytes: i64::try_from(self.total).map_err(|_| profile_history::Error::InvalidDownload)?,
-            start_micros: receipt.start,
+            start_micros: receipt.start, stop,
         };
-        receipt.store.lock().expect("the download history is not poisoned").record_shutdown_cancellation(&row)
+        receipt.store.lock().expect("the download history is not poisoned").record_stopped_download(&row)
     }
 }
 
@@ -556,7 +606,7 @@ impl DownloadContext {
         let request = DownloadRequest { range: validator.clone().map(|value| (offset, value)) };
         let transfer = Transfer { publisher: self.publisher.clone(), cancellation, guid: guid.clone(), root: self.root.clone(), destination: Some(target),
             total: total.unwrap_or(0), wire_length: total, written: copy, validator, received: copy, staging: working, codings: Vec::new(), receipt: Some(receipt),
-            digest: Some(digest), completed: false, restored: true, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: Some(claim) };
+            digest: Some(digest), completed: false, stop: None, restored: true, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: Some(claim) };
         checkpoints.track(record);
         self.publisher.start_download(&guid, Arc::clone(&transfer.cancellation));
         download.checkpoint_guid.replace(Some(guid));
@@ -599,6 +649,8 @@ impl std::fmt::Debug for DownloadStream {
 }
 
 impl DownloadStream {
+    pub(crate) fn uses_download_manager(&self) -> bool { self.publisher.download_behavior() != DownloadBehavior::Default }
+
     pub(crate) fn new(context: &DownloadContext, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>, tab_url: String) -> Self {
         Self { root: context.root.clone(), publisher: context.publisher.clone(), frame, delivery, cancellation, transfer: RefCell::default(),
             history: context.history.clone(), checkpoints: context.checkpoints.clone(), checkpoint_guid: RefCell::default(), urls: RefCell::default(),
@@ -632,9 +684,10 @@ impl DownloadStream {
             interruption: profile_history::DownloadInterruption::None,
         });
         let mut transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
-            staging: None, codings, receipt, digest: None, completed: false, restored: false, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: None };
+            staging: None, codings, receipt, digest: None, completed: false, stop: None, restored: false, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: None };
         transfer.progress("inProgress", None);
-        if policy == DownloadBehavior::Deny {
+        if transfer.destination.is_none() {
+            transfer.stop = Some(profile_history::DownloadStop::UserCanceled);
             self.delivery.set(Delivery::Denied);
         } else {
             self.delivery.set(Delivery::Download);
@@ -752,6 +805,10 @@ impl DownloadStream {
                 }
                 transfer.wire_length = Some(size);
                 transfer.total = size;
+            }
+            404 if !transfer.restored => {
+                transfer.stop = Some(profile_history::DownloadStop::BadServerContent);
+                return;
             }
             _ => return,
         }

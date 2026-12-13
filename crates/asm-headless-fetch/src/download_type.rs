@@ -1,3 +1,96 @@
+use std::collections::VecDeque;
+
+const SNIFF_LIMIT: usize = 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum SniffHint { Unknown, PlainText }
+
+impl SniffHint {
+    pub(crate) fn from_headers(mime: &str, headers: &[(&[u8], &[u8])]) -> Option<Self> {
+        let nosniff = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"x-content-type-options"))
+            .and_then(|(_, value)| value.split(|&byte| byte == b',').next())
+            .is_some_and(|token| token.trim_ascii().eq_ignore_ascii_case(b"nosniff"));
+        if nosniff || headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"content-encoding")) {
+            return None;
+        }
+        match mime {
+            "text/plain" => Some(Self::PlainText),
+            "unknown/unknown" | "application/unknown" | "*/*" => Some(Self::Unknown),
+            mime if !mime.contains('/') => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    fn detect(self, bytes: &[u8]) -> (&'static str, bool) {
+        let unknown = matches!(self, Self::Unknown);
+        if unknown {
+            let markup = bytes[..bytes.len().min(512)].trim_ascii_start();
+            if markup.starts_with(b"<?xml") { return ("text/xml", true); }
+            if [b"<!doctype html".as_slice(), b"<html", b"<head", b"<script", b"<iframe", b"<h1", b"<div", b"<font",
+                b"<table", b"<a", b"<style", b"<title", b"<b", b"<body", b"<br", b"<p", b"<!--"]
+                .into_iter().any(|tag| markup.get(..tag.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(tag))) {
+                return ("text/html", true);
+            }
+        }
+        let bom = [b"\xef\xbb\xbf".as_slice(), b"\xfe\xff", b"\xff\xfe"].iter().any(|mark| bytes.starts_with(mark));
+        let binary = !bom && bytes.iter().any(|byte| *byte < 32 && !matches!(*byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b));
+        if unknown || binary {
+            for (signature, mime) in [
+                (b"%PDF-".as_slice(), "application/pdf"), (b"%!PS-Adobe-", "application/postscript"),
+                (b"\x89PNG\r\n\x1a\n", "image/png"), (b"GIF87a", "image/gif"), (b"GIF89a", "image/gif"),
+                (b"\xff\xd8\xff", "image/jpeg"), (b"PK\x03\x04", "application/zip"),
+                (b"\x1f\x8b\x08", "application/x-gzip"),
+            ] {
+                if bytes.starts_with(signature) { return (mime, true); }
+            }
+        }
+        (if binary { "application/octet-stream" } else { "text/plain" }, false)
+    }
+}
+
+pub(crate) struct SniffedBody<Chunk, Error> {
+    prefix: VecDeque<Result<Chunk, Error>>,
+    ended: bool,
+    pub(crate) mime: Option<&'static str>,
+}
+
+impl<Chunk: AsRef<[u8]>, Error> SniffedBody<Chunk, Error> {
+    pub(crate) async fn read(hint: Option<SniffHint>, mut next: impl AsyncFnMut() -> Option<Result<Chunk, Error>>) -> Self {
+        let mut body = Self { prefix: VecDeque::new(), ended: false, mime: None };
+        if let Some(hint) = hint {
+            let mut sample = Vec::with_capacity(SNIFF_LIMIT);
+            loop {
+                match next().await {
+                    Some(Ok(chunk)) if !chunk.as_ref().is_empty() => {
+                        let bytes = chunk.as_ref();
+                        sample.extend_from_slice(&bytes[..bytes.len().min(SNIFF_LIMIT - sample.len())]);
+                        body.prefix.push_back(Ok(chunk));
+                        let (mime, matched) = hint.detect(&sample);
+                        if matched || sample.len() == SNIFF_LIMIT {
+                            body.mime = Some(mime);
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => (),
+                    end => {
+                        body.ended = true;
+                        body.prefix.extend(end);
+                        body.mime = Some(hint.detect(&sample).0);
+                        break;
+                    }
+                }
+            }
+        }
+        body
+    }
+
+    pub(crate) async fn next(&mut self, next: impl AsyncFnOnce() -> Option<Result<Chunk, Error>>) -> Option<Result<Chunk, Error>> {
+        if let Some(chunk) = self.prefix.pop_front() { return Some(chunk); }
+        if self.ended { return None; }
+        next().await
+    }
+}
+
 pub(crate) fn requires_download(mime: &str) -> bool {
     if mime.starts_with("text/") {
         return matches!(mime, "text/calendar" | "text/x-calendar" | "text/x-vcalendar" | "text/vcalendar" |

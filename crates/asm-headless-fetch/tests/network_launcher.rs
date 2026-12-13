@@ -62,7 +62,7 @@ fn ordinary_launcher_cancels_a_document_and_serves_the_next() {
 #[ignore = "requires the identified M4 launcher build"]
 fn ordinary_launcher_delivers_and_cancels_streamed_attachments() {
     let mut trace = None;
-    download::run_document_download_probe("launcher", 1080, |address, _, downloads| {
+    download::run_document_download_probe("launcher", 1080, download::DownloadProbeProfile::InMemory, |address, _, downloads, _| {
         let browser = asm_headless_fetch::NavigationService::start_with_network_role_and_download_directory(
             address, worker(&launcher()), downloads).unwrap();
         trace = browser.enable_network_diagnostics();

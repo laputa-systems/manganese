@@ -178,6 +178,43 @@ fn event_source_service(relay: &asm_headless_fetch::test_support::Relay, process
 }
 
 #[test]
+fn document_buffered_upload_matches_the_frozen_h2_form_body() {
+    let body = include_bytes!("../data/wire/browser-h2-post.body");
+    for process in [false, true] {
+        let document = RelayMode::Https(HttpsOrigin::new(OriginScript::Respond {
+            response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            closing: Closing::CloseNotify,
+        }));
+        let mut upload = HttpsOrigin::new(OriginScript::H2ReadUpload(b"posted".to_vec()));
+        upload.alpn = vec![b"h2".to_vec()];
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![document, RelayMode::Https(upload)]));
+        let service = event_source_service(&relay, process);
+        let (mut probe, frame) = page(&service, "https://verified.https.test/document");
+        let document = completion(&service, &frame);
+        assert!(document.outcome.is_ok());
+        let mut request = resource_request(&frame, &document.loader_id, HTTPS_URL, ResourceMode::SameOrigin);
+        request.method = http::Method::POST;
+        request.body = body.to_vec();
+        request.headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/x-www-form-urlencoded"));
+        let response = smol::block_on(service.fetch_document_resource(request, Deadline::after(Duration::from_secs(10)).unwrap())).unwrap();
+        assert!(matches!(response, ResourceResponse::Readable(response) if response.body == b"posted"));
+        let observed = &relay.observations().h2;
+        assert_eq!(*observed.request_bodies.lock().unwrap(), [body.to_vec()], "process transport: {process}");
+        {
+            let headers = observed.headers.lock().unwrap();
+            let headers = headers.as_ref().expect("the origin observed the upload headers");
+            let fields = h2::decode_headers(&headers.payload, headers.flags).unwrap();
+            assert!(fields.iter().any(|(name, value)| name == ":method" && value == "POST"));
+            assert!(fields.iter().any(|(name, value)| name == "content-length" && value == &body.len().to_string()));
+            assert!(fields.iter().any(|(name, value)| name == "content-type" && value == "application/x-www-form-urlencoded"));
+        }
+        finish(&mut probe, "close");
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
 fn document_streamed_upload_matches_the_frozen_h2_request() {
     let body = include_bytes!("../data/wire/browser-h2-stream-upload.body");
     for process in [false, true] {

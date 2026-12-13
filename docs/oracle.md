@@ -913,6 +913,15 @@ cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
 
 ### Document downloads
 
+Run `make box BOX=downloads` on Threadripper with the verified Hydrogen root at
+`.work/tmp/browser-roots/0103d7fd…/browser` or supplied as `BLINK_HYDROGEN`.
+The box starts Hydrogen with a disposable profile and download share and runs the
+same CDP fixture through the local and process-backed navigation services. It
+checks download identity, event opt-out, terminal progress, file bytes, retry
+headers, and History state, interruption reason and byte counts. The documented
+bootstrap commands below replay crash checkpoints with native and trusted TLS
+profiles.
+
 The `browser_session` download test uses the same CDP and HTTP fixture as the frozen guest.
 For the guest run
 `python3 -B oracle/harness/devtools-endpoint/document_download.py DOWNLOAD_SHARE --bctl-session NAME`
@@ -933,6 +942,12 @@ old Last-Modified date. A weak ETag causes a full GET. A 206 supplies the missin
 and a 200 carrying a different representation replaces the entire staged file. Both peers
 request identity encoding on recovery. Five unsuccessful retries exhaust the budget and
 leave the existing file intact.
+
+The persisted History checks cover user and policy cancellation (state 2,
+reason 40), a 404 on automatic recovery (state 4, reason 33), and a completed
+recovery after a content-length mismatch (state 1, reason 38). The
+shutdown checkpoint test separately checks reason 41. A failed explicit Resume
+keeps its checkpoint, including when a range response cannot be accepted.
 
 The [download restart witness](../oracle/harness/download-restart/witness.py)
 starts Hydrogen with a disposable profile and verifies the bytes already written before
@@ -1004,8 +1019,8 @@ replay it through the candidate. The witness's `--resume-capture` mode reopens a
 process-backed Rust capture in sandboxed Hydrogen and resumes its original GUID.
 The repeatable Rust capture command is `candidate_checkpoint.py NETWORK_ROLE_WITNESS
 process OUTPUT_DIRECTORY --capture`. These interop runs cover an unencoded HTTP/1.1
-attachment with a strong ETag. The Downloads UI actions, uploads and candidate
-operation in the final appliance remain open.
+attachment with a strong ETag. Downloads UI actions, renderer upload bindings
+and candidate operation in the final appliance remain open.
 [Appliance crash witness](../oracle/harness/download-restart/appliance_abrupt_linux.py)
 
 `tls_appliance_restart_linux.py BROWSER_ROOT --protocol h2 --capture` records a
@@ -1031,10 +1046,26 @@ ResourceRequest. The browser witness explicitly submits the saved GUID.
 Driving this operation by clicking Resume in the candidate requires
 the downloads UI.
 
-The same fixture compares 21 declared media types and dispositions. It checks the difference
+The same fixture compares declared media types and dispositions. It checks the difference
 between navigable documents and downloads, explicit filenames on inline PDF responses,
 extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
-and structured JSON types. The frozen build excludes the PDF viewer.
+and structured JSON types. It also covers quoted and escaped names, UTF-8 and Latin-1 extended
+names, duplicate parameters, percent escapes, and path separators. For live unencoded
+responses with an explicit Browser download behavior, the local and network-process transports
+inspect at most 1,024 bytes for unknown and plain-text types when delivery or filename selection
+depends on the type. They honor `nosniff` and pass the original chunks on after classification.
+An already named attachment can stream immediately.
+The TLS H2 assembly splits a PDF signature across frames and verifies the filename and bytes.
+The frozen build excludes the PDF viewer. Sniffing compressed or restored cache data and the
+remaining Chromium signature and format-specific rules are still open.
+
+The box also runs the buffered and streamed document-resource upload APIs in both transports.
+The buffered test checks the POST body from Hydrogen's form capture, its content type and
+length, and the response. The streamed tests use Hydrogen's lengthless H2 capture and cover
+preflight, redirect, early response, cancellation, and a sibling request during an open upload.
+The live Hydrogen fixture exercises the same form encoding. CDP file selection, file-backed
+blobs, page forms and the Downloads UI still need their Blink bindings. Final candidate
+appliance operation needs its own qualification. Video and AVIF remain parked under the owner pause.
 
 The `a_reopened_browser_recognizes_the_guid_of_its_completed_download` assembly test starts
 two browsers on one profile. The second browser recognizes the completed download after restart

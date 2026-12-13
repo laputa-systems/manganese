@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use profile_history::{CompletedDownload, DownloadInterruption, Error, HistoryStore, ShutdownCanceledDownload};
+use profile_history::{CompletedDownload, DownloadInterruption, DownloadStop, Error, HistoryStore, StoppedDownload};
 use sqlite::database::{Database, DatabaseOptions};
 use sqlite::sql_value::SqlValue;
 
@@ -27,15 +27,15 @@ fn shutdown_cancel_records_native_terminal_state_and_chain() {
     let path = dir.join("History");
     let urls = vec!["https://example.test/start".into(), "https://example.test/file".into()];
     let mut store = HistoryStore::open_or_create(&path).unwrap();
-    let item = ShutdownCanceledDownload {
+    let item = StoppedDownload {
         guid: "shutdown-guid", target_path: "/home/browser/Downloads/report.bin", urls: &urls,
         tab_url: "about:blank", mime: "application/octet-stream", etag: b"\"strong\"",
-        last_modified: b"Sat, 01 Nov 2025 00:00:00 GMT", total_bytes: 1028096, start_micros: 100,
+        last_modified: b"Sat, 01 Nov 2025 00:00:00 GMT", total_bytes: 1028096, start_micros: 100, stop: DownloadStop::BrowserShutdown,
     };
-    store.record_shutdown_cancellation(&item).unwrap();
+    store.record_stopped_download(&item).unwrap();
     assert_eq!(store.download_guids().unwrap(), ["shutdown-guid"]);
-    store.record_shutdown_cancellation(&ShutdownCanceledDownload { guid: "before-target", target_path: "", total_bytes: 0, ..item }).unwrap();
-    assert!(matches!(store.record_shutdown_cancellation(&ShutdownCanceledDownload { guid: "", ..item }), Err(Error::InvalidDownload)));
+    store.record_stopped_download(&StoppedDownload { guid: "before-target", target_path: "", total_bytes: 0, ..item }).unwrap();
+    assert!(matches!(store.record_stopped_download(&StoppedDownload { guid: "", ..item }), Err(Error::InvalidDownload)));
     drop(store);
     let actual = rows(&path, "SELECT guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type FROM downloads WHERE guid='shutdown-guid'");
     let text = |value: &str| SqlValue::Text(value.as_bytes().to_vec());
@@ -59,8 +59,9 @@ fn failed_url_chain_insert_rolls_back_the_cancellation() {
     db.close();
     let urls = vec!["http://forms.test/file".into(), "http://forms.test/file".into()];
     let mut store = HistoryStore::open(&path).unwrap();
-    let result = store.record_shutdown_cancellation(&ShutdownCanceledDownload { guid: "rollback", target_path: "", urls: &urls,
-        tab_url: "about:blank", mime: "application/octet-stream", etag: b"", last_modified: b"", total_bytes: 5, start_micros: 100 });
+    let result = store.record_stopped_download(&StoppedDownload { guid: "rollback", target_path: "", urls: &urls,
+        tab_url: "about:blank", mime: "application/octet-stream", etag: b"", last_modified: b"", total_bytes: 5,
+        start_micros: 100, stop: DownloadStop::BrowserShutdown });
     assert!(result.is_err());
     drop(store);
     assert!(rows(&path, "SELECT guid FROM downloads").is_empty());
@@ -109,8 +110,8 @@ fn shutdown_cancel_row_matches_the_frozen_browser() {
     std::fs::create_dir_all(&profile).unwrap();
     let candidate = profile.join("History");
     let mut store = HistoryStore::open_or_create(&candidate).unwrap();
-    store.record_shutdown_cancellation(&ShutdownCanceledDownload { guid: &guid, target_path: &target, urls: &urls, tab_url: &tab_url, mime: &mime,
-        etag: &etag, last_modified: &modified, total_bytes: total, start_micros: start }).unwrap();
+    store.record_stopped_download(&StoppedDownload { guid: &guid, target_path: &target, urls: &urls, tab_url: &tab_url, mime: &mime,
+        etag: &etag, last_modified: &modified, total_bytes: total, start_micros: start, stop: DownloadStop::BrowserShutdown }).unwrap();
     drop(store);
     assert_eq!(rows(&candidate, &format!("SELECT {projection} FROM downloads")), [expected.clone()]);
     let chrome = std::env::var_os("HYDROGEN_CHROME").expect("HYDROGEN_CHROME names the frozen browser");
