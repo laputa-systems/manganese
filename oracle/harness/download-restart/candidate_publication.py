@@ -21,7 +21,7 @@ def browser(binary: str, mode: str, relay: str, profile: Path, downloads: Path):
     command = [binary, f'--download-profile-{mode}', relay, profile, downloads, '--manual-resume']
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, text=True) as process:
         try:
-            client = peer.Cdp.connect_when_ready(checkpoint.witness_line(process))
+            client = checkpoint.connect_candidate(process)
             try:
                 yield process, client
             finally:
@@ -29,12 +29,6 @@ def browser(binary: str, mode: str, relay: str, profile: Path, downloads: Path):
         finally:
             if process.poll() is None:
                 checkpoint.kill(process)
-
-
-def submit(process: subprocess.Popen[str], guid: str) -> str:
-    process.stdin.write(guid + '\n')
-    process.stdin.flush()
-    return checkpoint.witness_line(process)
 
 
 def check_publication(binary: str, mode: str, source: Path, root: Path, guid: str, variation: str) -> None:
@@ -58,7 +52,7 @@ def check_publication(binary: str, mode: str, source: Path, root: Path, guid: st
         cleanup.callback(server.shutdown)
         relay = f'127.0.0.1:{server.server_address[1]}'
         with browser(binary, mode, relay, profile, downloads) as (process, _):
-            result = submit(process, guid)
+            result = checkpoint.submit_resume(process, guid)
             if not result.startswith('resume rejected:') or published.read_bytes() != peer.BODY:
                 raise ValueError(f'could not stop after rename and before History: {result}')
             checkpoint.kill(process)
@@ -80,7 +74,7 @@ def check_publication(binary: str, mode: str, source: Path, root: Path, guid: st
             damaged = bytes([peer.BODY[0] ^ 1]) + peer.BODY[1:]
             published.write_bytes(damaged)
         with browser(binary, mode, relay, profile, downloads) as (process, client):
-            result = submit(process, guid)
+            result = checkpoint.submit_resume(process, guid)
             if variation == 'changed':
                 if 'the complete download no longer matches its saved digest' not in result:
                     raise ValueError(f'browser accepted a mismatched published file: {result}')

@@ -298,7 +298,7 @@ impl CookieStore {
 
     fn open_initialized(path: &Path, config: StoreConfig, deadline: Option<Instant>) -> Result<Self, StoreError> {
         let mut store = Self::open_database(path, config, deadline)?;
-        if let Err(error) = store.migrate().and_then(|()| store.create_schema()).and_then(|()| store.initialize()) {
+        if let Err(error) = store.ensure_schema().and_then(|()| store.initialize()) {
             if deadline.is_none() { store.reset(); }
             return Err(error);
         }
@@ -413,6 +413,23 @@ impl CookieStore {
         }
         self.db.close();
         self.open = false;
+    }
+
+    fn ensure_schema(&mut self) -> Result<(), StoreError> {
+        if MetaTable::does_table_exist(&mut self.db) {
+            return self.migrate().and_then(|()| self.create_schema());
+        }
+        if !self.db.begin_transaction() { return Err(StoreError::Transaction); }
+        let result = if MetaTable::init(&mut self.db, CURRENT_VERSION, COMPATIBLE_VERSION) {
+            self.create_schema()
+        } else {
+            Err(StoreError::MetaTable)
+        };
+        if result.is_err() {
+            self.db.rollback_transaction();
+            return result;
+        }
+        self.db.commit_transaction().then_some(()).ok_or(StoreError::Transaction)
     }
 
     fn migrate(&mut self) -> Result<(), StoreError> {
