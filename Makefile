@@ -710,3 +710,13 @@ mojo-record:
 
 mojo-anchor:
 	python3 -B oracle/harness/mojo/anchor.py
+
+.PHONY: compositor-harness compositor-record compositor-anchor
+compositor-harness:
+	sh oracle/harness/compositor/build
+
+compositor-record:
+	python3 -B oracle/harness/compositor/record.py
+
+compositor-anchor:
+	python3 -B oracle/harness/compositor/anchor.py

@@ -610,6 +610,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "compositor"
+version = "0.1.0"
+dependencies = [
+ "raster-2d",
+ "tiny-skia",
+]
+
+[[package]]
 name = "compression-misc"
 version = "0.1.0"
 dependencies = [
