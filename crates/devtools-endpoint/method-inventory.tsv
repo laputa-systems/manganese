@@ -1,0 +1,68 @@
+method	route	reason
+Accessibility.enable	pending	Accessibility domain has no handler
+Accessibility.getFullAXTree	pending	Accessibility tree extraction has no handler
+Accessibility.getPartialAXTree	pending	Accessibility subtree extraction has no handler
+Browser.getVersion	native
+Browser.setDownloadBehavior	native
+DOM.describeNode	pending	Node description is not wired to the renderer
+DOM.enable	pending	DOM notifications are not wired to the endpoint
+DOM.getBoxModel	renderer
+DOM.getContentQuads	pending	Content quads are not wired to the renderer
+DOM.getDocument	renderer
+DOM.getFrameOwner	pending	Frame owner lookup is not wired to the renderer
+DOM.getNodeForLocation	pending	Node hit testing is not wired to the renderer
+DOM.querySelector	pending	Node selector queries are not wired to the renderer
+DOM.resolveNode	pending	Remote node resolution is not wired to the renderer
+DOM.scrollIntoViewIfNeeded	pending	Node scrolling is not wired to the renderer
+DOM.setFileInputFiles	pending	File input assignment has no handler
+Emulation.setDeviceMetricsOverride	pending	Device metrics overrides have no handler
+Emulation.setEmulatedMedia	pending	Media emulation has no handler
+Emulation.setFocusEmulationEnabled	pending	Focus emulation has no handler
+Emulation.setLocaleOverride	pending	Locale emulation has no handler
+Emulation.setTimezoneOverride	pending	Timezone emulation has no handler
+Extensions.getExtensions	pending	Extension enumeration has no handler
+Extensions.loadUnpacked	pending	Unpacked extension loading has no handler
+Extensions.triggerAction	pending	Extension action dispatch has no handler
+Fetch.disable	native
+Fetch.enable	native
+Fetch.fulfillRequest	pending	Synthetic intercepted responses have no handler
+Input.dispatchKeyEvent	pending	Key event dispatch has no handler
+Input.dispatchMouseEvent	pending	Mouse event dispatch has no handler
+Input.insertText	pending	Text input has no handler
+Inspector.enable	pending	Inspector lifecycle events have no handler
+Log.enable	pending	Log subscriptions have no handler
+Memory.getDOMCounters	pending	DOM counters have no handler
+Network.enable	native
+Network.getAllCookies	native
+Network.getCookies	native
+Network.setCacheDisabled	native
+Network.setCookie	native
+Network.setUserAgentOverride	pending	User-agent overrides have no handler
+Page.addScriptToEvaluateOnNewDocument	pending	Document-start scripts have no handler
+Page.bringToFront	pending	Page foregrounding has no handler
+Page.captureScreenshot	renderer
+Page.createIsolatedWorld	pending	Isolated world creation has no handler
+Page.enable	native
+Page.getFrameTree	pending	Frame tree inspection has no handler
+Page.handleJavaScriptDialog	pending	JavaScript dialog control has no handler
+Page.navigate	native
+Page.setFontFamilies	pending	Font overrides have no handler
+Page.setLifecycleEventsEnabled	native
+Runtime.callFunctionOn	inspector
+Runtime.enable	inspector
+Runtime.evaluate	inspector
+Runtime.getHeapUsage	inspector
+Runtime.getProperties	inspector
+Runtime.releaseObjectGroup	inspector
+Runtime.runIfWaitingForDebugger	inspector
+SystemInfo.getProcessInfo	pending	Process diagnostics have no handler
+Target.activateTarget	native
+Target.attachToTarget	native
+Target.closeTarget	native
+Target.createTarget	native
+Target.detachFromTarget	native
+Target.getTargetInfo	native
+Target.getTargets	native
+Target.setAutoAttach	native
+Target.setDiscoverTargets	native
+WebMCP.enable	pending	Hydrogen excludes WebMCP under S13

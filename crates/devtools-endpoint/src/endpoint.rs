@@ -358,7 +358,7 @@ pub struct EventPublisher(Weak<Handler>);
 /// One inspector command bound to its originating DevTools session.
 pub struct RendererCommand {
     pub id: i32,
-    pub method: &'static str,
+    pub method: String,
     pub message: Vec<u8>,
     pub(crate) sink: Weak<SessionSink>,
 }

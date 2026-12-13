@@ -304,7 +304,9 @@ impl Connection {
                     root.attachments.lock().expect("attachment registry is not poisoned").retain(|_, attachment| attachment.sink.is_active());
                     let mut before = root.take_pending();
                     let mut reply = Vec::new();
-                    if *session == Session::Browser && self.browser_close == BrowserClose::Available
+                    if let Some(answer) = crate::cdp::unsupported_method(&message, false) {
+                        reply = answer.reply;
+                    } else if *session == Session::Browser && self.browser_close == BrowserClose::Available
                         && let Some(id) = crate::cdp::browser_close_id(&message)
                     {
                         reply = crate::cdp::discovery_reply(id);
@@ -369,7 +371,10 @@ impl Connection {
                         let attachment = root.attachments.lock().expect("attachment registry is not poisoned").get(&session_id).filter(|attachment| attachment.flattened && attachment.sink.is_active()).cloned();
                         if let Some(attachment) = attachment {
                             let page = Session::Page(attachment.target.clone());
-                            let answer = handler.handle_cookie_query(&page, &attachment.sink, &message).or_else(|| handler.handle_local_storage(&page, &attachment.sink, &message)).or_else(|| handler.handle_navigation(&page, &attachment.sink, &message))
+                            let answer = crate::cdp::unsupported_method(&message, true)
+                                .or_else(|| handler.handle_cookie_query(&page, &attachment.sink, &message))
+                                .or_else(|| handler.handle_local_storage(&page, &attachment.sink, &message))
+                                .or_else(|| handler.handle_navigation(&page, &attachment.sink, &message))
                                 .or_else(|| handler.handle_session_control(&page, &attachment.sink, &message))
                                 .unwrap_or_else(|| handler.handle_scoped_message(&page, &message, true));
                             if answer.enabled_network { attachment.sink.enable_network(); }

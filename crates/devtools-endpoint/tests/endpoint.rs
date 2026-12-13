@@ -185,6 +185,72 @@ fn next_message(stream: &mut TcpStream) -> String {
 }
 
 #[test]
+fn dispatch_agrees_with_the_frozen_method_inventory() {
+    let (endpoint, navigation) = Endpoint::start_browser(
+        "127.0.0.1:0".parse().unwrap(), launch::embedded_config(), launch::random_registry(),
+    ).unwrap();
+    let cookies = endpoint.register_cookie_owner().unwrap();
+    let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
+    let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
+    send_command(&mut page, r#"{"id":1,"method":"Page.navigate","params":{"url":"https://fixture.test/"}}"#);
+    let request = smol::block_on(smol::future::or(navigation.recv(), async {
+        smol::Timer::after(Duration::from_secs(2)).await;
+        None
+    })).expect("navigation reached the owner");
+    assert!(request.commit_loader(request.url(), None, "loader"));
+    assert!(request.respond(NavigationResult {
+        frame_id: launch::PAGE_ID.into(), loader_id: Some("loader".into()), error_text: None, is_download: false,
+    }));
+    assert!(next_message(&mut page).contains(r#""loaderId":"loader""#));
+    let (renderer, commands) = smol::channel::bounded(1);
+    assert!(endpoint.event_publisher().rendered(launch::PAGE_ID, "loader", renderer, [1.0, 2.0]));
+
+    let inventory = include_str!("../method-inventory.tsv");
+    for (id, line) in (10..).zip(inventory.lines().skip(1)) {
+        let (method, fields) = line.split_once('\t').unwrap();
+        let route = fields.split('\t').next().unwrap();
+        let stream = if method.starts_with("Target.") || method.starts_with("Browser.") {
+            &mut browser
+        } else {
+            &mut page
+        };
+        let request = format!(r#"{{"id":{id},"method":"{method}","params":{{}}}}"#);
+        send_command(stream, &request);
+        if matches!(route, "renderer" | "inspector") {
+            let received = smol::block_on(smol::future::or(async { commands.recv().await.ok() }, async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })).unwrap_or_else(|| panic!("{method} did not reach the renderer"));
+            assert_eq!(received.method, method);
+            assert_eq!(received.message, request.as_bytes());
+            received.respond(format!(r#"{{"id":{id},"result":{{}}}}"#).as_bytes());
+        }
+        if matches!(method, "Network.getAllCookies" | "Network.getCookies") {
+            let query = smol::block_on(smol::future::or(cookies.recv(), async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })).unwrap_or_else(|| panic!("{method} did not reach the cookie owner"));
+            query.complete(Ok(devtools_endpoint::cookie_access::CookieReply::Cookies(Vec::new())));
+        }
+        let reply = next_message(stream);
+        assert!(reply.starts_with(&format!(r#"{{"id":{id},"#)), "{method}: {reply}");
+        if route == "pending" {
+            assert_eq!(reply, format!(r#"{{"id":{id},"error":{{"code":-32601,"message":"'{method}' wasn't found"}}}}"#));
+        } else {
+            assert!(!reply.contains(r#""code":-32601"#), "{method}: {reply}");
+        }
+    }
+
+    send_command(&mut browser, r#"{"id":90,"method":"Browser.close"}"#);
+    assert_eq!(next_message(&mut browser), r#"{"id":90,"error":{"code":-32601,"message":"'Browser.close' wasn't found"}}"#);
+    send_command(&mut browser, &format!(r#"{{"id":91,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    let session = field(&next_message(&mut browser), "sessionId");
+    assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
+    send_command(&mut browser, &format!(r#"{{"id":92,"method":"Network.getCertificate","sessionId":"{session}"}}"#));
+    assert_eq!(next_message(&mut browser), format!(r#"{{"id":92,"error":{{"code":-32601,"message":"'Network.getCertificate' wasn't found"}},"sessionId":"{session}"}}"#));
+}
+
+#[test]
 fn target_info_defaults_to_the_current_page_session() {
     let endpoint = endpoint();
     let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
