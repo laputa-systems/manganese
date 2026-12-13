@@ -1,5 +1,6 @@
 """Compare the same two HTML documents in Hydrogen and the Cargo launcher."""
 import argparse
+from collections.abc import Callable
 import os
 from pathlib import Path
 import signal
@@ -68,7 +69,8 @@ def observe(client: Cdp, origin: str) -> list[object]:
     return results
 
 
-def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool) -> list[object]:
+def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool,
+            observer: Callable[[Cdp, str], list[object]] = observe) -> list[object]:
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         profile = Path(directory)
         if hydrogen:
@@ -85,7 +87,7 @@ def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: 
         try:
             if client is None:
                 client = Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
-            result = observe(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
+            result = observer(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
             client.send('Browser.close')
             if process.wait(timeout=5) != 0:
                 raise RuntimeError('browser shutdown failed')
@@ -98,10 +100,10 @@ def compare(binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: 
                 process.wait()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
-        epilog='Example: renderer.py --hydrogen /browser/chrome --launcher /bin/document_service --scratch /scratch. '
-               'Ctrl-C terminates the active browser and removes the profile. A second interrupt forces exit.')
+def run(observer: Callable[[Cdp, str], list[object]], description: str | None) -> None:
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False,
+        epilog=f'Example: python3 -B {Path(sys.argv[0]).name} --hydrogen /browser/chrome --launcher /bin/document_service --scratch /scratch. '
+               'Ctrl-C terminates the active browser and removes the profile (exit 130). A second interrupt forces exit.')
     parser.add_argument('--hydrogen', type=Path, required=True, help='pinned Hydrogen executable')
     parser.add_argument('--launcher', type=Path, required=True, help='Cargo document_service with blink-renderer')
     parser.add_argument('--scratch', type=Path, required=True, help='short writable profile parent directory')
@@ -113,8 +115,8 @@ def main() -> None:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
-            expected = compare(args.hydrogen, args.scratch, server, True)
-            actual = compare(args.launcher, args.scratch, server, False)
+            expected = compare(args.hydrogen, args.scratch, server, True, observer)
+            actual = compare(args.launcher, args.scratch, server, False, observer)
             for index, (left, right) in enumerate(zip(expected, actual, strict=True)):
                 if left != right:
                     raise ValueError(f'observation {index}: {left!r} != {right!r}')
@@ -122,6 +124,10 @@ def main() -> None:
         finally:
             server.shutdown()
             thread.join()
+
+
+def main() -> None:
+    run(observe, __doc__)
 
 
 if __name__ == '__main__':
