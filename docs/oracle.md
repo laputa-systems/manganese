@@ -1408,6 +1408,25 @@ The frozen ABI census includes both operations. The integration test requires
 one additional filter in the child and checks that the parent keeps its
 original filter count.
 
+`make assembly A=process-host` samples both the renderer and network worker
+at readiness and again after the redirected document loads. Every sampled
+thread must have filter mode 2, more filters than the browser, no new
+privileges and empty inheritable, permitted, effective and ambient capability
+sets. The controls substitute the browser's filter count and set each
+capability field in turn. The renderer must also have distinct user, PID
+and network namespaces. The frozen headed and headless sandbox snapshots
+record a distinct renderer user namespace, filter mode and no-new-privileges.
+They contain no separate network worker. The extra checks describe the
+candidate launch and do not establish Hydrogen network namespace parity.
+
+With the sandbox oracle prepared, run `make box BOX=sandbox` followed by
+`oracle/harness/sandbox/control.py check`. The control compares 32,896
+syscall decisions and 252 broker decisions against Chromium. The broker
+fixture pairs a read-only hosts file and a recursive profile grant with
+seven paths, eight access modes, 27 open combinations and one stat per
+path. This checks the permission model. The kernel probes below exercise
+the live network broker, including operations outside that fixture.
+
 The child checks the inherited endpoint with `SO_PEERCRED` and a
 nonblocking `MSG_PEEK` before turning it over to Smol. A listener can return
 credentials, so the peek also checks for a connected endpoint. The check
