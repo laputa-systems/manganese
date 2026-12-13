@@ -708,6 +708,12 @@ impl Handler {
         }
         let Session::Page(target) = session else { return None; };
         if !sink.is_active() || self.registry().get(target).is_none() { return None; }
+        let renderer = self.registry().get(target)?.lifecycle.renderer().cloned();
+        if let Some(sender) = renderer && let Some((id, method)) = crate::cdp::inspector_command(message) {
+            let command = crate::endpoint::RendererCommand { id, method, message: message.to_vec(), sink: Arc::downgrade(sink) };
+            drop(sender.try_send(command));
+            return Some(Answer { reply: Vec::new(), enabled_network: false });
+        }
         if self.navigation.is_some() && self.registry().get(target).is_some_and(|target| target.kind == TargetKind::Page)
             && let Some(result) = crate::cdp::extra_headers_command(message, sink.session_id.is_some()) {
             let reply = match result {

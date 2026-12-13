@@ -71,6 +71,44 @@ async fn within<T>(case: &str, future: impl Future<Output = T>) -> T {
     }).await
 }
 
+#[test]
+#[ignore = "requires the Blink launcher and isolated descriptor and child counts"]
+fn renderer_releases_frame_and_process() {
+    use std::io::Read;
+    let launcher = std::env::var_os("MANGANESE_LAUNCHER").expect("renderer launcher");
+    let baseline = Resources::current();
+    for page in [b"<p>first</p>".as_slice(), b"<script>document.title='live'</script>"] {
+        let mut command = Command::new(&launcher);
+        command.arg("--renderer-role").env_clear();
+        let (channel, mut process) = services::NetworkProcess::spawn(command).unwrap().into_parts();
+        let mut stream = channel.into_stream();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(&200_i32.to_le_bytes()).unwrap();
+        for field in [b"http://renderer.test/".as_slice(), b"text/html", page] {
+            stream.write_all(&(field.len() as u32).to_le_bytes()).unwrap();
+            stream.write_all(field).unwrap();
+        }
+        let mut events = [0; 2];
+        stream.read_exact(&mut events).unwrap();
+        assert_eq!(events, [1, 2]);
+        let live = Resources::current();
+        assert!(live.children.contains(&process.id()));
+        assert!(live.descriptors > baseline.descriptors);
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = process.try_wait().unwrap() {
+                assert!(status.success(), "renderer exited with {status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "renderer shutdown timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        drop((stream, process));
+        assert_eq!(Resources::settled(&baseline), baseline);
+    }
+}
+
 fn shutdown_during_connect() {
     let (greeting, received) = smol::channel::bounded(1);
     let (eof, closed) = smol::channel::bounded(1);

@@ -36,6 +36,8 @@ enum FirstNavigationResult {
 }
 
 struct PageNetwork {
+    #[cfg(feature = "blink-renderer")]
+    renderers: RefCell<HashMap<String, smol::Task<()>>>,
     executor: std::rc::Weak<smol::LocalExecutor<'static>>,
     transport: Transport,
     publisher: EventPublisher,
@@ -828,6 +830,7 @@ impl NavigationService {
             let (transfer_lifetime, transfers_closed) = smol::channel::bounded(1);
             let downloads = crate::download::DownloadContext::new(downloads, publisher.clone(), history, download_checkpoints, transfer_lifetime);
             let network = Rc::new(PageNetwork { executor: Rc::downgrade(&executor), transport, publisher,
+                #[cfg(feature = "blink-renderer")] renderers: RefCell::default(),
                 downloads, cache, filters, cookies: RefCell::new(cookies), cookie_settings,
                 preflights: BrowserPreflights::new(), transport_security, https_upgrades, credentials: Rc::default(),
                 #[cfg(test)] cookie_dispatch_gate: RefCell::new(None) });
@@ -1249,6 +1252,8 @@ async fn consume(
                 drop(pending);
                 for navigation in active.into_values().chain(downloads) { navigation.task.cancel().await; }
                 for task in resumes.into_values() { task.cancel().await; }
+                #[cfg(feature = "blink-renderer")]
+                for task in network.renderers.take().into_values() { task.cancel().await; }
                 return;
             }
             Next::Completed => continue,
@@ -1490,6 +1495,19 @@ async fn navigate(
         }
     }
     if delivery.get() == crate::download::Delivery::Document && !target_closed.is_closed() {
+        #[cfg(feature = "blink-renderer")]
+        if let Ok(response) = &result && !matches!(response.status, 204 | 205 | 304)
+            && let Some(executor) = network.executor.upgrade() {
+            match crate::renderer::commit(&executor, &network.publisher, &frame_id, &loader_id, &url, response).await {
+                Ok(Some(task)) => {
+                    let mut renderers = network.renderers.borrow_mut();
+                    renderers.retain(|_, task| !task.is_finished());
+                    renderers.insert(frame_id.clone(), task);
+                }
+                Ok(None) => (),
+                Err(error) => eprintln!("renderer commit failed: {error}"),
+            }
+        }
         completed.lock().expect("navigation completions are not poisoned").insert(frame_id.clone(), CompletedNavigation {
             completion: NavigationCompletion { frame_id, loader_id, final_url: url, outcome: result }, target_closed,
         });
@@ -1596,6 +1614,7 @@ mod cookie_cache_tests {
             let downloads = crate::download::DownloadContext::new(crate::download::files::Destination::Local(root.clone()), publisher.clone(), None, None, lifetime);
             let cache = Rc::new(crate::document_cache::DocumentCache::new(None));
             let network = Rc::new(PageNetwork { executor: std::rc::Weak::new(), transport: Transport::Process(documents), publisher,
+                #[cfg(feature = "blink-renderer")] renderers: RefCell::default(),
                 cookies: RefCell::new(cookies::CookieJar::in_memory()), credentials: Rc::default(), cache: Rc::clone(&cache),
                 filters: None, cookie_settings: net_policy::CookieSettings::new(), preflights: BrowserPreflights::new(),
                 transport_security: TransportSecurity::default(), https_upgrades: HttpAllowance::default(), downloads,

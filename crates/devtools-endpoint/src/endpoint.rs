@@ -355,6 +355,35 @@ impl std::fmt::Debug for Endpoint {
 #[derive(Clone)]
 pub struct EventPublisher(Weak<Handler>);
 
+/// One inspector command bound to its originating DevTools session.
+pub struct RendererCommand {
+    pub id: i32,
+    pub method: &'static str,
+    pub message: Vec<u8>,
+    pub(crate) sink: Weak<SessionSink>,
+}
+
+impl std::fmt::Debug for RendererCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("RendererCommand").field("id", &self.id).field("method", &self.method).finish_non_exhaustive()
+    }
+}
+
+impl RendererCommand {
+    /// Routes a validated inspector reply to the requesting session.
+    pub fn respond(mut self, message: &[u8]) {
+        if let Some(sink) = std::mem::take(&mut self.sink).upgrade() { sink.push(message); }
+    }
+}
+
+impl Drop for RendererCommand {
+    fn drop(&mut self) {
+        if let Some(sink) = self.sink.upgrade() {
+            sink.push(format!(r#"{{"id":{},"error":{{"code":-32000,"message":"Renderer unavailable"}}}}"#, self.id).as_bytes());
+        }
+    }
+}
+
 impl std::fmt::Debug for EventPublisher {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("EventPublisher").finish_non_exhaustive()
@@ -362,6 +391,19 @@ impl std::fmt::Debug for EventPublisher {
 }
 
 impl EventPublisher {
+    /// Installs the inspector only while the renderer's loader remains current.
+    pub fn rendered(&self, frame: &str, loader: &str, commands: Sender<RendererCommand>, times: [f64; 2]) -> bool {
+        let Some(handler) = self.0.upgrade() else { return false; };
+        let page = Session::Page(frame.to_owned());
+        let mut registry = handler.registry();
+        let Some(target) = registry.get_mut(frame) else { return false; };
+        if !target.lifecycle.rendered(frame, loader, commands, times) { return false; }
+        for (name, time) in ["domContentEventFired", "loadEventFired"].into_iter().zip(times) {
+            handler.publish_page(&page, &format!(r#"{{"method":"Page.{name}","params":{{"timestamp":{time}}}}}"#));
+        }
+        true
+    }
+
     /// Waits for the first Fetch-enabled session on the target to continue this request.
     /// Disabling Fetch, detaching the session or closing the endpoint releases the pause.
     pub async fn pause_document_request(&self, request: DocumentRequest<'_>) -> Option<DocumentInterception> {

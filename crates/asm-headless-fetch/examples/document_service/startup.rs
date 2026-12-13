@@ -15,6 +15,8 @@ const DEBUGGER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCA
 pub(super) enum Launch {
     Browser(Browser),
     Network(SocketAddr),
+    #[cfg(feature = "blink-renderer")]
+    Renderer,
 }
 
 #[derive(Debug)]
@@ -38,6 +40,11 @@ pub(super) struct Environment {
 impl Launch {
     pub(super) fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<Self> {
         let first = arguments.next().ok_or_else(|| invalid("expected the fixture trust anchor path"))?;
+        #[cfg(feature = "blink-renderer")]
+        if first == "--renderer-role" {
+            if arguments.next().is_some() { return Err(invalid("unexpected renderer argument")); }
+            return Ok(Self::Renderer);
+        }
         if first == "--network-role" {
             let relay = match arguments.next() {
                 None => RELAY,

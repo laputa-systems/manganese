@@ -51,6 +51,9 @@
 #include "third_party/blink/renderer/platform/wtf/allocator/partitions.h"
 #include "url/gurl.h"
 #include "ui/gfx/geometry/rect.h"
+#ifdef MANGANESE_RENDERER
+#include "inspector.h"
+#endif
 
 using HostObserver = int (*)(void*, uint32_t, const char*, size_t);
 extern "C" int manganese_blink_host_observe(void*, uint32_t, const char*, size_t);
@@ -124,6 +127,7 @@ struct NavigationInput {
   const char* mime;
   const char* body;
   size_t body_size;
+  int status;
 };
 
 namespace {
@@ -135,6 +139,9 @@ struct LiveFrame {
   blink::scheduler::WebAgentGroupScheduler* agent;
   FrameClient& client;
   bool enable_script;
+#ifdef MANGANESE_RENDERER
+  std::unique_ptr<Inspector> inspector = nullptr;
+#endif
 };
 
 bool RunPageCallback(LiveFrame& live, std::string& exception) {
@@ -163,12 +170,26 @@ bool RunPageCallback(LiveFrame& live, std::string& exception) {
 }
 }
 
+#ifdef MANGANESE_RENDERER
+extern "C" int manganese_blink_dispatch(void* handle, int id, const char* method,
+    const uint8_t* data, size_t length, char* output, size_t capacity) {
+  auto& live = *static_cast<LiveFrame*>(handle);
+  if (!live.inspector) live.inspector = std::make_unique<Inspector>(live.frame);
+  return live.inspector->Send(id, method, data, length, output, capacity);
+}
+#endif
+
 extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navigation,
     void* capture, void* lifecycle, char* output, size_t capacity) {
   auto& live = *static_cast<LiveFrame*>(handle);
   auto params = std::make_unique<blink::WebNavigationParams>();
+#ifdef MANGANESE_RENDERER
+  params->url = blink::WebURL(blink::KURL(blink::String::FromUtf8(
+      std::string_view(navigation ? navigation->url : "https://example.test/"))));
+#else
   params->url = blink::WebURL(GURL(navigation ? navigation->url : "https://example.test/"));
-  params->http_status_code = 200;
+#endif
+  params->http_status_code = navigation ? navigation->status : 200;
   params->policy_container = std::make_unique<blink::WebPolicyContainer>();
   constexpr char html[] = "<!doctype html><p id='proof'>Blink document</p>";
   auto body = navigation ? base::span(navigation->body, navigation->body_size)
@@ -182,6 +203,9 @@ extern "C" int manganese_blink_commit(void* handle, const NavigationInput* navig
   base::RunLoop().RunUntilIdle();
   if (live.widget_client.TakePending()) live.widget->UpdateAllLifecyclePhases(blink::DocumentUpdateReason::kBeginMainFrame);
   std::fprintf(stderr, "blink phase: inspect document\n");
+#ifdef MANGANESE_RENDERER
+  if (!output) return live.client.EndLifecycle() ? 0 : -1;
+#endif
   std::string exception;
   const bool page_ok = !navigation || !live.enable_script || RunPageCallback(live, exception);
   const int script_result = capture ? manganese_blink_script_probe(
@@ -273,6 +297,10 @@ extern "C" int manganese_blink_run(int icu_fd, int snapshot_fd, bool enable_scri
   widget->Resize(gfx::Size(640, 480));
   LiveFrame live{frame, client.control(), widget, widget_client, agent.get(), client, enable_script};
   const int status = drive(host, &live);
+#ifdef MANGANESE_RENDERER
+  live.inspector.reset();
+  base::RunLoop().RunUntilIdle();
+#endif
   std::fprintf(stderr, "blink phase: close view\n");
   view->Close();
   base::RunLoop().RunUntilIdle();

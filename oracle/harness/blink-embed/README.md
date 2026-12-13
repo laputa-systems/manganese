@@ -246,6 +246,7 @@ available for renaming and saves the executable link's native objects.
 #!/bin/sh
 set -eu
 case " $* " in
+    *bridge.cc*) set -- "$@" -DINSIDE_BLINK -DMANGANESE_RENDERER ;;
     *production-link.rsp*)
         for arg do
             shift
@@ -259,7 +260,7 @@ case " $* " in
         while read -r name private; do
             set -- "$@" "-Wl,-u,$name"
         done < "$TMPDIR/filtered/allocator.symbols"
-        set -- "$@" "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
+        set -- "$@" -Wl,-u,manganese_blink_dispatch "-Wl,--lto-obj-path=$TMPDIR/exe-lto/lto.o" ;;
 esac
 exec /opt/chromium-llvm/bin/clang++ "$@"
 ```
@@ -316,3 +317,49 @@ readelf -d "$binary"
 readelf -rW "$binary" | rg ' (malloc|calloc|free|posix_memalign|realloc) '
 timeout 30 "$binary" --script
 ```
+
+## Document service with a renderer
+
+The optional `blink-renderer` build of the Linux x86-64 launcher uses the
+executable ThinLTO archive above. GN preparation, the witness link, archive
+selection and symbol rewriting still run outside Cargo. Rebuild the archive
+after changing the C++ bridge and force a relink after replacing native inputs.
+Cargo does not track files read by the private linker.
+
+```sh
+export CARGO_TARGET_DIR="$TMPDIR/target" RUSTC_WRAPPER=kache
+flock /tmp/stuff-build-slot-1.lock cargo rustc --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --example document_service --features blink-renderer -- \
+  -Cpanic=abort -Clinker-flavor=gcc \
+  -Clinker="$PWD/oracle/harness/blink-embed/private-link.sh" \
+  -Clink-arg=-Wl,--strip-debug
+export MANGANESE_LAUNCHER="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug/examples/document_service"
+python3 -B oracle/harness/blink-embed/bindings.py "$BLINK_ENGINE"
+readelf -d "$MANGANESE_LAUNCHER"
+flock /tmp/stuff-build-slot-1.lock cargo test --locked --offline \
+  --target x86_64-unknown-linux-musl -p asm-headless-fetch --lib \
+  network_role::lifecycle_tests::renderer_releases_frame_and_process -- --exact --ignored
+```
+
+Run the comparison in the builder with networking disabled, the checkout
+mounted at `/lane`, the worktree scratch directory mounted at `/scratch`
+and both `HOME` and `TMPDIR` set to `/scratch`. Set the Hydrogen font variables
+as in the standalone capture.
+
+```sh
+cd /lane
+python3 -B oracle/harness/blink-embed/renderer.py --hydrogen "$browser/chrome" \
+  --launcher /scratch/target/x86_64-unknown-linux-musl/debug/examples/document_service \
+  --scratch /scratch
+```
+
+Each completed top-level response starts a fresh, unsandboxed renderer
+for its page. The browser sends the final URL, HTTP status, MIME type
+and body through a private socket. Blink's frame callbacks establish
+DOMContentLoaded and load order. The browser accepts the events and
+attaches the command queue only for the current loader. One retained
+DevTools session per document handles Runtime.evaluate, DOM.getDocument
+and DOM.getOuterHTML. Replacing the loader or closing the target retires
+the session. This slice covers static responses with inline scripts and
+does not provide subresource loading or per-client inspector isolation.

@@ -15,6 +15,7 @@ struct NavigationInput {
     mime: *const u8,
     body: *const u8,
     body_size: usize,
+    status: i32,
 }
 
 unsafe extern "C" {
@@ -177,7 +178,7 @@ fn session(frame: &mut Frame, events: bool) -> Result<(), ()> {
         fill(body.get_mut(..body_len).ok_or(())?)?;
         url[url_len] = 0;
         mime[mime_len] = 0;
-        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len };
+        let document = NavigationInput { url: url.as_ptr(), mime: mime.as_ptr(), body: body.as_ptr(), body_size: body_len, status: 200 };
         commit(frame, Some(document), false, true, events)?;
     }
 }
@@ -213,7 +214,7 @@ unsafe extern "C" fn drive(host: *mut c_void, frame: *mut c_void) -> i32 {
                     Err(()) => return 1,
                 }
             }
-            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size };
+            let doc = NavigationInput { url: url.as_ptr().cast(), mime: mime.as_ptr().cast(), body: body.as_ptr(), body_size: size, status: 200 };
             commit(&mut frame, Some(doc), false, false, false)
         }
         Documents::Baseline | Documents::Script => commit(&mut frame, None, matches!(docs, Documents::Script), false, false),

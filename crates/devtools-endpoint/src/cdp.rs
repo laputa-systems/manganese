@@ -297,6 +297,14 @@ pub(crate) struct NavigateRequest {
     pub(crate) referrer: Option<crate::endpoint::NavigationReferrer>,
 }
 
+pub(crate) fn inspector_command(message: &[u8]) -> Option<(i32, &'static str)> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    let method = ["Runtime.evaluate", "DOM.getDocument", "DOM.getOuterHTML"].into_iter()
+        .find(|method| method.as_bytes() == command.method())?;
+    Some((command.call_id()?, method))
+}
+
 pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Result<NavigateRequest, Vec<u8>>> {
     use crate::endpoint::{NavigationReferrer, NavigationReferrerPolicy};
     let cbor = to_cbor(message).ok()?;

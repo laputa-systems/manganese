@@ -1,0 +1,99 @@
+use std::io;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::process::Command;
+use std::time::{Duration, Instant};
+use devtools_endpoint::endpoint::{EventPublisher, RendererCommand, monotonic_timestamp};
+use smol::io::{AsyncReadExt, AsyncWriteExt};
+
+enum RendererSandbox { Unconfined }
+
+struct Renderer {
+    stream: smol::Async<UnixStream>,
+    process: services::ProcessGuard,
+}
+
+impl Renderer {
+    fn spawn(sandbox: RendererSandbox) -> io::Result<Self> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("--renderer-role").env_clear();
+        match sandbox { RendererSandbox::Unconfined => () }
+        let (channel, process) = services::NetworkProcess::spawn(command)?.into_parts();
+        let stream = smol::Async::new(channel.into_stream())?;
+        Ok(Self { stream, process })
+    }
+
+    async fn field(&mut self, data: &[u8]) -> io::Result<()> {
+        let length = u32::try_from(data.len()).map_err(io::Error::other)?;
+        self.stream.write_all(&length.to_le_bytes()).await?;
+        self.stream.write_all(data).await
+    }
+
+    async fn dispatch(&mut self, command: &RendererCommand) -> io::Result<Vec<u8>> {
+        self.stream.write_all(&command.id.to_le_bytes()).await?;
+        self.field(command.method.as_bytes()).await?;
+        self.field(&command.message).await?;
+        let mut length = [0; 4];
+        self.stream.read_exact(&mut length).await?;
+        let length = u32::from_le_bytes(length) as usize;
+        if !(1..=32 << 20).contains(&length) { return Err(io::Error::other("invalid inspector reply size")); }
+        let mut reply = vec![0; length];
+        self.stream.read_exact(&mut reply).await?;
+        let value: serde_json_lenient::Value = serde_json_lenient::from_slice(&reply).map_err(io::Error::other)?;
+        if value["id"].as_i64() != Some(i64::from(command.id)) || value.get("method").is_some() ||
+            value.get("sessionId").is_some() || (value.get("result").is_some() == value.get("error").is_some()) {
+            return Err(io::Error::other("invalid inspector response"));
+        }
+        serde_json_lenient::to_vec(&value).map_err(io::Error::other)
+    }
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        let _ = self.stream.get_ref().shutdown(Shutdown::Both);
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while let Ok(None) = self.process.try_wait() {
+            if Instant::now() >= deadline { break; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &EventPublisher,
+    frame: &str, loader: &str, url: &str, response: &crate::NetworkResponse) -> io::Result<Option<smol::Task<()>>> {
+    let mut renderer = Renderer::spawn(RendererSandbox::Unconfined)?;
+    let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
+        .map(|(_, value)| crate::cdp::media_type(value)).unwrap_or_default();
+    let times = smol::future::or(async {
+        renderer.stream.write_all(&response.status.to_le_bytes()).await?;
+        renderer.field(url.as_bytes()).await?;
+        renderer.field(mime.as_bytes()).await?;
+        renderer.field(&response.body).await?;
+        let mut times = [0.0; 2];
+        for (expected, time) in [1, 2].into_iter().zip(&mut times) {
+            let mut kind = [0];
+            renderer.stream.read_exact(&mut kind).await?;
+            if kind != [expected] { return Err(io::Error::other("invalid renderer lifecycle")); }
+            *time = monotonic_timestamp();
+        }
+        Ok(times)
+    }, timeout()).await?;
+    let (commands, requests) = smol::channel::bounded(16);
+    if !publisher.rendered(frame, loader, commands, times) { return Ok(None); }
+    Ok(Some(executor.spawn(async move {
+        while let Ok(command) = requests.recv().await {
+            match smol::future::or(renderer.dispatch(&command), timeout()).await {
+                Ok(reply) => command.respond(&reply),
+                Err(error) => {
+                    eprintln!("renderer dispatch failed: {error}");
+                    break;
+                }
+            }
+        }
+    })))
+}
+
+async fn timeout<T>() -> io::Result<T> {
+    smol::Timer::after(Duration::from_secs(10)).await;
+    Err(io::Error::from(io::ErrorKind::TimedOut))
+}
