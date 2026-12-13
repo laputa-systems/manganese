@@ -38,7 +38,7 @@ def controls(pid: int, profile: Path, port: int) -> None:
     print(result.stdout.strip())
 
 
-def roles(binary: Path, group: int) -> tuple[int, int, int]:
+def roles(binary: Path, group: int, profile: Path, *, loaded: bool) -> tuple[int, int, int]:
     witness = probe.sandbox_witness(time.monotonic() + 5)
     renderer = witness.get('pid')
     if not witness['ok'] or not isinstance(renderer, int):
@@ -55,8 +55,25 @@ def roles(binary: Path, group: int) -> tuple[int, int, int]:
                 raise
             continue
         browsers = [pid for pid, argv in members if argv[0] == str(binary)]
-        if len(browsers) == 1 or time.monotonic() >= deadline:
+        if len(browsers) == 2:
+            try:
+                helper, = [pid for pid in browsers if (profile / 'cache/Default/Cache/Cache_Data').samefile(f'/proc/{pid}/cwd')]
+                browser, = [pid for pid in browsers if pid != helper]
+                child = Path(f'/proc/{helper}')
+                status = dict(line.split(':', 1) for line in (child / 'status').read_text().splitlines())
+                channel, = (child / 'fd').iterdir()
+                if int(status['PPid']) != browser or not channel.is_socket() or not binary.samefile(child / 'exe'):
+                    raise RuntimeError('invalid cache helper')
+                print(f'cache helper {helper} holds the cache cwd and one socket')
+                browsers = [browser]
+                break
+            except (FileNotFoundError, ProcessLookupError, ValueError):
+                if time.monotonic() >= deadline:
+                    raise
+        if not loaded and len(browsers) == 1:
             break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'unexpected browser and cache helper processes: {browsers}')
         time.sleep(0.01)
     browser, = browsers
     network, = [pid for pid, argv in members if argv[1:2] == ['--network-role']]
@@ -118,7 +135,7 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None, *, b
         endpoint = version.get('webSocketDebuggerUrl')
         if not isinstance(endpoint, str):
             raise RuntimeError(f'missing browser WebSocket: {version}')
-        initial = roles(binary, process.pid)
+        initial = roles(binary, process.pid, profile, loaded=False)
         if not trace and not busy:
             controls(initial[2], profile, port)
         with closing(Cdp(endpoint)) as client:
@@ -129,7 +146,7 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None, *, b
             if client.evaluate(page, 'document.querySelector("#proof").textContent') != 'First':
                 raise RuntimeError('unexpected committed document')
             print('SOCKS redirect committed in Blink and inspected through CDP')
-            if roles(binary, process.pid) != initial:
+            if roles(binary, process.pid, profile, loaded=True) != initial:
                 raise RuntimeError('initial roles changed during first load')
             if busy:
                 busy_renderer(client, page, initial[2])
