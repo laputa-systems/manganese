@@ -1,4 +1,4 @@
-(basicVertex, basicFragment, transform, modulate, dualFragment, controlFragment) => {
+(basicVertex, basicFragment, transform, modulate, dualFragment, controlFragment, perspectiveVertex) => {
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl', {antialias: false, depth: true, preserveDrawingBuffer: true});
@@ -22,6 +22,7 @@
         gl.uniform1i(gl.getUniformLocation(program, 'image'), 0);
         return program;
     }
+    const perspective = link(perspectiveVertex, basicFragment);
     const control = link(basicVertex, controlFragment);
     const basic = link(basicVertex, basicFragment);
     const dual = link(basicVertex, dualFragment);
@@ -73,10 +74,13 @@
             gl.deleteProgram(program);
             return result;
         }
+        const projected = data[0] === 254;
+        if (projected) data = data.slice(1);
         const [flags,h,x,y,rw,rh] = data;
         const w = flags & 15;
         const indexed = flags & 16;
         const stride = indexed ? 16 : 7;
+        if (projected && (flags & 160)) return [0];
         const flow = (flags & 160) === 160;
         const state = flags & 64;
         const start = 10 + 4*w*h;
@@ -91,7 +95,7 @@
         gl.disable(gl.BLEND);
         gl.disable(gl.DEPTH_TEST);
         gl.depthRange(0,1);
-        gl.useProgram(flow ? control : flags & 128 ? rotated : flags & 32 ? dual : basic);
+        gl.useProgram(projected ? perspective : flow ? control : flags & 128 ? rotated : flags & 32 ? dual : basic);
         if (!flow && flags & 128) gl.uniform4fv(tint, data.slice(6,10).map(v => v/256));
         gl.clearColor(...data.slice(6,10).map(v => v/255));
         gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);

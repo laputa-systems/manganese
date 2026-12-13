@@ -13,6 +13,8 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         return Some(Program::status(vs, fs).into_iter()
             .flat_map(|(ok, log)| [ok as u8, log as u8]).collect());
     }
+    let perspective = request.first() == Some(&254);
+    let request = if perspective { &request[1..] } else { request };
     let (&[w,h,x,y,rw,rh,r,g,b,a], body) = request.split_first_chunk()?;
     let transformed = w & 128 != 0;
     let state = w & 64 != 0;
@@ -22,7 +24,10 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
     let w = w & 15;
     let (rgba, draws) = body.split_at_checked(4 * usize::from(w) * usize::from(h))?;
     let mut context = Context::new(Texture::rgba8(w, h, rgba)?);
-    if control {
+    if perspective {
+        if transformed || dual { return None; }
+        context.use_program(Program::link(include_str!("perspective.vert"), include_str!("nearest.frag"))?);
+    } else if control {
         context.use_program(Program::link(include_str!("triangle.vert"), include_str!("control.frag"))?);
     } else if dual {
         let mut program = Program::link(include_str!("triangle.vert"), include_str!("dual.frag"))?;

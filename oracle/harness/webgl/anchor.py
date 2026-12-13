@@ -92,8 +92,17 @@ def main() -> None:
         for peer in peers:
             if peer.ask(request) != expected:
                 raise ValueError(f'{peer.role} differs on discard and depth')
+        request = bytes([254,3,1,0,0,16,16]) + clear + b''.join(texels[:3]) + corpus.QUAD
+        expected = bytearray([1])
+        for y in range(16):
+            for x in range(16):
+                u = (2*x+17)/(79-2*x)
+                expected.extend(texels[int(3*u)] if 3*abs(x+y-15) <= 32 else clear)
+        for peer in peers:
+            if peer.ask(request) != expected:
+                raise ValueError(f'{peer.role} differs on perspective clipping')
             peer.finish()
-    print('anchor 18 exact readbacks, 4608 RGBA pixels')
+    print('anchor 19 exact readbacks, 4864 RGBA pixels')
 
 
 if __name__ == '__main__':

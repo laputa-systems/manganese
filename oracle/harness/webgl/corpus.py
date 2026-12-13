@@ -66,6 +66,8 @@ def cases(holdout: bool) -> Iterator[tuple[str, str, bytes]]:
     for i in range(32):
         data = generate(rng, sizes, 6)
         yield lane, f'control-{i}', stateful(bytes([160 | data[0]]) + data[1:], rng)
+    for i in range(32):
+        yield lane, f'perspective-{i}', b'\xfe' + generate(rng, sizes, 5)
     for i, probe in enumerate(validation(holdout)):
         yield lane, f'status-{i}', probe
 

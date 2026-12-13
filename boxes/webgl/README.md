@@ -1,6 +1,6 @@
 # WebGL1 triangle readback
 
-Hydrogen and the Rust interpreter compile the same four ESSL 1.00 programs in
+Hydrogen and the Rust interpreter compile the same five ESSL 1.00 programs in
 `crates/webgl/src`. The original pair passes through position and UV and
 samples a texture. The second rotates positions by a mat4, interpolates two
 varyings and combines a swizzled texture sample with a tint and a gradient.
@@ -32,7 +32,19 @@ compilation, fragment compilation and linking in order. The checked
 diagnostics cover errors and clean successes. Warnings on successful
 compilation and exact diagnostic text are outside this subset.
 
-The MGB1 payload starts with ten bytes giving texture width and height, read
+Prefix 254 selects perspective projection with the basic fragment shader.
+For input position p and reflected UV, clip xy is 2p, z is 1.5 times
+the sum of p components and w is 1+u. The browser anchor inverts that
+projection analytically for a full quad and checks both Z boundaries.
+SwiftShader's Device, Pipeline and Vulkan BUILD.gn set
+`SWIFTSHADER_LEGACY_PRECISION=true`. VkConfig.hpp therefore selects four
+subpixel bits. Clipper.cpp clips coverage in homogeneous space. SetupRoutine
+uses the original vertices for planes, rotating again by maximum W after
+minimum clip Y. Varyings use the reciprocal W gradient and depth is affine
+in window coordinates. SamplerCore uses unsigned 16-bit coordinates and
+the high product for NEAREST, including non-power-of-two dimensions.
+
+The unprefixed MGB1 draw payload starts with ten bytes giving texture width and height, read
 rectangle x, y, width and height, and the four clear components. Bit 7 of
 width selects the rotated program with tint equal to clear bytes / 256.
 Bit 6 enables per-draw state. Bit 5 selects the dual sampler program
@@ -56,9 +68,8 @@ indices widened to UNSIGNED_SHORT. The box uses offset zero. The Rust
 `Context::draw_elements` API borrows the typed index slice and checks
 all indices before writing any pixels. Points and lines remain open.
 
-The Rust rasterizer uses doubled window coordinates for half-pixel centers,
-normalizes winding, assigns shared edges once and interpolates
-varyings at w=1 with SwiftShader's f32 planes. SwiftShader's `setBatchIndices`
+The Rust rasterizer tests pixel centers against half-open polygon spans
+and interpolates varyings with f32 planes. SwiftShader's `setBatchIndices`
 rotates the last provoking vertex first. SetupRoutine then rotates by
 minimum Y, including both conditional rotations for ties. QuadRasterizer
 adds the Y term before X and multiplies by the reciprocal W plane. The selected
