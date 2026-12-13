@@ -12,7 +12,7 @@ cargo rustc --locked --offline --target x86_64-unknown-linux-musl -p asm-headles
     --example document_service --features blink-renderer -- -Cpanic=abort -Clinker-flavor=gcc \
     -Clinker="$PWD/oracle/harness/blink-embed/private-link.sh" -Clink-arg=-Wl,--strip-debug
 browser=/scratch/browser-roots/0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7/browser
-exec docker run --rm --network none --user "$(id -u):$(id -g)" \
+exec docker run --rm --network none --security-opt seccomp=unconfined --user "$(id -u):$(id -g)" \
     -v "$PWD:/lane:ro" -v "$TMPDIR:/scratch" -e HOME=/scratch -e TMPDIR=/scratch \
     -e FONTCONFIG_PATH="$browser/fontconfig" -e FONTCONFIG_FILE="$browser/fontconfig/fonts.conf" \
     --entrypoint python3 sha256:6ac9e067d7038d17acc4b5f876e0793ad39a334bb9c1d5666ed2f6b7c17c2c02 \

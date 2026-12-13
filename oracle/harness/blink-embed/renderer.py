@@ -9,10 +9,12 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import ThreadingHTTPServer
 
-from hydrogen import Page, PAGES, ROOT, run_interruptible, start
+from hydrogen import Page, PAGES, ROOT, run_interruptible
 from cdp import Cdp
+from probe import sandbox_witness
 
 
 class RelayPage(Page):
@@ -66,31 +68,81 @@ def observe(client: Cdp, origin: str) -> list[object]:
         thrown = client.send('Runtime.evaluate', {'expression': 'throw new Error("fixture")',
             'returnByValue': True, 'awaitPromise': True}, session=page)
         results.append(thrown['exceptionDetails']['exception']['description'].splitlines()[0])
+    if client.evaluate(page, 'new Intl.NumberFormat("de-DE").format(1234.5)') != '1.234,5':
+        raise ValueError('unexpected ICU decimal formatting')
     return results
+
+
+def check_confinement(browser: int, pid: int) -> None:
+    root = Path(f'/proc/{pid}')
+    if (root / 'environ').read_bytes():
+        raise RuntimeError('renderer inherited environment variables')
+    for name in ('user', 'pid', 'net'):
+        if (root / 'ns' / name).readlink() == Path(f'/proc/{browser}/ns/{name}').readlink():
+            raise RuntimeError(f'renderer shares browser {name} namespace')
+    for thread in (root / 'task').iterdir():
+        status = dict(line.split(':', 1) for line in (thread / 'status').read_text().splitlines())
+        if int(status['Seccomp']) != 2 or int(status['NoNewPrivs']) != 1:
+            raise RuntimeError(f'unconfined renderer thread {thread.name}')
+        if any(int(status[key], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb')):
+            raise RuntimeError(f'renderer thread {thread.name} retained capabilities')
+    descriptors = root / 'fd'
+    channel = (descriptors / '0').readlink()
+    if not str(channel).startswith('socket:['):
+        raise RuntimeError('missing renderer IPC socket')
+    for descriptor in descriptors.iterdir():
+        if descriptor.name in ('0', '1', '2'):
+            continue
+        target = descriptor.readlink()
+        if target != channel and str(target) not in {
+            '/memfd:icu (deleted)', '/memfd:snapshot (deleted)', '/memfd:manganese-font (deleted)',
+            'anon_inode:[eventpoll]', 'anon_inode:[eventfd]',
+        }:
+            raise RuntimeError(f'unexpected renderer descriptor {descriptor.name}: {target}')
+
+
+def witness(browser: int, hydrogen: bool) -> int:
+    result = sandbox_witness(time.monotonic() + 5)
+    if not result['ok']:
+        raise RuntimeError(f'renderer sandbox failed: {result}')
+    pid = result['pid']
+    if not isinstance(pid, int):
+        raise RuntimeError('missing renderer PID')
+    if os.getpgid(pid) != browser:
+        raise RuntimeError('sandbox witness belongs to a different browser')
+    if not hydrogen:
+        check_confinement(browser, pid)
+    print(f'renderer sandbox: {result}')
+    return pid
 
 
 def compare[T](binary: Path, scratch: Path, server: ThreadingHTTPServer, hydrogen: bool,
                inspect: Callable[[Cdp, str], T], script: bool = True) -> T:
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         profile = Path(directory)
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
         if hydrogen:
-            process, client = start(binary, profile, False)
+            process = subprocess.Popen([binary, '--headless', '--disable-gpu', '--no-proxy-server',
+                f'--remote-debugging-port={port}', f'--user-data-dir={profile}', 'about:blank'],
+                env={**os.environ, 'LD_LIBRARY_PATH': str(binary.parent / 'lib')}, start_new_session=True)
         else:
-            with socket.socket() as probe:
-                probe.bind(('127.0.0.1', 0))
-                port = probe.getsockname()[1]
             process = subprocess.Popen([binary, ROOT / 'crates/asm-headless-fetch/data/root.der',
                 f'--user-data-dir={profile}', f'--disk-cache-dir={profile}/cache',
                 f'--remote-debugging-port={port}', f'--proxy-server=socks5://127.0.0.1:{server.server_port}'],
                 start_new_session=True, env={**os.environ, 'MANGANESE_JAVASCRIPT': str(int(script))})
-            client = None
+        client = None
         try:
-            if client is None:
-                client = Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
+            client = Cdp.connect_when_ready(f'http://127.0.0.1:{port}', deadline_seconds=10)
+            initial = witness(process.pid, hydrogen)
             result = inspect(client, f'http://127.0.0.1:{server.server_port}' if hydrogen else 'http://renderer.test')
+            current = witness(process.pid, hydrogen)
             client.send('Browser.close')
             if process.wait(timeout=5) != 0:
                 raise RuntimeError('browser shutdown failed')
+            if not hydrogen and any(Path(f'/proc/{pid}').exists() for pid in (initial, current)):
+                raise RuntimeError('renderer survived browser shutdown')
             return result
         finally:
             if client:
