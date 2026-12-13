@@ -185,11 +185,14 @@ fn next_message(stream: &mut TcpStream) -> String {
 }
 
 #[test]
-fn dispatch_agrees_with_the_frozen_method_inventory() {
+fn dispatch_agrees_with_the_method_inventory() {
     let (endpoint, navigation) = Endpoint::start_browser(
         "127.0.0.1:0".parse().unwrap(), launch::embedded_config(), launch::random_registry(),
     ).unwrap();
     let cookies = endpoint.register_cookie_owner().unwrap();
+    let cache = endpoint.register_cache_owner().unwrap();
+    let _cache_task = smol::spawn(cache.serve(|| Ok(())));
+    let _storage = endpoint.register_local_storage().unwrap();
     let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
     let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
     send_command(&mut page, r#"{"id":1,"method":"Page.navigate","params":{"url":"https://fixture.test/"}}"#);
@@ -209,7 +212,8 @@ fn dispatch_agrees_with_the_frozen_method_inventory() {
     for (id, line) in (10..).zip(inventory.lines().skip(1)) {
         let (method, fields) = line.split_once('\t').unwrap();
         let route = fields.split('\t').next().unwrap();
-        let stream = if method.starts_with("Target.") || method.starts_with("Browser.") {
+        if method == "Browser.close" { continue; }
+        let stream = if method.starts_with("Target.") || method.starts_with("Browser.") || method.ends_with(".clearCookies") {
             &mut browser
         } else {
             &mut page
@@ -225,12 +229,14 @@ fn dispatch_agrees_with_the_frozen_method_inventory() {
             assert_eq!(received.message, request.as_bytes());
             received.respond(format!(r#"{{"id":{id},"result":{{}}}}"#).as_bytes());
         }
-        if matches!(method, "Network.getAllCookies" | "Network.getCookies") {
+        if matches!(method, "Network.getAllCookies" | "Network.getCookies" | "Storage.getCookies" |
+            "Network.clearBrowserCookies" | "Storage.clearCookies") {
             let query = smol::block_on(smol::future::or(cookies.recv(), async {
                 smol::Timer::after(Duration::from_secs(2)).await;
                 None
             })).unwrap_or_else(|| panic!("{method} did not reach the cookie owner"));
-            query.complete(Ok(devtools_endpoint::cookie_access::CookieReply::Cookies(Vec::new())));
+            use devtools_endpoint::cookie_access::CookieReply;
+            query.complete(Ok(if method.contains(".get") { CookieReply::Cookies(Vec::new()) } else { CookieReply::Done }));
         }
         let reply = next_message(stream);
         assert!(reply.starts_with(&format!(r#"{{"id":{id},"#)), "{method}: {reply}");
@@ -241,13 +247,17 @@ fn dispatch_agrees_with_the_frozen_method_inventory() {
         }
     }
 
-    send_command(&mut browser, r#"{"id":90,"method":"Browser.close"}"#);
-    assert_eq!(next_message(&mut browser), r#"{"id":90,"error":{"code":-32601,"message":"'Browser.close' wasn't found"}}"#);
-    send_command(&mut browser, &format!(r#"{{"id":91,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
+    send_command(&mut browser, &format!(r#"{{"id":200,"method":"Target.attachToTarget","params":{{"targetId":"{}","flatten":true}}}}"#, launch::PAGE_ID));
     let session = field(&next_message(&mut browser), "sessionId");
     assert_eq!(field(&next_message(&mut browser), "sessionId"), session);
-    send_command(&mut browser, &format!(r#"{{"id":92,"method":"Network.getCertificate","sessionId":"{session}"}}"#));
-    assert_eq!(next_message(&mut browser), format!(r#"{{"id":92,"error":{{"code":-32601,"message":"'Network.getCertificate' wasn't found"}},"sessionId":"{session}"}}"#));
+    send_command(&mut browser, &format!(r#"{{"id":201,"method":"Network.getCertificate","sessionId":"{session}"}}"#));
+    let invalid = next_message(&mut browser);
+    assert!(invalid.contains(r#""code":-32602"#), "{invalid}");
+    assert_eq!(field(&invalid, "sessionId"), session);
+    send_command(&mut browser, &format!(r#"{{"id":202,"method":"Network.unknown","sessionId":"{session}"}}"#));
+    assert_eq!(next_message(&mut browser), format!(r#"{{"id":202,"error":{{"code":-32601,"message":"'Network.unknown' wasn't found"}},"sessionId":"{session}"}}"#));
+    send_command(&mut browser, r#"{"id":203,"method":"Browser.close"}"#);
+    assert_eq!(next_message(&mut browser), r#"{"id":203,"result":{}}"#);
 }
 
 #[test]

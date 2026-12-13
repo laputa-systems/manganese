@@ -7,13 +7,13 @@ pub(crate) enum Route {
     Inspector,
 }
 
-fn rows() -> impl Iterator<Item = (&'static str, &'static str, Option<&'static str>)> {
+fn rows() -> impl Iterator<Item = (&'static str, &'static str, &'static str, Option<&'static str>)> {
     INVENTORY.lines().skip(1).map(|line| {
-        let (method, fields) = line.split_once('\t').expect("inventory row has a route");
-        match fields.split_once('\t') {
-            Some((route, reason)) => (method, route, Some(reason)),
-            None => (method, fields, None),
-        }
+        let mut fields = line.split('\t');
+        (fields.next().expect("inventory row has a method"),
+            fields.next().expect("inventory row has a route"),
+            fields.next().expect("inventory row has a source"),
+            fields.next())
     })
 }
 
@@ -25,9 +25,9 @@ pub(crate) fn route(method: &str) -> Option<Route> {
     if inspector_domain(method) {
         return (method.len() <= 128 && method.is_ascii() && !method.contains('\0')).then_some(Route::Inspector);
     }
-    match rows().find(|(name, _, _)| *name == method) {
-        Some((_, "native", None)) => Some(Route::Native),
-        Some((_, "renderer", None)) => Some(Route::Renderer),
+    match rows().find(|(name, _, _, _)| *name == method) {
+        Some((_, "native", _, None)) => Some(Route::Native),
+        Some((_, "renderer", _, None)) => Some(Route::Renderer),
         _ => None,
     }
 }
@@ -37,12 +37,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inventory_covers_exactly_the_frozen_method_trace() {
+    fn inventory_covers_the_frozen_method_trace_and_records_every_source() {
         let frozen = include_str!("../../../oracle/frozen/cdp/methods.tsv");
         let methods = frozen.lines().skip(1).map(|line| line.split_once('\t').unwrap().0);
-        assert!(rows().map(|(method, _, _)| method).eq(methods));
-        assert!(rows().map(|(method, _, _)| method).is_sorted_by(|a, b| a < b));
-        for (method, status, reason) in rows() {
+        assert!(rows().filter(|(_, _, source, _)| source.split("; ").any(|entry| entry == "trace"))
+            .map(|(method, _, _, _)| method).eq(methods));
+        assert!(rows().map(|(method, _, _, _)| method).is_sorted_by(|a, b| a < b));
+        for (method, status, source, reason) in rows() {
+            assert!(!source.trim().is_empty(), "{method}");
             let expected = match status {
                 "native" => Some(Route::Native),
                 "renderer" => Some(Route::Renderer),
