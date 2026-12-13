@@ -1,7 +1,9 @@
 #!/usr/bin/env -S python3 -B
 import os
+import struct
 import subprocess
 import sys
+from enum import IntEnum
 from pathlib import Path
 
 from check import ALLOW, ORACLE, REQUEST, TRAP
@@ -27,7 +29,46 @@ def flipped() -> None:
     sys.stdout.buffer.write(result[4:8] + TRAP.to_bytes(4, "little"))
     sys.stdout.buffer.flush()
 
+class BrokerOperation(IntEnum):
+    ACCESS = 4
+    OPEN = 5
+    STAT = 6
+
+
+def responses(peer: Path, frames: bytearray, count: int) -> bytes:
+    data = subprocess.run([peer], input=frames, stdout=subprocess.PIPE, check=True, timeout=60).stdout
+    if len(data) != 4 + count * 8 or data[:4] != b"MGB1":
+        raise ValueError(f"invalid response from {peer}")
+    if any(data[i:i + 4] != b"\0\0\0\4" for i in range(4, len(data), 8)):
+        raise ValueError(f"invalid frame length from {peer}")
+    return data
+
+
+def check_broker() -> None:
+    paths = (b"/etc/hosts", b"/etc", b"/etc/hosts.old", b"/profile",
+             b"/profile/file", b"/profile/cache/index", b"/profiles/file")
+    modes = (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)
+    flags = (0, os.O_APPEND, os.O_CREAT, os.O_CREAT | os.O_EXCL, os.O_TRUNC,
+             os.O_NOFOLLOW, os.O_NONBLOCK, os.O_DIRECTORY, os.O_SYNC)
+    opens = [mode | flag for mode in modes for flag in flags]
+    operations = ((BrokerOperation.ACCESS, range(8)), (BrokerOperation.OPEN, opens),
+                  (BrokerOperation.STAT, (0,)))
+    cases = [(operation, mode, path) for path in paths for operation, values in operations for mode in values]
+    frames = bytearray(b"MGB1")
+    for case in cases:
+        frames.extend(REQUEST.size.to_bytes(4, "big"))
+        frames.extend(struct.pack("<BI48s", *case))
+    expected = responses(ORACLE, frames, len(cases))
+    actual = responses(CANDIDATE, frames, len(cases))
+    for index, case in enumerate(cases):
+        offset = 4 + index * 8
+        if actual[offset:offset + 8] != expected[offset:offset + 8]:
+            raise ValueError(f"broker decision disagreement for {case}")
+    print(f"{len(cases)} broker access, open and stat decisions match")
+
+
 def check() -> None:
+    check_broker()
     frames = bytearray(b"MGB1")
     probes = (0, 1, 2, 0x7fffffff, 0xffffffff, 1 << 32, 0xffffffff00000000, 0xffffffffffffffff)
     for role in range(4):
@@ -35,12 +76,8 @@ def check() -> None:
             for value in probes:
                 frames.extend(REQUEST.size.to_bytes(4, "big"))
                 frames.extend(REQUEST.pack(role, number, *([value] * 6)))
-    expected, actual = [
-        subprocess.run([peer], input=frames, stdout=subprocess.PIPE, check=True, timeout=60).stdout
-        for peer in (ORACLE, CANDIDATE)
-    ]
     count = (len(frames) - 4) // (REQUEST.size + 4)
-    if len(expected) != 4 + count * 8 or expected != actual:
+    if responses(ORACLE, frames, count) != responses(CANDIDATE, frames, count):
         raise ValueError("role or argument boundary disagreement")
     print(f"{count} syscall and argument boundary decisions match")
     env = dict(os.environ, FUZZ_ORACLE=str(ORACLE), FUZZ_CANDIDATE=__file__,

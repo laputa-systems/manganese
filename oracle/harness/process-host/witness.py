@@ -16,13 +16,25 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/harness/blink-embed'))
-from renderer import RelayPage, check_confinement, run_interruptible
+from renderer import RelayPage, check_confinement, check_thread, check_threads, run_interruptible, thread_status
 import appliance
 import probe
 from cdp import Cdp, WebSocket
 
 
-def controls(pid: int, profile: Path, port: int) -> None:
+def controls(browser: int, pid: int, profile: Path, port: int) -> None:
+    thread = Path(f'/proc/{pid}/task/{pid}')
+    fields = thread_status(thread)
+    inherited = int(thread_status(Path(f'/proc/{browser}'))['Seccomp_filters'])
+    check_thread(thread, fields, inherited)
+    for key, value in [('Seccomp_filters', str(inherited)), ('CapInh', '1'),
+                       ('CapPrm', '1'), ('CapEff', '1'), ('CapAmb', '1')]:
+        try:
+            check_thread(thread, {**fields, key: value}, inherited)
+        except RuntimeError:
+            print(f'rejected seeded {key} control')
+        else:
+            raise RuntimeError(f'thread control failed for {key}')
     renderer = next(item for item in probe.processes() if item['pid'] == pid)
     for key, value in [('no_new_privs', '0'), ('seccomp', '0'), ('nspid', [str(pid)])]:
         with patch.object(probe, 'processes', return_value=[{**renderer, key: value}]):
@@ -81,10 +93,7 @@ def roles(binary: Path, group: int, profile: Path, *, loaded: bool) -> tuple[int
         if os.getpgid(pid) != group or not binary.samefile(f'/proc/{pid}/exe'):
             raise RuntimeError(f'wrong process image or group for {pid}')
     check_confinement(browser, renderer)
-    for thread in Path(f'/proc/{network}/task').iterdir():
-        status = dict(line.split(':', 1) for line in (thread / 'status').read_text().splitlines())
-        if int(status['Seccomp']) != 2 or int(status['NoNewPrivs']) != 1:
-            raise RuntimeError(f'unconfined network thread {thread.name}')
+    check_threads(browser, network)
     seals = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
     fonts = 0
     for fd in Path(f'/proc/{renderer}/fd').iterdir():
@@ -137,7 +146,7 @@ def run_browser(binary: Path, profile: Path, port: int, trace: Path | None, *, b
             raise RuntimeError(f'missing browser WebSocket: {version}')
         initial = roles(binary, process.pid, profile, loaded=False)
         if not trace and not busy:
-            controls(initial[2], profile, port)
+            controls(initial[0], initial[2], profile, port)
         with closing(Cdp(endpoint)) as client:
             page = client.page()
             client.send('Page.enable', session=page)

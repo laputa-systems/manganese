@@ -73,6 +73,27 @@ def observe(client: Cdp, origin: str) -> list[object]:
     return results
 
 
+def thread_status(path: Path) -> dict[str, str]:
+    return dict(line.split(':', 1) for line in (path / 'status').read_text().splitlines())
+
+
+def check_thread(thread: Path, fields: dict[str, str], inherited: int) -> None:
+    if int(fields['Seccomp']) != 2 or int(fields['NoNewPrivs']) != 1:
+        raise RuntimeError(f'unconfined thread {thread}')
+    if int(fields['Seccomp_filters']) <= inherited:
+        raise RuntimeError(f'{thread} has no additional filter')
+    for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb'):
+        if int(fields[key], 16):
+            raise RuntimeError(f'{thread} retained {key}')
+
+
+def check_threads(browser: int, pid: int) -> None:
+    inherited = int(thread_status(Path(f'/proc/{browser}'))['Seccomp_filters'])
+    tasks = Path(f'/proc/{pid}/task')
+    for thread in tasks.iterdir():
+        check_thread(thread, thread_status(thread), inherited)
+
+
 def check_confinement(browser: int, pid: int) -> None:
     root = Path(f'/proc/{pid}')
     if (root / 'environ').read_bytes():
@@ -80,12 +101,7 @@ def check_confinement(browser: int, pid: int) -> None:
     for name in ('user', 'pid', 'net'):
         if (root / 'ns' / name).readlink() == Path(f'/proc/{browser}/ns/{name}').readlink():
             raise RuntimeError(f'renderer shares browser {name} namespace')
-    for thread in (root / 'task').iterdir():
-        status = dict(line.split(':', 1) for line in (thread / 'status').read_text().splitlines())
-        if int(status['Seccomp']) != 2 or int(status['NoNewPrivs']) != 1:
-            raise RuntimeError(f'unconfined renderer thread {thread.name}')
-        if any(int(status[key], 16) for key in ('CapInh', 'CapPrm', 'CapEff', 'CapAmb')):
-            raise RuntimeError(f'renderer thread {thread.name} retained capabilities')
+    check_threads(browser, pid)
     descriptors = root / 'fd'
     channel = (descriptors / '0').readlink()
     if not str(channel).startswith('socket:['):
