@@ -29,8 +29,8 @@ def blob(data: bytes) -> str:
 def qualified(row: str) -> bool:
     _, _, name, digest, size, _, _ = row.split()
     codec = corpus.load_blob(digest, int(size))[0]
-    return (codec <= 6 or codec in (8, 10) or (codec == 7 and '-mp3-long-' in name)
-            or (codec == 9 and '-ogg-opus-' in name))
+    return (codec <= 8 or codec == 10
+            or (codec == 9 and ('-ogg-opus-' in name or '-opus-silk-' in name)))
 
 
 def main() -> None:
@@ -50,12 +50,14 @@ def main() -> None:
         oracle.stop()
     corpus.FULL_LOCK.write_text(''.join(rows))
     lock = corpus.ROOT / 'goldens.lock'
-    old_rows = (row for row in lock.read_text().splitlines(keepends=True) if not row.startswith('audio-decode '))
+    old_rows = lock.read_text().splitlines(keepends=True)
+    first = next((index for index, row in enumerate(old_rows) if row.startswith('audio-decode ')), len(old_rows))
     with tempfile.NamedTemporaryFile(mode='w', dir=lock.parent, prefix='.goldens-', delete=False) as replacement:
         path = pathlib.Path(replacement.name)
         try:
-            replacement.writelines(old_rows)
+            replacement.writelines(old_rows[:first])
             replacement.writelines(row for row in rows if qualified(row))
+            replacement.writelines(row for row in old_rows[first:] if not row.startswith('audio-decode '))
             replacement.close()
             path.chmod(lock.stat().st_mode & 0o777)
             path.replace(lock)

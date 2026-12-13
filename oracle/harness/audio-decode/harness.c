@@ -20,6 +20,8 @@ static const enum AVCodecID codecs[] = {
     AV_CODEC_ID_AAC,
 };
 
+extern int decode_symphonia_mp3(const uint8_t *input, size_t size, AVIOContext *out);
+
 static int read_field(const uint8_t **input, size_t *remaining, uint32_t *value) {
     if (*remaining < 4)
         return 0;
@@ -137,7 +139,7 @@ end:
     return success;
 }
 
-static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out) {
+static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out, int force_channels) {
     uint32_t channels, bitrate;
     if (!read_field(&input, &remaining, &channels) ||
         !read_field(&input, &remaining, &bitrate) ||
@@ -152,7 +154,8 @@ static int encode_opus(const uint8_t *input, size_t remaining, AVIOContext *out)
     if (!encoder || status != OPUS_OK)
         return 0;
     int success = 0;
-    if (opus_encoder_ctl(encoder, OPUS_SET_BITRATE(bitrate)) != OPUS_OK)
+    if (opus_encoder_ctl(encoder, OPUS_SET_BITRATE(bitrate)) != OPUS_OK ||
+        (force_channels && opus_encoder_ctl(encoder, OPUS_SET_FORCE_CHANNELS(channels)) != OPUS_OK))
         goto end;
     avio_w8(out, 1);
     while (remaining) {
@@ -259,7 +262,9 @@ int main(int argc, char **argv) {
     av_log_set_level(AV_LOG_QUIET);
     if (argc == 4 && strcmp(argv[1], "--packetize") == 0)
         return packetize(argv[2], strtoul(argv[3], NULL, 10));
-    if (argc != 1)
+    int opus_fixture = argc == 2 && strcmp(argv[1], "--opus-fixture") == 0;
+    int ffmpeg_mp3 = argc == 2 && strcmp(argv[1], "--ffmpeg-mp3") == 0;
+    if (argc != 1 && !opus_fixture && !ffmpeg_mp3)
         return EXIT_FAILURE;
     uint8_t header[4];
     if (fread(header, 1, 4, stdin) != 4 || memcmp(header, "MGB1", 4) ||
@@ -276,9 +281,13 @@ int main(int argc, char **argv) {
             free(input);
             return EXIT_FAILURE;
         }
-        int success = size && input[0] == 11
-            ? encode_opus(input + 1, size - 1, out)
-            : decode(input, size, out);
+        int success;
+        if (size && input[0] == 11)
+            success = encode_opus(input + 1, size - 1, out, opus_fixture);
+        else if (size && input[0] == 7 && !opus_fixture && !ffmpeg_mp3)
+            success = decode_symphonia_mp3(input + 1, size - 1, out);
+        else
+            success = !opus_fixture && decode(input, size, out);
         free(input);
         uint8_t *bytes = NULL;
         int output_size = avio_close_dyn_buf(out, &bytes);

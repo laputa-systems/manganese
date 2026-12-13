@@ -30,3 +30,6 @@ RFC rule identifiers in packet documentation are plain text for rustdoc.
   each block size. The linear small-angle correction changed the gain twice
   per inverse transform. The forward and inverse now share unit rotations.
   Ordinary decoded packets still differ from libopus at float precision.
+- The CELT recovery overlap fix and its regression fixture come from
+  [play e9012fe8](https://github.com/joshuarli/play/commit/e9012fe85c38107ad3afbb2f18fe21fca9dc042a).
+  Preserve both halves of the concealed overlap when decoding the next packet.

@@ -9,9 +9,12 @@ import sys
 
 import corpus
 
-sys.path[:0] = [str(corpus.ROOT / 'oracle/harness'), str(corpus.ROOT / 'oracle/launch')]
+sys.path[:0] = [
+    str(corpus.ROOT / path) for path in ('oracle/harness', 'oracle/launch', 'oracle/harness/media-demux')
+]
 import launch
 from fuzzdriver import Peer
+from ogggen import head, page, tags
 
 
 def pcm_digest(reply: bytes) -> dict[str, int | str]:
@@ -57,7 +60,20 @@ def encoded_packets(reply: bytes) -> list[str]:
     return packets
 
 
+def ogg_opus(channels: int, mode: str, *, loss: bool = False) -> bytes:
+    packets = corpus.opus_fixture(channels, mode, 'seen')
+    if loss:
+        packets[2] = packets[2][:1]
+    serial = 0x1234
+    return (page(serial, 0, 0, 2, [head(channels=channels, pre_skip=0)])
+            + page(serial, 1, 0, 0, [tags()])
+            + page(serial, 2, 960 * len(packets), 4, packets))
+
+
 def main() -> None:
+    mode = sys.argv[1:]
+    if mode not in ([], ['--decode-only'], ['--ordinary']):
+        raise SystemExit('usage: anchor.py [--decode-only | --ordinary]')
     rng = random.Random(224105)
     media = corpus.media('seen')
     inputs = {
@@ -65,9 +81,19 @@ def main() -> None:
         'wav-stereo': (48000, corpus.wav(48000, 2, corpus.pcm_bytes(2, 1222, rng))),
         'flac-mono': (8000, media['flac-1ch-8-8000-576-4']),
         'flac-stereo': (44100, media['flac-2ch-16-44100-4096-12']),
+        'mp3-mozart': (44100, corpus.mp3_excerpt(corpus.media('holdout')['fixture-mozart-mp3'])),
+        'opus-silk-mono': (48000, ogg_opus(1, 'silk')),
+        'opus-silk-stereo-loss': (48000, ogg_opus(2, 'silk', loss=True)),
     }
+    if mode == ['--ordinary']:
+        inputs.update({
+            'opus-hybrid-mono': (48000, ogg_opus(1, 'hybrid')),
+            'opus-hybrid-stereo': (48000, ogg_opus(2, 'hybrid')),
+            'opus-celt-mono': (48000, ogg_opus(1, 'celt')),
+            'opus-celt-stereo': (48000, ogg_opus(2, 'celt')),
+        })
     encode_inputs = {f'encode-opus-{channels}': corpus.opus_encode_request(channels, 32000 * channels, 3, 101)
-                     for channels in (1, 2)} if sys.argv[1:] != ['--decode-only'] else {}
+                     for channels in (1, 2)} if not mode else {}
     observed_pcm = {}
     observed_packets = {}
     for role, path in (('oracle', corpus.ORACLE), ('candidate', corpus.CANDIDATE)):
@@ -98,12 +124,14 @@ def main() -> None:
             observed = json.loads(session.sidecar(
                 ['python3', '-B', '/audio-decode/anchor-sidecar.py'],
                 {pathlib.Path(__file__).resolve().parent: '/audio-decode:ro', run_dir: '/inputs:ro'}, timeout=120))
+            mismatches = []
+            source_matches = 0
             for name in inputs:
                 oracle, candidate = observed_pcm['oracle'][name], observed_pcm['candidate'][name]
+                if observed[name] == oracle:
+                    source_matches += 1
                 if observed[name] != oracle or observed[name] != candidate:
-                    raise ValueError(f'{name}: browser {observed[name]}, harness {oracle}, candidate {candidate}')
-            print(f'anchor {len(inputs)} exact native-rate Web Audio PCM digests agree with frozen Hydrogen', flush=True)
-            mismatches = []
+                    mismatches.append(f'{name}: browser {observed[name]}, harness {oracle}, candidate {candidate}')
             for name in encode_inputs:
                 expected = observed_packets['oracle'][name]
                 actual = observed_packets['candidate'][name]
@@ -118,7 +146,10 @@ def main() -> None:
             if not shutdown.get('shutdown', {}).get('ok') or browser.wait(timeout=15) != 0:
                 raise RuntimeError('frozen browser shutdown failed')
             if mismatches:
+                print(f'anchor {source_matches}/{len(inputs)} Web Audio digests agree with the source harness',
+                      flush=True)
                 raise ValueError('\n'.join(mismatches))
+            print(f'anchor {len(inputs)} exact native-rate Web Audio PCM digests agree with frozen Hydrogen', flush=True)
             if encode_inputs:
                 print(f'anchor {len(encode_inputs)} exact Opus streams agree with frozen AudioEncoder')
         finally:
