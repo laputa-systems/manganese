@@ -321,7 +321,7 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--compare', action='store_true')
     mode.add_argument('--profile-handoff', action='store_true')
-    mode.add_argument('--authentication', action='store_true')
+    mode.add_argument('--authentication', action='store_true', help='compare refusals over an upgraded connection')
     args = parser.parse_args()
     source = args.frozen_browser.resolve(strict=True)
     with TemporaryDirectory(prefix='https-upgrades-', dir=args.scratch.absolute()) as scratch:

@@ -58,8 +58,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         try:
-            if names & {'Transfer-Encoding', 'Connection'}:
-                # The frozen browser counts a length-less body it already holds, so send it after the refusal.
+            if names & {'Transfer-Encoding', 'Connection', 'Content-Encoding'}:
+                # The frozen browser counts a length-less or encoded body it already holds, so send it after the refusal.
                 self.wfile.flush()
                 sleep(0.5)
             self.wfile.write(body)
@@ -154,8 +154,8 @@ def hand_over(source: Path, destination: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('scratch', type=Path)
-    parser.add_argument('--frozen-browser', type=Path, required=True)
+    parser.add_argument('scratch', type=Path, help='directory for temporary browser profiles')
+    parser.add_argument('--frozen-browser', type=Path, required=True, help='pinned Hydrogen chrome executable')
     args = parser.parse_args()
     chrome = args.frozen_browser.resolve(strict=True)
     with Origin(('127.0.0.1', 0), Handler) as origin, TemporaryDirectory(prefix='rows-', dir=args.scratch.absolute()) as scratch:

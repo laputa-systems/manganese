@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import gzip
 import json
@@ -16,6 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from time import monotonic
+from typing import Any
 
 from document_cache_restart import Cdp, browser_session, fixture, run_interruptible
 from cdp import CdpError
@@ -172,22 +174,22 @@ class Trace:
 
     client: Cdp
     session: str
-    entries: list[object] = field(default_factory=list)
+    entries: list[Any] = field(default_factory=list)
     calls: dict[int, str] = field(default_factory=dict)
-    replies: dict[str, dict[str, object]] = field(default_factory=dict)
+    replies: dict[str, dict[str, Any]] = field(default_factory=dict)
     loader: str | None = None
     terminal: bool = False
     error_page: bool = False
     interception: str | None = None
     page_events: bool = False
 
-    def start(self, label: str, method: str, params: dict[str, object]) -> None:
+    def start(self, label: str, method: str, params: dict[str, Any]) -> None:
         self.client.next_id += 1
         self.calls[self.client.next_id] = label
         self.client.socket.send_text(json.dumps({'id': self.client.next_id, 'method': method, 'params': params,
                                                  'sessionId': self.session}))
 
-    def record(self, message: dict[str, object]) -> None:
+    def record(self, message: dict[str, Any]) -> None:
         if label := self.calls.get(message.get('id')):
             result = message.get('result')
             self.replies[label] = result if isinstance(result, dict) else {}
@@ -228,7 +230,7 @@ class Trace:
                                              'Page.frameStoppedLoading'):
             self.entries.append((method, params.get('url')))
 
-    def until(self, done: object, seconds: float = 10) -> None:
+    def until(self, done: Callable[[], bool], seconds: float = 10) -> None:
         deadline = monotonic() + seconds
         while not done():
             if monotonic() >= deadline:
@@ -260,7 +262,7 @@ class Trace:
                 body = base64.b64decode(content['body']) if content['base64Encoded'] else content['body'].encode()
                 self.entries.append(('body', body.decode('latin-1')))
 
-    def command(self, method: str, params: dict[str, object] | None) -> dict[str, object] | None:
+    def command(self, method: str, params: dict[str, Any] | None) -> dict[str, Any] | None:
         try:
             return self.client.send(method, params, self.session, timeout=5)
         except CdpError as error:
@@ -289,7 +291,7 @@ class Browser:
     def complete(self, trace: Trace) -> None:
         trace.until(lambda: 'navigate' in trace.replies and (trace.terminal or trace.loader is None) and not trace.error_page)
 
-    def outcome(self, url: str) -> list[object]:
+    def outcome(self, url: str) -> list[Any]:
         """A navigation followed to its end. The history entry of a failed one belongs to the error page
         that replaces the document, so only its body is left out when the navigation was refused a commit."""
         trace = self.open()
@@ -304,14 +306,14 @@ class Browser:
         return trace.entries
 
 
-def empty_and_error_outcomes(browser: Browser) -> dict[str, list[object]]:
+def empty_and_error_outcomes(browser: Browser) -> dict[str, list[Any]]:
     observed = {name: browser.outcome(f'http://{name}.test/{name}') for name in (EMPTY_BODIES | ERRORS)}
     observed['redirect to an empty response'] = browser.outcome('http://redirected.test/redirect-untyped')
     observed['redirect to an empty 404'] = browser.outcome('http://refused.test/redirect-empty-404')
     return observed
 
 
-def fulfilled_and_cancelled(browser: Browser) -> dict[str, list[object]]:
+def fulfilled_and_cancelled(browser: Browser) -> dict[str, list[Any]]:
     observed = {}
     for name, response in (('fulfilled empty 404', {'responseCode': 404}),
                            ('fulfilled empty 200', {'responseCode': 200}),
@@ -353,8 +355,8 @@ def after_stop(browser: Browser, trace: Trace) -> None:
     trace.aftermath()
 
 
-def stopped_navigations(browser: Browser) -> dict[str, list[object]]:
-    observed: dict[str, list[object]] = {}
+def stopped_navigations(browser: Browser) -> dict[str, list[Any]]:
+    observed: dict[str, list[Any]] = {}
 
     def run(name: str, path: str | None, *, loaded_first: bool = False, wait_for: str | None = None,
             stops: tuple[str, ...] = ('stop',)) -> None:
@@ -416,12 +418,12 @@ def stopped_navigations(browser: Browser) -> dict[str, list[object]]:
     return observed
 
 
-def exercise(client: Cdp, origin: Origin) -> dict[str, list[object]]:
+def exercise(client: Cdp, origin: Origin) -> dict[str, list[Any]]:
     browser = Browser(client, origin)
     return empty_and_error_outcomes(browser) | fulfilled_and_cancelled(browser) | stopped_navigations(browser)
 
 
-def observe(chrome: Path | None, root: Path, address: str) -> dict[str, list[object]]:
+def observe(chrome: Path | None, root: Path, address: str) -> dict[str, list[Any]]:
     OutcomeSocks.origin = Origin()
     profile = root / ('native' if chrome is not None else 'candidate')
     try:
@@ -433,8 +435,8 @@ def observe(chrome: Path | None, root: Path, address: str) -> dict[str, list[obj
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('scratch', type=Path)
-    parser.add_argument('--frozen-browser', type=Path, required=True)
+    parser.add_argument('scratch', type=Path, help='directory for temporary browser profiles')
+    parser.add_argument('--frozen-browser', type=Path, required=True, help='pinned Hydrogen chrome executable')
     args = parser.parse_args()
     chrome = args.frozen_browser.resolve(strict=True)
     with TemporaryDirectory(prefix='outcomes-', dir=args.scratch.absolute()) as scratch:
