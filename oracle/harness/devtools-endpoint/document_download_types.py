@@ -71,14 +71,27 @@ def close_target(client: Cdp, target: str) -> None:
             raise
 
 
+def finish_unannounced(client: Cdp, page: str) -> None:
+    """The frozen browser creates a download after it answers the navigation, and announces it to the
+    browser session if events are enabled by then. Its page session reports when that is over."""
+    try:
+        while client.wait_event('Page.downloadProgress', session=page, timeout=2)['state'] == 'inProgress':
+            pass
+    except TimeoutError:
+        # The candidate has no page download events.
+        return
+
+
 def compare_types(client: Cdp, base: str) -> None:
     client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': False})
     page = client.page()
     target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
     try:
+        client.send('Page.enable', session=page)
         disabled = client.send('Page.navigate', {'url': base + '/media/0/events-disabled'}, session=page)
         if not disabled.get('isDownload'):
             raise ValueError(f'disabling events changed download delivery: {disabled}')
+        finish_unannounced(client, page)
     finally:
         close_target(client, target)
 
