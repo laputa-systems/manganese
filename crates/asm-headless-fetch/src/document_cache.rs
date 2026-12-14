@@ -149,7 +149,6 @@ impl Document {
         cdp.stored_type(headers.response_code(), &headers.header_lines(), &self.body)
     }
 
-    // A download decodes the wire bytes itself, so an entry without them cannot feed one.
     fn replayable(&self, cdp: &Cdp) -> bool {
         let headers = self.head.policy.headers();
         self.encoded.is_some() || !headers.has_header(b"content-encoding")
@@ -501,7 +500,6 @@ pub(crate) struct Flight {
     diverted: RefCell<Diverted>,
 }
 
-/// The body of a response that a download consumes, which the cache still has to store.
 #[derive(Debug, Default)]
 enum Diverted {
     #[default]
@@ -522,7 +520,6 @@ impl Flight {
 
     pub(crate) fn unavailable(&self) { self.request.take(); }
 
-    /// Declares that a download takes this response body, so no other request can share it.
     pub(crate) fn divert(&self) { self.diverted.replace(Diverted::Collecting(Vec::new())); }
 
     pub(crate) fn collect(&self, chunk: &[u8]) {
@@ -536,7 +533,10 @@ impl Flight {
     }
 
     pub(crate) async fn decode_diverted(&self) {
-        let Diverted::Collecting(wire) = self.diverted.take() else { return; };
+        let wire = match &mut *self.diverted.borrow_mut() {
+            Diverted::Collecting(body) => std::mem::take(body),
+            _ => return,
+        };
         let codings = self.head.borrow().as_ref().map(|head| content_decoding::codings(&head.policy.headers().header_lines()));
         let diverted = match codings {
             None => Diverted::Unstorable,

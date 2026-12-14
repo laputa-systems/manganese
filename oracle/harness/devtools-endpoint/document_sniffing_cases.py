@@ -60,11 +60,11 @@ ENCODERS = {
 }
 
 
-def encoded(name: str, coding: str, body: bytes, **fields: object) -> Case:
+def encoded(name: str, coding: str, body: bytes, types: tuple[str, ...] = (), leaf: str = 'report') -> Case:
     data = body
     for layer in coding.split(', '):
         data = ENCODERS[layer](data)
-    return Case(name, data, headers=(('Content-Encoding', coding),), **fields)
+    return Case(name, data, types, (('Content-Encoding', coding),), leaf)
 
 
 OOXML = 'application/vnd.openxmlformats-officedocument.'

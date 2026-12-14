@@ -10,6 +10,7 @@ use crate::content_decoding::{self, Coding};
 
 /// `net::kMaxBytesToSniff`.
 pub(crate) const SNIFF_LIMIT: usize = 1024;
+const HELD_LIMIT: usize = 1 << 20;
 const MARKUP_LIMIT: usize = 512;
 const XML_LIMIT: usize = 300;
 const MAGIC_LIMIT: usize = 42;
@@ -95,7 +96,6 @@ pub fn media_type(value: &[u8]) -> String {
     }).unwrap_or_default()
 }
 
-/// The declared media type of a response, over all of its `Content-Type` fields.
 pub(crate) fn declared_type(fields: &[(&[u8], &[u8])]) -> String {
     let values: Vec<&[u8]> = fields.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
         .map(|(_, value)| *value).collect();
@@ -106,7 +106,6 @@ fn or_plain_text(mime: String) -> String {
     if mime.is_empty() { PLAIN_TEXT.into() } else { mime }
 }
 
-/// A response Chromium classifies from its first decoded bytes.
 pub(crate) struct Sniffer {
     declared: String,
     path: String,
@@ -114,7 +113,6 @@ pub(crate) struct Sniffer {
 
 struct Verdict {
     mime: Option<&'static str>,
-    /// Whether more bytes could not change the answer.
     decided: bool,
 }
 
@@ -178,7 +176,6 @@ impl Sniffer {
     }
 }
 
-/// The first `limit` bytes, clearing `enough` when there are fewer.
 fn truncate<'a>(content: &'a [u8], limit: usize, enough: &mut bool) -> &'a [u8] {
     *enough &= content.len() >= limit;
     &content[..content.len().min(limit)]
@@ -204,7 +201,6 @@ fn sniff_markup(content: &[u8]) -> Option<&'static str> {
     MARKUP_TAGS.iter().any(|tag| starts_ignoring_case(markup, tag)).then_some("text/html")
 }
 
-/// The feed type of the root element, and whether a root element was reached.
 fn sniff_xml(content: &[u8]) -> (Option<&'static str>, bool) {
     let mut at = 0;
     for _ in 0..5 {
@@ -224,16 +220,12 @@ fn sniff_xml(content: &[u8]) -> (Option<&'static str>, bool) {
     (None, at < content.len())
 }
 
-/// How the reported media type of a response is found.
 pub(crate) enum TypePlan {
-    /// The headers settle it.
     Declared(String),
-    /// The first decoded bytes settle it.
     Sniffed(Sniffer, Vec<Coding>),
 }
 
 impl TypePlan {
-    /// The navigation loader's plan for a response to the request for `target`, a URL or request target.
     pub(crate) fn navigation(target: &str, status: i32, fields: &[(&[u8], &[u8])]) -> Self {
         let declared = declared_type(fields);
         let redirect = http1::redirect::is_redirect_status(status)
@@ -249,12 +241,10 @@ impl TypePlan {
         Self::Sniffed(Sniffer { declared, path }, content_decoding::codings(fields))
     }
 
-    /// The plan for a response that must publish its head before any of its body arrives.
     pub(crate) fn without_body(fields: &[(&[u8], &[u8])]) -> Self {
         Self::Declared(or_plain_text(declared_type(fields)))
     }
 
-    /// The type of a response whose decoded body is complete.
     pub(crate) fn of_body(self, body: &[u8]) -> String {
         match self {
             Self::Declared(mime) => mime,
@@ -263,7 +253,6 @@ impl TypePlan {
     }
 }
 
-/// The decoded bytes a sniffer has seen, and its answer for them.
 struct Sample<'a> {
     sniffer: &'a Sniffer,
     bytes: Vec<u8>,
@@ -281,7 +270,6 @@ impl Sample<'_> {
     }
 }
 
-/// Runs the decoder until it needs more input or the sample decides. Returns whether it can continue.
 async fn decode_available(mut decode: Pin<&mut impl Future>, input: &Sender<Vec<u8>>, output: &Receiver<Vec<u8>>,
     layers: usize, sample: &mut Sample<'_>) -> bool {
     let mut idle = 0;
@@ -298,7 +286,6 @@ async fn decode_available(mut decode: Pin<&mut impl Future>, input: &Sender<Vec<
     true
 }
 
-/// A response body whose start has been read to classify it, replayed unchanged to the consumer.
 pub(crate) struct SniffedBody<Chunk, Error> {
     prefix: VecDeque<Result<Chunk, Error>>,
     ended: bool,
@@ -318,24 +305,29 @@ impl<Chunk: AsRef<[u8]>, Error> SniffedBody<Chunk, Error> {
         let (input, source) = smol::channel::unbounded();
         let (sink, output) = smol::channel::bounded(1);
         let mut decode = std::pin::pin!(content_decoding::decode_stream(&codings, source, sink));
-        let mut decoding = true;
+        let mut held = 0;
         let mut sample = Sample { sniffer: &sniffer, bytes: Vec::with_capacity(SNIFF_LIMIT), verdict: None };
         while !sample.decided() {
             match next().await {
                 Some(Ok(chunk)) => {
-                    if decoding && !chunk.as_ref().is_empty() {
+                    let mut decoding = true;
+                    if !chunk.as_ref().is_empty() {
+                        held += chunk.as_ref().len();
                         input.try_send(chunk.as_ref().to_vec()).expect("the decoder holds an unbounded input");
                         decoding = decode_available(decode.as_mut(), &input, &output, codings.len(), &mut sample).await;
                     }
                     body.prefix.push_back(Ok(chunk));
+                    if !sample.decided() && (!decoding || held >= HELD_LIMIT) {
+                        sample.extend(&[]);
+                        break;
+                    }
                 }
                 end => {
                     body.ended = true;
                     body.prefix.extend(end);
                     input.close();
-                    while decoding && !sample.decided() {
-                        decoding = decode_available(decode.as_mut(), &input, &output, codings.len(), &mut sample).await;
-                    }
+                    while !sample.decided()
+                        && decode_available(decode.as_mut(), &input, &output, codings.len(), &mut sample).await {}
                     if !sample.decided() { sample.extend(&[]); }
                     break;
                 }

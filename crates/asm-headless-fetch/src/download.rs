@@ -500,6 +500,11 @@ pub(crate) enum Delivery {
     Document,
     Download,
     Denied,
+    Draining,
+}
+
+impl Delivery {
+    pub(crate) fn outlives_navigation(self) -> bool { matches!(self, Self::Download | Self::Draining) }
 }
 
 pub(crate) struct DownloadContext {
@@ -624,7 +629,7 @@ struct RestoredDownload {
     redirect: RefCell<Option<Vec<u8>>>,
 }
 
-/// The longest declared body a denied download still reads so the cache can keep it.
+// Chromium has a short body in hand before it cancels a denied download, so its cache keeps it.
 const SHORT_DENIED_BODY: u64 = 64 * 1024;
 
 pub(crate) struct DownloadStream {
@@ -642,7 +647,6 @@ pub(crate) struct DownloadStream {
     transfer_lifetime: Sender<()>,
     restored: Option<RestoredDownload>,
     publication_prepared: Cell<bool>,
-    short_denial: Cell<bool>,
 }
 
 impl std::fmt::Debug for DownloadStream {
@@ -655,12 +659,8 @@ impl DownloadStream {
     pub(crate) fn new(context: &DownloadContext, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>, tab_url: String) -> Self {
         Self { root: context.root.clone(), publisher: context.publisher.clone(), frame, delivery, cancellation, transfer: RefCell::default(),
             history: context.history.clone(), checkpoints: context.checkpoints.clone(), checkpoint_guid: RefCell::default(), urls: RefCell::default(),
-            tab_url, transfer_lifetime: context.transfer_lifetime.clone(), restored: None, publication_prepared: Cell::new(false),
-            short_denial: Cell::new(false) }
+            tab_url, transfer_lifetime: context.transfer_lifetime.clone(), restored: None, publication_prepared: Cell::new(false) }
     }
-
-    /// Whether policy denied a download whose body is short enough to finish for the cache.
-    pub(crate) fn denied_with_short_body(&self) -> bool { self.short_denial.get() }
 
     pub(crate) fn follow(&self, url: &str) {
         if self.history.is_some() { self.urls.borrow_mut().push(url.to_owned()); }
@@ -693,8 +693,8 @@ impl DownloadStream {
         transfer.progress("inProgress", None);
         if transfer.destination.is_none() {
             transfer.stop = Some(profile_history::DownloadStop::UserCanceled);
-            self.short_denial.set(wire_length.is_some_and(|length| length <= SHORT_DENIED_BODY));
-            self.delivery.set(Delivery::Denied);
+            let short = wire_length.is_some_and(|length| length <= SHORT_DENIED_BODY);
+            self.delivery.set(if short { Delivery::Draining } else { Delivery::Denied });
         } else {
             self.delivery.set(Delivery::Download);
             self.start_checkpoint(&mut transfer);

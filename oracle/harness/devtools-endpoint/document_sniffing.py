@@ -5,6 +5,7 @@ Without it the candidate, started by the caller on `start`, must reproduce them.
 """
 
 import argparse
+from collections.abc import Callable
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -114,7 +115,7 @@ def observe(client: Cdp, origin: Origin, path: str, download_events: bool) -> di
         elif method == 'Browser.downloadProgress' and params.get('guid') in downloads and params['state'] != 'inProgress':
             seen['download'] = params['state']
 
-    def collect(seconds: float, done: object = lambda: False) -> None:
+    def collect(seconds: float, done: Callable[[], bool] = lambda: False) -> None:
         deadline = time.monotonic() + seconds
         while not done() and time.monotonic() < deadline:
             try:
@@ -212,9 +213,10 @@ def report(expected: dict[str, Any], actual: dict[str, Any], what: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('lane', choices=tuple(LANES))
-    parser.add_argument('--reference', type=Path, required=True)
-    parser.add_argument('--hydrogen', type=Path)
+    parser.add_argument('lane', choices=tuple(LANES), help='the case set to compare')
+    parser.add_argument('--reference', type=Path, required=True,
+                        help="the frozen browser's observations, written with --hydrogen and read with --profile")
+    parser.add_argument('--hydrogen', type=Path, help='the frozen browser executable to observe')
     parser.add_argument('--profile', type=Path, help='the candidate profile, read after its browser exits')
     args = parser.parse_args()
     if (args.hydrogen is None) == (args.profile is None):

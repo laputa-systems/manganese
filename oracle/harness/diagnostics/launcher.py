@@ -92,6 +92,17 @@ def serving_origins() -> Iterator[Origins]:
 
 
 @dataclass(frozen=True)
+class Signalled:
+    """A shutdown signal, sent to the browser process or to its whole process group."""
+
+    number: signal.Signals
+    group: bool = False
+
+
+SIGTERM, SIGINT, SIGHUP = map(Signalled, (signal.SIGTERM, signal.SIGINT, signal.SIGHUP))
+
+
+@dataclass(frozen=True)
 class Subject:
     executable: list[str]
     environment: dict[str, str]
@@ -172,19 +183,17 @@ class Launch:
             time.sleep(0.05)
         return False
 
-    def end(self, how: str) -> dict[str, object]:
+    def end(self, how: Signalled | None = None) -> dict[str, object]:
+        """Ends the browser with a signal, or with `Browser.close` when there is none."""
         children = descendants(self.child.pid, b'')
         began = time.monotonic()
         if self.child.poll() is None:
-            if how == 'close':
+            if how is None:
                 Cdp(self.browser_url).send('Browser.close')
+            elif how.group:
+                os.killpg(self.child.pid, how.number)
             else:
-                group, _, name = how.rpartition(' ')
-                number = signal.Signals[name.upper()]
-                if group:
-                    os.killpg(self.child.pid, number)
-                else:
-                    self.child.send_signal(number)
+                self.child.send_signal(how.number)
         try:
             status = self.child.wait(timeout=15)
         except subprocess.TimeoutExpired:
@@ -270,7 +279,7 @@ def command_line(start_url: str, extra: tuple[str, ...] = ()) -> Callable[[Run],
         if start_url != 'about:blank':
             shared['start_url_requested'] = awaited(lambda: '/' in run.origins.requested)
         shared['navigation'] = loaded(launch, 'after')
-        shared |= launch.end('close')
+        shared |= launch.end()
         return Observation(shared, {})
     return scenario
 
@@ -292,11 +301,11 @@ def reopened_cookies(run: Run) -> list[str]:
     client = launch.session()
     names = cookie_names(client)
     client.close()
-    launch.end('close')
+    launch.end()
     return names
 
 
-def terminate_with_cookies(wait: float, how: str = 'sigterm') -> Callable[[Run], Observation]:
+def terminate_with_cookies(wait: float, how: Signalled = SIGTERM) -> Callable[[Run], Observation]:
     def scenario(run: Run) -> Observation:
         launch = run.ready()
         client = launch.session()
@@ -309,11 +318,11 @@ def terminate_with_cookies(wait: float, how: str = 'sigterm') -> Callable[[Run],
         names = reopened_cookies(run)
         if wait:
             shared['cookies_after_restart'] = names
-        return Observation(shared, {f'a cookie set just before {how.upper()} is durable': 'persistent' in names})
+        return Observation(shared, {f'a cookie set just before {how.number.name} is durable': 'persistent' in names})
     return scenario
 
 
-def terminate_during_navigation(how: str) -> Callable[[Run], Observation]:
+def terminate_during_navigation(how: Signalled) -> Callable[[Run], Observation]:
     def scenario(run: Run) -> Observation:
         launch = run.ready()
         client = launch.session()
@@ -323,7 +332,7 @@ def terminate_during_navigation(how: str) -> Callable[[Run], Observation]:
     return scenario
 
 
-def terminate_after_load(how: str) -> Callable[[Run], Observation]:
+def terminate_after_load(how: Signalled) -> Callable[[Run], Observation]:
     def scenario(run: Run) -> Observation:
         launch = run.ready()
         loaded(launch, 'loaded')
@@ -339,7 +348,7 @@ def reported(launch: Launch) -> Observation:
                                                   or launch.subject.network_argument != b'--network-role'})
 
 
-def after_network_death(fatal: int, end: str) -> Callable[[Run], Observation]:
+def after_network_death(fatal: int, end: Signalled | None) -> Callable[[Run], Observation]:
     def scenario(run: Run) -> Observation:
         launch = run.ready()
         loaded(launch, 'before')
@@ -379,7 +388,7 @@ def during_navigation(path: str) -> Callable[[Run], Observation]:
         client.close()
         if replaced:
             shared['next_navigation'] = loaded(launch, 'next')
-        shared |= launch.end('close')
+        shared |= launch.end()
         report = reported(launch)
         return Observation(shared | report.shared, report.required)
     return scenario
@@ -393,7 +402,7 @@ def repeated_death(run: Run) -> Observation:
     shared: dict[str, object] = {'replacements': replaced}
     if replaced == 9:
         shared['navigation'] = loaded(launch, 'survivor')
-    shared |= launch.end('close')
+    shared |= launch.end()
     report = reported(launch)
     return Observation(shared | report.shared, report.required)
 
@@ -408,7 +417,7 @@ def cookies_across_restart(run: Run) -> Observation:
     if shared['replaced']:
         shared['cookies'] = cookie_names(client)
     client.close()
-    shared |= launch.end('close')
+    shared |= launch.end()
     return Observation(shared, {})
 
 
@@ -423,7 +432,7 @@ def cache_across_restart(run: Run) -> Observation:
         loaded(launch, 'fresh')
         loaded(launch, 'cached')
         shared['requests_after_a_second_visit'] = run.origins.requested.count('/cached')
-    shared |= launch.end('close')
+    shared |= launch.end()
     return Observation(shared, {})
 
 
@@ -435,27 +444,27 @@ SEEN: dict[str, Callable[[Run], Observation]] = {
     'the appliance headless command line': command_line('about:blank'),
     'unknown switches are ignored': command_line('about:blank', UNKNOWN_SEEN),
     'SIGTERM just after setting cookies': terminate_with_cookies(0),
-    'navigation after the network process is killed': after_network_death(signal.SIGKILL, 'close'),
-    'SIGTERM after the network process is killed': after_network_death(signal.SIGKILL, 'sigterm'),
+    'navigation after the network process is killed': after_network_death(signal.SIGKILL, None),
+    'SIGTERM after the network process is killed': after_network_death(signal.SIGKILL, SIGTERM),
     'the network process is killed during an unanswered navigation': during_navigation('hang'),
     'a cached page after the network process is killed': cache_across_restart,
-    'SIGINT after a page load': terminate_after_load('sigint'),
-    'SIGHUP after a page load': terminate_after_load('sighup'),
-    'SIGINT to the whole process group': terminate_after_load('group sigint'),
+    'SIGINT after a page load': terminate_after_load(SIGINT),
+    'SIGHUP after a page load': terminate_after_load(SIGHUP),
+    'SIGINT to the whole process group': terminate_after_load(Signalled(signal.SIGINT, group=True)),
 }
 HOLDOUT: dict[str, Callable[[Run], Observation]] = {
     'a start URL ends the appliance command line': command_line(START_URL),
     'other unknown switches are ignored': command_line('about:blank', UNKNOWN_HOLDOUT),
-    'SIGTERM during an unanswered navigation': terminate_during_navigation('sigterm'),
-    'SIGTERM to the whole process group': terminate_after_load('group sigterm'),
-    'SIGHUP to the whole process group': terminate_after_load('group sighup'),
-    'SIGINT during an unanswered navigation': terminate_during_navigation('sigint'),
-    'SIGHUP during an unanswered navigation': terminate_during_navigation('sighup'),
-    'SIGINT just after setting cookies': terminate_with_cookies(0, 'sigint'),
-    'SIGHUP just after setting cookies': terminate_with_cookies(0, 'sighup'),
-    'SIGINT after the network process is killed': after_network_death(signal.SIGKILL, 'sigint'),
+    'SIGTERM during an unanswered navigation': terminate_during_navigation(SIGTERM),
+    'SIGTERM to the whole process group': terminate_after_load(Signalled(signal.SIGTERM, group=True)),
+    'SIGHUP to the whole process group': terminate_after_load(Signalled(signal.SIGHUP, group=True)),
+    'SIGINT during an unanswered navigation': terminate_during_navigation(SIGINT),
+    'SIGHUP during an unanswered navigation': terminate_during_navigation(SIGHUP),
+    'SIGINT just after setting cookies': terminate_with_cookies(0, SIGINT),
+    'SIGHUP just after setting cookies': terminate_with_cookies(0, SIGHUP),
+    'SIGINT after the network process is killed': after_network_death(signal.SIGKILL, SIGINT),
     'SIGTERM after the cookie commit interval': terminate_with_cookies(COMMIT_INTERVAL),
-    'SIGTERM after the network process aborts': after_network_death(signal.SIGABRT, 'sigterm'),
+    'SIGTERM after the network process aborts': after_network_death(signal.SIGABRT, SIGTERM),
     'the network process is killed during a response body': during_navigation('half'),
     'the network process is killed nine times': repeated_death,
     'committed cookies after the network process is killed': cookies_across_restart,

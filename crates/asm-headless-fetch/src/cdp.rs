@@ -121,7 +121,6 @@ impl std::fmt::Debug for NavigationEvents {
 pub(crate) struct ResponseHead {
     pub status: i32,
     pub is_download: bool,
-    /// A navigation whose response would be a download but has no success status.
     pub failed_download: bool,
     pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
@@ -130,7 +129,6 @@ pub(crate) struct ResponseHead {
 }
 
 impl ResponseHead {
-    /// The error that ends a navigation which commits no document.
     pub(crate) fn document_error(&self) -> Option<i32> {
         if self.failed_download { Some(ERR_INVALID_RESPONSE) }
         else { (self.is_download || matches!(self.status, 204 | 205 | 304)).then_some(ERR_ABORTED) }
@@ -572,13 +570,11 @@ impl Cdp {
             matches!(body.transfer, Some(DocumentTransfer::Navigation | DocumentTransfer::AuthenticatingNavigation)))
     }
 
-    /// The media type to report for a response whose decoded body is complete.
     pub(crate) fn stored_type(&self, status: i32, fields: &[(&[u8], &[u8])], body: &[u8]) -> String {
         let url = self.state.borrow().request.as_ref().map_or_else(String::new, |request| request.url.clone());
         self.type_plan(&url, status, fields).of_body(body)
     }
 
-    /// How to find the media type to report for a response to the request for `target`.
     pub(crate) fn type_plan(&self, target: &str, status: i32, fields: &[(&[u8], &[u8])]) -> TypePlan {
         if !self.loads_navigations() { return TypePlan::Declared(declared_type(fields)); }
         let restarts = self.needs_authentication_head() || self.transport_body.as_ref()
@@ -829,7 +825,6 @@ impl Cdp {
         self.download.as_ref().is_some_and(|download| download.consumes_response())
     }
 
-    /// Holds a stored body for the download that the cached response head started.
     pub(crate) fn replay_download(&self, wire: Vec<u8>) { self.cached_download.replace(Some(wire)); }
 
     pub(crate) async fn finish_download(&self) {

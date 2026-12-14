@@ -1391,7 +1391,7 @@ async fn consume(
             previous.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
         }
         if let Some(previous) = active.remove(&frame_id) {
-            if previous.delivery.get() == crate::download::Delivery::Download {
+            if previous.delivery.get().outlives_navigation() {
                 downloads.push(previous);
             } else {
                 let _ = previous.trigger.fire(std::time::Duration::ZERO);
@@ -1500,7 +1500,7 @@ async fn navigate(
         let mut request = Box::pin(async { response.recv().await.expect("the request worker returns its result") });
         let closed = || async {
             target_closed.wait_closed().await;
-            if delivery.get() == crate::download::Delivery::Download { std::future::pending::<()>().await; }
+            if delivery.get().outlives_navigation() { std::future::pending::<()>().await; }
         };
         let upgrade_timeout = async {
             match fallback.as_ref() {
@@ -1557,15 +1557,16 @@ async fn navigate(
             FirstNavigationResult::Head(head) => {
                 cdp.publish_deferred_failure();
                 if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
-                let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, download_cancel.wait_canceled());
+                let draining = delivery.get() == crate::download::Delivery::Draining;
+                let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, async {
+                    if draining {
+                        smol::Timer::after(SHORT_DENIED_BODY_TIMEOUT).await;
+                    } else {
+                        download_cancel.wait_canceled().await;
+                    }
+                });
                 let result = smol::future::or(async { closed().await; None },
                     smol::future::or(async { canceled.await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
-                // Chromium has a short body in hand before it cancels a denied download, so its
-                // cache keeps the response.
-                if download.denied_with_short_body() && !matches!(result, Some(Ok(_)))
-                    && let Ok(task) = Rc::try_unwrap(task) && let Some(executor) = network.executor.upgrade() {
-                    executor.spawn(smol::future::or(task, async { smol::Timer::after(SHORT_DENIED_BODY_TIMEOUT).await; })).detach();
-                }
                 let Some(result) = result else { cdp.detach_document(); let _ = wake.try_send(()); return; };
                 if matches!(result, Err(FetchError::Cancelled)) { cdp.detach_document(); }
                 break result;
