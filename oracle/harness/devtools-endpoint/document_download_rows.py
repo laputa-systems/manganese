@@ -7,6 +7,7 @@ import gzip
 import json
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import sys
 from tempfile import TemporaryDirectory
@@ -20,9 +21,14 @@ from document_referrer import stop
 from witness_signals import run_interruptible
 
 BASE = 'http://localhost'
+# How long the origin waits for a browser to abandon a body it will never finish.
+ABANDONMENT_DEADLINE = 3
 LARGE = b'x' * 200_000
 ATTACHMENT = (('Content-Type', 'application/octet-stream'), ('Content-Disposition', 'attachment; filename="f.bin"'))
 VALIDATORS = (('ETag', '"e1"'), ('Last-Modified', 'Mon, 01 Dec 2025 00:00:00 GMT'))
+# Chromium counts a length-less or encoded body only when it ends, and an end that is already there
+# races its refusal. These responses therefore never end: a browser has to abandon them.
+UNFINISHED = ('chunked', 'closed', 'encoded')
 # Status, headers and body of each download; the framing follows from the headers.
 DOWNLOADS = {
     'small': (200, ATTACHMENT + VALIDATORS, b'small'),
@@ -53,25 +59,41 @@ class Handler(BaseHTTPRequestHandler):
         for header, value in headers:
             self.send_header(header, value)
         if 'Transfer-Encoding' in names:
-            body = f'{len(body):x}\r\n'.encode() + body + b'\r\n0\r\n\r\n'
+            body = f'{len(body):x}\r\n'.encode() + body + b'\r\n' + (b'' if name in UNFINISHED else b'0\r\n\r\n')
         elif 'Connection' not in names:
             self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         try:
-            if names & {'Transfer-Encoding', 'Connection', 'Content-Encoding'}:
-                # The frozen browser counts a length-less or encoded body it already holds, so send it after the refusal.
-                self.wfile.flush()
-                sleep(0.5)
-            self.wfile.write(body)
+            # The gzip trailer is what an unfinished encoded body lacks.
+            self.wfile.write(body[:-4] if name == 'encoded' else body)
         except ConnectionError:
             self.close_connection = True
+            return
+        if name in UNFINISHED:
+            self.close_connection = True
+            self.server.endings.append([name, ending(self.connection)])
 
     def log_message(self, *_args: object) -> None:
         pass
 
 
+def ending(connection: socket.socket) -> str:
+    """What a browser does with a response that will not finish."""
+    connection.settimeout(ABANDONMENT_DEADLINE)
+    try:
+        return 'abandoned' if not connection.recv(1) else 'sent another request'
+    except ConnectionError:
+        return 'abandoned'
+    except TimeoutError:
+        return 'still being read'
+
+
 class Origin(ThreadingHTTPServer):
     daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler]) -> None:
+        super().__init__(address, handler)
+        self.endings: list[list[str]] = []
 
     def handle_error(self, request: object, client_address: object) -> None:
         if not isinstance(sys.exception(), ConnectionError):
@@ -173,7 +195,7 @@ def main() -> None:
                 relay_worker = Thread(target=relay.serve_forever)
                 relay_worker.start()
                 try:
-                    compare(chrome, root, address)
+                    compare(chrome, root, address, origin)
                 finally:
                     stop(relay, relay_worker)
         finally:
@@ -181,11 +203,13 @@ def main() -> None:
             worker.join()
 
 
-def compare(chrome: Path, root: Path, address: str) -> None:
+def compare(chrome: Path, root: Path, address: str, origin: Origin) -> None:
     seen = {}
     for browser, name in ((chrome, 'native'), (None, 'candidate')):
+        origin.endings.clear()
         with browser_session(browser, root / name, root / 'disk', address) as client:
             seen[name] = exercise(client)
+        seen[name]['unfinished responses'] = sorted(origin.endings)
     native_rows, candidate_rows = rows(root / 'native'), rows(root / 'candidate')
 
     # The candidate opens the frozen browser's History, then the frozen browser opens the candidate's.
