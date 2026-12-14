@@ -1437,7 +1437,7 @@ fn abort_queued(pending: &mut VecDeque<NavigationCommand>, frame_id: &str, ids: 
     queued.respond(NavigationResult { frame_id: frame_id.to_owned(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
 }
 
-#[cfg_attr(not(feature = "blink-renderer"), allow(unused_assignments))]
+#[cfg_attr(not(feature = "blink-renderer"), expect(unused_assignments, reason = "only the renderer reads whether a document commits"))]
 async fn navigate(
     command: NavigationCommand, loader_id: String, network: Rc<PageNetwork>,
     deadline: Deadline, completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>, wake: Sender<()>, delivery: Rc<Cell<crate::download::Delivery>>,
@@ -1472,7 +1472,7 @@ async fn navigate(
     let mut hops = 0;
     let mut upgraded_urls = Vec::new();
     let mut fallback: Option<UpgradeAttempt> = None;
-    #[cfg_attr(not(feature = "blink-renderer"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "blink-renderer"), expect(unused_variables, reason = "only the renderer reads whether a document commits"))]
     let mut commits_document = true;
     let result = loop {
         if url == "about:blank" {
