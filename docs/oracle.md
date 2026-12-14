@@ -2919,6 +2919,22 @@ extractability rules, JWK members including those reachable only through
 AES, HMAC, ChaCha20-Poly1305, P-521 and RSA limits, `getPublicKey`, `wrapKey`
 and `unwrapKey`.
 
+The post-quantum algorithms are ML-KEM-768, ML-KEM-1024, MLKEM768-X25519 and
+ML-DSA-44, -65 and -87, with `encapsulateKey`, `encapsulateBits`,
+`decapsulateKey`, `decapsulateBits` and `SubtleCrypto.supports()`. A private key
+is its seed. ML-KEM-768 is Graviola's. ML-KEM-1024 is the RustCrypto `ml-kem`
+crate and ML-DSA the `ml-dsa` crate. Both are pure Rust and state that nobody has
+audited them; `ml-dsa` has had advisories for timing and verification faults,
+fixed before the pinned version. The hybrid KEM, which Graviola does not offer,
+is composed in `mlkem768_x25519.rs` from Graviola's ML-KEM-768, X25519 and
+SHA-3. Known answers come from NIST ACVP, Wycheproof and the hybrid draft's
+vectors, in `tests/data/post-quantum-vectors.json`.
+
+`post_quantum_cases.py` adds their step programs, a `supports()` matrix and EC
+keys on a curve other than the requested one. Encapsulations and signatures are
+randomized, so the box also has each implementation decapsulate and verify what
+the other just produced.
+
 The stand-in for the script binding converts arguments and adds the
 `Failed to execute` prefix that Blink puts on exceptions thrown before a promise
 exists. Rejections that Web IDL raises, such as a missing dictionary member, are
@@ -2927,14 +2943,9 @@ the binding's and are not compared.
 An unwrapped JWK is parsed with the JSON extensions Chromium allows: a byte
 order mark, comments, `\x` escapes and unescaped line breaks in strings.
 
-Open, against the algorithms the pinned Chromium registers:
-
-- ML-KEM-768, ML-KEM-1024, ML-DSA-44, ML-DSA-65, ML-DSA-87 and MLKEM768-X25519,
-  with their `encapsulate` and `decapsulate` operations. The pinned Graviola has
-  ML-KEM-768; the others need crates that the workspace does not use yet.
-- `SubtleCrypto.supports()`.
-- A P-224 SPKI or PKCS#8 key whose point is off the curve reports the
-  "different curve" message. Hydrogen reports an empty `DataError`.
+Open: Hydrogen ignores NULL or attributes that follow the private key inside a
+PKCS#8 structure. The backend does so for ML-KEM and ML-DSA keys, but rejects
+such Ed25519, X25519, EC and RSA keys with `DataError`.
 
 Blink and V8 bindings and origin isolation wait on the engine archive. Credential
 persistence and full Web Crypto WPT and adversarial-corpus qualification remain open.

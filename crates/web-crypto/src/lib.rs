@@ -10,16 +10,25 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aes_gcm_parameters;
 mod aes_modes;
+mod akp;
 mod chacha;
 mod ec;
 mod error;
 mod jwk;
+mod kem;
 mod key;
+#[cfg(test)]
+mod known_answers;
+mod ml_dsa;
+mod mlkem768_x25519;
 mod okp;
 mod rsa_keys;
 mod subtle_crypto;
+mod supports;
 #[doc(inline)]
 pub use aes_modes::{AesCbcKey, AesCtrKey, AesGcmKey, AesKwKey};
+#[doc(inline)]
+pub use akp::{AkpAlgorithm, AkpKeyPair, AkpPrivateKey, AkpPublicKey};
 #[doc(inline)]
 pub use chacha::ChaCha20Poly1305Key;
 #[doc(inline)]
@@ -29,17 +38,24 @@ pub use error::{Error, KdfAlgorithm};
 #[doc(inline)]
 pub use jwk::{JsonType, JsonWebKey, JwkKeyType};
 #[doc(inline)]
+pub use kem::KemAlgorithm;
+#[doc(inline)]
 pub use key::{Extractability, KeyFormat, KeyUsage};
+#[doc(inline)]
+pub use ml_dsa::MlDsaAlgorithm;
 #[doc(inline)]
 pub use okp::{OkpAlgorithm, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
 #[doc(inline)]
 pub use rsa_keys::{RsaAlgorithm, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
 #[doc(inline)]
 pub use subtle_crypto::{
-    AlgorithmName, CipherParameters, CryptoKey, DeriveParameters, DerivedKeyAlgorithm, ExportedKey, GenerateAlgorithm,
-    GeneratedKey, ImportAlgorithm, KeyAlgorithm, KeyData, KeyType, SignatureAlgorithm, decrypt, derive_bits, derive_key,
-    encrypt, export_key, generate_key, import_key, public_key, sign, unwrap_key, verify, wrap_key,
+    AlgorithmName, CipherParameters, CryptoKey, DeriveParameters, DerivedKeyAlgorithm, Encapsulation, ExportedKey,
+    GenerateAlgorithm, GeneratedKey, ImportAlgorithm, KeyAlgorithm, KeyData, KeyType, SignatureAlgorithm, decapsulate_bits,
+    decapsulate_key, decrypt, derive_bits, derive_key, encapsulate_bits, encapsulate_key, encrypt, export_key, generate_key,
+    import_key, public_key, sign, unwrap_key, verify, wrap_key,
 };
+#[doc(inline)]
+pub use supports::{Operation, supports};
 
 use jwk::Expected;
 use key::{KeyMaterial, permitted_usages, require_some_usage};

@@ -130,21 +130,26 @@ pub struct RsaKeyPair {
     pub public_key: RsaPublicKey,
 }
 
+/// Checks the parameters of a key pair to generate and returns its public exponent.
+pub(crate) fn generation_exponent(modulus_bits: usize, exponent: &[u8]) -> Result<u64, Error> {
+    if !(MIN_REQUESTED_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS).contains(&modulus_bits) || !modulus_bits.is_multiple_of(8) {
+        return Err(Error::RsaModulusLength);
+    }
+    let first = exponent.iter().position(|&byte| byte != 0).unwrap_or(exponent.len());
+    match &exponent[first..] {
+        [3] => Ok(3),
+        [1, 0, 1] => Ok(65537),
+        _ => Err(Error::RsaPublicExponent),
+    }
+}
+
 impl RsaKeyPair {
     pub fn generate(algorithm: RsaAlgorithm, modulus_bits: usize, exponent: &[u8],
                     extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let (public, private): (Vec<_>, Vec<_>) = usages.iter().copied().partition(|usage| algorithm.public_usages().contains(usage));
         let public_usages = permitted_usages(&public, algorithm.public_usages())?;
         let private_usages = permitted_usages(&private, algorithm.private_usages())?;
-        if !(MIN_REQUESTED_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS).contains(&modulus_bits) || !modulus_bits.is_multiple_of(8) {
-            return Err(Error::RsaModulusLength);
-        }
-        let first = exponent.iter().position(|&byte| byte != 0).unwrap_or(exponent.len());
-        let exponent = match &exponent[first..] {
-            [3] => 3u64,
-            [1, 0, 1] => 65537,
-            _ => return Err(Error::RsaPublicExponent),
-        };
+        let exponent = generation_exponent(modulus_bits, exponent)?;
         if modulus_bits < MIN_MODULUS_BITS { return Err(Error::Operation); }
         let key = if modulus_bits < PublicKey::MIN_SIZE {
             PrivateKey::new_with_exp_unchecked(&mut GraviolaRng, modulus_bits, exponent.into())

@@ -16,6 +16,12 @@ impl std::fmt::Debug for ChaCha20Poly1305Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ChaCha20Poly1305Key([REDACTED])") }
 }
 
+pub(crate) fn nonce(iv: &[u8], tag_bits: u16) -> Result<&[u8; 12], Error> {
+    let nonce = iv.try_into().map_err(|_| Error::ChaCha20IvLength)?;
+    if tag_bits != 128 { return Err(Error::ChaCha20TagLength); }
+    Ok(nonce)
+}
+
 impl ChaCha20Poly1305Key {
     pub fn generate(extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = permitted_usages(usages, USAGES)?;
@@ -74,8 +80,7 @@ impl ChaCha20Poly1305Key {
     }
 
     fn cipher<'iv>(&self, iv: &'iv [u8], tag_bits: u16) -> Result<(ChaCha20Poly1305, &'iv [u8; 12]), Error> {
-        let nonce = iv.try_into().map_err(|_| Error::ChaCha20IvLength)?;
-        if tag_bits != 128 { return Err(Error::ChaCha20TagLength); }
+        let nonce = nonce(iv, tag_bits)?;
         let key = self.0.bytes.as_slice().try_into().expect("a ChaCha20-Poly1305 key has 32 bytes");
         Ok((ChaCha20Poly1305::new(key), nonce))
     }

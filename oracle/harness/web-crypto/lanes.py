@@ -13,6 +13,7 @@ from typing import TypedDict
 from compare import ROOT, frozen, origin
 from ec_cases import cases_for as ec_cases
 from okp_cases import cases_for as okp_cases
+from post_quantum_cases import Exchange, cases_for as post_quantum_cases, exchanges as post_quantum_exchanges
 from rsa_cases import cases_for as rsa_cases
 from script_cases import cases_for as script_cases
 from symmetric_cases import cases_for as symmetric_cases
@@ -157,6 +158,26 @@ def compare_cross(lane: str, label: str, browser: Path, short: Path, fixture: st
     compare_results(lane, label, cases, expected, actual)
 
 
+def compare_exchanges(lane: str, browser: Path, short: Path, exchanges: list[Exchange]) -> None:
+    """Requires each implementation to accept what the other made with fresh randomness."""
+    def rust(cases: list[object]) -> list[object]:
+        return rust_results('script_parity', cases)
+
+    def hydrogen(cases: list[object]) -> list[object]:
+        return hydrogen_results(browser, short, 'script.js', cases)
+
+    for producer, consumer, direction in [(rust, hydrogen, 'Rust to Hydrogen'), (hydrogen, rust, 'Hydrogen to Rust')]:
+        consumed = []
+        for exchange, observed in zip(exchanges, producer([exchange.produce for exchange in exchanges]), strict=True):
+            if len(observed) != len(exchange.produce) or 'ok' not in observed[-1]:
+                raise AssertionError(f'{lane} {direction} could not produce {exchange.produce}: {observed}')
+            consumed.append(exchange.consume(observed[-1]['ok']))
+        for (steps, expected), observed in zip(consumed, consumer([steps for steps, _ in consumed]), strict=True):
+            if observed[-len(expected):] != expected:
+                raise AssertionError(f'{lane} {direction} exchange differs for {steps[0]}: {observed}')
+        print(f'web-crypto {lane}: exchanged {len(exchanges)} encapsulations and signatures, {direction}')
+
+
 def main() -> None:
     lane, = sys.argv[1:]
     if lane not in {'seen', 'holdout', 'fuzz', 'record-rsa-anchors'}:
@@ -184,6 +205,9 @@ def main() -> None:
                       'symmetric_parameters_parity', symmetric_cases(lane, count))
         compare_suite(lane, 'parameter, format, usage and rejection', browser, short, 'script.js',
                       'script_parity', script_cases(lane, count))
+        compare_suite(lane, 'post-quantum, supports() and foreign-curve', browser, short, 'script.js',
+                      'script_parity', post_quantum_cases(lane, count))
+        compare_exchanges(lane, browser, short, post_quantum_exchanges(lane, count))
     finally:
         short.unlink()
 

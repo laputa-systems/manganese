@@ -40,11 +40,12 @@ pub enum JwkKeyType {
     Rsa,
     Ec,
     Okp,
+    Akp,
 }
 
 impl JwkKeyType {
     pub fn name(self) -> &'static str {
-        match self { Self::Oct => "oct", Self::Rsa => "RSA", Self::Ec => "EC", Self::Okp => "OKP" }
+        match self { Self::Oct => "oct", Self::Rsa => "RSA", Self::Ec => "EC", Self::Okp => "OKP", Self::Akp => "AKP" }
     }
 }
 
