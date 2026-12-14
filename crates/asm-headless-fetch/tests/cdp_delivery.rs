@@ -779,7 +779,7 @@ fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
         let (head_sent, head) = smol::channel::bounded(1);
         let (release, released) = std::sync::mpsc::sync_channel(1);
         let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
-            partial: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
+            partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
             rest: if truncated { b"cut".to_vec() } else { b"actual".to_vec() }, head_sent, release: released,
         })));
         let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
@@ -840,7 +840,7 @@ fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
     let (head_sent, head) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
     let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
-        partial: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
+        partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
         rest: b"actual".to_vec(), head_sent, release: released,
     })));
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
@@ -921,7 +921,7 @@ fn page_navigate_replies_at_the_response_head_and_keeps_reading_the_body() {
         let (head_sent, head) = smol::channel::bounded(1);
         let (release, released) = std::sync::mpsc::sync_channel(1);
         let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
-            partial: b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n".to_vec(),
+            partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n".to_vec(),
             rest: if truncated { b"cut".to_vec() } else { b"actual".to_vec() },
             head_sent, release: released,
         })));
@@ -1374,7 +1374,7 @@ fn a_stalled_page_does_not_block_a_different_page_and_closed_targets_cancel() {
     let (closed_sent, closed) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
     let first = HttpsOrigin::new(OriginScript::StallBody {
-        partial: b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
+        partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
         request_seen: sent, release: released, observed: closed_sent,
     });
     let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
@@ -1444,7 +1444,7 @@ fn a_new_navigation_cancels_the_previous_body_after_its_reply() {
     let (closed_sent, closed) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
     let first = HttpsOrigin::new(OriginScript::StallBody {
-        partial: b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
+        partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 64\r\n\r\npartial".to_vec(),
         request_seen: sent, release: released, observed: closed_sent,
     });
     let second = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
@@ -2195,7 +2195,7 @@ fn a_cookie_vary_miss_fetches_an_independent_response_while_the_first_body_is_op
     let (head_sent, head) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
     let first = HttpsOrigin::new(OriginScript::DeferredBody {
-        partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nVary: Cookie\r\nSet-Cookie: version=2; Path=/\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\n\r\no".to_vec(),
+        partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nVary: Cookie\r\nSet-Cookie: version=2; Path=/\r\nCache-Control: max-age=3600\r\nContent-Length: 3\r\n\r\no".to_vec(),
         rest: b"ne".to_vec(), head_sent, release: released,
     });
     let second = HttpsOrigin::new(OriginScript::Respond {

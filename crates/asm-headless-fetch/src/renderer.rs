@@ -235,7 +235,7 @@ pub(crate) async fn commit(executor: &smol::LocalExecutor<'static>, publisher: &
         scripts.push((0, DocumentScript { identifier: 1, source, world: String::new(), command_line: false }));
     }
     let mime = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
-        .map(|(_, value)| crate::cdp::media_type(value)).unwrap_or_default();
+        .map(|(_, value)| crate::mime_sniffing::media_type(value)).unwrap_or_default();
     let (times, title) = smol::future::or(async {
         renderer.stream.write_all(frame_id).await?;
         renderer.stream.write_all(&response.status.to_le_bytes()).await?;

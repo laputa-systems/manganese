@@ -81,7 +81,7 @@ struct CachedHead {
 }
 
 impl CachedHead {
-    fn publish(&self, cdp: &Cdp) {
+    fn publish(&self, mime: &str, cdp: &Cdp) {
         let info = &self.info;
         cdp.set_verified_chain(info.chain.as_deref());
         cdp.set_certificate_transparency(info.ct);
@@ -89,7 +89,7 @@ impl CachedHead {
         cdp.set_tls_parameters(version, suite);
         let stored = self.policy.headers();
         let fields = stored.header_lines();
-        cdp.response_received_head(stored.response_code(), &info.mime_type, &info.protocol, true, &info.status_text, &fields);
+        cdp.response_received_head(stored.response_code(), mime, &info.protocol, true, &info.status_text, &fields);
     }
 
     fn deliver(&self, body: Vec<u8>, cdp: &Cdp) -> NetworkResponse {
@@ -125,13 +125,12 @@ impl Document {
         let info = ResponseInfo {
             protocol: protocol.into(),
             status_text: String::from_utf8_lossy(status).into_owned(),
-            mime_type: crate::cdp::media_type(&headers.normalized_header(b"content-type").unwrap_or_default()),
+            mime_type: crate::mime_sniffing::declared_type(&headers.header_lines()),
             ct: tls.map(|_| tls_client::CtCompliance::DetailsNotAvailable),
             chain: security.map(|info| info.chain),
             tls,
         };
         let fields = headers.header_lines();
-        if crate::download::is_download(200, &fields, &info.mime_type) { return None; }
         let (body, encoded) = if headers.has_header(b"content-encoding") {
             let codings = content_decoding::codings(&fields);
             if codings.is_empty() || streams.body.is_empty() { return None; }
@@ -145,9 +144,28 @@ impl Document {
         Some(Self { head: Rc::new(CachedHead { policy, info }), body, encoded, size })
     }
 
+    fn navigation_type(&self, cdp: &Cdp) -> String {
+        let headers = self.head.policy.headers();
+        cdp.stored_type(headers.response_code(), &headers.header_lines(), &self.body)
+    }
+
+    fn replayable(&self, cdp: &Cdp) -> bool {
+        let headers = self.head.policy.headers();
+        self.encoded.is_some() || !headers.has_header(b"content-encoding")
+            || !crate::download::is_download(headers.response_code(), &headers.header_lines(), &self.navigation_type(cdp))
+    }
+
+    fn wire_body(&self) -> Vec<u8> { self.encoded.as_deref().unwrap_or(&self.body).clone() }
+
     fn serve(&self, cdp: &Cdp) -> NetworkResponse {
-        self.head.publish(cdp);
-        self.head.deliver(self.body.clone(), cdp)
+        self.head.publish(&self.navigation_type(cdp), cdp);
+        let body = if cdp.consumes_download() {
+            cdp.replay_download(self.wire_body());
+            Vec::new()
+        } else {
+            self.body.clone()
+        };
+        self.head.deliver(body, cdp)
     }
 
     pub(crate) fn revalidate(&self, fields: &[(&[u8], &[u8])], cdp: &Cdp) -> Validated {
@@ -158,8 +176,9 @@ impl Document {
         headers.retain(|(name, _)| !name.eq_ignore_ascii_case(b"set-cookie"));
         headers.extend(updated.into_iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")));
         let lines: Vec<_> = headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
-        let mime = crate::cdp::media_type(&merged.normalized_header(b"content-type").unwrap_or_default());
+        let mime = cdp.stored_type(merged.response_code(), &lines, &self.body);
         cdp.publish_response_head(merged.response_code(), &mime, &self.head.info.protocol, false, &self.head.info.status_text, &lines);
+        if cdp.consumes_download() { cdp.replay_download(self.wire_body()); }
         let encoded = self.encoded.as_ref().filter(|_| {
             content_decoding::codings(&lines) == content_decoding::codings(&self.head.policy.headers().header_lines())
         }).cloned();
@@ -322,6 +341,7 @@ pub(crate) async fn lookup<'a>(cache: Option<&Rc<DocumentCache>>, url: &str, inf
     } else {
         None
     };
+    let previous = previous.filter(|document| document.replayable(cdp));
     if let Some(stored) = &previous {
         if normal && stored.head.policy.fresh_for(|name| request.header(name), request_time) {
             let hit = stored.serve(cdp);
@@ -390,24 +410,35 @@ impl Pending<'_> {
 
 impl PendingDocument {
     fn finish(self, response: NetworkResponse, encoded: Option<Vec<u8>>, cdp: &Cdp) -> NetworkResponse {
-        let (response, encoded) = match cdp.take_validated() {
-            Some(validated) => (validated.response, validated.encoded),
-            None => (response, encoded.map(Rc::new)),
-        };
         let Self { cache, slot, flight, scheme } = self;
+        let diverted = flight.diverted.take();
+        let (response, stored) = match cdp.take_validated() {
+            Some(validated) => {
+                let body = validated.response.body.clone();
+                (validated.response, Some((body, validated.encoded)))
+            }
+            None => {
+                let stored = match diverted {
+                    Diverted::No => Some((response.body.clone(), encoded.map(Rc::new))),
+                    Diverted::Decoded { body, encoded } => Some((body, encoded.map(Rc::new))),
+                    Diverted::Collecting(_) | Diverted::Unstorable => None,
+                };
+                (response, stored)
+            }
+        };
         let mut entries = cache.entries.borrow_mut();
         if !entries.iter().any(|entry| Rc::ptr_eq(entry, &slot)) { return response; }
         let mut entry = slot.borrow_mut();
-        let head = flight.head.borrow().clone().filter(|_| response.status == 200 && response.body.len() <= MAX_ENTRY_BYTES);
-        entry.document = head.and_then(|head| {
+        let head = flight.head.borrow().clone().filter(|_| response.status == 200);
+        entry.document = head.zip(stored).filter(|(_, (body, _))| body.len() <= MAX_ENTRY_BYTES).and_then(|(head, (body, encoded))| {
             let info = &head.info;
             let certs = info.chain.iter().flatten().map(Vec::len).sum::<usize>();
-            let size = response.body.len() + head.policy.metadata_length() + certs
+            let size = body.len() + head.policy.metadata_length() + certs
                 + info.status_text.len() + info.mime_type.len() + info.protocol.len();
             if size + entry.key.len() > MAX_ENTRY_BYTES { return None; }
             let encoded = encoded.filter(|bytes| size + bytes.len() + entry.key.len() <= MAX_ENTRY_BYTES);
             let size = size + encoded.as_ref().map_or(0, |bytes| bytes.len());
-            Some(Rc::new(Document { head, body: response.body.clone(), encoded, size }))
+            Some(Rc::new(Document { head, body, encoded, size }))
         });
         if let Some(disk) = &cache.disk {
             cache.disk_changed();
@@ -417,7 +448,7 @@ impl PendingDocument {
                     let Some(encoded) = &document.encoded else { return false; };
                     if policy.headers().content_length().is_some_and(|length| length != encoded.len() as i64) { return false; }
                     encoded.as_slice()
-                } else { &response.body };
+                } else { &document.body };
                 document.head.disk_metadata(scheme).is_some_and(|metadata| disk.write(&entry.key, &metadata, body).is_ok())
             });
             if !written { let _ = disk.doom(&entry.key); }
@@ -437,7 +468,6 @@ impl CachedHead {
     }
 
     fn new(info: ResponseInfo, fields: &[(&[u8], &[u8])], request: &PreparedRequest, request_time: i64) -> Option<Self> {
-        if crate::download::is_download(200, fields, &info.mime_type) { return None; }
         let version = match info.protocol.as_str() {
             "h2" => "HTTP/2.0", "http/1.1" => "HTTP/1.1", "http/1.0" => "HTTP/1.0", _ => return None,
         };
@@ -467,6 +497,16 @@ pub(crate) struct Flight {
     request: RefCell<Option<(PreparedRequest, i64, smol::channel::Sender<()>)>>,
     head: RefCell<Option<Rc<CachedHead>>>,
     readers: RefCell<Vec<smol::channel::Sender<SharedBody>>>,
+    diverted: RefCell<Diverted>,
+}
+
+#[derive(Debug, Default)]
+enum Diverted {
+    #[default]
+    No,
+    Collecting(Vec<u8>),
+    Decoded { body: Vec<u8>, encoded: Option<Vec<u8>> },
+    Unstorable,
 }
 
 impl Flight {
@@ -480,6 +520,35 @@ impl Flight {
 
     pub(crate) fn unavailable(&self) { self.request.take(); }
 
+    pub(crate) fn divert(&self) { self.diverted.replace(Diverted::Collecting(Vec::new())); }
+
+    pub(crate) fn collect(&self, chunk: &[u8]) {
+        let mut diverted = self.diverted.borrow_mut();
+        let Diverted::Collecting(body) = &mut *diverted else { return; };
+        if chunk.len() > MAX_ENTRY_BYTES - body.len() {
+            *diverted = Diverted::Unstorable;
+        } else {
+            body.extend_from_slice(chunk);
+        }
+    }
+
+    pub(crate) async fn decode_diverted(&self) {
+        let wire = match &mut *self.diverted.borrow_mut() {
+            Diverted::Collecting(body) => std::mem::take(body),
+            _ => return,
+        };
+        let codings = self.head.borrow().as_ref().map(|head| content_decoding::codings(&head.policy.headers().header_lines()));
+        let diverted = match codings {
+            None => Diverted::Unstorable,
+            Some(codings) if codings.is_empty() => Diverted::Decoded { body: wire, encoded: None },
+            Some(codings) => match content_decoding::decode_codings(&codings, wire.clone(), MAX_ENTRY_BYTES).await {
+                Ok(body) => Diverted::Decoded { body, encoded: Some(wire) },
+                Err(_) => Diverted::Unstorable,
+            },
+        };
+        self.diverted.replace(diverted);
+    }
+
     pub(crate) fn response(&self, info: ResponseInfo, fields: &[(&[u8], &[u8])]) {
         if let Some((request, time, _ready)) = self.request.take() {
             self.head.replace(CachedHead::new(info, fields, &request, time).map(Rc::new));
@@ -487,6 +556,7 @@ impl Flight {
     }
 
     fn join(&self, request: &PreparedRequest, time: i64) -> Option<SharedRead> {
+        if !matches!(*self.diverted.borrow(), Diverted::No) { return None; }
         let head = self.head.borrow().clone()?;
         if !head.policy.fresh_for(|name| request.header(name), time) { return None; }
         let task = self.task.get()?.upgrade()?;
@@ -516,7 +586,7 @@ pub(crate) struct SharedRead {
 
 impl SharedRead {
     pub(crate) async fn receive(self, cdp: &Cdp) -> Result<NetworkResponse, FetchError> {
-        self.head.publish(cdp);
+        self.head.publish(&self.head.info.mime_type, cdp);
         match self.body.recv().await.unwrap_or(Err(crate::cdp::ERR_ABORTED)) {
             Ok(body) => Ok(self.head.deliver(Rc::unwrap_or_clone(body), cdp)),
             Err(code) => {

@@ -29,7 +29,7 @@ fn shutdown_cancel_records_native_terminal_state_and_chain() {
     let mut store = HistoryStore::open_or_create(&path).unwrap();
     let item = StoppedDownload {
         guid: "shutdown-guid", target_path: "/home/browser/Downloads/report.bin", urls: &urls,
-        tab_url: "about:blank", mime: "application/octet-stream", etag: b"\"strong\"",
+        tab_url: "about:blank", mime: "application/octet-stream", original_mime: "application/octet-stream", etag: b"\"strong\"",
         last_modified: b"Sat, 01 Nov 2025 00:00:00 GMT", total_bytes: 1028096, start_micros: 100, stop: DownloadStop::BrowserShutdown,
     };
     store.record_stopped_download(&item).unwrap();
@@ -60,7 +60,7 @@ fn failed_url_chain_insert_rolls_back_the_cancellation() {
     let urls = vec!["http://forms.test/file".into(), "http://forms.test/file".into()];
     let mut store = HistoryStore::open(&path).unwrap();
     let result = store.record_stopped_download(&StoppedDownload { guid: "rollback", target_path: "", urls: &urls,
-        tab_url: "about:blank", mime: "application/octet-stream", etag: b"", last_modified: b"", total_bytes: 5,
+        tab_url: "about:blank", mime: "application/octet-stream", original_mime: "application/octet-stream", etag: b"", last_modified: b"", total_bytes: 5,
         start_micros: 100, stop: DownloadStop::BrowserShutdown });
     assert!(result.is_err());
     drop(store);
@@ -76,7 +76,7 @@ fn recovered_completion_retains_native_crash_reason() {
     let urls = vec!["http://forms.test/attachment".into()];
     let mut store = HistoryStore::open_or_create(&path).unwrap();
     store.record_download(&CompletedDownload { guid: "resumed", path: "/home/browser/Downloads/file", urls: &urls,
-        tab_url: "about:blank", mime: "application/octet-stream", etag: b"", last_modified: b"", bytes: 12,
+        tab_url: "about:blank", mime: "application/octet-stream", original_mime: "application/octet-stream", etag: b"", last_modified: b"", bytes: 12,
         start_micros: 100, end_micros: 200, interruption: DownloadInterruption::Crash }).unwrap();
     drop(store);
     assert_eq!(rows(&path, "SELECT state,interrupt_reason,received_bytes,total_bytes FROM downloads"), vec![vec![SqlValue::Integer(1), SqlValue::Integer(50), SqlValue::Integer(12), SqlValue::Integer(12)]]);
@@ -110,7 +110,7 @@ fn shutdown_cancel_row_matches_the_frozen_browser() {
     std::fs::create_dir_all(&profile).unwrap();
     let candidate = profile.join("History");
     let mut store = HistoryStore::open_or_create(&candidate).unwrap();
-    store.record_stopped_download(&StoppedDownload { guid: &guid, target_path: &target, urls: &urls, tab_url: &tab_url, mime: &mime,
+    store.record_stopped_download(&StoppedDownload { guid: &guid, target_path: &target, urls: &urls, tab_url: &tab_url, mime: &mime, original_mime: &mime,
         etag: &etag, last_modified: &modified, total_bytes: total, start_micros: start, stop: DownloadStop::BrowserShutdown }).unwrap();
     drop(store);
     assert_eq!(rows(&candidate, &format!("SELECT {projection} FROM downloads")), [expected.clone()]);

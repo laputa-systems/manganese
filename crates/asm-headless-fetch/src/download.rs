@@ -17,16 +17,12 @@ use crate::cdp::string;
 use crate::content_decoding::{self, Coding};
 use crate::download_checkpoints::DownloadCheckpoints;
 use crate::download_resume::ResumePlan;
+use crate::mime_sniffing::declared_type;
 use crate::DownloadResumeError;
 
 pub(crate) fn is_download(status: i32, fields: &[(&[u8], &[u8])], mime: &str) -> bool {
     let disposition = field(fields, b"content-disposition").unwrap_or_default();
     attachment(disposition) || ((200..300).contains(&status) && !matches!(status, 204 | 205) && crate::download_type::requires_download(mime))
-}
-
-pub(crate) fn already_named_attachment(fields: &[(&[u8], &[u8])]) -> bool {
-    let disposition = field(fields, b"content-disposition").unwrap_or_default();
-    attachment(disposition) && disposition_filename(disposition).is_some()
 }
 
 fn disposition_kind(disposition: &[u8]) -> Option<&[u8]> {
@@ -313,6 +309,7 @@ struct Receipt {
     urls: Vec<String>,
     tab_url: String,
     mime: String,
+    original_mime: String,
     start: i64,
     etag: Vec<u8>,
     last_modified: Vec<u8>,
@@ -323,7 +320,8 @@ impl Receipt {
     fn record_completion(&self, guid: &str, path: &str, bytes: u64) -> Result<(), profile_history::Error> {
         let bytes = i64::try_from(bytes).map_err(|_| profile_history::Error::InvalidDownload)?;
         let row = profile_history::CompletedDownload {
-            guid, path, urls: &self.urls, tab_url: &self.tab_url, mime: &self.mime, etag: &self.etag,
+            guid, path, urls: &self.urls, tab_url: &self.tab_url, mime: &self.mime,
+            original_mime: &self.original_mime, etag: &self.etag,
             last_modified: &self.last_modified, bytes, start_micros: self.start, end_micros: now_micros().max(self.start),
             interruption: self.interruption,
         };
@@ -488,6 +486,7 @@ impl Transfer {
         let target_path = self.destination.as_ref().map_or_else(String::new, |name| format!("{DOWNLOAD_DIRECTORY}/{name}"));
         let row = profile_history::StoppedDownload {
             guid: &self.guid, target_path: &target_path, urls: &receipt.urls, tab_url: &receipt.tab_url, mime: &receipt.mime,
+            original_mime: &receipt.original_mime,
             etag: &receipt.etag, last_modified: &receipt.last_modified, total_bytes: i64::try_from(self.total).map_err(|_| profile_history::Error::InvalidDownload)?,
             start_micros: receipt.start, stop,
         };
@@ -501,6 +500,11 @@ pub(crate) enum Delivery {
     Document,
     Download,
     Denied,
+    Draining,
+}
+
+impl Delivery {
+    pub(crate) fn outlives_navigation(self) -> bool { matches!(self, Self::Download | Self::Draining) }
 }
 
 pub(crate) struct DownloadContext {
@@ -564,7 +568,7 @@ impl DownloadContext {
         let retained = &record.checkpoint;
         let receipt = record.receipt_context();
         let receipt = Receipt {
-            store: Arc::clone(history), urls: retained.url_chain.clone(), tab_url: receipt.tab_url.clone(), mime: receipt.mime_type.clone(),
+            store: Arc::clone(history), urls: retained.url_chain.clone(), tab_url: receipt.tab_url.clone(), mime: receipt.mime_type.clone(), original_mime: receipt.original_mime_type.clone(),
             start: receipt.start_micros, etag: retained.etag.as_bytes().to_vec(), last_modified: retained.last_modified.as_bytes().to_vec(),
             interruption: profile_history::DownloadInterruption::Crash,
         };
@@ -625,6 +629,9 @@ struct RestoredDownload {
     redirect: RefCell<Option<Vec<u8>>>,
 }
 
+// Chromium has a short body in hand before it cancels a denied download, so its cache keeps it.
+const SHORT_DENIED_BODY: u64 = 64 * 1024;
+
 pub(crate) struct DownloadStream {
     root: Destination,
     publisher: EventPublisher,
@@ -649,8 +656,6 @@ impl std::fmt::Debug for DownloadStream {
 }
 
 impl DownloadStream {
-    pub(crate) fn uses_download_manager(&self) -> bool { self.publisher.download_behavior() != DownloadBehavior::Default }
-
     pub(crate) fn new(context: &DownloadContext, frame: String, delivery: Rc<Cell<Delivery>>, cancellation: Arc<DownloadCancellation>, tab_url: String) -> Self {
         Self { root: context.root.clone(), publisher: context.publisher.clone(), frame, delivery, cancellation, transfer: RefCell::default(),
             history: context.history.clone(), checkpoints: context.checkpoints.clone(), checkpoint_guid: RefCell::default(), urls: RefCell::default(),
@@ -679,7 +684,7 @@ impl DownloadStream {
             _ => None,
         };
         let receipt = self.history.as_ref().map(|store| Receipt {
-            store: Arc::clone(store), urls: self.urls.take(), tab_url: self.tab_url.clone(), mime: mime.to_owned(), start: now_micros(),
+            store: Arc::clone(store), urls: self.urls.take(), tab_url: self.tab_url.clone(), mime: mime.to_owned(), original_mime: declared_type(fields), start: now_micros(),
             etag: field(fields, b"etag").unwrap_or_default().to_vec(), last_modified: field(fields, b"last-modified").unwrap_or_default().to_vec(),
             interruption: profile_history::DownloadInterruption::None,
         });
@@ -688,7 +693,8 @@ impl DownloadStream {
         transfer.progress("inProgress", None);
         if transfer.destination.is_none() {
             transfer.stop = Some(profile_history::DownloadStop::UserCanceled);
-            self.delivery.set(Delivery::Denied);
+            let short = wire_length.is_some_and(|length| length <= SHORT_DENIED_BODY);
+            self.delivery.set(if short { Delivery::Draining } else { Delivery::Denied });
         } else {
             self.delivery.set(Delivery::Download);
             self.start_checkpoint(&mut transfer);
@@ -706,7 +712,7 @@ impl DownloadStream {
             state: 0, interrupt_reason: 0, current_path: PathBuf::new(), target_path: Path::new(DOWNLOAD_DIRECTORY).join(name),
         };
         let context = profile_downloads::ReceiptContext { start_micros: receipt.start, tab_url: receipt.tab_url.clone(),
-            mime_type: receipt.mime.clone(), original_mime_type: receipt.mime.clone() };
+            mime_type: receipt.mime.clone(), original_mime_type: receipt.original_mime.clone() };
         match owner.start(record, context) {
             Ok(()) => {
                 self.checkpoint_guid.replace(Some(transfer.guid.clone()));
@@ -776,10 +782,12 @@ impl DownloadStream {
         if let Some(receipt) = &mut transfer.receipt && status == 200 {
             receipt.etag = field(fields, b"etag").unwrap_or_default().to_vec();
             receipt.last_modified = field(fields, b"last-modified").unwrap_or_default().to_vec();
-            receipt.mime = crate::cdp::media_type(field(fields, b"content-type").unwrap_or_default());
+            receipt.mime = declared_type(fields);
+            receipt.original_mime.clone_from(&receipt.mime);
         }
         if let Some(receipt) = &mut transfer.receipt && status == 206 && receipt.mime.is_empty() {
-            receipt.mime = crate::cdp::media_type(field(fields, b"content-type").unwrap_or_default());
+            receipt.mime = declared_type(fields);
+            receipt.original_mime.clone_from(&receipt.mime);
         }
         match status {
             200 => {

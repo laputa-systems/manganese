@@ -1228,3 +1228,47 @@ fn abandoning_a_resume_closes_the_origin_and_keeps_the_checkpoint() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+#[ignore = "compares with the frozen browser's observations in MANGANESE_SNIFFING_REFERENCE; run make box BOX=downloads"]
+fn downloads_and_navigations_report_the_types_the_frozen_browser_sniffs() {
+    let lane = std::env::var("MANGANESE_SNIFFING_LANE").expect("the sniffing case set");
+    let reference = std::env::var_os("MANGANESE_SNIFFING_REFERENCE").expect("the frozen browser observations");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint/document_sniffing.py");
+    let mut failed = Vec::new();
+    for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
+        eprintln!("sniffing over the {transport:?} transport");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("sniffing-{transport:?}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("downloads")).unwrap();
+        let profile = root.join("profile");
+        let child = Command::new("python3").arg("-B").arg(&script).arg(&lane).arg("--reference").arg(&reference)
+            .arg("--profile").arg(&profile).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut fixture = FixtureProbe(child);
+        let mut input = fixture.0.stdin.take().unwrap();
+        let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
+        let origin = output.next().expect("probe publishes its origin").unwrap().parse().unwrap();
+        let mut relay = spawn_relay(RelayMode::Forward(origin));
+        for _ in 0..2 {
+            assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
+            let address = SocketAddr::from(([127, 0, 0, 1], 0));
+            let downloads = root.join("downloads");
+            let service = match transport {
+                CacheProbeTransport::Local => NavigationService::start_with_profile_and_download_directory(address, relay.address(),
+                    Arc::clone(relay.counter()), fixture_tls, profile.clone(), downloads),
+                CacheProbeTransport::Process => {
+                    let profile = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+                    NavigationService::start_process_with_profile(address, profile_witness_role(relay.address()), profile, downloads)
+                }
+            }.unwrap();
+            writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
+            assert_eq!(output.next().expect("probe closes the browser").unwrap(), "closed");
+            service.wait_for_shutdown().unwrap();
+        }
+        writeln!(input, "stopped").unwrap();
+        if !fixture.0.wait().unwrap().success() { failed.push(format!("{transport:?}")); }
+        relay.stop_and_join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert!(failed.is_empty(), "the browsers differ over the {failed:?} transports");
+}

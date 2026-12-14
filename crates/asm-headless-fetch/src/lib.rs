@@ -51,6 +51,7 @@ mod download;
 mod download_checkpoints;
 mod download_resume;
 mod download_type;
+mod mime_sniffing;
 #[doc(inline)]
 pub use download_resume::DownloadResumeError;
 mod local_storage;
@@ -370,7 +371,10 @@ async fn http_request_through(
         };
         let cache = cache.filter(|_| !authorized && !cdp.intercepts_authentication());
         let pending = match crate::document_cache::lookup(cache, url, &mut info, &mut request, cdp).await {
-            crate::document_cache::Lookup::Hit(response) => return Ok(response),
+            crate::document_cache::Lookup::Hit(response) => {
+                cdp.finish_download().await;
+                return Ok(response);
+            }
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
             crate::document_cache::Lookup::Repair(repair) => {
@@ -652,10 +656,9 @@ async fn fetch_prepared_events(
             resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),
         }
     }
-    let mime = cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
-    let hint = cdp.navigation_sniff_hint(status, &mime, &response.headers.header_lines());
-    let mut sniffed = download_type::SniffedBody::read(hint, async || response.next_chunk().await).await;
-    match cdp.http1_head_decision(&response.headers, sniffed.mime.unwrap_or(&mime)).await {
+    let plan = cdp.type_plan(request.path_for_request(), status, &response.headers.header_lines());
+    let mut sniffed = mime_sniffing::SniffedBody::read(plan, async || response.next_chunk().await).await;
+    match cdp.http1_head_decision(&response.headers, &sniffed.mime).await {
         resource_fetch::HeadAction::Read => {}
         resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &response.headers.header_lines())),
         resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),

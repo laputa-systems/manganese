@@ -916,7 +916,8 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     }
     let mut headers = Vec::new();
     hpack_status_ok(&mut headers);
-    hpack_header(&mut headers, 31, b"text/plain");
+    let content_type: &[u8] = if matches!(origin.script, OriginScript::H2Stall { .. }) { b"text/html" } else { b"text/plain" };
+    hpack_header(&mut headers, 31, content_type);
     if matches!(origin.script, OriginScript::H2ReadUpload(_)) { hpack_header(&mut headers, 20, b"*"); }
     wire.extend_from_slice(&h2_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream, &headers));
     match &origin.script {
@@ -1035,7 +1036,7 @@ pub fn cancel_https_traced(phase: Phase, cdp: &Cdp) -> HttpsCancellation {
                     return "failed";
                 }
             };
-            let mime_type = crate::cdp::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
+            let mime_type = crate::mime_sniffing::media_type(&response.headers.normalized_header(b"content-type").unwrap_or_default());
             cdp.response_received(response.headers.response_code(), &mime_type, "http/1.1", false);
             let mut body = Vec::new();
             while let Some(chunk) = response.next_chunk().await {

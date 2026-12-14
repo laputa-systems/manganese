@@ -1078,14 +1078,27 @@ The same fixture compares declared media types and dispositions. It checks the d
 between navigable documents and downloads, explicit filenames on inline PDF responses,
 extension selection from a URL with a query, unknown disposition types, HTTP mail archives,
 and structured JSON types. It also covers quoted and escaped names, UTF-8 and Latin-1 extended
-names, duplicate parameters, percent escapes, and path separators. For live unencoded
-responses with an explicit Browser download behavior, the local and network-process transports
-inspect at most 1,024 bytes for unknown and plain-text types when delivery or filename selection
-depends on the type. They honor `nosniff` and pass the original chunks on after classification.
-An already named attachment can stream immediately.
+names, duplicate parameters, percent escapes, and path separators.
+
+Both transports sniff every navigation response as Chromium does, whatever the download
+behavior (`mime_sniffing.rs`, ported from `net/base/mime_sniffer.cc`). Unknown or missing
+types, `text/plain`, `application/octet-stream`, the XML types and the Office types are
+sniffed over at most 1,024 decoded bytes, and the response head waits for the answer, even
+for a named attachment. `X-Content-Type-Options: nosniff` and other declared types publish
+the head at once. Compressed responses are decoded to fill the window, and downloads still
+receive the wire bytes. Cached and revalidated responses are sniffed from their stored
+bodies. A response that becomes a download enters the cache like any other and is replayed
+from it, including after a restart. A download that policy denies is still read for the
+cache when its declared length is at most 64 KiB. A download with a non-2xx status fails
+the navigation with `net::ERR_INVALID_RESPONSE`.
+
+The box compares these rules live (`document_sniffing.py`) on a seen and a holdout corpus:
+the navigation reply, the response MIME type and cache flag, the suggested filename, origin
+request counts, whether the head arrives while the body is held, and the History MIME types
+of downloads under an explicit policy. Under the default policy Hydrogen records a History
+row for a download and Manganese does not, so those rows are not compared.
 The TLS H2 assembly splits a PDF signature across frames and verifies the filename and bytes.
-The frozen build excludes the PDF viewer. Sniffing compressed or restored cache data and the
-remaining Chromium signature and format-specific rules are still open.
+The frozen build excludes the PDF viewer.
 
 The box also runs the buffered and streamed document-resource upload APIs in both transports.
 The buffered test checks the POST body from Hydrogen's form capture, its content type and
@@ -2685,10 +2698,10 @@ numeric loopback SOCKS5 address, a proxy bypass list other than `<-loopback>`,
 profile or cache directory, a start URL that is not `about:blank`, HTTP or
 HTTPS, and `--restore-last-session` with an HTTP or HTTPS start URL.
 
-SIGTERM shuts down as `Browser.close` does, and the browser exits 0. A second
-SIGTERM kills it. SIGINT and SIGHUP keep their default effect, although
-Hydrogen also exits 0 on those. Hydrogen's SIGTERM path does not commit cookies
-set in the last 30 seconds; Manganese commits them.
+SIGTERM, SIGINT and SIGHUP shut down as `Browser.close` does, and the browser exits
+0, whether the signal reaches the browser alone or its process group. A second
+delivery of the same signal kills it. Hydrogen's SIGTERM path does not commit
+cookies set in the last 30 seconds; Manganese commits them on all three signals.
 
 When the network process dies, the browser logs `Network service crashed or was
 terminated, restarting service.` and starts another, and tries again if the

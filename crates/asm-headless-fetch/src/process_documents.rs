@@ -415,8 +415,8 @@ async fn serve(requests: Receiver<Request>, native: Receiver<NativeRequest>, coo
     let closed = close_file_broker(broker).await;
     let status = exited?;
     closed?;
-    // A supervisor's SIGTERM to the process group ends both processes at once.
-    if status.success() || status.signal() == Some(libc::SIGTERM) { Ok(()) }
+    // A shutdown signal sent to the process group ends both processes at once.
+    if status.success() || status.signal().is_some_and(|signal| crate::termination::SHUTDOWN_SIGNALS.contains(&signal)) { Ok(()) }
     else { Err(io::Error::other(format!("network process exited with {status}"))) }
 }
 

@@ -58,7 +58,10 @@ pub struct CompletedDownload<'a> {
     /// The original request URL followed by each redirect in order.
     pub urls: &'a [String],
     pub tab_url: &'a str,
+    /// The media type the download was handled as.
     pub mime: &'a str,
+    /// The media type its response headers declared, empty when they declared none.
+    pub original_mime: &'a str,
     pub etag: &'a [u8],
     pub last_modified: &'a [u8],
     pub bytes: i64,
@@ -84,7 +87,10 @@ pub struct StoppedDownload<'a> {
     pub target_path: &'a str,
     pub urls: &'a [String],
     pub tab_url: &'a str,
+    /// The media type the download was handled as.
     pub mime: &'a str,
+    /// The media type its response headers declared, empty when they declared none.
+    pub original_mime: &'a str,
     pub etag: &'a [u8],
     pub last_modified: &'a [u8],
     pub total_bytes: i64,
@@ -262,10 +268,10 @@ impl HistoryStore {
             DownloadStop::BadServerContent => (4, 33),
         };
         if !self.db.begin_transaction() { return Err(Error::Transaction); }
-        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,?5,4,?6,X'',0,0,0,0,'','',?7,?8,'','','','','',?9,?10,?11,?11)",
+        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,?5,4,?6,X'',0,0,0,0,'','',?7,?8,'','','','','',?9,?10,?11,?12)",
             &[text(item.guid), text(item.target_path), integer(item.start_micros), integer(item.total_bytes), integer(state), integer(reason),
               SqlValue::Text(vec![10, 8, 10, 0, 18, 0, 24, 0, 32, 0]), text(item.tab_url), SqlValue::Text(item.etag.to_vec()),
-              SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert stopped download")
+              SqlValue::Text(item.last_modified.to_vec()), text(item.mime), text(item.original_mime)], "insert stopped download")
             .and_then(|()| self.insert_download_urls(item.urls));
         if let Err(error) = result {
             self.db.rollback_transaction();
@@ -279,9 +285,9 @@ impl HistoryStore {
     }
 
     fn insert_download(&mut self, item: &CompletedDownload<'_>) -> Result<(), Error> {
-        self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,?2,?2,?3,?4,?4,1,4,?5,X'',?6,0,0,0,'','','',?7,'','','','','',?8,?9,?10,?10)",
+        self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,?2,?2,?3,?4,?4,1,4,?5,X'',?6,0,0,0,'','','',?7,'','','','','',?8,?9,?10,?11)",
             &[text(item.guid), text(item.path), integer(item.start_micros), integer(item.bytes), integer(item.interruption as i64),
-              integer(item.end_micros), text(item.tab_url), SqlValue::Text(item.etag.to_vec()), SqlValue::Text(item.last_modified.to_vec()), text(item.mime)], "insert download")?;
+              integer(item.end_micros), text(item.tab_url), SqlValue::Text(item.etag.to_vec()), SqlValue::Text(item.last_modified.to_vec()), text(item.mime), text(item.original_mime)], "insert download")?;
         self.insert_download_urls(item.urls)
     }
 

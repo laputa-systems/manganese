@@ -672,7 +672,7 @@ fn cdp_navigation_commits_the_network_childs_head_before_reading_its_body() {
     let (head_sent, _origin) = smol::channel::bounded(1);
     let (release, body_wait) = std::sync::mpsc::sync_channel(1);
     let first = HttpsOrigin::new(OriginScript::DeferredBody {
-        partial: b"HTTP/1.1 201 Fine\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nSet-Cookie: role=witness; Path=/; Secure\r\nConnection: close\r\n\r\n".to_vec(),
+        partial: b"HTTP/1.1 201 Fine\r\nContent-Length: 2\r\nContent-Type: text/html\r\nSet-Cookie: role=witness; Path=/; Secure\r\nConnection: close\r\n\r\n".to_vec(),
         rest: b"ok".to_vec(), head_sent, release: body_wait,
     });
     let second = HttpsOrigin::new(OriginScript::Respond {
