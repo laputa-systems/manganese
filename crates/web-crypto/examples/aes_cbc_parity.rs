@@ -1,6 +1,6 @@
 use web_crypto::{AesCbcKey, Error, Extractability, JsonWebKey, KeyUsage};
 fn output<T: std::fmt::Display>(name: &str, value: Result<T, Error>) {
-    match value { Ok(value) => println!("{name}={value}"), Err(error) => println!("{name}={error:?}Error") }
+    match value { Ok(value) => println!("{name}={value}"), Err(error) => println!("{name}={}", error.name()) }
 }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() }
 fn main() {
@@ -24,13 +24,15 @@ fn main() {
     output("bad_key_length", AesCbcKey::import_raw(&[0; 15], Extractability::Extractable, &[KeyUsage::Encrypt]).map(|_| "unexpected"));
     output("bad_usage", AesCbcKey::import_raw(&[0; 16], Extractability::Extractable, &[KeyUsage::Sign]).map(|_| "unexpected"));
     output("empty_usage", AesCbcKey::import_raw(&[0; 16], Extractability::Extractable, &[]).map(|_| "unexpected"));
-    let mut jwk = JsonWebKey { kty: Some("oct".into()), k: Some("AAAAAAAAAAAAAAAAAAAAAA".into()), alg: Some("A128CBC".into()), key_ops: Some(vec!["encrypt".into()]), ext: Some(true), ..Default::default() };
+    let mut jwk = JsonWebKey::default();
+    jwk.set_string("kty", "oct"); jwk.set_string("k", "AAAAAAAAAAAAAAAAAAAAAA"); jwk.set_string("alg", "A128CBC");
+    jwk.set_strings("key_ops", ["encrypt"]); jwk.set_bool("ext", true);
     let import = |j: &JsonWebKey| AesCbcKey::import_jwk(j, Extractability::Extractable, &[KeyUsage::Encrypt]);
     let exported = import(&jwk).unwrap().export_jwk().unwrap();
-    println!("jwk_export={{\"alg\":\"{}\",\"ext\":true,\"k\":\"{}\",\"key_ops\":[\"encrypt\"],\"kty\":\"oct\"}}", exported.alg.unwrap(), exported.k.unwrap());
-    jwk.alg = Some("A128GCM".into()); output("jwk_bad_alg", import(&jwk).map(|_| "unexpected"));
-    jwk.alg = Some("A128CBC".into()); jwk.key_ops = Some(vec!["decrypt".into()]); output("jwk_bad_ops", import(&jwk).map(|_| "unexpected"));
-    jwk.key_ops = Some(vec!["encrypt".into()]); jwk.ext = Some(false); output("jwk_bad_ext", import(&jwk).map(|_| "unexpected"));
+    println!("jwk_export={}", String::from_utf8(exported.to_json()).expect("JSON is UTF-8"));
+    jwk.set_string("alg", "A128GCM"); output("jwk_bad_alg", import(&jwk).map(|_| "unexpected"));
+    jwk.set_string("alg", "A128CBC"); jwk.set_strings("key_ops", ["decrypt"]); output("jwk_bad_ops", import(&jwk).map(|_| "unexpected"));
+    jwk.set_strings("key_ops", ["encrypt"]); jwk.set_bool("ext", false); output("jwk_bad_ext", import(&jwk).map(|_| "unexpected"));
     let hidden = AesCbcKey::generate(256, Extractability::NonExtractable, &[KeyUsage::Decrypt]).unwrap();
     output("hidden_export", hidden.export_jwk().map(|_| "unexpected"));
     output("wrong_usage", hidden.encrypt(&[0; 16], &[]).map(|v| hex(&v)));

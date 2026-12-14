@@ -7,18 +7,18 @@ fn usages(usages: &[KeyUsage]) -> String {
     }).collect::<Vec<_>>().join(",")
 }
 fn bytes(result: Result<Vec<u8>, Error>) -> String {
-    match result { Ok(bytes) => bytes.len().to_string(), Err(error) => format!("{error:?}Error") }
+    match result { Ok(bytes) => bytes.len().to_string(), Err(error) => error.name().to_string() }
 }
 fn aes(name: &str, length: u16, extractable: Extractability, requested: &[KeyUsage]) {
     match AesGcmKey::generate(length, extractable, requested) {
         Ok(key) => println!("{name}=secret|AES-GCM|{}||{}|{}|{}", key.length_bits(), extractable == Extractability::Extractable, usages(key.usages()), bytes(key.export_raw())),
-        Err(error) => println!("{name}={error:?}Error"),
+        Err(error) => println!("{name}={}", error.name()),
     }
 }
 fn hmac(name: &str, hash: HashAlgorithm, length: Option<u32>, extractable: Extractability, requested: &[KeyUsage]) {
     match HmacKey::generate(hash, length, extractable, requested) {
         Ok(key) => println!("{name}=secret|HMAC|{}|{}|{}|{}|{}", key.length_bits(), match hash { HashAlgorithm::Sha1 => "SHA-1", HashAlgorithm::Sha256 => "SHA-256", HashAlgorithm::Sha384 => "SHA-384", HashAlgorithm::Sha512 => "SHA-512" }, extractable == Extractability::Extractable, usages(key.usages()), bytes(key.export_raw())),
-        Err(error) => println!("{name}={error:?}Error"),
+        Err(error) => println!("{name}={}", error.name()),
     }
 }
 fn main() {
@@ -46,6 +46,6 @@ fn main() {
     println!("hmac9_mask={}", partial[1] & 127 == 0);
     for size in [0, 65536, 65537] {
         let result = get_random_values(&mut vec![0; size]);
-        println!("random{size}={}", match result { Ok(()) => "ok".to_string(), Err(error) => format!("{error:?}Error") });
+        println!("random{size}={}", match result { Ok(()) => "ok".to_string(), Err(error) => error.name().to_string() });
     }
 }

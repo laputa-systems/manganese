@@ -1,4 +1,4 @@
-use web_crypto::{AesGcmKey, Error, Extractability, HashAlgorithm, HkdfKey, HmacKey, KeyUsage, digest};
+use web_crypto::{AesGcmKey, Error, Extractability, HashAlgorithm, HkdfKey, HkdfParameters, HmacKey, KeyUsage, digest};
 
 fn output(name: &str, bytes: &[u8]) {
     print!("{name}=");
@@ -32,6 +32,8 @@ fn main() -> Result<(), Error> {
     output("aes_aad", &ciphertext);
     output("aes_aad_decrypt", &aes.decrypt(&[0; 12], b"header", 128, &ciphertext)?);
     let hkdf = HkdfKey::import_raw(&[0x0b; 22], Extractability::NonExtractable, &[KeyUsage::DeriveBits])?;
-    output("hkdf", &hkdf.derive_bits(HashAlgorithm::Sha256, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &[0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9], 336)?);
+    let parameters = HkdfParameters { hash: HashAlgorithm::Sha256, salt: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        info: &[0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9] };
+    output("hkdf", &hkdf.derive_bits(parameters, Some(336))?);
     Ok(())
 }

@@ -1,10 +1,15 @@
 use web_crypto::{AesGcmKey, Error, Extractability, HashAlgorithm, HmacKey, JsonWebKey, KeyUsage};
 
-fn base() -> JsonWebKey { JsonWebKey { kty: Some("oct".into()), k: Some("AAAAAAAAAAAAAAAAAAAAAA".into()), ..Default::default() } }
+fn base() -> JsonWebKey {
+    let mut key = JsonWebKey::default();
+    key.set_string("kty", "oct");
+    key.set_string("k", "AAAAAAAAAAAAAAAAAAAAAA");
+    key
+}
 fn output(name: &str, result: Result<JsonWebKey, Error>) {
     match result {
-        Ok(key) => println!("{name}={{\"alg\":\"{}\",\"ext\":true,\"k\":\"{}\",\"key_ops\":[{}],\"kty\":\"oct\"}}", key.alg.unwrap(), key.k.unwrap(), key.key_ops.unwrap().iter().map(|op| format!("\"{op}\"")).collect::<Vec<_>>().join(",")),
-        Err(error) => println!("{name}={error:?}Error"),
+        Ok(key) => println!("{name}={}", String::from_utf8(key.to_json()).expect("JSON is UTF-8")),
+        Err(error) => println!("{name}={}", error.name()),
     }
 }
 fn aes(key: &JsonWebKey, usages: &[KeyUsage]) -> Result<JsonWebKey, Error> {
@@ -15,22 +20,22 @@ fn hmac(key: &JsonWebKey) -> Result<JsonWebKey, Error> {
 }
 fn main() {
     let mut key = base();
-    key.alg = Some("A128GCM".into()); key.key_use = Some("enc".into()); key.key_ops = Some(vec!["encrypt".into()]); key.ext = Some(true);
+    key.set_string("alg", "A128GCM"); key.set_string("use", "enc"); key.set_strings("key_ops", ["encrypt"]); key.set_bool("ext", true);
     output("aes_ok", aes(&key, &[KeyUsage::Encrypt]));
     output("aes_missing", aes(&JsonWebKey::default(), &[KeyUsage::Encrypt]));
-    let mut key = base(); key.kty = Some("RSA".into()); output("aes_bad_kty", aes(&key, &[KeyUsage::Encrypt]));
-    let mut key = base(); key.alg = Some("A256GCM".into()); output("aes_bad_alg", aes(&key, &[KeyUsage::Encrypt]));
-    let mut key = base(); key.key_use = Some("sig".into()); output("aes_bad_use", aes(&key, &[KeyUsage::Encrypt])); output("aes_use_empty", aes(&key, &[]));
-    let mut key = base(); key.key_ops = Some(vec!["decrypt".into()]); output("aes_bad_ops", aes(&key, &[KeyUsage::Encrypt]));
-    key.key_ops = Some(vec!["encrypt".into(), "sign".into()]); output("aes_ops_extra", aes(&key, &[KeyUsage::Encrypt]));
-    key.key_ops = Some(vec!["encrypt".into(), "encrypt".into()]); output("aes_ops_duplicate", aes(&key, &[KeyUsage::Encrypt]));
-    let mut key = base(); key.ext = Some(false); output("aes_ext", aes(&key, &[KeyUsage::Encrypt]));
-    let key = JsonWebKey { kty: Some("wrong".into()), ..Default::default() }; output("aes_invalid_usage", aes(&key, &[KeyUsage::Sign])); output("aes_empty_usage", aes(&key, &[]));
-    let mut key = base(); key.k = Some("AAAAAAAAAAAAAAAAAAAAAA==".into()); output("aes_padding", aes(&key, &[KeyUsage::Encrypt]));
-    key.k = Some("+++++++++++++++++++++w".into()); output("aes_plus", aes(&key, &[KeyUsage::Encrypt]));
-    key.k = Some("AAAAAAAAAAAAAAAAAAAAAB".into()); output("aes_noncanonical", aes(&key, &[KeyUsage::Encrypt]));
-    let mut key = base(); key.alg = Some("HS256".into()); key.key_use = Some("sig".into()); key.key_ops = Some(vec!["sign".into()]); key.ext = Some(true); output("hmac_ok", hmac(&key));
-    let mut key = base(); key.alg = Some("HS384".into()); output("hmac_bad_alg", hmac(&key));
-    let mut key = base(); key.key_use = Some("enc".into()); output("hmac_bad_use", hmac(&key));
-    let mut key = base(); key.k = Some("".into()); output("hmac_empty", hmac(&key));
+    let mut key = base(); key.set_string("kty", "RSA"); output("aes_bad_kty", aes(&key, &[KeyUsage::Encrypt]));
+    let mut key = base(); key.set_string("alg", "A256GCM"); output("aes_bad_alg", aes(&key, &[KeyUsage::Encrypt]));
+    let mut key = base(); key.set_string("use", "sig"); output("aes_bad_use", aes(&key, &[KeyUsage::Encrypt])); output("aes_use_empty", aes(&key, &[]));
+    let mut key = base(); key.set_strings("key_ops", ["decrypt"]); output("aes_bad_ops", aes(&key, &[KeyUsage::Encrypt]));
+    key.set_strings("key_ops", ["encrypt", "sign"]); output("aes_ops_extra", aes(&key, &[KeyUsage::Encrypt]));
+    key.set_strings("key_ops", ["encrypt", "encrypt"]); output("aes_ops_duplicate", aes(&key, &[KeyUsage::Encrypt]));
+    let mut key = base(); key.set_bool("ext", false); output("aes_ext", aes(&key, &[KeyUsage::Encrypt]));
+    let mut key = JsonWebKey::default(); key.set_string("kty", "wrong"); output("aes_invalid_usage", aes(&key, &[KeyUsage::Sign])); output("aes_empty_usage", aes(&key, &[]));
+    let mut key = base(); key.set_string("k", "AAAAAAAAAAAAAAAAAAAAAA=="); output("aes_padding", aes(&key, &[KeyUsage::Encrypt]));
+    key.set_string("k", "+++++++++++++++++++++w"); output("aes_plus", aes(&key, &[KeyUsage::Encrypt]));
+    key.set_string("k", "AAAAAAAAAAAAAAAAAAAAAB"); output("aes_noncanonical", aes(&key, &[KeyUsage::Encrypt]));
+    let mut key = base(); key.set_string("alg", "HS256"); key.set_string("use", "sig"); key.set_strings("key_ops", ["sign"]); key.set_bool("ext", true); output("hmac_ok", hmac(&key));
+    let mut key = base(); key.set_string("alg", "HS384"); output("hmac_bad_alg", hmac(&key));
+    let mut key = base(); key.set_string("use", "enc"); output("hmac_bad_use", hmac(&key));
+    let mut key = base(); key.set_string("k", ""); output("hmac_empty", hmac(&key));
 }

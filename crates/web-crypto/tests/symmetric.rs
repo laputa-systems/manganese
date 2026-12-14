@@ -25,7 +25,7 @@ fn gcm_nist_vector_and_authentication() {
     assert_eq!(key.decrypt(&[0; 12], &[], 128, &bad), Err(Error::Operation));
     assert_eq!(key.decrypt(&[0; 12], b"wrong aad", 128, &result), Err(Error::Operation));
     assert_eq!(key.decrypt(&[1; 12], &[], 128, &result), Err(Error::Operation));
-    assert_eq!(key.decrypt(&[0; 12], &[], 128, &[0; 15]), Err(Error::Operation));
+    assert_eq!(key.decrypt(&[0; 12], &[], 128, &[0; 15]), Err(Error::DataTooSmall));
 }
 
 #[test]
@@ -35,19 +35,19 @@ fn gcm_aad_and_long_key_known_answer() {
     assert_eq!(data, hex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919"));
     let with_aad = key.encrypt(&[0; 12], b"header", 128, b"message").unwrap();
     assert_eq!(key.decrypt(&[0; 12], b"header", 128, &with_aad).unwrap(), b"message");
-    assert_eq!(key.export_raw(), Err(Error::InvalidAccess));
+    assert_eq!(key.export_raw(), Err(Error::NotExtractable));
 }
 
 #[test]
 fn usage_and_capability_errors_are_distinct() {
-    assert!(matches!(AesGcmKey::import_raw(&[0; 15], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Data)));
-    assert!(matches!(AesGcmKey::import_raw(&[0; 24], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Operation)));
-    assert!(matches!(AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[KeyUsage::Sign]), Err(Error::Syntax)));
-    assert!(matches!(AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[]), Err(Error::Syntax)));
+    assert!(matches!(AesGcmKey::import_raw(&[0; 15], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::AesImportKeyLength)));
+    assert!(matches!(AesGcmKey::import_raw(&[0; 24], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Aes192Unsupported)));
+    assert!(matches!(AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[KeyUsage::Sign]), Err(Error::UsagesNotPermitted)));
+    assert!(matches!(AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[]), Err(Error::EmptyUsages)));
     let key = AesGcmKey::import_raw(&[0; 16], Extractability::Extractable, &[KeyUsage::Encrypt]).unwrap();
     assert_eq!(key.export_raw().unwrap(), [0; 16]);
-    assert_eq!(key.decrypt(&[0; 12], &[], 128, &[]), Err(Error::InvalidAccess));
-    assert_eq!(key.encrypt(&[0; 12], &[], 127, &[]), Err(Error::Operation));
+    assert_eq!(key.decrypt(&[0; 12], &[], 128, &[]), Err(Error::UsageNotPermitted));
+    assert_eq!(key.encrypt(&[0; 12], &[], 127, &[]), Err(Error::AesGcmTagLength));
     assert_eq!(key.encrypt(&[0; 12], &[], 96, &[]).unwrap(), hex("58e2fccefa7e3061367f1d57"));
     assert_eq!(key.encrypt(&[], &[], 128, &[]), Err(Error::Operation));
 }
@@ -74,36 +74,40 @@ fn hmac_rfc4231_and_key_policy() {
     assert!(key.verify(&signature, b"Hi There").unwrap());
     assert!(!key.verify(&signature, b"wrong").unwrap());
     assert!(!key.verify(&signature[..16], b"Hi There").unwrap());
-    assert_eq!(key.export_raw(), Err(Error::InvalidAccess));
+    assert_eq!(key.export_raw(), Err(Error::NotExtractable));
     let verify_only = HmacKey::import_raw(b"key", HashAlgorithm::Sha512, Extractability::Extractable, &[KeyUsage::Verify]).unwrap();
     assert_eq!(verify_only.export_raw().unwrap(), b"key");
-    assert_eq!(verify_only.sign(b"data"), Err(Error::InvalidAccess));
-    assert!(matches!(HmacKey::import_raw(&[], HashAlgorithm::Sha256, Extractability::Extractable, &[KeyUsage::Sign]), Err(Error::Data)));
-    assert!(matches!(HmacKey::import_raw(b"key", HashAlgorithm::Sha256, Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Syntax)));
+    assert_eq!(verify_only.sign(b"data"), Err(Error::UsageNotPermitted));
+    assert!(matches!(HmacKey::import_raw(&[], HashAlgorithm::Sha256, Extractability::Extractable, &[KeyUsage::Sign]), Err(Error::HmacEmptyKey)));
+    assert!(matches!(HmacKey::import_raw(b"key", HashAlgorithm::Sha256, Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::UsagesNotPermitted)));
 }
 
 #[test]
 fn hkdf_rfc5869_and_policy() {
-    use web_crypto::HkdfKey;
+    use web_crypto::{HkdfKey, HkdfParameters};
     let key = HkdfKey::import_raw(&[0x0b; 22], Extractability::NonExtractable, &[KeyUsage::DeriveBits]).unwrap();
     let salt = hex("000102030405060708090a0b0c");
     let info = hex("f0f1f2f3f4f5f6f7f8f9");
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 42 * 8).unwrap(), hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 7), Err(Error::Operation));
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 256 * 32 * 8), Err(Error::Operation));
-    assert!(matches!(HkdfKey::import_raw(b"secret", Extractability::Extractable, &[KeyUsage::DeriveBits]), Err(Error::Syntax)));
+    let parameters = HkdfParameters { hash: HashAlgorithm::Sha256, salt: &salt, info: &info };
+    assert_eq!(key.derive_bits(parameters, Some(42 * 8)).unwrap(), hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+    assert_eq!(key.derive_bits(parameters, Some(7)), Err(Error::HkdfLengthNotByte));
+    assert_eq!(key.derive_bits(parameters, None), Err(Error::HkdfLengthMissing));
+    assert_eq!(key.derive_bits(parameters, Some(256 * 32 * 8)), Err(Error::HkdfLengthTooLong));
+    assert!(matches!(HkdfKey::import_raw(b"secret", Extractability::Extractable, &[KeyUsage::DeriveBits]), Err(Error::ExtractableKdfKey)));
     let key = HkdfKey::import_raw(b"secret", Extractability::NonExtractable, &[KeyUsage::DeriveKey]).unwrap();
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha256, &salt, &info, 8), Err(Error::InvalidAccess));
+    assert_eq!(key.derive_bits(parameters, Some(8)), Err(Error::UsageNotPermitted));
 }
 
 #[test]
 fn hkdf_rfc5869_sha1_known_answer() {
-    use web_crypto::HkdfKey;
+    use web_crypto::{HkdfKey, HkdfParameters};
     let key = HkdfKey::import_raw(&[0x0b; 11], Extractability::NonExtractable, &[KeyUsage::DeriveBits]).unwrap();
     let salt = hex("000102030405060708090a0b0c");
     let info = hex("f0f1f2f3f4f5f6f7f8f9");
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha1, &salt, &info, 42 * 8).unwrap(),
+    let sha1 = HkdfParameters { hash: HashAlgorithm::Sha1, salt: &salt, info: &info };
+    let sha512 = HkdfParameters { hash: HashAlgorithm::Sha512, salt: &salt, info: &info };
+    assert_eq!(key.derive_bits(sha1, Some(42 * 8)).unwrap(),
         hex("085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2c22e422478d305f3f896"));
-    assert!(key.derive_bits(HashAlgorithm::Sha512, &salt, &info, 16_320 * 8).is_ok());
-    assert_eq!(key.derive_bits(HashAlgorithm::Sha512, &salt, &info, 16_321 * 8), Err(Error::Operation));
+    assert!(key.derive_bits(sha512, Some(16_320 * 8)).is_ok());
+    assert_eq!(key.derive_bits(sha512, Some(16_321 * 8)), Err(Error::HkdfLengthTooLong));
 }

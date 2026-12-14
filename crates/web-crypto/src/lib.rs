@@ -2,8 +2,6 @@
 //!
 //! This crate does not implement browser bindings or origin isolation.
 
-use graviola::aead::AesGcm;
-use graviola::hazmat::AesCbc;
 use graviola::hashing::{Hash, Sha256, Sha384, Sha512};
 use graviola::hashing::hmac::Hmac;
 use hmac::{Hmac as Sha1Hmac, KeyInit, Mac};
@@ -12,48 +10,39 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod aes_gcm_parameters;
 mod aes_modes;
-mod derived_key;
+mod chacha;
 mod ec;
+mod error;
 mod jwk;
+mod key;
 mod okp;
 mod rsa_keys;
+mod subtle_crypto;
 #[doc(inline)]
-pub use aes_modes::{AesCtrKey, AesKwKey};
+pub use aes_modes::{AesCbcKey, AesCtrKey, AesGcmKey, AesKwKey};
 #[doc(inline)]
-pub use derived_key::{DerivedKey, DerivedKeyAlgorithm};
+pub use chacha::ChaCha20Poly1305Key;
 #[doc(inline)]
-pub use ec::{EcAlgorithm, EcJsonWebKey, EcKeyPair, EcPrivateKey, EcPublicKey, NamedCurve};
-pub use jwk::JsonWebKey;
+pub use ec::{EcAlgorithm, EcKeyPair, EcPrivateKey, EcPublicKey, NamedCurve};
 #[doc(inline)]
-pub use okp::{OkpAlgorithm, OkpJsonWebKey, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
+pub use error::{Error, KdfAlgorithm};
 #[doc(inline)]
-pub use rsa_keys::{RsaAlgorithm, RsaJsonWebKey, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
+pub use jwk::{JsonType, JsonWebKey, JwkKeyType};
+#[doc(inline)]
+pub use key::{Extractability, KeyFormat, KeyUsage};
+#[doc(inline)]
+pub use okp::{OkpAlgorithm, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
+#[doc(inline)]
+pub use rsa_keys::{RsaAlgorithm, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
+#[doc(inline)]
+pub use subtle_crypto::{
+    AlgorithmName, CipherParameters, CryptoKey, DeriveParameters, DerivedKeyAlgorithm, ExportedKey, GenerateAlgorithm,
+    GeneratedKey, ImportAlgorithm, KeyAlgorithm, KeyData, KeyType, SignatureAlgorithm, decrypt, derive_bits, derive_key,
+    encrypt, export_key, generate_key, import_key, public_key, sign, unwrap_key, verify, wrap_key,
+};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Web Crypto failure categories. `Unsupported` denotes a valid operation outside this backend.
-pub enum Error {
-    Data,
-    Syntax,
-    InvalidAccess,
-    Operation,
-    QuotaExceeded,
-    Unsupported,
-    Type,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for Error {}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Extractability {
-    Extractable,
-    NonExtractable,
-}
+use jwk::Expected;
+use key::{KeyMaterial, permitted_usages, require_some_usage};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HashAlgorithm {
@@ -72,22 +61,10 @@ pub fn digest(hash: HashAlgorithm, data: &[u8]) -> Vec<u8> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum KeyUsage {
-    Encrypt,
-    Decrypt,
-    WrapKey,
-    UnwrapKey,
-    Sign,
-    Verify,
-    DeriveBits,
-    DeriveKey,
-}
-
 /// Fills a Web Crypto integer array's byte storage after the caller checks its type.
-/// Returns `QuotaExceeded` above 65,536 bytes and `Operation` if the system RNG fails.
+/// Returns [`Error::QuotaExceeded`] above 65,536 bytes and [`Error::Operation`] if the system RNG fails.
 pub fn get_random_values(bytes: &mut [u8]) -> Result<(), Error> {
-    if bytes.len() > 65536 { return Err(Error::QuotaExceeded); }
+    if bytes.len() > 65536 { return Err(Error::QuotaExceeded { length: bytes.len() }); }
     graviola::random::fill(bytes).map_err(|_| Error::Operation)
 }
 
@@ -116,245 +93,6 @@ fn mask_partial_byte(bytes: &mut [u8], length_bits: usize) {
     if remainder != 0 { bytes[bytes.len() - 1] &= 0xff << (8 - remainder); }
 }
 
-fn ordered_usages(usages: &[KeyUsage], allowed: &[KeyUsage]) -> Result<Vec<KeyUsage>, Error> {
-    if usages.iter().any(|usage| !allowed.contains(usage)) { return Err(Error::Syntax); }
-    Ok(allowed.iter().copied().filter(|usage| usages.contains(usage)).collect())
-}
-
-struct KeyMaterial {
-    bytes: Zeroizing<Vec<u8>>,
-    extractable: Extractability,
-    usages: Vec<KeyUsage>,
-}
-
-impl KeyMaterial {
-    fn new(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        if usages.is_empty() {
-            return Err(Error::Syntax);
-        }
-        Ok(Self { bytes: Zeroizing::new(bytes.to_vec()), extractable, usages: usages.to_vec() })
-    }
-
-    fn export(&self) -> Result<Vec<u8>, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
-        Ok(self.bytes.to_vec())
-    }
-
-    fn require(&self, usage: KeyUsage) -> Result<(), Error> {
-        if self.usages.contains(&usage) { Ok(()) } else { Err(Error::InvalidAccess) }
-    }
-}
-
-/// An AES-CBC key with Web Crypto usage and extractability restrictions.
-/// The provider supports 128- and 256-bit keys; 192-bit keys return `Operation`.
-pub struct AesCbcKey(KeyMaterial);
-
-impl std::fmt::Debug for AesCbcKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AesCbcKey([REDACTED])") }
-}
-
-impl AesCbcKey {
-    /// Generates a key using the system RNG.
-    pub fn generate(length_bits: u16, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
-        if !matches!(length_bits, 128 | 256) { return Err(Error::Operation); }
-        if usages.is_empty() { return Err(Error::Syntax); }
-        let bytes = random_key_bytes(u32::from(length_bits))?;
-        Ok(Self(KeyMaterial { bytes, extractable, usages }))
-    }
-
-    pub fn length_bits(&self) -> usize { self.0.bytes.len() * 8 }
-    pub fn usages(&self) -> &[KeyUsage] { &self.0.usages }
-
-    pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
-        match bytes.len() { 16 | 32 => Ok(Self(KeyMaterial::new(bytes, extractable, &usages)?)), 24 => Err(Error::Operation), _ => Err(Error::Data) }
-    }
-
-    /// Imports a symmetric JWK after Web IDL conversion.
-    pub fn import_jwk(input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
-        let bytes = jwk::import(input, extractable, &usages, "enc")?;
-        let alg = match bytes.len() { 16 => "A128CBC", 24 => "A192CBC", 32 => "A256CBC", _ => return Err(Error::Data) };
-        if input.alg.as_deref().is_some_and(|value| value != alg) { return Err(Error::Data); }
-        Self::import_raw(&bytes, extractable, &usages)
-    }
-
-    /// Exports the key as a symmetric JWK if it is extractable.
-    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
-        let bytes = Zeroizing::new(self.0.export()?);
-        Ok(jwk::export(&bytes, &self.0.usages, if bytes.len() == 16 { "A128CBC" } else { "A256CBC" }))
-    }
-
-    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { self.0.export() }
-
-    /// Encrypts with AES-CBC and PKCS#7 padding. The caller supplies a fresh unpredictable IV.
-    pub fn encrypt(&self, iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.require(KeyUsage::Encrypt)?;
-        self.encrypt_cbc(iv, plaintext)
-    }
-
-    /// Wraps key bytes already exported under their extractability policy.
-    pub fn wrap_key(&self, iv: &[u8], exported_key: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.require(KeyUsage::WrapKey)?;
-        self.encrypt_cbc(iv, exported_key)
-    }
-
-    fn encrypt_cbc(&self, iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        let iv = iv.try_into().map_err(|_| Error::Operation)?;
-        let padding = 16 - plaintext.len() % 16;
-        let size = plaintext.len().checked_add(padding).ok_or(Error::Operation)?;
-        let mut result = Vec::new();
-        result.try_reserve_exact(size).map_err(|_| Error::Operation)?;
-        result.extend_from_slice(plaintext);
-        result.resize(size, padding as u8);
-        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.encrypt(iv, &mut result).map_err(|_| Error::Operation)?;
-        Ok(result)
-    }
-
-    /// Decrypts AES-CBC and verifies PKCS#7 padding. CBC does not authenticate ciphertext.
-    pub fn decrypt(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.require(KeyUsage::Decrypt)?;
-        self.decrypt_cbc(iv, ciphertext).map(|mut plain| std::mem::take(&mut *plain))
-    }
-
-    pub fn unwrap_key(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.0.require(KeyUsage::UnwrapKey)?;
-        self.decrypt_cbc(iv, ciphertext)
-    }
-
-    fn decrypt_cbc(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let iv = iv.try_into().map_err(|_| Error::Operation)?;
-        if ciphertext.is_empty() || ciphertext.len() % 16 != 0 { return Err(Error::Operation); }
-        let mut result = Zeroizing::new(ciphertext.to_vec());
-        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.decrypt(iv, &mut result).map_err(|_| Error::Operation)?;
-        let padding = result[result.len() - 1];
-        let mut invalid = u8::from(padding == 0 || padding > 16);
-        for offset in 0..16 {
-            let mask = ((offset as u16).wrapping_sub(u16::from(padding)) >> 8) as u8;
-            invalid |= (result[result.len() - 1 - offset] ^ padding) & mask;
-        }
-        if invalid != 0 { return Err(Error::Operation); }
-        let plain_length = result.len() - usize::from(padding);
-        result[plain_length..].zeroize();
-        result.truncate(plain_length);
-        Ok(result)
-    }
-}
-
-/// A raw AES-GCM key with Web Crypto usage and extractability restrictions.
-///
-/// Hydrogen supports 128- and 256-bit keys.
-pub struct AesGcmKey(KeyMaterial);
-
-impl std::fmt::Debug for AesGcmKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AesGcmKey([REDACTED])") }
-}
-
-impl AesGcmKey {
-    /// Generates a 128- or 256-bit key using the system RNG.
-    pub fn generate(length_bits: u16, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
-        if !matches!(length_bits, 128 | 256) { return Err(Error::Operation); }
-        if usages.is_empty() { return Err(Error::Syntax); }
-        let bytes = random_key_bytes(u32::from(length_bits))?;
-        Ok(Self(KeyMaterial { bytes, extractable, usages }))
-    }
-
-    pub fn length_bits(&self) -> usize { self.0.bytes.len() * 8 }
-    pub fn usages(&self) -> &[KeyUsage] { &self.0.usages }
-
-    pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        if usages.iter().any(|u| !matches!(u, KeyUsage::Encrypt | KeyUsage::Decrypt | KeyUsage::WrapKey | KeyUsage::UnwrapKey)) {
-            return Err(Error::Syntax);
-        }
-        match bytes.len() {
-            16 | 32 => Ok(Self(KeyMaterial::new(bytes, extractable, usages)?)),
-            24 => Err(Error::Operation),
-            _ => Err(Error::Data),
-        }
-    }
-
-    /// Imports a symmetric JWK after Web IDL conversion.
-    pub fn import_jwk(input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        if usages.iter().any(|u| !matches!(u, KeyUsage::Encrypt | KeyUsage::Decrypt | KeyUsage::WrapKey | KeyUsage::UnwrapKey)) { return Err(Error::Syntax); }
-        let bytes = jwk::import(input, extractable, usages, "enc")?;
-        let alg = match bytes.len() { 16 => "A128GCM", 24 => "A192GCM", 32 => "A256GCM", _ => return Err(Error::Data) };
-        if input.alg.as_deref().is_some_and(|value| value != alg) { return Err(Error::Data); }
-        Self::import_raw(&bytes, extractable, usages)
-    }
-
-    /// Exports the key as a symmetric JWK if it is extractable.
-    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
-        let bytes = Zeroizing::new(self.0.export()?);
-        Ok(jwk::export(&bytes, &self.0.usages, if bytes.len() == 16 { "A128GCM" } else { "A256GCM" }))
-    }
-
-    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { self.0.export() }
-
-    pub fn encrypt(&self, iv: &[u8], aad: &[u8], tag_bits: u16, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.require(KeyUsage::Encrypt)?;
-        self.encrypt_gcm(iv, aad, tag_bits, plaintext)
-    }
-
-    /// Wraps key bytes already exported under their extractability policy.
-    pub fn wrap_key(&self, iv: &[u8], aad: &[u8], tag_bits: u16, exported_key: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.require(KeyUsage::WrapKey)?;
-        self.encrypt_gcm(iv, aad, tag_bits, exported_key)
-    }
-
-    fn encrypt_gcm(&self, iv: &[u8], aad: &[u8], tag_bits: u16, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        let tag_bytes = gcm_tag_bytes(tag_bits)?;
-        validate_gcm_sizes(iv, aad, plaintext.len())?;
-        let mut result = plaintext.to_vec();
-        let tag = if let (Ok(nonce), 16) = (iv.try_into(), tag_bytes) {
-            let mut tag = [0; 16];
-            AesGcm::new(&self.0.bytes).encrypt(nonce, aad, &mut result, &mut tag);
-            tag
-        } else {
-            aes_gcm_parameters::Gcm::new(&self.0.bytes, iv)?.encrypt(aad, &mut result)
-        };
-        result.extend_from_slice(&tag[..tag_bytes]);
-        Ok(result)
-    }
-
-    pub fn decrypt(&self, iv: &[u8], aad: &[u8], tag_bits: u16, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
-        self.0.require(KeyUsage::Decrypt)?;
-        self.decrypt_gcm(iv, aad, tag_bits, ciphertext).map(|mut plain| std::mem::take(&mut *plain))
-    }
-
-    pub fn unwrap_key(&self, iv: &[u8], aad: &[u8], tag_bits: u16, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.0.require(KeyUsage::UnwrapKey)?;
-        self.decrypt_gcm(iv, aad, tag_bits, ciphertext)
-    }
-
-    fn decrypt_gcm(&self, iv: &[u8], aad: &[u8], tag_bits: u16, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let tag_bytes = gcm_tag_bytes(tag_bits)?;
-        let split = ciphertext.len().checked_sub(tag_bytes).ok_or(Error::Operation)?;
-        validate_gcm_sizes(iv, aad, split)?;
-        let (ciphertext, tag) = ciphertext.split_at(split);
-        let mut result = Zeroizing::new(ciphertext.to_vec());
-        if let (Ok(nonce), 16) = (iv.try_into(), tag_bytes) {
-            AesGcm::new(&self.0.bytes).decrypt(nonce, aad, &mut result, tag).map_err(|_| Error::Operation)?;
-        } else {
-            aes_gcm_parameters::Gcm::new(&self.0.bytes, iv)?.decrypt(aad, &mut result, tag)?;
-        }
-        Ok(result)
-    }
-}
-
-fn gcm_tag_bytes(tag_bits: u16) -> Result<usize, Error> {
-    if !matches!(tag_bits, 32 | 64 | 96 | 104 | 112 | 120 | 128) { return Err(Error::Operation); }
-    Ok(usize::from(tag_bits / 8))
-}
-
-fn validate_gcm_sizes(iv: &[u8], aad: &[u8], data_len: usize) -> Result<(), Error> {
-    if iv.is_empty() || (data_len as u64) > (1u64 << 36) - 32 || (aad.len() as u64) > u64::MAX / 8 || (iv.len() as u64) > u64::MAX / 8 {
-        return Err(Error::Operation);
-    }
-    Ok(())
-}
-
 /// A raw HMAC key with an associated SHA hash and restricted usages.
 pub struct HmacKey {
     material: KeyMaterial,
@@ -369,16 +107,18 @@ impl std::fmt::Debug for HmacKey {
 impl HmacKey {
     /// Generates a key using the system RNG; omitted length selects the hash block size.
     pub fn generate(hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, &[KeyUsage::Sign, KeyUsage::Verify])?;
-        let length_bits = length_bits.unwrap_or(match hash { HashAlgorithm::Sha1 | HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 });
-        if length_bits == 0 { return Err(Error::Operation); }
-        if usages.is_empty() { return Err(Error::Syntax); }
+        let usages = permitted_usages(usages, HMAC_USAGES)?;
+        let length_bits = length_bits.unwrap_or(block_bits(hash));
+        if length_bits == 0 { return Err(Error::HmacGenerateLengthZero); }
         let bytes = random_key_bytes(length_bits)?;
+        require_some_usage(&usages)?;
         Ok(Self { material: KeyMaterial { bytes, extractable, usages }, hash, length_bits: length_bits as usize })
     }
 
     pub fn length_bits(&self) -> usize { self.length_bits }
+    pub fn hash(&self) -> HashAlgorithm { self.hash }
     pub fn usages(&self) -> &[KeyUsage] { &self.material.usages }
+    pub fn extractability(&self) -> Extractability { self.material.extractable }
 
     pub fn import_raw(bytes: &[u8], hash: HashAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         Self::import_raw_with_length(bytes, hash, None, extractable, usages)
@@ -387,11 +127,11 @@ impl HmacKey {
     /// Imports a raw HMAC key with an optional bit length, masking unused low bits.
     /// A specified length must be nonzero and occupy the final input byte.
     pub fn import_raw_with_length(bytes: &[u8], hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        if usages.iter().any(|u| !matches!(u, KeyUsage::Sign | KeyUsage::Verify)) { return Err(Error::Syntax); }
-        if bytes.is_empty() { return Err(Error::Data); }
+        let usages = permitted_usages(usages, HMAC_USAGES)?;
+        if bytes.is_empty() { return Err(Error::HmacEmptyKey); }
         let length_bits = match length_bits {
             Some(length) if length != 0 && (length as usize).div_ceil(8) == bytes.len() => length as usize,
-            Some(_) => return Err(Error::Data),
+            Some(_) => return Err(Error::HmacImportLength),
             None => bytes.len().checked_mul(8).ok_or(Error::Data)?,
         };
         let mut material = KeyMaterial::new(bytes, extractable, usages)?;
@@ -407,17 +147,20 @@ impl HmacKey {
     /// Imports a symmetric JWK with an optional bit length after Web IDL conversion.
     /// A specified length must be nonzero and occupy the final decoded byte.
     pub fn import_jwk_with_length(input: &JsonWebKey, hash: HashAlgorithm, length_bits: Option<u32>, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        if usages.iter().any(|u| !matches!(u, KeyUsage::Sign | KeyUsage::Verify)) { return Err(Error::Syntax); }
-        let bytes = jwk::import(input, extractable, usages, "sig")?;
-        if bytes.is_empty() { return Err(Error::Data); }
-        if input.alg.as_deref().is_some_and(|value| value != hmac_alg(hash)) { return Err(Error::Data); }
-        Self::import_raw_with_length(&bytes, hash, length_bits, extractable, usages)
+        let usages = permitted_usages(usages, HMAC_USAGES)?;
+        input.check_policy(Expected { kty: JwkKeyType::Oct, extractable, usages: &usages })?;
+        let bytes = input.bytes("k")?;
+        input.check_algorithm(&[hmac_alg(hash)])?;
+        Self::import_raw_with_length(&bytes, hash, length_bits, extractable, &usages)
     }
 
     /// Exports the key as a symmetric JWK if it is extractable.
     pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
         let bytes = Zeroizing::new(self.material.export()?);
-        Ok(jwk::export(&bytes, &self.material.usages, hmac_alg(self.hash)))
+        let mut jwk = JsonWebKey::exported(JwkKeyType::Oct, &self.material.usages);
+        jwk.set_bytes("k", &bytes);
+        jwk.set_string("alg", hmac_alg(self.hash));
+        Ok(jwk)
     }
 
     pub fn export_raw(&self) -> Result<Vec<u8>, Error> { self.material.export() }
@@ -426,9 +169,9 @@ impl HmacKey {
         self.material.require(KeyUsage::Sign)?;
         Ok(match self.hash {
             HashAlgorithm::Sha1 => sign_sha1(&self.material.bytes, data),
-            HashAlgorithm::Sha256 => sign::<Sha256>(&self.material.bytes, data),
-            HashAlgorithm::Sha384 => sign::<Sha384>(&self.material.bytes, data),
-            HashAlgorithm::Sha512 => sign::<Sha512>(&self.material.bytes, data),
+            HashAlgorithm::Sha256 => hmac_tag::<Sha256>(&self.material.bytes, data),
+            HashAlgorithm::Sha384 => hmac_tag::<Sha384>(&self.material.bytes, data),
+            HashAlgorithm::Sha512 => hmac_tag::<Sha512>(&self.material.bytes, data),
         })
     }
 
@@ -440,11 +183,18 @@ impl HmacKey {
                 hmac.update(data);
                 hmac.verify_slice(signature).is_ok()
             }
-            HashAlgorithm::Sha256 => verify::<Sha256>(&self.material.bytes, signature, data),
-            HashAlgorithm::Sha384 => verify::<Sha384>(&self.material.bytes, signature, data),
-            HashAlgorithm::Sha512 => verify::<Sha512>(&self.material.bytes, signature, data),
+            HashAlgorithm::Sha256 => hmac_matches::<Sha256>(&self.material.bytes, signature, data),
+            HashAlgorithm::Sha384 => hmac_matches::<Sha384>(&self.material.bytes, signature, data),
+            HashAlgorithm::Sha512 => hmac_matches::<Sha512>(&self.material.bytes, signature, data),
         })
     }
+}
+
+const HMAC_USAGES: &[KeyUsage] = &[KeyUsage::Sign, KeyUsage::Verify];
+const KDF_USAGES: &[KeyUsage] = &[KeyUsage::DeriveKey, KeyUsage::DeriveBits];
+
+fn block_bits(hash: HashAlgorithm) -> u32 {
+    match hash { HashAlgorithm::Sha1 | HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 }
 }
 
 fn hmac_alg(hash: HashAlgorithm) -> &'static str {
@@ -457,13 +207,13 @@ fn sign_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
     hmac.finalize().into_bytes().to_vec()
 }
 
-fn sign<H: Hash>(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_tag<H: Hash>(key: &[u8], data: &[u8]) -> Vec<u8> {
     let mut hmac = Hmac::<H>::new(key);
     hmac.update(data);
     hmac.finish().as_ref().to_vec()
 }
 
-fn verify<H: Hash>(key: &[u8], signature: &[u8], data: &[u8]) -> bool {
+fn hmac_matches<H: Hash>(key: &[u8], signature: &[u8], data: &[u8]) -> bool {
     let mut hmac = Hmac::<H>::new(key);
     hmac.update(data);
     hmac.verify(signature).is_ok()
@@ -478,29 +228,34 @@ impl std::fmt::Debug for HkdfKey {
 
 impl HkdfKey {
     pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        if extractable == Extractability::Extractable || usages.iter().any(|u| !matches!(u, KeyUsage::DeriveBits | KeyUsage::DeriveKey)) {
-            return Err(Error::Syntax);
-        }
+        let usages = permitted_usages(usages, KDF_USAGES)?;
+        if extractable == Extractability::Extractable { return Err(Error::ExtractableKdfKey); }
         Ok(Self(KeyMaterial::new(bytes, Extractability::NonExtractable, usages)?))
     }
 
-    pub fn derive_bits(&self, hash: HashAlgorithm, salt: &[u8], info: &[u8], length_bits: usize) -> Result<Vec<u8>, Error> {
+    pub fn usages(&self) -> &[KeyUsage] { &self.0.usages }
+
+    /// Derives a byte-aligned number of bits. An omitted length is rejected.
+    pub fn derive_bits(&self, params: HkdfParameters<'_>, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::DeriveBits)?;
-        self.derive(HkdfParameters { hash, salt, info }, length_bits)
-            .map(|mut bytes| std::mem::take(&mut *bytes))
+        self.derive(params, length_bits).map(|mut bytes| std::mem::take(&mut *bytes))
     }
 
     pub fn derive_key(&self, params: HkdfParameters<'_>, algorithm: DerivedKeyAlgorithm,
-                      extractable: Extractability, usages: &[KeyUsage]) -> Result<DerivedKey, Error> {
+                      extractable: Extractability, usages: &[KeyUsage]) -> Result<CryptoKey, Error> {
         self.0.require(KeyUsage::DeriveKey)?;
-        let bytes = self.derive(params, algorithm.length_bits()?)?;
-        algorithm.import(&bytes, extractable, usages)
+        subtle_crypto::derived_key(algorithm, extractable, usages, |length| self.derive(params, length))
     }
 
-    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { Err(Error::Unsupported) }
+    /// HKDF keys cannot be exported in Web Crypto.
+    ///
+    /// # Errors
+    /// Always returns [`Error::KdfExport`].
+    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { Err(Error::KdfExport(KdfAlgorithm::Hkdf)) }
 
-    fn derive(&self, params: HkdfParameters<'_>, length: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
-        if !length.is_multiple_of(8) { return Err(Error::Operation); }
+    fn derive(&self, params: HkdfParameters<'_>, length: Option<usize>) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let length = length.ok_or(Error::HkdfLengthMissing)?;
+        if !length.is_multiple_of(8) { return Err(Error::HkdfLengthNotByte); }
         match params.hash {
             HashAlgorithm::Sha1 => hkdf_expand(20, length / 8, &self.0.bytes, params, |key, parts, out| {
                 let mut hmac = Sha1Hmac::<Sha1>::new_from_slice(key).expect("HMAC accepts any key length");
@@ -536,7 +291,7 @@ fn hkdf<H: Hash>(key: &[u8], params: HkdfParameters<'_>, length: usize) -> Resul
 
 fn hkdf_expand(digest_size: usize, length: usize, input: &[u8], params: HkdfParameters<'_>,
                mac: impl Fn(&[u8], &[&[u8]], &mut [u8])) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let blocks = u8::try_from(length.div_ceil(digest_size)).map_err(|_| Error::Operation)?;
+    let blocks = u8::try_from(length.div_ceil(digest_size)).map_err(|_| Error::HkdfLengthTooLong)?;
     let mut output = Zeroizing::new(Vec::with_capacity(length));
     let mut key = Zeroizing::new(vec![0; digest_size]);
     mac(params.salt, &[input], &mut key);
@@ -578,78 +333,36 @@ impl std::fmt::Debug for Pbkdf2Key {
 impl Pbkdf2Key {
     /// Imports password bytes. PBKDF2 keys must be nonextractable.
     pub fn import_raw(bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, &[KeyUsage::DeriveKey, KeyUsage::DeriveBits])?;
-        if extractable == Extractability::Extractable { return Err(Error::Syntax); }
-        Ok(Self(KeyMaterial::new(bytes, Extractability::NonExtractable, &usages)?))
+        let usages = permitted_usages(usages, KDF_USAGES)?;
+        if extractable == Extractability::Extractable { return Err(Error::ExtractableKdfKey); }
+        Ok(Self(KeyMaterial::new(bytes, Extractability::NonExtractable, usages)?))
     }
 
-    /// Derives a byte-aligned number of bits. An omitted length returns `Operation`.
-    pub fn derive_bits(&self, hash: Pbkdf2Hash, salt: &[u8], iterations: u32, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
+    pub fn usages(&self) -> &[KeyUsage] { &self.0.usages }
+
+    /// Derives a byte-aligned number of bits. An omitted length is rejected.
+    pub fn derive_bits(&self, params: Pbkdf2Parameters<'_>, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
         self.0.require(KeyUsage::DeriveBits)?;
-        let length = length_bits.ok_or(Error::Operation)?;
-        self.derive(hash, salt, iterations, length)
+        self.derive(params, length_bits).map(|mut bytes| std::mem::take(&mut *bytes))
     }
 
     pub fn derive_key(&self, params: Pbkdf2Parameters<'_>, algorithm: DerivedKeyAlgorithm,
-                      extractable: Extractability, usages: &[KeyUsage]) -> Result<DerivedKey, Error> {
+                      extractable: Extractability, usages: &[KeyUsage]) -> Result<CryptoKey, Error> {
         self.0.require(KeyUsage::DeriveKey)?;
-        let bytes = Zeroizing::new(self.derive(params.hash, params.salt, params.iterations, algorithm.length_bits()?)?);
-        algorithm.import(&bytes, extractable, usages)
-    }
-
-    /// Derives an AES-GCM key using the password's derive-key permission.
-    ///
-    /// # Errors
-    /// Rejects invalid usage, unsupported key lengths and invalid PBKDF2 parameters.
-    pub fn derive_aes_gcm(&self, params: Pbkdf2Parameters<'_>, length_bits: u16,
-        extractable: Extractability, usages: &[KeyUsage]) -> Result<AesGcmKey, Error> {
-        let (bytes, usages) = self.derive_aes_material(params, length_bits, usages)?;
-        AesGcmKey::import_raw(&bytes, extractable, &usages)
-    }
-
-    /// Derives an AES-CBC key using the password's derive-key permission.
-    ///
-    /// # Errors
-    /// Rejects invalid usage, unsupported key lengths and invalid PBKDF2 parameters.
-    pub fn derive_aes_cbc(&self, params: Pbkdf2Parameters<'_>, length_bits: u16,
-        extractable: Extractability, usages: &[KeyUsage]) -> Result<AesCbcKey, Error> {
-        let (bytes, usages) = self.derive_aes_material(params, length_bits, usages)?;
-        AesCbcKey::import_raw(&bytes, extractable, &usages)
-    }
-
-    fn derive_aes_material(&self, params: Pbkdf2Parameters<'_>, length_bits: u16,
-        usages: &[KeyUsage]) -> Result<(Zeroizing<Vec<u8>>, Vec<KeyUsage>), Error> {
-        self.0.require(KeyUsage::DeriveKey)?;
-        let usages = ordered_usages(usages, &[KeyUsage::Encrypt, KeyUsage::Decrypt, KeyUsage::WrapKey, KeyUsage::UnwrapKey])?;
-        if usages.is_empty() { return Err(Error::Syntax); }
-        if !matches!(length_bits, 128 | 256) { return Err(Error::Operation); }
-        let bytes = Zeroizing::new(self.derive(params.hash, params.salt, params.iterations, usize::from(length_bits))?);
-        Ok((bytes, usages))
-    }
-
-    /// Derives an HMAC key, using the hash block size when the length is omitted.
-    ///
-    /// # Errors
-    /// Rejects invalid usage, zero or non-byte-aligned lengths and invalid PBKDF2 parameters.
-    pub fn derive_hmac(&self, params: Pbkdf2Parameters<'_>, hash: HashAlgorithm, length_bits: Option<u32>,
-        extractable: Extractability, usages: &[KeyUsage]) -> Result<HmacKey, Error> {
-        self.0.require(KeyUsage::DeriveKey)?;
-        let usages = ordered_usages(usages, &[KeyUsage::Sign, KeyUsage::Verify])?;
-        if usages.is_empty() { return Err(Error::Syntax); }
-        let length = length_bits.unwrap_or(match hash { HashAlgorithm::Sha1 | HashAlgorithm::Sha256 => 512, HashAlgorithm::Sha384 | HashAlgorithm::Sha512 => 1024 });
-        if length == 0 { return Err(Error::Type); }
-        let bytes = Zeroizing::new(self.derive(params.hash, params.salt, params.iterations, length as usize)?);
-        HmacKey::import_raw_with_length(&bytes, hash, Some(length), extractable, &usages)
+        subtle_crypto::derived_key(algorithm, extractable, usages, |length| self.derive(params, length))
     }
 
     /// PBKDF2 password keys cannot be exported in Web Crypto.
     ///
     /// # Errors
-    /// Always returns [`Error::Unsupported`].
-    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { Err(Error::Unsupported) }
+    /// Always returns [`Error::KdfExport`].
+    pub fn export_raw(&self) -> Result<Vec<u8>, Error> { Err(Error::KdfExport(KdfAlgorithm::Pbkdf2)) }
 
-    fn derive(&self, hash: Pbkdf2Hash, salt: &[u8], iterations: u32, length: usize) -> Result<Vec<u8>, Error> {
-        if !length.is_multiple_of(8) || iterations == 0 { return Err(Error::Operation); }
+    fn derive(&self, params: Pbkdf2Parameters<'_>, length: Option<usize>) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let Pbkdf2Parameters { hash, salt, iterations } = params;
+        let length = length.ok_or(Error::Pbkdf2LengthMissing)?;
+        if !length.is_multiple_of(8) { return Err(Error::Pbkdf2LengthNotByte); }
+        if iterations == 0 { return Err(Error::Pbkdf2NoIterations); }
         match hash {
             Pbkdf2Hash::Sha1 => {
                 let mac = Sha1Hmac::<Sha1>::new_from_slice(&self.0.bytes).expect("HMAC accepts any key length");
@@ -665,7 +378,7 @@ impl Pbkdf2Key {
             Pbkdf2Hash::Sha256 => pbkdf2::<Sha256>(&self.0.bytes, salt, iterations, length / 8),
             Pbkdf2Hash::Sha384 => pbkdf2::<Sha384>(&self.0.bytes, salt, iterations, length / 8),
             Pbkdf2Hash::Sha512 => pbkdf2::<Sha512>(&self.0.bytes, salt, iterations, length / 8),
-        }
+        }.map(Zeroizing::new)
     }
 }
 

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use web_crypto::{DerivedKeyAlgorithm, EcAlgorithm, EcJsonWebKey, EcKeyPair, EcPrivateKey, EcPublicKey, Error, Extractability::*, HashAlgorithm, KeyUsage, NamedCurve};
+use web_crypto::{DerivedKeyAlgorithm, EcAlgorithm, EcKeyPair, EcPrivateKey, EcPublicKey, Error, ExportedKey, Extractability::*, HashAlgorithm, JsonWebKey, KeyFormat, KeyUsage, NamedCurve, export_key};
 
 #[derive(Deserialize)]
 enum Algorithm {
@@ -16,6 +16,8 @@ enum Curve {
     P256,
     #[serde(rename = "P-384")]
     P384,
+    #[serde(rename = "P-521")]
+    P521,
 }
 
 #[derive(Deserialize)]
@@ -65,15 +67,13 @@ fn usage_names(usages: &[KeyUsage]) -> Vec<&'static str> {
     }).collect()
 }
 
-fn jwk_value(jwk: &EcJsonWebKey) -> Value {
-    let mut value = json!({"kty": jwk.kty, "crv": jwk.crv, "x": jwk.x, "y": jwk.y, "ext": jwk.ext, "key_ops": jwk.key_ops});
-    if let Some(d) = &jwk.d { value["d"] = json!(d); }
-    value
+fn jwk_value(jwk: &JsonWebKey) -> Value {
+    serde_json::from_slice(&jwk.to_json()).expect("an exported JWK is JSON")
 }
 
 fn observe(case: Case) -> Result<Value, Error> {
     use KeyUsage::{DeriveBits, DeriveKey, Encrypt, Sign, Verify};
-    let curve = match case.curve { Curve::P256 => NamedCurve::P256, Curve::P384 => NamedCurve::P384 };
+    let curve = match case.curve { Curve::P256 => NamedCurve::P256, Curve::P384 => NamedCurve::P384, Curve::P521 => NamedCurve::P521 };
     let hash = match case.hash {
         Hash::Sha1 => HashAlgorithm::Sha1, Hash::Sha256 => HashAlgorithm::Sha256,
         Hash::Sha384 => HashAlgorithm::Sha384, Hash::Sha512 => HashAlgorithm::Sha512,
@@ -98,7 +98,7 @@ fn observe(case: Case) -> Result<Value, Error> {
         Operation::PrivateFormats => {
             let jwk = private()?.export_jwk()?;
             let mut input = jwk.clone();
-            if case.flag { input.x.clone_from(&input.y); }
+            if case.flag { input.set_string("x", jwk.string("y").expect("an EC JWK has y")); }
             let imported = EcPrivateKey::import_jwk(algorithm, &input, Extractable, private_usages)?;
             Ok(json!([jwk_value(&jwk), imported.export_pkcs8()?]))
         }
@@ -120,9 +120,10 @@ fn observe(case: Case) -> Result<Value, Error> {
         }
         Operation::DeriveBits => Ok(json!(private()?.derive_bits(&public()?, case.bits.map(usize::from))?)),
         Operation::DeriveKey => {
-            let algorithm = DerivedKeyAlgorithm::AesGcm(case.bits.ok_or(Error::Type)?);
+            let algorithm = DerivedKeyAlgorithm::AesGcm(case.bits.expect("deriveKey cases name a length"));
             let key = private()?.derive_key(&public()?, algorithm, Extractable, &[Encrypt])?;
-            Ok(json!(key.export_raw()?))
+            let ExportedKey::Bytes(raw) = export_key(KeyFormat::Raw, &key)? else { unreachable!("raw export yields bytes") };
+            Ok(json!(raw))
         }
     }
 }
@@ -131,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cases: Vec<Case> = serde_json::from_reader(std::io::stdin().lock())?;
     let results: Vec<_> = cases.into_iter().map(|case| match observe(case) {
         Ok(value) => json!({"ok": value}),
-        Err(error) => json!({"error": format!("{error}Error")}),
+        Err(error) => json!({"error": error.name()}),
     }).collect();
     serde_json::to_writer(std::io::stdout().lock(), &results)?;
     Ok(())

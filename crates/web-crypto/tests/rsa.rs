@@ -30,7 +30,8 @@ fn hydrogen_rsa_known_answers() {
     assert_eq!(oaep.decrypt(b"wrong label", &bytes(&anchor, "oaep")), Err(Error::Operation));
 
     let mut malformed = oaep.export_jwk().unwrap();
-    malformed.qi.clone_from(&malformed.dp);
+    let dp = malformed.string("dp").unwrap().to_string();
+    malformed.set_string("qi", dp);
     assert_eq!(RsaPrivateKey::import_jwk(algorithm, &malformed, Extractable, &[Decrypt]).unwrap_err(), Error::Data);
 }
 
@@ -39,7 +40,7 @@ fn rsa_generation_uses_hydrogen_minimum_and_exponents() {
     let algorithm = RsaAlgorithm::Pss(Sha256);
     let keys = RsaKeyPair::generate(algorithm, 512, &[0, 3], Extractable, &[Sign, Verify]).unwrap();
     assert_eq!(keys.public_key.modulus_bits(), 512);
-    assert_eq!(keys.public_key.export_jwk().unwrap().e.as_deref(), Some("Aw"));
-    assert_eq!(RsaKeyPair::generate(algorithm, 512, &[17], Extractable, &[Sign, Verify]).unwrap_err(), Error::Operation);
-    assert_eq!(RsaKeyPair::generate(algorithm, 513, &[3], Extractable, &[Sign, Verify]).unwrap_err(), Error::Operation);
+    assert_eq!(keys.public_key.export_jwk().unwrap().string("e"), Some("Aw"));
+    assert_eq!(RsaKeyPair::generate(algorithm, 512, &[17], Extractable, &[Sign, Verify]).unwrap_err(), Error::RsaPublicExponent);
+    assert_eq!(RsaKeyPair::generate(algorithm, 513, &[3], Extractable, &[Sign, Verify]).unwrap_err(), Error::RsaModulusLength);
 }

@@ -7,12 +7,14 @@ import random
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from typing import TypedDict
 
 from compare import ROOT, frozen, origin
 from ec_cases import cases_for as ec_cases
 from okp_cases import cases_for as okp_cases
 from rsa_cases import cases_for as rsa_cases
+from script_cases import cases_for as script_cases
 from symmetric_cases import cases_for as symmetric_cases
 
 
@@ -89,7 +91,7 @@ def fuzz_count() -> int:
 
 
 def hydrogen_results(browser: Path, short: Path, fixture: str,
-                     cases: list[AesCase] | list[dict[str, object]], extra: object = None) -> list[object]:
+                     cases: Sequence[object], extra: object = None) -> list[object]:
     actual: list[object] = []
     with origin() as url:
         for start in range(0, len(cases), 1000):
@@ -104,7 +106,7 @@ def hydrogen_results(browser: Path, short: Path, fixture: str,
     return actual
 
 
-def rust_results(example: str, cases: list[AesCase] | list[dict[str, object]]) -> list[object]:
+def rust_results(example: str, cases: Sequence[object]) -> list[object]:
     candidate = subprocess.run(
         ['cargo', 'run', '--quiet', '--locked', '--offline', '--target', 'x86_64-unknown-linux-musl',
          '-p', 'web-crypto', '--example', example],
@@ -116,7 +118,7 @@ def rust_results(example: str, cases: list[AesCase] | list[dict[str, object]]) -
     return result
 
 
-def compare_results(lane: str, label: str, cases: list[AesCase] | list[dict[str, object]],
+def compare_results(lane: str, label: str, cases: Sequence[object],
                     expected: list[object], actual: list[object]) -> None:
     differences = [f'{index} {cases[index]}: Rust={rust}, Hydrogen={hydrogen}'
                    for index, (rust, hydrogen) in enumerate(zip(expected, actual, strict=True)) if rust != hydrogen]
@@ -126,7 +128,7 @@ def compare_results(lane: str, label: str, cases: list[AesCase] | list[dict[str,
 
 
 def compare_suite(lane: str, label: str, browser: Path, short: Path, fixture: str, example: str,
-                  cases: list[AesCase] | list[dict[str, object]]) -> None:
+                  cases: Sequence[object]) -> None:
     compare_results(lane, label, cases, rust_results(example, cases), hydrogen_results(browser, short, fixture, cases))
 
 
@@ -180,6 +182,8 @@ def main() -> None:
                       rsa_cases(lane, count), anchors)
         compare_suite(lane, 'symmetric parameter and UUID', browser, short, 'symmetric-parameters.js',
                       'symmetric_parameters_parity', symmetric_cases(lane, count))
+        compare_suite(lane, 'parameter, format, usage and rejection', browser, short, 'script.js',
+                      'script_parity', script_cases(lane, count))
     finally:
         short.unlink()
 

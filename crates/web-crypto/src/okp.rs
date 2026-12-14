@@ -5,7 +5,9 @@ use pkcs8::der::{Decode, Encode};
 use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef, Version};
 use zeroize::Zeroizing;
 
-use crate::{DerivedKey, DerivedKeyAlgorithm, Error, Extractability, KeyUsage, jwk, mask_partial_byte, ordered_usages};
+use crate::jwk::{Expected, JwkKeyType};
+use crate::key::{permitted_usages, require_some_usage};
+use crate::{CryptoKey, DerivedKeyAlgorithm, Error, Extractability, JsonWebKey, KeyUsage, mask_partial_byte, subtle_crypto};
 
 /// Web Crypto algorithms whose keys use the JWK OKP representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,7 +17,8 @@ pub enum OkpAlgorithm {
 }
 
 impl OkpAlgorithm {
-    fn name(self) -> &'static str {
+    /// The algorithm and JWK `crv` name.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Ed25519 => "Ed25519",
             Self::X25519 => "X25519",
@@ -43,58 +46,32 @@ impl OkpAlgorithm {
             Self::X25519 => &[],
         }
     }
-}
 
-/// OKP JSON Web Key fields after Web IDL conversion.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct OkpJsonWebKey {
-    pub kty: Option<String>,
-    pub crv: Option<String>,
-    pub x: Option<String>,
-    pub d: Option<String>,
-    pub alg: Option<String>,
-    pub key_use: Option<String>,
-    pub key_ops: Option<Vec<String>>,
-    pub ext: Option<bool>,
-}
-
-impl std::fmt::Debug for OkpJsonWebKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OkpJsonWebKey").field("crv", &self.crv).finish_non_exhaustive()
-    }
-}
-
-impl OkpJsonWebKey {
-    fn validate(&self, algorithm: OkpAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<[u8; 32], Error> {
-        if self.kty.as_deref() != Some("OKP") || self.crv.as_deref() != Some(algorithm.name()) {
-            return Err(Error::Data);
-        }
-        let key_use = match algorithm {
-            OkpAlgorithm::Ed25519 => {
-                if self.alg.as_deref().is_some_and(|alg| alg != "Ed25519" && alg != "EdDSA") {
-                    return Err(Error::Data);
-                }
-                "sig"
-            }
-            OkpAlgorithm::X25519 => "enc",
-        };
-        jwk::validate_policy(self.key_use.as_deref(), self.key_ops.as_deref(), self.ext, extractable, usages, key_use)?;
-        let x = jwk::decode(self.x.as_deref().ok_or(Error::Data)?)?;
-        x.as_slice().try_into().map_err(|_| Error::Data)
-    }
-
-    fn export(algorithm: OkpAlgorithm, public: &[u8; 32], usages: &[KeyUsage]) -> Self {
-        Self {
-            kty: Some("OKP".into()),
-            crv: Some(algorithm.name().into()),
-            x: Some(jwk::encode(public)),
-            d: None,
-            alg: (algorithm == OkpAlgorithm::Ed25519).then(|| "Ed25519".into()),
-            key_use: None,
-            key_ops: Some(usages.iter().map(|usage| usage.name().into()).collect()),
-            ext: Some(true),
+    fn key_length_error(self) -> Error {
+        match self {
+            Self::Ed25519 => Error::Ed25519KeyLength,
+            Self::X25519 => Error::X25519KeyLength,
         }
     }
+
+    /// Reads the public key of a JWK after checking its policy members and curve.
+    fn jwk_public(self, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage],
+                  allowed: &[KeyUsage]) -> Result<(Vec<KeyUsage>, [u8; 32]), Error> {
+        input.check_policy(Expected { kty: JwkKeyType::Okp, extractable, usages })?;
+        if input.required_string("crv")? != self.name() { return Err(Error::JwkIncorrectCurve); }
+        if self == Self::Ed25519 { input.check_algorithm(&["Ed25519", "EdDSA"])?; }
+        let usages = permitted_usages(usages, allowed)?;
+        let x = input.octets("x", 32)?;
+        Ok((usages, x.as_slice().try_into().expect("x has 32 bytes")))
+    }
+}
+
+fn exported_jwk(algorithm: OkpAlgorithm, public: &[u8; 32], usages: &[KeyUsage]) -> JsonWebKey {
+    let mut jwk = JsonWebKey::exported(JwkKeyType::Okp, usages);
+    jwk.set_string("crv", algorithm.name());
+    jwk.set_bytes("x", public);
+    if algorithm == OkpAlgorithm::Ed25519 { jwk.set_string("alg", algorithm.name()); }
+    jwk
 }
 
 struct KeyPolicy {
@@ -104,11 +81,11 @@ struct KeyPolicy {
 
 impl KeyPolicy {
     fn export(&self) -> Result<(), Error> {
-        if self.extractable == Extractability::Extractable { Ok(()) } else { Err(Error::InvalidAccess) }
+        if self.extractable == Extractability::Extractable { Ok(()) } else { Err(Error::NotExtractable) }
     }
 
     fn require(&self, usage: KeyUsage) -> Result<(), Error> {
-        if self.usages.contains(&usage) { Ok(()) } else { Err(Error::InvalidAccess) }
+        if self.usages.contains(&usage) { Ok(()) } else { Err(Error::UsageNotPermitted) }
     }
 }
 
@@ -182,13 +159,13 @@ pub struct OkpKeyPair {
 impl OkpKeyPair {
     pub fn generate(algorithm: OkpAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let (public, private): (Vec<_>, Vec<_>) = usages.iter().copied().partition(|usage| algorithm.public_usages().contains(usage));
-        let public_usages = ordered_usages(&public, algorithm.public_usages())?;
-        let private_usages = ordered_usages(&private, algorithm.private_usages())?;
-        if private_usages.is_empty() { return Err(Error::Syntax); }
+        let public_usages = permitted_usages(&public, algorithm.public_usages())?;
+        let private_usages = permitted_usages(&private, algorithm.private_usages())?;
         let material = match algorithm {
             OkpAlgorithm::Ed25519 => Ed25519SigningKey::generate().map(PrivateMaterial::Ed25519),
             OkpAlgorithm::X25519 => x25519::StaticPrivateKey::new_random().map(PrivateMaterial::X25519),
         }.map_err(|_| Error::Operation)?;
+        require_some_usage(&private_usages)?;
         let bytes = material.public();
         Ok(Self {
             private_key: OkpPrivateKey { material, policy: KeyPolicy { extractable, usages: private_usages } },
@@ -200,15 +177,24 @@ impl OkpKeyPair {
 impl OkpPrivateKey {
     pub fn algorithm(&self) -> OkpAlgorithm { self.material.algorithm() }
     pub fn usages(&self) -> &[KeyUsage] { &self.policy.usages }
+    pub fn extractability(&self) -> Extractability { self.policy.extractable }
+
+    /// Returns the public half with the requested usages.
+    pub fn public_key(&self, usages: &[KeyUsage]) -> Result<OkpPublicKey, Error> {
+        let algorithm = self.algorithm();
+        let usages = permitted_usages(usages, algorithm.public_usages())?;
+        let policy = KeyPolicy { extractable: Extractability::Extractable, usages };
+        Ok(OkpPublicKey { algorithm, bytes: self.material.public(), policy })
+    }
 
     /// Imports the RFC 8410 PKCS#8 private key for the selected algorithm.
     pub fn import_pkcs8(algorithm: OkpAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.private_usages())?;
+        let usages = permitted_usages(usages, algorithm.private_usages())?;
         let key = PrivateKeyInfo::from_der(der).map_err(|_| Error::Data)?;
         if key.algorithm != algorithm.identifier() || key.version() != Version::V1 { return Err(Error::Data); }
         let octets = OctetStringRef::from_der(key.private_key).map_err(|_| Error::Data)?;
         let material = PrivateMaterial::from_bytes(algorithm, octets.as_bytes())?;
-        if usages.is_empty() { return Err(Error::Syntax); }
+        require_some_usage(&usages)?;
         Ok(Self { material, policy: KeyPolicy { extractable, usages } })
     }
 
@@ -221,20 +207,19 @@ impl OkpPrivateKey {
         PrivateKeyInfo::new(self.algorithm().identifier(), &encoded).to_der().map_err(|_| Error::Operation)
     }
 
-    pub fn import_jwk(algorithm: OkpAlgorithm, input: &OkpJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.private_usages())?;
-        let expected = input.validate(algorithm, extractable, &usages)?;
-        let secret = jwk::decode(input.d.as_deref().ok_or(Error::Data)?)?;
+    pub fn import_jwk(algorithm: OkpAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let (usages, expected) = algorithm.jwk_public(input, extractable, usages, algorithm.private_usages())?;
+        let secret = input.octets("d", 32)?;
         let material = PrivateMaterial::from_bytes(algorithm, &secret)?;
         if expected != material.public() { return Err(Error::Data); }
-        if usages.is_empty() { return Err(Error::Syntax); }
+        require_some_usage(&usages)?;
         Ok(Self { material, policy: KeyPolicy { extractable, usages } })
     }
 
-    pub fn export_jwk(&self) -> Result<OkpJsonWebKey, Error> {
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
         self.policy.export()?;
-        let mut jwk = OkpJsonWebKey::export(self.algorithm(), &self.material.public(), self.usages());
-        jwk.d = Some(jwk::encode(&*self.material.secret()));
+        let mut jwk = exported_jwk(self.algorithm(), &self.material.public(), self.usages());
+        jwk.set_bytes("d", &*self.material.secret());
         Ok(jwk)
     }
 
@@ -242,46 +227,44 @@ impl OkpPrivateKey {
         self.policy.require(KeyUsage::Sign)?;
         match &self.material {
             PrivateMaterial::Ed25519(key) => Ok(key.sign(message)),
-            PrivateMaterial::X25519(_) => Err(Error::InvalidAccess),
+            PrivateMaterial::X25519(_) => Err(Error::AlgorithmMismatch),
         }
     }
 
     /// Returns the requested leading bits of the X25519 shared secret.
     pub fn derive_bits(&self, peer: &OkpPublicKey, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
         self.policy.require(KeyUsage::DeriveBits)?;
+        self.agreed_bits(peer, length_bits).map(|mut bits| std::mem::take(&mut *bits))
+    }
+
+    /// Derives a key using the private key's derive-key permission.
+    pub fn derive_key(&self, peer: &OkpPublicKey, algorithm: DerivedKeyAlgorithm,
+        extractable: Extractability, usages: &[KeyUsage]) -> Result<CryptoKey, Error> {
+        self.policy.require(KeyUsage::DeriveKey)?;
+        subtle_crypto::derived_key(algorithm, extractable, usages, |length| self.agreed_bits(peer, length))
+    }
+
+    fn agreed_bits(&self, peer: &OkpPublicKey, length_bits: Option<usize>) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let PrivateMaterial::X25519(key) = &self.material else { return Err(Error::AlgorithmMismatch); };
+        if peer.algorithm != OkpAlgorithm::X25519 { return Err(Error::X25519PeerAlgorithm); }
+        let peer = x25519::PublicKey::from_array(&peer.bytes);
+        let secret = key.diffie_hellman(&peer).map_err(|_| Error::Operation)?;
         let length_bits = length_bits.unwrap_or(256);
-        if length_bits > 256 { return Err(Error::Operation); }
-        let secret = self.shared_secret(peer)?;
-        let mut bytes = secret.0[..length_bits.div_ceil(8)].to_vec();
+        if length_bits > 256 { return Err(Error::X25519LengthTooLong); }
+        let mut bytes = Zeroizing::new(secret.0[..length_bits.div_ceil(8)].to_vec());
         mask_partial_byte(&mut bytes, length_bits);
         Ok(bytes)
-    }
-
-    /// Derives a symmetric key using the private key's derive-key permission.
-    pub fn derive_key(&self, peer: &OkpPublicKey, algorithm: DerivedKeyAlgorithm,
-        extractable: Extractability, usages: &[KeyUsage]) -> Result<DerivedKey, Error> {
-        self.policy.require(KeyUsage::DeriveKey)?;
-        let length = algorithm.length_bits()?;
-        if length > 256 { return Err(Error::Operation); }
-        let secret = self.shared_secret(peer)?;
-        algorithm.import(&secret.0[..length.div_ceil(8)], extractable, usages)
-    }
-
-    fn shared_secret(&self, peer: &OkpPublicKey) -> Result<x25519::SharedSecret, Error> {
-        let PrivateMaterial::X25519(key) = &self.material else { return Err(Error::InvalidAccess); };
-        if peer.algorithm != OkpAlgorithm::X25519 { return Err(Error::InvalidAccess); }
-        let peer = x25519::PublicKey::from_array(&peer.bytes);
-        key.diffie_hellman(&peer).map_err(|_| Error::Operation)
     }
 }
 
 impl OkpPublicKey {
     pub fn algorithm(&self) -> OkpAlgorithm { self.algorithm }
     pub fn usages(&self) -> &[KeyUsage] { &self.policy.usages }
+    pub fn extractability(&self) -> Extractability { self.policy.extractable }
 
     pub fn import_raw(algorithm: OkpAlgorithm, bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
-        let bytes = bytes.try_into().map_err(|_| Error::Data)?;
+        let usages = permitted_usages(usages, algorithm.public_usages())?;
+        let bytes = bytes.try_into().map_err(|_| algorithm.key_length_error())?;
         Ok(Self { algorithm, bytes, policy: KeyPolicy { extractable, usages } })
     }
 
@@ -291,7 +274,7 @@ impl OkpPublicKey {
     }
 
     pub fn import_spki(algorithm: OkpAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
+        let usages = permitted_usages(usages, algorithm.public_usages())?;
         let key = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
         if key.algorithm != algorithm.identifier() { return Err(Error::Data); }
         let public = key.subject_public_key.as_bytes().ok_or(Error::Data)?;
@@ -305,21 +288,20 @@ impl OkpPublicKey {
         key.to_der().map_err(|_| Error::Operation)
     }
 
-    pub fn import_jwk(algorithm: OkpAlgorithm, input: &OkpJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
-        let bytes = input.validate(algorithm, extractable, &usages)?;
-        if input.d.is_some() { return Err(Error::Data); }
-        Self::import_raw(algorithm, &bytes, extractable, &usages)
+    pub fn import_jwk(algorithm: OkpAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let (usages, bytes) = algorithm.jwk_public(input, extractable, usages, algorithm.public_usages())?;
+        if input.contains("d") { return Err(Error::Data); }
+        Ok(Self { algorithm, bytes, policy: KeyPolicy { extractable, usages } })
     }
 
-    pub fn export_jwk(&self) -> Result<OkpJsonWebKey, Error> {
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
         self.policy.export()?;
-        Ok(OkpJsonWebKey::export(self.algorithm, &self.bytes, self.usages()))
+        Ok(exported_jwk(self.algorithm, &self.bytes, self.usages()))
     }
 
     pub fn verify(&self, signature: &[u8], message: &[u8]) -> Result<bool, Error> {
         self.policy.require(KeyUsage::Verify)?;
-        if self.algorithm != OkpAlgorithm::Ed25519 { return Err(Error::InvalidAccess); }
+        if self.algorithm != OkpAlgorithm::Ed25519 { return Err(Error::AlgorithmMismatch); }
         Ok(Ed25519VerifyingKey::from_bytes(&self.bytes).is_ok_and(|key| key.verify(signature, message).is_ok()))
     }
 }

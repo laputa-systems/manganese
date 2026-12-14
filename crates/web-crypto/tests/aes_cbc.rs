@@ -10,8 +10,8 @@ fn cbc_padding_and_known_answer() {
         let plain = vec![42; length];
         assert_eq!(key.decrypt(&[0; 16], &key.encrypt(&[0; 16], &plain).unwrap()).unwrap(), plain);
     }
-    assert_eq!(key.encrypt(&[0; 15], b"x"), Err(Error::Operation));
-    assert_eq!(key.decrypt(&[0; 17], &ciphertext), Err(Error::Operation));
+    assert_eq!(key.encrypt(&[0; 15], b"x"), Err(Error::AesCbcIvLength));
+    assert_eq!(key.decrypt(&[0; 17], &ciphertext), Err(Error::AesCbcIvLength));
     assert_eq!(key.decrypt(&[0; 16], &[]), Err(Error::Operation));
     assert_eq!(key.decrypt(&[0; 16], &ciphertext[..31]), Err(Error::Operation));
     let mut corrupted = ciphertext;
@@ -21,15 +21,18 @@ fn cbc_padding_and_known_answer() {
 
 #[test]
 fn cbc_key_policy() {
-    assert!(matches!(AesCbcKey::generate(192, Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Operation)));
-    assert!(matches!(AesCbcKey::import_raw(&[0; 24], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Operation)));
-    assert!(matches!(AesCbcKey::import_raw(&[0; 15], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Data)));
-    let input = JsonWebKey { kty: Some("oct".into()), k: Some("AAAAAAAAAAAAAAAAAAAAAA".into()), alg: Some("A128CBC".into()), ..Default::default() };
+    assert!(matches!(AesCbcKey::generate(192, Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Aes192Unsupported)));
+    assert!(matches!(AesCbcKey::import_raw(&[0; 24], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::Aes192Unsupported)));
+    assert!(matches!(AesCbcKey::import_raw(&[0; 15], Extractability::Extractable, &[KeyUsage::Encrypt]), Err(Error::AesImportKeyLength)));
+    let mut input = JsonWebKey::default();
+    input.set_string("kty", "oct");
+    input.set_string("k", "AAAAAAAAAAAAAAAAAAAAAA");
+    input.set_string("alg", "A128CBC");
     let key = AesCbcKey::import_jwk(&input, Extractability::Extractable, &[KeyUsage::Decrypt]).unwrap();
-    assert_eq!(key.export_jwk().unwrap().alg.as_deref(), Some("A128CBC"));
-    assert_eq!(key.encrypt(&[0; 16], &[]), Err(Error::InvalidAccess));
+    assert_eq!(key.export_jwk().unwrap().string("alg"), Some("A128CBC"));
+    assert_eq!(key.encrypt(&[0; 16], &[]), Err(Error::UsageNotPermitted));
     let hidden = AesCbcKey::generate(256, Extractability::NonExtractable, &[KeyUsage::Encrypt]).unwrap();
     assert_eq!(hidden.length_bits(), 256);
-    assert_eq!(hidden.export_raw(), Err(Error::InvalidAccess));
-    assert_eq!(hidden.export_jwk(), Err(Error::InvalidAccess));
+    assert_eq!(hidden.export_raw(), Err(Error::NotExtractable));
+    assert_eq!(hidden.export_jwk(), Err(Error::NotExtractable));
 }

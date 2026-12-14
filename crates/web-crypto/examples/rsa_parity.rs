@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use web_crypto::{Error, Extractability::*, HashAlgorithm, HmacKey, KeyUsage, RsaAlgorithm, RsaJsonWebKey, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
+use web_crypto::{Error, Extractability::*, HashAlgorithm, HmacKey, JsonWebKey, KeyUsage, RsaAlgorithm, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
 
 #[derive(Deserialize)]
 enum Algorithm {
@@ -73,12 +73,8 @@ fn usage_names(usages: &[KeyUsage]) -> Vec<&'static str> {
     }).collect()
 }
 
-fn jwk_value(jwk: &RsaJsonWebKey) -> Value {
-    let mut value = json!({"kty": jwk.kty, "n": jwk.n, "e": jwk.e, "alg": jwk.alg, "ext": jwk.ext, "key_ops": jwk.key_ops});
-    for (field, item) in [("d", &jwk.d), ("p", &jwk.p), ("q", &jwk.q), ("dp", &jwk.dp), ("dq", &jwk.dq), ("qi", &jwk.qi)] {
-        if let Some(item) = item { value[field] = json!(item); }
-    }
-    value
+fn jwk_value(jwk: &JsonWebKey) -> Value {
+    serde_json::from_slice(&jwk.to_json()).expect("an exported JWK is JSON")
 }
 
 fn target(bytes: &[u8]) -> Result<HmacKey, Error> {
@@ -112,7 +108,7 @@ fn observe(case: Case, pkcs8: &[u8], spki: &[u8]) -> Result<Value, Error> {
         Operation::PrivateFormats => {
             let jwk = private()?.export_jwk()?;
             let mut input = jwk.clone();
-            if case.flag { input.qi.clone_from(&input.dp); }
+            if case.flag { input.set_string("qi", jwk.string("dp").expect("an RSA private JWK has dp")); }
             let imported = RsaPrivateKey::import_jwk(algorithm, &input, Extractable, private_usages)?;
             Ok(json!([jwk_value(&jwk), imported.export_pkcs8()?]))
         }
@@ -125,8 +121,10 @@ fn observe(case: Case, pkcs8: &[u8], spki: &[u8]) -> Result<Value, Error> {
         }
         Operation::PublicComponents => {
             let components = case.components.expect("fixture provides RSA public components");
-            let jwk = RsaJsonWebKey { kty: Some("RSA".into()), n: Some(components.n), e: Some(components.e),
-                ..RsaJsonWebKey::default() };
+            let mut jwk = JsonWebKey::default();
+            jwk.set_string("kty", "RSA");
+            jwk.set_string("n", components.n);
+            jwk.set_string("e", components.e);
             let key = RsaPublicKey::import_jwk(algorithm, &jwk, NonExtractable, public_usages)?;
             Ok(json!([key.modulus_bits(), key.public_exponent()]))
         }
@@ -188,7 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cases: Vec<Case> = serde_json::from_reader(std::io::stdin().lock())?;
     let results: Vec<_> = cases.into_iter().map(|case| match observe(case, &pkcs8, &spki) {
         Ok(value) => json!({"ok": value}),
-        Err(error) => json!({"error": format!("{error}Error")}),
+        Err(error) => json!({"error": error.name()}),
     }).collect();
     serde_json::to_writer(std::io::stdout().lock(), &results)?;
     Ok(())

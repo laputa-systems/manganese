@@ -1,4 +1,4 @@
-use web_crypto::{DerivedKeyAlgorithm, Error, Extractability::Extractable, KeyUsage::*, OkpAlgorithm::*, OkpPrivateKey, OkpPublicKey};
+use web_crypto::{CryptoKey, DerivedKeyAlgorithm, Error, Extractability::Extractable, KeyUsage::*, OkpAlgorithm::*, OkpPrivateKey, OkpPublicKey};
 
 fn hex(value: &str) -> Vec<u8> {
     value.as_bytes().chunks_exact(2).map(|pair| {
@@ -36,5 +36,6 @@ fn x25519_rfc7748_agreement_and_zero_peer_rejection() {
     assert_eq!(private.derive_bits(&peer, Some(4)).unwrap(), [0x40]);
     assert_eq!(private.derive_bits(&bad_peer, Some(0)), Err(Error::Operation));
     let derived = private.derive_key(&peer, DerivedKeyAlgorithm::AesCtr(128), Extractable, &[Encrypt]).unwrap();
+    let CryptoKey::AesCtr(derived) = derived else { panic!("expected an AES-CTR key") };
     assert_eq!(derived.export_raw().unwrap(), expected[..16]);
 }

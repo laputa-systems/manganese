@@ -2855,8 +2855,7 @@ compares 15 observations with the Rust backend, including a rejected authenticat
 tag. Another 19 observations exercise symmetric AES-GCM and HMAC JWK import and
 export, including algorithm mismatches, key operations, and extractability checks.
 The Rust API takes dictionary fields after Web IDL conversion. The Rust tests also
-use standard known-answer vectors. Key generation uses system entropy for the
-supported AES-GCM and HMAC algorithms. The frozen browser matches 22 observations
+use standard known-answer vectors. Key generation uses system entropy. The frozen browser matches 22 observations
 of usages, lengths, extractability and the `getRandomValues` byte quota. The Rust
 byte-storage API relies on the binding to validate the JavaScript array type.
 Another 32 observations match HMAC raw and JWK import with a bit length, including
@@ -2890,7 +2889,7 @@ public, SPKI, PKCS#8 and JWK import/export with malformed DER, mismatched JWK
 public coordinates and low-order X25519 peers. Native musl tests use the RFC
 8032 and RFC 7748 known answers.
 
-The P-256 and P-384 ECDSA/ECDH lanes compare raw compressed and uncompressed
+The P-256, P-384 and P-521 ECDSA/ECDH lanes compare raw compressed and uncompressed
 points, SPKI, PKCS#8 and JWK, including strict DER boundaries, compressed points
 inside PKCS#8 and invalid private/public combinations. Hydrogen verifies signatures made by Rust and
 Rust verifies signatures made by Hydrogen for SHA-1 and SHA-2. ECDH compares
@@ -2907,6 +2906,35 @@ RSA public moduli up to 16,384 bits. Native musl tests replay the test-only
 RSA anchors from Hydrogen.
 `make box BOX=web-crypto LANE=record-rsa-anchors` emits a fresh test key and
 its observations using the same secure loopback origin.
+
+`subtle_crypto` exposes the `SubtleCrypto` operations over a `CryptoKey`. Each
+operation rejects in Chromium's order and returns an `Error` with Hydrogen's
+`DOMException` name and message. The last box lane runs the same step programs
+through `script.js` in Hydrogen and through `examples/script_parity.rs`, and
+compares every result, name and message exactly. It drops the content of random
+keys and signatures and compares their shape. The programs cover import, export
+and generation for every supported algorithm and key format, usage and
+extractability rules, JWK members including those reachable only through
+`unwrapKey`, cipher parameters, HKDF and PBKDF2 lengths and derived key types,
+AES, HMAC, ChaCha20-Poly1305, P-521 and RSA limits, `getPublicKey`, `wrapKey`
+and `unwrapKey`.
+
+The stand-in for the script binding converts arguments and adds the
+`Failed to execute` prefix that Blink puts on exceptions thrown before a promise
+exists. Rejections that Web IDL raises, such as a missing dictionary member, are
+the binding's and are not compared.
+
+An unwrapped JWK is parsed with the JSON extensions Chromium allows: a byte
+order mark, comments, `\x` escapes and unescaped line breaks in strings.
+
+Open, against the algorithms the pinned Chromium registers:
+
+- ML-KEM-768, ML-KEM-1024, ML-DSA-44, ML-DSA-65, ML-DSA-87 and MLKEM768-X25519,
+  with their `encapsulate` and `decapsulate` operations. The pinned Graviola has
+  ML-KEM-768; the others need crates that the workspace does not use yet.
+- `SubtleCrypto.supports()`.
+- A P-224 SPKI or PKCS#8 key whose point is off the curve reports the
+  "different curve" message. Hydrogen reports an empty `DataError`.
 
 Blink and V8 bindings and origin isolation wait on the engine archive. Credential
 persistence and full Web Crypto WPT and adversarial-corpus qualification remain open.
