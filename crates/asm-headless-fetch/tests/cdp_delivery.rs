@@ -195,21 +195,33 @@ fn basic_authentication_retries_without_consuming_the_challenge_body() {
             let mut continued = false;
             let mut responded = false;
             let mut statuses = Vec::new();
+            // Chromium refuses an empty error response, then reports the load of its error page.
+            let empty_error = expected_status == 401 && !refused;
+            let mut refused_empty = false;
             while !(completed && continued && responded) {
                 let response = read(&mut debugger);
                 assert!(!response.to_string().contains("dXNlcjpwYXNz"));
                 if response["id"] == 3 {
                     responded = response.get("result").is_some();
-                    assert_eq!(response["result"]["errorText"].as_str(), refused.then_some("net::ERR_INVALID_AUTH_CREDENTIALS"));
+                    assert_eq!(response["result"]["errorText"].as_str(), if refused { Some("net::ERR_INVALID_AUTH_CREDENTIALS") }
+                        else { empty_error.then_some("net::ERR_HTTP_RESPONSE_CODE_FAILURE") });
                 }
                 if response["id"] == 5 { continued = response.get("result").is_some(); }
                 match response["method"].as_str() {
                     Some("Network.responseReceived") => statuses.push(response["params"]["response"]["status"].as_i64().unwrap()),
-                    Some("Network.loadingFinished") => { assert!(!refused); completed = true; }
-                    Some("Network.loadingFailed") => {
-                        assert!(refused);
+                    Some("Network.loadingFinished") => {
+                        assert!(!refused);
+                        assert_eq!(refused_empty, empty_error);
+                        completed = true;
+                    }
+                    Some("Network.loadingFailed") if refused => {
                         assert_eq!(response["params"]["errorText"], "net::ERR_INVALID_AUTH_CREDENTIALS");
                         completed = true;
+                    }
+                    Some("Network.loadingFailed") => {
+                        assert!(empty_error);
+                        assert_eq!(response["params"]["errorText"], "net::ERR_HTTP_RESPONSE_CODE_FAILURE");
+                        refused_empty = true;
                     }
                     Some("Network.requestWillBeSent" | "Fetch.requestPaused" | "Fetch.authRequired") => panic!("the retry created another interception"),
                     _ => {}

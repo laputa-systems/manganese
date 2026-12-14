@@ -658,6 +658,7 @@ async fn fetch_prepared_events(
     }
     let plan = cdp.type_plan(request.path_for_request(), status, &response.headers.header_lines());
     let mut sniffed = mime_sniffing::SniffedBody::read(plan, async || response.next_chunk().await).await;
+    cdp.set_empty_body(sniffed.empty);
     match cdp.http1_head_decision(&response.headers, &sniffed.mime).await {
         resource_fetch::HeadAction::Read => {}
         resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &response.headers.header_lines())),

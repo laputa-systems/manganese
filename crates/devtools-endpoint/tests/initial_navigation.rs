@@ -2,9 +2,16 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
-use devtools_endpoint::endpoint::{Endpoint, NavigationResult};
+use devtools_endpoint::endpoint::{Endpoint, NavigationCommand, NavigationReceiver, NavigationResult, PageCommand};
 use devtools_endpoint::launch;
 use devtools_endpoint::registry::SequenceIds;
+
+async fn next_navigation(receiver: &NavigationReceiver) -> Option<NavigationCommand> {
+    match receiver.recv().await? {
+        PageCommand::Navigate(command) => Some(command),
+        other => panic!("expected a navigation, not {other:?}"),
+    }
+}
 
 fn browser(endpoint: &Endpoint) -> TcpStream {
     let mut socket = TcpStream::connect(endpoint.local_addr()).unwrap();
@@ -52,7 +59,7 @@ fn target_creation_queues_navigation_without_a_debugger_session() {
     send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"HTTP://example.test/path"}}"#);
     let reply = recv(&mut socket);
     let target = target(&reply).to_owned();
-    let navigation = smol::block_on(receiver.recv()).unwrap();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
     assert_eq!(navigation.target_id(), target);
     assert_eq!(navigation.url(), "http://example.test/path");
     let lifetime = navigation.target_lifetime();
@@ -73,7 +80,7 @@ fn closing_the_created_target_cancels_initial_navigation() {
     send(&mut socket, r#"{"id":4,"method":"Target.createTarget","params":{"url":"https://example.test/"}}"#);
     let reply = recv(&mut socket);
     let target = target(&reply).to_owned();
-    let navigation = smol::block_on(receiver.recv()).unwrap();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
     let lifetime = navigation.target_lifetime();
     send(&mut socket, &format!(r#"{{"id":5,"method":"Target.closeTarget","params":{{"targetId":"{target}"}}}}"#));
     assert_eq!(recv(&mut socket), r#"{"id":5,"result":{"success":true}}"#);
@@ -129,7 +136,7 @@ fn received_but_unstarted_navigations_keep_their_admission_slots() {
     for id in 0..32 {
         send(&mut socket, &format!(r#"{{"id":{id},"method":"Target.createTarget","params":{{"url":"http://example.test/{id}"}}}}"#));
         assert!(recv(&mut socket).contains("\"targetId\""));
-        queued.push(smol::block_on(receiver.recv()).unwrap());
+        queued.push(smol::block_on(next_navigation(&receiver)).unwrap());
     }
     send(&mut socket, r#"{"id":32,"method":"Target.createTarget","params":{"url":"http://example.test/full"}}"#);
     assert_eq!(recv(&mut socket), r#"{"id":32,"error":{"code":-32000,"message":"Navigation consumer unavailable"}}"#);
@@ -146,7 +153,7 @@ fn blank_target_needs_no_navigation_and_closed_consumer_rejects_http() {
     let mut socket = browser(&endpoint);
     send(&mut socket, r#"{"id":1,"method":"Target.createTarget","params":{"url":"about:blank"}}"#);
     assert!(recv(&mut socket).contains("\"targetId\""));
-    let request = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_millis(100)).await; None }));
+    let request = smol::block_on(smol::future::or(next_navigation(&receiver), async { smol::Timer::after(Duration::from_millis(100)).await; None }));
     assert!(request.is_none());
     drop(receiver);
     send(&mut socket, r#"{"id":8,"method":"Target.setDiscoverTargets","params":{"discover":true,"filter":[{"type":"page"}]}}"#);
@@ -171,7 +178,7 @@ fn http_target_creation_admits_the_document_before_returning_its_descriptor() {
     };
     let response = request();
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    let command = smol::block_on(smol::future::or(receiver.recv(), async {
+    let command = smol::block_on(smol::future::or(next_navigation(&receiver), async {
         smol::Timer::after(Duration::from_secs(2)).await;
         None
     })).expect("HTTP target creation enqueues its document");

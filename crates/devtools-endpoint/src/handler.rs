@@ -20,7 +20,7 @@ use crate::json::pretty;
 use crate::registry::Registry;
 use crate::registry::Target;
 use crate::registry::TargetKind;
-use crate::endpoint::NavigationCommand;
+use crate::endpoint::{NavigationCommand, PageCommand, StopLoadingCommand};
 use crate::endpoint::NavigationReply;
 use crate::endpoint::NavigationSender;
 use crate::request::Request;
@@ -562,7 +562,7 @@ impl Handler {
                 url: target.url.clone(), referrer: None, cache_policy: crate::endpoint::CachePolicy::Default, extra_headers: Vec::new(),
                 reply: Some(NavigationReply::Initial), target_closed: target.closed(),
                 registry: Arc::downgrade(&self.registry), admission: None };
-            if !sender.try_send(command) {
+            if !sender.try_send(PageCommand::Navigate(command)) {
                 registry.close(&target.id);
                 return false;
             }
@@ -875,6 +875,17 @@ impl Handler {
             if target.kind != TargetKind::Page { return None; }
             target.closed()
         };
+        if let Some(command) = crate::cdp::stop_loading_request(message, sink.session_id.is_some()) {
+            let reply = match command {
+                Ok(id) => {
+                    let command = StopLoadingCommand { target_id: target_id.clone(), reply: Some((id, Arc::downgrade(sink))), admission: None };
+                    let _ = sender.try_send(PageCommand::StopLoading(command));
+                    Vec::new()
+                }
+                Err(reply) => reply,
+            };
+            return Some(Answer { reply, enabled_network: false });
+        }
         match crate::cdp::navigation_request(message, sink.session_id.is_some())? {
             Err(reply) => Some(Answer { reply, enabled_network: false }),
             Ok(crate::cdp::NavigateRequest { id, url, referrer }) => {
@@ -882,7 +893,7 @@ impl Handler {
                     reload_script: None,
                     url, referrer, cache_policy: self.cache_policy(target_id), extra_headers: self.extra_headers(target_id), reply: Some(NavigationReply::Command { id, sink: Arc::downgrade(sink) }), target_closed,
                     registry: Arc::downgrade(&self.registry), admission: None };
-                let _ = sender.try_send(command);
+                let _ = sender.try_send(PageCommand::Navigate(command));
                 Some(Answer { reply: Vec::new(), enabled_network: false })
             }
         }
@@ -924,7 +935,7 @@ impl Handler {
         let command = NavigationCommand { target_id: target_id.to_owned(), kind, reload_script, url, referrer: None, cache_policy,
             extra_headers: self.extra_headers(target_id), reply: Some(NavigationReply::PageControl { id, sink: Arc::downgrade(sink) }),
             target_closed, registry: Arc::downgrade(&self.registry), admission: None };
-        let _ = sender.try_send(command);
+        let _ = sender.try_send(PageCommand::Navigate(command));
         Some(Vec::new())
     }
 

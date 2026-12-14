@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use devtools_endpoint::endpoint::{CachePolicy, CommittedDocument, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, TargetLifetime};
+use devtools_endpoint::endpoint::{CachePolicy, CommittedDocument, Endpoint, EventPublisher, NavigationCommand, NavigationReceiver, NavigationReferrerPolicy, NavigationResult, PageCommand, StopLoadingCommand, TargetLifetime};
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::cookie_access::{CookieCommand, CookieError, CookieReply};
 use devtools_endpoint::launch;
@@ -318,10 +318,12 @@ impl PageNetwork {
                 if head.verified_chain.is_some() { self.transport_security.authenticated_head(url, &fields); }
                 cdp.set_verified_chain(head.verified_chain.as_deref());
                 cdp.set_certificate_transparency(response.certificate_transparency.map(|ct| ct.0));
+                cdp.set_empty_body(response.empty_body);
                 if let Some(tls) = head.tls { cdp.set_tls_parameters(Some(tls.version), Some(tls.suite)); }
                 let action = cdp.authenticate_response(response.auth_preferences.unwrap_or_default(), head.status, &fields).await;
                 if matches!(action, HeadAction::Finish) { return Ok(action); }
                 cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
+                cdp.yield_to_navigation().await;
                 Ok(if cdp.authentication_refused() || cdp.finish_at_download_recovery_head() { HeadAction::Finish } else { HeadAction::Read })
             }, |chunk| async move { cdp.receive_download_chunk(&chunk).await }).await;
             match reply {
@@ -390,8 +392,12 @@ struct UpgradeAttempt {
     expires_at: Instant,
 }
 
+/// The stop command that interrupted a navigation, for the navigation to answer at its current stage.
+type StopSlot = Rc<RefCell<Option<StopLoadingCommand>>>;
+
 struct ActiveNavigation {
     delivery: Rc<Cell<crate::download::Delivery>>,
+    stop: StopSlot,
     trigger: DeadlineTrigger,
     task: smol::Task<()>,
 }
@@ -399,7 +405,7 @@ struct ActiveNavigation {
 enum Next {
     Completed,
     TargetClosed,
-    Command(Option<NavigationCommand>),
+    Command(Option<PageCommand>),
     Resume(ResumeJob),
 }
 
@@ -1329,9 +1335,10 @@ async fn consume(
             let loader_id = ids.target_id();
             let (trigger, deadline) = Deadline::controlled();
             let delivery = Rc::new(Cell::default());
+            let stop = StopSlot::default();
             let task = executor.spawn(navigate(command, loader_id, Rc::clone(&network),
-                deadline, Arc::clone(&completed), wake.clone(), Rc::clone(&delivery)));
-            active.insert(frame_id, ActiveNavigation { trigger, task, delivery });
+                deadline, Arc::clone(&completed), wake.clone(), Rc::clone(&delivery), Rc::clone(&stop)));
+            active.insert(frame_id, ActiveNavigation { trigger, task, delivery, stop });
         }
         let completed_task = async { let _ = finished.recv().await; Next::Completed };
         let mut completion_targets: Vec<_> = completed.lock().expect("navigation completions are not poisoned")
@@ -1372,7 +1379,24 @@ async fn consume(
                     .retain(|_, result| !result.target_closed.is_closed());
                 continue;
             }
-            Next::Command(Some(command)) => command,
+            Next::Command(Some(PageCommand::Navigate(command))) => command,
+            Next::Command(Some(PageCommand::StopLoading(stop))) => {
+                let frame_id = stop.target_id().to_owned();
+                abort_queued(&mut pending, &frame_id, &mut ids);
+                match active.remove(&frame_id) {
+                    Some(navigation) if !navigation.delivery.get().outlives_navigation() => {
+                        navigation.stop.replace(Some(stop));
+                        let _ = navigation.trigger.fire(std::time::Duration::ZERO);
+                        navigation.task.await;
+                        if let Some(unused) = navigation.stop.take() { unused.respond(); }
+                    }
+                    download => {
+                        downloads.extend(download);
+                        stop.respond();
+                    }
+                }
+                continue;
+            }
             Next::Resume(ResumeJob { guid, reply }) => {
                 if reply.is_closed() { continue; }
                 if resumes.contains_key(&guid) {
@@ -1393,10 +1417,7 @@ async fn consume(
             }
         };
         let frame_id = command.target_id().to_owned();
-        if let Some(index) = pending.iter().position(|previous| previous.target_id() == frame_id) {
-            let previous = pending.remove(index).expect("the pending navigation exists");
-            previous.respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
-        }
+        abort_queued(&mut pending, &frame_id, &mut ids);
         if let Some(previous) = active.remove(&frame_id) {
             if previous.delivery.get().outlives_navigation() {
                 downloads.push(previous);
@@ -1409,9 +1430,18 @@ async fn consume(
     }
 }
 
+/// Rejects the navigation a page still has queued, which a newer command supersedes.
+fn abort_queued(pending: &mut VecDeque<NavigationCommand>, frame_id: &str, ids: &mut RandomIds) {
+    let Some(index) = pending.iter().position(|queued| queued.target_id() == frame_id) else { return; };
+    let queued = pending.remove(index).expect("the queued navigation exists");
+    queued.respond(NavigationResult { frame_id: frame_id.to_owned(), loader_id: Some(ids.target_id()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
+}
+
+#[cfg_attr(not(feature = "blink-renderer"), allow(unused_assignments))]
 async fn navigate(
     command: NavigationCommand, loader_id: String, network: Rc<PageNetwork>,
     deadline: Deadline, completed: Arc<Mutex<HashMap<String, CompletedNavigation>>>, wake: Sender<()>, delivery: Rc<Cell<crate::download::Delivery>>,
+    stop: StopSlot,
 ) {
     let frame_id = command.target_id().to_owned();
     let cache_load = match command.cache_policy() {
@@ -1442,6 +1472,8 @@ async fn navigate(
     let mut hops = 0;
     let mut upgraded_urls = Vec::new();
     let mut fallback: Option<UpgradeAttempt> = None;
+    #[cfg_attr(not(feature = "blink-renderer"), allow(unused_variables))]
+    let mut commits_document = true;
     let result = loop {
         if url == "about:blank" {
             let command = command.take().expect("the command is pending");
@@ -1527,7 +1559,17 @@ async fn navigate(
             FirstNavigationResult::TargetClosed => { let _ = wake.try_send(()); return; }
             FirstNavigationResult::Cancelled => {
                 drop(request);
+                let stopped = stop.take();
+                if stopped.is_some() { cdp.ensure_navigation_request(&url); }
                 command.take().expect("the command is pending").respond(NavigationResult { frame_id: frame_id.clone(), loader_id: Some(loader_id.clone()), error_text: Some(crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: false });
+                if let Some(stopped) = stopped {
+                    // The transfer holds the request's pause, which ends before the stop is answered.
+                    if let Some(task) = Rc::into_inner(task) { task.cancel().await; }
+                    cdp.detach_document();
+                    capture.discard();
+                    crate::cdp::navigation_stopped(&network.publisher, &frame_id);
+                    stopped.respond();
+                }
                 break Err(FetchError::Cancelled);
             }
             FirstNavigationResult::UpgradeTimedOut => {
@@ -1563,7 +1605,10 @@ async fn navigate(
             }
             FirstNavigationResult::Head(head) => {
                 cdp.publish_deferred_failure();
-                if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
+                match reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture, &network.publisher) {
+                    HeadReply::TargetClosed => { let _ = wake.try_send(()); return; }
+                    reply => commits_document = matches!(reply, HeadReply::Document),
+                }
                 let draining = delivery.get() == crate::download::Delivery::Draining;
                 let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, async {
                     if draining {
@@ -1575,14 +1620,26 @@ async fn navigate(
                 let result = smol::future::or(async { closed().await; None },
                     smol::future::or(async { canceled.await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
                 let Some(result) = result else { cdp.detach_document(); let _ = wake.try_send(()); return; };
-                if matches!(result, Err(FetchError::Cancelled)) { cdp.detach_document(); }
+                if matches!(result, Err(FetchError::Cancelled)) {
+                    match stop.take() {
+                        Some(stopped) => {
+                            cdp.stop_document();
+                            stopped.respond();
+                            crate::cdp::navigation_stopped(&network.publisher, &frame_id);
+                        }
+                        None => cdp.detach_document(),
+                    }
+                }
                 break result;
             }
             FirstNavigationResult::Finished(result) => {
                 if let Ok(head) = head_rx.try_recv() {
                     cdp.publish_deferred_failure();
                     network.receive_cookies(&url, &head);
-                    if !reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture) { let _ = wake.try_send(()); return; }
+                    match reply_to_head(command.take().expect("the command is pending"), &frame_id, &loader_id, &url, head, &capture, &network.publisher) {
+                        HeadReply::TargetClosed => { let _ = wake.try_send(()); return; }
+                        reply => commits_document = matches!(reply, HeadReply::Document),
+                    }
                 } else {
                     if hops < MAX_DOCUMENT_REQUESTS
                         && result.as_ref().is_err_and(permits_http_fallback)
@@ -1625,7 +1682,7 @@ async fn navigate(
     }
     if delivery.get() == crate::download::Delivery::Document && !target_closed.is_closed() {
         #[cfg(feature = "blink-renderer")]
-        if let Ok(response) = &result && !matches!(response.status, 204 | 205 | 304)
+        if commits_document && let Ok(response) = &result
             && let Some(executor) = network.executor.upgrade() {
             match crate::renderer::commit(&executor, &network.publisher, &network, &frame_id, &loader_id, &url, response, reload_script).await {
                 Ok(Some(task)) => {
@@ -1700,17 +1757,29 @@ fn referrer_policy_for_navigation(policy: NavigationReferrerPolicy) -> u8 {
     }
 }
 
-fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture) -> bool {
+enum HeadReply {
+    TargetClosed,
+    Document,
+    NoDocument,
+}
+
+fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture, publisher: &devtools_endpoint::endpoint::EventPublisher) -> HeadReply {
     let error = head.navigation_error();
-    if error.is_none() && head.status >= 200 {
-        if !command.commit_loader(url, head.verified_chain, loader_id) { return false; }
+    let commits = error.is_none() && head.status >= 200;
+    if commits {
+        if !command.commit_loader(url, head.verified_chain, loader_id) { return HeadReply::TargetClosed; }
         capture.commit();
+    } else if error == Some(crate::cdp::ERR_ABORTED) {
+        capture.discard();
     }
     command.respond(NavigationResult {
         frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),
         error_text: error.map(crate::cdp::error_text), is_download: head.is_download,
     });
-    true
+    if error == Some(crate::cdp::ERR_HTTP_RESPONSE_CODE_FAILURE) {
+        crate::cdp::error_page_finished(publisher, frame_id, loader_id);
+    }
+    if commits { HeadReply::Document } else { HeadReply::NoDocument }
 }
 
 #[cfg(test)]

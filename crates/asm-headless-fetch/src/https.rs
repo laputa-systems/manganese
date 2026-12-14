@@ -1167,6 +1167,7 @@ impl HttpsExchange<'_, '_> {
                     }
                     let plan = cdp.type_plan(url, response.headers.response_code(), &response.headers.header_lines());
                     let mut sniffed = SniffedBody::read(plan, async || response.next_chunk().await).await;
+                    cdp.set_empty_body(sniffed.empty);
                     match cdp.http1_head_decision(&response.headers, &sniffed.mime).await {
                         crate::resource_fetch::HeadAction::Read => {}
                         crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
@@ -1342,6 +1343,7 @@ async fn complete_h2_response(
         cdp.type_plan(url, status, &headers)
     } else { TypePlan::Declared(declared_type(&headers)) };
     let mut sniffed = SniffedBody::read(plan, async || response.next_chunk().await).await;
+    cdp.set_empty_body(sniffed.empty);
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
     let action = match action {
         crate::resource_fetch::HeadAction::Read if !cdp.h2_native_head(status, &headers, &sniffed.mime, response.encoded_header_length()).await =>

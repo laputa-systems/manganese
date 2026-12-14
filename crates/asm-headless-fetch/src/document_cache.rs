@@ -158,6 +158,7 @@ impl Document {
     fn wire_body(&self) -> Vec<u8> { self.encoded.as_deref().unwrap_or(&self.body).clone() }
 
     fn serve(&self, cdp: &Cdp) -> NetworkResponse {
+        cdp.set_empty_body(self.body.is_empty());
         self.head.publish(&self.navigation_type(cdp), cdp);
         let body = if cdp.consumes_download() {
             cdp.replay_download(self.wire_body());
@@ -177,6 +178,7 @@ impl Document {
         headers.extend(updated.into_iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")));
         let lines: Vec<_> = headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
         let mime = cdp.stored_type(merged.response_code(), &lines, &self.body);
+        cdp.set_empty_body(self.body.is_empty());
         cdp.publish_response_head(merged.response_code(), &mime, &self.head.info.protocol, false, &self.head.info.status_text, &lines);
         if cdp.consumes_download() { cdp.replay_download(self.wire_body()); }
         let encoded = self.encoded.as_ref().filter(|_| {

@@ -327,7 +327,7 @@ impl<'a> OneHop<'a> {
         }
         let filtered_headers = info.head.headers.iter().enumerate().filter(|(_, (name, _))| http1::response_headers::is_cookie_response_header(name))
             .map(|(index, (name, value))| (index, name.clone(), value.clone())).collect();
-        self.socket.send(&super::ServerMessage::NativeResponseInfo { id, delivery: info.delivery, auth_preferences: info.auth_preferences, filtered_headers }).await?;
+        self.socket.send(&super::ServerMessage::NativeResponseInfo { id, delivery: info.delivery, empty_body: info.empty_body, auth_preferences: info.auth_preferences, filtered_headers }).await?;
         let destination = if head.headers.is_redirect() { document_redirect::destination(self.target, &head.headers).ok() } else { None };
         if let Some(destination) = destination {
             let policy = document_redirect::policy(&head.headers, fetch::referrer::REDUCE_ON_CROSS_ORIGIN);

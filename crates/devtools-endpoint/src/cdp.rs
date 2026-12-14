@@ -678,6 +678,17 @@ pub(crate) fn navigation_request(message: &[u8], attached: bool) -> Option<Resul
         .map_err(|_| Reply::error(Some(id), -32000, "Cannot navigate to invalid URL").serialize()))
 }
 
+pub(crate) fn stop_loading_request(message: &[u8], attached: bool) -> Option<Result<i32, Vec<u8>>> {
+    let cbor = to_cbor(message).ok()?;
+    let command = Dispatchable::parse(&cbor).ok()?;
+    if command.method() != b"Page.stopLoading" || (!attached && !command.session_id().is_empty()) {
+        return None;
+    }
+    let id = command.call_id().expect("a parsed command has an id");
+    Some(deserialize_params(command.params(), &[]).map(|_| id)
+        .map_err(|data| Reply { call_id: Some(id), body: Err((INVALID_PARAMS, "Invalid parameters".into(), Some(data))) }.serialize()))
+}
+
 pub(crate) fn body_reply(id: i32, result: Result<std::sync::Arc<crate::document_body::Body>, &'static str>) -> Vec<u8> {
     match result {
         Ok(body) => Reply { call_id: Some(id), body: Ok(body.result()) }.serialize(),

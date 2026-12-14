@@ -124,6 +124,7 @@ struct ActiveRequest<'a> {
 
 struct NativeResponseInfo {
     delivery: BodyDelivery,
+    empty_body: bool,
     auth_preferences: Option<crate::http_auth::AuthPreferences>,
     filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)>,
 }
@@ -750,9 +751,9 @@ async fn dispatch<'trace>(socket: &Socket, requests: &Receiver<Request>, native:
                     documents.get_mut(&loader).ok_or_else(|| protocol("unknown native cookie observation route"))?.observe_cookies(loader, &target, values)?;
                     continue;
                 }
-                if let ServerMessage::NativeResponseInfo { id, delivery, auth_preferences, filtered_headers } = message {
+                if let ServerMessage::NativeResponseInfo { id, delivery, empty_body, auth_preferences, filtered_headers } = message {
                     let request = active.get_mut(&id).ok_or_else(|| protocol("unknown native response information"))?;
-                    if request.cookie_snapshot_changed || request.native_info.replace(NativeResponseInfo { delivery, auth_preferences, filtered_headers }).is_some() {
+                    if request.cookie_snapshot_changed || request.native_info.replace(NativeResponseInfo { delivery, empty_body, auth_preferences, filtered_headers }).is_some() {
                         return Err(protocol("duplicate native response information"));
                     }
                     continue;
@@ -873,7 +874,7 @@ fn native_transport_head(metadata: DocumentResponseMetadata, info: NativeRespons
     };
     Ok(TransportHead { head: crate::network_role::NetworkHead { status: metadata.headers.response_code(), status_text,
         protocol: protocol_name, mime_type: metadata.mime_type, headers, verified_chain, tls },
-        delivery: info.delivery, auth_preferences: info.auth_preferences, certificate_transparency })
+        delivery: info.delivery, empty_body: info.empty_body, auth_preferences: info.auth_preferences, certificate_transparency })
 }
 
 fn protocol(message: &'static str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
@@ -911,7 +912,7 @@ mod tests {
             mime_type: "text/plain".into(), charset: String::new(), content_length: None, encoded_data_length: None,
             alpn_negotiated_protocol: None, tls: None,
         };
-        let info = || NativeResponseInfo { delivery: BodyDelivery::Buffered, auth_preferences: None,
+        let info = || NativeResponseInfo { delivery: BodyDelivery::Buffered, empty_body: false, auth_preferences: None,
             filtered_headers: vec![(1, b"Set-Cookie".to_vec(), b"a=b".to_vec()), (3, b"Clear-Site-Data".to_vec(), b"\"cookies\"".to_vec())] };
         let head = native_transport_head(metadata(), info()).unwrap();
         assert_eq!(head.head.headers.iter().map(|(name, _)| name.as_slice()).collect::<Vec<_>>(),

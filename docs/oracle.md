@@ -2798,10 +2798,6 @@ Known differences from Hydrogen:
   continueInterceptedRequest` and leaves it paused. Manganese keeps the pause
   answerable.
 - The `Network.*ExtraInfo` events are not emitted.
-- Not specific to authentication: an empty response body has an empty
-  `mimeType` where Hydrogen reports `text/plain`, an empty 4xx or 5xx commits
-  where Hydrogen fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, and
-  `Page.stopLoading` is not implemented.
 
 Subresource, frame and `EventSource` challenges neither send cached credentials
 nor raise `Fetch.authRequired`; that needs renderer integration.
@@ -2842,6 +2838,44 @@ The [combined-field witness](../oracle/harness/http-auth-combined/README.md) mat
 Hydrogen in both transports. Within one field, the first scheme determines the
 challenge offered to DevTools. A later field can supply a valid fallback. The
 witness also checks quoted commas and the Basic or Digest authorization on the wire.
+
+### Empty responses and stopped navigations
+
+A 4xx or 5xx response whose decoded body is empty fails the navigation with
+`net::ERR_HTTP_RESPONSE_CODE_FAILURE` after `Network.responseReceived`, and no
+history entry or document replaces the previous one. Hydrogen then loads its
+error page under the same request and reports `Network.loadingFinished`;
+Manganese reports that event with no encoded bytes.
+
+`Page.stopLoading` before the response commits ends the navigation with
+`net::ERR_ABORTED`: the request reports `Network.loadingFailed` as canceled, the
+frame stops loading, and only then is the command answered. After the commit the
+command is answered first, the frame stops loading, the request reports no
+terminal event and the partial document stays. A download keeps running.
+
+`oracle/harness/devtools-endpoint/document_outcomes.py` compares these cases
+with Hydrogen over both transports:
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session document_outcomes -- --ignored --test-threads=1
+```
+
+Known differences from Hydrogen:
+
+- Hydrogen commits an error page for every failed navigation: it emits
+  `Page.frameNavigated` for `chrome-error://chromewebdata/`, adds a history
+  entry for the failed URL and returns the page from `Network.getResponseBody`.
+  Manganese commits no error page.
+- Hydrogen serves a fresh cached 4xx from disk. Manganese stores only 200
+  responses.
+- When an error response holds back its body, Hydrogen publishes
+  `Network.responseReceived` at the head and Manganese at the first body byte.
+- A chunked empty 401 delivered by `CancelAuth` to a debugger commits, because
+  its body is never read. A declared length of zero fails as Hydrogen does.
+- `Page.frameStoppedLoading` is emitted only for a stopped navigation.
+- The renderer commits the declared media type, not the sniffed one.
 
 ### Symmetric Web Crypto
 
