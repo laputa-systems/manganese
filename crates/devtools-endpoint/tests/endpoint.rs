@@ -5,6 +5,7 @@ use std::net::TcpStream;
 use std::time::Duration;
 
 use devtools_endpoint::compression::Inflater;
+use devtools_endpoint::endpoint::{NavigationCommand, NavigationReceiver, PageCommand};
 use devtools_endpoint::endpoint::Endpoint;
 use devtools_endpoint::endpoint::NavigationResult;
 use devtools_endpoint::handler::ProtocolSource;
@@ -14,6 +15,13 @@ use devtools_endpoint::registry::SequenceIds;
 
 const FIXTURE: &[u8] = b"{\"version\":{\"major\":\"1\",\"minor\":\"3\"},\"domains\":[]}";
 const EVENT: &str = r#"{"method":"Network.loadingFinished","params":{"requestId":"1","encodedDataLength":103}}"#;
+
+async fn next_navigation(receiver: &NavigationReceiver) -> Option<NavigationCommand> {
+    match receiver.recv().await? {
+        PageCommand::Navigate(command) => Some(command),
+        other => panic!("expected a navigation, not {other:?}"),
+    }
+}
 
 #[test]
 fn stopping_the_cache_owner_rejects_pending_and_subsequent_evictions() {
@@ -113,7 +121,7 @@ fn unchanged_appliance_native_workload_reaches_the_next_unsupported_command() {
         .env("PYTHONPATH", root.join("oracle/launch"))
         .env("CDP_ENDPOINT", format!("http://{}", endpoint.local_addr()))
         .stderr(std::process::Stdio::piped()).spawn().unwrap();
-    let request = smol::block_on(smol::future::or(navigation.recv(), async {
+    let request = smol::block_on(smol::future::or(next_navigation(&navigation), async {
         smol::Timer::after(Duration::from_secs(5)).await;
         None
     })).expect("the workload navigates");
@@ -210,7 +218,7 @@ fn dispatch_agrees_with_the_method_inventory() {
     let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
     let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
     send_command(&mut page, r#"{"id":1,"method":"Page.navigate","params":{"url":"https://fixture.test/"}}"#);
-    let request = smol::block_on(smol::future::or(navigation.recv(), async {
+    let request = smol::block_on(smol::future::or(next_navigation(&navigation), async {
         smol::Timer::after(Duration::from_secs(2)).await;
         None
     })).expect("navigation reached the owner");
@@ -252,7 +260,7 @@ fn dispatch_agrees_with_the_method_inventory() {
             received.respond(format!(r#"{{"id":{id},"result":{{}}}}"#).as_bytes());
         }
         if method == "Page.reload" {
-            let reload = smol::block_on(smol::future::or(navigation.recv(), async {
+            let reload = smol::block_on(smol::future::or(next_navigation(&navigation), async {
                 smol::Timer::after(Duration::from_secs(2)).await;
                 None
             })).expect("reload reached the navigation owner");
@@ -261,6 +269,15 @@ fn dispatch_agrees_with_the_method_inventory() {
                 frame_id: launch::PAGE_ID.into(), loader_id: Some("reload".into()),
                 error_text: None, is_download: false,
             }));
+        }
+        if method == "Page.stopLoading" {
+            let command = smol::block_on(smol::future::or(navigation.recv(), async {
+                smol::Timer::after(Duration::from_secs(2)).await;
+                None
+            })).expect("the stop reached the navigation owner");
+            let PageCommand::StopLoading(stop) = command else { panic!("expected a stop, not {command:?}"); };
+            assert_eq!(stop.target_id(), launch::PAGE_ID);
+            assert!(stop.respond());
         }
         if matches!(method, "Network.getAllCookies" | "Network.getCookies" | "Storage.getCookies" |
             "Network.clearBrowserCookies" | "Storage.clearCookies") {
@@ -436,13 +453,13 @@ fn flattened_sessions_route_navigation_events_and_detach_per_connection() {
     assert_eq!(endpoint.publish(&Session::Page(target.clone()), EVENT), 1);
     assert_eq!(field(&next_message(&mut browser), "sessionId"), sessions[0]);
     send_command(&mut browser, &format!(r#"{{"id":6,"method":"Page.navigate","params":{{"url":"https://example.test/"}},"sessionId":"{}"}}"#, sessions[0]));
-    let navigation = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_secs(2)).await; None })).unwrap_or_else(|| panic!("missing navigation; reply {:?}", read_frame(&mut browser)));
+    let navigation = smol::block_on(smol::future::or(next_navigation(&receiver), async { smol::Timer::after(Duration::from_secs(2)).await; None })).unwrap_or_else(|| panic!("missing navigation; reply {:?}", read_frame(&mut browser)));
     assert_eq!(navigation.target_id(), target);
     assert_eq!(navigation.url(), "https://example.test/");
     assert!(navigation.respond(NavigationResult { frame_id: "frame".into(), loader_id: Some("loader".into()), error_text: None, is_download: false }));
     assert_eq!(next_message(&mut browser), format!(r#"{{"id":6,"result":{{"frameId":"frame","loaderId":"loader","isDownload":false}},"sessionId":"{}"}}"#, sessions[0]));
     send_command(&mut browser, &format!(r#"{{"id":60,"method":"Page.navigate","params":{{"url":"https://example.test/late"}},"sessionId":"{}"}}"#, sessions[0]));
-    let late = smol::block_on(smol::future::or(receiver.recv(), async { smol::Timer::after(Duration::from_secs(2)).await; None })).expect("a flattened navigation request");
+    let late = smol::block_on(smol::future::or(next_navigation(&receiver), async { smol::Timer::after(Duration::from_secs(2)).await; None })).expect("a flattened navigation request");
     send_command(&mut browser, &format!(r#"{{"id":7,"method":"Target.detachFromTarget","params":{{"sessionId":"{}"}}}}"#, sessions[0]));
     assert_eq!(field(&next_message(&mut browser), "sessionId"), sessions[0]);
     assert_eq!(next_message(&mut browser), r#"{"id":7,"result":{}}"#);
@@ -601,7 +618,7 @@ fn page_navigation_uses_a_bounded_correlated_mailbox() {
     let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
     let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
     page.write_all(&masked_text(br#"{"id":17,"method":"Page.navigate","params":{"url":"https://example.test/path"}}"#)).unwrap();
-    let command = smol::block_on(receiver.recv()).expect("a navigation request");
+    let command = smol::block_on(next_navigation(&receiver)).expect("a navigation request");
     assert_eq!(command.target_id(), launch::PAGE_ID);
     assert_eq!(command.url(), "https://example.test/path");
     command.respond(NavigationResult { frame_id: "frame\"1".into(), loader_id: Some("loader".into()), error_text: None, is_download: false });
@@ -628,7 +645,7 @@ fn a_navigation_cannot_recreate_a_closed_target() {
     let mut page = websocket(&endpoint, &format!("/devtools/page/{}", launch::PAGE_ID), "");
     let mut browser = websocket(&endpoint, &format!("/devtools/browser/{}", launch::BROWSER_ID), "");
     page.write_all(&masked_text(br#"{"id":17,"method":"Page.navigate","params":{"url":"https://example.test/path"}}"#)).unwrap();
-    let command = smol::block_on(receiver.recv()).expect("the navigation request");
+    let command = smol::block_on(next_navigation(&receiver)).expect("the navigation request");
     let close = format!(r#"{{"id":18,"method":"Target.closeTarget","params":{{"targetId":"{}"}}}}"#, launch::PAGE_ID);
     browser.write_all(&masked_text(close.as_bytes())).unwrap();
     assert_eq!(read_frame(&mut browser).unwrap().1, br#"{"id":18,"result":{"success":true}}"#);
@@ -651,14 +668,14 @@ fn navigation_requests_are_correlated_and_abandoned_work_is_answered() {
         let message = format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"https://example.test/{id}"}}}}"#);
         page.write_all(&masked_text(message.as_bytes())).unwrap();
     }
-    let first = smol::block_on(receiver.recv()).unwrap();
-    let second = smol::block_on(receiver.recv()).unwrap();
+    let first = smol::block_on(next_navigation(&receiver)).unwrap();
+    let second = smol::block_on(next_navigation(&receiver)).unwrap();
     assert!(second.respond(NavigationResult { frame_id: "frame".into(), loader_id: None, error_text: Some("net error".into()), is_download: false }));
     drop(first);
     assert_eq!(read_frame(&mut page).unwrap().1, br#"{"id":32,"result":{"frameId":"frame","errorText":"net error","isDownload":false}}"#);
     assert!(String::from_utf8(read_frame(&mut page).unwrap().1).unwrap().contains(r#""id":31,"error""#));
     drop(endpoint);
-    assert!(smol::block_on(receiver.recv()).is_none());
+    assert!(smol::block_on(next_navigation(&receiver)).is_none());
 }
 
 #[test]
@@ -886,7 +903,7 @@ fn extra_headers_follow_page_sessions_and_are_snapshotted() {
     let other_session = field(&next_message(&mut browser), "sessionId");
     next_message(&mut browser);
     send(&mut browser, 16, &other_session, "Page.navigate", r#"{"url":"http://example.test/"}"#);
-    let other = smol::block_on(receiver.recv()).unwrap();
+    let other = smol::block_on(next_navigation(&receiver)).unwrap();
     assert!(other.extra_headers().is_empty());
     assert!(other.respond(NavigationResult { frame_id: other_target, loader_id: None, error_text: None, is_download: false }));
     next_message(&mut browser);
@@ -900,7 +917,7 @@ fn extra_headers_follow_page_sessions_and_are_snapshotted() {
         assert!(reply.contains("\"code\":-32602") && reply.contains(error), "{reply}");
     }
     send(&mut browser, 8, &sessions[0], "Page.navigate", r#"{"url":"http://example.test/"}"#);
-    let navigation = smol::block_on(receiver.recv()).unwrap();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
     assert_eq!(navigation.extra_headers(), &[(b"X-Test".to_vec(), b"first".to_vec()), (b"accept".to_vec(), b"new".to_vec())]);
     send(&mut browser, 9, &sessions[0], "Network.enable", "{}");
     assert!(next_message(&mut browser).contains(r#""id":9,"result":{}"#));
@@ -910,7 +927,7 @@ fn extra_headers_follow_page_sessions_and_are_snapshotted() {
     assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
     assert!(next_message(&mut browser).contains(r#""id":8,"result"#));
     send(&mut browser, 11, &sessions[1], "Page.navigate", r#"{"url":"http://example.test/"}"#);
-    let navigation = smol::block_on(receiver.recv()).unwrap();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
     assert_eq!(navigation.extra_headers(), &[(b"accept".to_vec(), b"new".to_vec())]);
     assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
     next_message(&mut browser);
@@ -918,7 +935,7 @@ fn extra_headers_follow_page_sessions_and_are_snapshotted() {
     next_message(&mut browser);
     next_message(&mut browser);
     send(&mut browser, 13, &sessions[0], "Page.navigate", r#"{"url":"http://example.test/"}"#);
-    let navigation = smol::block_on(receiver.recv()).unwrap();
+    let navigation = smol::block_on(next_navigation(&receiver)).unwrap();
     assert!(navigation.extra_headers().is_empty());
     assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
     next_message(&mut browser);
@@ -951,7 +968,7 @@ fn flattened_cache_overrides_combine_and_detach_with_their_session() {
             assert_eq!(next_message(&mut browser), r#"{"id":6,"result":{}}"#);
         }
         send_command(&mut browser, &format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"http://cache.test/"}},"sessionId":"{}"}}"#, sessions[1]));
-        let navigation = smol::block_on(receiver.recv()).expect("the navigation reaches its consumer");
+        let navigation = smol::block_on(next_navigation(&receiver)).expect("the navigation reaches its consumer");
         assert_eq!(navigation.cache_policy(), expected);
         assert!(navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: None, error_text: None, is_download: false }));
         let reply = next_message(&mut browser);
@@ -1059,7 +1076,7 @@ fn browser_close_stops_the_endpoint_after_the_requester_disconnects() {
     browser.shutdown(std::net::Shutdown::Both).unwrap();
     drop(browser);
     let stopped = smol::block_on(smol::future::or(
-        async { navigation.recv().await.is_none() },
+        async { next_navigation(&navigation).await.is_none() },
         async { smol::Timer::after(Duration::from_secs(5)).await; false },
     ));
     assert!(stopped, "browser did not stop after the requester disconnected");
@@ -1144,7 +1161,7 @@ fn local_storage_commands_are_correlated_and_published_after_reply() {
     assert!(endpoint.register_local_storage().is_err());
     let mut second = websocket(&endpoint, &path, "");
     send_command(&mut first, r#"{"id":1,"method":"Page.navigate","params":{"url":"http://a.test/"}}"#);
-    let navigation = smol::block_on(navigation.recv()).unwrap();
+    let navigation = smol::block_on(next_navigation(&navigation)).unwrap();
     assert!(navigation.commit_loader("http://a.test/", None, "loader"));
     navigation.respond(NavigationResult { frame_id: launch::PAGE_ID.into(), loader_id: Some("loader".into()), error_text: None, is_download: false });
     assert!(next_message(&mut first).contains(r#""id":1,"result""#));

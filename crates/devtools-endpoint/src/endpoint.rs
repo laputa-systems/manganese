@@ -110,17 +110,62 @@ impl Drop for NavigationAdmission {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
+/// A debugger's request to the page's navigation consumer, delivered in the order received.
+#[derive(Debug)]
+pub enum PageCommand {
+    /// Start a navigation.
+    Navigate(NavigationCommand),
+    /// Interrupt the page's navigation.
+    StopLoading(StopLoadingCommand),
+}
+
+/// A `Page.stopLoading` request, answered once the page's navigation has stopped.
+pub struct StopLoadingCommand {
+    pub(crate) target_id: String,
+    pub(crate) reply: Option<(i32, Weak<SessionSink>)>,
+    pub(crate) admission: Option<NavigationAdmission>,
+}
+
+impl std::fmt::Debug for StopLoadingCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("StopLoadingCommand").field("target_id", &self.target_id).finish_non_exhaustive()
+    }
+}
+
+impl StopLoadingCommand {
+    /// The page whose navigation is to stop.
+    pub fn target_id(&self) -> &str { &self.target_id }
+
+    /// Acknowledges the command. Returns false if the socket is gone or its queue is full.
+    pub fn respond(mut self) -> bool {
+        let (id, sink) = self.reply.take().expect("a stop command is answered once");
+        sink.upgrade().is_some_and(|sink| sink.push(&crate::cdp::discovery_reply(id)))
+    }
+}
+
+impl Drop for StopLoadingCommand {
+    fn drop(&mut self) {
+        if let Some((id, sink)) = self.reply.take() && let Some(sink) = sink.upgrade() {
+            sink.push(&crate::cdp::navigation_error(id));
+        }
+    }
+}
+
 pub(crate) struct NavigationSender {
-    sender: Sender<NavigationCommand>,
+    sender: Sender<PageCommand>,
     queued: Arc<AtomicUsize>,
 }
 
 impl NavigationSender {
-    pub(crate) fn try_send(&self, mut command: NavigationCommand) -> bool {
+    pub(crate) fn try_send(&self, mut command: PageCommand) -> bool {
         if self.queued.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
             (count < NAVIGATION_CAPACITY).then_some(count + 1)
         }).is_err() { return false; }
-        command.admission = Some(NavigationAdmission(Arc::clone(&self.queued)));
+        let admission = Some(NavigationAdmission(Arc::clone(&self.queued)));
+        match &mut command {
+            PageCommand::Navigate(navigation) => navigation.admission = admission,
+            PageCommand::StopLoading(stop) => stop.admission = admission,
+        }
         self.sender.try_send(command).is_ok()
     }
 }
@@ -289,12 +334,12 @@ impl Drop for NavigationCommand {
     }
 }
 
-/// Receives the endpoint's bounded stream of page navigation requests.
+/// Receives the endpoint's bounded stream of page navigation and stop requests.
 /// Each request occupies a queue slot until it starts or is dropped.
 /// Dropping the receiver rejects queued and subsequent requests.
 #[derive(Debug)]
 pub struct NavigationReceiver {
-    commands: Receiver<NavigationCommand>,
+    commands: Receiver<PageCommand>,
     stopped: Receiver<()>,
 }
 
@@ -303,7 +348,7 @@ impl NavigationReceiver {
     pub async fn wait_for_shutdown(&self) { let _ = self.stopped.recv().await; }
 
     /// Waits for a request, or returns `None` when the endpoint closes.
-    pub async fn recv(&self) -> Option<NavigationCommand> {
+    pub async fn recv(&self) -> Option<PageCommand> {
         smol::future::or(async { self.wait_for_shutdown().await; None }, async { self.commands.recv().await.ok() }).await
     }
 }
@@ -596,6 +641,16 @@ impl DocumentCapture {
                     format!("{prefix},\"data\":\"{data}\"}}}}")
                 } else { format!("{prefix}}}}}") };
                 sink.push(event.as_bytes());
+            }
+        }
+    }
+
+    /// Forgets a load that produced no document, so that its body is unknown rather than pending.
+    pub fn discard(&self) {
+        self.fail();
+        for sink in self.sessions.iter().filter_map(Weak::upgrade) {
+            if let Some(network) = sink.network.lock().expect("session network state is not poisoned").as_mut() {
+                network.discard(&self.request);
             }
         }
     }

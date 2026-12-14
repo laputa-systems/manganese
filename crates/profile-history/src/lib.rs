@@ -76,6 +76,8 @@ pub struct CompletedDownload<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum DownloadStop {
     UserCanceled,
+    /// No download policy kept the file, so it was never judged for danger.
+    RefusedByPolicy,
     BrowserShutdown,
     BadServerContent,
 }
@@ -262,16 +264,18 @@ impl HistoryStore {
     /// Returns an error for a missing GUID or URL chain, invalid bytes or time, or a database failure.
     pub fn record_stopped_download(&mut self, item: &StoppedDownload<'_>) -> Result<(), Error> {
         if item.guid.is_empty() || item.urls.is_empty() || item.total_bytes < 0 || item.start_micros <= 0 { return Err(Error::InvalidDownload); }
-        let (state, reason) = match item.stop {
-            DownloadStop::UserCanceled => (2, 40),
-            DownloadStop::BrowserShutdown => (2, 41),
-            DownloadStop::BadServerContent => (4, 33),
+        // Chromium's history values: state, interrupt reason and danger type.
+        let (state, reason, danger) = match item.stop {
+            DownloadStop::UserCanceled => (2, 40, 4),
+            DownloadStop::RefusedByPolicy => (2, 40, 0),
+            DownloadStop::BrowserShutdown => (2, 41, 4),
+            DownloadStop::BadServerContent => (4, 33, 4),
         };
         if !self.db.begin_transaction() { return Err(Error::Transaction); }
-        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,?5,4,?6,X'',0,0,0,0,'','',?7,?8,'','','','','',?9,?10,?11,?12)",
+        let result = self.execute("INSERT INTO downloads(guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type) VALUES(?1,'',?2,?3,0,?4,?5,?13,?6,X'',0,0,0,0,'','',?7,?8,'','','','','',?9,?10,?11,?12)",
             &[text(item.guid), text(item.target_path), integer(item.start_micros), integer(item.total_bytes), integer(state), integer(reason),
               SqlValue::Text(vec![10, 8, 10, 0, 18, 0, 24, 0, 32, 0]), text(item.tab_url), SqlValue::Text(item.etag.to_vec()),
-              SqlValue::Text(item.last_modified.to_vec()), text(item.mime), text(item.original_mime)], "insert stopped download")
+              SqlValue::Text(item.last_modified.to_vec()), text(item.mime), text(item.original_mime), integer(danger)], "insert stopped download")
             .and_then(|()| self.insert_download_urls(item.urls));
         if let Err(error) = result {
             self.db.rollback_transaction();

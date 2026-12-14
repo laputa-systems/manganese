@@ -76,6 +76,7 @@ Page.printToPDF	pending	S08	Printing and PDF are excluded
 Page.reload	native	S03
 Page.setFontFamilies	renderer	trace
 Page.setLifecycleEventsEnabled	native	trace
+Page.stopLoading	native	S03; harness:devtools-endpoint/document_outcomes.py
 Runtime.callFunctionOn	inspector	trace
 Runtime.enable	inspector	trace
 Runtime.evaluate	inspector	trace

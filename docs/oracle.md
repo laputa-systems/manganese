@@ -1095,8 +1095,10 @@ the navigation with `net::ERR_INVALID_RESPONSE`.
 The box compares these rules live (`document_sniffing.py`) on a seen and a holdout corpus:
 the navigation reply, the response MIME type and cache flag, the suggested filename, origin
 request counts, whether the head arrives while the body is held, and the History MIME types
-of downloads under an explicit policy. Under the default policy Hydrogen records a History
-row for a download and Manganese does not, so those rows are not compared.
+of downloads with and without a download policy.
+The compressed cases also run over verified TLS with HTTP/1.1 and HTTP/2, and each response's
+protocol is compared. The harness's `*.example.io` leaf selects the protocol and case from the
+server name, so its small HTTP/2 peer decodes no request headers.
 The TLS H2 assembly splits a PDF signature across frames and verifies the filename and bytes.
 The frozen build excludes the PDF viewer.
 
@@ -1107,6 +1109,29 @@ preflight, redirect, early response, cancellation, and a sibling request during 
 The live Hydrogen fixture exercises the same form encoding. CDP file selection, file-backed
 blobs, page forms and the Downloads UI still need their Blink bindings. Final candidate
 appliance operation needs its own qualification. Video and AVIF remain parked under the owner pause.
+
+A download that no policy keeps still leaves a canceled History row with no paths and an
+unjudged danger type. Before any `Browser.setDownloadBehavior`, the row names the requested
+URL as its tab; afterwards it names the last committed page.
+`refused_download_history_matches_frozen_navigation` compares whole rows with Hydrogen over
+both transports, then opens each browser's History in the other:
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session refused_download_history -- --ignored --test-threads=1
+```
+
+Hydrogen writes the row for a short attachment only after reading its body; Manganese writes it
+at the response head. Without a download policy Manganese still reads the attachment's body,
+which Hydrogen cancels.
+
+Without a download policy Hydrogen does not refuse a `.crx` download: it hands it to its
+extension installer, which saves the file under the user's download directory and completes
+the row. The invalid packages the harness serves are gone afterwards. Manganese has no
+extension installer and refuses the download, recording the extension type only for generic
+`application/octet-stream` bytes. Hydrogen also types some other declarations, such as
+`foo/bar` and `application/msword`, as extensions; Manganese keeps those as declared.
 
 The `a_reopened_browser_recognizes_the_guid_of_its_completed_download` assembly test starts
 two browsers on one profile. The second browser recognizes the completed download after restart
@@ -1366,6 +1391,13 @@ an allowance exists. The default storage partition uses Chromium's
 The two browsers reopen each other's allowances and skip the TLS attempt.
 An unreadable Preferences file leaves the new allowance in memory and retains
 the original file.
+
+A refusal the server sends over a working HTTPS connection is not a fallback
+trigger: a failed or canceled authentication, an unsupported scheme, an empty
+4xx or 5xx response and a failed attachment all end the upgraded navigation
+there. A 407 from the origin is a network failure and returns it to HTTP.
+`authentication_after_https_upgrade_matches_frozen_navigation` compares these
+over trusted TLS, whose CA and leaf sit beside the harness.
 
 The frozen comparison covers initial and repeated navigation after a failed
 upgrade, a stalled TLS peer, a peer that answers TLS with plain HTTP, an
@@ -2798,10 +2830,6 @@ Known differences from Hydrogen:
   continueInterceptedRequest` and leaves it paused. Manganese keeps the pause
   answerable.
 - The `Network.*ExtraInfo` events are not emitted.
-- Not specific to authentication: an empty response body has an empty
-  `mimeType` where Hydrogen reports `text/plain`, an empty 4xx or 5xx commits
-  where Hydrogen fails with `net::ERR_HTTP_RESPONSE_CODE_FAILURE`, and
-  `Page.stopLoading` is not implemented.
 
 Subresource, frame and `EventSource` challenges neither send cached credentials
 nor raise `Fetch.authRequired`; that needs renderer integration.
@@ -2842,6 +2870,44 @@ The [combined-field witness](../oracle/harness/http-auth-combined/README.md) mat
 Hydrogen in both transports. Within one field, the first scheme determines the
 challenge offered to DevTools. A later field can supply a valid fallback. The
 witness also checks quoted commas and the Basic or Digest authorization on the wire.
+
+### Empty responses and stopped navigations
+
+A 4xx or 5xx response whose decoded body is empty fails the navigation with
+`net::ERR_HTTP_RESPONSE_CODE_FAILURE` after `Network.responseReceived`, and no
+history entry or document replaces the previous one. Hydrogen then loads its
+error page under the same request and reports `Network.loadingFinished`;
+Manganese reports that event with no encoded bytes.
+
+`Page.stopLoading` before the response commits ends the navigation with
+`net::ERR_ABORTED`: the request reports `Network.loadingFailed` as canceled, the
+frame stops loading, and only then is the command answered. After the commit the
+command is answered first, the frame stops loading, the request reports no
+terminal event and the partial document stays. A download keeps running.
+
+`oracle/harness/devtools-endpoint/document_outcomes.py` compares these cases
+with Hydrogen over both transports:
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session document_outcomes -- --ignored --test-threads=1
+```
+
+Known differences from Hydrogen:
+
+- Hydrogen commits an error page for every failed navigation: it emits
+  `Page.frameNavigated` for `chrome-error://chromewebdata/`, adds a history
+  entry for the failed URL and returns the page from `Network.getResponseBody`.
+  Manganese commits no error page.
+- Hydrogen serves a fresh cached 4xx from disk. Manganese stores only 200
+  responses.
+- When an error response holds back its body, Hydrogen publishes
+  `Network.responseReceived` at the head and Manganese at the first body byte.
+- A chunked empty 401 delivered by `CancelAuth` to a debugger commits, because
+  its body is never read. A declared length of zero fails as Hydrogen does.
+- `Page.frameStoppedLoading` is emitted only for a stopped navigation.
+- The renderer commits the declared media type, not the sniffed one.
 
 ### Symmetric Web Crypto
 

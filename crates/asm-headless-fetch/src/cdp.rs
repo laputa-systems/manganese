@@ -29,6 +29,7 @@ pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 const ERR_BLOCKED_BY_RESPONSE: i32 = -27;
 pub(crate) const ERR_INVALID_AUTH_CREDENTIALS: i32 = -338;
 const ERR_INVALID_RESPONSE: i32 = -320;
+pub(crate) const ERR_HTTP_RESPONSE_CODE_FAILURE: i32 = -379;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
 pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
@@ -124,6 +125,7 @@ pub(crate) struct ResponseHead {
     pub refused_authentication: bool,
     pub is_download: bool,
     pub failed_download: bool,
+    pub empty_error: bool,
     pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
     pub referrer_policy: Option<u8>,
@@ -136,6 +138,7 @@ impl ResponseHead {
         if self.refused_authentication { Some(ERR_INVALID_AUTH_CREDENTIALS) }
         else if self.failed_download { Some(ERR_INVALID_RESPONSE) }
         else if self.is_download || matches!(self.status, 204 | 205 | 304) { Some(ERR_ABORTED) }
+        else if self.empty_error { Some(ERR_HTTP_RESPONSE_CODE_FAILURE) }
         else { None }
     }
 }
@@ -194,6 +197,8 @@ pub struct Cdp {
     verified_chain: RefCell<Option<Vec<Vec<u8>>>>,
     certificate_transparency: Cell<Option<tls_client::CtCompliance>>,
     tls_parameters: Cell<Option<(u16, u16)>>,
+    /// Whether the reader of this response's body found no decoded byte in it.
+    empty_body: Cell<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -271,7 +276,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), challenger: Challenger::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), cached_download: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), challenger: Challenger::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), cached_download: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None), empty_body: Cell::default() }
     }
 
     #[cfg(test)]
@@ -357,6 +362,7 @@ impl Cdp {
     pub(crate) fn set_verified_chain(&self, chain: Option<&[Vec<u8>]>) { *self.verified_chain.borrow_mut() = chain.map(<[Vec<u8>]>::to_vec); }
     pub(crate) fn set_certificate_transparency(&self, ct: Option<tls_client::CtCompliance>) { self.certificate_transparency.set(ct); }
     pub(crate) fn set_tls_parameters(&self, version: Option<u16>, suite: Option<u16>) { self.tls_parameters.set(version.zip(suite)); }
+    pub(crate) fn set_empty_body(&self, empty: bool) { self.empty_body.set(empty); }
 
     pub(crate) fn validate_document(&self, document: std::rc::Rc<crate::document_cache::Document>) {
         self.navigation.as_ref().expect("a document cache belongs to a navigation")
@@ -382,11 +388,19 @@ impl Cdp {
             verified_chain: self.verified_chain.borrow().clone(),
             tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }),
         };
-        TransportHead { head, delivery, auth_preferences: None, certificate_transparency: None }
+        TransportHead { head, delivery, empty_body: false, auth_preferences: None, certificate_transparency: None }
     }
 
     pub(crate) fn cache_flight(&self) -> &std::rc::Rc<crate::document_cache::Flight> {
         &self.navigation.as_ref().expect("the shared cache belongs to a navigation").flight
+    }
+
+    /// Ends a stopped load after its response committed, which Chromium reports without a terminal event.
+    pub(crate) fn stop_document(&self) {
+        self.state.borrow_mut().terminal = true;
+        let navigation = self.navigation.as_ref().expect("a navigation has an observer");
+        navigation.terminal.set(true);
+        navigation.detached.set(true);
     }
 
     pub(crate) fn detach_document(&self) {
@@ -473,7 +487,9 @@ impl Cdp {
         let status = i32::from(response.status);
         let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
         let mime = self.stored_type(status, &fields, &response.body);
+        self.set_empty_body(response.body.is_empty());
         let redirect = self.publish_response_head(status, &mime, "http/1.1", false, &response.phrase, &fields);
+        self.yield_to_navigation().await;
         let mut body = Vec::new();
         if !redirect {
             self.receive_chunk(&response.body, &mut body).await
@@ -567,6 +583,12 @@ impl Cdp {
         }
     }
 
+    /// Lets the navigation answer its command before a body that has already arrived finishes loading,
+    /// as Chromium replies at commit.
+    pub(crate) async fn yield_to_navigation(&self) {
+        if self.navigation.is_some() { smol::future::yield_now().await; }
+    }
+
     pub(crate) fn observes_native_document(&self) -> bool { self.native_head.is_some() }
 
     pub(crate) async fn h2_native_head(&self, status: i32, fields: &[(&[u8], &[u8])], mime_type: &str, header_bytes: u64) -> bool {
@@ -604,13 +626,14 @@ impl Cdp {
         TypePlan::navigation(target, status, fields)
     }
 
-    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders, mime_type: &str) -> HeadAction {
+    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders, mime_type: &str,
+        alpn: Option<tls_client::NextProto>) -> HeadAction {
         if let Some(native) = &self.native_head {
             let head = NativeDocumentHead { headers: headers.clone(), mime_type: mime_type.to_owned(), header_bytes: encoded_data_length(headers, 0) as u64,
                 session: self.native_session.borrow().clone() };
             if native.send(head).await.is_err() { return HeadAction::Reject; }
         }
-        let (protocol, status_text) = crate::resource_fetch::http1_response_identity(headers);
+        let (protocol, status_text) = crate::resource_fetch::http1_response_identity(headers, alpn);
         self.response_head_decision(headers.response_code(), mime_type, &protocol,
             &status_text, &headers.header_lines()).await
     }
@@ -620,6 +643,7 @@ impl Cdp {
         let auth = self.authenticate_response(Default::default(), status, fields).await;
         if matches!(auth, HeadAction::Finish) { return auth; }
         if self.response_received_head(status, mime, protocol, false, reason, fields) { std::future::pending::<()>().await; }
+        self.yield_to_navigation().await;
         if self.authentication_refused() { return HeadAction::Finish; }
         if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
         let action = self.await_transport_head_decision().await;
@@ -718,7 +742,7 @@ impl Cdp {
                 mime_type: mime_type.into(), headers: headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
                 verified_chain: self.verified_chain.borrow().clone(),
                 tls: self.tls_parameters.get().map(|(version, suite)| crate::network_role::TlsParameters { version, suite }) };
-            let _ = sender.try_send(TransportHead { head, delivery, auth_preferences: None,
+            let _ = sender.try_send(TransportHead { head, delivery, empty_body: self.empty_body.get(), auth_preferences: None,
                 certificate_transparency: self.certificate_transparency.get().map(ReportedCt) });
         }
         let location = if self.navigation.is_some() && http1::redirect::is_redirect_status(status) {
@@ -779,7 +803,12 @@ impl Cdp {
             // navigation when the status is not a success.
             let failed_download = self.navigation.is_some() && !following && status != 304
                 && !(200..300).contains(&status) && crate::download::is_download(200, headers, mime_type);
-            let response = ResponseHead { status, is_download: is_download || failed_download, failed_download, set_cookies, redirect, referrer_policy,
+            // A declared length of zero is known even where the body is deliberately left unread.
+            let declared_empty = headers.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"content-length") && value.trim_ascii() == b"0")
+                && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"transfer-encoding"));
+            let empty_error = self.navigation.is_some() && !following && (400..600).contains(&status)
+                && (self.empty_body.get() || declared_empty);
+            let response = ResponseHead { status, is_download: is_download || failed_download, failed_download, empty_error, set_cookies, redirect, referrer_policy,
                 verified_chain: self.verified_chain.borrow().clone(), refused_authentication: self.authentication_refused() };
             if !following && self.navigation.is_some() && let Some(error) = response.navigation_error() {
                 self.publish_loading_failed(&LoadingFailure { error_text: error_text(error), canceled: error == ERR_ABORTED, blocked_reason: None });
@@ -994,6 +1023,18 @@ pub(crate) fn string(value: &str) -> String {
     out
 }
 
+/// Chromium loads its error page under the refused request's identifier and reports that load too, so
+/// a client may wait for this event after the failure.
+pub(crate) fn error_page_finished(publisher: &devtools_endpoint::endpoint::EventPublisher, frame: &str, loader: &str) {
+    let target = devtools_endpoint::handler::Session::Page(frame.to_owned());
+    publisher.publish(&target, &format!("{{\"method\":\"Network.loadingFinished\",\"params\":{{\"requestId\":{},\"timestamp\":{},\"encodedDataLength\":0}}}}", string(loader), timestamp()));
+}
+
+pub(crate) fn navigation_stopped(publisher: &devtools_endpoint::endpoint::EventPublisher, frame: &str) {
+    let target = devtools_endpoint::handler::Session::Page(frame.to_owned());
+    publisher.publish_page(&target, &format!("{{\"method\":\"Page.frameStoppedLoading\",\"params\":{{\"frameId\":{}}}}}", string(frame)));
+}
+
 pub(crate) fn navigation_started(publisher: &devtools_endpoint::endpoint::EventPublisher, frame: &str, url: &str, loader: &str) {
     let target = devtools_endpoint::handler::Session::Page(frame.to_owned());
     let frame = string(frame);
@@ -1040,6 +1081,7 @@ fn error_name(code: i32) -> &'static str {
         -27 => "ERR_BLOCKED_BY_RESPONSE",
         -338 => "ERR_INVALID_AUTH_CREDENTIALS",
         ERR_INVALID_RESPONSE => "ERR_INVALID_RESPONSE",
+        ERR_HTTP_RESPONSE_CODE_FAILURE => "ERR_HTTP_RESPONSE_CODE_FAILURE",
         -153 => "ERR_SSL_DECRYPT_ERROR_ALERT",
         -159 => "ERR_SSL_UNRECOGNIZED_NAME_ALERT",
         -167 => "ERR_SSL_SERVER_CERT_BAD_FORMAT",

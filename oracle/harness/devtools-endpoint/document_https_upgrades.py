@@ -8,13 +8,37 @@ import json
 from pathlib import Path
 import socket
 import ssl
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
 
 from document_cache_restart import Cdp, browser_session, fixture
+from document_outcomes import ICON, Trace
+import tls_fixture
 
 FALLBACK_BODY = b'<!doctype html><link rel="icon" href="data:,"><title>Fallback OK</title>\n'
 UNTRUSTED = Path(fixture.__file__).parent
+CHALLENGE = ('WWW-Authenticate', 'Basic realm="r"')
+CREDENTIALS = 'Basic ' + base64.b64encode(b'user:pass').decode()
+# What the HTTPS origin answers on each host; the HTTP origin behind it always serves a document.
+REFUSALS = {
+    'challenge': (401, (CHALLENGE,), b'denied'),
+    'empty-challenge': (401, (CHALLENGE,), b''),
+    'bare-401': (401, (), b''),
+    'negotiate': (401, (('WWW-Authenticate', 'Negotiate'),), b'denied'),
+    'proxy-407': (407, (('Proxy-Authenticate', 'Basic realm="p"'),), b'denied'),
+    'empty-404': (404, (), b''),
+    'empty-500': (500, (), b''),
+    'attachment-404': (404, (('Content-Disposition', 'attachment'),), b'x'),
+}
+# Each case is a host's refusal and the debugger's answers to its challenges; `None` leaves Fetch off.
+AUTHENTICATION = (
+    *((name, None) for name in REFUSALS),
+    ('challenge', ('Default',)), ('challenge', ('CancelAuth',)), ('challenge', ('wrong', 'CancelAuth')),
+    ('challenge', ('right',)), ('challenge', ('disable',)), ('empty-challenge', ('CancelAuth',)),
+    ('empty-challenge', ('Default',)), ('empty-404', ()),
+)
 
 
 class ProbeSocks(fixture.Socks):
@@ -151,6 +175,119 @@ def probe(chrome: Path, root: Path, *, compare: bool) -> None:
         raise ValueError('the stalled HTTPS sockets must close on automatic fallback')
 
 
+class RefusingSocks(fixture.Socks):
+    """An origin reached over trusted TLS that refuses, beside an HTTP origin that would not."""
+
+    requests: list[str] = []
+
+    def handle(self) -> None:
+        try:
+            self.request.settimeout(8)
+            version, count = self.exact(2)
+            if version != 5 or 0 not in self.exact(count):
+                return
+            self.request.sendall(b'\x05\x00')
+            version, command, _, kind = self.exact(4)
+            if (version, command, kind) != (5, 1, 3):
+                return
+            host = self.exact(self.exact(1)[0]).decode('ascii')
+            port = int.from_bytes(self.exact(2), 'big')
+            self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
+            if port == 443:
+                with tls_fixture.server_context().wrap_socket(self.request, server_side=True) as peer:
+                    self.serve(peer, host.split('.')[0].rsplit('--', 1)[0])
+            else:
+                self.serve(self.request, None)
+        except (OSError, ValueError):
+            return
+
+    def serve(self, peer: socket.socket, refusal: str | None) -> None:
+        with peer.makefile('rb') as reader:
+            line = reader.readline()
+            if not line:
+                return
+            path = line.split()[1].decode('ascii')
+            authorization = None
+            while (header := reader.readline()) not in (b'\r\n', b''):
+                name, _, value = header.decode('latin-1').partition(':')
+                if name.lower() == 'authorization':
+                    authorization = value.strip()
+        if path != ICON:
+            answer = {None: '', CREDENTIALS: ' right'}.get(authorization, ' wrong')
+            type(self).requests.append(f'{"http" if refusal is None else "https"} {path}{answer}')
+        if refusal is None or authorization == CREDENTIALS:
+            status, headers, body = 200, (), b'<title>served</title>served'
+        else:
+            status, headers, body = REFUSALS[refusal]
+        head = f'HTTP/1.1 {status} Fixture\r\n' + ''.join(f'{name}: {value}\r\n' for name, value in headers)
+        head += f'Content-Type: text/html\r\nContent-Length: {len(body)}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n'
+        peer.sendall(head.encode('latin-1') + body)
+
+
+def answered(client: Cdp, url: str, answers: tuple[str, ...] | None) -> list[object]:
+    """One navigation, resuming its pauses and answering its challenges in order."""
+    session = client.page()
+    client.send('Network.enable', session=session, timeout=5)
+    if answers is not None:
+        client.send('Fetch.enable', {'handleAuthRequests': True}, session=session, timeout=5)
+    client.events.clear()
+    RefusingSocks.requests = []
+    trace = Trace(client, session)
+    trace.start('navigate', 'Page.navigate', {'url': url})
+    remaining = list(answers or ())
+    deadline = monotonic() + 10
+    while not ('navigate' in trace.replies and (trace.terminal or trace.loader is None) and not trace.error_page):
+        message = client.next_message(deadline)
+        trace.record(message)
+        method, params = message.get('method'), message.get('params', {})
+        if message.get('sessionId') != session or params.get('request', {}).get('url', '').endswith(ICON):
+            continue
+        if method == 'Fetch.requestPaused':
+            trace.start('continue', 'Fetch.continueRequest', {'requestId': params['requestId']})
+        elif method == 'Fetch.authRequired':
+            answer = remaining.pop(0)
+            if answer == 'disable':
+                trace.start('disable', 'Fetch.disable', {})
+                continue
+            response = ({'response': 'ProvideCredentials', 'username': 'user',
+                         'password': 'pass' if answer == 'right' else 'wrong'}
+                        if answer in ('right', 'wrong') else {'response': answer})
+            trace.start('answer', 'Fetch.continueWithAuth',
+                        {'requestId': params['requestId'], 'authChallengeResponse': response})
+    trace.settle(0.3)
+    if answers is not None:
+        trace.command('Fetch.disable', {})
+    return [*trace.entries, ('origin', RefusingSocks.requests)]
+
+
+def authentication(chrome: Path, root: Path) -> None:
+    fixture.LOG = root / 'relay.jsonl'
+    fixture.READY = root / 'unused-readiness'
+    seen = {}
+    with fixture.Server(('127.0.0.1', 0), RefusingSocks) as relay:
+        address = f'127.0.0.1:{relay.server_address[1]}'
+        print(address, flush=True)
+        worker = Thread(target=relay.serve_forever)
+        worker.start()
+        try:
+            for browser, directory in ((chrome, 'native'), (None, 'candidate')):
+                with browser_session(browser, root / directory, root / 'disk', address,
+                                     extra_switches=(tls_fixture.TRUST_SWITCH,)) as client:
+                    # A host of its own keeps one case's fallback allowance and credentials from the next.
+                    seen[directory] = {f'{name} {answers}': answered(client, f'http://{name}--{index}.example.io/', answers)
+                                       for index, (name, answers) in enumerate(AUTHENTICATION)}
+        finally:
+            relay.shutdown()
+            worker.join()
+    seen = json.loads(json.dumps(seen))
+    differences = [f'{name}:\n  native    {value}\n  candidate {seen["candidate"][name]}'
+                   for name, value in seen['native'].items() if seen['candidate'][name] != value]
+    if differences:
+        print('\n'.join(differences), file=sys.stderr)
+        raise SystemExit(f'{len(differences)} of {len(seen["native"])} refused upgrades differ from the frozen browser')
+    print(f'{len(seen["native"])} of {len(seen["native"])} refused upgrades match the frozen browser', file=sys.stderr)
+
+
 def profile_handoff(chrome: Path, root: Path) -> None:
     fixture.LOG = root / 'relay.jsonl'
     learned = 'http://example.com/first'
@@ -184,12 +321,15 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--compare', action='store_true')
     mode.add_argument('--profile-handoff', action='store_true')
+    mode.add_argument('--authentication', action='store_true', help='compare refusals over an upgraded connection')
     args = parser.parse_args()
     source = args.frozen_browser.resolve(strict=True)
     with TemporaryDirectory(prefix='https-upgrades-', dir=args.scratch.absolute()) as scratch:
-        if args.profile_handoff or args.compare:
+        if args.profile_handoff or args.compare or args.authentication:
             print(scratch, flush=True)
-        if args.profile_handoff:
+        if args.authentication:
+            authentication(source, Path(scratch))
+        elif args.profile_handoff:
             profile_handoff(source, Path(scratch))
         else:
             probe(source, Path(scratch), compare=args.compare)

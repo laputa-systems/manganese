@@ -649,7 +649,7 @@ async fn fetch_prepared_events(
     let status = response.headers.response_code();
     if let Some(gate) = head_gate {
         let headers = response.headers.header_lines();
-        let (protocol, reason) = resource_fetch::http1_response_identity(&response.headers);
+        let (protocol, reason) = resource_fetch::http1_response_identity(&response.headers, None);
         match gate(status, &headers, &protocol, &reason).resolve().await {
             resource_fetch::HeadAction::Read => {}
             resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
@@ -658,7 +658,8 @@ async fn fetch_prepared_events(
     }
     let plan = cdp.type_plan(request.path_for_request(), status, &response.headers.header_lines());
     let mut sniffed = mime_sniffing::SniffedBody::read(plan, async || response.next_chunk().await).await;
-    match cdp.http1_head_decision(&response.headers, &sniffed.mime).await {
+    cdp.set_empty_body(sniffed.empty);
+    match cdp.http1_head_decision(&response.headers, &sniffed.mime, None).await {
         resource_fetch::HeadAction::Read => {}
         resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &response.headers.header_lines())),
         resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),

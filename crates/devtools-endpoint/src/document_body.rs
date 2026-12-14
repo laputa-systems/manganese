@@ -86,6 +86,10 @@ impl NetworkSession {
         if self.loading.as_deref() == Some(request) { self.completed = None; }
     }
 
+    pub(crate) fn discard(&mut self, id: &str) {
+        if self.loading.as_deref() == Some(id) { self.loading = None; }
+    }
+
     pub(crate) fn finish(&mut self, id: &str, bytes: &[u8], make_body: impl FnOnce() -> Arc<Body>) {
         if self.loading.as_deref() != Some(id) { return; }
         let id = self.loading.take().expect("the request matches the observed load");

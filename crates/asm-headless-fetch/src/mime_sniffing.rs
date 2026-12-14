@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 
 use smol::channel::{Receiver, Sender};
@@ -106,9 +107,11 @@ fn or_plain_text(mime: String) -> String {
     if mime.is_empty() { PLAIN_TEXT.into() } else { mime }
 }
 
-pub(crate) struct Sniffer {
-    declared: String,
-    path: String,
+pub(crate) enum Sniffer {
+    /// The bytes decide the type.
+    Guessing { declared: String, path: String },
+    /// The type is already known; only whether any byte arrives is still open.
+    Fixed(String),
 }
 
 struct Verdict {
@@ -118,8 +121,11 @@ struct Verdict {
 
 impl Sniffer {
     fn sniff(&self, content: &[u8]) -> Verdict {
+        let declared = match self {
+            Self::Guessing { declared, .. } => declared.as_str(),
+            Self::Fixed(_) => return Verdict { mime: None, decided: !content.is_empty() },
+        };
         let content = &content[..content.len().min(SNIFF_LIMIT)];
-        let declared = self.declared.as_str();
         let mut enough = true;
         if is_office_type(declared) {
             let decided = content.len() >= OFFICE_MAGIC_LIMIT;
@@ -145,7 +151,7 @@ impl Sniffer {
             let (feed, found_root) = sniff_xml(truncate(content, XML_LIMIT, &mut enough));
             return Verdict { mime: feed.or(mime), decided: found_root || enough };
         }
-        if self.path.ends_with(".crx") {
+        if self.path().ends_with(".crx") {
             let start = truncate(content, MAGIC_LIMIT, &mut enough);
             if [b"Cr24\x02\0\0\0", b"Cr24\x03\0\0\0"].iter().any(|magic| start.starts_with(*magic)) {
                 return Verdict { mime: Some("application/x-chrome-extension"), decided: true };
@@ -163,16 +169,24 @@ impl Sniffer {
         }
     }
 
+    fn path(&self) -> &str {
+        match self {
+            Self::Guessing { path, .. } => path,
+            Self::Fixed(_) => "",
+        }
+    }
+
     fn sniff_office(&self, content: &[u8]) -> Option<&'static str> {
         let container = office_container(content)?;
-        let path = self.path.as_bytes();
+        let path = self.path().as_bytes();
         let (_, compound, zip) = OFFICE_EXTENSIONS.iter().find(|(extension, ..)| path.len() >= extension.len()
             && path[path.len() - extension.len()..].eq_ignore_ascii_case(extension.as_bytes()))?;
         Some(match container { OfficeContainer::Compound => compound, OfficeContainer::Zip => zip })
     }
 
     fn resolve(&self, verdict: Option<&Verdict>) -> String {
-        verdict.and_then(|verdict| verdict.mime).map_or_else(|| self.declared.clone(), str::to_owned)
+        let (Self::Guessing { declared, .. } | Self::Fixed(declared)) = self;
+        verdict.and_then(|verdict| verdict.mime).map_or_else(|| declared.clone(), str::to_owned)
     }
 }
 
@@ -231,14 +245,22 @@ impl TypePlan {
         let redirect = http1::redirect::is_redirect_status(status)
             && fields.iter().any(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty());
         if redirect || status == 304 { return Self::Declared(declared); }
+        // An empty error response produces no document, so its head waits for the first byte.
+        let error = (400..600).contains(&status);
         let nosniff = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"x-content-type-options"))
             .and_then(|(_, value)| value.split(|&byte| byte == b',').next())
             .is_some_and(|token| token.trim_ascii().eq_ignore_ascii_case(b"nosniff"));
         let sniffable = is_unknown_type(&declared) || is_office_type(&declared)
             || matches!(declared.as_str(), PLAIN_TEXT | OCTET_STREAM | "text/xml" | "application/xml");
-        if nosniff || !sniffable { return Self::Declared(or_plain_text(declared)); }
-        let path = target.split(['?', '#']).next().unwrap_or_default().to_owned();
-        Self::Sniffed(Sniffer { declared, path }, content_decoding::codings(fields))
+        let sniffer = if !nosniff && sniffable {
+            let path = target.split(['?', '#']).next().unwrap_or_default().to_owned();
+            Sniffer::Guessing { declared, path }
+        } else if error {
+            Sniffer::Fixed(or_plain_text(declared))
+        } else {
+            return Self::Declared(or_plain_text(declared));
+        };
+        Self::Sniffed(sniffer, content_decoding::codings(fields))
     }
 
     pub(crate) fn without_body(fields: &[(&[u8], &[u8])]) -> Self {
@@ -270,31 +292,45 @@ impl Sample<'_> {
     }
 }
 
-async fn decode_available(mut decode: Pin<&mut impl Future>, input: &Sender<Vec<u8>>, output: &Receiver<Vec<u8>>,
-    layers: usize, sample: &mut Sample<'_>) -> bool {
+enum Decoding {
+    AwaitsInput,
+    /// The decoder consumed the whole stream without error.
+    Complete,
+    /// The sample is decided, or the stream cannot be decoded.
+    Stopped,
+}
+
+async fn decode_available(mut decode: Pin<&mut impl Future<Output = io::Result<()>>>, input: &Sender<Vec<u8>>, output: &Receiver<Vec<u8>>,
+    layers: usize, sample: &mut Sample<'_>) -> Decoding {
     let mut idle = 0;
     while idle <= layers {
-        let finished = smol::future::poll_once(decode.as_mut()).await.is_some();
+        let finished = smol::future::poll_once(decode.as_mut()).await;
         let mut produced = false;
         while !sample.decided() && let Ok(bytes) = output.try_recv() {
             sample.extend(&bytes);
             produced = true;
         }
-        if finished || sample.decided() { return false; }
-        idle = if produced || !input.is_empty() { 0 } else { idle + 1 };
+        match finished {
+            _ if sample.decided() => return Decoding::Stopped,
+            Some(Ok(())) => return Decoding::Complete,
+            Some(Err(_)) => return Decoding::Stopped,
+            None => idle = if produced || !input.is_empty() { 0 } else { idle + 1 },
+        }
     }
-    true
+    Decoding::AwaitsInput
 }
 
 pub(crate) struct SniffedBody<Chunk, Error> {
     prefix: VecDeque<Result<Chunk, Error>>,
     ended: bool,
     pub(crate) mime: String,
+    /// Whether the body was found to hold no decoded byte. Unread bodies are not known to be empty.
+    pub(crate) empty: bool,
 }
 
 impl<Chunk: AsRef<[u8]>, Error> SniffedBody<Chunk, Error> {
     pub(crate) async fn read(plan: TypePlan, mut next: impl AsyncFnMut() -> Option<Result<Chunk, Error>>) -> Self {
-        let mut body = Self { prefix: VecDeque::new(), ended: false, mime: String::new() };
+        let mut body = Self { prefix: VecDeque::new(), ended: false, mime: String::new(), empty: false };
         let (sniffer, codings) = match plan {
             TypePlan::Declared(mime) => {
                 body.mime = mime;
@@ -310,14 +346,15 @@ impl<Chunk: AsRef<[u8]>, Error> SniffedBody<Chunk, Error> {
         while !sample.decided() {
             match next().await {
                 Some(Ok(chunk)) => {
-                    let mut decoding = true;
+                    let mut decoding = Decoding::AwaitsInput;
                     if !chunk.as_ref().is_empty() {
                         held += chunk.as_ref().len();
                         input.try_send(chunk.as_ref().to_vec()).expect("the decoder holds an unbounded input");
                         decoding = decode_available(decode.as_mut(), &input, &output, codings.len(), &mut sample).await;
                     }
                     body.prefix.push_back(Ok(chunk));
-                    if !sample.decided() && (!decoding || held >= HELD_LIMIT) {
+                    if !sample.decided() && (!matches!(decoding, Decoding::AwaitsInput) || held >= HELD_LIMIT) {
+                        body.empty = matches!(decoding, Decoding::Complete) && sample.bytes.is_empty();
                         sample.extend(&[]);
                         break;
                     }
@@ -327,7 +364,8 @@ impl<Chunk: AsRef<[u8]>, Error> SniffedBody<Chunk, Error> {
                     body.prefix.extend(end);
                     input.close();
                     while !sample.decided()
-                        && decode_available(decode.as_mut(), &input, &output, codings.len(), &mut sample).await {}
+                        && matches!(decode_available(decode.as_mut(), &input, &output, codings.len(), &mut sample).await, Decoding::AwaitsInput) {}
+                    body.empty = sample.bytes.is_empty();
                     if !sample.decided() { sample.extend(&[]); }
                     break;
                 }

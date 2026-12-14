@@ -322,9 +322,13 @@ fn network_witness_role(relay: SocketAddr) -> NetworkRole {
 }
 
 fn profile_witness_role(relay: SocketAddr) -> NetworkRole {
+    trusting_witness_role(relay, ROOT)
+}
+
+fn trusting_witness_role(relay: SocketAddr, anchor: &[u8]) -> NetworkRole {
     let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
     command.arg("--network-role").arg(relay.to_string()).arg("--bootstrap-anchor");
-    NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap()
+    NetworkRole::spawn_with_trust_anchor(command, anchor).unwrap()
 }
 
 #[test]
@@ -952,6 +956,20 @@ fn automatic_https_upgrade_and_fallback_match_frozen_navigation() {
 
 #[test]
 #[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn authentication_after_https_upgrade_matches_frozen_navigation() {
+    run_trusting_policy_probe("document_https_upgrades.py", &["--authentication"], &["candidate"], TLS_FIXTURE_ROOT);
+}
+
+/// The CA of the harness's `*.example.io` TLS origins.
+const TLS_FIXTURE_ROOT: &[u8] = include_bytes!("../../../oracle/harness/devtools-endpoint/tls-fixture-root.der");
+
+fn trusting(anchor: &[u8]) -> tls_client::BrowserTls {
+    let entry = tls_client::TrustEntry { kind: tls_client::TrustKind::Anchor, der: anchor.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() };
+    tls_client::BrowserTls::new(tls_client::CertificatePolicy::new(vec![entry]))
+}
+
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
 fn automatic_https_fallback_allowance_reopens_in_both_browsers() {
     run_document_policy_probe("document_https_upgrades.py", &["--profile-handoff"], &["native", "candidate"]);
 }
@@ -968,7 +986,24 @@ fn document_authentication_matches_frozen_navigation() {
     run_document_policy_probe("document_auth.py", &[], &["candidate"]);
 }
 
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn document_outcomes_match_frozen_navigation() {
+    run_document_policy_probe("document_outcomes.py", &[], &["candidate"]);
+}
+
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn refused_download_history_matches_frozen_navigation() {
+    run_document_policy_probe("document_download_rows.py", &[], &["candidate", "reopen"]);
+}
+
 fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {
+    run_trusting_policy_probe(script, args, profiles, ROOT);
+}
+
+/// Runs a policy probe whose candidate trusts `anchor` alone.
+fn run_trusting_policy_probe(script: &str, args: &[&str], profiles: &[&str], anchor: &'static [u8]) {
     let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint").join(script);
     for transport in [CacheProbeTransport::Local, CacheProbeTransport::Process] {
@@ -987,10 +1022,10 @@ fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let directory = scratch.join(name);
             let service = match transport {
-                CacheProbeTransport::Local => NavigationService::start_with_profile(address, relay, Arc::clone(&counter), fixture_tls, directory),
+                CacheProbeTransport::Local => NavigationService::start_with_profile(address, relay, Arc::clone(&counter), move || trusting(anchor), directory),
                 CacheProbeTransport::Process => {
                     let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
-                    NavigationService::start_with_profile_and_network_role(address, profile, profile_witness_role(relay))
+                    NavigationService::start_with_profile_and_network_role(address, profile, trusting_witness_role(relay, anchor))
                 }
             }.unwrap();
             writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
@@ -1255,10 +1290,10 @@ fn downloads_and_navigations_report_the_types_the_frozen_browser_sniffs() {
             let downloads = root.join("downloads");
             let service = match transport {
                 CacheProbeTransport::Local => NavigationService::start_with_profile_and_download_directory(address, relay.address(),
-                    Arc::clone(relay.counter()), fixture_tls, profile.clone(), downloads),
+                    Arc::clone(relay.counter()), || trusting(TLS_FIXTURE_ROOT), profile.clone(), downloads),
                 CacheProbeTransport::Process => {
                     let profile = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
-                    NavigationService::start_process_with_profile(address, profile_witness_role(relay.address()), profile, downloads)
+                    NavigationService::start_process_with_profile(address, trusting_witness_role(relay.address(), TLS_FIXTURE_ROOT), profile, downloads)
                 }
             }.unwrap();
             writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();

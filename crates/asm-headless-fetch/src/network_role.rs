@@ -101,7 +101,7 @@ pub(crate) enum ServerMessage {
     ManagedCookies { id: u64, reply: Option<crate::debugger_cookies::Reply> },
     CookieSnapshotChanged { id: u64 },
     NativeCookies { loader: u64, target: String, values: Vec<Vec<u8>> },
-    NativeResponseInfo { id: u64, delivery: BodyDelivery, auth_preferences: Option<AuthPreferences>, filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)> },
+    NativeResponseInfo { id: u64, delivery: BodyDelivery, empty_body: bool, auth_preferences: Option<AuthPreferences>, filtered_headers: Vec<(usize, Vec<u8>, Vec<u8>)> },
     Head { id: u64, response: TransportHead },
     Data { id: u64, bytes: Vec<u8> },
     CacheBodyData { id: u64, bytes: Vec<u8> },
@@ -173,6 +173,7 @@ pub(crate) enum BodyDelivery {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct TransportHead {
+    pub(crate) empty_body: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_preferences: Option<AuthPreferences>,
     pub(crate) head: NetworkHead,
