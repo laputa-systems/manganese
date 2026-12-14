@@ -1,24 +1,84 @@
 use crate::cert::ParsedCertificate;
 use crate::der::BitString;
-use crate::keys::{self, Curve, PublicKey};
-use crate::signature::SignatureAlgorithm;
+use crate::keys::{self, Curve, MlDsa, PublicKey};
+use crate::signature::{Digest, SignatureAlgorithm};
 
+/// The keys a signature scheme names: TLS 1.3 binds an ECDSA scheme to a curve.
+#[derive(Clone, Copy, Debug)]
 pub enum HandshakeKey {
     Any,
     Curve(Curve),
 }
 
-pub fn verify_handshake_signature(certificate: &[u8], algorithm: SignatureAlgorithm, key: HandshakeKey, message: &[u8], signature: &[u8]) -> bool {
-    let Some(parsed) = ParsedCertificate::parse(certificate) else {
-        return false;
-    };
-    let Some(public_key) = keys::parse_public_key(&parsed.spki_tlv) else {
-        return false;
-    };
-    if let (HandshakeKey::Curve(required), PublicKey::Ec(actual)) = (key, &public_key)
-        && required != *actual
-    {
-        return false;
+/// Why a `CertificateVerify` or `ServerKeyExchange` signature was not accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandshakeSignatureError {
+    /// The certificate or its public key cannot be read.
+    UnreadableCertificate,
+    /// The leaf key cannot sign with the scheme.
+    KeyMismatch,
+    BadSignature,
+}
+
+/// The kinds of key TLS tells apart in a server's leaf certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeafKey {
+    Rsa,
+    Ec(Curve),
+    Ed25519,
+    MlDsa,
+}
+
+pub fn leaf_key(certificate: &[u8]) -> Option<LeafKey> {
+    let parsed = ParsedCertificate::parse(certificate)?;
+    match keys::parse_public_key(&parsed.spki_tlv) {
+        Some(PublicKey::Rsa { .. }) => Some(LeafKey::Rsa),
+        Some(PublicKey::Ec(curve)) => Some(LeafKey::Ec(curve)),
+        Some(PublicKey::MlDsa(_)) => Some(LeafKey::MlDsa),
+        None => keys::is_ed25519_public_key(&parsed.spki_tlv).then_some(LeafKey::Ed25519),
     }
-    keys::verify_signed_data(algorithm, message, BitString { bytes: signature, unused_bits: 0 }, &public_key, &parsed.spki_tlv)
+}
+
+/// BoringSSL's `ssl_pkey_supports_algorithm`.
+fn key_signs_with(public_key: &PublicKey, algorithm: SignatureAlgorithm, required: HandshakeKey) -> bool {
+    match (algorithm, public_key) {
+        (SignatureAlgorithm::RsaPkcs1(_), PublicKey::Rsa { .. }) => true,
+        (SignatureAlgorithm::RsaPss(digest), PublicKey::Rsa { bits }) => {
+            let digest_length = match digest {
+                Digest::Sha1 => 20,
+                Digest::Sha256 => 32,
+                Digest::Sha384 => 48,
+                Digest::Sha512 => 64,
+            };
+            // RSASSA-PSS needs room for the hash, a salt of the same length and two more bytes.
+            bits.div_ceil(8) >= 2 * digest_length + 2
+        }
+        (SignatureAlgorithm::Ecdsa(_), PublicKey::Ec(curve)) => match required {
+            HandshakeKey::Any => true,
+            HandshakeKey::Curve(required) => required == *curve,
+        },
+        (SignatureAlgorithm::MlDsa44, PublicKey::MlDsa(MlDsa::L44))
+        | (SignatureAlgorithm::MlDsa65, PublicKey::MlDsa(MlDsa::L65))
+        | (SignatureAlgorithm::MlDsa87, PublicKey::MlDsa(MlDsa::L87)) => true,
+        _ => false,
+    }
+}
+
+pub fn verify_handshake_signature(
+    certificate: &[u8],
+    algorithm: SignatureAlgorithm,
+    key: HandshakeKey,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), HandshakeSignatureError> {
+    let parsed = ParsedCertificate::parse(certificate).ok_or(HandshakeSignatureError::UnreadableCertificate)?;
+    let public_key = keys::parse_public_key(&parsed.spki_tlv).ok_or(HandshakeSignatureError::UnreadableCertificate)?;
+    if !key_signs_with(&public_key, algorithm, key) {
+        return Err(HandshakeSignatureError::KeyMismatch);
+    }
+    if keys::verify_signed_data(algorithm, message, BitString { bytes: signature, unused_bits: 0 }, &public_key, &parsed.spki_tlv) {
+        Ok(())
+    } else {
+        Err(HandshakeSignatureError::BadSignature)
+    }
 }

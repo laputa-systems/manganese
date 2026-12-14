@@ -1,26 +1,29 @@
-//! The two ends of the live ML-DSA comparison with the frozen browser.
+//! The two ends of the live `CertificateVerify` comparison with the frozen browser.
 //!
-//! `serve ADDRESS LEAF.pem KEY.pem signed|corrupted` answers one connection,
-//! reporting on stderr when it listens and any TLS alert from the client. `connect ADDRESS HOST
-//! ROOT.pem...` runs `BrowserTls` and prints its net error code, followed by
+//! `serve ADDRESS LEAF.pem KEY.pem signed|corrupted` answers one TLS 1.3 connection with an ML-DSA
+//! key. `forge ADDRESS LEAF.pem SCHEME tls12|tls13` answers one with arbitrary bytes labelled
+//! SCHEME. Both report on stderr when they listen and any TLS alert from the client.
+//! `connect ADDRESS HOST ROOT.pem...` runs `BrowserTls` and prints its net error code, followed by
 //! the SHA-256 of each verified certificate.
 
-#[path = "../tests/support/ml_dsa_origin.rs"]
-mod ml_dsa_origin;
+#[path = "../tests/support/handshake_origin.rs"]
+mod handshake_origin;
 
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::pin::{Pin, pin};
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use futures_io::{AsyncRead, AsyncWrite};
-use ml_dsa_origin::{CertificateVerify, OriginKey, server_config};
+use handshake_origin::{CertificateVerify, ForgedSignature, OriginKey, OriginVersion, server_config};
+use rustls::crypto::SignatureScheme;
 use rustls::crypto::cipher::OutboundPlain;
 use rustls::error::Error;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{Connection, ServerSide, Tcp, VecInput};
+use rustls::{Connection, ServerConfig, ServerSide, Tcp, VecInput};
 use tls_client::{BrowserTls, CertificatePolicy, TrustEntry, TrustKind};
 
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\nConnection: close\r\n\r\n<!doctype html>ok!!!";
@@ -61,9 +64,7 @@ fn certificate(path: &str) -> CertificateDer<'static> {
     CertificateDer::from_pem_file(path).expect("a PEM certificate")
 }
 
-fn serve(address: &str, leaf: &str, key: &str, certificate_verify: CertificateVerify) -> io::Result<()> {
-    let key = PrivateKeyDer::from_pem_file(key).expect("a PEM key");
-    let config = server_config(certificate(leaf), OriginKey::from_pkcs8(key.secret_der(), certificate_verify));
+fn serve(address: &str, config: Arc<ServerConfig>) -> io::Result<()> {
     let mut connection: Connection<ServerSide, Tcp> = Connection::new(config).expect("an origin connection");
     let listener = TcpListener::bind(address)?;
     eprintln!("listening");
@@ -113,12 +114,26 @@ fn connect(address: &str, host: &str, roots: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn ml_dsa_origin(leaf: &str, key: &str, certificate_verify: CertificateVerify) -> Arc<ServerConfig> {
+    let key = PrivateKeyDer::from_pem_file(key).expect("a PEM key");
+    server_config(certificate(leaf), OriginKey::from_pkcs8(key.secret_der(), certificate_verify), OriginVersion::Tls13)
+}
+
+fn forging_origin(leaf: &str, scheme: &str, version: OriginVersion) -> Arc<ServerConfig> {
+    let scheme = u16::from_str_radix(scheme.trim_start_matches("0x"), 16).expect("a hexadecimal signature scheme");
+    server_config(certificate(leaf), ForgedSignature(SignatureScheme::from(scheme)), version)
+}
+
 fn main() -> io::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["serve", address, leaf, key, "signed"] => serve(address, leaf, key, CertificateVerify::Signed),
-        ["serve", address, leaf, key, "corrupted"] => serve(address, leaf, key, CertificateVerify::Corrupted),
+        ["serve", address, leaf, key, "signed"] => serve(address, ml_dsa_origin(leaf, key, CertificateVerify::Signed)),
+        ["serve", address, leaf, key, "corrupted"] => serve(address, ml_dsa_origin(leaf, key, CertificateVerify::Corrupted)),
+        ["forge", address, leaf, scheme, "tls12"] => serve(address, forging_origin(leaf, scheme, OriginVersion::Tls12)),
+        ["forge", address, leaf, scheme, "tls13"] => serve(address, forging_origin(leaf, scheme, OriginVersion::Tls13)),
         ["connect", address, host, ..] => connect(address, host, &arguments[3..]),
-        _ => Err(io::Error::other("usage: ml_dsa_peer serve ADDRESS LEAF KEY signed|corrupted | connect ADDRESS HOST ROOT...")),
+        _ => Err(io::Error::other(
+            "usage: handshake_peer serve ADDRESS LEAF KEY signed|corrupted | forge ADDRESS LEAF SCHEME tls12|tls13 | connect ADDRESS HOST ROOT...",
+        )),
     }
 }

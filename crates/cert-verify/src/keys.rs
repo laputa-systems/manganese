@@ -21,6 +21,7 @@ const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const ML_DSA: [(&[u8], usize, MlDsa); 3] = [
     (&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11], 1312, MlDsa::L44),
     (&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12], 1952, MlDsa::L65),
@@ -136,6 +137,18 @@ pub fn parse_public_key(spki_tlv: &[u8]) -> Option<PublicKey> {
         }
     }
     None
+}
+
+/// Ed25519 keys, which TLS reads but certificate verification refuses.
+pub fn is_ed25519_public_key(spki_tlv: &[u8]) -> bool {
+    let mut outer = Parser::new(spki_tlv);
+    let Some(mut spki) = outer.read_sequence() else { return false };
+    let Some(mut algorithm) = spki.read_sequence() else { return false };
+    algorithm.read_tag(der::OBJECT) == Some(OID_ED25519)
+        && !algorithm.has_more()
+        && spki.read_tag(der::BIT_STRING).is_some_and(|key| key.len() == 33 && key[0] == 0)
+        && !spki.has_more()
+        && !outer.has_more()
 }
 
 impl PublicKey {
