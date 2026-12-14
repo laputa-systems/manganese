@@ -66,18 +66,12 @@ fn grease_values_relate_as_boringssl_derives_them() {
 }
 
 #[test]
-fn signature_algorithms_do_not_advertise_unimplemented_ml_dsa() {
+fn signature_algorithms_are_the_frozen_browsers_after_grease() {
     let hello = hello();
     let algorithms = hello.extension(0x000d);
-    let mut at = 2;
-    let mut values = Vec::new();
-    while at < algorithms.len() {
-        values.push(u16_at(algorithms, at));
-        at += 2;
-    }
-    for ml_dsa in [0x0904, 0x0905, 0x0906] {
-        assert!(!values.contains(&ml_dsa), "ML-DSA scheme {ml_dsa:#x} is advertised without verification support");
-    }
+    let values: Vec<u16> = (2..algorithms.len()).step_by(2).map(|at| u16_at(algorithms, at)).collect();
+    assert!(is_grease(values[0]));
+    assert_eq!(values[1..], [0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601]);
 }
 
 #[test]

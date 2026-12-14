@@ -9,9 +9,6 @@ pub enum HandshakeKey {
 }
 
 pub fn verify_handshake_signature(certificate: &[u8], algorithm: SignatureAlgorithm, key: HandshakeKey, message: &[u8], signature: &[u8]) -> bool {
-    if matches!(algorithm, SignatureAlgorithm::MlDsa44 | SignatureAlgorithm::MlDsa65 | SignatureAlgorithm::MlDsa87 | SignatureAlgorithm::MtcProof) {
-        return false;
-    }
     let Some(parsed) = ParsedCertificate::parse(certificate) else {
         return false;
     };

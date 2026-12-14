@@ -14,3 +14,4 @@ p256 = { version = "0.13.2", default-features = false, features = ["arithmetic"]
 p384 = { version = "0.13.0", default-features = false, features = ["arithmetic"] }
 p521 = { version = "0.13.3", default-features = false, features = ["arithmetic", "ecdsa"] }
 idna = "=1.1.0"
+ml-dsa = { version = "=0.1.2", default-features = false }

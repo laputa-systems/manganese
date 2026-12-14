@@ -544,6 +544,7 @@ version = "0.1.0"
 dependencies = [
  "graviola",
  "idna",
+ "ml-dsa",
  "p256",
  "p384",
  "p521",
@@ -4558,6 +4559,7 @@ dependencies = [
  "cert-verify",
  "futures-io",
  "laputa-brotli",
+ "ml-dsa",
  "rustls",
  "rustls-graviola",
 ]

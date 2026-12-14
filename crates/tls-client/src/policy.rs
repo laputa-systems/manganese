@@ -29,7 +29,10 @@ pub(crate) const CIPHER_SUITES: [CipherSuite; 15] = [
     CipherSuite::TLS_RSA_WITH_AES_256_CBC_SHA,
 ];
 
-pub(crate) const VERIFY_SCHEMES: [SignatureScheme; 8] = [
+pub(crate) const VERIFY_SCHEMES: [SignatureScheme; 11] = [
+    SignatureScheme::ML_DSA_44,
+    SignatureScheme::ML_DSA_65,
+    SignatureScheme::ML_DSA_87,
     SignatureScheme::ECDSA_NISTP256_SHA256,
     SignatureScheme::RSA_PSS_SHA256,
     SignatureScheme::RSA_PKCS1_SHA256,
@@ -66,10 +69,10 @@ fn profile() -> ClientHelloProfile {
     profile
 }
 
-pub(crate) fn client_config(verifier: HandshakeVerifier) -> ClientConfig {
+pub(crate) fn client_config() -> ClientConfig {
     let mut config = ClientConfig::builder(Arc::new(provider()))
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_custom_certificate_verifier(Arc::new(HandshakeVerifier::default()))
         .with_no_client_auth()
         .expect("the browser profile is a valid client configuration");
     config.resumption = Resumption::default();
