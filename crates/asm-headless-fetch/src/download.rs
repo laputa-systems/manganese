@@ -675,7 +675,9 @@ impl DownloadStream {
         let wire_length = length(fields);
         let total = if codings.is_empty() { wire_length.unwrap_or(0) } else { 0 };
         if policy == DownloadBehavior::Default {
-            self.record_refusal(mime, fields, total);
+            // With no download policy, Chromium types generic bytes named `.crx` as an extension.
+            let extension = mime == "application/octet-stream" && filename(fields, url, mime).to_ascii_lowercase().ends_with(".crx");
+            self.record_refusal(if extension { "application/x-chrome-extension" } else { mime }, fields, total);
             return;
         }
         let guid = RandomIds.browser_id();

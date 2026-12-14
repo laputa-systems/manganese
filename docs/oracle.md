@@ -1123,6 +1123,13 @@ Hydrogen writes the row for a short attachment only after reading its body; Mang
 at the response head. Without a download policy Manganese still reads the attachment's body,
 which Hydrogen cancels.
 
+Without a download policy Hydrogen does not refuse a `.crx` download: it hands it to its
+extension installer, which saves the file under the user's download directory and completes
+the row. The invalid packages the harness serves are gone afterwards. Manganese has no
+extension installer and refuses the download, recording the extension type only for generic
+`application/octet-stream` bytes. Hydrogen also types some other declarations, such as
+`foo/bar` and `application/msword`, as extensions; Manganese keeps those as declared.
+
 The `a_reopened_browser_recognizes_the_guid_of_its_completed_download` assembly test starts
 two browsers on one profile. The second browser recognizes the completed download after restart
 and returns the frozen error for an unknown GUID. For bidirectional profile qualification, set
