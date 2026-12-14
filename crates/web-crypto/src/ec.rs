@@ -76,6 +76,7 @@ impl NamedCurve {
     }
 
     fn canonical_point(self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        check_point_encoding(bytes)?;
         match self {
             Self::P256 => p256::PublicKey::from_sec1_bytes(bytes).map(|point| point.to_encoded_point(false).as_bytes().to_vec()),
             Self::P384 => p384::PublicKey::from_sec1_bytes(bytes).map(|point| point.to_encoded_point(false).as_bytes().to_vec()),
@@ -83,18 +84,86 @@ impl NamedCurve {
         }.map_err(|_| Error::Data)
     }
 
-    /// Accepts the DER algorithm of a key that must be on this curve.
-    fn check_identifier(self, algorithm: AlgorithmIdentifierRef<'_>, point: Option<&[u8]>) -> Result<(), Error> {
-        if algorithm == self.identifier() { return Ok(()); }
+    /// Returns the curve of a DER key that is not on this one. Chromium reads
+    /// such a key in full before it reports the mismatch.
+    fn other_curve(self, algorithm: AlgorithmIdentifierRef<'_>) -> Result<Option<ForeignCurve>, Error> {
+        if algorithm == self.identifier() { return Ok(None); }
         if algorithm.oid != EC_PUBLIC_KEY_OID { return Err(Error::Data); }
         let other = algorithm.parameters.and_then(|parameters| parameters.decode_as::<ObjectIdentifier>().ok())
             .ok_or(Error::Data)?;
-        if other != P224_OID {
-            let other = Self::from_oid(other).ok_or(Error::Data)?;
-            if let Some(point) = point { other.canonical_point(point)?; }
-        }
-        Err(Error::EcIncorrectCurve)
+        if other == P224_OID { return Ok(Some(ForeignCurve::P224)); }
+        Self::from_oid(other).map(ForeignCurve::Named).map(Some).ok_or(Error::Data)
     }
+}
+
+/// A curve that a key being imported may name instead of the requested one.
+#[derive(Clone, Copy)]
+enum ForeignCurve {
+    Named(NamedCurve),
+    P224,
+}
+
+impl ForeignCurve {
+    fn check_public_key(self, point: &[u8]) -> Result<(), Error> {
+        match self {
+            Self::Named(curve) => curve.canonical_point(point).map(drop),
+            Self::P224 => p224_point(point).map(drop),
+        }
+    }
+
+    fn check_private_key(self, key: &sec1::EcPrivateKey<'_>) -> Result<(), Error> {
+        let oid = match self {
+            Self::Named(curve) => *curve.oid(),
+            Self::P224 => P224_OID,
+        };
+        check_parameters(key, oid)?;
+        match self {
+            Self::Named(curve) => private_material(curve, key).map(drop),
+            Self::P224 => {
+                let scalar = padded_scalar(key.private_key, 28)?;
+                let secret = p224::SecretKey::from_slice(&scalar).map_err(|_| Error::Data)?;
+                if let Some(public_key) = key.public_key
+                    && p224_point(public_key)? != secret.public_key() {
+                    return Err(Error::Data);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn check_parameters(key: &sec1::EcPrivateKey<'_>, oid: ObjectIdentifier) -> Result<(), Error> {
+    if key.parameters.is_some_and(|parameters| parameters.named_curve() != Some(oid)) { return Err(Error::Data); }
+    Ok(())
+}
+
+/// The nonzero scalar of a DER private key, at the curve's coordinate size.
+fn padded_scalar(bytes: &[u8], size: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let first = bytes.iter().position(|&byte| byte != 0).ok_or(Error::Data)?;
+    let scalar = &bytes[first..];
+    let mut padded = Zeroizing::new(vec![0; size]);
+    padded[size.checked_sub(scalar.len()).ok_or(Error::Data)?..].copy_from_slice(scalar);
+    Ok(padded)
+}
+
+/// The private key of a DER structure, which must agree with its public key if it has one.
+fn private_material(curve: NamedCurve, key: &sec1::EcPrivateKey<'_>) -> Result<PrivateMaterial, Error> {
+    let scalar = padded_scalar(key.private_key, curve.coordinate_size())?;
+    let material = PrivateMaterial::from_scalar(curve, &scalar).ok_or(Error::Data)?;
+    if let Some(public_key) = key.public_key
+        && curve.canonical_point(public_key)? != material.point() { return Err(Error::Data); }
+    Ok(material)
+}
+
+/// Chromium takes compressed and uncompressed points. The `sec1` parsers also
+/// take the compact form, which it rejects.
+fn check_point_encoding(bytes: &[u8]) -> Result<(), Error> {
+    if matches!(bytes.first(), Some(2..=4)) { Ok(()) } else { Err(Error::Data) }
+}
+
+fn p224_point(bytes: &[u8]) -> Result<p224::PublicKey, Error> {
+    check_point_encoding(bytes)?;
+    p224::PublicKey::from_sec1_bytes(bytes).map_err(|_| Error::Data)
 }
 
 /// Algorithms whose keys contain points on a NIST elliptic curve.
@@ -263,18 +332,12 @@ impl EcPrivateKey {
         let curve = algorithm.curve();
         if info.version() != Version::V1 { return Err(Error::Data); }
         let key = sec1::EcPrivateKey::from_der(info.private_key).map_err(|_| Error::Data)?;
-        curve.check_identifier(info.algorithm, key.public_key)?;
-        if key.parameters.is_some_and(|params| params.named_curve() != Some(*curve.oid())) {
-            return Err(Error::Data);
+        if let Some(other) = curve.other_curve(info.algorithm)? {
+            other.check_private_key(&key)?;
+            return Err(Error::EcIncorrectCurve);
         }
-        let first = key.private_key.iter().position(|&byte| byte != 0).ok_or(Error::Data)?;
-        let scalar = &key.private_key[first..];
-        let size = curve.coordinate_size();
-        let mut padded = Zeroizing::new(vec![0; size]);
-        padded[size.checked_sub(scalar.len()).ok_or(Error::Data)?..].copy_from_slice(scalar);
-        let material = PrivateMaterial::from_scalar(curve, &padded).ok_or(Error::Data)?;
-        if let Some(public_key) = key.public_key
-            && curve.canonical_point(public_key)? != material.point() { return Err(Error::Data); }
+        check_parameters(&key, *curve.oid())?;
+        let material = private_material(curve, &key)?;
         require_some_usage(&usages)?;
         Ok(Self { algorithm, material, extractable, usages })
     }
@@ -405,7 +468,10 @@ impl EcPublicKey {
         permitted_usages(usages, algorithm.public_usages())?;
         let key = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
         let point = key.subject_public_key.as_bytes().ok_or(Error::Data)?;
-        algorithm.curve().check_identifier(key.algorithm, Some(point))?;
+        if let Some(other) = algorithm.curve().other_curve(key.algorithm)? {
+            other.check_public_key(point)?;
+            return Err(Error::EcIncorrectCurve);
+        }
         Self::import_raw(algorithm, point, extractable, usages)
     }
 

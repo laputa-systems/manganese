@@ -89,11 +89,8 @@ impl Mode {
 
     fn generate(self, bits: u16, extractable: Extractability, usages: &[KeyUsage]) -> Result<KeyMaterial, Error> {
         let usages = permitted_usages(usages, self.usages())?;
-        let bytes = match bits {
-            128 | 256 => random_key_bytes(u32::from(bits))?,
-            192 => return Err(Error::Aes192Unsupported),
-            _ => return Err(Error::AesKeyLength),
-        };
+        check_key_bits(bits)?;
+        let bytes = random_key_bytes(u32::from(bits))?;
         require_some_usage(&usages)?;
         Ok(KeyMaterial { bytes, extractable, usages })
     }
@@ -194,14 +191,14 @@ impl AesCbcKey {
     }
 
     fn encrypt_cbc(&self, iv: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        let iv = iv.try_into().map_err(|_| Error::AesCbcIvLength)?;
+        let iv = cbc_iv(iv)?;
         let padding = 16 - plaintext.len() % 16;
         let size = plaintext.len().checked_add(padding).ok_or(Error::Operation)?;
         let mut result = Vec::new();
         result.try_reserve_exact(size).map_err(|_| Error::Operation)?;
         result.extend_from_slice(plaintext);
         result.resize(size, padding as u8);
-        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.encrypt(iv, &mut result).map_err(|_| Error::Operation)?;
+        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.encrypt(&iv, &mut result).map_err(|_| Error::Operation)?;
         Ok(result)
     }
 
@@ -217,10 +214,10 @@ impl AesCbcKey {
     }
 
     fn decrypt_cbc(&self, iv: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let iv = iv.try_into().map_err(|_| Error::AesCbcIvLength)?;
+        let iv = cbc_iv(iv)?;
         if ciphertext.is_empty() || ciphertext.len() % 16 != 0 { return Err(Error::Operation); }
         let mut result = Zeroizing::new(ciphertext.to_vec());
-        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.decrypt(iv, &mut result).map_err(|_| Error::Operation)?;
+        AesCbc::new(&self.0.bytes).map_err(|_| Error::Operation)?.decrypt(&iv, &mut result).map_err(|_| Error::Operation)?;
         let padding = result[result.len() - 1];
         let mut invalid = u8::from(padding == 0 || padding > 16);
         for offset in 0..16 {
@@ -287,7 +284,26 @@ impl AesGcmKey {
     }
 }
 
-fn gcm_tag_bytes(tag_bits: u16) -> Result<usize, Error> {
+pub(crate) fn check_key_bits(bits: u16) -> Result<(), Error> {
+    match bits {
+        128 | 256 => Ok(()),
+        192 => Err(Error::Aes192Unsupported),
+        _ => Err(Error::AesKeyLength),
+    }
+}
+
+pub(crate) fn cbc_iv(iv: &[u8]) -> Result<[u8; 16], Error> {
+    iv.try_into().map_err(|_| Error::AesCbcIvLength)
+}
+
+/// The initial counter block and the mask of the bits that count.
+pub(crate) fn counter_block(counter: &[u8], length: u8) -> Result<(u128, u128), Error> {
+    let counter = u128::from_be_bytes(counter.try_into().map_err(|_| Error::AesCtrCounterLength)?);
+    if !(1..=128).contains(&length) { return Err(Error::AesCtrCounterBits); }
+    Ok((counter, u128::MAX >> (128 - length)))
+}
+
+pub(crate) fn gcm_tag_bytes(tag_bits: u16) -> Result<usize, Error> {
     if !matches!(tag_bits, 32 | 64 | 96 | 104 | 112 | 120 | 128) { return Err(Error::AesGcmTagLength); }
     Ok(usize::from(tag_bits / 8))
 }
@@ -324,9 +340,7 @@ impl AesCtrKey {
     }
 
     fn apply(&self, counter: &[u8], length: u8, input: &[u8]) -> Result<Vec<u8>, Error> {
-        let counter = u128::from_be_bytes(counter.try_into().map_err(|_| Error::AesCtrCounterLength)?);
-        if !(1..=128).contains(&length) { return Err(Error::AesCtrCounterBits); }
-        let mask = u128::MAX >> (128 - length);
+        let (counter, mask) = counter_block(counter, length)?;
         if input.len().div_ceil(16) as u128 > mask.saturating_add(1) { return Err(Error::AesCtrInputTooLong); }
         let aes = Aes::new(&self.0.bytes)?;
         let mut output = input.to_vec();

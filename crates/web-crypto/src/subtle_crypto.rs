@@ -5,11 +5,14 @@
 
 use zeroize::Zeroizing;
 
+use crate::aes_modes::check_key_bits;
+use crate::kem::{SHARED_KEY_LENGTH, SharedSecret};
+
 use crate::{
-    AesCbcKey, AesCtrKey, AesGcmKey, AesKwKey, ChaCha20Poly1305Key, EcAlgorithm, EcKeyPair, EcPrivateKey, EcPublicKey,
-    Error, Extractability, HashAlgorithm, HkdfKey, HkdfParameters, HmacKey, JsonWebKey, KdfAlgorithm, KeyFormat, KeyUsage,
-    OkpAlgorithm, OkpKeyPair, OkpPrivateKey, OkpPublicKey, Pbkdf2Key, Pbkdf2Parameters, RsaAlgorithm, RsaKeyPair,
-    RsaPrivateKey, RsaPublicKey, RsaSignatureParameters,
+    AesCbcKey, AesCtrKey, AesGcmKey, AesKwKey, AkpAlgorithm, AkpKeyPair, AkpPrivateKey, AkpPublicKey, ChaCha20Poly1305Key,
+    EcAlgorithm, EcKeyPair, EcPrivateKey, EcPublicKey, Error, Extractability, HashAlgorithm, HkdfKey, HkdfParameters, HmacKey,
+    JsonWebKey, KdfAlgorithm, KemAlgorithm, KeyFormat, KeyUsage, MlDsaAlgorithm, OkpAlgorithm, OkpKeyPair, OkpPrivateKey,
+    OkpPublicKey, Pbkdf2Key, Pbkdf2Parameters, RsaAlgorithm, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters,
 };
 
 /// Any key the backend holds, as a `CryptoKey`.
@@ -29,6 +32,8 @@ pub enum CryptoKey {
     OkpPublic(OkpPublicKey),
     RsaPrivate(RsaPrivateKey),
     RsaPublic(RsaPublicKey),
+    AkpPrivate(AkpPrivateKey),
+    AkpPublic(AkpPublicKey),
 }
 
 /// `CryptoKey.type`.
@@ -57,6 +62,33 @@ pub enum AlgorithmName {
     RsaPss,
     RsaPkcs1v15,
     RsaOaep,
+    MlKem768,
+    MlKem1024,
+    MlKem768X25519,
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+impl From<AkpAlgorithm> for AlgorithmName {
+    fn from(algorithm: AkpAlgorithm) -> Self {
+        match algorithm {
+            AkpAlgorithm::Kem(algorithm) => algorithm.into(),
+            AkpAlgorithm::MlDsa(MlDsaAlgorithm::MlDsa44) => Self::MlDsa44,
+            AkpAlgorithm::MlDsa(MlDsaAlgorithm::MlDsa65) => Self::MlDsa65,
+            AkpAlgorithm::MlDsa(MlDsaAlgorithm::MlDsa87) => Self::MlDsa87,
+        }
+    }
+}
+
+impl From<KemAlgorithm> for AlgorithmName {
+    fn from(algorithm: KemAlgorithm) -> Self {
+        match algorithm {
+            KemAlgorithm::MlKem768 => Self::MlKem768,
+            KemAlgorithm::MlKem1024 => Self::MlKem1024,
+            KemAlgorithm::MlKem768X25519 => Self::MlKem768X25519,
+        }
+    }
 }
 
 impl AlgorithmName {
@@ -67,6 +99,12 @@ impl AlgorithmName {
             Self::Pbkdf2 => "PBKDF2", Self::Ecdsa => "ECDSA", Self::Ecdh => "ECDH", Self::Ed25519 => "Ed25519",
             Self::X25519 => "X25519", Self::RsaPss => "RSA-PSS", Self::RsaPkcs1v15 => "RSASSA-PKCS1-v1_5",
             Self::RsaOaep => "RSA-OAEP",
+            Self::MlKem768 => KemAlgorithm::MlKem768.name(),
+            Self::MlKem1024 => KemAlgorithm::MlKem1024.name(),
+            Self::MlKem768X25519 => KemAlgorithm::MlKem768X25519.name(),
+            Self::MlDsa44 => MlDsaAlgorithm::MlDsa44.name(),
+            Self::MlDsa65 => MlDsaAlgorithm::MlDsa65.name(),
+            Self::MlDsa87 => MlDsaAlgorithm::MlDsa87.name(),
         }
     }
 }
@@ -85,6 +123,7 @@ pub enum KeyAlgorithm {
     Ec(EcAlgorithm),
     Okp(OkpAlgorithm),
     Rsa { algorithm: RsaAlgorithm, modulus_length: usize, public_exponent: Vec<u8> },
+    Akp(AkpAlgorithm),
 }
 
 impl KeyAlgorithm {
@@ -105,6 +144,7 @@ impl KeyAlgorithm {
             Self::Rsa { algorithm: RsaAlgorithm::Pss(_), .. } => AlgorithmName::RsaPss,
             Self::Rsa { algorithm: RsaAlgorithm::Pkcs1v15(_), .. } => AlgorithmName::RsaPkcs1v15,
             Self::Rsa { algorithm: RsaAlgorithm::Oaep(_), .. } => AlgorithmName::RsaOaep,
+            Self::Akp(algorithm) => (*algorithm).into(),
         }
     }
 }
@@ -114,8 +154,8 @@ impl CryptoKey {
         match self {
             Self::AesCbc(_) | Self::AesCtr(_) | Self::AesGcm(_) | Self::AesKw(_) | Self::ChaCha20Poly1305(_)
             | Self::Hmac(_) | Self::Hkdf(_) | Self::Pbkdf2(_) => KeyType::Secret,
-            Self::EcPrivate(_) | Self::OkpPrivate(_) | Self::RsaPrivate(_) => KeyType::Private,
-            Self::EcPublic(_) | Self::OkpPublic(_) | Self::RsaPublic(_) => KeyType::Public,
+            Self::EcPrivate(_) | Self::OkpPrivate(_) | Self::RsaPrivate(_) | Self::AkpPrivate(_) => KeyType::Private,
+            Self::EcPublic(_) | Self::OkpPublic(_) | Self::RsaPublic(_) | Self::AkpPublic(_) => KeyType::Public,
         }
     }
 
@@ -134,6 +174,8 @@ impl CryptoKey {
             Self::OkpPublic(key) => key.extractability(),
             Self::RsaPrivate(key) => key.extractability(),
             Self::RsaPublic(key) => key.extractability(),
+            Self::AkpPrivate(key) => key.extractability(),
+            Self::AkpPublic(key) => key.extractability(),
         }
     }
 
@@ -153,6 +195,8 @@ impl CryptoKey {
             Self::OkpPublic(key) => key.usages(),
             Self::RsaPrivate(key) => key.usages(),
             Self::RsaPublic(key) => key.usages(),
+            Self::AkpPrivate(key) => key.usages(),
+            Self::AkpPublic(key) => key.usages(),
         }
     }
 
@@ -172,6 +216,8 @@ impl CryptoKey {
             Self::OkpPublic(key) => KeyAlgorithm::Okp(key.algorithm()),
             Self::RsaPrivate(key) => KeyAlgorithm::Rsa { algorithm: key.algorithm(), modulus_length: key.modulus_bits(), public_exponent: key.public_exponent() },
             Self::RsaPublic(key) => KeyAlgorithm::Rsa { algorithm: key.algorithm(), modulus_length: key.modulus_bits(), public_exponent: key.public_exponent() },
+            Self::AkpPrivate(key) => KeyAlgorithm::Akp(key.algorithm()),
+            Self::AkpPublic(key) => KeyAlgorithm::Akp(key.algorithm()),
         }
     }
 
@@ -194,6 +240,7 @@ pub enum ImportAlgorithm {
     Ec(EcAlgorithm),
     Okp(OkpAlgorithm),
     Rsa(RsaAlgorithm),
+    Akp(AkpAlgorithm),
 }
 
 /// The key data of an `importKey` call.
@@ -240,6 +287,7 @@ pub enum GenerateAlgorithm<'a> {
     Ec(EcAlgorithm),
     Okp(OkpAlgorithm),
     Rsa { algorithm: RsaAlgorithm, modulus_bits: usize, public_exponent: &'a [u8] },
+    Akp(AkpAlgorithm),
 }
 
 /// The result of a `generateKey` call.
@@ -275,15 +323,16 @@ impl CipherParameters<'_> {
 
 /// The algorithm of a signature operation.
 #[derive(Clone, Copy, Debug)]
-pub enum SignatureAlgorithm {
+pub enum SignatureAlgorithm<'a> {
     Hmac,
     Ecdsa { hash: HashAlgorithm },
     Ed25519,
     RsaPkcs1v15,
     RsaPss { salt_length: u32 },
+    MlDsa { algorithm: MlDsaAlgorithm, context: &'a [u8] },
 }
 
-impl SignatureAlgorithm {
+impl SignatureAlgorithm<'_> {
     fn name(self) -> AlgorithmName {
         match self {
             Self::Hmac => AlgorithmName::Hmac,
@@ -291,13 +340,14 @@ impl SignatureAlgorithm {
             Self::Ed25519 => AlgorithmName::Ed25519,
             Self::RsaPkcs1v15 => AlgorithmName::RsaPkcs1v15,
             Self::RsaPss { .. } => AlgorithmName::RsaPss,
+            Self::MlDsa { algorithm, .. } => AkpAlgorithm::MlDsa(algorithm).into(),
         }
     }
 
     fn rsa(self) -> RsaSignatureParameters {
         match self {
             Self::RsaPss { salt_length } => RsaSignatureParameters::Pss { salt_length },
-            Self::Hmac | Self::Ecdsa { .. } | Self::Ed25519 | Self::RsaPkcs1v15 => RsaSignatureParameters::Pkcs1v15,
+            Self::Hmac | Self::Ecdsa { .. } | Self::Ed25519 | Self::RsaPkcs1v15 | Self::MlDsa { .. } => RsaSignatureParameters::Pkcs1v15,
         }
     }
 }
@@ -352,13 +402,12 @@ pub enum DerivedKeyAlgorithm {
 
 impl DerivedKeyAlgorithm {
     /// The number of bits to derive, or `None` for all that the base key yields.
-    fn derived_bits(self) -> Result<Option<usize>, Error> {
+    pub(crate) fn derived_bits(self) -> Result<Option<usize>, Error> {
         Ok(match self {
-            Self::AesCbc(bits) | Self::AesCtr(bits) | Self::AesGcm(bits) | Self::AesKw(bits) => match bits {
-                128 | 256 => Some(usize::from(bits)),
-                192 => return Err(Error::Aes192Unsupported),
-                _ => return Err(Error::AesKeyLength),
-            },
+            Self::AesCbc(bits) | Self::AesCtr(bits) | Self::AesGcm(bits) | Self::AesKw(bits) => {
+                check_key_bits(bits)?;
+                Some(usize::from(bits))
+            }
             Self::ChaCha20Poly1305 => Some(256),
             Self::Hmac { length_bits: Some(0), .. } => return Err(Error::HmacDerivedLengthZero),
             Self::Hmac { length_bits: Some(bits), .. } => Some(usize::try_from(bits).map_err(|_| Error::Operation)?),
@@ -452,6 +501,15 @@ pub fn import_key(format: KeyFormat, data: KeyData<'_>, algorithm: ImportAlgorit
             (F::Jwk, Jwk(jwk)) => RsaPublicKey::import_jwk(algorithm, jwk, extractable, usages).map(CryptoKey::RsaPublic),
             _ => Err(Error::UnsupportedImportFormat),
         },
+        A::Akp(algorithm) => match (format, data) {
+            (F::RawPublic, Bytes(bytes)) => AkpPublicKey::import_raw_public(algorithm, bytes, extractable, usages).map(CryptoKey::AkpPublic),
+            (F::RawSeed, Bytes(seed)) => AkpPrivateKey::import_raw_seed(algorithm, seed, extractable, usages).map(CryptoKey::AkpPrivate),
+            (F::Spki, Bytes(der)) => AkpPublicKey::import_spki(algorithm, der, extractable, usages).map(CryptoKey::AkpPublic),
+            (F::Pkcs8, Bytes(der)) => AkpPrivateKey::import_pkcs8(algorithm, der, extractable, usages).map(CryptoKey::AkpPrivate),
+            (F::Jwk, Jwk(jwk)) if jwk.contains("priv") => AkpPrivateKey::import_jwk(algorithm, jwk, extractable, usages).map(CryptoKey::AkpPrivate),
+            (F::Jwk, Jwk(jwk)) => AkpPublicKey::import_jwk(algorithm, jwk, extractable, usages).map(CryptoKey::AkpPublic),
+            _ => Err(Error::UnsupportedImportFormat),
+        },
     }
 }
 
@@ -493,6 +551,15 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey, Err
         (F::Pkcs8, K::EcPrivate(key)) => key.export_pkcs8().map(Bytes),
         (F::Pkcs8, K::OkpPrivate(key)) => key.export_pkcs8().map(Bytes),
         (F::Pkcs8, K::RsaPrivate(key)) => key.export_pkcs8().map(Bytes),
+        (F::Jwk, K::AkpPrivate(key)) => key.export_jwk().map(Jwk),
+        (F::Jwk, K::AkpPublic(key)) => key.export_jwk().map(Jwk),
+        (F::RawPublic, K::AkpPublic(key)) => key.export_raw_public().map(Bytes),
+        (F::RawSeed, K::AkpPrivate(key)) => key.export_raw_seed().map(Bytes),
+        (F::Spki, K::AkpPublic(key)) => key.export_spki().map(Bytes),
+        (F::Pkcs8, K::AkpPrivate(key)) => key.export_pkcs8().map(Bytes),
+        (F::RawPublic, K::AkpPrivate(_)) | (F::RawSeed, K::AkpPublic(_)) => Err(Error::UnexpectedKeyType),
+        (F::Spki, K::AkpPrivate(key)) if key.algorithm().has_der_formats() => Err(Error::UnexpectedKeyType),
+        (F::Pkcs8, K::AkpPublic(key)) if key.algorithm().has_der_formats() => Err(Error::UnexpectedKeyType),
         (F::Raw | F::RawPublic, K::EcPrivate(_) | K::OkpPrivate(_))
         | (F::Spki, K::EcPrivate(_) | K::OkpPrivate(_) | K::RsaPrivate(_))
         | (F::Pkcs8, K::EcPublic(_) | K::OkpPublic(_) | K::RsaPublic(_)) => Err(Error::UnexpectedKeyType),
@@ -524,6 +591,10 @@ pub fn generate_key(algorithm: GenerateAlgorithm<'_>, extractable: Extractabilit
             let pair = RsaKeyPair::generate(algorithm, modulus_bits, public_exponent, extractable, usages)?;
             Pair { public_key: K::RsaPublic(pair.public_key), private_key: K::RsaPrivate(pair.private_key) }
         }
+        A::Akp(algorithm) => {
+            let pair = AkpKeyPair::generate(algorithm, extractable, usages)?;
+            Pair { public_key: K::AkpPublic(pair.public_key), private_key: K::AkpPrivate(pair.private_key) }
+        }
     })
 }
 
@@ -533,12 +604,13 @@ pub fn public_key(key: &CryptoKey, usages: &[KeyUsage]) -> Result<CryptoKey, Err
         CryptoKey::EcPrivate(key) => key.public_key(usages).map(CryptoKey::EcPublic),
         CryptoKey::OkpPrivate(key) => key.public_key(usages).map(CryptoKey::OkpPublic),
         CryptoKey::RsaPrivate(key) => key.public_key(usages).map(CryptoKey::RsaPublic),
+        CryptoKey::AkpPrivate(key) => key.public_key(usages).map(CryptoKey::AkpPublic),
         _ if key.key_type() == KeyType::Public => Err(Error::PublicKeyOfPublicKey),
         _ => Err(Error::PublicKeyOfSymmetricKey),
     }
 }
 
-const DEFAULT_TAG_BITS: u16 = 128;
+pub(crate) const DEFAULT_TAG_BITS: u16 = 128;
 
 /// Performs `encrypt`.
 pub fn encrypt(parameters: CipherParameters<'_>, key: &CryptoKey, data: &[u8]) -> Result<Vec<u8>, Error> {
@@ -571,7 +643,7 @@ pub fn decrypt(parameters: CipherParameters<'_>, key: &CryptoKey, data: &[u8]) -
 }
 
 /// Performs `sign`.
-pub fn sign(algorithm: SignatureAlgorithm, key: &CryptoKey, data: &[u8]) -> Result<Vec<u8>, Error> {
+pub fn sign(algorithm: SignatureAlgorithm<'_>, key: &CryptoKey, data: &[u8]) -> Result<Vec<u8>, Error> {
     use CryptoKey as K;
     use SignatureAlgorithm as A;
     key.require_algorithm(algorithm.name())?;
@@ -580,12 +652,13 @@ pub fn sign(algorithm: SignatureAlgorithm, key: &CryptoKey, data: &[u8]) -> Resu
         (A::Ecdsa { hash }, K::EcPrivate(key)) => key.sign(hash, data),
         (A::Ed25519, K::OkpPrivate(key)) => key.sign(data).map(|signature| signature.to_vec()),
         (A::RsaPkcs1v15 | A::RsaPss { .. }, K::RsaPrivate(key)) => key.sign(algorithm.rsa(), data),
+        (A::MlDsa { context, .. }, K::AkpPrivate(key)) => key.sign(data, context),
         _ => Err(Error::UsageNotPermitted),
     }
 }
 
 /// Performs `verify`.
-pub fn verify(algorithm: SignatureAlgorithm, key: &CryptoKey, signature: &[u8], data: &[u8]) -> Result<bool, Error> {
+pub fn verify(algorithm: SignatureAlgorithm<'_>, key: &CryptoKey, signature: &[u8], data: &[u8]) -> Result<bool, Error> {
     use CryptoKey as K;
     use SignatureAlgorithm as A;
     key.require_algorithm(algorithm.name())?;
@@ -594,6 +667,7 @@ pub fn verify(algorithm: SignatureAlgorithm, key: &CryptoKey, signature: &[u8], 
         (A::Ecdsa { hash }, K::EcPublic(key)) => key.verify(hash, signature, data),
         (A::Ed25519, K::OkpPublic(key)) => key.verify(signature, data),
         (A::RsaPkcs1v15 | A::RsaPss { .. }, K::RsaPublic(key)) => key.verify(algorithm.rsa(), signature, data),
+        (A::MlDsa { context, .. }, K::AkpPublic(key)) => key.verify(signature, data, context),
         _ => Err(Error::UsageNotPermitted),
     }
 }
@@ -672,4 +746,74 @@ pub fn unwrap_key(format: KeyFormat, wrapped_key: &[u8], unwrapping_key: &Crypto
     } else {
         import_key(format, KeyData::Bytes(&data), algorithm, extractable, usages)
     }
+}
+
+/// The result of an `encapsulateBits` or `encapsulateKey` call.
+pub struct Encapsulation<K> {
+    pub shared_key: K,
+    pub ciphertext: Vec<u8>,
+}
+
+impl<K> std::fmt::Debug for Encapsulation<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Encapsulation").field("ciphertext_len", &self.ciphertext.len()).finish_non_exhaustive()
+    }
+}
+
+fn encapsulate(algorithm: KemAlgorithm, key: &CryptoKey, usage: KeyUsage) -> Result<SharedSecret, Error> {
+    key.require_algorithm(algorithm.into())?;
+    match key {
+        CryptoKey::AkpPublic(key) => key.encapsulate(usage),
+        _ => Err(Error::UsageNotPermitted),
+    }
+}
+
+fn decapsulate(algorithm: KemAlgorithm, key: &CryptoKey, usage: KeyUsage, ciphertext: &[u8])
+    -> Result<Zeroizing<[u8; SHARED_KEY_LENGTH]>, Error> {
+    key.require_algorithm(algorithm.into())?;
+    match key {
+        CryptoKey::AkpPrivate(key) => key.decapsulate(usage, ciphertext),
+        _ => Err(Error::UsageNotPermitted),
+    }
+}
+
+/// Performs `encapsulateBits`.
+///
+/// # Errors
+/// The key must be a public key of `algorithm` that permits `encapsulateBits`. A
+/// hybrid public key that was imported but cannot be used gives [`Error::Operation`].
+pub fn encapsulate_bits(algorithm: KemAlgorithm, key: &CryptoKey) -> Result<Encapsulation<Zeroizing<Vec<u8>>>, Error> {
+    let secret = encapsulate(algorithm, key, KeyUsage::EncapsulateBits)?;
+    Ok(Encapsulation { shared_key: Zeroizing::new(secret.shared_key.to_vec()), ciphertext: secret.ciphertext })
+}
+
+/// Performs `encapsulateKey`, importing the shared secret as a `raw-secret` key.
+///
+/// # Errors
+/// As [`encapsulate_bits`] with the `encapsulateKey` usage, then as [`import_key`].
+pub fn encapsulate_key(algorithm: KemAlgorithm, key: &CryptoKey, shared_algorithm: ImportAlgorithm,
+    extractable: Extractability, usages: &[KeyUsage]) -> Result<Encapsulation<CryptoKey>, Error> {
+    let secret = encapsulate(algorithm, key, KeyUsage::EncapsulateKey)?;
+    let shared_key = import_key(KeyFormat::RawSecret, KeyData::Bytes(&*secret.shared_key), shared_algorithm, extractable, usages)?;
+    Ok(Encapsulation { shared_key, ciphertext: secret.ciphertext })
+}
+
+/// Performs `decapsulateBits`.
+///
+/// # Errors
+/// The key must be a private key of `algorithm` that permits `decapsulateBits`, and
+/// a ciphertext of the wrong length gives [`Error::Data`]. An ML-KEM ciphertext
+/// that was not made for the key yields an unrelated secret, not an error.
+pub fn decapsulate_bits(algorithm: KemAlgorithm, key: &CryptoKey, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
+    decapsulate(algorithm, key, KeyUsage::DecapsulateBits, ciphertext).map(|secret| Zeroizing::new(secret.to_vec()))
+}
+
+/// Performs `decapsulateKey`, importing the shared secret as a `raw-secret` key.
+///
+/// # Errors
+/// As [`decapsulate_bits`] with the `decapsulateKey` usage, then as [`import_key`].
+pub fn decapsulate_key(algorithm: KemAlgorithm, key: &CryptoKey, ciphertext: &[u8], shared_algorithm: ImportAlgorithm,
+    extractable: Extractability, usages: &[KeyUsage]) -> Result<CryptoKey, Error> {
+    let secret = decapsulate(algorithm, key, KeyUsage::DecapsulateKey, ciphertext)?;
+    import_key(KeyFormat::RawSecret, KeyData::Bytes(&*secret), shared_algorithm, extractable, usages)
 }

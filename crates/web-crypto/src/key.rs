@@ -19,17 +19,24 @@ pub enum KeyUsage {
     DeriveBits,
     WrapKey,
     UnwrapKey,
+    EncapsulateKey,
+    EncapsulateBits,
+    DecapsulateKey,
+    DecapsulateBits,
 }
 
 impl KeyUsage {
-    const ALL: [Self; 8] = [Self::Encrypt, Self::Decrypt, Self::Sign, Self::Verify,
-        Self::DeriveKey, Self::DeriveBits, Self::WrapKey, Self::UnwrapKey];
+    const ALL: [Self; 12] = [Self::Encrypt, Self::Decrypt, Self::Sign, Self::Verify,
+        Self::DeriveKey, Self::DeriveBits, Self::WrapKey, Self::UnwrapKey,
+        Self::EncapsulateKey, Self::EncapsulateBits, Self::DecapsulateKey, Self::DecapsulateBits];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Encrypt => "encrypt", Self::Decrypt => "decrypt", Self::Sign => "sign", Self::Verify => "verify",
             Self::DeriveKey => "deriveKey", Self::DeriveBits => "deriveBits",
             Self::WrapKey => "wrapKey", Self::UnwrapKey => "unwrapKey",
+            Self::EncapsulateKey => "encapsulateKey", Self::EncapsulateBits => "encapsulateBits",
+            Self::DecapsulateKey => "decapsulateKey", Self::DecapsulateBits => "decapsulateBits",
         }
     }
 
