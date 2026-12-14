@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import socket
+import sys
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 from time import monotonic
@@ -385,7 +386,7 @@ def main() -> None:
                 native = observe(chrome, root, address)
                 (args.scratch.absolute() / 'auth-native.json').write_text(json.dumps(native, indent=1))
                 for key, value in native.items():
-                    print(f'NATIVE {key}: {value}', file=__import__('sys').stderr)
+                    print(f'NATIVE {key}: {value}', file=sys.stderr)
                 candidate = observe(None, root, address)
             finally:
                 relay.shutdown()
