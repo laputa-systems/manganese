@@ -35,6 +35,7 @@ fn shutdown_cancel_records_native_terminal_state_and_chain() {
     store.record_stopped_download(&item).unwrap();
     assert_eq!(store.download_guids().unwrap(), ["shutdown-guid"]);
     store.record_stopped_download(&StoppedDownload { guid: "before-target", target_path: "", total_bytes: 0, ..item }).unwrap();
+    store.record_stopped_download(&StoppedDownload { guid: "refused", target_path: "", stop: DownloadStop::RefusedByPolicy, ..item }).unwrap();
     assert!(matches!(store.record_stopped_download(&StoppedDownload { guid: "", ..item }), Err(Error::InvalidDownload)));
     drop(store);
     let actual = rows(&path, "SELECT guid,current_path,target_path,start_time,received_bytes,total_bytes,state,danger_type,interrupt_reason,hash,end_time,opened,last_access_time,transient,referrer,site_url,embedder_download_data,tab_url,tab_referrer_url,http_method,by_ext_id,by_ext_name,by_web_app_id,etag,last_modified,mime_type,original_mime_type FROM downloads WHERE guid='shutdown-guid'");
@@ -45,6 +46,8 @@ fn shutdown_cancel_records_native_terminal_state_and_chain() {
     assert_eq!(chain, vec![vec![SqlValue::Integer(0), text(&urls[0])], vec![SqlValue::Integer(1), text(&urls[1])]]);
     assert_eq!(rows(&path, "SELECT current_path,target_path,received_bytes,total_bytes FROM downloads WHERE guid='before-target'"),
         vec![vec![text(""), text(""), SqlValue::Integer(0), SqlValue::Integer(0)]]);
+    assert_eq!(rows(&path, "SELECT state,interrupt_reason,danger_type FROM downloads WHERE guid='refused'"),
+        vec![vec![SqlValue::Integer(2), SqlValue::Integer(40), SqlValue::Integer(0)]]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

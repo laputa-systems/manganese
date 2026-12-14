@@ -317,6 +317,15 @@ struct Receipt {
 }
 
 impl Receipt {
+    fn record_stop(&self, guid: &str, target_path: &str, total: u64, stop: profile_history::DownloadStop) -> Result<(), profile_history::Error> {
+        let row = profile_history::StoppedDownload {
+            guid, target_path, urls: &self.urls, tab_url: &self.tab_url, mime: &self.mime, original_mime: &self.original_mime,
+            etag: &self.etag, last_modified: &self.last_modified, total_bytes: i64::try_from(total).map_err(|_| profile_history::Error::InvalidDownload)?,
+            start_micros: self.start, stop,
+        };
+        self.store.lock().expect("the download history is not poisoned").record_stopped_download(&row)
+    }
+
     fn record_completion(&self, guid: &str, path: &str, bytes: u64) -> Result<(), profile_history::Error> {
         let bytes = i64::try_from(bytes).map_err(|_| profile_history::Error::InvalidDownload)?;
         let row = profile_history::CompletedDownload {
@@ -484,13 +493,7 @@ impl Transfer {
     fn record_stop(&self, stop: profile_history::DownloadStop) -> Result<(), profile_history::Error> {
         let Some(receipt) = &self.receipt else { return Ok(()); };
         let target_path = self.destination.as_ref().map_or_else(String::new, |name| format!("{DOWNLOAD_DIRECTORY}/{name}"));
-        let row = profile_history::StoppedDownload {
-            guid: &self.guid, target_path: &target_path, urls: &receipt.urls, tab_url: &receipt.tab_url, mime: &receipt.mime,
-            original_mime: &receipt.original_mime,
-            etag: &receipt.etag, last_modified: &receipt.last_modified, total_bytes: i64::try_from(self.total).map_err(|_| profile_history::Error::InvalidDownload)?,
-            start_micros: receipt.start, stop,
-        };
-        receipt.store.lock().expect("the download history is not poisoned").record_stopped_download(&row)
+        receipt.record_stop(&self.guid, &target_path, self.total, stop)
     }
 }
 
@@ -668,37 +671,55 @@ impl DownloadStream {
 
     pub(crate) fn begin(&self, url: &str, protocol: &str, mime: &str, fields: &[(&[u8], &[u8])]) {
         let policy = self.publisher.download_behavior();
-        if policy == DownloadBehavior::Default { return; }
+        let codings = content_decoding::codings(fields);
+        let wire_length = length(fields);
+        let total = if codings.is_empty() { wire_length.unwrap_or(0) } else { 0 };
+        if policy == DownloadBehavior::Default {
+            self.record_refusal(mime, fields, total);
+            return;
+        }
         let guid = RandomIds.browser_id();
         let suggested = filename(fields, url, mime);
         self.publisher.start_download(&guid, Arc::clone(&self.cancellation));
         self.publisher.publish_download(&format!(
             "{{\"method\":\"Browser.downloadWillBegin\",\"params\":{{\"frameId\":{},\"guid\":{},\"url\":{},\"suggestedFilename\":{}}}}}",
             string(&self.frame), string(&guid), string(url), string(&suggested)));
-        let codings = content_decoding::codings(fields);
-        let wire_length = length(fields);
-        let total = if codings.is_empty() { wire_length.unwrap_or(0) } else { 0 };
         let destination = match policy {
             DownloadBehavior::AllowAndName => Some(guid.clone()),
             DownloadBehavior::Allow => Some(suggested),
             _ => None,
         };
-        let receipt = self.history.as_ref().map(|store| Receipt {
-            store: Arc::clone(store), urls: self.urls.take(), tab_url: self.tab_url.clone(), mime: mime.to_owned(), original_mime: declared_type(fields), start: now_micros(),
-            etag: field(fields, b"etag").unwrap_or_default().to_vec(), last_modified: field(fields, b"last-modified").unwrap_or_default().to_vec(),
-            interruption: profile_history::DownloadInterruption::None,
-        });
+        let receipt = self.receipt(mime, fields);
         let mut transfer = Transfer { publisher: self.publisher.clone(), cancellation: Arc::clone(&self.cancellation), guid, root: self.root.clone(), destination, total, wire_length, written: 0, validator: range_validator(protocol, fields), received: 0,
             staging: None, codings, receipt, digest: None, completed: false, stop: None, restored: false, last_progress: None, _lifetime: self.transfer_lifetime.clone(), _resume_claim: None };
         transfer.progress("inProgress", None);
         if transfer.destination.is_none() {
-            transfer.stop = Some(profile_history::DownloadStop::UserCanceled);
+            transfer.stop = Some(profile_history::DownloadStop::RefusedByPolicy);
             let short = wire_length.is_some_and(|length| length <= SHORT_DENIED_BODY);
             self.delivery.set(if short { Delivery::Draining } else { Delivery::Denied });
         } else {
             self.delivery.set(Delivery::Download);
             self.start_checkpoint(&mut transfer);
             self.transfer.replace(Some(transfer));
+        }
+    }
+
+    fn receipt(&self, mime: &str, fields: &[(&[u8], &[u8])]) -> Option<Receipt> {
+        self.history.as_ref().map(|store| Receipt {
+            store: Arc::clone(store), urls: self.urls.take(), tab_url: self.tab_url.clone(), mime: mime.to_owned(), original_mime: declared_type(fields), start: now_micros(),
+            etag: field(fields, b"etag").unwrap_or_default().to_vec(), last_modified: field(fields, b"last-modified").unwrap_or_default().to_vec(),
+            interruption: profile_history::DownloadInterruption::None,
+        })
+    }
+
+    /// Records a download that arrived before any download policy was set: nothing is announced or
+    /// saved, but History keeps the refusal.
+    fn record_refusal(&self, mime: &str, fields: &[(&[u8], &[u8])], total: u64) {
+        let Some(mut receipt) = self.receipt(mime, fields) else { return; };
+        // With no download policy, Chromium records the requested URL as the tab's.
+        if let Some(requested) = receipt.urls.first() { receipt.tab_url.clone_from(requested); }
+        if let Err(error) = receipt.record_stop(&RandomIds.browser_id(), "", total, profile_history::DownloadStop::RefusedByPolicy) {
+            eprintln!("recording refused download: {error}");
         }
     }
 

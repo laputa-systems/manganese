@@ -152,15 +152,13 @@ def observe(client: Cdp, origin: Origin, path: str, download_events: bool) -> di
 
 
 def history(profile: Path) -> dict[str, list[list[str]]]:
-    """The MIME types recorded for downloads made under a download policy. The frozen browser also
-    records downloads made before a debugger sets one, which the candidate does not."""
+    """The MIME types recorded for downloads, whether or not a policy kept the file."""
     with closing(sqlite3.connect((profile / 'Default/History').absolute().as_uri() + '?mode=ro', uri=True)) as database:
         rows = database.execute('SELECT url, mime_type, original_mime_type FROM downloads '
                                 'JOIN downloads_url_chains USING(id) WHERE chain_index = 0')
         found: dict[str, list[list[str]]] = {}
         for url, mime, original in rows:
-            if not (path := urlsplit(url).path).startswith('/sniff/'):
-                found.setdefault(path, []).append([mime, original])
+            found.setdefault(urlsplit(url).path, []).append([mime, original])
     return {path: sorted(values) for path, values in sorted(found.items())}
 
 

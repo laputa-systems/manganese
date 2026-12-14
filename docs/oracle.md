@@ -1095,8 +1095,7 @@ the navigation with `net::ERR_INVALID_RESPONSE`.
 The box compares these rules live (`document_sniffing.py`) on a seen and a holdout corpus:
 the navigation reply, the response MIME type and cache flag, the suggested filename, origin
 request counts, whether the head arrives while the body is held, and the History MIME types
-of downloads under an explicit policy. Under the default policy Hydrogen records a History
-row for a download and Manganese does not, so those rows are not compared.
+of downloads with and without a download policy.
 The TLS H2 assembly splits a PDF signature across frames and verifies the filename and bytes.
 The frozen build excludes the PDF viewer.
 
@@ -1107,6 +1106,22 @@ preflight, redirect, early response, cancellation, and a sibling request during 
 The live Hydrogen fixture exercises the same form encoding. CDP file selection, file-backed
 blobs, page forms and the Downloads UI still need their Blink bindings. Final candidate
 appliance operation needs its own qualification. Video and AVIF remain parked under the owner pause.
+
+A download that no policy keeps still leaves a canceled History row with no paths and an
+unjudged danger type. Before any `Browser.setDownloadBehavior`, the row names the requested
+URL as its tab; afterwards it names the last committed page.
+`refused_download_history_matches_frozen_navigation` compares whole rows with Hydrogen over
+both transports, then opens each browser's History in the other:
+
+```sh
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session refused_download_history -- --ignored --test-threads=1
+```
+
+Hydrogen writes the row for a short attachment only after reading its body; Manganese writes it
+at the response head. Without a download policy Manganese still reads the attachment's body,
+which Hydrogen cancels.
 
 The `a_reopened_browser_recognizes_the_guid_of_its_completed_download` assembly test starts
 two browsers on one profile. The second browser recognizes the completed download after restart

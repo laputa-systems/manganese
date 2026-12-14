@@ -974,6 +974,12 @@ fn document_outcomes_match_frozen_navigation() {
     run_document_policy_probe("document_outcomes.py", &[], &["candidate"]);
 }
 
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn refused_download_history_matches_frozen_navigation() {
+    run_document_policy_probe("document_download_rows.py", &[], &["candidate", "reopen"]);
+}
+
 fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {
     let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../oracle/harness/devtools-endpoint").join(script);
