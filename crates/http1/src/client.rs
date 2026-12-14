@@ -67,6 +67,11 @@ impl PreparedRequest {
         self.url.destination()
     }
 
+    /// The path and query sent in the request line.
+    pub fn path_for_request(&self) -> &str {
+        self.url.path_for_request()
+    }
+
     fn hyper_request(&self, misdirection: Misdirection, liveness: Arc<dyn SocketLiveness>, verdict: Arc<ConnectionVerdict>) -> http::Request<RequestBody> {
         let (framing, frames) = match &self.wire.body {
             BodyFraming::Empty => (Http1RequestBody::Empty, VecDeque::new()),

@@ -150,7 +150,7 @@ fn shutdown_during_connect() {
 
 fn shutdown_during_body_streaming() {
     let mut relay = spawn_relay(RelayMode::Replay {
-        response: b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=x\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nfirst".to_vec(),
+        response: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment; filename=x\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nfirst".to_vec(),
         hold_open: true,
     });
     let executor = smol::LocalExecutor::new();

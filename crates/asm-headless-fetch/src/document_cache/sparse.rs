@@ -80,8 +80,7 @@ impl Entity {
             (206, stored.status_line().splitn(3, |&byte| byte == b' ').nth(2).unwrap_or_default())
         } else { (200, b"OK".as_slice()) };
         let fields: Vec<_> = headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
-        let content_type = stored.normalized_header(b"content-type").unwrap_or_default();
-        let mime = crate::cdp::media_type(&content_type);
+        let mime = cdp.stored_type(status_code, &fields, &body);
         let protocol = if let Some(security) = &self.security {
             cdp.set_verified_chain(Some(&security.chain));
             cdp.set_certificate_transparency(Some(tls_client::CtCompliance::DetailsNotAvailable));

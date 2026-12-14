@@ -39,20 +39,31 @@ if [ "$box" = storage-service ]; then
         hydrogen_and_manganese_restore_each_others_session_windows -- --ignored --exact --nocapture
 fi
 if [ "$box" = downloads ]; then
-    if [ "$mode" != seen ]; then
-        echo "downloads supports the live browser comparison only" >&2
-        exit 2
-    fi
+    case $mode in
+        seen|holdout) ;;
+        *) echo "downloads supports the seen and holdout live browser comparisons" >&2; exit 2 ;;
+    esac
     hydrogen=${BLINK_HYDROGEN:-$TMPDIR/browser-roots/0103d7fded225b8c03883cb82fd15887939facafaba33d75d7831dcb2fa926e7/browser}
+    MANGANESE_SNIFFING_LANE=$mode
+    MANGANESE_SNIFFING_REFERENCE=$TMPDIR/sniffing-$mode.json
+    export MANGANESE_SNIFFING_LANE MANGANESE_SNIFFING_REFERENCE
     (
         mkdir -p "$HOME/.s"
         short=$HOME/.s/mn-downloads-$$
         ln -s "$TMPDIR" "$short"
         trap 'unlink "$short"' EXIT
-        TMPDIR=$short python3 -B oracle/harness/devtools-endpoint/document_download.py --hydrogen "$hydrogen/chrome"
+        if [ "$mode" = seen ]; then
+            TMPDIR=$short python3 -B oracle/harness/devtools-endpoint/document_download.py --hydrogen "$hydrogen/chrome"
+        fi
+        TMPDIR=$short python3 -B oracle/harness/devtools-endpoint/document_sniffing.py "$mode" \
+            --hydrogen "$hydrogen/chrome" --reference "$MANGANESE_SNIFFING_REFERENCE"
     )
-    cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test initial_document upload
-    exec cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session download
+    if [ "$mode" = seen ]; then
+        cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test initial_document upload
+        cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session download
+    fi
+    exec cargo test --locked --offline --target x86_64-unknown-linux-musl -p asm-headless-fetch --test browser_session \
+        downloads_and_navigations_report_the_types_the_frozen_browser_sniffs -- --ignored --exact --nocapture
 fi
 if [ "$box" = diagnostics ]; then
     case $mode in

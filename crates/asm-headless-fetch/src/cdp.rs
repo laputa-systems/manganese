@@ -11,6 +11,7 @@ use net_policy::http_auth::BasicCredentials;
 use crate::content_decoding::{self, BodyMode};
 use crate::document_cache::{MAX_ENTRY_BYTES, Validated};
 use crate::http_auth::{Challenge, CredentialCache, Identity};
+use crate::mime_sniffing::{TypePlan, declared_type};
 use crate::network_role::{BodyDelivery, DocumentTransfer, MAX_DOCUMENT_BYTES, NetworkHead, OutgoingChunk, ReportedCt, TransportHead};
 use crate::resource_fetch::HeadAction;
 
@@ -26,6 +27,7 @@ pub const ERR_ABORTED: i32 = -3;
 pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
 pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 const ERR_BLOCKED_BY_RESPONSE: i32 = -27;
+const ERR_INVALID_RESPONSE: i32 = -320;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
 pub(crate) const ERR_HTTP_1_1_REQUIRED: i32 = -365;
@@ -119,6 +121,8 @@ impl std::fmt::Debug for NavigationEvents {
 pub(crate) struct ResponseHead {
     pub status: i32,
     pub is_download: bool,
+    /// A navigation whose response would be a download but has no success status.
+    pub failed_download: bool,
     pub set_cookies: Vec<Vec<u8>>,
     pub redirect: Option<(Vec<u8>, String)>,
     pub referrer_policy: Option<u8>,
@@ -126,8 +130,10 @@ pub(crate) struct ResponseHead {
 }
 
 impl ResponseHead {
-    pub(crate) fn aborts_document(&self) -> bool {
-        self.is_download || matches!(self.status, 204 | 205 | 304)
+    /// The error that ends a navigation which commits no document.
+    pub(crate) fn document_error(&self) -> Option<i32> {
+        if self.failed_download { Some(ERR_INVALID_RESPONSE) }
+        else { (self.is_download || matches!(self.status, 204 | 205 | 304)).then_some(ERR_ABORTED) }
     }
 }
 
@@ -171,6 +177,7 @@ pub struct Cdp {
     record_response_identity: bool,
     response_identity: RefCell<Option<ResponseIdentity>>,
     cache_body_capture: RefCell<CacheBodyCapture>,
+    cached_download: RefCell<Option<Vec<u8>>>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<DocumentCapture>,
     live_document: Cell<bool>,
@@ -257,7 +264,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), cached_download: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None) }
     }
 
     #[cfg(test)]
@@ -456,7 +463,7 @@ impl Cdp {
     pub(crate) async fn fulfill_document(&self, response: FulfilledDocument) -> Result<crate::NetworkResponse, crate::FetchError> {
         let status = i32::from(response.status);
         let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
-        let mime = fulfilled_media_type(&fields, &response.body);
+        let mime = self.stored_type(status, &fields, &response.body);
         let redirect = self.publish_response_head(status, &mime, "http/1.1", false, &response.phrase, &fields);
         let mut body = Vec::new();
         if !redirect {
@@ -560,16 +567,26 @@ impl Cdp {
         native.send(head).await.is_ok()
     }
 
-    pub(crate) fn sniffs_downloads(&self) -> bool {
-        self.navigation.is_some() && self.download.as_ref().is_some_and(|download| download.uses_download_manager())
+    fn loads_navigations(&self) -> bool {
+        self.navigation.is_some() || self.transport_body.as_ref().is_some_and(|body|
+            matches!(body.transfer, Some(DocumentTransfer::Navigation | DocumentTransfer::AuthenticatingNavigation)))
     }
 
-    pub(crate) fn navigation_sniff_hint(&self, status: i32, mime: &str, fields: &[(&[u8], &[u8])]) -> Option<crate::download_type::SniffHint> {
-        if !matches!(status, 200 | 206) || !(self.sniffs_downloads() || self.transport_body.as_ref()
-            .is_some_and(|body| matches!(body.transfer, Some(DocumentTransfer::NavigationWithDownloadSniffing)))) {
-            return None;
+    /// The media type to report for a response whose decoded body is complete.
+    pub(crate) fn stored_type(&self, status: i32, fields: &[(&[u8], &[u8])], body: &[u8]) -> String {
+        let url = self.state.borrow().request.as_ref().map_or_else(String::new, |request| request.url.clone());
+        self.type_plan(&url, status, fields).of_body(body)
+    }
+
+    /// How to find the media type to report for a response to the request for `target`.
+    pub(crate) fn type_plan(&self, target: &str, status: i32, fields: &[(&[u8], &[u8])]) -> TypePlan {
+        if !self.loads_navigations() { return TypePlan::Declared(declared_type(fields)); }
+        let restarts = self.needs_authentication_head() || self.transport_body.as_ref()
+            .is_some_and(|body| matches!(body.transfer, Some(DocumentTransfer::AuthenticatingNavigation)));
+        if restarts && status == 401 && fields.iter().any(|(name, _)| name.eq_ignore_ascii_case(b"www-authenticate")) {
+            return TypePlan::without_body(fields);
         }
-        crate::download_type::SniffHint::from_headers(mime, fields).filter(|_| !crate::download::already_named_attachment(fields))
+        TypePlan::navigation(target, status, fields)
     }
 
     pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders, mime_type: &str) -> HeadAction {
@@ -672,8 +689,8 @@ impl Cdp {
         if let Some(sender) = &self.transport_head {
             let delivery = self.transport_body.as_ref().map_or(BodyDelivery::Buffered, |body| {
                 let delivery = match body.transfer {
-                    Some(DocumentTransfer::Navigation | DocumentTransfer::NavigationWithDownloadSniffing) if starts_download => BodyDelivery::Download,
-                    Some(DocumentTransfer::Navigation | DocumentTransfer::NavigationWithDownloadSniffing) if live_document => BodyDelivery::Document,
+                    Some(DocumentTransfer::Navigation | DocumentTransfer::AuthenticatingNavigation) if starts_download => BodyDelivery::Download,
+                    Some(DocumentTransfer::Navigation | DocumentTransfer::AuthenticatingNavigation) if live_document => BodyDelivery::Document,
                     Some(DocumentTransfer::DownloadRecovery) if matches!(status, 200 | 206) => BodyDelivery::Download,
                     None => BodyDelivery::Resource,
                     _ => BodyDelivery::Buffered,
@@ -688,9 +705,6 @@ impl Cdp {
             let _ = sender.try_send(TransportHead { head, delivery, auth_preferences: None,
                 certificate_transparency: self.certificate_transparency.get().map(ReportedCt) });
         }
-        let mime_type = if self.navigation.is_some() && mime_type.is_empty() && matches!(status, 204 | 205) {
-            "text/plain"
-        } else { mime_type };
         let location = if self.navigation.is_some() && http1::redirect::is_redirect_status(status) {
             headers.iter().find(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty()).map(|(_, value)| value.to_vec())
         } else { None };
@@ -718,7 +732,7 @@ impl Cdp {
                 ",\"securityState\":\"secure\""
             } else { "" };
             let transfer = if from_disk_cache { ",\"encodedDataLength\":0" } else { "" };
-            if status == 200 && !from_disk_cache && !starts_download {
+            if status == 200 && !from_disk_cache {
                 let info = crate::document_cache::ResponseInfo {
                     protocol: protocol.to_owned(), status_text: status_text.to_owned(), mime_type: mime_type.to_owned(),
                     chain: self.verified_chain.borrow().clone(),
@@ -738,15 +752,20 @@ impl Cdp {
             if starts_download && let Some(download) = &self.download {
                 let state = self.state.borrow();
                 download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
+                if download.consumes_response() && let Some(navigation) = &self.navigation { navigation.flight.divert(); }
             }
             let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
             let referrer_policy = if following {
                 headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
                     .find_map(|(_, value)| fetch::referrer::from_header(value))
             } else { None };
-            let response = ResponseHead { status, is_download, set_cookies, redirect, referrer_policy, verified_chain: self.verified_chain.borrow().clone() };
-            if !following && self.navigation.is_some() && response.aborts_document() {
-                self.publish_loading_failed(&LoadingFailure { error_text: error_text(ERR_ABORTED), canceled: true, blocked_reason: None });
+            // Chromium decides that a response is a download whatever its status, then fails the
+            // navigation when the status is not a success.
+            let failed_download = self.navigation.is_some() && !following && status != 304
+                && !(200..300).contains(&status) && crate::download::is_download(200, headers, mime_type);
+            let response = ResponseHead { status, is_download: is_download || failed_download, failed_download, set_cookies, redirect, referrer_policy, verified_chain: self.verified_chain.borrow().clone() };
+            if !following && self.navigation.is_some() && let Some(code) = response.document_error() {
+                self.publish_loading_failed(&LoadingFailure { error_text: error_text(code), canceled: code == ERR_ABORTED, blocked_reason: None });
             }
             head.try_send(response).expect("the response head has a waiting receiver");
         }
@@ -783,6 +802,7 @@ impl Cdp {
                 .map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
             ack.recv().await.map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
         } else if let Some(download) = &self.download && download.consumes_response() {
+            self.collect_download(chunk);
             download.append(chunk).await;
         } else {
             body.extend_from_slice(chunk);
@@ -796,12 +816,27 @@ impl Cdp {
     pub(crate) async fn receive_download_chunk(&self, chunk: &[u8]) -> std::io::Result<()> {
         let download = self.download.as_ref().filter(|download| download.consumes_response())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "download body followed a document response"))?;
+        self.collect_download(chunk);
         download.append(chunk).await;
         Ok(())
     }
 
+    fn collect_download(&self, chunk: &[u8]) {
+        if let Some(navigation) = &self.navigation { navigation.flight.collect(chunk); }
+    }
+
+    pub(crate) fn consumes_download(&self) -> bool {
+        self.download.as_ref().is_some_and(|download| download.consumes_response())
+    }
+
+    /// Holds a stored body for the download that the cached response head started.
+    pub(crate) fn replay_download(&self, wire: Vec<u8>) { self.cached_download.replace(Some(wire)); }
+
     pub(crate) async fn finish_download(&self) {
-        if let Some(download) = &self.download { download.finish().await; }
+        let Some(download) = &self.download else { return; };
+        if let Some(wire) = self.cached_download.take() { download.append(&wire).await; }
+        if let Some(navigation) = &self.navigation { navigation.flight.decode_diverted().await; }
+        download.finish().await;
     }
 
     pub(crate) fn capture_document(&mut self, capture: DocumentCapture) {
@@ -950,22 +985,6 @@ pub(crate) fn navigation_started(publisher: &devtools_endpoint::endpoint::EventP
     publisher.publish_page(&target, &format!("{{\"method\":\"Page.frameStartedLoading\",\"params\":{{\"frameId\":{frame}}}}}"));
 }
 
-/// Chromium's `response.mimeType`: the lowercased `Content-Type` media type without parameters, empty when absent.
-/// A debugger-supplied body is complete, so an untyped one is sniffed before the response head.
-fn fulfilled_media_type(fields: &[(&[u8], &[u8])], body: &[u8]) -> String {
-    let declared = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))
-        .map_or_else(String::new, |(_, value)| media_type(value));
-    match crate::download_type::SniffHint::from_headers(&declared, fields) {
-        Some(hint) if !body.is_empty() => hint.detect(&body[..body.len().min(crate::download_type::SNIFF_LIMIT)]).0.into(),
-        _ if declared.is_empty() => "text/plain".into(),
-        _ => declared,
-    }
-}
-
-pub fn media_type(value: &[u8]) -> String {
-    String::from_utf8_lossy(value).split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
-}
-
 /// The bytes Chromium counts for an HTTP/1 response: its header block on the wire plus the body it read.
 pub fn encoded_data_length(headers: &HttpResponseHeaders, body: usize) -> usize {
     let head = headers.status_line().len()
@@ -1003,6 +1022,7 @@ fn error_name(code: i32) -> &'static str {
         -126 => "ERR_SSL_BAD_RECORD_MAC_ALERT",
         -130 => "ERR_PROXY_CONNECTION_FAILED",
         -27 => "ERR_BLOCKED_BY_RESPONSE",
+        ERR_INVALID_RESPONSE => "ERR_INVALID_RESPONSE",
         -153 => "ERR_SSL_DECRYPT_ERROR_ALERT",
         -159 => "ERR_SSL_UNRECOGNIZED_NAME_ALERT",
         -167 => "ERR_SSL_SERVER_CERT_BAD_FORMAT",

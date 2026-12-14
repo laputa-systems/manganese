@@ -217,13 +217,6 @@ impl PageNetwork {
         if process.uses_cookie_owner() {
             headers.cookie_line = process.navigation_cookie_header(url).await.map_err(|error| FetchError::NetworkRole(error.into()))?.into_bytes();
         }
-        let transfer = if headers.download.is_some() {
-            DocumentTransfer::DownloadRecovery
-        } else if cdp.sniffs_downloads() {
-            DocumentTransfer::NavigationWithDownloadSniffing
-        } else {
-            DocumentTransfer::Navigation
-        };
         let (agent, language) = crate::network_role::NetworkContextHeaders::values(process.headers.as_ref());
         let mut expected = crate::navigation_info_with_defaults(url, agent.as_bytes(), language.as_bytes());
         headers.apply(&mut expected);
@@ -244,6 +237,13 @@ impl PageNetwork {
             }
         };
         let intercept_head = cdp.needs_authentication_head();
+        let transfer = if headers.download.is_some() {
+            DocumentTransfer::DownloadRecovery
+        } else if intercept_head {
+            DocumentTransfer::AuthenticatingNavigation
+        } else {
+            DocumentTransfer::Navigation
+        };
         let cache = headers.cache.as_ref().filter(|_| !authorized && !intercept_head);
         for attempt in 0..3 {
             let mut attempt_info = expected.clone();
@@ -255,7 +255,10 @@ impl PageNetwork {
             }
             let mut request = http1::client::PreparedRequest::new(&attempt_info).map_err(|_| FetchError::InvalidTarget)?;
             let pending = match crate::document_cache::lookup(cache, url, &mut attempt_info, &mut request, cdp).await {
-                crate::document_cache::Lookup::Hit(response) => return Ok(response),
+                crate::document_cache::Lookup::Hit(response) => {
+                    cdp.finish_download().await;
+                    return Ok(response);
+                }
                 crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
                 crate::document_cache::Lookup::Fetch(pending) => pending,
                 crate::document_cache::Lookup::Repair(repair) => {
@@ -373,6 +376,7 @@ const MAX_RESOURCE_REDIRECTS: usize = 20;
 pub(crate) const MAX_DOCUMENT_REQUESTS: usize = 20;
 const MAX_DOWNLOAD_RETRIES: usize = 5;
 const HTTPS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
+const SHORT_DENIED_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct UpgradeAttempt {
     original: url::Url,
@@ -1188,7 +1192,7 @@ impl PageNetwork {
         let ResourceResponse::Readable(response) = response else { return None; };
         let (_, content_type) = response.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type"))?;
         (response.status == 200 && response.body.len() <= 1 << 20 &&
-            crate::cdp::media_type(content_type).eq_ignore_ascii_case(mime)).then_some(response.body)
+            crate::mime_sniffing::media_type(content_type).eq_ignore_ascii_case(mime)).then_some(response.body)
     }
 
     async fn resource(
@@ -1556,6 +1560,12 @@ async fn navigate(
                 let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, download_cancel.wait_canceled());
                 let result = smol::future::or(async { closed().await; None },
                     smol::future::or(async { canceled.await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
+                // Chromium has a short body in hand before it cancels a denied download, so its
+                // cache keeps the response.
+                if download.denied_with_short_body() && !matches!(result, Some(Ok(_)))
+                    && let Ok(task) = Rc::try_unwrap(task) && let Some(executor) = network.executor.upgrade() {
+                    executor.spawn(smol::future::or(task, async { smol::Timer::after(SHORT_DENIED_BODY_TIMEOUT).await; })).detach();
+                }
                 let Some(result) = result else { cdp.detach_document(); let _ = wake.try_send(()); return; };
                 if matches!(result, Err(FetchError::Cancelled)) { cdp.detach_document(); }
                 break result;
@@ -1683,14 +1693,14 @@ fn referrer_policy_for_navigation(policy: NavigationReferrerPolicy) -> u8 {
 }
 
 fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, url: &str, head: crate::cdp::ResponseHead, capture: &devtools_endpoint::endpoint::DocumentCapture) -> bool {
-    let aborted = head.aborts_document();
-    if !aborted && head.status >= 200 {
+    let error = head.document_error();
+    if error.is_none() && head.status >= 200 {
         if !command.commit_loader(url, head.verified_chain, loader_id) { return false; }
         capture.commit();
     }
     command.respond(NavigationResult {
         frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),
-        error_text: aborted.then(|| crate::cdp::error_text(crate::cdp::ERR_ABORTED)), is_download: head.is_download,
+        error_text: error.map(crate::cdp::error_text), is_download: head.is_download,
     });
     true
 }

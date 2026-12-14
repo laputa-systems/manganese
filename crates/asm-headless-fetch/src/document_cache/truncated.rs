@@ -128,7 +128,7 @@ fn publish(cdp: &Cdp, head: &ResponseIdentity, protocol: &str, status_text: &str
         cdp.set_tls_parameters(Some(version), Some(suite));
     }
     let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
-    let content_type = fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(b"content-type")).map_or(&[][..], |(_, value)| *value);
-    cdp.response_received_head(200, &crate::cdp::media_type(content_type), protocol, false, status_text, &fields);
+    let mime = cdp.stored_type(200, &fields, &response.body);
+    cdp.response_received_head(200, &mime, protocol, false, status_text, &fields);
     cdp.body_finished(transferred, &fields, &response.body);
 }
