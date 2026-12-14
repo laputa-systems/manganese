@@ -8,13 +8,14 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{Error, Extractability, HashAlgorithm, KeyUsage, digest, jwk, ordered_usages};
+use crate::jwk::{Expected, JwkKeyType};
+use crate::key::{GraviolaRng, permitted_usages, require_some_usage};
+use crate::{Error, Extractability, HashAlgorithm, JsonWebKey, KeyUsage, digest};
 
 const MIN_MODULUS_BITS: usize = 512;
+const MIN_REQUESTED_MODULUS_BITS: usize = 256;
 const MAX_GENERATED_MODULUS_BITS: usize = 8192;
 const MAX_IMPORTED_MODULUS_BITS: usize = 16_384;
-
-struct GraviolaRng;
 
 impl rsa::rand_core::TryRng for GraviolaRng {
     type Error = graviola::Error;
@@ -83,50 +84,20 @@ impl RsaAlgorithm {
     }
 }
 
-/// Two-prime RSA JSON Web Key fields after Web IDL conversion.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct RsaJsonWebKey {
-    pub kty: Option<String>,
-    pub n: Option<String>,
-    pub e: Option<String>,
-    pub d: Option<String>,
-    pub p: Option<String>,
-    pub q: Option<String>,
-    pub dp: Option<String>,
-    pub dq: Option<String>,
-    pub qi: Option<String>,
-    pub alg: Option<String>,
-    pub key_use: Option<String>,
-    pub key_ops: Option<Vec<String>>,
-    pub ext: Option<bool>,
+/// Checks the policy members and reads the public integers of an RSA JWK.
+fn jwk_public_integers(algorithm: RsaAlgorithm, input: &JsonWebKey, extractable: Extractability,
+                       usages: &[KeyUsage]) -> Result<[Zeroizing<Vec<u8>>; 2], Error> {
+    input.check_policy(Expected { kty: JwkKeyType::Rsa, extractable, usages })?;
+    input.check_algorithm(&[algorithm.jwk_name()])?;
+    Ok([input.integer("n")?, input.integer("e")?])
 }
 
-impl std::fmt::Debug for RsaJsonWebKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RsaJsonWebKey").field("alg", &self.alg).finish_non_exhaustive()
-    }
-}
-
-impl RsaJsonWebKey {
-    fn validate(&self, algorithm: RsaAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<(), Error> {
-        if self.kty.as_deref() != Some("RSA") || self.alg.as_deref().is_some_and(|alg| alg != algorithm.jwk_name()) {
-            return Err(Error::Data);
-        }
-        let key_use = if matches!(algorithm, RsaAlgorithm::Oaep(_)) { "enc" } else { "sig" };
-        jwk::validate_policy(self.key_use.as_deref(), self.key_ops.as_deref(), self.ext, extractable, usages, key_use)
-    }
-
-    fn public_fields(algorithm: RsaAlgorithm, key: &impl PublicKeyParts, usages: &[KeyUsage]) -> Self {
-        Self {
-            kty: Some("RSA".into()),
-            n: Some(jwk::encode(&key.n().to_be_bytes_trimmed_vartime())),
-            e: Some(jwk::encode(&key.e().to_be_bytes_trimmed_vartime())),
-            alg: Some(algorithm.jwk_name().into()),
-            key_ops: Some(usages.iter().map(|usage| usage.name().into()).collect()),
-            ext: Some(true),
-            ..Self::default()
-        }
-    }
+fn exported_jwk(algorithm: RsaAlgorithm, key: &impl PublicKeyParts, usages: &[KeyUsage]) -> JsonWebKey {
+    let mut jwk = JsonWebKey::exported(JwkKeyType::Rsa, usages);
+    jwk.set_bytes("n", &key.n().to_be_bytes_trimmed_vartime());
+    jwk.set_bytes("e", &key.e().to_be_bytes_trimmed_vartime());
+    jwk.set_string("alg", algorithm.jwk_name());
+    jwk
 }
 
 /// An RSA signing or OAEP decryption key.
@@ -163,23 +134,24 @@ impl RsaKeyPair {
     pub fn generate(algorithm: RsaAlgorithm, modulus_bits: usize, exponent: &[u8],
                     extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let (public, private): (Vec<_>, Vec<_>) = usages.iter().copied().partition(|usage| algorithm.public_usages().contains(usage));
-        let public_usages = ordered_usages(&public, algorithm.public_usages())?;
-        let private_usages = ordered_usages(&private, algorithm.private_usages())?;
-        if private_usages.is_empty() { return Err(Error::Syntax); }
+        let public_usages = permitted_usages(&public, algorithm.public_usages())?;
+        let private_usages = permitted_usages(&private, algorithm.private_usages())?;
+        if !(MIN_REQUESTED_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS).contains(&modulus_bits) || !modulus_bits.is_multiple_of(8) {
+            return Err(Error::RsaModulusLength);
+        }
         let first = exponent.iter().position(|&byte| byte != 0).unwrap_or(exponent.len());
         let exponent = match &exponent[first..] {
             [3] => 3u64,
             [1, 0, 1] => 65537,
-            _ => return Err(Error::Operation),
+            _ => return Err(Error::RsaPublicExponent),
         };
-        if !(MIN_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS).contains(&modulus_bits) || !modulus_bits.is_multiple_of(8) {
-            return Err(Error::Operation);
-        }
+        if modulus_bits < MIN_MODULUS_BITS { return Err(Error::Operation); }
         let key = if modulus_bits < PublicKey::MIN_SIZE {
             PrivateKey::new_with_exp_unchecked(&mut GraviolaRng, modulus_bits, exponent.into())
         } else {
             PrivateKey::new_with_exp(&mut GraviolaRng, modulus_bits, exponent.into())
         }.map_err(|_| Error::Operation)?;
+        require_some_usage(&private_usages)?;
         let public_key = RsaPublicKey { key: key.to_public_key(), algorithm, extractable: Extractability::Extractable, usages: public_usages };
         let private_key = RsaPrivateKey { key, algorithm, extractable, usages: private_usages };
         Ok(Self { private_key, public_key })
@@ -189,34 +161,41 @@ impl RsaKeyPair {
 impl RsaPrivateKey {
     pub fn algorithm(&self) -> RsaAlgorithm { self.algorithm }
     pub fn usages(&self) -> &[KeyUsage] { &self.usages }
+    pub fn extractability(&self) -> Extractability { self.extractable }
+    pub fn modulus_bits(&self) -> usize { self.key.n().bit_width_vartime() as usize }
+    pub fn public_exponent(&self) -> Vec<u8> { self.key.e().to_be_bytes_trimmed_vartime().into_vec() }
+
+    /// Returns the public half with the requested usages.
+    pub fn public_key(&self, usages: &[KeyUsage]) -> Result<RsaPublicKey, Error> {
+        let usages = permitted_usages(usages, self.algorithm.public_usages())?;
+        Ok(RsaPublicKey { key: self.key.to_public_key(), algorithm: self.algorithm, extractable: Extractability::Extractable, usages })
+    }
 
     pub fn import_pkcs8(algorithm: RsaAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.private_usages())?;
+        let usages = permitted_usages(usages, algorithm.private_usages())?;
         let info = PrivateKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
         if info.version() != Version::V1 || info.algorithm.oid != pkcs1::ALGORITHM_OID
             || info.algorithm.parameters.is_some_and(|value| value != Null.into()) { return Err(Error::Data); }
         let components = pkcs1::RsaPrivateKeyRef::from_der(info.private_key.as_bytes()).map_err(|_| Error::Data)?;
         let key = checked_private_components(components)?;
-        if usages.is_empty() { return Err(Error::Syntax); }
+        require_some_usage(&usages)?;
         Ok(Self { key, algorithm, extractable, usages })
     }
 
     pub fn export_pkcs8(&self) -> Result<Vec<u8>, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
         self.key.to_pkcs8_der().map(|document| document.as_bytes().to_vec()).map_err(|_| Error::Operation)
     }
 
-    pub fn import_jwk(algorithm: RsaAlgorithm, input: &RsaJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.private_usages())?;
-        input.validate(algorithm, extractable, &usages)?;
-        let n = jwk_integer(input.n.as_deref(), Error::Data)?;
-        let e = jwk_integer(input.e.as_deref(), Error::Data)?;
-        let d = jwk_integer(input.d.as_deref(), Error::Data)?;
-        let p = jwk_integer(input.p.as_deref(), Error::Data)?;
-        let q = jwk_integer(input.q.as_deref(), Error::Data)?;
-        let dp = jwk_integer(input.dp.as_deref(), Error::Data)?;
-        let dq = jwk_integer(input.dq.as_deref(), Error::Data)?;
-        let qi = jwk_integer(input.qi.as_deref(), Error::Data)?;
+    pub fn import_jwk(algorithm: RsaAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let [n, e] = jwk_public_integers(algorithm, input, extractable, usages)?;
+        let d = input.integer("d")?;
+        let p = input.integer("p")?;
+        let q = input.integer("q")?;
+        let dp = input.integer("dp")?;
+        let dq = input.integer("dq")?;
+        let qi = input.integer("qi")?;
+        let usages = permitted_usages(usages, algorithm.private_usages())?;
         let as_uint = |value| pkcs1::UintRef::new(value).map_err(|_| Error::Data);
         let components = pkcs1::RsaPrivateKeyRef {
             modulus: as_uint(&n)?, public_exponent: as_uint(&e)?, private_exponent: as_uint(&d)?,
@@ -224,27 +203,24 @@ impl RsaPrivateKey {
             coefficient: as_uint(&qi)?, other_prime_infos: None,
         };
         let key = checked_private_components(components)?;
-        if usages.is_empty() { return Err(Error::Syntax); }
+        require_some_usage(&usages)?;
         Ok(Self { key, algorithm, extractable, usages })
     }
 
-    pub fn export_jwk(&self) -> Result<RsaJsonWebKey, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
-        let mut output = RsaJsonWebKey::public_fields(self.algorithm, &self.key, &self.usages);
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
+        let mut output = exported_jwk(self.algorithm, &self.key, &self.usages);
         let der = self.key.to_pkcs1_der().map_err(|_| Error::Operation)?;
         let parts = pkcs1::RsaPrivateKeyRef::from_der(der.as_bytes()).map_err(|_| Error::Operation)?;
-        let encode = |value: pkcs1::UintRef<'_>| Some(jwk::encode(value.as_bytes()));
-        output.d = encode(parts.private_exponent);
-        output.p = encode(parts.prime1);
-        output.q = encode(parts.prime2);
-        output.dp = encode(parts.exponent1);
-        output.dq = encode(parts.exponent2);
-        output.qi = encode(parts.coefficient);
+        for (member, value) in [("d", parts.private_exponent), ("p", parts.prime1), ("q", parts.prime2),
+            ("dp", parts.exponent1), ("dq", parts.exponent2), ("qi", parts.coefficient)] {
+            output.set_bytes(member, value.as_bytes());
+        }
         Ok(output)
     }
 
     pub fn sign(&self, parameters: RsaSignatureParameters, message: &[u8]) -> Result<Vec<u8>, Error> {
-        if !self.usages.contains(&KeyUsage::Sign) { return Err(Error::InvalidAccess); }
+        if !self.usages.contains(&KeyUsage::Sign) { return Err(Error::UsageNotPermitted); }
         let hash = self.algorithm.hash();
         let digest = digest(hash, message);
         let mut rng = GraviolaRng;
@@ -259,7 +235,7 @@ impl RsaPrivateKey {
                     HashAlgorithm::Sha512 => self.key.sign_with_rng(&mut rng, Pss::<Sha512>::new_with_salt(salt), &digest),
                 }
             }
-            _ => return Err(Error::InvalidAccess),
+            _ => return Err(Error::AlgorithmMismatch),
         }.map_err(|_| Error::Operation)
     }
 
@@ -272,8 +248,8 @@ impl RsaPrivateKey {
     }
 
     fn decrypt_oaep(&self, usage: KeyUsage, label: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
-        if !self.usages.contains(&usage) { return Err(Error::InvalidAccess); }
-        let RsaAlgorithm::Oaep(hash) = self.algorithm else { return Err(Error::InvalidAccess); };
+        if !self.usages.contains(&usage) { return Err(Error::UsageNotPermitted); }
+        let RsaAlgorithm::Oaep(hash) = self.algorithm else { return Err(Error::AlgorithmMismatch); };
         if ciphertext.len() != self.key.size() { return Err(Error::Operation); }
         let mut rng = GraviolaRng;
         match hash {
@@ -288,11 +264,12 @@ impl RsaPrivateKey {
 impl RsaPublicKey {
     pub fn algorithm(&self) -> RsaAlgorithm { self.algorithm }
     pub fn usages(&self) -> &[KeyUsage] { &self.usages }
+    pub fn extractability(&self) -> Extractability { self.extractable }
     pub fn modulus_bits(&self) -> usize { self.key.n().bit_width_vartime() as usize }
     pub fn public_exponent(&self) -> Vec<u8> { self.key.e().to_be_bytes_trimmed_vartime().into_vec() }
 
     pub fn import_spki(algorithm: RsaAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
+        let usages = permitted_usages(usages, algorithm.public_usages())?;
         let info = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
         if info.algorithm.oid != pkcs1::ALGORITHM_OID
             || info.algorithm.parameters.is_some_and(|value| value != Null.into()) { return Err(Error::Data); }
@@ -303,27 +280,25 @@ impl RsaPublicKey {
     }
 
     pub fn export_spki(&self) -> Result<Vec<u8>, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
         self.key.to_public_key_der().map(|document| document.as_bytes().to_vec()).map_err(|_| Error::Operation)
     }
 
-    pub fn import_jwk(algorithm: RsaAlgorithm, input: &RsaJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
-        input.validate(algorithm, extractable, &usages)?;
-        if input.d.is_some() { return Err(Error::Data); }
-        let n = jwk_integer(input.n.as_deref(), Error::Operation)?;
-        let e = jwk_integer(input.e.as_deref(), Error::Operation)?;
+    pub fn import_jwk(algorithm: RsaAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let [n, e] = jwk_public_integers(algorithm, input, extractable, usages)?;
+        if input.contains("d") { return Err(Error::Data); }
+        let usages = permitted_usages(usages, algorithm.public_usages())?;
         let key = public_components(&n, &e).map_err(|_| Error::Operation)?;
         Ok(Self { key, algorithm, extractable, usages })
     }
 
-    pub fn export_jwk(&self) -> Result<RsaJsonWebKey, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
-        Ok(RsaJsonWebKey::public_fields(self.algorithm, &self.key, &self.usages))
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
+        Ok(exported_jwk(self.algorithm, &self.key, &self.usages))
     }
 
     pub fn verify(&self, parameters: RsaSignatureParameters, signature: &[u8], message: &[u8]) -> Result<bool, Error> {
-        if !self.usages.contains(&KeyUsage::Verify) { return Err(Error::InvalidAccess); }
+        if !self.usages.contains(&KeyUsage::Verify) { return Err(Error::UsageNotPermitted); }
         let hash = self.algorithm.hash();
         let digest = digest(hash, message);
         let result = match (self.algorithm, parameters) {
@@ -338,7 +313,7 @@ impl RsaPublicKey {
                     HashAlgorithm::Sha512 => self.key.verify(Pss::<Sha512>::new_with_salt(salt), &digest, signature),
                 }
             }
-            _ => return Err(Error::InvalidAccess),
+            _ => return Err(Error::AlgorithmMismatch),
         };
         Ok(result.is_ok())
     }
@@ -353,8 +328,8 @@ impl RsaPublicKey {
     }
 
     fn encrypt_oaep(&self, usage: KeyUsage, label: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, Error> {
-        if !self.usages.contains(&usage) { return Err(Error::InvalidAccess); }
-        let RsaAlgorithm::Oaep(hash) = self.algorithm else { return Err(Error::InvalidAccess); };
+        if !self.usages.contains(&usage) { return Err(Error::UsageNotPermitted); }
+        let RsaAlgorithm::Oaep(hash) = self.algorithm else { return Err(Error::AlgorithmMismatch); };
         let mut rng = GraviolaRng;
         match hash {
             HashAlgorithm::Sha1 => self.key.encrypt(&mut rng, Oaep::<Sha1>::new_with_label(label), plaintext),
@@ -379,14 +354,6 @@ fn v15(hash: HashAlgorithm) -> Pkcs1v15Sign {
         HashAlgorithm::Sha384 => Pkcs1v15Sign::new::<Sha384>(),
         HashAlgorithm::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
     }
-}
-
-fn jwk_integer(input: Option<&str>, oversized: Error) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let input = input.ok_or(Error::Data)?;
-    if input.len() > (MAX_IMPORTED_MODULUS_BITS / 8).div_ceil(3) * 4 { return Err(oversized); }
-    let bytes = jwk::decode(input)?;
-    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == 0) { return Err(Error::Data); }
-    Ok(bytes)
 }
 
 fn uint(bytes: &[u8]) -> Result<BoxedUint, Error> {

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use web_crypto::{DerivedKeyAlgorithm, Error, Extractability::*, KeyUsage, OkpAlgorithm, OkpJsonWebKey, OkpKeyPair, OkpPrivateKey, OkpPublicKey};
+use web_crypto::{DerivedKeyAlgorithm, Error, ExportedKey, Extractability::*, JsonWebKey, KeyFormat, KeyUsage, OkpAlgorithm, OkpKeyPair, OkpPrivateKey, OkpPublicKey, export_key};
 
 #[derive(Clone, Copy, Deserialize)]
 enum Algorithm {
@@ -41,11 +41,8 @@ fn usage_names(usages: &[KeyUsage]) -> Vec<&'static str> {
     }).collect()
 }
 
-fn jwk_value(jwk: &OkpJsonWebKey) -> Value {
-    let mut value = json!({"kty": jwk.kty, "crv": jwk.crv, "x": jwk.x, "ext": jwk.ext, "key_ops": jwk.key_ops});
-    if let Some(d) = &jwk.d { value["d"] = json!(d); }
-    if let Some(alg) = &jwk.alg { value["alg"] = json!(alg); }
-    value
+fn jwk_value(jwk: &JsonWebKey) -> Value {
+    serde_json::from_slice(&jwk.to_json()).expect("an exported JWK is JSON")
 }
 
 fn observe(case: Case) -> Result<Value, Error> {
@@ -70,7 +67,7 @@ fn observe(case: Case) -> Result<Value, Error> {
         Operation::PrivateFormats => {
             let jwk = private()?.export_jwk()?;
             let mut input = jwk.clone();
-            if case.flag { input.x = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()); }
+            if case.flag { input.set_string("x", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"); }
             let imported = OkpPrivateKey::import_jwk(algorithm, &input, Extractable, private_usages)?;
             Ok(json!([jwk_value(&jwk), imported.export_pkcs8()?]))
         }
@@ -85,9 +82,10 @@ fn observe(case: Case) -> Result<Value, Error> {
         Operation::Verify => Ok(json!(public()?.verify(&case.private_der, &case.input)?)),
         Operation::DeriveBits => Ok(json!(private()?.derive_bits(&public()?, case.bits.map(usize::from))?)),
         Operation::DeriveKey => {
-            let algorithm = DerivedKeyAlgorithm::AesCtr(case.bits.ok_or(Error::Type)?);
+            let algorithm = DerivedKeyAlgorithm::AesCtr(case.bits.expect("deriveKey cases name a length"));
             let key = private()?.derive_key(&public()?, algorithm, Extractable, &[Encrypt])?;
-            Ok(json!(key.export_raw()?))
+            let ExportedKey::Bytes(raw) = export_key(KeyFormat::Raw, &key)? else { unreachable!("raw export yields bytes") };
+            Ok(json!(raw))
         }
     }
 }
@@ -96,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cases: Vec<Case> = serde_json::from_reader(std::io::stdin().lock())?;
     let results: Vec<_> = cases.into_iter().map(|case| match observe(case) {
         Ok(value) => json!({"ok": value}),
-        Err(error) => json!({"error": format!("{error}Error")}),
+        Err(error) => json!({"error": error.name()}),
     }).collect();
     serde_json::to_writer(std::io::stdout().lock(), &results)?;
     Ok(())

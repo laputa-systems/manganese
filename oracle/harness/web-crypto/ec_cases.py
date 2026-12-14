@@ -12,6 +12,16 @@ GENERATORS = {
         '04' 'aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7'
         '3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f'
     ),
+    'P-521': bytes.fromhex(
+        '04' '00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ff'
+        'a8de3348b3c1856a429bf97e7e31c2e5bd66' '011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e'
+        '662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650'
+    ),
+}
+CURVE_OIDS = {
+    'P-256': bytes.fromhex('06082a8648ce3d030107'),
+    'P-384': bytes.fromhex('06052b81040022'),
+    'P-521': bytes.fromhex('06052b81040023'),
 }
 HASHES = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512']
 
@@ -24,7 +34,7 @@ def der(tag: int, content: bytes) -> bytes:
 
 def pkcs8(curve: str, scalar: bytes, public: bytes | None = None) -> bytes:
     ec_oid = bytes.fromhex('06072a8648ce3d0201')
-    curve_oid = bytes.fromhex('06082a8648ce3d030107' if curve == 'P-256' else '06052b81040022')
+    curve_oid = CURVE_OIDS[curve]
     private = bytes.fromhex('020101') + der(4, scalar)
     if public is not None:
         private += der(0xa1, der(3, b'\x00' + public))
@@ -36,6 +46,11 @@ def case(curve: str, name: str, operation: str, private: bytes, public: bytes, m
          bits: int | None = None, hash_name: str = 'SHA-256', flag: bool = False) -> dict[str, object]:
     return {'curve': curve, 'name': name, 'operation': operation, 'private_der': list(private),
             'public_raw': list(public), 'input': list(message), 'bits': bits, 'hash': hash_name, 'flag': flag}
+
+
+def random_scalar(rng: random.Random, curve: str, size: int) -> bytes:
+    encoded = rng.randbytes(size)
+    return bytes([encoded[0] & 1]) + encoded[1:] if curve == 'P-521' else encoded
 
 
 def cases_for(lane: str, count: int) -> list[dict[str, object]]:
@@ -79,7 +94,7 @@ def cases_for(lane: str, count: int) -> list[dict[str, object]]:
         name = rng.choice(['ECDSA', 'ECDH'])
         operations = ['private_formats', 'public_formats', 'cross_sign'] if name == 'ECDSA' else ['derive_bits', 'derive_key', 'private_formats', 'public_formats']
         operation = rng.choice(operations)
-        scalar = (1).to_bytes(size, 'big') if operation == 'cross_sign' else rng.randbytes(size)
+        scalar = (1).to_bytes(size, 'big') if operation == 'cross_sign' else random_scalar(rng, curve, size)
         private = pkcs8(curve, scalar)
         if operation != 'cross_sign' and rng.randrange(4) == 0:
             variant = rng.randrange(3)

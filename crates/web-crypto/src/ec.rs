@@ -2,36 +2,72 @@ use graviola::hashing::{Sha256, Sha384, Sha512};
 use graviola::key_agreement::{p256 as agreement256, p384 as agreement384};
 use graviola::signing::ecdsa::{P256, P384, SigningKey, VerifyingKey};
 use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+use p256::elliptic_curve::rand_core::{self, CryptoRng, RngCore};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p521::ecdsa::signature::hazmat::RandomizedPrehashSigner;
 use pkcs8::der::asn1::{AnyRef, BitStringRef};
 use pkcs8::der::{Decode, Encode, Tag};
 use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef, Version};
 use zeroize::Zeroizing;
 
-use crate::{DerivedKey, DerivedKeyAlgorithm, Error, Extractability, HashAlgorithm, KeyUsage, jwk, mask_partial_byte, ordered_usages};
+use crate::jwk::{Expected, JwkKeyType};
+use crate::key::{GraviolaRng, permitted_usages, require_some_usage};
+use crate::{CryptoKey, DerivedKeyAlgorithm, Error, Extractability, HashAlgorithm, JsonWebKey, KeyUsage, mask_partial_byte, subtle_crypto};
 
+/// Chromium parses P-224 keys although no operation accepts that curve.
+const P224_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.33");
 const EC_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const P256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
 const P384_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const P521_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+
+impl RngCore for GraviolaRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_ne_bytes(bytes)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_ne_bytes(bytes)
+    }
+
+    fn fill_bytes(&mut self, bytes: &mut [u8]) { graviola::random::fill(bytes).expect("the system random source is available") }
+
+    fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(bytes);
+        Ok(())
+    }
+}
+
+impl CryptoRng for GraviolaRng {}
 
 /// Named curves supported by the EC backend.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NamedCurve {
     P256,
     P384,
+    P521,
 }
 
 impl NamedCurve {
     fn coordinate_size(self) -> usize {
-        match self { Self::P256 => 32, Self::P384 => 48 }
+        match self { Self::P256 => 32, Self::P384 => 48, Self::P521 => 66 }
     }
 
-    fn name(self) -> &'static str {
-        match self { Self::P256 => "P-256", Self::P384 => "P-384" }
+    /// The `namedCurve` and JWK `crv` name.
+    pub fn name(self) -> &'static str {
+        match self { Self::P256 => "P-256", Self::P384 => "P-384", Self::P521 => "P-521" }
     }
 
     fn oid(self) -> &'static ObjectIdentifier {
-        match self { Self::P256 => &P256_OID, Self::P384 => &P384_OID }
+        match self { Self::P256 => &P256_OID, Self::P384 => &P384_OID, Self::P521 => &P521_OID }
+    }
+
+    fn from_oid(oid: ObjectIdentifier) -> Option<Self> {
+        [Self::P256, Self::P384, Self::P521].into_iter().find(|curve| *curve.oid() == oid)
     }
 
     fn identifier(self) -> AlgorithmIdentifierRef<'static> {
@@ -43,7 +79,21 @@ impl NamedCurve {
         match self {
             Self::P256 => p256::PublicKey::from_sec1_bytes(bytes).map(|point| point.to_encoded_point(false).as_bytes().to_vec()),
             Self::P384 => p384::PublicKey::from_sec1_bytes(bytes).map(|point| point.to_encoded_point(false).as_bytes().to_vec()),
+            Self::P521 => p521::PublicKey::from_sec1_bytes(bytes).map(|point| point.to_encoded_point(false).as_bytes().to_vec()),
         }.map_err(|_| Error::Data)
+    }
+
+    /// Accepts the DER algorithm of a key that must be on this curve.
+    fn check_identifier(self, algorithm: AlgorithmIdentifierRef<'_>, point: Option<&[u8]>) -> Result<(), Error> {
+        if algorithm == self.identifier() { return Ok(()); }
+        if algorithm.oid != EC_PUBLIC_KEY_OID { return Err(Error::Data); }
+        let other = algorithm.parameters.and_then(|parameters| parameters.decode_as::<ObjectIdentifier>().ok())
+            .ok_or(Error::Data)?;
+        if other != P224_OID {
+            let other = Self::from_oid(other).ok_or(Error::Data)?;
+            if let Some(point) = point { other.canonical_point(point)?; }
+        }
+        Err(Error::EcIncorrectCurve)
     }
 }
 
@@ -55,7 +105,7 @@ pub enum EcAlgorithm {
 }
 
 impl EcAlgorithm {
-    fn curve(self) -> NamedCurve {
+    pub fn curve(self) -> NamedCurve {
         match self { Self::Ecdsa(curve) | Self::Ecdh(curve) => curve }
     }
 
@@ -72,60 +122,40 @@ impl EcAlgorithm {
             Self::Ecdh(_) => &[],
         }
     }
-}
 
-/// EC JSON Web Key fields after Web IDL conversion.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub struct EcJsonWebKey {
-    pub kty: Option<String>,
-    pub crv: Option<String>,
-    pub x: Option<String>,
-    pub y: Option<String>,
-    pub d: Option<String>,
-    pub alg: Option<String>,
-    pub key_use: Option<String>,
-    pub key_ops: Option<Vec<String>>,
-    pub ext: Option<bool>,
-}
-
-impl std::fmt::Debug for EcJsonWebKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EcJsonWebKey").field("crv", &self.crv).finish_non_exhaustive()
-    }
-}
-
-impl EcJsonWebKey {
-    fn point(&self, algorithm: EcAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Vec<u8>, Error> {
-        let curve = algorithm.curve();
-        if self.kty.as_deref() != Some("EC") || self.crv.as_deref() != Some(curve.name()) { return Err(Error::Data); }
-        let key_use = match algorithm {
-            EcAlgorithm::Ecdsa(curve) => {
-                let expected_alg = match curve { NamedCurve::P256 => "ES256", NamedCurve::P384 => "ES384" };
-                if self.alg.as_deref().is_some_and(|alg| alg != expected_alg) { return Err(Error::Data); }
-                "sig"
-            }
-            EcAlgorithm::Ecdh(_) => "enc",
-        };
-        jwk::validate_policy(self.key_use.as_deref(), self.key_ops.as_deref(), self.ext, extractable, usages, key_use)?;
-        let x = jwk::decode(self.x.as_deref().ok_or(Error::Data)?)?;
-        let y = jwk::decode(self.y.as_deref().ok_or(Error::Data)?)?;
-        if x.len() != curve.coordinate_size() || y.len() != curve.coordinate_size() { return Err(Error::Data); }
-        Ok([&[4], x.as_slice(), y.as_slice()].concat())
-    }
-
-    fn export(point: &[u8], curve: NamedCurve, usages: &[KeyUsage]) -> Self {
-        let (x, y) = point[1..].split_at(curve.coordinate_size());
-        Self {
-            kty: Some("EC".into()), crv: Some(curve.name().into()),
-            x: Some(jwk::encode(x)), y: Some(jwk::encode(y)), d: None, alg: None, key_use: None,
-            key_ops: Some(usages.iter().map(|usage| usage.name().into()).collect()), ext: Some(true),
+    /// Reads the public point of a JWK after checking its policy members and curve.
+    fn jwk_point(self, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage],
+                 allowed: &[KeyUsage]) -> Result<(Vec<KeyUsage>, Vec<u8>), Error> {
+        input.check_policy(Expected { kty: JwkKeyType::Ec, extractable, usages })?;
+        match self {
+            Self::Ecdsa(NamedCurve::P256) => input.check_algorithm(&["ES256"])?,
+            Self::Ecdsa(NamedCurve::P384) => input.check_algorithm(&["ES384"])?,
+            Self::Ecdsa(NamedCurve::P521) => input.check_algorithm(&["ES512"])?,
+            Self::Ecdh(_) => {}
         }
+        let curve = self.curve();
+        if input.required_string("crv")? != curve.name() { return Err(Error::JwkIncorrectCurve); }
+        let usages = permitted_usages(usages, allowed)?;
+        let x = input.octets("x", curve.coordinate_size())?;
+        let y = input.octets("y", curve.coordinate_size())?;
+        let point = curve.canonical_point(&[&[4], x.as_slice(), y.as_slice()].concat())?;
+        Ok((usages, point))
     }
+}
+
+fn exported_jwk(point: &[u8], curve: NamedCurve, usages: &[KeyUsage]) -> JsonWebKey {
+    let (x, y) = point[1..].split_at(curve.coordinate_size());
+    let mut jwk = JsonWebKey::exported(JwkKeyType::Ec, usages);
+    jwk.set_string("crv", curve.name());
+    jwk.set_bytes("x", x);
+    jwk.set_bytes("y", y);
+    jwk
 }
 
 enum PrivateMaterial {
     P256(SigningKey<P256>),
     P384(SigningKey<P384>),
+    P521(p521::SecretKey),
 }
 
 impl PrivateMaterial {
@@ -133,22 +163,48 @@ impl PrivateMaterial {
         match self {
             Self::P256(key) => key.private_key.public_key_uncompressed().to_vec(),
             Self::P384(key) => key.private_key.public_key_uncompressed().to_vec(),
+            Self::P521(key) => key.public_key().to_encoded_point(false).as_bytes().to_vec(),
         }
     }
 
-    fn from_scalar(curve: NamedCurve, bytes: &[u8]) -> Result<Self, Error> {
+    /// `bytes` has the curve's coordinate size; zero and values past the group order are rejected.
+    fn from_scalar(curve: NamedCurve, bytes: &[u8]) -> Option<Self> {
         match curve {
-            NamedCurve::P256 => agreement256::StaticPrivateKey::from_bytes(bytes)
+            NamedCurve::P256 => agreement256::StaticPrivateKey::from_bytes(bytes).ok()
                 .map(|private_key| Self::P256(SigningKey { private_key })),
-            NamedCurve::P384 => agreement384::StaticPrivateKey::from_bytes(bytes)
+            NamedCurve::P384 => agreement384::StaticPrivateKey::from_bytes(bytes).ok()
                 .map(|private_key| Self::P384(SigningKey { private_key })),
-        }.map_err(|_| Error::Data)
+            NamedCurve::P521 => p521::SecretKey::from_slice(bytes).ok().map(Self::P521),
+        }
     }
 
-    fn encode_scalar(&self) -> String {
+    fn generate(curve: NamedCurve) -> Result<Self, Error> {
+        match curve {
+            NamedCurve::P256 => SigningKey::generate().map(Self::P256),
+            NamedCurve::P384 => SigningKey::generate().map(Self::P384),
+            NamedCurve::P521 => Ok(Self::P521(p521::SecretKey::random(&mut GraviolaRng))),
+        }.map_err(|_| Error::Operation)
+    }
+
+    fn scalar(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(match self {
+            Self::P256(key) => Zeroizing::new(key.private_key.as_bytes()).to_vec(),
+            Self::P384(key) => Zeroizing::new(key.private_key.as_bytes()).to_vec(),
+            Self::P521(key) => key.to_bytes().to_vec(),
+        })
+    }
+
+    fn pkcs8(&self) -> Result<Vec<u8>, Error> {
+        let mut der = Zeroizing::new([0; 256]);
         match self {
-            Self::P256(key) => jwk::encode(&*Zeroizing::new(key.private_key.as_bytes())),
-            Self::P384(key) => jwk::encode(&*Zeroizing::new(key.private_key.as_bytes())),
+            Self::P256(key) => key.to_pkcs8_der(&mut *der).map(<[u8]>::to_vec).map_err(|_| Error::Operation),
+            Self::P384(key) => key.to_pkcs8_der(&mut *der).map(<[u8]>::to_vec).map_err(|_| Error::Operation),
+            Self::P521(_) => {
+                let (scalar, point) = (self.scalar(), self.point());
+                let key = sec1::EcPrivateKey { private_key: &scalar, parameters: None, public_key: Some(&point) };
+                let encoded = Zeroizing::new(key.to_der().map_err(|_| Error::Operation)?);
+                PrivateKeyInfo::new(NamedCurve::P521.identifier(), &encoded).to_der().map_err(|_| Error::Operation)
+            }
         }
     }
 }
@@ -186,13 +242,10 @@ pub struct EcKeyPair {
 impl EcKeyPair {
     pub fn generate(algorithm: EcAlgorithm, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let (public, private): (Vec<_>, Vec<_>) = usages.iter().copied().partition(|usage| algorithm.public_usages().contains(usage));
-        let public_usages = ordered_usages(&public, algorithm.public_usages())?;
-        let private_usages = ordered_usages(&private, algorithm.private_usages())?;
-        if private_usages.is_empty() { return Err(Error::Syntax); }
-        let material = match algorithm.curve() {
-            NamedCurve::P256 => SigningKey::generate().map(PrivateMaterial::P256),
-            NamedCurve::P384 => SigningKey::generate().map(PrivateMaterial::P384),
-        }.map_err(|_| Error::Operation)?;
+        let public_usages = permitted_usages(&public, algorithm.public_usages())?;
+        let private_usages = permitted_usages(&private, algorithm.private_usages())?;
+        let material = PrivateMaterial::generate(algorithm.curve())?;
+        require_some_usage(&private_usages)?;
         let public_key = EcPublicKey { algorithm, point: material.point(), extractable: Extractability::Extractable, usages: public_usages };
         let private_key = EcPrivateKey { algorithm, material, extractable, usages: private_usages };
         Ok(Self { private_key, public_key })
@@ -202,60 +255,61 @@ impl EcKeyPair {
 impl EcPrivateKey {
     pub fn algorithm(&self) -> EcAlgorithm { self.algorithm }
     pub fn usages(&self) -> &[KeyUsage] { &self.usages }
+    pub fn extractability(&self) -> Extractability { self.extractable }
 
     pub fn import_pkcs8(algorithm: EcAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.private_usages())?;
+        let usages = permitted_usages(usages, algorithm.private_usages())?;
         let info = PrivateKeyInfo::from_der(der).map_err(|_| Error::Data)?;
         let curve = algorithm.curve();
-        if info.algorithm != curve.identifier() || info.version() != Version::V1 { return Err(Error::Data); }
+        if info.version() != Version::V1 { return Err(Error::Data); }
         let key = sec1::EcPrivateKey::from_der(info.private_key).map_err(|_| Error::Data)?;
+        curve.check_identifier(info.algorithm, key.public_key)?;
         if key.parameters.is_some_and(|params| params.named_curve() != Some(*curve.oid())) {
             return Err(Error::Data);
         }
         let first = key.private_key.iter().position(|&byte| byte != 0).ok_or(Error::Data)?;
         let scalar = &key.private_key[first..];
         let size = curve.coordinate_size();
-        let mut padded = Zeroizing::new([0; 48]);
-        let offset = size.checked_sub(scalar.len()).ok_or(Error::Data)?;
-        padded[offset..size].copy_from_slice(scalar);
-        let material = PrivateMaterial::from_scalar(curve, &padded[..size])?;
+        let mut padded = Zeroizing::new(vec![0; size]);
+        padded[size.checked_sub(scalar.len()).ok_or(Error::Data)?..].copy_from_slice(scalar);
+        let material = PrivateMaterial::from_scalar(curve, &padded).ok_or(Error::Data)?;
         if let Some(public_key) = key.public_key
             && curve.canonical_point(public_key)? != material.point() { return Err(Error::Data); }
-        if usages.is_empty() { return Err(Error::Syntax); }
+        require_some_usage(&usages)?;
         Ok(Self { algorithm, material, extractable, usages })
     }
 
     pub fn export_pkcs8(&self) -> Result<Vec<u8>, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
-        let mut der = Zeroizing::new([0; 256]);
-        let encoded = match &self.material {
-            PrivateMaterial::P256(key) => key.to_pkcs8_der(&mut *der),
-            PrivateMaterial::P384(key) => key.to_pkcs8_der(&mut *der),
-        }.map_err(|_| Error::Operation)?;
-        Ok(encoded.to_vec())
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
+        self.material.pkcs8()
     }
 
-    pub fn import_jwk(algorithm: EcAlgorithm, input: &EcJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.private_usages())?;
-        let expected = input.point(algorithm, extractable, &usages)?;
-        let scalar = jwk::decode(input.d.as_deref().ok_or(Error::Data)?)?;
-        if scalar.len() != algorithm.curve().coordinate_size() { return Err(Error::Data); }
-        let material = PrivateMaterial::from_scalar(algorithm.curve(), &scalar)?;
-        if material.point() != expected { return Err(Error::Data); }
-        if usages.is_empty() { return Err(Error::Syntax); }
+    pub fn import_jwk(algorithm: EcAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let (usages, expected) = algorithm.jwk_point(input, extractable, usages, algorithm.private_usages())?;
+        let curve = algorithm.curve();
+        let scalar = input.octets("d", curve.coordinate_size())?;
+        let material = PrivateMaterial::from_scalar(curve, &scalar).ok_or(Error::Operation)?;
+        if material.point() != expected { return Err(Error::EcKeyInvalid); }
+        require_some_usage(&usages)?;
         Ok(Self { algorithm, material, extractable, usages })
     }
 
-    pub fn export_jwk(&self) -> Result<EcJsonWebKey, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
-        let mut jwk = EcJsonWebKey::export(&self.material.point(), self.algorithm.curve(), &self.usages);
-        jwk.d = Some(self.material.encode_scalar());
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
+        let mut jwk = exported_jwk(&self.material.point(), self.algorithm.curve(), &self.usages);
+        jwk.set_bytes("d", &self.material.scalar());
         Ok(jwk)
+    }
+
+    /// Returns the public half with the requested usages.
+    pub fn public_key(&self, usages: &[KeyUsage]) -> Result<EcPublicKey, Error> {
+        let usages = permitted_usages(usages, self.algorithm.public_usages())?;
+        Ok(EcPublicKey { algorithm: self.algorithm, point: self.material.point(), extractable: Extractability::Extractable, usages })
     }
 
     /// Signs and returns a fixed-width r || s signature.
     pub fn sign(&self, hash: HashAlgorithm, message: &[u8]) -> Result<Vec<u8>, Error> {
-        if !self.usages.contains(&KeyUsage::Sign) { return Err(Error::InvalidAccess); }
+        if !self.usages.contains(&KeyUsage::Sign) { return Err(Error::UsageNotPermitted); }
         let mut signature = [0; 96];
         let message_parts = &[message];
         let encoded = match (&self.material, hash) {
@@ -268,13 +322,19 @@ impl EcPrivateKey {
             (PrivateMaterial::P256(key), HashAlgorithm::Sha1) => {
                 let scalar = Zeroizing::new(key.private_key.as_bytes());
                 let key = p256::ecdsa::SigningKey::from_slice(&*scalar).map_err(|_| Error::Operation)?;
-                let sig: p256::ecdsa::Signature = key.sign_prehash(&sha1_field::<32>(message)).map_err(|_| Error::Operation)?;
+                let sig: p256::ecdsa::Signature = key.sign_prehash(&prehash_field(hash, message, 32)).map_err(|_| Error::Operation)?;
                 return Ok(sig.to_bytes().to_vec());
             }
             (PrivateMaterial::P384(key), HashAlgorithm::Sha1) => {
                 let scalar = Zeroizing::new(key.private_key.as_bytes());
                 let key = p384::ecdsa::SigningKey::from_slice(&*scalar).map_err(|_| Error::Operation)?;
-                let sig: p384::ecdsa::Signature = key.sign_prehash(&sha1_field::<48>(message)).map_err(|_| Error::Operation)?;
+                let sig: p384::ecdsa::Signature = key.sign_prehash(&prehash_field(hash, message, 48)).map_err(|_| Error::Operation)?;
+                return Ok(sig.to_bytes().to_vec());
+            }
+            (PrivateMaterial::P521(key), hash) => {
+                let key = p521::ecdsa::SigningKey::from_bytes(&key.to_bytes()).map_err(|_| Error::Operation)?;
+                let sig: p521::ecdsa::Signature = key.sign_prehash_with_rng(&mut GraviolaRng, &prehash_field(hash, message, 66))
+                    .map_err(|_| Error::Operation)?;
                 return Ok(sig.to_bytes().to_vec());
             }
         }.map_err(|_| Error::Operation)?;
@@ -282,95 +342,109 @@ impl EcPrivateKey {
     }
 
     pub fn derive_bits(&self, peer: &EcPublicKey, length_bits: Option<usize>) -> Result<Vec<u8>, Error> {
-        if !self.usages.contains(&KeyUsage::DeriveBits) { return Err(Error::InvalidAccess); }
+        if !self.usages.contains(&KeyUsage::DeriveBits) { return Err(Error::UsageNotPermitted); }
+        self.agreed_bits(peer, length_bits).map(|mut bits| std::mem::take(&mut *bits))
+    }
+
+    pub fn derive_key(&self, peer: &EcPublicKey, algorithm: DerivedKeyAlgorithm, extractable: Extractability,
+                      usages: &[KeyUsage]) -> Result<CryptoKey, Error> {
+        if !self.usages.contains(&KeyUsage::DeriveKey) { return Err(Error::UsageNotPermitted); }
+        subtle_crypto::derived_key(algorithm, extractable, usages, |length| self.agreed_bits(peer, length))
+    }
+
+    fn agreed_bits(&self, peer: &EcPublicKey, length_bits: Option<usize>) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if !matches!(peer.algorithm, EcAlgorithm::Ecdh(_)) { return Err(Error::EcdhPeerAlgorithm); }
+        if self.algorithm.curve() != peer.algorithm.curve() { return Err(Error::EcdhCurveMismatch); }
         let maximum = self.algorithm.curve().coordinate_size() * 8;
         let length = length_bits.unwrap_or(maximum);
-        if length > maximum { return Err(Error::Operation); }
+        if length == 0 { return Ok(Zeroizing::default()); }
+        if length > maximum { return Err(Error::EcdhLengthTooBig { maximum }); }
         let secret = self.agree(peer)?;
-        let mut output = secret[..length.div_ceil(8)].to_vec();
+        let mut output = Zeroizing::new(secret[..length.div_ceil(8)].to_vec());
         mask_partial_byte(&mut output, length);
         Ok(output)
     }
 
-    pub fn derive_key(&self, peer: &EcPublicKey, algorithm: DerivedKeyAlgorithm, extractable: Extractability,
-                      usages: &[KeyUsage]) -> Result<DerivedKey, Error> {
-        if !self.usages.contains(&KeyUsage::DeriveKey) { return Err(Error::InvalidAccess); }
-        let length = algorithm.length_bits()?;
-        if length > self.algorithm.curve().coordinate_size() * 8 { return Err(Error::Operation); }
-        let secret = self.agree(peer)?;
-        algorithm.import(&secret[..length.div_ceil(8)], extractable, usages)
-    }
-
     fn agree(&self, peer: &EcPublicKey) -> Result<Zeroizing<Vec<u8>>, Error> {
-        if self.algorithm != peer.algorithm { return Err(Error::InvalidAccess); }
         match &self.material {
             PrivateMaterial::P256(key) => {
                 let peer = agreement256::PublicKey::from_x962_uncompressed(&peer.point).map_err(|_| Error::Operation)?;
-                key.private_key.diffie_hellman(&peer).map(|secret| Zeroizing::new(secret.0.to_vec()))
+                key.private_key.diffie_hellman(&peer).map(|secret| Zeroizing::new(secret.0.to_vec())).map_err(|_| Error::Operation)
             }
             PrivateMaterial::P384(key) => {
                 let peer = agreement384::PublicKey::from_x962_uncompressed(&peer.point).map_err(|_| Error::Operation)?;
-                key.private_key.diffie_hellman(&peer).map(|secret| Zeroizing::new(secret.0.to_vec()))
+                key.private_key.diffie_hellman(&peer).map(|secret| Zeroizing::new(secret.0.to_vec())).map_err(|_| Error::Operation)
             }
-        }.map_err(|_| Error::Operation)
+            PrivateMaterial::P521(key) => {
+                let peer = p521::PublicKey::from_sec1_bytes(&peer.point).map_err(|_| Error::Operation)?;
+                // `p521::ecdh` performs this multiplication but its feature adds the `hkdf` crate.
+                let shared = (peer.to_projective() * *key.to_nonzero_scalar()).to_affine().to_encoded_point(false);
+                Ok(Zeroizing::new(shared.x().ok_or(Error::Operation)?.to_vec()))
+            }
+        }
     }
 }
 
 impl EcPublicKey {
     pub fn algorithm(&self) -> EcAlgorithm { self.algorithm }
     pub fn usages(&self) -> &[KeyUsage] { &self.usages }
+    pub fn extractability(&self) -> Extractability { self.extractable }
 
     pub fn import_raw(algorithm: EcAlgorithm, bytes: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
+        let usages = permitted_usages(usages, algorithm.public_usages())?;
         let point = algorithm.curve().canonical_point(bytes)?;
         Ok(Self { algorithm, point, extractable, usages })
     }
 
     pub fn export_raw(&self) -> Result<Vec<u8>, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
         Ok(self.point.clone())
     }
 
     pub fn import_spki(algorithm: EcAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        ordered_usages(usages, algorithm.public_usages())?;
+        permitted_usages(usages, algorithm.public_usages())?;
         let key = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
-        if key.algorithm != algorithm.curve().identifier() { return Err(Error::Data); }
         let point = key.subject_public_key.as_bytes().ok_or(Error::Data)?;
+        algorithm.curve().check_identifier(key.algorithm, Some(point))?;
         Self::import_raw(algorithm, point, extractable, usages)
     }
 
     pub fn export_spki(&self) -> Result<Vec<u8>, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
         let subject_public_key = BitStringRef::from_bytes(&self.point).map_err(|_| Error::Operation)?;
         let key = SubjectPublicKeyInfoRef { algorithm: self.algorithm.curve().identifier(), subject_public_key };
         key.to_der().map_err(|_| Error::Operation)
     }
 
-    pub fn import_jwk(algorithm: EcAlgorithm, input: &EcJsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
-        let usages = ordered_usages(usages, algorithm.public_usages())?;
-        let point = input.point(algorithm, extractable, &usages)?;
-        if input.d.is_some() { return Err(Error::Data); }
-        Self::import_raw(algorithm, &point, extractable, &usages)
+    pub fn import_jwk(algorithm: EcAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
+        let (usages, point) = algorithm.jwk_point(input, extractable, usages, algorithm.public_usages())?;
+        if input.contains("d") { return Err(Error::Data); }
+        Ok(Self { algorithm, point, extractable, usages })
     }
 
-    pub fn export_jwk(&self) -> Result<EcJsonWebKey, Error> {
-        if self.extractable == Extractability::NonExtractable { return Err(Error::InvalidAccess); }
-        Ok(EcJsonWebKey::export(&self.point, self.algorithm.curve(), &self.usages))
+    pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {
+        if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
+        Ok(exported_jwk(&self.point, self.algorithm.curve(), &self.usages))
     }
 
     pub fn verify(&self, hash: HashAlgorithm, signature: &[u8], message: &[u8]) -> Result<bool, Error> {
-        if !self.usages.contains(&KeyUsage::Verify) { return Err(Error::InvalidAccess); }
+        if !self.usages.contains(&KeyUsage::Verify) { return Err(Error::UsageNotPermitted); }
         let message_parts = &[message];
         match (self.algorithm.curve(), hash) {
             (NamedCurve::P256, HashAlgorithm::Sha1) => {
                 let Ok(signature) = p256::ecdsa::Signature::from_slice(signature) else { return Ok(false); };
                 let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&self.point).map_err(|_| Error::Operation)?;
-                Ok(key.verify_prehash(&sha1_field::<32>(message), &signature).is_ok())
+                Ok(key.verify_prehash(&prehash_field(hash, message, 32), &signature).is_ok())
             }
             (NamedCurve::P384, HashAlgorithm::Sha1) => {
                 let Ok(signature) = p384::ecdsa::Signature::from_slice(signature) else { return Ok(false); };
                 let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(&self.point).map_err(|_| Error::Operation)?;
-                Ok(key.verify_prehash(&sha1_field::<48>(message), &signature).is_ok())
+                Ok(key.verify_prehash(&prehash_field(hash, message, 48), &signature).is_ok())
+            }
+            (NamedCurve::P521, hash) => {
+                let Ok(signature) = p521::ecdsa::Signature::from_slice(signature) else { return Ok(false); };
+                let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(&self.point).map_err(|_| Error::Operation)?;
+                Ok(key.verify_prehash(&prehash_field(hash, message, 66), &signature).is_ok())
             }
             (NamedCurve::P256, hash) => {
                 let key = VerifyingKey::<P256>::from_x962_uncompressed(&self.point).map_err(|_| Error::Operation)?;
@@ -394,9 +468,10 @@ impl EcPublicKey {
     }
 }
 
-fn sha1_field<const N: usize>(message: &[u8]) -> [u8; N] {
-    let digest = crate::digest(HashAlgorithm::Sha1, message);
-    let mut field = [0; N];
-    field[N - digest.len()..].copy_from_slice(&digest);
+/// The message digest, left-padded with zeros to the curve's field size.
+fn prehash_field(hash: HashAlgorithm, message: &[u8], size: usize) -> Vec<u8> {
+    let digest = crate::digest(hash, message);
+    let mut field = vec![0; size];
+    field[size - digest.len()..].copy_from_slice(&digest);
     field
 }

@@ -20,7 +20,7 @@ fn ctr_nist_sp800_38a_and_counter_wrap() {
     let split = [key.encrypt(&counter, 1, &message[..16]).unwrap(),
         key.encrypt(&wrapped_counter, 1, &message[16..]).unwrap()].concat();
     assert_eq!(key.encrypt(&counter, 1, &message).unwrap(), split);
-    assert_eq!(key.encrypt(&counter, 1, &[0; 33]), Err(Error::Data));
+    assert_eq!(key.encrypt(&counter, 1, &[0; 33]), Err(Error::AesCtrInputTooLong));
 }
 
 #[test]
@@ -32,5 +32,5 @@ fn kw_rfc3394_and_tamper_rejection() {
     assert_eq!(*key.unwrap_key(&wrapped).unwrap(), data);
     wrapped[9] ^= 1;
     assert_eq!(key.unwrap_key(&wrapped), Err(Error::Operation));
-    assert_eq!(key.wrap_key(&data[..8]), Err(Error::Operation));
+    assert_eq!(key.wrap_key(&data[..8]), Err(Error::DataTooSmall));
 }

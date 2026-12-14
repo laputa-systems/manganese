@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
-use web_crypto::{AesCbcKey, AesGcmKey, DerivedKeyAlgorithm, Error, Extractability::*, HashAlgorithm, HkdfKey, HkdfParameters,
-    HmacKey, KeyUsage, Pbkdf2Hash, Pbkdf2Key, Pbkdf2Parameters, random_uuid};
+use web_crypto::{AesCbcKey, AesGcmKey, DerivedKeyAlgorithm, Error, ExportedKey, Extractability::*, HashAlgorithm, HkdfKey,
+    HkdfParameters, HmacKey, KeyFormat, KeyUsage, Pbkdf2Hash, Pbkdf2Key, Pbkdf2Parameters, export_key, random_uuid};
 
 #[derive(Deserialize)]
 enum Algorithm {
@@ -66,11 +66,20 @@ struct Case {
     target: Target,
 }
 
+/// The DOMException name a case rejects with.
+struct Rejection(&'static str);
+
+impl From<Error> for Rejection {
+    fn from(error: Error) -> Self {
+        Self(error.name())
+    }
+}
+
 fn target_key(bytes: &[u8]) -> Result<HmacKey, Error> {
     HmacKey::import_raw(bytes, HashAlgorithm::Sha256, Extractable, &[KeyUsage::Sign])
 }
 
-fn observe(case: Case) -> Result<Value, Error> {
+fn observe(case: Case) -> Result<Value, Rejection> {
     use KeyUsage::{Decrypt, DeriveBits, DeriveKey, Encrypt, Sign, UnwrapKey, WrapKey};
     if case.operation == Operation::Uuid {
         let uuid = random_uuid()?;
@@ -108,7 +117,7 @@ fn observe(case: Case) -> Result<Value, Error> {
             let tampered = match key.decrypt(&case.iv, &case.aad, case.tag, &rejected) {
                 Ok(_) => true,
                 Err(Error::Operation) => false,
-                Err(other) => return Err(other),
+                Err(other) => return Err(other.into()),
             };
             Ok(json!([encrypted, decrypted, tampered]))
         }
@@ -123,10 +132,10 @@ fn observe(case: Case) -> Result<Value, Error> {
             let params = HkdfParameters { hash, salt: &case.aad, info: &case.input };
             if case.operation == Operation::DeriveBits {
                 let key = HkdfKey::import_raw(&case.key, NonExtractable, &[DeriveBits])?;
-                let bits = usize::from(case.bits.ok_or(Error::Operation)?);
-                return Ok(json!(key.derive_bits(hash, params.salt, params.info, bits)?));
+                return Ok(json!(key.derive_bits(params, case.bits.map(usize::from))?));
             }
-            let aes_length = || case.bits.ok_or(Error::Type);
+            // Web IDL rejects an AES derived key algorithm without its required `length`.
+            let aes_length = || case.bits.ok_or(Rejection("TypeError"));
             let (algorithm, usage) = match case.target {
                 Target::Cbc => (DerivedKeyAlgorithm::AesCbc(aes_length()?), Encrypt),
                 Target::Ctr => (DerivedKeyAlgorithm::AesCtr(aes_length()?), Encrypt),
@@ -144,7 +153,8 @@ fn observe(case: Case) -> Result<Value, Error> {
                 }
                 _ => unreachable!("expected KDF"),
             };
-            Ok(json!(result.export_raw()?))
+            let ExportedKey::Bytes(raw) = export_key(KeyFormat::Raw, &result)? else { unreachable!("raw export yields bytes") };
+            Ok(json!(raw))
         }
     }
 }
@@ -153,7 +163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cases: Vec<Case> = serde_json::from_reader(std::io::stdin().lock())?;
     let results: Vec<_> = cases.into_iter().map(|case| match observe(case) {
         Ok(value) => json!({"ok": value}),
-        Err(error) => json!({"error": format!("{error}Error")}),
+        Err(Rejection(name)) => json!({"error": name}),
     }).collect();
     serde_json::to_writer(std::io::stdout().lock(), &results)?;
     Ok(())
