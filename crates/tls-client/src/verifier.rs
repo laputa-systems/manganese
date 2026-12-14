@@ -29,6 +29,9 @@ fn handshake_algorithm(scheme: SignatureScheme, version: Version) -> Option<(Sig
         SignatureScheme::RSA_PKCS1_SHA256 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha256), HandshakeKey::Any),
         SignatureScheme::RSA_PKCS1_SHA384 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha384), HandshakeKey::Any),
         SignatureScheme::RSA_PKCS1_SHA512 if version == Version::Tls12 => (SignatureAlgorithm::RsaPkcs1(Digest::Sha512), HandshakeKey::Any),
+        SignatureScheme::ML_DSA_44 if version == Version::Tls13 => (SignatureAlgorithm::MlDsa44, HandshakeKey::Any),
+        SignatureScheme::ML_DSA_65 if version == Version::Tls13 => (SignatureAlgorithm::MlDsa65, HandshakeKey::Any),
+        SignatureScheme::ML_DSA_87 if version == Version::Tls13 => (SignatureAlgorithm::MlDsa87, HandshakeKey::Any),
         _ => return None,
     })
 }
@@ -50,14 +53,9 @@ fn verify_signature(input: &SignatureVerificationInput<'_>, version: Version) ->
 #[derive(Debug, Default)]
 pub(crate) struct HandshakeVerifier {
     pub(crate) signature: std::sync::OnceLock<u16>,
-    frozen_client_hello: bool,
 }
 
 impl HandshakeVerifier {
-    pub(crate) fn for_frozen_client_hello() -> Self {
-        Self { frozen_client_hello: true, ..Self::default() }
-    }
-
     fn verify(&self, input: &SignatureVerificationInput<'_>, version: Version) -> Result<HandshakeSignatureValid, Error> {
         let valid = verify_signature(input, version)?;
         self.signature.set(u16::from(input.signature.scheme))
@@ -80,12 +78,7 @@ impl ServerVerifier for HandshakeVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        let mut schemes = Vec::new();
-        if self.frozen_client_hello {
-            schemes.extend([SignatureScheme::ML_DSA_44, SignatureScheme::ML_DSA_65, SignatureScheme::ML_DSA_87]);
-        }
-        schemes.extend(VERIFY_SCHEMES);
-        schemes
+        VERIFY_SCHEMES.to_vec()
     }
 
     fn request_ocsp_response(&self) -> bool {
@@ -153,4 +146,17 @@ impl CertificatePolicy {
 
 pub(crate) fn rejection(failure: &CertificateFailure) -> Error {
     Error::InvalidCertificate(CertificateError::Other(OtherError::new(failure.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ml_dsa_signs_tls13_handshakes_only() {
+        for scheme in [SignatureScheme::ML_DSA_44, SignatureScheme::ML_DSA_65, SignatureScheme::ML_DSA_87] {
+            assert!(handshake_algorithm(scheme, Version::Tls12).is_none(), "{scheme:?}");
+            assert!(handshake_algorithm(scheme, Version::Tls13).is_some(), "{scheme:?}");
+        }
+    }
 }

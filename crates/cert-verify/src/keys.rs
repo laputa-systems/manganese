@@ -249,6 +249,35 @@ impl SignatureVerificationAlgorithm for RsaPss {
     }
 }
 
+fn ml_dsa_verifies<P: ml_dsa::MlDsaParams>(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let (Ok(public_key), Ok(signature)) = (ml_dsa::EncodedVerifyingKey::<P>::try_from(public_key), ml_dsa::Signature::<P>::try_from(signature)) else {
+        return false;
+    };
+    ml_dsa::VerifyingKey::<P>::decode(&public_key).verify_with_context(message, &[], &signature)
+}
+
+impl SignatureVerificationAlgorithm for MlDsa {
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        match self {
+            Self::L44 => alg_id::ML_DSA_44,
+            Self::L65 => alg_id::ML_DSA_65,
+            Self::L87 => alg_id::ML_DSA_87,
+        }
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        self.public_key_alg_id()
+    }
+
+    fn verify_signature(&self, public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), InvalidSignature> {
+        verified(match self {
+            Self::L44 => ml_dsa_verifies::<ml_dsa::MlDsa44>(public_key, message, signature),
+            Self::L65 => ml_dsa_verifies::<ml_dsa::MlDsa65>(public_key, message, signature),
+            Self::L87 => ml_dsa_verifies::<ml_dsa::MlDsa87>(public_key, message, signature),
+        })
+    }
+}
+
 fn uncompressed(curve: Curve, point: &[u8]) -> Option<Vec<u8>> {
     use p256::elliptic_curve::sec1::ToEncodedPoint;
     match curve {
@@ -311,9 +340,9 @@ pub fn verify_signed_data(algorithm: SignatureAlgorithm, message: &[u8], signatu
         (SignatureAlgorithm::RsaPkcs1(digest), PublicKey::Rsa { .. }) => Box::new(RsaPkcs1(digest)),
         (SignatureAlgorithm::RsaPss(digest), PublicKey::Rsa { .. }) => Box::new(RsaPss(digest)),
         (SignatureAlgorithm::Ecdsa(digest), PublicKey::Ec(curve)) => Box::new(Ecdsa(*curve, digest)),
-        (SignatureAlgorithm::MlDsa44, PublicKey::MlDsa(MlDsa::L44))
-        | (SignatureAlgorithm::MlDsa65, PublicKey::MlDsa(MlDsa::L65))
-        | (SignatureAlgorithm::MlDsa87, PublicKey::MlDsa(MlDsa::L87)) => return false,
+        (SignatureAlgorithm::MlDsa44, PublicKey::MlDsa(level @ MlDsa::L44))
+        | (SignatureAlgorithm::MlDsa65, PublicKey::MlDsa(level @ MlDsa::L65))
+        | (SignatureAlgorithm::MlDsa87, PublicKey::MlDsa(level @ MlDsa::L87)) => Box::new(*level),
         _ => return false,
     };
     if signature.unused_bits != 0 {
@@ -323,27 +352,5 @@ pub fn verify_signed_data(algorithm: SignatureAlgorithm, message: &[u8], signatu
     match webpki::RawPublicKeyEntity::try_from(&spki) {
         Ok(entity) => entity.verify_signature(verifier.as_ref(), message, signature.bytes).is_ok(),
         Err(_) => false,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unsupported_ml_dsa_verification_fails_without_panicking() {
-        for (algorithm, level) in [
-            (SignatureAlgorithm::MlDsa44, MlDsa::L44),
-            (SignatureAlgorithm::MlDsa65, MlDsa::L65),
-            (SignatureAlgorithm::MlDsa87, MlDsa::L87),
-        ] {
-            assert!(!verify_signed_data(
-                algorithm,
-                b"message",
-                BitString { bytes: b"signature", unused_bits: 0 },
-                &PublicKey::MlDsa(level),
-                b"not an spki",
-            ));
-        }
     }
 }
