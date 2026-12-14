@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams};
@@ -67,10 +68,46 @@ impl Signer for OriginKey {
     }
 }
 
-pub fn server_config(leaf: CertificateDer<'static>, key: OriginKey) -> Arc<ServerConfig> {
+/// Puts any scheme on arbitrary signature bytes, whatever the leaf's key is.
+#[derive(Clone, Copy, Debug)]
+pub struct ForgedSignature(pub SignatureScheme);
+
+impl SigningKey for ForgedSignature {
+    fn choose_scheme(&self, _: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        Some(Box::new(*self))
+    }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        None
+    }
+}
+
+impl Signer for ForgedSignature {
+    fn sign(self: Box<Self>, _: &[u8]) -> Result<Vec<u8>, Error> {
+        Ok(vec![0x5a; 64])
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.0
+    }
+}
+
+/// The only protocol version an origin accepts.
+#[derive(Clone, Copy, Debug)]
+pub enum OriginVersion {
+    Tls12,
+    Tls13,
+}
+
+pub fn server_config(leaf: CertificateDer<'static>, key: impl SigningKey + 'static, version: OriginVersion) -> Arc<ServerConfig> {
     let identity = Identity::from_cert_chain(vec![leaf]).expect("a leaf");
     let credentials = Credentials::new_unchecked(Arc::new(identity), Box::new(key));
-    let config = ServerConfig::builder(Arc::new(rustls_graviola::default_provider()))
+    let mut provider = rustls_graviola::default_provider();
+    match version {
+        OriginVersion::Tls12 => provider.tls13_cipher_suites = Cow::Borrowed(&[]),
+        OriginVersion::Tls13 => provider.tls12_cipher_suites = Cow::Borrowed(&[]),
+    }
+    let config = ServerConfig::builder(Arc::new(provider))
         .with_no_client_auth()
         .with_server_credential_resolver(Arc::new(SingleCredential::from(credentials)))
         .expect("an origin configuration");

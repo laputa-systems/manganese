@@ -13,6 +13,7 @@ from typing import TypedDict
 from compare import ROOT, frozen, origin
 from ec_cases import cases_for as ec_cases
 from okp_cases import cases_for as okp_cases
+from pkcs8_cases import cases_for as pkcs8_cases
 from post_quantum_cases import Exchange, cases_for as post_quantum_cases, exchanges as post_quantum_exchanges
 from rsa_cases import cases_for as rsa_cases
 from script_cases import cases_for as script_cases
@@ -207,6 +208,8 @@ def main() -> None:
                       'script_parity', script_cases(lane, count))
         compare_suite(lane, 'post-quantum, supports() and foreign-curve', browser, short, 'script.js',
                       'script_parity', post_quantum_cases(lane, count))
+        compare_suite(lane, 'PKCS#8 envelope', browser, short, 'script.js', 'script_parity',
+                      pkcs8_cases(lane, count))
         compare_exchanges(lane, browser, short, post_quantum_exchanges(lane, count))
     finally:
         short.unlink()

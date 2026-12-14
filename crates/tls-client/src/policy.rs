@@ -45,7 +45,7 @@ pub(crate) const VERIFY_SCHEMES: [SignatureScheme; 11] = [
 
 const KEY_SHARE_GROUPS: [NamedGroup; 2] = [NamedGroup::X25519MLKEM768, NamedGroup::X25519];
 
-static SUPPORTED_GROUPS: [&dyn SupportedKxGroup; 4] = [kx::X25519MLKEM768, &kx::X25519, &kx::P256, &kx::P384];
+pub(crate) static SUPPORTED_GROUPS: [&dyn SupportedKxGroup; 4] = [kx::X25519MLKEM768, &kx::X25519, &kx::P256, &kx::P384];
 
 fn provider() -> CryptoProvider {
     let mut provider = rustls_graviola::default_provider();

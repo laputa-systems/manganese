@@ -6,12 +6,13 @@ use std::task::{Context, Poll, ready};
 
 use futures_io::{AsyncRead, AsyncWrite};
 use rustls::client::ClientHandshake;
+use rustls::crypto::CipherSuite;
 use rustls::crypto::cipher::OutboundPlain;
 use rustls::enums::ApplicationProtocol;
 use rustls::{ClientSide, Connection, NeedsInput, Tcp, TlsInputBuffer, VecInput};
 
 use crate::net_error::NetError;
-use crate::verifier::{CertificateFailure, CertificatePolicy, rejection};
+use crate::verifier::{CertificateFailure, CertificatePolicy, rejection, suite_accepts_leaf, wrong_key};
 
 const READ_SIZE: usize = 4096;
 const WRITE_BUFFER_LIMIT: usize = 64 * 1024;
@@ -105,6 +106,7 @@ struct ServerHelloWatch {
     record: Vec<u8>,
     handshake: Vec<u8>,
     seen: bool,
+    suite: Option<CipherSuite>,
 }
 
 impl ServerHelloWatch {
@@ -139,6 +141,11 @@ impl ServerHelloWatch {
             let retry = self.handshake.get(6..38) == Some(&HELLO_RETRY_REQUEST_RANDOM[..]);
             if self.handshake[0] == HANDSHAKE_TYPE_SERVER_HELLO && !retry {
                 self.seen = true;
+                self.suite = self.handshake.get(38).and_then(|&session_id| {
+                    let start = 39 + usize::from(session_id);
+                    let suite = self.handshake.get(start..start + 2)?;
+                    Some(CipherSuite::from(u16::from_be_bytes([suite[0], suite[1]])))
+                });
                 return;
             }
             self.handshake.drain(..size);
@@ -202,8 +209,19 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
             },
             ClientHandshake::VerifyServerIdentity(verify) => {
                 let verified = match verify.presented_identity() {
-                    Ok(identity) => certificates.verify(host, &identity),
+                    Ok(identity) if watch.suite.is_some_and(|suite| suite_accepts_leaf(suite, &identity)) => {
+                        Ok(certificates.verify(host, &identity))
+                    }
+                    Ok(_) => Err(wrong_key()),
                     Err(error) => return Err(TlsFailure::handshake(error, false)),
+                };
+                let verified = match verified {
+                    Ok(verified) => verified,
+                    Err(error) => {
+                        let _alert = verify.continue_with(Err(error.clone()), &mut tls);
+                        let _flushed_alert = write_all(&mut io, &mut tls).await;
+                        return Err(TlsFailure::handshake(error, false));
+                    }
                 };
                 match verified {
                     Ok((identity, outcome)) => {

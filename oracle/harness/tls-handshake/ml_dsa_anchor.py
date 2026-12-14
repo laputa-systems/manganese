@@ -1,7 +1,8 @@
-"""Frozen browser and BrowserTls against the same ML-DSA origins."""
+"""Frozen browser and BrowserTls against the same CertificateVerify origins."""
 import base64
 import collections
 import contextlib
+import enum
 import hashlib
 import pathlib
 import shutil
@@ -14,12 +15,59 @@ import threading
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/harness/https'))
 import fixture
+from pki import Certificate as IssuedCertificate, Key
 
-PEER = ROOT / '.work/tmp/target/x86_64-unknown-linux-musl/debug/examples/ml_dsa_peer'
+PEER = ROOT / '.work/tmp/target/x86_64-unknown-linux-musl/debug/examples/handshake_peer'
 DATA = ROOT / 'crates/cert-verify/tests/data/ml-dsa'
-WORK = ROOT / '.work/tmp/tls-handshake/ml-dsa'
-ERRORS = {-107: 'net::ERR_SSL_PROTOCOL_ERROR', -202: 'net::ERR_CERT_AUTHORITY_INVALID'}
+WORK = ROOT / '.work/tmp/tls-handshake/certificate-verify'
+ERRORS = {-107: 'net::ERR_SSL_PROTOCOL_ERROR', -202: 'net::ERR_CERT_AUTHORITY_INVALID', -207: 'net::ERR_CERT_INVALID'}
 LEVELS = ('44', '65', '87')
+
+
+class Mode(enum.StrEnum):
+    """What `handshake_peer` serves as."""
+
+    SERVE = 'serve'
+    FORGE = 'forge'
+
+
+class Version(enum.StrEnum):
+    TLS13 = 'tls13'
+    TLS12 = 'tls12'
+
+
+class Scheme(enum.IntEnum):
+    RSA_PKCS1_SHA256 = 0x0401
+    ECDSA_P256_SHA256 = 0x0403
+    ECDSA_P384_SHA384 = 0x0503
+    ECDSA_P521_SHA512 = 0x0603
+    RSA_PSS_SHA256 = 0x0804
+    RSA_PSS_SHA512 = 0x0806
+    ED25519 = 0x0807
+    ML_DSA_44 = 0x0904
+
+
+class Leaf(enum.Enum):
+    RSA2048 = 'rsa2048'
+    RSA1024 = 'rsa1024'
+    P256 = 'p256'
+    P384 = 'p384'
+    P521 = 'p521'
+    ED25519 = 'ed25519'
+    ML_DSA_44 = 'mldsa44'
+
+
+class Alert(enum.StrEnum):
+    """An alert as `handshake_peer` and the harness report it."""
+
+    ILLEGAL_PARAMETER = 'alert IllegalParameter'
+    DECRYPT_ERROR = 'alert DecryptError'
+    CERTIFICATE_UNKNOWN = 'alert CertificateUnknown'
+
+
+RSA_LEAVES = (Leaf.RSA2048, Leaf.RSA1024)
+RSA_PSS = (Scheme.RSA_PSS_SHA256, Scheme.RSA_PSS_SHA512)
+TLS12_ECDSA = (Scheme.ECDSA_P256_SHA256, Scheme.ECDSA_P384_SHA384)
 
 Certificate = collections.namedtuple('Certificate', 'der')
 KeyFile = collections.namedtuple('KeyFile', 'path')
@@ -36,21 +84,83 @@ def case(name, leaf, key, expected, origin=None, alerts=None):
     item = {'name': name, 'host': f'{name}.https.test', 'chain': [Certificate(leaf)], 'key': key_file(key),
             'expected': expected, 'origin': origin, 'alerts': alerts}
     if origin is not None:
-        item['force'] = {'command': ['/fixture/ml_dsa_peer', 'serve', '127.0.0.1:{port}', '{leaf}', '{key}', origin],
+        item['origin'] = [Mode.SERVE, origin]
+        item['force'] = {'command': ['/fixture/handshake_peer', Mode.SERVE, '127.0.0.1:{port}', '{leaf}', '{key}', origin],
                          'chain_arguments': []}
     return item
 
 
-def cases():
+def forged_leaves(root: IssuedCertificate) -> dict[Leaf, tuple[bytes, KeyFile]]:
+    keys = {Leaf.RSA2048: Key('rsa', 'leaf'), Leaf.RSA1024: Key('rsa', 'rsaleaf', bits=1024),
+            Leaf.P256: Key('ec', 'ecleaf'), Leaf.P384: Key('ec', 'ecleaf', curve='P-384'),
+            Leaf.P521: Key('ec', 'ecleaf', curve='P-521'), Leaf.ED25519: Key('ed25519', 'edleaf')}
+    leaves = {leaf: (fixture.issue(leaf.value, key, root, names=[('dns', '*.https.test')]).der, KeyFile(key.path))
+              for leaf, key in keys.items()}
+    leaves[Leaf.ML_DSA_44] = ((DATA / 'leaf-44.der').read_bytes(), key_file('44'))
+    return leaves
+
+
+def serves(leaf: Leaf, scheme: Scheme, version: Version) -> bool:
+    """Whether the Rustls origin can put SCHEME on a flight for LEAF under VERSION."""
+    if version is Version.TLS13:
+        return scheme is not Scheme.RSA_PKCS1_SHA256
+    return leaf is not Leaf.ML_DSA_44 and scheme not in (Scheme.ED25519, Scheme.ML_DSA_44)
+
+
+def alert_for(leaf: Leaf, scheme: Scheme, version: Version) -> Alert:
+    """The alert BoringSSL sends a forged signature of SCHEME over LEAF's key."""
+    tls12 = version is Version.TLS12
+    # A TLS 1.2 client rejects a key its cipher suite cannot use, or a curve it never offered,
+    # before it verifies the chain. The origin picks an RSA suite for an RSA scheme.
+    rsa_suite = scheme is Scheme.RSA_PKCS1_SHA256 or scheme in RSA_PSS
+    if tls12 and ((leaf in RSA_LEAVES) != rsa_suite or leaf is Leaf.P521):
+        return Alert.ILLEGAL_PARAMETER
+    match leaf:
+        # Neither verifier accepts an Ed25519 key, so the chain fails before any signature check.
+        case Leaf.ED25519:
+            return Alert.CERTIFICATE_UNKNOWN
+        case Leaf.RSA2048:
+            fits = scheme in RSA_PSS or (tls12 and scheme is Scheme.RSA_PKCS1_SHA256)
+        # A 1024-bit modulus is too short for rsa_pss_rsae_sha512.
+        case Leaf.RSA1024:
+            fits = scheme is Scheme.RSA_PSS_SHA256 or (tls12 and scheme is Scheme.RSA_PKCS1_SHA256)
+        case Leaf.P256:
+            fits = scheme is Scheme.ECDSA_P256_SHA256 or (tls12 and scheme in TLS12_ECDSA)
+        case Leaf.P384:
+            fits = scheme is Scheme.ECDSA_P384_SHA384 or (tls12 and scheme in TLS12_ECDSA)
+        case Leaf.P521:
+            fits = False
+        case Leaf.ML_DSA_44:
+            fits = scheme is Scheme.ML_DSA_44
+    return Alert.DECRYPT_ERROR if fits else Alert.ILLEGAL_PARAMETER
+
+
+def forged_case(leaf: Leaf, der: bytes, key: KeyFile, scheme: Scheme, version: Version) -> dict[str, object]:
+    name = f'{leaf.value}-{scheme:04x}-{version}'
+    command = ['/fixture/handshake_peer', Mode.FORGE, '127.0.0.1:{port}', '{leaf}', f'{scheme:#06x}', version]
+    alert = alert_for(leaf, scheme, version)
+    expected = 'net::ERR_CERT_INVALID' if alert is Alert.CERTIFICATE_UNKNOWN else 'net::ERR_SSL_PROTOCOL_ERROR'
+    return {'name': name, 'host': f'{name}.https.test', 'chain': [Certificate(der)], 'key': key,
+            'expected': expected, 'origin': [Mode.FORGE, f'{scheme:#06x}', version], 'alerts': [alert],
+            'force': {'command': command, 'chain_arguments': []}}
+
+
+def forged_cases(root: IssuedCertificate) -> list[dict[str, object]]:
+    return [forged_case(leaf, der, key, scheme, version)
+            for leaf, (der, key) in forged_leaves(root).items() for version in Version for scheme in Scheme
+            if serves(leaf, scheme, version)]
+
+
+def cases(root: IssuedCertificate) -> list[dict[str, object]]:
     leaf = {level: (DATA / f'leaf-{level}.der').read_bytes() for level in LEVELS}
     forged = leaf['65'][:-1] + bytes([leaf['65'][-1] ^ 1])
     built = [case(f'openssl-{level}', leaf[level], level, 'OK') for level in LEVELS]
     built.append(case('chain-signature', forged, '65', 'net::ERR_CERT_AUTHORITY_INVALID'))
     built += [case(f'rustls-{level}', leaf[level], level, 'OK', 'signed', []) for level in LEVELS]
     built += [case(f'certificate-verify-{level}', leaf[level], level, 'net::ERR_SSL_PROTOCOL_ERROR', 'corrupted',
-                   ['alert DecryptError']) for level in LEVELS]
-    built.append(case('parameter-set', leaf['44'], '65', 'net::ERR_SSL_PROTOCOL_ERROR', 'signed'))
-    return built
+                   [Alert.DECRYPT_ERROR]) for level in LEVELS]
+    built.append(case('parameter-set', leaf['44'], '65', 'net::ERR_SSL_PROTOCOL_ERROR', 'signed', [Alert.ILLEGAL_PARAMETER]))
+    return built + forged_cases(root)
 
 
 @contextlib.contextmanager
@@ -83,18 +193,20 @@ def peer_origin(item, alerts):
     """The port of one connection served by the Rustls origin, collecting the alerts it reports."""
     with socket.create_server(('127.0.0.1', 0)) as probe:
         port = probe.getsockname()[1]
-    with subprocess.Popen([PEER, 'serve', f'127.0.0.1:{port}', WORK / f"{item['name']}.chain.pem", item['key'].path,
-                           item['origin']], stderr=subprocess.PIPE, text=True) as server:
+    mode, *rest = item['origin']
+    chain = WORK / f"{item['name']}.chain.pem"
+    arguments = [chain, item['key'].path, *rest] if mode is Mode.SERVE else [chain, *rest]
+    with subprocess.Popen([PEER, mode, f'127.0.0.1:{port}', *arguments], stderr=subprocess.PIPE, text=True) as server:
         try:
             if server.stderr.readline() != 'listening\n':
-                raise SystemExit(f"ml-dsa anchor: {item['name']}: the origin did not listen")
+                raise SystemExit(f"handshake anchor: {item['name']}: the origin did not listen")
             yield port
             _, errors = server.communicate(timeout=20)
         finally:
             server.kill()
         alerts.extend(line for line in errors.splitlines() if line.startswith('alert '))
         if server.returncode:
-            raise SystemExit(f"ml-dsa anchor: {item['name']}: the origin failed: {errors}")
+            raise SystemExit(f"handshake anchor: {item['name']}: the origin failed: {errors}")
 
 
 def candidate(item, roots):
@@ -111,18 +223,22 @@ def candidate(item, roots):
 
 def main():
     if not PEER.is_file():
-        raise SystemExit(f'ml-dsa anchor: {PEER.relative_to(ROOT)} is missing')
+        raise SystemExit(f'handshake anchor: {PEER.relative_to(ROOT)} is missing')
     shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True)
-    shutil.copy2(PEER, WORK / 'ml_dsa_peer')
+    shutil.copy2(PEER, WORK / 'handshake_peer')
     roots_der = [(DATA / f'root-{level}.der').read_bytes() for level in LEVELS]
     roots = []
     for level, der in zip(LEVELS, roots_der):
         roots.append(WORK / f'root-{level}.pem')
         roots[-1].write_text(fixture.pem(der))
-    built = cases()
+    root = fixture.issue('Manganese Handshake Signature Root', Key('rsa', 'anchor-root-a'), ca=True)
+    roots_der.append(root.der)
+    roots.append(WORK / 'root-forged.pem')
+    roots[-1].write_text(fixture.pem(root.der))
+    built = cases(root)
     policy = {'CACertificates': [fixture.b64(der) for der in roots_der]}
-    result = fixture.run(built, policy, None, label='tls-handshake-ml-dsa', files_dir=WORK)
+    result = fixture.run(built, policy, None, label='tls-handshake-certificate-verify', files_dir=WORK)
     failures = []
     for item, comparison in zip(built, result['evidence']['comparisons']):
         browser = {key: value for key, value in comparison['browser'].items() if key != 'ct'}
@@ -137,8 +253,8 @@ def main():
         if item['alerts'] is not None and not (browser_alerts == our_alerts == item['alerts']):
             failures.append(f"{item['name']}: expected alerts {item['alerts']}, browser {browser_alerts}, candidate {our_alerts}")
     if failures:
-        raise SystemExit('ml-dsa anchor:\n' + '\n'.join(failures))
-    print(f"ml-dsa anchor {len(built)}/{len(built)}; evidence {result['run_dir'].relative_to(ROOT)}/evidence.json")
+        raise SystemExit('handshake anchor:\n' + '\n'.join(failures))
+    print(f"handshake anchor {len(built)}/{len(built)}; evidence {result['run_dir'].relative_to(ROOT)}/evidence.json")
 
 
 if __name__ == '__main__':

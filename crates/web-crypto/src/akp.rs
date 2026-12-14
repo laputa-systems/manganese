@@ -1,14 +1,15 @@
 //! Keys of the post-quantum algorithms, which Web Crypto represents alike: a
 //! private key is its seed, and a JWK has the `AKP` key type.
 
-use pkcs8::der::asn1::{AnyRef, BitStringRef, OctetStringRef};
-use pkcs8::der::{Decode, Encode, SliceReader, Tag, Tagged};
+use pkcs8::der::asn1::BitStringRef;
+use pkcs8::der::{Decode, Encode};
 use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef};
 use zeroize::Zeroizing;
 
 use crate::jwk::{Expected, JwkKeyType};
 use crate::kem::{SHARED_KEY_LENGTH, SharedSecret};
 use crate::key::{GraviolaRng, permitted_usages, require_some_usage};
+use crate::private_key_info::ImportedPrivateKeyInfo;
 use crate::{Error, Extractability, JsonWebKey, KemAlgorithm, KeyUsage, MlDsaAlgorithm, random_key_bytes};
 
 /// The context-specific primitive tag of a PKCS#8 seed.
@@ -95,17 +96,11 @@ impl AkpAlgorithm {
     }
 }
 
-/// Reads the seed of a PKCS#8 key. Like Chromium, it ignores whatever follows
-/// the private key inside the structure.
+/// Reads the seed of a PKCS#8 key.
 fn pkcs8_seed<'a>(identifier: AlgorithmIdentifierRef<'_>, der: &'a [u8]) -> Option<&'a [u8]> {
-    let outer = AnyRef::from_der(der).ok()?;
-    if outer.tag() != Tag::Sequence { return None; }
-    let mut body = SliceReader::new(outer.value()).ok()?;
-    let version = u8::decode(&mut body).ok()?;
-    let algorithm = AlgorithmIdentifierRef::decode(&mut body).ok()?;
-    let private_key = OctetStringRef::decode(&mut body).ok()?;
-    match private_key.as_bytes() {
-        [SEED_TAG, length, seed @ ..] if version == 0 && algorithm == identifier && usize::from(*length) == seed.len() => Some(seed),
+    let info = ImportedPrivateKeyInfo::from_der(der).ok()?;
+    match info.private_key {
+        [SEED_TAG, length, seed @ ..] if info.algorithm == identifier && usize::from(*length) == seed.len() => Some(seed),
         _ => None,
     }
 }
