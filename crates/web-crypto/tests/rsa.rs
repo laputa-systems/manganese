@@ -1,3 +1,5 @@
+use rsa::pkcs8::SubjectPublicKeyInfoRef;
+use rsa::pkcs8::der::{Decode, Encode};
 use serde_json::Value;
 use web_crypto::{Error, Extractability::Extractable, HashAlgorithm::Sha256, KeyUsage::*, RsaAlgorithm, RsaKeyPair, RsaPrivateKey, RsaPublicKey, RsaSignatureParameters};
 
@@ -43,4 +45,14 @@ fn rsa_generation_uses_hydrogen_minimum_and_exponents() {
     assert_eq!(keys.public_key.export_jwk().unwrap().string("e"), Some("Aw"));
     assert_eq!(RsaKeyPair::generate(algorithm, 512, &[17], Extractable, &[Sign, Verify]).unwrap_err(), Error::RsaPublicExponent);
     assert_eq!(RsaKeyPair::generate(algorithm, 513, &[3], Extractable, &[Sign, Verify]).unwrap_err(), Error::RsaModulusLength);
+}
+
+#[test]
+fn an_rsa_spki_algorithm_without_null_parameters_is_rejected() {
+    let anchor: Value = serde_json::from_str(include_str!("data/rsa-hydrogen.json")).unwrap();
+    let spki = bytes(&anchor, "spki");
+    let mut info = SubjectPublicKeyInfoRef::from_der(&spki).unwrap();
+    info.algorithm.parameters = None;
+    let without_parameters = info.to_der().unwrap();
+    assert_eq!(RsaPublicKey::import_spki(RsaAlgorithm::Pss(Sha256), &without_parameters, Extractable, &[Verify]).unwrap_err(), Error::Data);
 }
