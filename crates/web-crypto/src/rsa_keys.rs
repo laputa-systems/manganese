@@ -279,8 +279,9 @@ impl RsaPublicKey {
     pub fn import_spki(algorithm: RsaAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = permitted_usages(usages, algorithm.public_usages())?;
         let info = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
-        if info.algorithm.oid != pkcs1::ALGORITHM_OID
-            || info.algorithm.parameters.is_some_and(|value| value != Null.into()) { return Err(Error::Data); }
+        if info.algorithm.oid != pkcs1::ALGORITHM_OID || info.algorithm.parameters != Some(Null.into()) {
+            return Err(Error::Data);
+        }
         let encoded = info.subject_public_key.as_bytes().ok_or(Error::Data)?;
         let components = pkcs1::RsaPublicKeyRef::from_der(encoded).map_err(|_| Error::Data)?;
         let key = public_components(components.modulus.as_bytes(), components.public_exponent.as_bytes())?;
