@@ -26,7 +26,8 @@ from witness_signals import run_interruptible
 
 @contextmanager
 def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = (),
-                   disk_size: int | None = None, net_log: Path | None = None) -> Iterator[Cdp]:
+                   disk_size: int | None = None, net_log: Path | None = None,
+                   extra_switches: tuple[str, ...] = ()) -> Iterator[Cdp]:
     switches = [switch for switch in appliance.HEADLESS_SWITCHES if not switch.startswith('--disk-cache-dir=')]
     if disable_features:
         switches = [f'{switch},{",".join(disable_features)}' if switch.startswith('--disable-features=') else switch
@@ -37,7 +38,7 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disa
     args = [
         browser, *switches, '--no-sandbox', '--no-first-run', '--no-default-browser-check',
         '--remote-debugging-port=0', f'--user-data-dir={profile}', f'--disk-cache-dir={disk}',
-        f'--proxy-server=socks5://{relay}', '--proxy-bypass-list=<-loopback>',
+        f'--proxy-server=socks5://{relay}', '--proxy-bypass-list=<-loopback>', *extra_switches,
     ]
     if net_log is not None:
         args.extend((f'--log-net-log={net_log}', '--net-log-capture-mode=IncludeSensitive'))
@@ -63,12 +64,14 @@ def frozen_browser(browser: Path, profile: Path, disk: Path, relay: str, *, disa
 
 @contextmanager
 def browser_session(browser: Path | None, profile: Path, disk: Path, relay: str, *, disable_features: tuple[str, ...] = (),
-                    disk_size: int | None = None, net_log: Path | None = None) -> Iterator[Cdp]:
+                    disk_size: int | None = None, net_log: Path | None = None,
+                    extra_switches: tuple[str, ...] = ()) -> Iterator[Cdp]:
     if browser is None:
         print('start', flush=True)
         launch = nullcontext(Cdp.connect(input()))
     else:
-        launch = frozen_browser(browser, profile, disk, relay, disable_features=disable_features, disk_size=disk_size, net_log=net_log)
+        launch = frozen_browser(browser, profile, disk, relay, disable_features=disable_features, disk_size=disk_size, net_log=net_log,
+                                extra_switches=extra_switches)
     with launch as client:
         try:
             yield client

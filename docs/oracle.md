@@ -1382,6 +1382,13 @@ The two browsers reopen each other's allowances and skip the TLS attempt.
 An unreadable Preferences file leaves the new allowance in memory and retains
 the original file.
 
+A refusal the server sends over a working HTTPS connection is not a fallback
+trigger: a failed or canceled authentication, an unsupported scheme, an empty
+4xx or 5xx response and a failed attachment all end the upgraded navigation
+there. A 407 from the origin is a network failure and returns it to HTTP.
+`authentication_after_https_upgrade_matches_frozen_navigation` compares these
+over trusted TLS, whose CA and leaf sit beside the harness.
+
 The frozen comparison covers initial and repeated navigation after a failed
 upgrade, a stalled TLS peer, a peer that answers TLS with plain HTTP, an
 untrusted certificate, explicit HTTPS, non-default ports, unknown registry
