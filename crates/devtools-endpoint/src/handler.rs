@@ -788,13 +788,13 @@ impl Handler {
                         FetchCommand::Enable(settings) => fetch.enable(settings),
                         FetchCommand::Disable => fetch.disable(),
                         FetchCommand::Resolve { request, decision } => {
-                            if !fetch.resume(&request, decision) {
-                                return Some(Answer { reply: crate::cdp::unknown_interception(id), enabled_network: false });
+                            if let Err(error) = fetch.resume(&request, decision) {
+                                return Some(Answer { reply: crate::cdp::unresolved_interception(id, error), enabled_network: false });
                             }
                         }
                         FetchCommand::ContinueWithAuth { request, response } => {
-                            if !fetch.respond_to_auth(&request, response) {
-                                return Some(Answer { reply: crate::cdp::unknown_interception(id), enabled_network: false });
+                            if let Err(error) = fetch.respond_to_auth(&request, response) {
+                                return Some(Answer { reply: crate::cdp::unresolved_interception(id, error), enabled_network: false });
                             }
                         }
                     }

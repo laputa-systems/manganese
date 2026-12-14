@@ -72,6 +72,8 @@ impl HttpsDialError {
 /// Why a fetch through the assembly failed.
 #[derive(Debug)]
 pub enum FetchError {
+    /// Nothing supplied or cancelled a server authentication challenge.
+    InvalidAuthCredentials,
     /// The shared origin transfer failed with this Chromium network error.
     SharedDocument(i32),
     /// The separate network role's document request failed.
@@ -189,6 +191,7 @@ impl std::fmt::Display for FetchError {
             FetchError::CancellationSourceClosed => f.write_str("the cancellation source closed before firing"),
             FetchError::InvalidTarget => f.write_str("the request requires a canonical URL for its protocol"),
             FetchError::BlockedByClient => f.write_str("the profile blocked the request"),
+            FetchError::InvalidAuthCredentials => f.write_str("the server's authentication challenge went unanswered"),
             FetchError::Interception(code) => write!(f, "the debugger failed the request with {}", crate::cdp::error_text(*code)),
             FetchError::Redirect(reason) => write!(f, "document redirect failed with {}", crate::cdp::error_text(reason.net_error())),
             FetchError::InvalidForm(error) => error.fmt(f),
@@ -203,7 +206,7 @@ impl std::error::Error for FetchError {
             FetchError::Http1(_) | FetchError::SharedDocument(_) | FetchError::Interception(_) => None,
             FetchError::NetworkRole(error) => Some(error),
             FetchError::Http2(error) => Some(error),
-            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::BlockedByClient | FetchError::Redirect(_) => None,
+            FetchError::Cancelled | FetchError::CancellationSourceClosed | FetchError::InvalidTarget | FetchError::BlockedByClient | FetchError::Redirect(_) | FetchError::InvalidAuthCredentials => None,
             FetchError::InvalidForm(error) => Some(error),
             FetchError::StreamedUpload(error) => Some(error),
         }
@@ -224,6 +227,7 @@ impl FetchError {
             FetchError::Http2(error) => h2_net_error(error),
             FetchError::Cancelled => Some(crate::cdp::ERR_ABORTED),
             FetchError::BlockedByClient => Some(crate::cdp::ERR_BLOCKED_BY_CLIENT),
+            FetchError::InvalidAuthCredentials => Some(crate::cdp::ERR_INVALID_AUTH_CREDENTIALS),
             FetchError::Redirect(reason) => Some(reason.net_error()),
             FetchError::CancellationSourceClosed | FetchError::InvalidTarget => None,
             FetchError::InvalidForm(_) => None,
@@ -1009,8 +1013,9 @@ async fn https_request_through(
         } else {
             fetch.await
         };
-        if outcome.is_ok() && cdp.has_auth_retry() { cdp_guard.disarm(); }
-        match (outcome, pending) {
+        let challenged = outcome.is_ok() && (cdp.has_auth_retry() || cdp.authentication_refused());
+        if challenged { cdp_guard.disarm(); }
+        match (outcome, pending.filter(|_| !challenged)) {
             (Ok(response), Some(write)) => Ok(write.finish(response, cdp.take_encoded_body(), cdp)),
             (Err(error), Some(write)) => {
                 if let Some(body) = cdp.take_truncated_body() { write.store_truncated(body); }

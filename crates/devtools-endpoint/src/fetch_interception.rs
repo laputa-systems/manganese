@@ -37,16 +37,44 @@ impl FetchSession {
         self.pending.take();
     }
 
-    pub(crate) fn resume(&mut self, id: &str, decision: RequestDecision) -> bool {
+    pub(crate) fn resume(&mut self, id: &str, decision: RequestDecision) -> Result<(), ResolutionError> {
         let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::BeforeRequest(_)));
-        let Some(PendingRequest { phase: InterceptionPhase::BeforeRequest(resume), .. }) = pending else { return false; };
-        resume.try_send(decision).is_ok()
+        let Some(PendingRequest { phase: InterceptionPhase::BeforeRequest(resume), .. }) = pending else {
+            return Err(self.mismatch(id, ResolutionError::AuthResponseRequired));
+        };
+        resume.try_send(decision).map_err(|_| ResolutionError::UnknownInterception)
     }
 
-    pub(crate) fn respond_to_auth(&mut self, id: &str, response: AuthenticationResponse) -> bool {
+    pub(crate) fn respond_to_auth(&mut self, id: &str, response: AuthenticationResponse) -> Result<(), ResolutionError> {
         let pending = self.pending.take_if(|request| request.id == id && matches!(request.phase, InterceptionPhase::Authentication(_)));
-        let Some(PendingRequest { phase: InterceptionPhase::Authentication(resume), .. }) = pending else { return false; };
-        resume.try_send(response).is_ok()
+        let Some(PendingRequest { phase: InterceptionPhase::Authentication(resume), .. }) = pending else {
+            return Err(self.mismatch(id, ResolutionError::AuthResponseNotExpected));
+        };
+        resume.try_send(response).map_err(|_| ResolutionError::UnknownInterception)
+    }
+
+    fn mismatch(&self, id: &str, wrong_phase: ResolutionError) -> ResolutionError {
+        if self.pending.as_ref().is_some_and(|request| request.id == id) { wrong_phase } else { ResolutionError::UnknownInterception }
+    }
+}
+
+/// Why a command could not resolve an interception.
+#[derive(Clone, Copy)]
+pub(crate) enum ResolutionError {
+    UnknownInterception,
+    /// The request is paused at a challenge.
+    AuthResponseRequired,
+    /// The request is paused before it is sent.
+    AuthResponseNotExpected,
+}
+
+impl ResolutionError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::UnknownInterception => "Invalid InterceptionId.",
+            Self::AuthResponseRequired => "authChallengeResponse required.",
+            Self::AuthResponseNotExpected => "authChallengeResponse not expected.",
+        }
     }
 }
 

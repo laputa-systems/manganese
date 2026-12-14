@@ -66,7 +66,9 @@ pub struct SparseStreams {
 /// Reads, writes and removals publish it, and fail if they cannot, except in a
 /// brokered directory that has been moved from its path, which keeps no index.
 /// The cache directory path follows symlinks. The `index-dir` path component, the
-/// index and entry reads reject symlinks. Removal acts on entry links themselves.
+/// index and entry reads reject symlinks. Each index operation holds `index-dir`
+/// open, so replacing that component cannot redirect it. Removal acts on entry
+/// links themselves.
 /// A completed replacement is atomic but is not guaranteed durable across a crash.
 #[derive(Debug)]
 pub struct SimpleCache {
@@ -312,14 +314,24 @@ impl SimpleCache {
     }
 
     fn current_index(&self) -> io::Result<Option<BTreeMap<u64, Record>>> {
-        self.reject_linked_index_directory()?;
-        let index = match read_file(&self.index_path(INDEX_FILE), self.brokered, MAX_INDEX_FILE, |_, bytes| Ok(index::decode(bytes))) {
+        let decode = |_: &fs::File, bytes: &[u8]| Ok(index::decode(bytes));
+        if self.brokered {
+            let read = read_file(&self.index_path(INDEX_FILE), self.brokered, MAX_INDEX_FILE, decode);
+            return self.unmodified_index(read, || self.directory_modified());
+        }
+        let Some(held) = IndexDirectory::open(&self.directory).map_err(reject_non_directory)? else { return Ok(None); };
+        self.unmodified_index(held.read(decode), || modification_time(&held.cache))
+    }
+
+    fn unmodified_index(&self, read: io::Result<Option<Option<index::Index>>>,
+        directory_modified: impl FnOnce() -> io::Result<i64>) -> io::Result<Option<BTreeMap<u64, Record>>> {
+        let index = match read {
             Ok(index) => index.flatten(),
             Err(error) if error.kind() == ErrorKind::InvalidData || self.displaced(&error) => None,
             Err(error) => return Err(error),
         };
         let Some(index) = index else { return Ok(None); };
-        Ok((self.directory_modified()? <= index.directory_modified).then_some(index.records))
+        Ok((directory_modified()? <= index.directory_modified).then_some(index.records))
     }
 
     fn publish_index(&self, records: &BTreeMap<u64, Record>) -> io::Result<()> {
@@ -337,11 +349,13 @@ impl SimpleCache {
     }
 
     fn replace_index(&self, records: &BTreeMap<u64, Record>) -> io::Result<()> {
+        if !self.brokered {
+            return IndexDirectory::create(&self.directory)?.publish(records);
+        }
         match fs::create_dir(self.directory.join(INDEX_DIRECTORY)) {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
             _ => {}
         }
-        self.reject_linked_index_directory()?;
         let bytes = index::encode(records, self.directory_modified()?);
         let pending = self.index_path(PENDING_INDEX_FILE);
         remove_if_present(&pending)?;
@@ -362,22 +376,11 @@ impl SimpleCache {
     }
 
     fn directory_modified(&self) -> io::Result<i64> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let info = fs::File::from(fs_sys::open(&self.directory, flags, Mode::empty())?).metadata()?;
-        Ok(index::chromium_time(info.mtime(), info.mtime_nsec()))
+        modification_time(&open_directory(&self.directory)?)
     }
 
     fn index_path(&self, name: &str) -> PathBuf {
         self.directory.join(INDEX_DIRECTORY).join(name)
-    }
-
-    fn reject_linked_index_directory(&self) -> io::Result<()> {
-        if self.brokered { return Ok(()); }
-        match fs::symlink_metadata(self.directory.join(INDEX_DIRECTORY)) {
-            Ok(info) if !info.is_dir() => Err(invalid()),
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        }
     }
 
     fn entry_path(&self, key: &str, suffix: &str) -> PathBuf {
@@ -407,17 +410,80 @@ impl SimpleCache {
         if self.brokered {
             return remove_if_present(&self.index_path(INDEX_FILE));
         }
-        let directory = match fs_sys::open(self.directory.join(INDEX_DIRECTORY),
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
-            Ok(directory) => directory,
-            Err(rustix::io::Errno::NOENT) => return Ok(()),
+        match IndexDirectory::open(&self.directory)? {
+            Some(held) => held.remove(INDEX_FILE),
+            None => Ok(()),
+        }
+    }
+}
+
+struct IndexDirectory {
+    cache: fs::File,
+    index: fs::File,
+}
+
+impl IndexDirectory {
+    fn open(cache: &Path) -> io::Result<Option<Self>> {
+        let opened = open_directory(cache).and_then(Self::open_within);
+        match opened {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            opened => opened.map(Some),
+        }
+    }
+
+    fn create(cache: &Path) -> io::Result<Self> {
+        let cache = open_directory(cache)?;
+        match fs_sys::mkdirat(&cache, INDEX_DIRECTORY, Mode::RWXU | Mode::RWXG | Mode::RWXO) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(error.into()),
-        };
-        match fs_sys::unlinkat(&directory, INDEX_FILE, AtFlags::empty()) {
+        }
+        Self::open_within(cache).map_err(reject_non_directory)
+    }
+
+    fn open_within(cache: fs::File) -> io::Result<Self> {
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let index = fs::File::from(fs_sys::openat(&cache, INDEX_DIRECTORY, flags, Mode::empty())?);
+        Ok(Self { cache, index })
+    }
+
+    fn read<T>(&self, decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        read_opened(fs_sys::openat(&self.index, INDEX_FILE, flags, Mode::empty()), MAX_INDEX_FILE, decode)
+    }
+
+    fn publish(&self, records: &BTreeMap<u64, Record>) -> io::Result<()> {
+        let bytes = index::encode(records, modification_time(&self.cache)?);
+        self.remove(PENDING_INDEX_FILE)?;
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let mode = Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH;
+        let mut pending = fs::File::from(fs_sys::openat(&self.index, PENDING_INDEX_FILE, flags, mode)?);
+        let published = pending.write_all(&bytes).and_then(|()| {
+            fs_sys::renameat(&self.index, PENDING_INDEX_FILE, &self.index, INDEX_FILE).map_err(io::Error::from)
+        });
+        if published.is_err() { let _ = self.remove(PENDING_INDEX_FILE); }
+        published
+    }
+
+    fn remove(&self, name: &str) -> io::Result<()> {
+        match fs_sys::unlinkat(&self.index, name, AtFlags::empty()) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn reject_non_directory(error: io::Error) -> io::Error {
+    if error.kind() == ErrorKind::NotADirectory { invalid() } else { error }
+}
+
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(fs::File::from(fs_sys::open(path, flags, Mode::empty())?))
+}
+
+fn modification_time(directory: &fs::File) -> io::Result<i64> {
+    let info = directory.metadata()?;
+    Ok(index::chromium_time(info.mtime(), info.mtime_nsec()))
 }
 
 struct PendingFile(PathBuf);
@@ -458,7 +524,12 @@ fn read_file<T>(path: &Path, brokered: bool, limit: usize,
     decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
     let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     if !brokered { flags |= OFlags::NOFOLLOW; }
-    let file = match fs_sys::open(path, flags, Mode::empty()).map(fs::File::from).map_err(io::Error::from) {
+    read_opened(fs_sys::open(path, flags, Mode::empty()), limit, decode)
+}
+
+fn read_opened<T>(opened: rustix::io::Result<rustix::fd::OwnedFd>, limit: usize,
+    decode: impl FnOnce(&fs::File, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
+    let file = match opened.map(fs::File::from).map_err(io::Error::from) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -953,6 +1024,38 @@ mod tests {
         assert_eq!(cache.read("two").unwrap(), None);
         assert_eq!(fs::read(directory.join("unrelated")).unwrap(), b"keep");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn replacing_the_index_directory_after_it_is_opened_cannot_redirect_an_operation() {
+        let root = directory();
+        let profile_cache = root.join("Cache_Data");
+        let other = root.join("other");
+        fs::create_dir_all(&profile_cache).unwrap();
+        fs::create_dir(&other).unwrap();
+        let own = BTreeMap::from([(1, aged_record(10, 256, 0))]);
+        let planted = index::encode(&BTreeMap::from([(2, aged_record(10, 256, 0))]), i64::MAX);
+        fs::write(other.join(INDEX_FILE), &planted).unwrap();
+        fs::write(other.join(PENDING_INDEX_FILE), b"keep").unwrap();
+        let cache = SimpleCache::new(&profile_cache);
+        cache.publish_index(&own).unwrap();
+
+        let held = IndexDirectory::open(&profile_cache).unwrap().unwrap();
+        let moved = root.join("moved");
+        fs::rename(profile_cache.join(INDEX_DIRECTORY), &moved).unwrap();
+        std::os::unix::fs::symlink(&other, profile_cache.join(INDEX_DIRECTORY)).unwrap();
+
+        assert_eq!(held.read(|_, bytes| Ok(index::decode(bytes))).unwrap().flatten().unwrap().records, own);
+        held.publish(&BTreeMap::from([(3, aged_record(10, 256, 0))])).unwrap();
+        assert_eq!(index::decode(&fs::read(moved.join(INDEX_FILE)).unwrap()).unwrap().records.keys().collect::<Vec<_>>(), [&3]);
+        held.remove(INDEX_FILE).unwrap();
+        assert!(!moved.join(INDEX_FILE).exists());
+        assert_eq!(fs::read(other.join(INDEX_FILE)).unwrap(), planted);
+        assert_eq!(fs::read(other.join(PENDING_INDEX_FILE)).unwrap(), b"keep");
+
+        assert_eq!(cache.current_index().unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(cache.publish_index(&own).unwrap_err().kind(), ErrorKind::InvalidData);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

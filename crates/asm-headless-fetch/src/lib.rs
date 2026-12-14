@@ -416,8 +416,9 @@ async fn http_request_through(
         }
         tasks.borrow_mut().clear();
         retained.release();
-        if result.is_ok() && cdp.has_auth_retry() { guard.disarm(); }
-        match (result, pending) {
+        let challenged = result.is_ok() && (cdp.has_auth_retry() || cdp.authentication_refused());
+        if challenged { guard.disarm(); }
+        match (result, pending.filter(|_| !challenged)) {
             (Ok(response), Some(write)) => Ok(write.finish(response, cdp.take_encoded_body(), cdp)),
             (Err(error), Some(write)) => {
                 if let Some(body) = cdp.take_truncated_body() { write.store_truncated(body); }
