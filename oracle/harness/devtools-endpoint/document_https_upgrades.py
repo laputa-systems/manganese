@@ -15,12 +15,10 @@ from time import monotonic
 
 from document_cache_restart import Cdp, browser_session, fixture
 from document_outcomes import ICON, Trace
+import tls_fixture
 
 FALLBACK_BODY = b'<!doctype html><link rel="icon" href="data:,"><title>Fallback OK</title>\n'
 UNTRUSTED = Path(fixture.__file__).parent
-TRUSTED = Path(__file__).parent
-# The SHA-256 of the trusted leaf's public key, which the frozen browser accepts without its issuer.
-TRUSTED_KEY = 'geeF/c03lwKaJoM6I41Vmhphmtx7YWKQFNEAvG6wr7c='
 CHALLENGE = ('WWW-Authenticate', 'Basic realm="r"')
 CREDENTIALS = 'Basic ' + base64.b64encode(b'user:pass').decode()
 # What the HTTPS origin answers on each host; the HTTP origin behind it always serves a document.
@@ -196,9 +194,7 @@ class RefusingSocks(fixture.Socks):
             port = int.from_bytes(self.exact(2), 'big')
             self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
             if port == 443:
-                context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-                context.load_cert_chain(TRUSTED / 'upgrade-fixture-leaf.pem', TRUSTED / 'upgrade-fixture-leaf.key')
-                with context.wrap_socket(self.request, server_side=True) as peer:
+                with tls_fixture.server_context().wrap_socket(self.request, server_side=True) as peer:
                     self.serve(peer, host.split('.')[0].rsplit('--', 1)[0])
             else:
                 self.serve(self.request, None)
@@ -276,7 +272,7 @@ def authentication(chrome: Path, root: Path) -> None:
         try:
             for browser, directory in ((chrome, 'native'), (None, 'candidate')):
                 with browser_session(browser, root / directory, root / 'disk', address,
-                                     extra_switches=(f'--ignore-certificate-errors-spki-list={TRUSTED_KEY}',)) as client:
+                                     extra_switches=(tls_fixture.TRUST_SWITCH,)) as client:
                     # A host of its own keeps one case's fallback allowance and credentials from the next.
                     seen[directory] = {f'{name} {answers}': answered(client, f'http://{name}--{index}.example.io/', answers)
                                        for index, (name, answers) in enumerate(AUTHENTICATION)}

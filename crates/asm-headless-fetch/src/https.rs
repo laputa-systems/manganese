@@ -1134,6 +1134,7 @@ impl HttpsExchange<'_, '_> {
                     return Err(error);
                 }
                 Dialed::Http1(connected) => {
+                    let alpn = connected.stream.negotiated_protocol();
                     let wire = request.wire_bytes();
                     crate::netlog::request_body(log, &wire);
                     crate::netlog::request_sent(log, &wire);
@@ -1158,7 +1159,7 @@ impl HttpsExchange<'_, '_> {
                     if let Some(gate) = head_gate {
                         let status = response.headers.response_code();
                         let headers = response.headers.header_lines();
-                        let (protocol, reason) = crate::resource_fetch::http1_response_identity(&response.headers);
+                        let (protocol, reason) = crate::resource_fetch::http1_response_identity(&response.headers, alpn);
                         match gate(status, &headers, &protocol, &reason).resolve().await {
                             crate::resource_fetch::HeadAction::Read => {}
                             crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
@@ -1168,7 +1169,7 @@ impl HttpsExchange<'_, '_> {
                     let plan = cdp.type_plan(url, response.headers.response_code(), &response.headers.header_lines());
                     let mut sniffed = SniffedBody::read(plan, async || response.next_chunk().await).await;
                     cdp.set_empty_body(sniffed.empty);
-                    match cdp.http1_head_decision(&response.headers, &sniffed.mime).await {
+                    match cdp.http1_head_decision(&response.headers, &sniffed.mime, alpn).await {
                         crate::resource_fetch::HeadAction::Read => {}
                         crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
                         crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),

@@ -24,10 +24,15 @@ use crate::transport_security::TransportSecurity;
 
 pub(crate) type ResponseHeadGate<'a> = dyn Fn(i32, &[(&[u8], &[u8])], &str, &str) -> HeadDecision + 'a;
 
-pub(crate) fn http1_response_identity(headers: &http1::response_headers::HttpResponseHeaders) -> (String, std::borrow::Cow<'_, str>) {
+pub(crate) fn http1_response_identity(headers: &http1::response_headers::HttpResponseHeaders,
+    alpn: Option<tls_client::NextProto>) -> (String, std::borrow::Cow<'_, str>) {
     let version = headers.version();
     let reason = headers.status_line().splitn(3, |&byte| byte == b' ').nth(2).unwrap_or_default();
-    (format!("http/{}.{}", version.major, version.minor), String::from_utf8_lossy(reason))
+    let protocol = match alpn {
+        Some(tls_client::NextProto::Http11) => "http/1.1".to_owned(),
+        _ => format!("http/{}.{}", version.major, version.minor),
+    };
+    (protocol, String::from_utf8_lossy(reason))
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]

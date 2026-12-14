@@ -855,8 +855,7 @@ fn native_transport_head(metadata: DocumentResponseMetadata, info: NativeRespons
         previous = Some(index);
     }
     let version = metadata.headers.version();
-    let protocol_name = if metadata.alpn_negotiated_protocol.as_deref() == Some("h2") { "h2".to_owned() }
-        else { format!("http/{}.{}", version.major, version.minor) };
+    let protocol_name = metadata.alpn_negotiated_protocol.unwrap_or_else(|| format!("http/{}.{}", version.major, version.minor));
     let status_text = if protocol_name == "h2" { String::new() } else {
         String::from_utf8_lossy(metadata.headers.status_line().splitn(3, |byte| *byte == b' ').nth(2).unwrap_or_default()).into_owned()
     };

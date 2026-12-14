@@ -1096,6 +1096,9 @@ The box compares these rules live (`document_sniffing.py`) on a seen and a holdo
 the navigation reply, the response MIME type and cache flag, the suggested filename, origin
 request counts, whether the head arrives while the body is held, and the History MIME types
 of downloads with and without a download policy.
+The compressed cases also run over verified TLS with HTTP/1.1 and HTTP/2, and each response's
+protocol is compared. The harness's `*.example.io` leaf selects the protocol and case from the
+server name, so its small HTTP/2 peer decodes no request headers.
 The TLS H2 assembly splits a PDF signature across frames and verifies the filename and bytes.
 The frozen build excludes the PDF viewer.
 

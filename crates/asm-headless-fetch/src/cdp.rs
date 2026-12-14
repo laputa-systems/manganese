@@ -626,13 +626,14 @@ impl Cdp {
         TypePlan::navigation(target, status, fields)
     }
 
-    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders, mime_type: &str) -> HeadAction {
+    pub(crate) async fn http1_head_decision(&self, headers: &HttpResponseHeaders, mime_type: &str,
+        alpn: Option<tls_client::NextProto>) -> HeadAction {
         if let Some(native) = &self.native_head {
             let head = NativeDocumentHead { headers: headers.clone(), mime_type: mime_type.to_owned(), header_bytes: encoded_data_length(headers, 0) as u64,
                 session: self.native_session.borrow().clone() };
             if native.send(head).await.is_err() { return HeadAction::Reject; }
         }
-        let (protocol, status_text) = crate::resource_fetch::http1_response_identity(headers);
+        let (protocol, status_text) = crate::resource_fetch::http1_response_identity(headers, alpn);
         self.response_head_decision(headers.response_code(), mime_type, &protocol,
             &status_text, &headers.header_lines()).await
     }

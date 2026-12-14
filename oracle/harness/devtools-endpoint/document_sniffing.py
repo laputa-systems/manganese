@@ -10,7 +10,9 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sqlite3
+import ssl
 import sys
 from tempfile import TemporaryDirectory
 import threading
@@ -23,9 +25,13 @@ from cdp import Cdp, CdpError
 from document_cache_restart import browser_session, fixture
 from document_sniffing_cases import LANES, Case
 from document_referrer import stop
+import tls_fixture
 from witness_signals import run_interruptible
 
 BASE = 'http://localhost'
+# Compressed cases also run over verified TLS, once per negotiated protocol.
+SECURE_PROTOCOLS = ('h1', 'h2')
+H2_PREFACE = b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'
 HELD_WAIT = 0.7
 QUIET = 1.5
 
@@ -36,12 +42,107 @@ class Origin(ThreadingHTTPServer):
     def __init__(self, cases: dict[str, Case]) -> None:
         super().__init__(('127.0.0.1', 0), Handler)
         self.cases = cases
+        self.hosts: dict[str, Case] = {}
         self.requests: dict[str, int] = {}
         self.release: dict[str, threading.Event] = {}
+        contexts = {'h1': tls_fixture.server_context('http/1.1'), 'h2': tls_fixture.server_context('h2')}
+        self.tls = tls_fixture.server_context()
+
+        def choose(stream: ssl.SSLSocket, name: str, _context: ssl.SSLContext) -> None:
+            stream.hostname = name
+            stream.context = contexts[name.split('-')[0]]
+
+        self.tls.sni_callback = choose
+
+    def finish_request(self, request: socket.socket, client_address: object) -> None:
+        """Serves plaintext and TLS on one port, so one relay target reaches every case."""
+        if request.recv(1, socket.MSG_PEEK) != b'\x16':
+            super().finish_request(request, client_address)
+            return
+        with self.tls.wrap_socket(request, server_side=True) as stream:
+            if stream.selected_alpn_protocol() == 'h2':
+                serve_h2(stream, self.hosts[stream.hostname])
+            else:
+                super().finish_request(stream, client_address)
 
     def handle_error(self, request: object, client_address: object) -> None:
-        if not isinstance(sys.exception(), ConnectionError):
+        if not isinstance(sys.exception(), (ConnectionError, ssl.SSLError)):
             super().handle_error(request, client_address)
+
+
+def h2_frame(kind: int, flags: int, stream: int, payload: bytes) -> bytes:
+    return len(payload).to_bytes(3, 'big') + bytes((kind, flags)) + stream.to_bytes(4, 'big') + payload
+
+
+def h2_string(value: bytes) -> bytes:
+    """An HPACK string literal without Huffman coding."""
+    length = len(value)
+    if length < 127:
+        return bytes((length,)) + value
+    prefix, length = bytearray((127,)), length - 127
+    while length >= 128:
+        prefix.append(length % 128 + 128)
+        length //= 128
+    return bytes((*prefix, length)) + value
+
+
+def serve_h2(stream: ssl.SSLSocket, case: Case) -> None:
+    """Answers every request on the connection with its host's case, so no request header is decoded."""
+    with stream.makefile('rb') as reader:
+        if reader.read(len(H2_PREFACE)) != H2_PREFACE:
+            return
+        stream.sendall(h2_frame(4, 0, 0, b''))
+        while len(header := reader.read(9)) == 9:
+            payload = reader.read(int.from_bytes(header[:3], 'big'))
+            kind, flags, number = header[3], header[4], int.from_bytes(header[5:], 'big') & 0x7fffffff
+            if kind == 4 and not flags & 1:
+                stream.sendall(h2_frame(4, 1, 0, b''))
+            elif kind == 6 and not flags & 1:
+                stream.sendall(h2_frame(6, 1, 0, payload))
+            elif kind == 7:
+                return
+            elif kind == 1:
+                fields = [(b':status', str(case.status).encode()), *((b'content-type', value.encode()) for value in case.types),
+                          *((name.lower().encode(), value.encode()) for name, value in case.headers),
+                          (b'cache-control', b'no-store'), (b'content-length', str(len(case.body)).encode())]
+                block = b''.join(b'\x00' + h2_string(name) + h2_string(value) for name, value in fields)
+                chunks = [case.body[at:at + 16_384] for at in range(0, len(case.body), 16_384)]
+                stream.sendall(h2_frame(1, 4 if chunks else 5, number, block) + b''.join(
+                    h2_frame(0, int(index == len(chunks) - 1), number, chunk) for index, chunk in enumerate(chunks)))
+
+
+class Relay(fixture.Socks):
+    """Sends every destination to the case origin."""
+
+    target = ('127.0.0.1', 0)
+
+    def handle(self) -> None:
+        try:
+            _, count = self.exact(2)
+            self.exact(count)
+            self.request.sendall(b'\x05\x00')
+            _, _, _, kind = self.exact(4)
+            self.exact(self.exact(1)[0] if kind == 3 else 4)
+            self.exact(2)
+            with socket.create_connection(self.target, timeout=5) as upstream:
+                # A browser may hold a preconnected socket idle long before it sends a request.
+                upstream.settimeout(None)
+                self.request.sendall(b'\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00')
+                back = threading.Thread(target=pump, args=(upstream, self.request))
+                back.start()
+                pump(self.request, upstream)
+                back.join()
+        except OSError:
+            return
+
+
+def pump(source: socket.socket, destination: socket.socket) -> None:
+    try:
+        while chunk := source.recv(65536):
+            destination.sendall(chunk)
+        destination.shutdown(socket.SHUT_WR)
+    except OSError:
+        return
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -82,9 +183,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def observe(client: Cdp, origin: Origin, path: str, download_events: bool) -> dict[str, Any]:
+def observe(client: Cdp, origin: Origin, url: str, case: Case, download_events: bool) -> dict[str, Any]:
     """One navigation of a fresh page, reduced to what a debugger learns about its response."""
-    case = origin.cases[path]
+    path = urlsplit(url).path
     page = client.page()
     target = client.send('Target.getTargetInfo', session=page)['targetInfo']['targetId']
     client.send('Network.enable', session=page)
@@ -94,7 +195,7 @@ def observe(client: Cdp, origin: Origin, path: str, download_events: bool) -> di
     client.next_id += 1
     navigation = client.next_id
     client.socket.send_text(json.dumps({'id': navigation, 'method': 'Page.navigate',
-                                        'params': {'url': BASE + path}, 'sessionId': page}))
+                                        'params': {'url': url}, 'sessionId': page}))
     seen: dict[str, Any] = {}
     downloads: set[str] = set()
 
@@ -106,10 +207,10 @@ def observe(client: Cdp, origin: Origin, path: str, download_events: bool) -> di
             seen['reply'] = {'error': result.get('errorText'), 'isDownload': result.get('isDownload', False)}
         elif method == 'Network.responseReceived' and params.get('type') == 'Document':
             response = params['response']
-            seen['response'] = {key: response.get(key) for key in ('status', 'mimeType', 'fromDiskCache')}
+            seen['response'] = {key: response.get(key) for key in ('status', 'mimeType', 'fromDiskCache', 'protocol')}
         elif method in ('Network.loadingFinished', 'Network.loadingFailed') and message.get('sessionId') == page:
             seen['terminal'] = params.get('errorText', 'finished')
-        elif method == 'Browser.downloadWillBegin' and params.get('url') == BASE + path:
+        elif method == 'Browser.downloadWillBegin' and params.get('url') == url:
             seen['filename'] = params['suggestedFilename']
             downloads.add(params['guid'])
         elif method == 'Browser.downloadProgress' and params.get('guid') in downloads and params['state'] != 'inProgress':
@@ -166,27 +267,44 @@ def paths(prefix: str, cases: list[Case]) -> dict[str, Case]:
     return {f'/{prefix}/{index}/{case.leaf}': case for index, case in enumerate(cases)}
 
 
+def secure(origin: Origin, phase: str, protocol: str, cases: list[Case]) -> dict[str, Case]:
+    """The cases at TLS URLs whose host names select the protocol and, over HTTP/2, the case."""
+    urls = {}
+    for index, case in enumerate(cases):
+        host, path = f'{protocol}-{index}.example.io', f'/{protocol}-{phase}/{index}/{case.leaf}'
+        origin.hosts[host] = origin.cases[path] = case
+        urls[f'https://{host}{path}'] = case
+    return urls
+
+
 def exercise(lane: str, profile: Path, disk: Path, hydrogen: Path | None,
              relay: str, origin: Origin) -> dict[str, Any]:
     live, cached = LANES[lane]
     ordinary, policy, stored = paths('sniff', live), paths('policy', live), paths('stored', cached)
     origin.cases = ordinary | policy | stored
+    compressed = [case for case in live if any(name == 'Content-Encoding' for name, _ in case.headers)]
     seen: dict[str, Any] = {}
 
     def session() -> Any:
-        return browser_session(hydrogen, profile, disk, relay, disable_features=('HttpsUpgrades',))
+        return browser_session(hydrogen, profile, disk, relay, disable_features=('HttpsUpgrades',),
+                               extra_switches=(tls_fixture.TRUST_SWITCH,))
 
     def visit(client: Cdp, label: str, cases: dict[str, Case], download_events: bool = True) -> None:
-        for path, case in cases.items():
+        for address, case in cases.items():
+            url = address if address.startswith('https://') else BASE + address
             try:
-                seen[f'{label}: {case.name}'] = observe(client, origin, path, download_events)
+                seen[f'{label}: {case.name}'] = observe(client, origin, url, case, download_events)
             except (TimeoutError, CdpError) as error:
                 seen[f'{label}: {case.name}'] = {'failed': str(error)}
 
     with session() as client:
         visit(client, 'ordinary', ordinary, download_events=False)
+        for protocol in SECURE_PROTOCOLS:
+            visit(client, f'ordinary over {protocol}', secure(origin, 'sniff', protocol, compressed), download_events=False)
         client.send('Browser.setDownloadBehavior', {'behavior': 'deny', 'eventsEnabled': True})
         visit(client, 'download policy', policy)
+        for protocol in SECURE_PROTOCOLS:
+            visit(client, f'download policy over {protocol}', secure(origin, 'policy', protocol, compressed))
         visit(client, 'first visit', stored)
         visit(client, 'same session', stored)
     with session() as client:
@@ -228,8 +346,8 @@ def main() -> None:
                 directory = Path(scratch)
                 fixture.LOG = directory / 'relay.jsonl'
                 fixture.READY = directory / 'unused-readiness'
-                fixture.Socks.http_address = origin.server_address
-                with fixture.Server(('127.0.0.1', 0), fixture.Socks) as relay:
+                Relay.target = origin.server_address
+                with fixture.Server(('127.0.0.1', 0), Relay) as relay:
                     relay_worker = threading.Thread(target=relay.serve_forever)
                     relay_worker.start()
                     try:

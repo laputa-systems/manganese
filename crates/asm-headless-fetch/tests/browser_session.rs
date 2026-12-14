@@ -957,9 +957,11 @@ fn automatic_https_upgrade_and_fallback_match_frozen_navigation() {
 #[test]
 #[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
 fn authentication_after_https_upgrade_matches_frozen_navigation() {
-    run_trusting_policy_probe("document_https_upgrades.py", &["--authentication"], &["candidate"],
-        include_bytes!("../../../oracle/harness/devtools-endpoint/upgrade-fixture-root.der"));
+    run_trusting_policy_probe("document_https_upgrades.py", &["--authentication"], &["candidate"], TLS_FIXTURE_ROOT);
 }
+
+/// The CA of the harness's `*.example.io` TLS origins.
+const TLS_FIXTURE_ROOT: &[u8] = include_bytes!("../../../oracle/harness/devtools-endpoint/tls-fixture-root.der");
 
 fn trusting(anchor: &[u8]) -> tls_client::BrowserTls {
     let entry = tls_client::TrustEntry { kind: tls_client::TrustKind::Anchor, der: anchor.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() };
@@ -1288,10 +1290,10 @@ fn downloads_and_navigations_report_the_types_the_frozen_browser_sniffs() {
             let downloads = root.join("downloads");
             let service = match transport {
                 CacheProbeTransport::Local => NavigationService::start_with_profile_and_download_directory(address, relay.address(),
-                    Arc::clone(relay.counter()), fixture_tls, profile.clone(), downloads),
+                    Arc::clone(relay.counter()), || trusting(TLS_FIXTURE_ROOT), profile.clone(), downloads),
                 CacheProbeTransport::Process => {
                     let profile = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
-                    NavigationService::start_process_with_profile(address, profile_witness_role(relay.address()), profile, downloads)
+                    NavigationService::start_process_with_profile(address, trusting_witness_role(relay.address(), TLS_FIXTURE_ROOT), profile, downloads)
                 }
             }.unwrap();
             writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();
