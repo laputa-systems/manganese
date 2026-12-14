@@ -20,6 +20,18 @@ pub enum HandshakeSignatureError {
     BadSignature,
 }
 
+impl std::fmt::Display for HandshakeSignatureError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnreadableCertificate => "the certificate or its public key cannot be read",
+            Self::KeyMismatch => "the leaf key cannot sign with the scheme",
+            Self::BadSignature => "the signature does not verify",
+        })
+    }
+}
+
+impl std::error::Error for HandshakeSignatureError {}
+
 /// The kinds of key TLS tells apart in a server's leaf certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeafKey {
@@ -29,6 +41,7 @@ pub enum LeafKey {
     MlDsa,
 }
 
+/// Returns `None` for a certificate or a key that cannot be read.
 pub fn leaf_key(certificate: &[u8]) -> Option<LeafKey> {
     let parsed = ParsedCertificate::parse(certificate)?;
     match keys::parse_public_key(&parsed.spki_tlv) {
@@ -64,6 +77,11 @@ fn key_signs_with(public_key: &PublicKey, algorithm: SignatureAlgorithm, require
     }
 }
 
+/// Checks a handshake signature with the key of the leaf `certificate`.
+///
+/// # Errors
+///
+/// Returns the first reason the signature is not accepted.
 pub fn verify_handshake_signature(
     certificate: &[u8],
     algorithm: SignatureAlgorithm,

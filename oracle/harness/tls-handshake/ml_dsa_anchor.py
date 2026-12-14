@@ -24,6 +24,13 @@ ERRORS = {-107: 'net::ERR_SSL_PROTOCOL_ERROR', -202: 'net::ERR_CERT_AUTHORITY_IN
 LEVELS = ('44', '65', '87')
 
 
+class Mode(enum.StrEnum):
+    """What `handshake_peer` serves as."""
+
+    SERVE = 'serve'
+    FORGE = 'forge'
+
+
 class Version(enum.StrEnum):
     TLS13 = 'tls13'
     TLS12 = 'tls12'
@@ -77,8 +84,8 @@ def case(name, leaf, key, expected, origin=None, alerts=None):
     item = {'name': name, 'host': f'{name}.https.test', 'chain': [Certificate(leaf)], 'key': key_file(key),
             'expected': expected, 'origin': origin, 'alerts': alerts}
     if origin is not None:
-        item['origin'] = ['serve', origin]
-        item['force'] = {'command': ['/fixture/handshake_peer', 'serve', '127.0.0.1:{port}', '{leaf}', '{key}', origin],
+        item['origin'] = [Mode.SERVE, origin]
+        item['force'] = {'command': ['/fixture/handshake_peer', Mode.SERVE, '127.0.0.1:{port}', '{leaf}', '{key}', origin],
                          'chain_arguments': []}
     return item
 
@@ -130,11 +137,11 @@ def alert_for(leaf: Leaf, scheme: Scheme, version: Version) -> Alert:
 
 def forged_case(leaf: Leaf, der: bytes, key: KeyFile, scheme: Scheme, version: Version) -> dict[str, object]:
     name = f'{leaf.value}-{scheme:04x}-{version}'
-    command = ['/fixture/handshake_peer', 'forge', '127.0.0.1:{port}', '{leaf}', f'{scheme:#06x}', version]
+    command = ['/fixture/handshake_peer', Mode.FORGE, '127.0.0.1:{port}', '{leaf}', f'{scheme:#06x}', version]
     alert = alert_for(leaf, scheme, version)
     expected = 'net::ERR_CERT_INVALID' if alert is Alert.CERTIFICATE_UNKNOWN else 'net::ERR_SSL_PROTOCOL_ERROR'
     return {'name': name, 'host': f'{name}.https.test', 'chain': [Certificate(der)], 'key': key,
-            'expected': expected, 'origin': ['forge', f'{scheme:#06x}', version], 'alerts': [alert],
+            'expected': expected, 'origin': [Mode.FORGE, f'{scheme:#06x}', version], 'alerts': [alert],
             'force': {'command': command, 'chain_arguments': []}}
 
 
@@ -188,7 +195,7 @@ def peer_origin(item, alerts):
         port = probe.getsockname()[1]
     mode, *rest = item['origin']
     chain = WORK / f"{item['name']}.chain.pem"
-    arguments = [chain, item['key'].path, *rest] if mode == 'serve' else [chain, *rest]
+    arguments = [chain, item['key'].path, *rest] if mode is Mode.SERVE else [chain, *rest]
     with subprocess.Popen([PEER, mode, f'127.0.0.1:{port}', *arguments], stderr=subprocess.PIPE, text=True) as server:
         try:
             if server.stderr.readline() != 'listening\n':
