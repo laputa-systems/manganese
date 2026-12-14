@@ -208,7 +208,13 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
                 match verified {
                     Ok((identity, outcome)) => {
                         verification = Some(outcome);
-                        verify.continue_with(Ok(identity), &mut tls).map_err(|error| TlsFailure::handshake(error, false))?
+                        match verify.continue_with(Ok(identity), &mut tls) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                let _flushed_alert = write_all(&mut io, &mut tls).await;
+                                return Err(TlsFailure::handshake(error, false));
+                            }
+                        }
                     },
                     Err(failure) => {
                         let _alert = verify.continue_with(Err(rejection(&failure)), &mut tls);
