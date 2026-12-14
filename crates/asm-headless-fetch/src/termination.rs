@@ -7,13 +7,17 @@ use smol::Async;
 
 static REQUEST_END: AtomicI32 = AtomicI32::new(-1);
 
-/// SIGTERM's request that the browser shut down in order. A second SIGTERM kills the process.
+/// The signals Chromium's browser process answers by shutting down.
+pub(crate) const SHUTDOWN_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+
+/// The request of SIGTERM, SIGINT or SIGHUP that the browser shut down in order. A second delivery
+/// of the same signal kills the process.
 #[derive(Debug)]
 pub struct Termination(Async<OwnedFd>);
 
 impl Termination {
-    /// Takes over SIGTERM for this process and, as Chromium's startup does, clears the inherited
-    /// signal mask. Call before starting threads, which inherit the mask.
+    /// Takes over SIGTERM, SIGINT and SIGHUP for this process and, as Chromium's startup does,
+    /// clears the inherited signal mask. Call before starting threads, which inherit the mask.
     ///
     /// # Errors
     /// Rejects a second installation and reports a failure to open the wake socket or set the
@@ -26,7 +30,9 @@ impl Termination {
         let _ = request.into_raw_fd();
         // Every receive passes MSG_DONTWAIT, so the descriptor keeps its blocking mode.
         let requested = Async::new_nonblocking(requested)?;
-        set_disposition(request_termination as *const () as usize)?;
+        for signal in SHUTDOWN_SIGNALS {
+            set_disposition(signal, request_termination as *const () as usize)?;
+        }
         // SAFETY: an all-zero sigset_t is the empty set on Linux, and no old mask is requested.
         let masked = unsafe {
             let empty: libc::sigset_t = std::mem::zeroed();
@@ -36,7 +42,7 @@ impl Termination {
         Ok(Self(requested))
     }
 
-    /// Waits for SIGTERM.
+    /// Waits for the first of the signals.
     ///
     /// # Errors
     /// Returns an I/O error if the reactor cannot watch the wake socket.
@@ -52,26 +58,26 @@ impl Termination {
     }
 }
 
-fn set_disposition(handler: usize) -> io::Result<()> {
+fn set_disposition(signal: libc::c_int, handler: usize) -> io::Result<()> {
     // SAFETY: an all-zero sigaction has valid null pointers, masks and flags.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handler;
     // SAFETY: the handler is SIG_DFL or makes only async-signal-safe calls, and no old action is requested.
-    if unsafe { libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut()) } == -1 {
+    if unsafe { libc::sigaction(signal, &raw const action, std::ptr::null_mut()) } == -1 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-extern "C" fn request_termination(_: libc::c_int) {
+extern "C" fn request_termination(signal: libc::c_int) {
     // SAFETY: errno is thread-local and always addressable.
     let errno = unsafe { libc::__errno_location() };
     // SAFETY: the pointer refers to this thread's errno.
     let saved = unsafe { *errno };
-    // Failing to restore the default only costs the second SIGTERM its force.
-    let _ = set_disposition(libc::SIG_DFL);
-    // SAFETY: send is async-signal-safe and reads one byte of a static. The empty socket cannot
-    // block the one message a delivery sends.
+    // Failing to restore the default only costs a second delivery its force.
+    let _ = set_disposition(signal, libc::SIG_DFL);
+    // SAFETY: send is async-signal-safe and reads one byte of a static. The socket never holds more
+    // than one message per signal, so it cannot block.
     unsafe { libc::send(REQUEST_END.load(Ordering::Acquire), b"t".as_ptr().cast(), 1, libc::MSG_NOSIGNAL) };
     // SAFETY: the pointer refers to this thread's errno.
     unsafe { *errno = saved };

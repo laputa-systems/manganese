@@ -2685,10 +2685,10 @@ numeric loopback SOCKS5 address, a proxy bypass list other than `<-loopback>`,
 profile or cache directory, a start URL that is not `about:blank`, HTTP or
 HTTPS, and `--restore-last-session` with an HTTP or HTTPS start URL.
 
-SIGTERM shuts down as `Browser.close` does, and the browser exits 0. A second
-SIGTERM kills it. SIGINT and SIGHUP keep their default effect, although
-Hydrogen also exits 0 on those. Hydrogen's SIGTERM path does not commit cookies
-set in the last 30 seconds; Manganese commits them.
+SIGTERM, SIGINT and SIGHUP shut down as `Browser.close` does, and the browser exits
+0, whether the signal reaches the browser alone or its process group. A second
+delivery of the same signal kills it. Hydrogen's SIGTERM path does not commit
+cookies set in the last 30 seconds; Manganese commits them on all three signals.
 
 When the network process dies, the browser logs `Network service crashed or was
 terminated, restarting service.` and starts another, and tries again if the
