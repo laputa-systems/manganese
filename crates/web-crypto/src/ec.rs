@@ -7,11 +7,12 @@ use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p521::ecdsa::signature::hazmat::RandomizedPrehashSigner;
 use pkcs8::der::asn1::{AnyRef, BitStringRef};
 use pkcs8::der::{Decode, Encode, Tag};
-use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef, Version};
+use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef};
 use zeroize::Zeroizing;
 
 use crate::jwk::{Expected, JwkKeyType};
 use crate::key::{GraviolaRng, permitted_usages, require_some_usage};
+use crate::private_key_info::ImportedPrivateKeyInfo;
 use crate::{CryptoKey, DerivedKeyAlgorithm, Error, Extractability, HashAlgorithm, JsonWebKey, KeyUsage, mask_partial_byte, subtle_crypto};
 
 /// Chromium parses P-224 keys although no operation accepts that curve.
@@ -166,6 +167,31 @@ fn p224_point(bytes: &[u8]) -> Result<p224::PublicKey, Error> {
     p224::PublicKey::from_sec1_bytes(bytes).map_err(|_| Error::Data)
 }
 
+/// BoringSSL keeps the point form of an imported private key and writes it back to PKCS#8.
+#[derive(Clone, Copy)]
+enum PointForm {
+    Uncompressed,
+    Compressed,
+}
+
+impl PointForm {
+    fn of(point: Option<&[u8]>) -> Self {
+        match point.and_then(<[u8]>::first) {
+            Some(2 | 3) => Self::Compressed,
+            _ => Self::Uncompressed,
+        }
+    }
+
+    fn encode(self, mut uncompressed: Vec<u8>) -> Vec<u8> {
+        if let Self::Compressed = self {
+            let size = uncompressed.len() / 2;
+            uncompressed[0] = 2 | (uncompressed[2 * size] & 1);
+            uncompressed.truncate(1 + size);
+        }
+        uncompressed
+    }
+}
+
 /// Algorithms whose keys contain points on a NIST elliptic curve.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EcAlgorithm {
@@ -263,16 +289,16 @@ impl PrivateMaterial {
         })
     }
 
-    fn pkcs8(&self) -> Result<Vec<u8>, Error> {
+    fn pkcs8(&self, curve: NamedCurve, form: PointForm) -> Result<Vec<u8>, Error> {
         let mut der = Zeroizing::new([0; 256]);
-        match self {
-            Self::P256(key) => key.to_pkcs8_der(&mut *der).map(<[u8]>::to_vec).map_err(|_| Error::Operation),
-            Self::P384(key) => key.to_pkcs8_der(&mut *der).map(<[u8]>::to_vec).map_err(|_| Error::Operation),
-            Self::P521(_) => {
-                let (scalar, point) = (self.scalar(), self.point());
+        match (self, form) {
+            (Self::P256(key), PointForm::Uncompressed) => key.to_pkcs8_der(&mut *der).map(<[u8]>::to_vec).map_err(|_| Error::Operation),
+            (Self::P384(key), PointForm::Uncompressed) => key.to_pkcs8_der(&mut *der).map(<[u8]>::to_vec).map_err(|_| Error::Operation),
+            (Self::P256(_) | Self::P384(_), PointForm::Compressed) | (Self::P521(_), _) => {
+                let (scalar, point) = (self.scalar(), form.encode(self.point()));
                 let key = sec1::EcPrivateKey { private_key: &scalar, parameters: None, public_key: Some(&point) };
                 let encoded = Zeroizing::new(key.to_der().map_err(|_| Error::Operation)?);
-                PrivateKeyInfo::new(NamedCurve::P521.identifier(), &encoded).to_der().map_err(|_| Error::Operation)
+                PrivateKeyInfo::new(curve.identifier(), &encoded).to_der().map_err(|_| Error::Operation)
             }
         }
     }
@@ -282,6 +308,7 @@ impl PrivateMaterial {
 pub struct EcPrivateKey {
     algorithm: EcAlgorithm,
     material: PrivateMaterial,
+    public_form: PointForm,
     extractable: Extractability,
     usages: Vec<KeyUsage>,
 }
@@ -316,7 +343,7 @@ impl EcKeyPair {
         let material = PrivateMaterial::generate(algorithm.curve())?;
         require_some_usage(&private_usages)?;
         let public_key = EcPublicKey { algorithm, point: material.point(), extractable: Extractability::Extractable, usages: public_usages };
-        let private_key = EcPrivateKey { algorithm, material, extractable, usages: private_usages };
+        let private_key = EcPrivateKey { algorithm, material, public_form: PointForm::Uncompressed, extractable, usages: private_usages };
         Ok(Self { private_key, public_key })
     }
 }
@@ -328,9 +355,8 @@ impl EcPrivateKey {
 
     pub fn import_pkcs8(algorithm: EcAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = permitted_usages(usages, algorithm.private_usages())?;
-        let info = PrivateKeyInfo::from_der(der).map_err(|_| Error::Data)?;
+        let info = ImportedPrivateKeyInfo::from_der(der)?;
         let curve = algorithm.curve();
-        if info.version() != Version::V1 { return Err(Error::Data); }
         let key = sec1::EcPrivateKey::from_der(info.private_key).map_err(|_| Error::Data)?;
         if let Some(other) = curve.other_curve(info.algorithm)? {
             other.check_private_key(&key)?;
@@ -339,12 +365,12 @@ impl EcPrivateKey {
         check_parameters(&key, *curve.oid())?;
         let material = private_material(curve, &key)?;
         require_some_usage(&usages)?;
-        Ok(Self { algorithm, material, extractable, usages })
+        Ok(Self { algorithm, material, public_form: PointForm::of(key.public_key), extractable, usages })
     }
 
     pub fn export_pkcs8(&self) -> Result<Vec<u8>, Error> {
         if self.extractable == Extractability::NonExtractable { return Err(Error::NotExtractable); }
-        self.material.pkcs8()
+        self.material.pkcs8(self.algorithm.curve(), self.public_form)
     }
 
     pub fn import_jwk(algorithm: EcAlgorithm, input: &JsonWebKey, extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
@@ -354,7 +380,7 @@ impl EcPrivateKey {
         let material = PrivateMaterial::from_scalar(curve, &scalar).ok_or(Error::Operation)?;
         if material.point() != expected { return Err(Error::EcKeyInvalid); }
         require_some_usage(&usages)?;
-        Ok(Self { algorithm, material, extractable, usages })
+        Ok(Self { algorithm, material, public_form: PointForm::Uncompressed, extractable, usages })
     }
 
     pub fn export_jwk(&self) -> Result<JsonWebKey, Error> {

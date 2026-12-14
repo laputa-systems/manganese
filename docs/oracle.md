@@ -3009,9 +3009,16 @@ the binding's and are not compared.
 An unwrapped JWK is parsed with the JSON extensions Chromium allows: a byte
 order mark, comments, `\x` escapes and unescaped line breaks in strings.
 
-Open: Hydrogen ignores NULL or attributes that follow the private key inside a
-PKCS#8 structure. The backend does so for ML-KEM and ML-DSA keys, but rejects
-such Ed25519, X25519, EC and RSA keys with `DataError`.
+A PKCS#8 import reads the version, which must be zero, the algorithm identifier
+and the private key, and ignores whatever else the outer SEQUENCE holds, whether
+or not it is DER. Bytes after that SEQUENCE, inside the algorithm identifier or
+inside the private key are a `DataError`, and RSA parameters must be NULL.
+Export encodes the key again, so the ignored bytes are not kept. An EC key that
+arrived with a compressed public point is exported with one.
+`pkcs8_cases.py` covers these rules.
+
+Open: for an RSA SPKI whose algorithm identifier has no NULL, Hydrogen returns
+`DataError` and the backend accepts it.
 
 Blink and V8 bindings and origin isolation wait on the engine archive. Credential
 persistence and full Web Crypto WPT and adversarial-corpus qualification remain open.

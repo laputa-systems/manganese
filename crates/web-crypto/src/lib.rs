@@ -22,6 +22,7 @@ mod known_answers;
 mod ml_dsa;
 mod mlkem768_x25519;
 mod okp;
+mod private_key_info;
 mod rsa_keys;
 mod subtle_crypto;
 mod supports;
