@@ -1137,6 +1137,15 @@ checks the published file. Run it the same way as the History test, substituting
 `refused_download_bodies`. On Threadripper run both tests with `TMPDIR=$HOME/.s` under
 `unshare -Urn sh -c '/sbin/ip link set lo up && exec "$@"' sh …`.
 
+On 2026-12-15, an independent reviewer sent 3,800,000 bytes of a 3,900,000-byte
+attachment and left the connection open. Hydrogen's first cache validation requested
+offset 3,800,000 in four of four runs under deny, and offsets from 3,215,125 to 3,800,000
+with no download policy. Lane reruns on 2026-12-15 observed Hydrogen validate at offsets
+2,097,152 and 2,228,224 under deny. The offset depends on when cancellation reaches the
+body reader. The exact live comparison uses smaller fixtures with repeatable offsets.
+The scripted HTTP/1 test `an_available_refused_body_is_read_past_two_mebibytes_before_stalling`
+verifies that Manganese reads all 3,800,000 ready bytes before it reports abandonment.
+
 Without a download policy Hydrogen does not refuse a `.crx` download: it hands it to its
 extension installer, which saves the file under the user's download directory and completes
 the row. The invalid packages the harness serves are gone afterwards. Manganese has no

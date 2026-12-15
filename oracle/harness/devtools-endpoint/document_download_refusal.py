@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 from queue import Queue
 import random
-from select import select
 import socket
 import ssl
 import sys
@@ -23,7 +22,7 @@ from time import monotonic, sleep
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from cdp import Cdp
 from document_cache_restart import browser_session, fixture
-from document_download_rows import ABANDONMENT_DEADLINE, Origin, rows
+from document_download_rows import ABANDONMENT_DEADLINE, Origin, ending, rows
 from document_referrer import stop
 from document_sniffing import H2_PREFACE, Relay, h2_frame, h2_string
 import tls_fixture
@@ -36,27 +35,12 @@ CACHEABLE = (('Cache-Control', 'max-age=3600'), ('ETag', '"e1"'), ('Last-Modifie
 ENCODED = gzip.compress(random.Random(1).randbytes(100_000), mtime=0)
 
 
-def attachment(kind: str, *framing: tuple[str, str], cacheable: bool = True) -> tuple[tuple[str, str], ...]:
-    cache = CACHEABLE if cacheable else (('Cache-Control', 'no-store'),)
-    return (('Content-Type', kind), ('Content-Disposition', 'attachment; filename="f.bin"'), *framing, *cache)
+def attachment(kind: str, *framing: tuple[str, str]) -> tuple[tuple[str, str], ...]:
+    return (('Content-Type', kind), ('Content-Disposition', 'attachment; filename="f.bin"'), *framing, *CACHEABLE)
 
 
 def declared(length: int) -> tuple[str, str]:
     return ('Content-Length', str(length))
-
-
-def send_unfinished(connection: socket.socket, response: bytes) -> str:
-    """Observe the peer closing even when it has stopped reading a large socket write."""
-    remaining = memoryview(response)
-    deadline = monotonic() + ABANDONMENT_DEADLINE
-    connection.setblocking(False)
-    while (timeout := deadline - monotonic()) > 0:
-        readable, writable, _ = select((connection,), (connection,) if remaining else (), (), timeout)
-        if readable:
-            return 'sent another request' if connection.recv(1) else 'abandoned'
-        if writable:
-            remaining = remaining[connection.send(remaining):]
-    return 'still being read'
 
 
 # How the origin answers a request for a range of a response it left unfinished; others ignore ranges.
@@ -72,9 +56,6 @@ RESPONSES = {
     'unsent': (200, attachment('application/zip', declared(5000)), b'', False),
     'partial': (200, attachment('application/zip', declared(100_000)), b'x' * 1000, False),
     'sniffed-partial': (200, attachment('application/octet-stream', declared(100_000)), b'x' * 2000, False),
-    # Cache-prefix length races cancellation. Disable caching and keep-alive draining for this case.
-    'large-partial': (200, attachment('application/zip', declared(3_900_000), ('Connection', 'close'), cacheable=False),
-                      b'x' * 3_800_000, False),
     'chunked-partial': (200, attachment('application/zip', ('Transfer-Encoding', 'chunked')), b'64\r\n' + b'x' * 100 + b'\r\n', False),
     'closing-partial': (200, attachment('application/zip', ('Connection', 'close')), b'x' * 100, False),
     'encoded-partial': (200, attachment('application/zip', declared(len(ENCODED)), ('Content-Encoding', 'gzip')), ENCODED[:5000], False),
@@ -99,20 +80,15 @@ class Handler(BaseHTTPRequestHandler):
         # Entered before the response so a browser can never outrun the record of this request.
         record = [name, seen, 'sent' if complete else 'still being read']
         self.server.requests.append(record)
-        if not complete:
-            self.server.unsettled += 1
-        response = f'{head}\r\n'.encode() + body
+        self.connection.sendall(f'{head}\r\n'.encode() + body)
+        if complete:
+            self.close_connection = False
+            return
+        self.server.unsettled += 1
         try:
-            if complete:
-                self.connection.sendall(response)
-                self.close_connection = False
-            else:
-                record[2] = send_unfinished(self.connection, response)
-        except ConnectionError:
-            record[2] = 'abandoned'
+            record[2] = ending(self.connection)
         finally:
-            if not complete:
-                self.server.settled.release()
+            self.server.settled.release()
 
     def ranged(self, answer: str) -> tuple[int, tuple[tuple[str, str], ...], bytes, bool]:
         if answer == 'replaced':
