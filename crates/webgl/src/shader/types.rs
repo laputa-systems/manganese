@@ -164,6 +164,59 @@ pub(super) struct StructDef {
     pub contains_sampler: bool,
     pub contains_array: bool,
     pub nesting_depth: usize,
+    pub private_components: Option<u64>,
+    pub uniform_bytes: Option<u64>,
+    pub uniform_vectors: Option<u64>,
+    pub sampler_count: Option<u64>,
+    pub slot_count: Option<usize>,
+}
+
+impl StructDef {
+    pub(super) fn new(
+        name: String,
+        symbol_id: usize,
+        fields: Vec<StructField>,
+        contains_sampler: bool,
+        contains_array: bool,
+        nesting_depth: usize,
+        existing: &[StructDef],
+    ) -> Self {
+        let mut private_components = Some(0u64);
+        let mut uniform_bytes = Some(0u64);
+        let mut uniform_vectors = Some(0u64);
+        let mut sampler_count = Some(0u64);
+        let mut slot_count = Some(0usize);
+        for f in &fields {
+            private_components = private_components.and_then(|s| {
+                s.checked_add(checked_private_components(f.ty, f.array_len, existing)?)
+            });
+            uniform_bytes = uniform_bytes.and_then(|s| {
+                s.checked_add(checked_uniform_bytes(f.ty, f.array_len, existing)?)
+            });
+            uniform_vectors = uniform_vectors.and_then(|s| {
+                s.checked_add(checked_uniform_vectors(f.ty, f.array_len, existing)?)
+            });
+            sampler_count = sampler_count.and_then(|s| {
+                s.checked_add(checked_sampler_count(f.ty, f.array_len, existing)?)
+            });
+            slot_count = slot_count.and_then(|s| {
+                s.checked_add(checked_slot_count(f.ty, f.array_len, existing)?)
+            });
+        }
+        Self {
+            name,
+            symbol_id,
+            fields,
+            contains_sampler,
+            contains_array,
+            nesting_depth,
+            private_components,
+            uniform_bytes,
+            uniform_vectors,
+            sampler_count,
+            slot_count,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,13 +276,7 @@ pub(super) const MAX_UNIFORM_BYTES: u64 = i32::MAX as u64;
 
 pub(super) fn checked_private_components(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<u64> {
     let base: u64 = match ty {
-        BaseType::Struct(id) => {
-            let mut sum = 0u64;
-            for f in &structs[id].fields {
-                sum = sum.checked_add(checked_private_components(f.ty, f.array_len, structs)?)?;
-            }
-            sum
-        }
+        BaseType::Struct(id) => structs[id].private_components?,
         _ => ty.components() as u64,
     };
     let count = array_len.unwrap_or(1) as u64;
@@ -238,13 +285,7 @@ pub(super) fn checked_private_components(ty: BaseType, array_len: Option<usize>,
 
 pub(super) fn checked_uniform_bytes(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<u64> {
     let base: u64 = match ty {
-        BaseType::Struct(id) => {
-            let mut sum = 0u64;
-            for f in &structs[id].fields {
-                sum = sum.checked_add(checked_uniform_bytes(f.ty, f.array_len, structs)?)?;
-            }
-            sum
-        }
+        BaseType::Struct(id) => structs[id].uniform_bytes?,
         BaseType::Mat(n) => (n as u64).checked_mul(16)?,
         _ => 16,
     };
@@ -254,13 +295,7 @@ pub(super) fn checked_uniform_bytes(ty: BaseType, array_len: Option<usize>, stru
 
 pub(super) fn checked_uniform_vectors(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<u64> {
     let base: u64 = match ty {
-        BaseType::Struct(id) => {
-            let mut sum = 0u64;
-            for f in &structs[id].fields {
-                sum = sum.checked_add(checked_uniform_vectors(f.ty, f.array_len, structs)?)?;
-            }
-            sum
-        }
+        BaseType::Struct(id) => structs[id].uniform_vectors?,
         t if t.is_sampler() => 0,
         BaseType::Mat(n) => n as u64,
         _ => 1,
@@ -271,13 +306,7 @@ pub(super) fn checked_uniform_vectors(ty: BaseType, array_len: Option<usize>, st
 
 pub(super) fn checked_sampler_count(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<u64> {
     let base: u64 = match ty {
-        BaseType::Struct(id) => {
-            let mut sum = 0u64;
-            for f in &structs[id].fields {
-                sum = sum.checked_add(checked_sampler_count(f.ty, f.array_len, structs)?)?;
-            }
-            sum
-        }
+        BaseType::Struct(id) => structs[id].sampler_count?,
         t if t.is_sampler() => 1,
         _ => 0,
     };
@@ -287,13 +316,7 @@ pub(super) fn checked_sampler_count(ty: BaseType, array_len: Option<usize>, stru
 
 pub(super) fn checked_slot_count(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<usize> {
     let base: usize = match ty {
-        BaseType::Struct(id) => {
-            let mut sum = 0usize;
-            for f in &structs[id].fields {
-                sum = sum.checked_add(checked_slot_count(f.ty, f.array_len, structs)?)?;
-            }
-            sum
-        }
+        BaseType::Struct(id) => structs[id].slot_count?,
         BaseType::Void => 0,
         _ => 1,
     };

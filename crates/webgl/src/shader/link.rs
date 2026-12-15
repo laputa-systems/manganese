@@ -20,81 +20,90 @@ struct VarDesc<'a> {
     structs: &'a [StructDef],
 }
 
+use std::collections::HashSet;
+
+fn format_target(kind: &str, root_name: &str, path: &[&str]) -> String {
+    if path.is_empty() {
+        format!("{kind} '{root_name}'")
+    } else {
+        format!("{kind} '{root_name}' member '{root_name}.{}'", path.join("."))
+    }
+}
+
 fn check_interface_match(
     kind: &str,
     root_name: &str,
-    member_path: Option<&str>,
     vs: VarDesc<'_>,
     fs: VarDesc<'_>,
     check_precision: bool,
 ) -> Result<(), String> {
-    check_interface_match_inner(kind, root_name, member_path, vs, fs, check_precision, None)
+    let mut path = Vec::new();
+    let mut memo = HashSet::new();
+    check_interface_match_inner(kind, root_name, &mut path, vs, fs, check_precision, false, &mut memo)
 }
 
-fn check_interface_match_inner(
+#[allow(clippy::too_many_arguments)]
+fn check_interface_match_inner<'a>(
     kind: &str,
     root_name: &str,
-    member_path: Option<&str>,
-    vs: VarDesc<'_>,
-    fs: VarDesc<'_>,
+    path: &mut Vec<&'a str>,
+    vs: VarDesc<'a>,
+    fs: VarDesc<'a>,
     check_precision: bool,
-    field_name_err: Option<&str>,
+    field_name_mismatch: bool,
+    memo: &mut HashSet<(usize, usize)>,
 ) -> Result<(), String> {
-    let target = match member_path {
-        Some(path) => format!("{kind} '{root_name}' member '{path}'"),
-        None => format!("{kind} '{root_name}'"),
-    };
-
-    // 1. Array-ness
     if vs.array_len.is_some() != fs.array_len.is_some() {
+        let target = format_target(kind, root_name, path);
         return Err(format!("Array-nesss of {target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 2. Base type (structs compared structurally below, not by stage-local ID)
     let both_struct = matches!((vs.ty, fs.ty), (BaseType::Struct(_), BaseType::Struct(_)));
     if !both_struct && vs.ty != fs.ty {
+        let target = format_target(kind, root_name, path);
         return Err(format!("Types of {target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 3. Array size
     if vs.array_len != fs.array_len {
+        let target = format_target(kind, root_name, path);
         return Err(format!("Array sizes of {target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 4. Field name (checked after type/array, before precision, matching ANGLE)
-    if let Some(parent_target) = field_name_err {
+    if field_name_mismatch {
+        let parent = &path[..path.len().saturating_sub(1)];
+        let parent_target = format_target(kind, root_name, parent);
         return Err(format!("Field names of {parent_target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 5. Precision (for uniforms, non-struct, non-bool, non-sampler)
     if check_precision
         && !both_struct
         && !matches!(vs.ty, BaseType::Bool | BaseType::BVec(_) | BaseType::Sampler2D | BaseType::SamplerCube)
         && vs.precision != fs.precision
     {
+        let target = format_target(kind, root_name, path);
         return Err(format!("Precisions of {target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 6. Struct name, field count, then each field recursively by structure
     if let (BaseType::Struct(v_id), BaseType::Struct(f_id)) = (vs.ty, fs.ty) {
+        if memo.contains(&(v_id, f_id)) {
+            return Ok(());
+        }
         let v_def = &vs.structs[v_id];
         let f_def = &fs.structs[f_id];
         if v_def.name != f_def.name {
+            let target = format_target(kind, root_name, path);
             return Err(format!("Structure names of {target} differ between VERTEX and FRAGMENT shaders.\n"));
         }
         if v_def.fields.len() != f_def.fields.len() {
+            let target = format_target(kind, root_name, path);
             return Err(format!("Field numbers of {target} differ between VERTEX and FRAGMENT shaders.\n"));
         }
         for (vf, ff) in v_def.fields.iter().zip(&f_def.fields) {
-            let child_path = match member_path {
-                Some(p) => format!("{p}.{}", vf.name),
-                None => format!("{root_name}.{}", vf.name),
-            };
-            let name_mismatch = (vf.name != ff.name).then_some(target.as_str());
-            check_interface_match_inner(
+            path.push(vf.name.as_str());
+            let res = check_interface_match_inner(
                 kind,
                 root_name,
-                Some(&child_path),
+                path,
                 VarDesc {
                     ty: vf.ty,
                     array_len: vf.array_len,
@@ -108,9 +117,13 @@ fn check_interface_match_inner(
                     structs: fs.structs,
                 },
                 check_precision,
-                name_mismatch,
-            )?;
+                vf.name != ff.name,
+                memo,
+            );
+            path.pop();
+            res?;
         }
+        memo.insert((v_id, f_id));
     }
 
     Ok(())
@@ -135,7 +148,6 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
             if let Err(err) = check_interface_match(
                 "uniform",
                 name,
-                None,
                 VarDesc { ty: vvar.ty, array_len: vvar.array_len, precision: vvar.precision, structs: &vertex.structs },
                 VarDesc { ty: fvar.ty, array_len: fvar.array_len, precision: fvar.precision, structs: &fragment.structs },
                 both_used,
@@ -162,7 +174,6 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         let match_res = check_interface_match(
             "varying",
             name,
-            None,
             VarDesc { ty: vvar.ty, array_len: vvar.array_len, precision: vvar.precision, structs: &vertex.structs },
             VarDesc { ty: fvar.ty, array_len: fvar.array_len, precision: fvar.precision, structs: &fragment.structs },
             false,

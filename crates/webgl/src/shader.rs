@@ -821,6 +821,45 @@ mod tests {
     }
 
     #[test]
+    fn struct_traversal_memoized_and_checked_overflow() {
+        let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
+        let mut wide = String::from("struct S0{float a;};\n");
+        for lvl in 1..=3 {
+            wide.push_str(&format!("struct S{lvl}{{"));
+            for k in 0..100 {
+                wide.push_str(&format!("S{} f{k};", lvl - 1));
+            }
+            wide.push_str("};\n");
+        }
+        let wide_vs = format!("{wide}uniform S3 u;void main(){{gl_Position=vec4(u.f0.f0.f0.a);}}");
+        let wide_fs = format!("precision highp float;{wide}uniform S3 u;void main(){{gl_FragColor=vec4(u.f0.f0.f0.a);}}");
+
+        let mut deep = String::from("struct S0{float x;};\n");
+        for lvl in 1..=40 {
+            deep.push_str(&format!("struct S{lvl}{{S{} a;S{} b;}};\n", lvl - 1, lvl - 1));
+        }
+        deep.push_str("void main(){S40 s;gl_Position=vec4(1.);}");
+
+        let overflow_vs = "struct S{mat4 a[1000000];};uniform S u[1000000];void main(){u[999999].a[0];gl_Position=vec4(1.);}";
+        let overflow_lval = "struct S{mat4 a[1000000];};void main(){S s[1000000];s[999999].a[0]=mat4(1.);gl_Position=vec4(1.);}";
+
+        let t0 = std::time::Instant::now();
+        let _ = Program::diagnostics(&wide_vs, &wide_fs);
+        assert!(t0.elapsed().as_secs_f32() < 1.0, "wide struct link took {:?}", t0.elapsed());
+
+        let t1 = std::time::Instant::now();
+        let d = Program::diagnostics(&deep, fs);
+        assert!(!d[0].0);
+        assert!(t1.elapsed().as_secs_f32() < 1.0, "deep struct took {:?}", t1.elapsed());
+
+        let t2 = std::time::Instant::now();
+        let d1 = Program::diagnostics(overflow_vs, fs);
+        let d2 = Program::diagnostics(overflow_lval, fs);
+        assert!(!d1[0].0 && !d2[0].0);
+        assert!(t2.elapsed().as_secs_f32() < 1.0, "overflow check took {:?}", t2.elapsed());
+    }
+
+    #[test]
     fn preprocessor_work_budget_and_diagnostic_cap() {
         let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
         let mut empty_bomb = String::from("#define A0\n");

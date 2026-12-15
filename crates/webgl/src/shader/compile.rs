@@ -178,6 +178,7 @@ pub(super) struct Compiler<'a> {
     next_def_order: usize,
     next_symbol_id: usize,
     bounded_for_draw: bool,
+    fatal_nesting: bool,
     const_slots: HashMap<usize, ConstVal>,
 }
 
@@ -226,11 +227,12 @@ impl<'a> Compiler<'a> {
             next_def_order: 0,
             next_symbol_id: 3001,
             bounded_for_draw: true,
+            fatal_nesting: false,
             const_slots: HashMap::new(),
         };
         c.init_builtins();
         for item in items {
-            if c.diagnostics.capped() {
+            if c.diagnostics.capped() || c.fatal_nesting {
                 break;
             }
             let _ = c.compile_top_item(item);
@@ -270,18 +272,20 @@ impl<'a> Compiler<'a> {
             self.declare_builtin(name, Storage::Const, BaseType::Int, None, Some(Precision::Medium), Some(ConstVal::scalar_int(val)));
         }
         let dr_id = self.stage.structs.len();
-        self.stage.structs.push(StructDef {
-            name: "gl_DepthRangeParameters".to_owned(),
-            symbol_id: 0,
-            fields: vec![
+        let dr_def = StructDef::new(
+            "gl_DepthRangeParameters".to_owned(),
+            0,
+            vec![
                 StructField { name: "near".to_owned(), ty: BaseType::Float, precision: Some(Precision::High), array_len: None },
                 StructField { name: "far".to_owned(), ty: BaseType::Float, precision: Some(Precision::High), array_len: None },
                 StructField { name: "diff".to_owned(), ty: BaseType::Float, precision: Some(Precision::High), array_len: None },
             ],
-            contains_sampler: false,
-            contains_array: false,
-            nesting_depth: 1,
-        });
+            false,
+            false,
+            1,
+            &self.stage.structs,
+        );
+        self.stage.structs.push(dr_def);
         self.scopes[0].structs.insert("gl_DepthRangeParameters".to_owned(), dr_id);
         let dr_slot = self.alloc_slots(3).unwrap();
         self.stage.values[dr_slot][0] = 0.;
@@ -564,6 +568,8 @@ impl<'a> Compiler<'a> {
                         &format!("Reference of struct type {sname} exceeds maximum allowed nesting level of 4"),
                         &fd.name,
                     );
+                    self.fatal_nesting = true;
+                    return None;
                 }
                 let array_len = if let Some((ref expr, bloc)) = fd.array_size {
                     contains_array = true;
@@ -583,14 +589,16 @@ impl<'a> Compiler<'a> {
         let symbol_id = self.next_symbol_id;
         self.next_symbol_id += 1;
         let name = decl.name.as_ref().map_or_else(String::new, |(n, _)| n.clone());
-        self.stage.structs.push(StructDef {
-            name: name.clone(),
+        let def = StructDef::new(
+            name.clone(),
             symbol_id,
             fields,
             contains_sampler,
             contains_array,
-            nesting_depth: 1 + max_child_depth,
-        });
+            1 + max_child_depth,
+            &self.stage.structs,
+        );
+        self.stage.structs.push(def);
         if !name.is_empty() {
             self.scopes.last_mut().unwrap().structs.insert(name, id);
         }
@@ -2356,12 +2364,11 @@ impl<'a> Compiler<'a> {
                             }
                             return None;
                         }
-                        let offset = i.saturating_mul(elem_slots);
-                        let slot = if b.slot + offset + elem_slots <= self.stage.values.len() {
-                            b.slot + offset
-                        } else {
-                            b.slot
-                        };
+                        let slot = i
+                            .checked_mul(elem_slots)
+                            .and_then(|off| b.slot.checked_add(off))
+                            .filter(|&s| s.checked_add(elem_slots).is_some_and(|e| e <= self.stage.values.len()))
+                            .unwrap_or(b.slot);
                         return Some(ValExpr {
                             ty: b.ty,
                             array_len: None,
@@ -2497,11 +2504,11 @@ impl<'a> Compiler<'a> {
                         return Some(b);
                     };
                     let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
-                    let slot = if b.slot + offset + sc <= self.stage.values.len() {
-                        b.slot + offset
-                    } else {
-                        b.slot
-                    };
+                    let slot = b
+                        .slot
+                        .checked_add(offset)
+                        .filter(|&s| s.checked_add(sc).is_some_and(|e| e <= self.stage.values.len()))
+                        .unwrap_or(b.slot);
                     return Some(ValExpr {
                         ty: f.ty,
                         array_len: f.array_len,
@@ -2575,7 +2582,8 @@ impl<'a> Compiler<'a> {
             if f.name == name {
                 return Some((offset, f.clone()));
             }
-            offset = offset.saturating_add(checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1));
+            let fslots = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1);
+            offset = offset.checked_add(fslots)?;
         }
         self.diagnostics.error(loc, " no such field in structure", name);
         None
@@ -3463,9 +3471,13 @@ impl<'a> Compiler<'a> {
                     let (offset, f) = self.find_struct_field(id, field, *field_loc)?;
                     let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
                     let target = match base_target {
-                        LValueTarget::Static { slot, .. } => LValueTarget::Static { slot: slot + offset, slot_count: sc },
+                        LValueTarget::Static { slot, .. } => {
+                            let s = slot.checked_add(offset)?;
+                            LValueTarget::Static { slot: s, slot_count: sc }
+                        }
                         LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset, .. } => {
-                            LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset: field_offset + offset, slot_count: sc }
+                            let fo = field_offset.checked_add(offset)?;
+                            LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset: fo, slot_count: sc }
                         }
                         _ => {
                             self.diagnostics.error(*field_loc, "unsupported nested dynamic l-value", field);
@@ -3578,10 +3590,11 @@ impl<'a> Compiler<'a> {
                             }
                             return None;
                         }
+                        let elem_slot = i.checked_mul(elem_slots).and_then(|off| base_slot.checked_add(off))?;
                         let info = ValExpr {
                             ty: base_info.ty,
                             array_len: None,
-                            slot: base_slot + i * elem_slots,
+                            slot: elem_slot,
                             slot_count: elem_slots,
                             precision: base_info.precision,
                             is_const: false,
@@ -3592,7 +3605,7 @@ impl<'a> Compiler<'a> {
                             non_const_var: base_info.non_const_var,
                             cmp_lhs: None,
                         };
-                        return Some((LValueTarget::Static { slot: base_slot + i * elem_slots, slot_count: elem_slots }, info));
+                        return Some((LValueTarget::Static { slot: elem_slot, slot_count: elem_slots }, info));
                     }
                     if let Some((vname, vloc)) = idx.non_const_var {
                         self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
