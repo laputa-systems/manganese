@@ -58,6 +58,7 @@ enum Op {
         cond_ops: Vec<Op>,
         step: Vec<Op>,
         body: Vec<Op>,
+        iterations: usize,
     },
     Call(usize),
     Break,
@@ -76,7 +77,7 @@ enum Flow {
     Exhausted,
 }
 
-pub(super) const MAX_DRAW_WORK: usize = 6_000_000;
+pub(super) const MAX_DRAW_WORK: usize = 1_500_000_000;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
 
@@ -247,7 +248,7 @@ fn execute<'a>(
                         suspended = true;
                         break;
                     }
-                    Op::Loop { init, cond_slot, cond_ops, step, body } => {
+                    Op::Loop { init, cond_slot, cond_ops, step, body, .. } => {
                         if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
                             flow = Flow::Exhausted;
                             break;
@@ -407,6 +408,55 @@ fn execute<'a>(
             }
         }
     }
+}
+
+fn sequence_work(code: &[Op], functions: &[Vec<Op>], memo: &mut [Option<usize>], depth: usize) -> usize {
+    let mut total = 0usize;
+    for op in code {
+        let cost = match op {
+            Op::Set(..) | Op::Break | Op::Continue | Op::Return | Op::Discard => 1,
+            Op::Charge(cost) => (*cost).max(1),
+            Op::Zero { count, .. }
+            | Op::Copy { count, .. }
+            | Op::LoadSlots { count, .. }
+            | Op::StoreSlots { count, .. } => (*count).max(1),
+            Op::LoadIndexed { elem_slots, .. } => (*elem_slots).max(1),
+            Op::Branch(_, yes, no) => 1usize.saturating_add(
+                sequence_work(yes, functions, memo, depth)
+                    .max(sequence_work(no, functions, memo, depth)),
+            ),
+            Op::Loop { init, cond_ops, step, body, iterations, .. } => {
+                let init_work = sequence_work(init, functions, memo, depth);
+                let cond_work = sequence_work(cond_ops, functions, memo, depth);
+                let step_work = sequence_work(step, functions, memo, depth);
+                let body_work = sequence_work(body, functions, memo, depth);
+                let checks = iterations.saturating_add(1);
+                1usize.saturating_add(init_work)
+                    .saturating_add(checks.saturating_mul(cond_work.saturating_add(1)))
+                    .saturating_add(iterations.saturating_mul(body_work.saturating_add(step_work)))
+            }
+            Op::Call(fid) => {
+                let callee = if let Some(work) = memo[*fid] {
+                    work
+                } else if depth >= MAX_CALL_DEPTH {
+                    usize::MAX / 4
+                } else {
+                    memo[*fid] = Some(usize::MAX / 4);
+                    let work = sequence_work(&functions[*fid], functions, memo, depth + 1);
+                    memo[*fid] = Some(work);
+                    work
+                };
+                1usize.saturating_add(callee)
+            }
+        };
+        total = total.saturating_add(cost);
+    }
+    total
+}
+
+fn static_work_bound(stage: &Stage) -> usize {
+    let mut memo = vec![None; stage.functions.len()];
+    sequence_work(&stage.code, &stage.functions, &mut memo, 0)
 }
 
 enum RunOutcome {
@@ -576,8 +626,13 @@ pub struct Program {
     fragment: Stage,
     varyings: Vec<(usize, usize, usize)>,
     attrib_locations: [Option<String>; 16],
+    vertex_work_bound: usize,
+    fragment_work_bound: usize,
+    fragment_input_dependent: bool,
     draw_budget: usize,
+    draw_budget_cap: usize,
     draw_exhausted: bool,
+    cached_fragment: Option<Option<[f32; 4]>>,
 }
 
 impl std::fmt::Debug for Program {
@@ -598,8 +653,16 @@ impl Program {
     }
 
     pub(super) fn begin_draw(&mut self) {
-        self.draw_budget = MAX_DRAW_WORK;
-        self.draw_exhausted = false;
+        self.draw_budget = self.draw_budget_cap;
+        self.cached_fragment = None;
+        let invocation_limit = self.draw_budget_cap / (crate::SIDE * crate::SIDE);
+        self.draw_exhausted = self.vertex_work_bound > invocation_limit
+            || self.fragment_work_bound > invocation_limit;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_draw_budget_cap(&mut self, budget: usize) {
+        self.draw_budget_cap = budget;
     }
 
     pub(super) fn draw_exhausted(&self) -> bool {
@@ -634,36 +697,43 @@ impl Program {
             .collect();
         active.sort_by_key(|(_, var)| var.order);
         let mut used_locs = [false; 16];
-        let mut assigned: Vec<(usize, usize, usize)> = Vec::new();
-        let mut unbound: Vec<(usize, usize, usize)> = Vec::new();
+        let mut assigned: Vec<(usize, usize, BaseType)> = Vec::new();
+        let mut unbound: Vec<(usize, usize, BaseType)> = Vec::new();
         for (name, var) in active {
             let slot = var.slot?;
-            let comps = var.ty.components();
-            let slots_needed = var.ty.attribute_slots();
+            let ty = var.ty;
+            let slots_needed = ty.attribute_slots();
             let bound = bindings.iter().position(|binding| binding.as_deref() == Some(name.as_str()));
             if let Some(loc) = bound
                 && loc.checked_add(slots_needed).is_some_and(|end| end <= 16)
                 && (loc..loc + slots_needed).all(|l| !used_locs[l])
             {
                 used_locs[loc..loc + slots_needed].fill(true);
-                assigned.push((loc, slot, comps));
+                assigned.push((loc, slot, ty));
             } else {
-                unbound.push((slots_needed, slot, comps));
+                unbound.push((slots_needed, slot, ty));
             }
         }
-        for (slots_needed, slot, comps) in unbound {
+        for (slots_needed, slot, ty) in unbound {
             if let Some(loc) = (0..=16usize.saturating_sub(slots_needed))
                 .find(|&start| (start..start + slots_needed).all(|l| !used_locs[l]))
             {
                 used_locs[loc..loc + slots_needed].fill(true);
-                assigned.push((loc, slot, comps));
+                assigned.push((loc, slot, ty));
             }
         }
-        for (loc, slot, comps) in assigned {
+        for (loc, slot, ty) in assigned {
             let default = [0., 0., 0., 1.];
-            let src = locations.get(loc).copied().unwrap_or(default);
-            let n = comps.min(4);
-            stage.values[slot][..n].copy_from_slice(&src[..n]);
+            if let BaseType::Mat(n) = ty {
+                for column in 0..n {
+                    let src = locations.get(loc + column).copied().unwrap_or(default);
+                    stage.values[slot][column * n..(column + 1) * n].copy_from_slice(&src[..n]);
+                }
+            } else {
+                let src = locations.get(loc).copied().unwrap_or(default);
+                let n = ty.components().min(4);
+                stage.values[slot][..n].copy_from_slice(&src[..n]);
+            }
         }
         let position = match stage.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(pos) => pos,
@@ -719,6 +789,9 @@ impl Program {
                 found = true;
             }
         }
+        if found {
+            self.cached_fragment = None;
+        }
         found.then_some(())
     }
 
@@ -729,68 +802,103 @@ impl Program {
         })
     }
 
-    /// Upload one float, vector or column-major matrix to all declaring stages.
-    pub fn uniform(&mut self, name: &str, data: &[f32]) -> Option<()> {
+    fn update_uniform(&mut self, name: &str, mut update: impl FnMut(&mut Stage, usize, BaseType) -> Option<()>) -> Option<()> {
         let mut found = false;
         for stage in [&mut self.vertex, &mut self.fragment] {
             if let Some((slot, ty, _)) = resolve_uniform_path(stage, name) {
-                if ty.is_sampler() || data.len() != ty.components() {
-                    return None;
-                }
-                if matches!(ty, BaseType::Int | BaseType::IVec(_)) {
-                    for (i, &val) in data.iter().enumerate() {
-                        let lane = i32_to_lane(val.trunc() as i32);
-                        stage.initial_values[slot][i] = lane;
-                        stage.values[slot][i] = lane;
-                    }
-                } else if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
-                    for (i, &val) in data.iter().enumerate() {
-                        let lane = if val != 0. { 1. } else { 0. };
-                        stage.initial_values[slot][i] = lane;
-                        stage.values[slot][i] = lane;
-                    }
-                } else {
-                    stage.initial_values[slot][..data.len()].copy_from_slice(data);
-                    stage.values[slot][..data.len()].copy_from_slice(data);
-                }
+                update(stage, slot, ty)?;
                 found = true;
             }
+        }
+        if found {
+            self.cached_fragment = None;
         }
         found.then_some(())
     }
 
-    /// Upload one integer or boolean scalar/vector uniform with exact 32-bit integer values.
-    pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
-        let mut found = false;
-        for stage in [&mut self.vertex, &mut self.fragment] {
-            if let Some((slot, ty, _)) = resolve_uniform_path(stage, name) {
-                if ty.is_sampler() {
-                    if data.len() != 1 || data[0] < 0 || data[0] > 1 {
-                        return None;
-                    }
-                    stage.initial_values[slot][0] = data[0] as f32;
-                    stage.values[slot][0] = data[0] as f32;
-                    found = true;
-                    continue;
-                }
-                if !matches!(ty, BaseType::Int | BaseType::IVec(_) | BaseType::Bool | BaseType::BVec(_))
-                    || data.len() != ty.components()
-                {
-                    return None;
-                }
+    /// Upload one float, boolean, vector or column-major matrix to all declaring stages.
+    pub fn uniform(&mut self, name: &str, data: &[f32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if !matches!(ty, BaseType::Float | BaseType::Vec(_) | BaseType::Mat(_) | BaseType::Bool | BaseType::BVec(_))
+                || data.len() != ty.components()
+            {
+                return None;
+            }
+            if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
                 for (i, &val) in data.iter().enumerate() {
-                    let lane = if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
-                        if val != 0 { 1. } else { 0. }
-                    } else {
-                        i32_to_lane(val)
-                    };
+                    let lane = if val != 0. { 1. } else { 0. };
                     stage.initial_values[slot][i] = lane;
                     stage.values[slot][i] = lane;
                 }
-                found = true;
+            } else {
+                stage.initial_values[slot][..data.len()].copy_from_slice(data);
+                stage.values[slot][..data.len()].copy_from_slice(data);
             }
-        }
-        found.then_some(())
+            Some(())
+        })
+    }
+
+    /// Upload a scalar or vector uniform as WebGL `uniform1f` through `uniform4f` do.
+    pub fn uniform_f(&mut self, name: &str, data: &[f32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if !matches!(ty, BaseType::Float | BaseType::Vec(_) | BaseType::Bool | BaseType::BVec(_))
+                || data.len() != ty.components()
+            {
+                return None;
+            }
+            if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
+                for (i, &val) in data.iter().enumerate() {
+                    let lane = if val != 0. { 1. } else { 0. };
+                    stage.initial_values[slot][i] = lane;
+                    stage.values[slot][i] = lane;
+                }
+            } else {
+                stage.initial_values[slot][..data.len()].copy_from_slice(data);
+                stage.values[slot][..data.len()].copy_from_slice(data);
+            }
+            Some(())
+        })
+    }
+
+    /// Upload a 2x2 matrix uniform as WebGL `uniformMatrix2fv` does.
+    pub fn uniform_matrix2(&mut self, name: &str, data: &[f32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if ty != BaseType::Mat(2) || data.len() != 4 {
+                return None;
+            }
+            stage.initial_values[slot][..4].copy_from_slice(data);
+            stage.values[slot][..4].copy_from_slice(data);
+            Some(())
+        })
+    }
+
+    /// Upload one integer or boolean scalar/vector uniform with exact 32-bit integer values.
+    pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if ty.is_sampler() {
+                if data.len() != 1 || data[0] < 0 {
+                    return None;
+                }
+                stage.initial_values[slot][0] = data[0] as f32;
+                stage.values[slot][0] = data[0] as f32;
+                return Some(());
+            }
+            if !matches!(ty, BaseType::Int | BaseType::IVec(_) | BaseType::Bool | BaseType::BVec(_))
+                || data.len() != ty.components()
+            {
+                return None;
+            }
+            for (i, &val) in data.iter().enumerate() {
+                let lane = if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
+                    if val != 0 { 1. } else { 0. }
+                } else {
+                    i32_to_lane(val)
+                };
+                stage.initial_values[slot][i] = lane;
+                stage.values[slot][i] = lane;
+            }
+            Some(())
+        })
     }
 
     pub(super) fn vertex(&mut self, texture: &Units, depth_range: [f32; 2], attributes: &[(&str, &[f32])])
@@ -836,6 +944,11 @@ impl Program {
         if self.draw_exhausted {
             return None;
         }
+        if !self.fragment_input_dependent
+            && let Some(result) = self.cached_fragment
+        {
+            return result;
+        }
         self.fragment.reset_invocation(depth_range);
         if let Some(slot) = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot) {
             self.fragment.values[slot][..4].copy_from_slice(&frag_coord);
@@ -851,14 +964,18 @@ impl Program {
                 *value = inputs.next().expect("linked varying component");
             }
         }
-        match self.fragment.run(texture, &mut self.draw_budget) {
+        let result = match self.fragment.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(color) => Some(color),
             RunOutcome::Discard => None,
             RunOutcome::Exhausted => {
                 self.draw_exhausted = true;
-                None
+                return None;
             }
+        };
+        if !self.fragment_input_dependent {
+            self.cached_fragment = Some(result);
         }
+        result
     }
 }
 
@@ -972,6 +1089,35 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(draw_test_quad(&mut ctx).is_none(), "non-terminating loop must exhaust per-draw budget");
         assert!(t0.elapsed().as_secs_f64() < 1.0, "non-terminating loop took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn finite_257_and_decrementing_loops_compile_and_match_hydrogen() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let cases = [
+            (
+                "precision highp float;void main(){int s=0;for(int i=0;i<257;i++){s+=1;}gl_FragColor=vec4(float(s)/1024.,0.,0.,1.);}",
+                [257. / 1024., 0., 0., 1.],
+            ),
+            (
+                "precision highp float;void main(){int s=0;for(int i=3;i>0;i--){s+=1;}gl_FragColor=vec4(float(s)/4.,0.,0.,1.);}",
+                [0.75, 0., 0., 1.],
+            ),
+        ];
+        for (fragment, expected) in cases {
+            let [v, f, l] = Program::diagnostics(vs, fragment);
+            assert!(v.0 && f.0 && l.0, "{:?}", (v, f, l));
+            assert!(v.1.is_empty() && f.1.is_empty() && l.1.is_empty());
+            let mut program = Program::link(vs, fragment).unwrap();
+            assert_eq!(
+                program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+                Some(expected)
+            );
+        }
+        let infinite = "precision highp float;void main(){int s=0;for(int i=0;i<2;i--){s+=1;}gl_FragColor=vec4(float(s),0.,0.,1.);}";
+        let [v, f, l] = Program::diagnostics(vs, infinite);
+        assert!(v.0 && f.0 && l.0);
+        assert!(v.1.is_empty() && f.1.is_empty() && l.1.is_empty());
     }
 
     #[test]
@@ -1205,7 +1351,7 @@ mod tests {
             let d = Program::diagnostics(src, fs);
             let elapsed = start.elapsed();
             assert!(!d[0].0, "{label} should fail compilation");
-            assert!(d[0].1.len() <= 70_000, "{label} log exceeded cap: {} bytes", d[0].1.len());
+            assert!(d[0].1.len() <= 65_536, "{label} log exceeded cap: {} bytes", d[0].1.len());
             assert!(elapsed.as_secs_f32() < 1.0, "{label} took {:?}", elapsed);
         }
     }
@@ -1274,7 +1420,7 @@ mod tests {
             VERTEX,
             "precision highp float;uniform int u;void main(){int a=u+1-u;int b=65536;int c=b*b;gl_FragColor=vec4(float(a)*.5,float(c),0.,1.);}",
         ).unwrap();
-        p.uniform("u", &[16777216.0]).unwrap();
+        p.uniform_i("u", &[16777216]).unwrap();
         assert_eq!(
             p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
             Some([0.5, 0., 0., 1.])
@@ -1306,7 +1452,7 @@ mod tests {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
+            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
         let p2 = Program::link(vs, bulk).unwrap();
         ctx.use_program(p2);
         let t1 = std::time::Instant::now();
@@ -1327,6 +1473,106 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(draw_test_quad(&mut ctx).is_none());
         assert!(t0.elapsed().as_secs_f64() < 1.0, "struct equality loop took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn uniform_pairings_match_webgl_setter_families() {
+        let vs = "attribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}";
+        let mut program = Program::link(vs, "precision highp float;uniform int i;void main(){gl_FragColor=vec4(float(i)*.25,0.,0.,1.);}").unwrap();
+        program.uniform_i("i", &[3]).unwrap();
+        assert!(program.uniform("i", &[1.0]).is_none());
+        assert!(program.uniform_f("i", &[1.0]).is_none());
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0.75, 0., 0., 1.])
+        );
+        let mut program = Program::link(vs, "precision highp float;uniform bool b;void main(){gl_FragColor=vec4(b?1.:0.,0.,0.,1.);}").unwrap();
+        program.uniform("b", &[f32::NAN]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([1., 0., 0., 1.])
+        );
+        let mut program = Program::link(vs, "precision highp float;uniform mat2 m;void main(){gl_FragColor=vec4(m[0],m[1]);}").unwrap();
+        assert!(program.uniform_f("m", &[0.25, 0.5, 0.75, 1.0]).is_none());
+        assert!(program.uniform_i("m", &[1, 2, 3, 4]).is_none());
+        assert!(program.uniform_matrix2("m", &[0.25, 0.5, 0.75]).is_none());
+        program.uniform_matrix2("m", &[0.25, 0.5, 0.75, 1.0]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0.25, 0.5, 0.75, 1.])
+        );
+        let mut program = Program::link(vs, "precision highp float;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,vec2(.5));}").unwrap();
+        assert!(program.uniform_i("s", &[-1]).is_none());
+        program.uniform_i("s", &[5]).unwrap();
+        let texture = crate::Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap();
+        program.begin_draw();
+        assert_eq!(
+            program.fragment(&[Some(texture), None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0., 0., 0., 1.])
+        );
+    }
+
+    #[test]
+    fn matrix_attributes_upload_each_column_from_its_location() {
+        let quad = [
+            ([-1., -1., 0., 1.], [0., 0., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., 1., 0., 1.], [1., 1., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+        ];
+        let render = |vertex: &str| {
+            let fragment = "precision highp float;varying highp vec4 v;void main(){gl_FragColor=v;}";
+            let mut program = Program::link(vertex, fragment).unwrap();
+            program.bind_attrib_location(0, "position").unwrap();
+            program.bind_attrib_location(1, "texcoord").unwrap();
+            let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            gl.use_program(program);
+            gl.clear([0; 4]);
+            let vertices: Vec<[(usize, &[f32]); 2]> = quad
+                .iter()
+                .map(|(clip, uv)| [(0, &clip[..]), (1, &uv[..])])
+                .collect();
+            let inputs: Vec<&[(usize, &[f32])]> = vertices.iter().map(|v| &v[..]).collect();
+            gl.draw_primitives_by_location(Primitive::Triangles, &inputs).unwrap();
+            gl.read_pixels([0, 0, 16, 16]).unwrap()
+        };
+        let matrix2 = "attribute mat2 position;varying highp vec4 v;void main(){v=vec4(position[0]*.5+.5,position[1]);gl_Position=vec4(position[0],0.,1.);}";
+        let vector2 = "attribute vec4 position;attribute vec4 texcoord;varying highp vec4 v;void main(){v=vec4(position.xy*.5+.5,texcoord.xy);gl_Position=vec4(position.xy,0.,1.);}";
+        assert_eq!(render(matrix2), render(vector2));
+
+        let matrix3 = "attribute mat3 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[1].y);gl_Position=vec4(position[0].xy,0.,1.);}";
+        let vector3 = "attribute vec4 position;attribute vec4 texcoord;varying highp vec4 v;void main(){v=vec4(position.x*.5+.5,texcoord.x,.5,texcoord.y);gl_Position=vec4(position.xy,0.,1.);}";
+        assert_eq!(render(matrix3), render(vector3));
+
+        let matrix4 = "attribute mat4 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[3].w);gl_Position=vec4(position[0].xy,0.,1.);}";
+        let vector4 = "attribute vec4 position;attribute vec4 texcoord;varying highp vec4 v;void main(){v=vec4(position.x*.5+.5,texcoord.x,.5,1.);gl_Position=vec4(position.xy,0.,1.);}";
+        assert_eq!(render(matrix4), render(vector4));
+    }
+
+    #[test]
+    fn v15_nested_64_loop_fits_budget_with_headroom() {
+        let vs = "attribute vec2 position;attribute vec2 texcoord;varying highp vec2 uv;void main(){uv=texcoord;gl_Position=vec4(position,0.,1.);}";
+        let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<64;i++)for(int j=0;j<64;j++)for(int k=0;k<64;k++)s+=1.;gl_FragColor=vec4(s/262144.,0.,0.,1.);}";
+        let mut program = Program::link(vs, fs).unwrap();
+        program.begin_draw();
+        let before = program.draw_budget;
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([1., 0., 0., 1.])
+        );
+        let per_fragment = before - program.draw_budget;
+        let weighted_cost = per_fragment * (crate::SIDE * crate::SIDE);
+        assert!(MAX_DRAW_WORK >= weighted_cost * 4, "budget {MAX_DRAW_WORK} < 4 * {weighted_cost}");
+
+        program.bind_attrib_location(0, "position").unwrap();
+        program.bind_attrib_location(1, "texcoord").unwrap();
+        let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([0; 4]);
+        assert!(draw_test_quad(&mut gl).is_some());
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [255, 0, 0, 255].repeat(256));
     }
 
     #[test]

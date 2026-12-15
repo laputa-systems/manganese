@@ -1536,6 +1536,7 @@ impl<'a> Compiler<'a> {
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             return None;
         }
+        let init_const = init_val.const_val;
 
         let idx_slot = self.alloc()?;
         init_ops.push(Op::Copy { dst: idx_slot, src: init_val.slot, count: 1 });
@@ -1603,6 +1604,7 @@ impl<'a> Compiler<'a> {
             self.pop_scope();
             return None;
         }
+        let bound_const = rhs_val.const_val;
         let cond_slot = self.alloc()?;
         let rhs_slot = rhs_val.slot;
         let cmp_op_copy = *cmp_op;
@@ -1642,6 +1644,8 @@ impl<'a> Compiler<'a> {
             return None;
         };
         let mut step_ops = Vec::new();
+        let mut delta_int = 0i32;
+        let mut delta_float = 0f32;
         match &step_expr.kind {
             ExprKind::PostIncDec { expr, .. } | ExprKind::Unary { op: UnaryOp::PreInc | UnaryOp::PreDec, expr, .. } => {
                 let inc = match &step_expr.kind {
@@ -1652,11 +1656,13 @@ impl<'a> Compiler<'a> {
                 if let ExprKind::Ident(n) = &expr.kind && n == &d.name {
                     if is_int_loop {
                         let di: i32 = if inc { 1 } else { -1 };
+                        delta_int = di;
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                             lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
                         })));
                     } else {
                         let delta = if inc { 1. } else { -1. };
+                        delta_float = delta;
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
                     }
                 } else {
@@ -1700,12 +1706,14 @@ impl<'a> Compiler<'a> {
                 if is_int_loop {
                     let raw = sc.as_int().unwrap_or(0);
                     let di = if *op == AssignOp::Add { raw } else { raw.wrapping_neg() };
+                    delta_int = di;
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                         lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
                     })));
                 } else {
                     let raw = match sc { ConstVal::Float(a, _) => a[0], _ => 0. };
                     let delta = if *op == AssignOp::Add { raw } else { -raw };
+                    delta_float = delta;
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
                 }
             }
@@ -1735,12 +1743,19 @@ impl<'a> Compiler<'a> {
         self.pop_scope();
         res?;
 
+        let iterations = match (init_const, bound_const) {
+            (Some(init_const), Some(bound_const)) => {
+                loop_iterations(idx_ty, init_const, cmp_op_copy, bound_const, delta_int, delta_float)
+            }
+            _ => usize::MAX / 4,
+        };
         code.push(Op::Loop {
             init: init_ops,
             cond_slot,
             cond_ops,
             step: step_ops,
             body: body_ops,
+            iterations,
         });
         Some(())
     }
@@ -3908,6 +3923,68 @@ impl<'a> Compiler<'a> {
         }
         Some(())
     }
+}
+
+fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, delta_int: i32, delta_float: f32) -> usize {
+    let huge = usize::MAX / 4;
+    if ty == BaseType::Int {
+        let Some(start) = init.as_int() else { return huge };
+        let Some(limit) = bound.as_int() else { return huge };
+        let (a, b, d) = (start as i128, limit as i128, delta_int as i128);
+        let count = match op {
+            BinaryOp::Lt if a < b => (d > 0).then(|| ((b - a - 1) / d + 1) as u128),
+            BinaryOp::Lt => Some(0),
+            BinaryOp::Le if a <= b => (d > 0).then(|| ((b - a) / d + 1) as u128),
+            BinaryOp::Le => Some(0),
+            BinaryOp::Gt if a > b => (d < 0).then(|| ((a - b - 1) / (-d) + 1) as u128),
+            BinaryOp::Gt => Some(0),
+            BinaryOp::Ge if a >= b => (d < 0).then(|| ((a - b) / (-d) + 1) as u128),
+            BinaryOp::Ge => Some(0),
+            BinaryOp::Eq if a != b => Some(0),
+            BinaryOp::Eq if d == 0 => None,
+            BinaryOp::Eq => Some(1),
+            BinaryOp::Ne if d == 0 => if a == b { Some(0) } else { None },
+            BinaryOp::Ne => {
+                let mut cur = a;
+                let mut count = 0u128;
+                loop {
+                    if cur == b {
+                        break;
+                    }
+                    count += 1;
+                    if count > 4096 {
+                        return huge;
+                    }
+                    cur = cur.wrapping_add(d);
+                }
+                Some(count)
+            }
+            _ => None,
+        };
+        return count.and_then(|n| usize::try_from(n).ok()).unwrap_or(huge);
+    }
+    let (ConstVal::Float(init, _), ConstVal::Float(bound, _)) = (init, bound) else { return huge };
+    let (a, b, d) = (f64::from(init[0]), f64::from(bound[0]), f64::from(delta_float));
+    if !a.is_finite() || !b.is_finite() || !d.is_finite() || d == 0.0 {
+        return huge;
+    }
+    let count = match op {
+        BinaryOp::Lt if a < b => (d > 0.0).then(|| ((b - a) / d).ceil()),
+        BinaryOp::Lt => Some(0.0),
+        BinaryOp::Le if a <= b => (d > 0.0).then(|| ((b - a) / d).floor() + 1.0),
+        BinaryOp::Le => Some(0.0),
+        BinaryOp::Gt if a > b => (d < 0.0).then(|| ((a - b) / (-d)).ceil()),
+        BinaryOp::Gt => Some(0.0),
+        BinaryOp::Ge if a >= b => (d < 0.0).then(|| ((a - b) / (-d)).floor() + 1.0),
+        BinaryOp::Ge => Some(0.0),
+        BinaryOp::Eq if a != b => Some(0.0),
+        BinaryOp::Eq => Some(1.0),
+        BinaryOp::Ne if a == b => Some(0.0),
+        _ => None,
+    };
+    count.filter(|n| n.is_finite() && *n >= 0.0 && *n <= usize::MAX as f64)
+        .map(|n| n as usize)
+        .unwrap_or(huge)
 }
 
 fn collect_struct_leaf_slots(

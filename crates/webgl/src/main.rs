@@ -27,6 +27,94 @@ fn configure(context: &mut Context, bytes: &[u8], constant: [u8;4]) -> Option<()
     Some(())
 }
 
+fn js_number(text: &str) -> f64 {
+    let s = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() {
+        return 0.0;
+    }
+    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0b", 2), ("0B", 2), ("0o", 8), ("0O", 8)] {
+        if let Some(digits) = s.strip_prefix(prefix) {
+            if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+                return f64::NAN;
+            }
+            let mut value = 0.0f64;
+            for c in digits.chars() {
+                value = value * f64::from(radix) + f64::from(c.to_digit(radix).unwrap());
+            }
+            return value;
+        }
+    }
+    match s {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        "NaN" | "+NaN" | "-NaN" => return f64::NAN,
+        _ => {}
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exponent = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exponent {
+            return f64::NAN;
+        }
+    }
+    if i != bytes.len() {
+        return f64::NAN;
+    }
+    s.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn js_to_i32(value: f64) -> i32 {
+    if !value.is_finite() || value == 0.0 {
+        return 0;
+    }
+    let truncated = value.trunc();
+    let mut modulo = truncated % 4_294_967_296.0;
+    if modulo < 0.0 {
+        modulo += 4_294_967_296.0;
+    }
+    (modulo as u64 as u32) as i32
+}
+
+fn float_arguments(rhs: &str, count: usize) -> Vec<f32> {
+    let parts: Vec<&str> = rhs.split(',').collect();
+    (0..count)
+        .map(|i| parts.get(i).map_or(0.0, |text| js_number(text)) as f32)
+        .collect()
+}
+
+fn int_arguments(rhs: &str, count: usize) -> Vec<i32> {
+    let parts: Vec<&str> = rhs.split(',').collect();
+    (0..count)
+        .map(|i| parts.get(i).map_or(0, |text| js_to_i32(js_number(text))))
+        .collect()
+}
+
 fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
     for entry in spec.split(';') {
         if entry.is_empty() {
@@ -38,13 +126,23 @@ fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
             continue;
         }
         match kind {
-            "f1" | "f2" | "f3" | "f4" | "m2" => {
-                let values: Vec<f32> = rhs.split(',').map(|s| s.parse::<f32>().ok()).collect::<Option<_>>()?;
-                program.uniform(name, &values)?;
+            "f1" | "f2" | "f3" | "f4" => {
+                let count = match kind { "f1" => 1, "f2" => 2, "f3" => 3, _ => 4 };
+                let values = float_arguments(rhs, count);
+                program.uniform_f(name, &values)?;
             }
             "i1" | "i2" | "i3" | "i4" => {
-                let values: Vec<i32> = rhs.split(',').map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+                let count = match kind { "i1" => 1, "i2" => 2, "i3" => 3, _ => 4 };
+                let values = int_arguments(rhs, count);
                 program.uniform_i(name, &values)?;
+            }
+            "m2" => {
+                let parts: Vec<&str> = rhs.split(',').collect();
+                if parts.len() != 4 {
+                    return None;
+                }
+                let values: Vec<f32> = parts.iter().map(|text| js_number(text) as f32).collect();
+                program.uniform_matrix2(name, &values)?;
             }
             _ => {}
         }
@@ -249,4 +347,86 @@ mod tests {
         assert_eq!(context.read_pixels([0, 0, 1, 1]).unwrap(), [0, 0, 0, 255]);
     }
 
+
+    #[test]
+    fn uniform_numbers_and_pairings_follow_javascript_and_webgl() {
+        assert_eq!(js_number("1.5e-1"), 0.15);
+        assert_eq!(js_number("+.5"), 0.5);
+        assert_eq!(js_number(".5"), 0.5);
+        assert_eq!(js_number("1."), 1.0);
+        assert_eq!(js_number(" 0x2 "), 2.0);
+        assert_eq!(js_number("0b10"), 2.0);
+        assert_eq!(js_number("0o10"), 8.0);
+        assert_eq!(js_number(""), 0.0);
+        assert!(js_number("abc").is_nan());
+        assert!(js_number("0x1.8p0").is_nan());
+        assert!(js_number("--1").is_nan());
+        assert!(js_number("1e").is_nan());
+        assert!(js_number("1e999").is_infinite());
+        assert_eq!(js_to_i32(js_number("3.9")), 3);
+        assert_eq!(js_to_i32(js_number("-1.5")), -1);
+        assert_eq!(js_to_i32(js_number("2e0")), 2);
+        assert_eq!(js_to_i32(js_number("NaN")), 0);
+        assert_eq!(js_to_i32(js_number("Infinity")), 0);
+        assert_eq!(js_to_i32(js_number("4294967297")), 1);
+        assert_eq!(js_to_i32(js_number("-4294967297")), -1);
+        assert_eq!(js_to_i32(js_number("0x10")), 16);
+
+        let link = |decl: &str, body: &str| Program::link(
+            "attribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}",
+            &format!("precision highp float;uniform {decl}void main(){{{body}}}"),
+        ).unwrap();
+        let render = |program: &mut Program| {
+            let mut context = Context::new(Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap());
+            context.use_program(std::mem::replace(program, link("int i;", "gl_FragColor=vec4(1.);")));
+            context.clear([0; 4]);
+            draw_harness_quad(&mut context).unwrap();
+            context.read_pixels([0, 0, 1, 1]).unwrap()
+        };
+
+        let mut program = link("int i;", "gl_FragColor=vec4(float(i)*.25,0.,0.,1.);");
+        assert!(apply_uniforms(&mut program, "f1:i=1.0").is_none());
+        assert_eq!(render(&mut program), [0, 0, 0, 255]);
+        let mut program = link("int i;", "gl_FragColor=vec4(float(i)*.25,0.,0.,1.);");
+        apply_uniforms(&mut program, "i1:i=1.0").unwrap();
+        assert_eq!(render(&mut program), [64, 0, 0, 255]);
+        let mut program = link("int i;", "gl_FragColor=vec4(float(i+4)*.125,0.,0.,1.);");
+        apply_uniforms(&mut program, "i1:i=-1.5").unwrap();
+        assert_eq!(render(&mut program), [96, 0, 0, 255]);
+        let mut program = link("int i;", "gl_FragColor=vec4(float(i)*.25,0.,0.,1.);");
+        apply_uniforms(&mut program, "i1:i=4294967297").unwrap();
+        assert_eq!(render(&mut program), [64, 0, 0, 255]);
+        let mut program = link("int i;", "gl_FragColor=vec4(float(i)*.25,0.,0.,1.);");
+        apply_uniforms(&mut program, "i1:i=NaN").unwrap();
+        assert_eq!(render(&mut program), [0, 0, 0, 255]);
+        let mut program = link("float u;", "gl_FragColor=vec4(u*.5,0.,0.,1.);");
+        assert!(apply_uniforms(&mut program, "i1:u=1").is_none());
+        let mut program = link("float u;", "gl_FragColor=vec4(u*.5,0.,0.,1.);");
+        apply_uniforms(&mut program, "f1:u=1.5e-1").unwrap();
+        assert_eq!(render(&mut program), [19, 0, 0, 255]);
+        let mut program = link("bool b;", "gl_FragColor=vec4(b?1.:0.,0.,0.,1.);");
+        apply_uniforms(&mut program, "f1:b=NaN").unwrap();
+        assert_eq!(render(&mut program), [255, 0, 0, 255]);
+        let mut program = link("bool b;", "gl_FragColor=vec4(b?1.:0.,0.,0.,1.);");
+        apply_uniforms(&mut program, "i1:b=0.9").unwrap();
+        assert_eq!(render(&mut program), [0, 0, 0, 255]);
+        let mut program = link("vec2 u;", "gl_FragColor=vec4(u,0.,1.);");
+        assert!(apply_uniforms(&mut program, "f2:u=0.5,0.5,0.5").is_some());
+        let mut program = link("vec2 u;", "gl_FragColor=vec4(u,0.,1.);");
+        apply_uniforms(&mut program, "f2:u=0.5").unwrap();
+        assert_eq!(render(&mut program), [128, 0, 0, 255]);
+        let mut program = link("mat2 m;", "gl_FragColor=vec4(m[0],m[1]);");
+        assert!(apply_uniforms(&mut program, "f2:m=0.25,0.5").is_none());
+        let mut program = link("mat2 m;", "gl_FragColor=vec4(m[0],m[1]);");
+        apply_uniforms(&mut program, "m2:m=0.25,0.5,0.75,1.0").unwrap();
+        assert_eq!(render(&mut program), [64, 128, 191, 255]);
+        let mut program = link("vec2 u;", "gl_FragColor=vec4(u,0.,1.);");
+        assert!(apply_uniforms(&mut program, "m2:u=0.25,0.5,0.75,1.0").is_none());
+        let mut program = link("mat2 m;", "gl_FragColor=vec4(m[0],m[1]);");
+        assert!(apply_uniforms(&mut program, "m2:m=0.25,0.5,0.75").is_none());
+        let mut program = link("mat2 m;", "gl_FragColor=vec4(m[0],m[1]);");
+        assert!(apply_uniforms(&mut program, "m2:m=0.25,0.5,0.75,1.0,0.5").is_none());
+        let mut program = link("float u;", "gl_FragColor=vec4(u,0.,0.,1.);");
+        assert!(apply_uniforms(&mut program, "i1:u=1").is_none());
+    }
 }

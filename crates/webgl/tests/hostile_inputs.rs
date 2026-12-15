@@ -20,7 +20,7 @@ impl Timings {
         let d = Program::diagnostics(vs, fs);
         let diag = start.elapsed();
         assert!(diag < Duration::from_secs(1), "{label} diagnostics took {diag:?}");
-        assert!(d[0].1.len() + d[1].1.len() + d[2].1.len() <= 70_000, "{label} log exceeded cap");
+        assert!(d.iter().all(|(_, log)| log.len() <= 65_536), "{label} log exceeded cap");
         let start = Instant::now();
         let _ = Program::link(vs, fs);
         let link = start.elapsed();
@@ -163,7 +163,7 @@ fn hostile_inputs_finish_within_budget() {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}",
+            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}",
     );
     let fields: String = (0..1000).map(|i| format!("vec4 f{i};")).collect();
     let wide_fs = format!(
@@ -207,4 +207,31 @@ fn hostile_inputs_finish_within_budget() {
         "hostile inputs: cases={} max_diag={:?} max_link={:?} max_draw={:?}",
         t.cases, t.diag, t.link, t.draw
     );
+}
+
+#[test]
+fn exhausted_draw_preserves_framebuffer() {
+    let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+    let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<128;i++)for(int j=0;j<128;j++)for(int k=0;k<80;k++)s+=1.;gl_FragColor=vec4(1.,0.,0.,1.);}";
+    let mut program = Program::link(vs, fs).unwrap();
+    program.bind_attrib_location(0, "position").unwrap();
+    let mut context = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());
+    context.use_program(program);
+    context.clear([11, 22, 33, 44]);
+    let before = context.read_pixels([0, 0, 16, 16]).unwrap();
+    let quad = [
+        [-1., -1., 0., 1.],
+        [1., -1., 0., 1.],
+        [-1., 1., 0., 1.],
+        [1., 1., 0., 1.],
+        [-1., 1., 0., 1.],
+        [1., -1., 0., 1.],
+    ];
+    let vertices: Vec<[(usize, &[f32]); 1]> = quad.iter().map(|clip| [(0, &clip[..])]).collect();
+    let inputs: Vec<&[(usize, &[f32])]> = vertices.iter().map(|v| &v[..]).collect();
+    let start = Instant::now();
+    assert!(context.draw_primitives_by_location(Primitive::Triangles, &inputs).is_none());
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "exhausted draw took {elapsed:?}");
+    assert_eq!(context.read_pixels([0, 0, 16, 16]).unwrap(), before);
 }
