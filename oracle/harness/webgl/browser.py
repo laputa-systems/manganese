@@ -29,7 +29,7 @@ def serve(stream: BinaryIO, client: Cdp, page: str, setup: str) -> None:
             if len(data) != size:
                 raise EOFError('short WebGL request')
             reply = client.evaluate(page, f'draw({json.dumps(list(data))})')
-            limit = 65536 if data[:1] == b'\xfc' else 1025
+            limit = 65536 if data[:1] == b'\xfc' else 1027 if data[:1] == b'\xfb' else 1025
             if not isinstance(reply, list) or not 1 <= len(reply) <= limit:
                 raise ValueError('invalid browser response')
             result = bytes(reply)

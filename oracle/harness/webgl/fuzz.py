@@ -203,7 +203,47 @@ def main() -> None:
             return data[:rng.randrange(len(data))]
         return data
 
+    value_rng = random.Random(seed ^ 0x51a7e)
+
+    def generate_value(_oracle: fuzzdriver.Peer) -> bytes:
+        vals = [0.0, 0.25, 0.5, 0.75, 1.0]
+        a, b, c = value_rng.choices(vals, k=3)
+        kind = value_rng.randrange(10)
+        vs = corpus.VALUE_VERTEX
+        uni = ''
+        if kind == 0:
+            op = value_rng.choice(['+', '-', '*'])
+            fs = f'precision highp float;void main(){{float x={a}{op}{b};gl_FragColor=vec4(x,{c},0.,1.);}}'
+        elif kind == 1:
+            n = value_rng.randrange(1, 7)
+            br = value_rng.randrange(0, n + 1)
+            fs = f'precision highp float;void main(){{float s=0.;for(int i=0;i<{n};i++){{if(i=={br})break;s+=.125;}}gl_FragColor=vec4(s,{a},0.,1.);}}'
+        elif kind == 2:
+            n = value_rng.randrange(1, 7)
+            sk = value_rng.randrange(0, n)
+            fs = f'precision highp float;void main(){{float s=0.;for(int i=0;i<{n};i++){{if(i=={sk})continue;s+=.125;}}gl_FragColor=vec4(s,{b},0.,1.);}}'
+        elif kind == 3:
+            fs = f'precision highp float;struct S{{float a;float b;}};void main(){{S s=S({a},{b});s.a+={c}*.5;gl_FragColor=vec4(s.a,s.b,0.,1.);}}'
+        elif kind == 4:
+            fs = f'precision highp float;void fn(inout float x){{x+={b}*.5;}}void main(){{float v={a};fn(v);gl_FragColor=vec4(v,{c},0.,1.);}}'
+        elif kind == 5:
+            cond = value_rng.choice(['true', 'false', 'gl_FragCoord.x<8.'])
+            fs = f'precision highp float;void main(){{float x={a};float y={cond}?{b}:(x={c});gl_FragColor=vec4(x,y,0.,1.);}}'
+        elif kind == 6:
+            iv = value_rng.choice([0, 1, 5, 100, 65536, 16777216])
+            fs = 'precision highp float;uniform int u;void main(){int r=u+1-u;int m=u*u;gl_FragColor=vec4(float(r)*.5,m==0?0.:.5,0.,1.);}'
+            uni = f'i1:u={iv}'
+        elif kind == 7:
+            fs = f'precision highp float;uniform float u;float g=u;void main(){{g+={a}*.5;gl_FragColor=vec4(g,{b},0.,1.);}}'
+            uni = f'f1:u={c}'
+        elif kind == 8:
+            fs = f'precision highp float;void main(){{vec4 v=vec4({a},{b},{c},1.);v.xy*=.5;v.x+={b}*.25;gl_FragColor=v;}}'
+        else:
+            fs = f'precision highp float;float fn(float x);void main(){{gl_FragColor=vec4(fn({a}),{b},{c},1.);}}float fn(float x){{return x*.5+.25;}}'
+        return corpus.value_request(vs, fs, uni)
+
     fuzzdriver.run('webgl-diagnostics', seed, max(1, cases // 20), generate_shader)
+    fuzzdriver.run('webgl-values', seed, max(1, cases // 20), generate_value)
     fuzzdriver.run('webgl', seed, cases, generate)
 
 

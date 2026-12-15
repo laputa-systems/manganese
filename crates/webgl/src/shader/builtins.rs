@@ -137,7 +137,7 @@ pub(super) fn call_builtin(
             return Some(BuiltinResult {
                 ty: BaseType::Vec(4),
                 precision: sp,
-                eval: Box::new(|_, _| [0.; 16]),
+                eval: Box::new(|_, _| lanes(4, |i| if i == 3 { 1. } else { 0. })),
                 const_val: None,
             });
         }
@@ -154,11 +154,17 @@ pub(super) fn call_builtin(
                 const_val: None,
             });
         }
-        ("texture2DProjLod", &[(BaseType::Sampler2D, _, sp, _), (BaseType::Vec(3 | 4), _, _, _), (BaseType::Float, _, _, _)]) if vertex => {
+        ("texture2DProjLod", &[(BaseType::Sampler2D, s, sp, _), (BaseType::Vec(n @ (3 | 4)), uv, _, _), (BaseType::Float, _, _, _)]) if vertex => {
             return Some(BuiltinResult {
                 ty: BaseType::Vec(4),
                 precision: sp,
-                eval: Box::new(|_, _| [0.; 16]),
+                eval: Box::new(move |v: &[Value], texture: &Units| {
+                    let unit = (v[s][0] as usize).min(1);
+                    let q = v[uv][n - 1];
+                    let pixel = texture[unit].as_ref()
+                        .map_or([0., 0., 0., 1.], |level| level.sample([v[uv][0] / q, v[uv][1] / q]));
+                    lanes(4, |i| pixel[i])
+                }),
                 const_val: None,
             });
         }
@@ -166,7 +172,7 @@ pub(super) fn call_builtin(
             return Some(BuiltinResult {
                 ty: BaseType::Vec(4),
                 precision: sp,
-                eval: Box::new(|_, _| [0.; 16]),
+                eval: Box::new(|_, _| lanes(4, |i| if i == 3 { 1. } else { 0. })),
                 const_val: None,
             });
         }
@@ -218,11 +224,41 @@ pub(super) fn call_builtin(
         ("lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual" | "equal" | "notEqual", &[(ta, sa, _, ca), (tb, sb, _, cb)])
             if ta == tb =>
         {
-            let n = match ta {
-                BaseType::Vec(n) | BaseType::IVec(n) => n,
-                BaseType::BVec(n) if matches!(name, "equal" | "notEqual") => n,
+            let (n, is_int) = match ta {
+                BaseType::Vec(n) => (n, false),
+                BaseType::IVec(n) => (n, true),
+                BaseType::BVec(n) if matches!(name, "equal" | "notEqual") => (n, false),
                 _ => return None,
             };
+            if is_int {
+                let cmp: fn(i32, i32) -> bool = match name {
+                    "lessThan" => |a, b| a < b,
+                    "lessThanEqual" => |a, b| a <= b,
+                    "greaterThan" => |a, b| a > b,
+                    "greaterThanEqual" => |a, b| a >= b,
+                    "equal" => |a, b| a == b,
+                    "notEqual" => |a, b| a != b,
+                    _ => unreachable!(),
+                };
+                let const_val = match (ca, cb) {
+                    (Some(ConstVal::Int(a, _)), Some(ConstVal::Int(b, _))) => {
+                        let mut out = [false; 4];
+                        for i in 0..n { out[i] = cmp(a[i], b[i]); }
+                        Some(ConstVal::Bool(out, n))
+                    }
+                    _ => None,
+                };
+                return Some(BuiltinResult {
+                    ty: BaseType::BVec(n),
+                    precision: None,
+                    eval: Box::new(move |v, _| lanes(n, |i| {
+                        let a = v[sa][i].to_bits().cast_signed();
+                        let b = v[sb][i].to_bits().cast_signed();
+                        if cmp(a, b) { 1. } else { 0. }
+                    })),
+                    const_val,
+                });
+            }
             let cmp: fn(f32, f32) -> bool = match name {
                 "lessThan" => |a, b| a < b,
                 "lessThanEqual" => |a, b| a <= b,

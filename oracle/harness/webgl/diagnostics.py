@@ -20,9 +20,15 @@ def main() -> None:
             if expected != actual:
                 raise SystemExit(f'{lane}/{name}: {request!r}\nHydrogen {expected!r}\nManganese {actual!r}')
             passed += 1
+        val_passed = 0
+        for name, request in corpus.values(lane == 'holdout'):
+            expected, actual = oracle.ask(request), candidate.ask(request)
+            if expected != actual:
+                raise SystemExit(f'{lane}/value/{name}: {request!r}\nHydrogen {expected[:16]!r} (len={len(expected)})\nManganese {actual[:16]!r} (len={len(actual)})')
+            val_passed += 1
         oracle.finish()
         candidate.finish()
-        print(f'webgl diagnostics lane={lane} passed={passed}')
+        print(f'webgl diagnostics lane={lane} passed={passed} values={val_passed}')
     finally:
         oracle.stop()
         candidate.stop()

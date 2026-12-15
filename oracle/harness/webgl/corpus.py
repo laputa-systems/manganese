@@ -642,3 +642,251 @@ def diagnostics(holdout: bool) -> Iterator[tuple[str, bytes]]:
         ]
     for name, vs, fs in pairs:
         yield name, shader_request(vs, fs)
+
+
+VALUE_VERTEX = (
+    'attribute vec2 position;attribute vec2 texcoord;varying highp vec2 uv;'
+    'void main(){uv=texcoord;gl_Position=vec4(position,0.,1.);}'
+)
+
+
+def value_request(vertex: str, fragment: str, uniforms: str = '') -> bytes:
+    payload = vertex + '\0' + fragment + ('\0' + uniforms if uniforms else '')
+    return b'\xfb' + payload.encode('ascii')
+
+
+def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
+    vs = VALUE_VERTEX
+    def f(body: str, header: str = '') -> str:
+        return f'precision highp float;{header}void main(){{{body}}}'
+
+    if holdout:
+        cases = [
+            ('h-const-color', vs, f('gl_FragColor=vec4(.25,.5,.75,1.);'), ''),
+            ('h-uv-grad', vs, f('gl_FragColor=vec4(uv,0.,1.);', 'varying highp vec2 uv;'), ''),
+            ('h-struct-sum', vs, f('S s=S(.25,.5);gl_FragColor=vec4(s.a+s.b,s.a,s.b,1.);', 'struct S{float a;float b;};'), ''),
+            ('h-loop-accum', vs, f('float s=0.;for(int i=0;i<5;i++){if(i==2)continue;s+=.125;}gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+            ('h-int-wrap', vs, f('int a=u+1-u;int b=65536;gl_FragColor=vec4(float(a)*.5,float(b*b),0.,1.);', 'uniform int u;'), 'i1:u=16777216'),
+            ('h-ternary-sc', vs, f('float a=.25;float b=true?a:(a=.75);gl_FragColor=vec4(a,b,0.,1.);'), ''),
+            ('h-global-reset', vs, f('g+=.25;gl_FragColor=vec4(g,0.,0.,1.);', 'float g=0.;'), ''),
+            ('h-fragcoord', vs, f('gl_FragColor=vec4(gl_FragCoord.xy/16.,0.,1.);'), ''),
+        ]
+        for name, v, frag, uni in cases:
+            yield name, value_request(v, frag, uni)
+        return
+
+    cases: list[tuple[str, str, str, str]] = [
+        # 1. All 9 r8 wrong-result probes
+        ('r8-W-struct-field-read', vs, f('S s=S(.5);gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;};'), ''),
+        ('r8-W-struct-field-write', vs, f('S s=S(.5);s.a=.25;gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;};'), ''),
+        ('r8-W-struct-eq', vs, f('S x=S(1.);S y=S(2.);gl_FragColor=vec4(x==y?1.:0.,0.,0.,1.);', 'struct S{float a;};'), ''),
+        ('r8-W-break', vs, f('float s=0.;for(int i=0;i<4;i++){if(i==2)break;s+=1.;}gl_FragColor=vec4(s/4.,0.,0.,1.);'), ''),
+        ('r8-W-continue', vs, f('float s=0.;for(int i=0;i<4;i++){if(i<2)continue;s+=1.;}gl_FragColor=vec4(s/4.,0.,0.,1.);'), ''),
+        ('r8-W-out-param', vs, f('float a=0.;fn(a);gl_FragColor=vec4(a,0.,0.,1.);', 'void fn(out float x){x=.5;}'), ''),
+        ('r8-W-prototype-call', vs, 'precision highp float;float fn();void main(){gl_FragColor=vec4(fn(),0.,0.,1.);}float fn(){return .5;}', ''),
+        ('r8-W-swizzle-compound', vs, f('vec4 v=vec4(.5);v.x+=.25;gl_FragColor=v;'), ''),
+        ('r8-W-postinc-stmt', vs, f('float a=0.;a++;gl_FragColor=vec4(a*.5,0.,0.,1.);'), ''),
+
+        # 2. Multi-fragment state isolation & global initializers
+        ('state-global-no-accum', vs, f('g+=.25;gl_FragColor=vec4(g,0.,0.,1.);', 'float g=0.;'), ''),
+        ('state-global-init-const', vs, f('gl_FragColor=vec4(g,0.,0.,1.);', 'const float c=.5;float g=c;'), ''),
+        ('state-global-init-global', vs, f('gl_FragColor=vec4(b,0.,0.,1.);', 'float a=.25;float b=a+.5;'), ''),
+        ('state-global-init-uniform', vs, f('gl_FragColor=vec4(g,0.,0.,1.);', 'uniform float u;float g=u;'), 'f1:u=0.75'),
+        ('state-global-init-uniform-expr', vs, f('gl_FragColor=vec4(g,0.,0.,1.);', 'uniform vec2 u;vec2 g=u*.5;'), 'f2:u=0.5,1.0'),
+        ('state-fn-local-no-carry', vs, f('float a=bump();float b=bump();gl_FragColor=vec4(a,b,0.,1.);', 'float bump(){float x;x+=.25;return x;}'), ''),
+        ('state-unwritten-fragcolor', vs, f('if(gl_FragCoord.x<8.)gl_FragColor=vec4(1.,0.,0.,1.);'), ''),
+        ('state-uninitialized-local', vs, f('float x;gl_FragColor=vec4(x,0.,0.,1.);'), ''),
+        ('state-uninitialized-vec', vs, f('vec3 v;gl_FragColor=vec4(v,1.);'), ''),
+        ('state-uninitialized-struct', vs, f('S s;gl_FragColor=vec4(s.a,s.b,0.,1.);', 'struct S{float a;float b;};'), ''),
+
+        # 3. Built-in variables & constants
+        ('bi-fragcoord-xy', vs, f('gl_FragColor=vec4(gl_FragCoord.x/16.,gl_FragCoord.y/16.,0.,1.);'), ''),
+        ('bi-fragcoord-zw', vs, f('gl_FragColor=vec4(gl_FragCoord.z,gl_FragCoord.w*.5,0.,1.);'), ''),
+        ('bi-frontfacing', vs, f('gl_FragColor=vec4(gl_FrontFacing?1.:0.,0.,0.,1.);'), ''),
+        ('bi-depthrange', vs, f('gl_FragColor=vec4(gl_DepthRange.near,gl_DepthRange.far*.5,gl_DepthRange.diff*.5,1.);'), ''),
+        ('bi-fragdata', vs, f('gl_FragData[0]=vec4(.25,.5,.75,1.);'), ''),
+        ('bi-max-attribs', vs, f('gl_FragColor=vec4(float(gl_MaxVertexAttribs)/32.,0.,0.,1.);'), ''),
+        ('bi-max-varying', vs, f('gl_FragColor=vec4(float(gl_MaxVaryingVectors)/64.,0.,0.,1.);'), ''),
+        ('bi-max-texunits', vs, f('gl_FragColor=vec4(float(gl_MaxTextureImageUnits)/64.,0.,0.,1.);'), ''),
+        ('bi-max-drawbuf', vs, f('gl_FragColor=vec4(float(gl_MaxDrawBuffers)*.5,0.,0.,1.);'), ''),
+        ('bi-uv-varying', vs, f('gl_FragColor=vec4(uv.x,uv.y,0.,1.);', 'varying highp vec2 uv;'), ''),
+
+        # 4. Short-circuit & control flow
+        ('sc-ternary-true-assign', vs, f('float a=.25;float b=true?.5:(a=1.);gl_FragColor=vec4(a,b,0.,1.);'), ''),
+        ('sc-ternary-false-assign', vs, f('float a=.25;float b=false?(a=1.):.5;gl_FragColor=vec4(a,b,0.,1.);'), ''),
+        ('sc-ternary-discard-untaken', vs, f('float x=true?.5:k();gl_FragColor=vec4(x,0.,0.,1.);', 'float k(){discard;return 1.;}'), ''),
+        ('sc-ternary-inout-untaken', vs, f('float a=.25;float x=true?.5:m(a);gl_FragColor=vec4(a,x,0.,1.);', 'float m(inout float v){v=1.;return v;}'), ''),
+        ('sc-ternary-nested', vs, f('float x=gl_FragCoord.x<4.?.25:(gl_FragCoord.x<12.?.5:.75);gl_FragColor=vec4(x,0.,0.,1.);'), ''),
+        ('sc-and-discard', vs, f('bool b=false&&k();gl_FragColor=vec4(b?1.:.5,0.,0.,1.);', 'bool k(){discard;return true;}'), ''),
+        ('sc-or-discard', vs, f('bool b=true||k();gl_FragColor=vec4(b?.5:1.,0.,0.,1.);', 'bool k(){discard;return false;}'), ''),
+        ('sc-and-sideeffect', vs, f('float a=.25;bool b=false&&m(a);gl_FragColor=vec4(a,b?1.:0.,0.,1.);', 'bool m(inout float v){v=1.;return true;}'), ''),
+        ('sc-or-sideeffect', vs, f('float a=.25;bool b=true||m(a);gl_FragColor=vec4(a,b?1.:0.,0.,1.);', 'bool m(inout float v){v=1.;return true;}'), ''),
+        ('cf-if-else', vs, f('vec4 c=vec4(0.,0.,0.,1.);if(gl_FragCoord.x<8.)c.r=.5;else c.g=.5;gl_FragColor=c;'), ''),
+        ('cf-if-elseif-else', vs, f('float v=0.;if(gl_FragCoord.y<5.)v=.25;else if(gl_FragCoord.y<11.)v=.5;else v=.75;gl_FragColor=vec4(v,0.,0.,1.);'), ''),
+        ('cf-discard-half', vs, f('if(gl_FragCoord.x<8.)discard;gl_FragColor=vec4(0.,1.,0.,1.);'), ''),
+        ('cf-return-main', vs, f('gl_FragColor=vec4(.25,0.,0.,1.);if(gl_FragCoord.x<8.)return;gl_FragColor=vec4(.75,0.,0.,1.);'), ''),
+        ('cf-return-in-if', vs, f('gl_FragColor=vec4(fn(gl_FragCoord.x),0.,0.,1.);', 'float fn(float x){if(x<8.)return .25;return .75;}'), ''),
+        ('cf-void-early-return', vs, f('float a=.25;fn(gl_FragCoord.x,a);gl_FragColor=vec4(a,0.,0.,1.);', 'void fn(float x,inout float a){if(x<8.)return;a=.75;}'), ''),
+        ('cf-for-int-asc', vs, f('float s=0.;for(int i=0;i<4;i++)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-int-le', vs, f('float s=0.;for(int i=0;i<=3;i++)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-int-desc', vs, f('float s=0.;for(int i=4;i>0;i--)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-int-ge', vs, f('float s=0.;for(int i=3;i>=0;i--)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-int-step2', vs, f('float s=0.;for(int i=0;i<8;i+=2)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-int-sub2', vs, f('float s=0.;for(int i=8;i>0;i-=2)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-prefix-inc', vs, f('float s=0.;for(int i=0;i<4;++i)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-prefix-dec', vs, f('float s=0.;for(int i=4;i>0;--i)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-zero-iters', vs, f('float s=.5;for(int i=0;i<0;i++)s=1.;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-float', vs, f('float s=0.;for(float i=0.;i<2.;i+=.5)s+=.125;gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-nested-break-cont', vs, f('float s=0.;for(int i=0;i<4;i++){for(int j=0;j<4;j++){if(j==i)continue;if(j>2)break;s+=.0625;}}gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('cf-for-nested-256x256', vs, f('int s=0;for(int i=0;i<64;i++){for(int j=0;j<64;j++){s+=1;}}gl_FragColor=vec4(float(s)/4096.,0.,0.,1.);'), ''),
+
+        # 5. Structs & arrays
+        ('st-multi-field', vs, f('S s=S(.25,vec2(.5,.75));gl_FragColor=vec4(s.a,s.b,1.);', 'struct S{float a;vec2 b;};'), ''),
+        ('st-copy', vs, f('S a=S(.25,.5);S b=a;a.x=1.;gl_FragColor=vec4(b.x,b.y,0.,1.);', 'struct S{float x;float y;};'), ''),
+        ('st-eq-true', vs, f('S a=S(.5,.25);S b=S(.5,.25);gl_FragColor=vec4(a==b?1.:0.,a!=b?1.:0.,0.,1.);', 'struct S{float x;float y;};'), ''),
+        ('st-eq-false', vs, f('S a=S(.5,.25);S b=S(.5,.75);gl_FragColor=vec4(a==b?1.:0.,a!=b?1.:0.,0.,1.);', 'struct S{float x;float y;};'), ''),
+        ('st-nested-read-write', vs, f('B b=B(A(.25));b.a.x=.75;gl_FragColor=vec4(b.a.x,0.,0.,1.);', 'struct A{float x;};struct B{A a;};'), ''),
+        ('st-nested-depth4', vs, f('D d=D(C(B(A(.5))));gl_FragColor=vec4(d.c.b.a.x,0.,0.,1.);', 'struct A{float x;};struct B{A a;};struct C{B b;};struct D{C c;};'), ''),
+        ('st-field-swizzle-assign', vs, f('S s=S(vec4(.25));s.v.xy=vec2(.5,.75);gl_FragColor=s.v;', 'struct S{vec4 v;};'), ''),
+        ('st-field-compound', vs, f('S s=S(.25);s.a+=.5;gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;};'), ''),
+        ('st-fn-param-return', vs, f('S s=fn(S(.25));gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;};S fn(S x){x.a+=.5;return x;}'), ''),
+        ('st-out-param', vs, f('S s=S(0.);fn(s);gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;};void fn(out S x){x=S(.75);}'), ''),
+        ('st-inout-param', vs, f('S s=S(.25);fn(s);gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;};void fn(inout S x){x.a+=.5;}'), ''),
+        ('st-local-array', vs, f('S a[2];a[0]=S(.25);a[1]=S(.75);gl_FragColor=vec4(a[0].a,a[1].a,0.,1.);', 'struct S{float a;};'), ''),
+        ('st-field-array', vs, f('S s;s.a[0]=.25;s.a[1]=.75;gl_FragColor=vec4(s.a[0],s.a[1],0.,1.);', 'struct S{float a[2];};'), ''),
+        ('st-inline-decl', vs, f('gl_FragColor=vec4(s.a,0.,0.,1.);', 'struct S{float a;}s=S(.5);'), ''),
+        ('arr-const-idx', vs, f('float a[3];a[0]=.25;a[1]=.5;a[2]=.75;gl_FragColor=vec4(a[0],a[1],a[2],1.);'), ''),
+        ('arr-loop-rw', vs, f('float a[4];for(int i=0;i<4;i++)a[i]=float(i)*.25;float s=0.;for(int i=0;i<4;i++)s+=a[i];gl_FragColor=vec4(s/2.,0.,0.,1.);'), ''),
+        ('arr-vec-loop', vs, f('vec2 a[2];a[0]=vec2(.25,.5);a[1]=vec2(.5,.25);vec2 s=vec2(0.);for(int i=0;i<2;i++)s+=a[i];gl_FragColor=vec4(s,0.,1.);'), ''),
+        ('arr-param', vs, f('float a[2];a[0]=.25;a[1]=.5;gl_FragColor=vec4(sum(a),0.,0.,1.);', 'float sum(float x[2]){return x[0]+x[1];}'), ''),
+        ('arr-float-loop-idx', vs, f('float a[4];for(float i=0.;i<4.;i+=1.)a[int(i)]=i*.25;gl_FragColor=vec4(a[1],a[3],0.,1.);'), ''),
+
+        # 6. L-values, swizzles, matrix columns, ++/--
+        ('lv-swizzle-assign', vs, f('vec4 v=vec4(0.,0.,0.,1.);v.rg=vec2(.25,.5);gl_FragColor=v;'), ''),
+        ('lv-swizzle-compound-mul', vs, f('vec4 v=vec4(.5,.25,.5,1.);v.xy*=2.;gl_FragColor=v;'), ''),
+        ('lv-swizzle-compound-vec', vs, f('vec4 v=vec4(.25,.25,.25,1.);v.xy+=vec2(.5,.25);gl_FragColor=v;'), ''),
+        ('lv-swizzle-compound-sub', vs, f('vec4 v=vec4(.75,.5,.25,1.);v.xy-=.25;gl_FragColor=v;'), ''),
+        ('lv-swizzle-compound-div', vs, f('vec4 v=vec4(.5,.5,.5,1.);v.xy/=2.;gl_FragColor=v;'), ''),
+        ('lv-nested-swizzle', vs, f('vec4 v=vec4(.25,.25,.25,1.);v.xy.x=.75;gl_FragColor=v;'), ''),
+        ('lv-mat-col-assign', vs, f('mat2 m=mat2(0.);m[0]=vec2(.25,.5);m[1]=vec2(.75,1.);gl_FragColor=vec4(m[0],m[1]);'), ''),
+        ('lv-mat-col-swizzle', vs, f('mat2 m=mat2(0.);m[0].x=.5;m[0].y=.25;gl_FragColor=vec4(m[0],0.,1.);'), ''),
+        ('lv-mat-elem', vs, f('mat2 m=mat2(0.);m[0][0]=.25;m[0][1]=.75;gl_FragColor=vec4(m[0],0.,1.);'), ''),
+        ('lv-vec-index-read', vs, f('vec4 v=vec4(.25,.5,.75,1.);gl_FragColor=vec4(v[2],v[1],v[0],v[3]);'), ''),
+        ('lv-vec-index-write', vs, f('vec4 v=vec4(0.,0.,0.,1.);v[0]=.25;v[1]=.5;v[2]=.75;gl_FragColor=v;'), ''),
+        ('lv-chained-assign', vs, f('float a;float b;a=b=.5;gl_FragColor=vec4(a,b,0.,1.);'), ''),
+        ('lv-preinc-val', vs, f('float a=0.;float b=++a;gl_FragColor=vec4(a*.5,b*.5,0.,1.);'), ''),
+        ('lv-postinc-val', vs, f('float a=0.;float b=a++;gl_FragColor=vec4(a*.5,b*.5,0.,1.);'), ''),
+        ('lv-predec-val', vs, f('float a=2.;float b=--a;gl_FragColor=vec4(a*.5,b*.5,0.,1.);'), ''),
+        ('lv-postdec-val', vs, f('float a=2.;float b=a--;gl_FragColor=vec4(a*.5,b*.5,0.,1.);'), ''),
+        ('lv-vec-inc', vs, f('vec2 v=vec2(0.,1.);v++;gl_FragColor=vec4(v*.5,0.,1.);'), ''),
+        ('lv-swizzle-inc', vs, f('vec4 v=vec4(0.,0.,0.,1.);v.x++;++v.y;gl_FragColor=vec4(v.xy*.5,0.,1.);'), ''),
+
+        # 7. Exact 32-bit int & ivec & bool/bvec semantics
+        ('int-2pow24-plus1', vs, f('int a=u+1-u;gl_FragColor=vec4(float(a)*.5,0.,0.,1.);', 'uniform int u;'), 'i1:u=16777216'),
+        ('int-65536-mul', vs, f('int b=u;int c=b*b;gl_FragColor=vec4(float(c),0.,0.,1.);', 'uniform int u;'), 'i1:u=65536'),
+        ('int-div-trunc', vs, f('int a=u/2;int b=(-u)/2;gl_FragColor=vec4(float(a)*.25,float(-b)*.25,0.,1.);', 'uniform int u;'), 'i1:u=5'),
+        ('int-inc-dec', vs, f('int a=1;int b=++a;int c=a--;gl_FragColor=vec4(float(a)*.25,float(b)*.25,float(c)*.25,1.);'), ''),
+        ('int-cmp', vs, f('int a=u;gl_FragColor=vec4(a<10?1.:0.,a<=5?1.:0.,a>4?1.:0.,1.);', 'uniform int u;'), 'i1:u=5'),
+        ('ivec-arith', vs, f('ivec2 a=ivec2(1,2);ivec2 b=ivec2(3,1);ivec2 c=a+b*2;gl_FragColor=vec4(vec2(c)*.125,0.,1.);'), ''),
+        ('ivec-eq', vs, f('ivec2 a=ivec2(1,2);ivec2 b=ivec2(1,2);ivec2 c=ivec2(1,3);gl_FragColor=vec4(a==b?1.:0.,a!=c?1.:0.,0.,1.);'), ''),
+        ('bool-xor', vs, f('gl_FragColor=vec4((true^^false)?1.:0.,(true^^true)?1.:0.,(false^^false)?1.:0.,1.);'), ''),
+        ('bvec-any-all-not', vs, f('bvec2 a=bvec2(true,false);bvec2 b=not(a);gl_FragColor=vec4(any(a)?1.:0.,all(a)?1.:0.,b.y?1.:0.,1.);'), ''),
+        ('rel-lessthan-vec', vs, f('bvec2 r=lessThan(vec2(.25,.75),vec2(.5,.5));gl_FragColor=vec4(r.x?1.:0.,r.y?1.:0.,0.,1.);'), ''),
+        ('rel-lessthan-ivec', vs, f('bvec2 r=lessThan(ivec2(1,3),ivec2(2,2));gl_FragColor=vec4(r.x?1.:0.,r.y?1.:0.,0.,1.);'), ''),
+        ('rel-equal-ivec', vs, f('bvec2 r=equal(ivec2(2,3),ivec2(2,4));gl_FragColor=vec4(r.x?1.:0.,r.y?1.:0.,0.,1.);'), ''),
+        ('rel-greatereq', vs, f('bvec2 r=greaterThanEqual(vec2(.5,.25),vec2(.5,.5));gl_FragColor=vec4(r.x?1.:0.,r.y?1.:0.,0.,1.);'), ''),
+        ('vec-eq-op', vs, f('vec2 a=vec2(.5,.25);vec2 b=vec2(.5,.25);gl_FragColor=vec4(a==b?1.:0.,a!=b?1.:0.,0.,1.);'), ''),
+
+        # 8. Constructors, casts, matrices
+        ('ctor-vec-from-int', vs, f('gl_FragColor=vec4(1,0,1,1);'), ''),
+        ('ctor-vec-from-bool', vs, f('gl_FragColor=vec4(true,false,true,true);'), ''),
+        ('ctor-vec-from-mat2', vs, f('mat2 m=mat2(.25,.5,.75,1.);gl_FragColor=vec4(m);'), ''),
+        ('ctor-mat-from-mat', vs, f('mat2 m=mat2(mat4(.5));gl_FragColor=vec4(m[0],m[1]);'), ''),
+        ('ctor-mat-upcast', vs, f('mat3 m=mat3(mat2(.5));gl_FragColor=vec4(m[0].x,m[1].y,m[2].z,1.);'), ''),
+        ('ctor-cast-int-float', vs, f('int a=int(2.9);int b=int(-2.9);gl_FragColor=vec4(float(a)*.25,float(-b)*.25,0.,1.);'), ''),
+        ('ctor-cast-bool', vs, f('bool a=bool(2);bool b=bool(0);bool c=bool(.5);gl_FragColor=vec4(a?1.:0.,b?1.:0.,c?1.:0.,1.);'), ''),
+        ('mat-mul-vec2', vs, f('mat2 m=mat2(.5,0.,0.,.25);vec2 v=m*vec2(1.,2.);gl_FragColor=vec4(v,0.,1.);'), ''),
+        ('vec2-mul-mat2', vs, f('mat2 m=mat2(.5,.25,0.,.5);vec2 v=vec2(1.,1.)*m;gl_FragColor=vec4(v,0.,1.);'), ''),
+        ('mat2-mul-mat2', vs, f('mat2 a=mat2(.5,0.,0.,.5);mat2 b=mat2(.5,1.,0.,1.);mat2 c=a*b;gl_FragColor=vec4(c[0],c[1]);'), ''),
+        ('mat-comp-mult', vs, f('mat2 c=matrixCompMult(mat2(.5,.5,.5,.5),mat2(.5,1.,.25,1.));gl_FragColor=vec4(c[0],c[1]);'), ''),
+        ('mat-uniform', vs, f('vec2 v=m*vec2(1.,1.);gl_FragColor=vec4(v,0.,1.);', 'uniform mat2 m;'), 'm2:m=0.25,0.5,0.25,0.25'),
+
+        # 9. Built-in math functions (exact / clean values)
+        ('fn-abs', vs, f('gl_FragColor=vec4(abs(-.25),abs(.5),abs(vec2(-.75,1.)).x,1.);'), ''),
+        ('fn-sign', vs, f('gl_FragColor=vec4(sign(2.)*.5,sign(0.),(sign(-2.)+1.)*.5,1.);'), ''),
+        ('fn-floor-ceil', vs, f('gl_FragColor=vec4(floor(1.75)*.25,ceil(1.25)*.25,0.,1.);'), ''),
+        ('fn-fract', vs, f('gl_FragColor=vec4(fract(1.25),fract(-0.25),0.,1.);'), ''),
+        ('fn-mod', vs, f('gl_FragColor=vec4(mod(1.25,.5),mod(1.75,1.),0.,1.);'), ''),
+        ('fn-min-max', vs, f('gl_FragColor=vec4(min(.25,.75),max(.25,.75),0.,1.);'), ''),
+        ('fn-clamp', vs, f('gl_FragColor=vec4(clamp(-.5,.25,.75),clamp(1.5,.25,.75),clamp(.5,.25,.75),1.);'), ''),
+        ('fn-mix', vs, f('gl_FragColor=vec4(mix(.25,.75,.5),mix(0.,1.,.25),0.,1.);'), ''),
+        ('fn-step', vs, f('gl_FragColor=vec4(step(.5,.25),step(.5,.5),step(.5,.75),1.);'), ''),
+        ('fn-smoothstep', vs, f('gl_FragColor=vec4(smoothstep(0.,1.,0.),smoothstep(0.,1.,.5),smoothstep(0.,1.,1.),1.);'), ''),
+        ('fn-dot', vs, f('gl_FragColor=vec4(dot(vec2(.5,.5),vec2(.5,1.)),0.,0.,1.);'), ''),
+        ('fn-length-dist', vs, f('gl_FragColor=vec4(length(vec2(.6,.8))*.5,distance(vec2(0.,0.),vec2(.3,.4)),0.,1.);'), ''),
+        ('fn-normalize', vs, f('vec2 n=normalize(vec2(3.,4.));gl_FragColor=vec4(n,0.,1.);'), ''),
+        ('fn-cross', vs, f('vec3 c=cross(vec3(1.,0.,0.),vec3(0.,1.,0.));gl_FragColor=vec4(c,1.);'), ''),
+        ('fn-reflect', vs, f('vec2 r=reflect(vec2(1.,-1.),vec2(0.,1.));gl_FragColor=vec4(r*.5,0.,1.);'), ''),
+        ('fn-faceforward', vs, f('vec2 r=faceforward(vec2(1.,0.),vec2(1.,0.),vec2(1.,0.));gl_FragColor=vec4((r+1.)*.5,0.,1.);'), ''),
+        ('fn-sqrt-invsqrt', vs, f('gl_FragColor=vec4(sqrt(.25),inversesqrt(4.),0.,1.);'), ''),
+        ('fn-exp2-log2', vs, f('gl_FragColor=vec4(exp2(-1.),log2(2.)*.5,0.,1.);'), ''),
+        ('fn-pow', vs, f('gl_FragColor=vec4(pow(.5,2.),pow(4.,.5)*.25,0.,1.);'), ''),
+        ('fn-sin-cos-zero', vs, f('gl_FragColor=vec4(sin(0.),cos(0.)*.5,tan(0.),1.);'), ''),
+        ('fn-radians-degrees', vs, f('gl_FragColor=vec4(degrees(radians(90.))/180.,0.,0.,1.);'), ''),
+
+        # 10. Textures (2D, Proj, Cube unbound, VS Lod)
+        ('tex-2d', vs, f('gl_FragColor=texture2D(image,vec2(.5));', 'uniform sampler2D image;'), ''),
+        ('tex-2d-proj3', vs, f('gl_FragColor=texture2DProj(image,vec3(1.,1.,2.));', 'uniform sampler2D image;'), ''),
+        ('tex-2d-proj4', vs, f('gl_FragColor=texture2DProj(image,vec4(1.,1.,0.,2.));', 'uniform sampler2D image;'), ''),
+        ('tex-cube-unbound', vs, f('gl_FragColor=textureCube(c,vec3(1.,0.,0.));', 'uniform samplerCube c;'), ''),
+        ('tex-vs-2dlod',
+         'attribute vec2 position;attribute vec2 texcoord;uniform sampler2D image;varying highp vec4 col;void main(){col=texture2DLod(image,texcoord,0.);gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=col;', 'varying highp vec4 col;'), ''),
+        ('tex-vs-2dprojlod',
+         'attribute vec2 position;attribute vec2 texcoord;uniform sampler2D image;varying highp vec4 col;void main(){col=texture2DProjLod(image,vec3(texcoord,1.),0.);gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=col;', 'varying highp vec4 col;'), ''),
+        ('tex-vs-cubelod-unbound',
+         'attribute vec2 position;attribute vec2 texcoord;uniform samplerCube c;varying highp vec4 col;void main(){col=textureCubeLod(c,vec3(1.,0.,0.),0.);gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=col;', 'varying highp vec4 col;'), ''),
+
+        # 11. Functions, overloads, scoping, uniforms, const folding
+        ('fn-overload-types', vs, f('gl_FragColor=vec4(g(1.),g(1),0.,1.);', 'float g(float x){return x*.25;}float g(int x){return float(x)*.75;}'), ''),
+        ('fn-overload-builtin', vs, f('gl_FragColor=vec4(abs(vec2(.25),vec2(.5)),abs(-.25),0.,1.);', 'float abs(vec2 a,vec2 b){return a.x+b.x;}'), ''),
+        ('fn-const-in-param', vs, f('gl_FragColor=vec4(g(.5),0.,0.,1.);', 'float g(const in float x){return x*.5;}'), ''),
+        ('fn-out-swizzle-arg', vs, f('vec4 v=vec4(0.,0.,0.,1.);g(v.xy);gl_FragColor=v;', 'void g(out vec2 p){p=vec2(.25,.75);}'), ''),
+        ('fn-inout-swizzle-arg', vs, f('vec4 v=vec4(.25,.25,0.,1.);g(v.xy);gl_FragColor=v;', 'void g(inout vec2 p){p+=vec2(.5,.25);}'), ''),
+        ('fn-out-mat-col', vs, f('mat2 m=mat2(0.);g(m[0]);gl_FragColor=vec4(m[0],0.,1.);', 'void g(out vec2 c){c=vec2(.5,.75);}'), ''),
+        ('fn-chain-after-main', vs, 'precision highp float;float a(float x);float b(float x);void main(){gl_FragColor=vec4(a(.25),0.,0.,1.);}float a(float x){return b(x)+.25;}float b(float x){return x*2.;}', ''),
+        ('scope-block-shadow', vs, f('float x=.25;{float x=.75;gl_FragColor.r=x;}gl_FragColor.g=x;gl_FragColor.ba=vec2(0.,1.);'), ''),
+        ('scope-global-shadow', vs, f('float x=.75;gl_FragColor=vec4(x,get(),0.,1.);', 'float x=.25;float get(){return x;}'), ''),
+        ('scope-loop-nested-shadow', vs, f('float s=0.;for(int i=0;i<2;i++){{int i=10;s+=float(i)*.025;}s+=float(i)*.25;}gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+        ('uni-f1', vs, f('gl_FragColor=vec4(u,0.,0.,1.);', 'uniform float u;'), 'f1:u=0.5'),
+        ('uni-f2', vs, f('gl_FragColor=vec4(u,0.,1.);', 'uniform vec2 u;'), 'f2:u=0.25,0.75'),
+        ('uni-f3', vs, f('gl_FragColor=vec4(u,1.);', 'uniform vec3 u;'), 'f3:u=0.25,0.5,0.75'),
+        ('uni-f4', vs, f('gl_FragColor=u;', 'uniform vec4 u;'), 'f4:u=0.25,0.5,0.75,1.0'),
+        ('uni-i2', vs, f('gl_FragColor=vec4(vec2(u)*.25,0.,1.);', 'uniform ivec2 u;'), 'i2:u=1,3'),
+        ('uni-multi', vs, f('gl_FragColor=vec4(a,b,0.,1.);', 'uniform float a;uniform float b;'), 'f1:a=0.25;f1:b=0.75'),
+        ('const-fold-swizzle', vs, f('const vec2 v=vec2(.25,.75);gl_FragColor=vec4(v.yx,0.,1.);'), ''),
+        ('const-fold-ternary', vs, f('const float x=true?.5:.25;gl_FragColor=vec4(x,0.,0.,1.);'), ''),
+        ('const-fold-builtin', vs, f('const float x=abs(-.5)+floor(1.5)*.25;gl_FragColor=vec4(x,0.,0.,1.);'), ''),
+        ('multi-decl', vs, f('float a=.25,b=.5,c=.75;gl_FragColor=vec4(a,b,c,1.);'), ''),
+        ('local-precision', vs, 'void main(){precision highp float;float x=.5;gl_FragColor=vec4(x,0.,0.,1.);}', ''),
+        ('vs-computed-varying',
+         'attribute vec2 position;attribute vec2 texcoord;varying highp vec4 col;void main(){col=vec4(texcoord*.5+.25,0.,1.);gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=col;', 'varying highp vec4 col;'), ''),
+        ('vs-struct-helper',
+         'attribute vec2 position;attribute vec2 texcoord;struct S{float a;};varying highp float v;S make(float x){return S(x*.5);}void main(){v=make(texcoord.x).a;gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=vec4(v,0.,0.,1.);', 'varying highp float v;'), ''),
+        ('vs-loop-varying',
+         'attribute vec2 position;attribute vec2 texcoord;varying highp float v;void main(){float s=0.;for(int i=0;i<3;i++)s+=.25;v=s;gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=vec4(v,0.,0.,1.);', 'varying highp float v;'), ''),
+        ('fs-discard-checker', vs, f('int x=int(gl_FragCoord.x);int y=int(gl_FragCoord.y);if(((x+y)-(x+y)/2*2)==0)discard;gl_FragColor=vec4(.5,.25,1.,1.);'), ''),
+        ('fs-out-arg-no-double-eval', vs, f('float a[2];a[0]=.25;a[1]=.75;int k=0;bump(a[0]);gl_FragColor=vec4(a[0],a[1],0.,1.);', 'void bump(inout float x){x+=.25;}'), ''),
+        ('fs-invalid-status', vs, f('float x=1;gl_FragColor=vec4(x);'), ''),
+        ('vs-invalid-status', 'void main(){float x=1;gl_Position=vec4(x);}', f('gl_FragColor=vec4(1.);'), ''),
+        ('link-invalid-status',
+         'attribute vec2 position;attribute vec2 texcoord;varying vec2 v;void main(){v=texcoord;gl_Position=vec4(position,0.,1.);}',
+         f('gl_FragColor=vec4(v,1.);', 'varying vec3 v;'), ''),
+    ]
+    for name, v, frag, uni in cases:
+        yield name, value_request(v, frag, uni)

@@ -15,6 +15,16 @@ pub(super) type Value = [f32; 16];
 pub(super) type Units = [Option<Texture>; 2];
 pub(super) type Eval = Box<dyn Fn(&[Value], &Units) -> Value + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
 
+#[inline]
+pub(super) fn i32_to_lane(v: i32) -> f32 {
+    f32::from_bits(v.cast_unsigned())
+}
+
+#[inline]
+pub(super) fn lane_to_i32(v: f32) -> i32 {
+    v.to_bits().cast_signed()
+}
+
 #[derive(Clone)]
 struct Variable {
     array_len: Option<usize>,
@@ -28,6 +38,7 @@ struct Variable {
 
 enum Op {
     Set(usize, Eval),
+    Zero { dst: usize, count: usize },
     Copy { dst: usize, src: usize, count: usize },
     LoadIndexed { dst: usize, base: usize, elem_slots: usize, len: usize, idx_slot: usize },
     StoreIndexed { base: usize, elem_slots: usize, len: usize, idx_slot: usize, src: usize },
@@ -56,7 +67,7 @@ enum Flow {
     Exhausted,
 }
 
-const MAX_EXEC_STEPS: usize = 1_000_000;
+const MAX_EXEC_STEPS: usize = 100_000_000;
 
 fn execute(
     code: &[Op],
@@ -76,6 +87,12 @@ fn execute(
                     values[*slot] = eval(values, texture);
                 }
             }
+            Op::Zero { dst, count } => {
+                let end = (*dst + *count).min(values.len());
+                for v in &mut values[*dst..end] {
+                    *v = [0.; 16];
+                }
+            }
             Op::Copy { dst, src, count } => {
                 for i in 0..*count {
                     if *dst + i < values.len() && *src + i < values.len() {
@@ -84,7 +101,7 @@ fn execute(
                 }
             }
             Op::LoadIndexed { dst, base, elem_slots, len, idx_slot } => {
-                let raw = values[*idx_slot][0].trunc() as i32;
+                let raw = lane_to_i32(values[*idx_slot][0]);
                 let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
                 let src = base.saturating_add(idx.saturating_mul(*elem_slots));
                 for i in 0..*elem_slots {
@@ -94,7 +111,7 @@ fn execute(
                 }
             }
             Op::StoreIndexed { base, elem_slots, len, idx_slot, src } => {
-                let raw = values[*idx_slot][0].trunc() as i32;
+                let raw = lane_to_i32(values[*idx_slot][0]);
                 let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
                 let dst = base.saturating_add(idx.saturating_mul(*elem_slots));
                 for i in 0..*elem_slots {
@@ -158,10 +175,21 @@ struct Stage {
     code: Vec<Op>,
     functions: Vec<Vec<Op>>,
     values: Vec<Value>,
+    initial_values: Vec<Value>,
     output: usize,
+    depth_range_slot: Option<usize>,
 }
 
 impl Stage {
+    fn reset_invocation(&mut self, depth_range: [f32; 2]) {
+        self.values.copy_from_slice(&self.initial_values);
+        if let Some(slot) = self.depth_range_slot {
+            self.values[slot][0] = depth_range[0];
+            self.values[slot + 1][0] = depth_range[1];
+            self.values[slot + 2][0] = depth_range[1] - depth_range[0];
+        }
+    }
+
     fn run(&mut self, texture: &Units) -> Option<[f32; 4]> {
         let mut steps = MAX_EXEC_STEPS;
         match execute(&self.code, &self.functions, &mut self.values, texture, &mut steps) {
@@ -266,7 +294,9 @@ impl Program {
         for stage in [&mut self.vertex, &mut self.fragment] {
             if let Some(var) = stage.vars.get(name) {
                 if var.ty != BaseType::Sampler2D { return None; }
-                stage.values[var.slot?][0] = unit as f32;
+                let slot = var.slot?;
+                stage.initial_values[slot][0] = unit as f32;
+                stage.values[slot][0] = unit as f32;
                 found = true;
             }
         }
@@ -281,17 +311,28 @@ impl Program {
                 if var.storage != Storage::Uniform || var.ty.is_sampler() || data.len() != var.ty.components() {
                     return None;
                 }
-                stage.values[var.slot?][..data.len()].copy_from_slice(data);
+                let slot = var.slot?;
+                if matches!(var.ty, BaseType::Int | BaseType::IVec(_)) {
+                    for (i, &val) in data.iter().enumerate() {
+                        let lane = i32_to_lane(val.trunc() as i32);
+                        stage.initial_values[slot][i] = lane;
+                        stage.values[slot][i] = lane;
+                    }
+                } else {
+                    stage.initial_values[slot][..data.len()].copy_from_slice(data);
+                    stage.values[slot][..data.len()].copy_from_slice(data);
+                }
                 found = true;
             }
         }
         found.then_some(())
     }
 
-    pub(super) fn vertex(&mut self, texture: &Units, attributes: &[(&str, &[f32])])
+    pub(super) fn vertex(&mut self, texture: &Units, depth_range: [f32; 2], attributes: &[(&str, &[f32])])
         -> Option<([f32; 4], Vec<f32>, f32)>
     {
         let stage = &mut self.vertex;
+        stage.reset_invocation(depth_range);
         for (name, var) in &stage.vars {
             if var.storage != Storage::Attribute { continue; }
             let mut matches = attributes.iter().filter(|(key, _)| *key == name);
@@ -308,9 +349,25 @@ impl Program {
         Some((position, data, size))
     }
 
-    pub(super) fn fragment(&mut self, texture: &Units, mut inputs: impl Iterator<Item = f32>)
-        -> Option<[f32; 4]>
-    {
+    pub(super) fn fragment(
+        &mut self,
+        texture: &Units,
+        depth_range: [f32; 2],
+        frag_coord: [f32; 4],
+        front_facing: bool,
+        point_coord: [f32; 2],
+        mut inputs: impl Iterator<Item = f32>,
+    ) -> Option<[f32; 4]> {
+        self.fragment.reset_invocation(depth_range);
+        if let Some(slot) = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot) {
+            self.fragment.values[slot][..4].copy_from_slice(&frag_coord);
+        }
+        if let Some(slot) = self.fragment.vars.get("gl_FrontFacing").and_then(|v| v.slot) {
+            self.fragment.values[slot][0] = if front_facing { 1. } else { 0. };
+        }
+        if let Some(slot) = self.fragment.vars.get("gl_PointCoord").and_then(|v| v.slot) {
+            self.fragment.values[slot][..2].copy_from_slice(&point_coord);
+        }
         for &(_, dst, len) in &self.varyings {
             for value in &mut self.fragment.values[dst][..len] {
                 *value = inputs.next().expect("linked varying component");
@@ -392,7 +449,10 @@ mod tests {
                 if(false && stop()) discard;
                 gl_FragColor=vec4(sum(.125),sum(.25),0.,1.);
             }").unwrap();
-        assert_eq!(p.fragment(&[None,None], std::iter::empty()), Some([0.375,0.75,0.,1.]));
+        assert_eq!(
+            p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0.375, 0.75, 0., 1.])
+        );
     }
 
     #[test]
@@ -565,7 +625,8 @@ mod tests {
         ];
         for &(name, frag, expected) in cases {
             let mut p = Program::link(VERTEX, frag).unwrap_or_else(|| panic!("{name} failed to link"));
-            let got = p.fragment(&[None, None], [0., 0.].into_iter()).unwrap_or_else(|| panic!("{name} discarded"));
+            let got = p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter())
+                .unwrap_or_else(|| panic!("{name} discarded"));
             assert_eq!(got, expected, "{name}");
         }
     }
@@ -573,6 +634,10 @@ mod tests {
     #[test]
     fn adversarial_sizes_and_nesting_never_panic() {
         let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
+        let bin4096 = format!("void main(){{float a=1.;gl_Position=vec4({});}}", vec!["a"; 4096].join("+"));
+        let post4096 = format!("void main(){{vec4 v=vec4(1.);gl_Position=v{};}}", ".xyzw".repeat(4096));
+        let macro_bin = "#define A a+a+a+a+a+a+a+a\n#define B A+A+A+A+A+A+A+A\n#define C B+B+B+B+B+B+B+B\n#define D C+C+C+C+C+C+C+C\nvoid main(){float a=1.;gl_Position=vec4(D);}".to_owned();
+        let macro_post = "#define P .xyzw.xyzw.xyzw.xyzw\n#define Q P P P P\n#define R Q Q Q Q\n#define S R R R R\nvoid main(){vec4 v=vec4(1.);gl_Position=v S;}".to_owned();
         let cases = [
             "struct S{mat4 a[2147483647];mat4 b[2147483647];};uniform S u[2147483647];void main(){u[0].a;gl_Position=vec4(1.);}".to_owned(),
             "struct S{mat4 a[65536];};uniform S u[65536];void main(){u[0].a;gl_Position=vec4(1.);}".to_owned(),
@@ -584,9 +649,70 @@ mod tests {
             format!("void main(){{float x=1.;gl_Position=vec4({}x);}}", "- ".repeat(400)),
             format!("void main(){{float x=1.;gl_Position=vec4({}x);}}", "--".repeat(200)),
             format!("void main(){{{}gl_Position=vec4(1.);}}", "if(true)".repeat(300)),
+            bin4096,
+            post4096,
+            macro_bin,
+            macro_post,
         ];
         for vs in &cases {
             let _ = Program::diagnostics(vs, fs);
         }
+    }
+
+    #[test]
+    fn interpreter_semantics_reset_short_circuit_i32_and_builtins() {
+        // 1. Multi-fragment state reset: globals, function locals, unwritten gl_FragColor
+        let mut p = Program::link(
+            VERTEX,
+            "precision highp float;float g=0.;float bump(){float x;x+=.25;return x;}void main(){g+=.5;gl_FragColor=vec4(g,bump(),0.,1.);}",
+        ).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+                Some([0.5, 0.25, 0., 1.])
+            );
+        }
+
+        // 2. Ternary short-circuit (untaken assignment & discard do not execute)
+        let mut p = Program::link(
+            VERTEX,
+            "precision highp float;float kill(){discard;return 1.;}void main(){float a=.5;float b=true?a:(a=.25);float c=false?kill():b;gl_FragColor=vec4(a,c,0.,1.);}",
+        ).unwrap();
+        assert_eq!(
+            p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([0.5, 0.5, 0., 1.])
+        );
+
+        // 3. Global initialized from uniform
+        let mut p = Program::link(
+            VERTEX,
+            "precision highp float;uniform float u;float g=u;void main(){gl_FragColor=vec4(g,0.,0.,1.);}",
+        ).unwrap();
+        p.uniform("u", &[0.75]).unwrap();
+        assert_eq!(
+            p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([0.75, 0., 0., 1.])
+        );
+
+        // 4. Runtime 32-bit i32 semantics: 2^24+1-2^24 == 1 and 65536*65536 == 0
+        let mut p = Program::link(
+            VERTEX,
+            "precision highp float;uniform int u;void main(){int a=u+1-u;int b=65536;int c=b*b;gl_FragColor=vec4(float(a)*.5,float(c),0.,1.);}",
+        ).unwrap();
+        p.uniform("u", &[16777216.0]).unwrap();
+        assert_eq!(
+            p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([0.5, 0., 0., 1.])
+        );
+
+        // 5. textureCube unbound returns (0,0,0,1)
+        let mut p = Program::link(
+            VERTEX,
+            "precision highp float;uniform samplerCube c;void main(){gl_FragColor=textureCube(c,vec3(1.,0.,0.));}",
+        ).unwrap();
+        assert_eq!(
+            p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([0., 0., 0., 1.])
+        );
     }
 }
