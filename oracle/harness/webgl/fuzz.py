@@ -9,38 +9,169 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import fuzzdriver
 
 
+def _compact(source: str) -> str:
+    return '\n'.join(line.strip() for line in source.splitlines() if line.strip())
+
+
+def _render_programs() -> list[tuple[str, str]]:
+    root = Path('crates/webgl/src')
+    pairs = [
+        ('triangle.vert', 'nearest.frag'),
+        ('triangle.vert', 'dual.frag'),
+        ('perspective.vert', 'nearest.frag'),
+    ]
+    programs = [(corpus.DIAGNOSTIC_VERTEX, corpus.DIAGNOSTIC_FRAGMENT)]
+    for vs, fs in pairs:
+        programs.append((_compact((root / vs).read_text()), _compact((root / fs).read_text())))
+    return programs
+
+
+def _insert_in_main(source: str, stmt: str) -> str:
+    idx = source.index('main')
+    brace = source.index('{', idx)
+    return source[:brace + 1] + stmt + source[brace + 1:]
+
+
+def _after_version(source: str, prefix: str) -> str:
+    if source.startswith('#version 100\n'):
+        return '#version 100\n' + prefix + source[len('#version 100\n'):]
+    return prefix + source
+
+
+def _strip_version(source: str) -> str:
+    if source.startswith('#version 100\n'):
+        return source[len('#version 100\n'):]
+    return source
+
+
 def main() -> None:
     seed, cases = fuzzdriver.budget()
     rng = random.Random(seed)
     shader_rng = random.Random(seed)
+    programs = _render_programs()
 
     def generate_shader(_oracle: fuzzdriver.Peer) -> bytes:
         name = f't_{shader_rng.randrange(1 << 24):x}'
-        vertex = corpus.DIAGNOSTIC_VERTEX
-        fragment = corpus.DIAGNOSTIC_FRAGMENT
-        value = f'{shader_rng.randrange(100)}.'
+        vertex, fragment = shader_rng.choice(programs)
         line = shader_rng.randrange(1, 10000)
         file = shader_rng.randrange(1000)
-        kind = shader_rng.randrange(8)
+        value = f'{shader_rng.randrange(100)}.'
+        int_val = shader_rng.randrange(100)
+        kind = shader_rng.randrange(15)
         if kind == 0:
-            vertex = f'#define {name}(x) x\n' + vertex.replace('1.', f'{name}({value})')
+            vertex = _after_version(vertex, f'#define {name}(x) x\n')
+            vertex = _insert_in_main(vertex, f'float m={name}({value});')
         elif kind == 1:
-            fragment = f'#line {line} {file}\n' + fragment.replace('1.', name)
+            if shader_rng.randrange(2):
+                vertex = _after_version(_insert_in_main(vertex, 'float x=1.'), f'#line {line} {file}\n')
+            else:
+                fragment = _after_version(fragment[:-1], f'#line {line} {file}\n')
         elif kind == 2:
-            vertex = f'#line {line} {file}\n' + vertex.replace('{', f'{{float {name}={shader_rng.randrange(100)};')
+            if shader_rng.randrange(2):
+                fragment = _after_version(_insert_in_main(fragment, f'float x={name};'), f'#line {line} {file}\n')
+            else:
+                vertex = _after_version(_insert_in_main(vertex, f'float x={name}(1.);'), f'#line {line} {file}\n')
         elif kind == 3:
-            vertex = f'#line {line} {file}\n' + vertex.replace('{', f'{{int n=2;for(int {name}=0;{name}<n;{name}++){{}}')
+            vertex = _after_version(_insert_in_main(vertex, f'float {name};float {name};'), f'#line {line} {file}\n')
         elif kind == 4:
-            prefix = shader_rng.choice(['gl_', 'webgl_', '_webgl_', '_webgl'])
-            vertex = f'#line {line} {file}\n' + vertex.replace('{', f'{{float {prefix}{name};')
+            prefix = shader_rng.choice(['gl_', 'webgl_', '_webgl_', '_webgl', ''])
+            suffix = '__x' if prefix == '' else ''
+            vertex = _after_version(_insert_in_main(vertex, f'float {prefix}{name}{suffix};'), f'#line {line} {file}\n')
         elif kind == 5:
-            vertex = f'#extension GL_NO_{name} : {shader_rng.choice(["enable", "require"])}\n' + vertex
+            if shader_rng.randrange(2):
+                fragment = fragment.replace('precision mediump float;', '').replace('precision highp float;', '')
+                if 'vec2 tiled' not in fragment:
+                    fragment = _insert_in_main(fragment, 'float x=1.;')
+                fragment = _after_version(fragment, f'#line {line} {file}\n')
+            else:
+                fragment = _after_version(fragment, f'#line {line} {file}\nprecision mediump bool;\n')
         elif kind == 6:
-            count = shader_rng.choice([4095, 4096, 4097, 5000])
-            vertex = f'uniform vec4 {name}[{count}];void main(){{gl_Position={name}[0];}}'
+            stmt = shader_rng.choice([
+                f'float {name}={int_val};',
+                f'int {name}={int_val};float y;y={name};',
+                'vec4 z=vec4(1.)+vec3(1.);',
+                f'if({int_val}){{}}',
+                'bool b=-true;',
+            ])
+            vertex = _after_version(_insert_in_main(vertex, stmt), f'#line {line} {file}\n')
+        elif kind == 7:
+            sub = shader_rng.randrange(3)
+            if sub == 0:
+                vertex = _after_version(_insert_in_main(vertex, f'{name}=1.;'), f'#line {line} {file}\nuniform float {name};\n')
+            elif sub == 1:
+                vertex = _after_version(_insert_in_main(vertex, f'{name}=1.;'), f'#line {line} {file}\nattribute float {name};\n')
+            else:
+                vertex = _after_version(_insert_in_main(vertex, 'discard;'), f'#line {line} {file}\n')
+        elif kind == 8:
+            vertex = _after_version(_insert_in_main(vertex, f'vec2 {name}=vec2(1.);float x={name}.z;'), f'#line {line} {file}\n')
+        elif kind == 9:
+            stmt = shader_rng.choice([
+                f'int n=2;for(int {name}=0;{name}<n;{name}++){{}}',
+                f'for(int {name}=0;{name}<2;{name}={name}+1){{}}',
+                f'for(int {name}=0;{name}<2;{name}++){{{name}=1;}}',
+                f'int {name}=0;while({name}<2){{}}',
+                'while(true){}',
+                'do{}while(false);',
+            ])
+            vertex = _after_version(_insert_in_main(vertex, stmt), f'#line {line} {file}\n')
+        elif kind == 10:
+            stmt = shader_rng.choice([
+                f'float {name}[2];int idx=0;float x={name}[idx];',
+                f'float {name}[2];float x={name}[-{shader_rng.randrange(1, 5)}];',
+                f'float {name}[2];float x={name}[{shader_rng.randrange(2, 6)}];',
+            ])
+            vertex = _after_version(_insert_in_main(vertex, stmt), f'#line {line} {file}\n')
+        elif kind == 11:
+            sub = shader_rng.randrange(3)
+            if sub == 0:
+                vertex = _after_version(_insert_in_main(vertex, f'{name}=vec2(1.);'), f'varying mediump vec2 {name};\n')
+                fragment = _after_version(_insert_in_main(fragment, f'vec3 q={name};'), f'varying mediump vec3 {name};\n')
+            elif sub == 1:
+                vertex = _after_version(_insert_in_main(vertex, f'vec2 q={name};'), f'uniform vec2 {name};\n')
+                fragment = _after_version(_insert_in_main(fragment, f'vec3 q={name};'), f'uniform mediump vec3 {name};\n')
+            else:
+                vertex = _after_version(_insert_in_main(vertex, f'float q={name};'), f'uniform highp float {name};\n')
+                fragment = _after_version(_insert_in_main(fragment, f'float q={name};'), f'uniform lowp float {name};\n')
+        elif kind == 12:
+            sub = shader_rng.randrange(3)
+            if sub == 0:
+                count = shader_rng.choice([4095, 4096, 4097, 5000])
+                vertex = f'uniform vec4 {name}[{count}];vec4 f(){{return {name}[0];}}void main(){{gl_Position=f();}}'
+                fragment = corpus.DIAGNOSTIC_FRAGMENT
+            elif sub == 1:
+                count = shader_rng.choice([31, 32])
+                vertex = f'varying vec4 {name}[{count}];void main(){{{name}[0]=vec4(1.);gl_Position=vec4(1.);}}'
+                fragment = f'precision mediump float;varying vec4 {name}[{count}];void main(){{gl_FragColor=vec4(1.);if(true){{gl_FragColor={name}[0];}}}}'
+            else:
+                vertex = (
+                    'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
+                    'void main(){gl_Position=vec4(1.);if(true){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}}'
+                )
+                fragment = corpus.DIAGNOSTIC_FRAGMENT
+        elif kind == 13:
+            directive = shader_rng.choice([
+                '#version 300 es\n',
+                '#version 101\n',
+                f'#extension GL_NO_{name} : require\n',
+            ])
+            if directive == '#version 300 es\n':
+                vertex = directive + corpus.DIAGNOSTIC_VERTEX
+                fragment = corpus.DIAGNOSTIC_FRAGMENT
+            elif directive.startswith('#version'):
+                vertex = directive + _strip_version(vertex)
+            else:
+                vertex = _after_version(vertex, directive)
         else:
-            vertex = f'#define {name}__x {value}\n' + vertex.replace('1.', f'{name}__x')
-        return corpus.shader_request(vertex, fragment)
+            directive = shader_rng.choice([
+                f'#extension GL_NO_{name} : enable\n',
+                f'#define {name}__x {value}\n',
+                f'#pragma {name}(on)\n',
+            ])
+            vertex = _after_version(vertex, directive)
+        request = corpus.shader_request(vertex, fragment)
+        if len(request) > 512:
+            return corpus.shader_request(corpus.DIAGNOSTIC_VERTEX, corpus.DIAGNOSTIC_FRAGMENT)
+        return request
 
     def generate(_oracle: fuzzdriver.Peer) -> bytes:
         data = corpus.generate(rng)

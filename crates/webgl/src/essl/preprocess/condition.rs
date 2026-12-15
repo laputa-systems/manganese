@@ -27,6 +27,9 @@ impl Operand {
 /// The failure has already been reported.
 struct SyntaxError;
 
+const MAX_CONDITION_DEPTH: usize = 256;
+const MAX_CONDITION_TOKENS: usize = 65_536;
+
 /// An integer expression in a directive. `token` holds the first token past the expression.
 pub(super) struct Evaluation<'a, S> {
     pub expander: &'a mut Expander,
@@ -35,14 +38,35 @@ pub(super) struct Evaluation<'a, S> {
     pub token: Token,
     pub valid: bool,
     ignoring: u32,
+    remaining_tokens: usize,
 }
 
 impl<'a, S: Source> Evaluation<'a, S> {
     pub(super) fn new(expander: &'a mut Expander, source: &'a mut S, operand: Operand, token: Token) -> Self {
-        Self { expander, source, operand, token, valid: true, ignoring: 0 }
+        Self {
+            expander,
+            source,
+            operand,
+            token,
+            valid: true,
+            ignoring: 0,
+            remaining_tokens: MAX_CONDITION_TOKENS,
+        }
     }
 
     pub(super) fn advance(&mut self, env: &mut Env<'_>) {
+        if self.remaining_tokens == 0 {
+            self.token = Token {
+                kind: Kind::Newline,
+                text: "\n".to_owned(),
+                loc: self.token.loc,
+                leading_space: false,
+                expansion_disabled: false,
+            };
+            self.valid = false;
+            return;
+        }
+        self.remaining_tokens -= 1;
         self.token = self.expander.lex(self.source, env);
         self.observe(env);
     }
@@ -97,8 +121,14 @@ impl<'a, S: Source> Evaluation<'a, S> {
     }
 
     fn binary(&mut self, minimum: u8, depth: usize, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
+        if self.remaining_tokens == 0 {
+            return Err(SyntaxError);
+        }
         let mut left = self.unary(depth, env)?;
         while let Some((level, punct)) = self.precedence() {
+            if self.remaining_tokens == 0 {
+                return Err(SyntaxError);
+            }
             if level < minimum {
                 break;
             }
@@ -167,7 +197,7 @@ impl<'a, S: Source> Evaluation<'a, S> {
     }
 
     fn unary(&mut self, depth: usize, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
-        if depth > 48 { return Err(SyntaxError); }
+        if depth > MAX_CONDITION_DEPTH || self.remaining_tokens == 0 { return Err(SyntaxError); }
         match self.token.kind {
             Kind::Int => {
                 let value = integer_value(&self.token.text).map_or(0, u32::cast_signed);

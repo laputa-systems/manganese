@@ -1,4 +1,4 @@
-use super::super::essl::preprocess::{Token, integer_value};
+use super::super::essl::preprocess::{Kind, Token, integer_value};
 use super::{Bool, Expr, Int, Matrix, Op, Parser, Sampler, Storage, Type, Vector, lanes};
 use std::sync::Arc;
 
@@ -7,6 +7,7 @@ pub(super) struct Function {
     result: Expr,
     code: Arc<[Op]>,
     cost: usize,
+    used_globals: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -19,6 +20,7 @@ impl<'a> Parser<'a> {
         let name = function.text.as_str();
         if name == "main" || self.functions.len() >= 32 { return None; }
         let globals = self.stage.vars.clone();
+        let saved_used = std::mem::take(&mut self.stage.used_globals);
         let start = self.stage.code.len();
         let budget = self.budget;
         self.expect("(")?;
@@ -57,8 +59,9 @@ impl<'a> Parser<'a> {
         self.expect(";")?;
         self.expect("}")?;
         let code = self.stage.code.split_off(start).into();
+        let used_globals = std::mem::replace(&mut self.stage.used_globals, saved_used).into_iter().collect();
         self.stage.vars = globals;
-        self.functions.insert(name, Function { params, result, code, cost: budget-self.budget });
+        self.functions.insert(name, Function { params, result, code, cost: budget-self.budget, used_globals });
         Some(())
     }
 
@@ -70,6 +73,7 @@ impl<'a> Parser<'a> {
             if param.ty != arg.ty { return None; }
             self.stage.code.push(Op::Set(param.slot, Box::new(move |v, _| v[arg.slot])));
         }
+        self.stage.used_globals.extend(function.used_globals.iter().cloned());
         self.stage.code.push(Op::Call(function.code.clone()));
         let result = function.result;
         let mut out = self.emit(result.ty, move |v, _| v[result.slot]);
@@ -128,8 +132,16 @@ impl<'a> Parser<'a> {
             }
             usize::try_from(self.stage.values[var.slot?][0] as i32).ok()?
         } else if index_token.text == "-" {
-            self.diagnostics.error(bracket.loc, "array index out of range", "[]");
-            return None;
+            let mag = self.next_token()?;
+            let Some(val) = integer_value(&mag.text).and_then(|v| i32::try_from(v).ok()) else {
+                self.diagnostics.error(mag.loc, "Index expression can only contain const or loop symbols", &mag.text);
+                return None;
+            };
+            if val != 0 {
+                self.diagnostics.error(bracket.loc, "index expression is negative", "[]");
+                return None;
+            }
+            0
         } else if let Some(val) = integer_value(&index_token.text) {
             usize::try_from(val).ok()?
         } else {
@@ -159,7 +171,31 @@ impl<'a> Parser<'a> {
             let tok = self.next_token()?;
             self.diagnostics.error(tok.loc, "This type of loop is not allowed", "while");
             self.diagnostics.error(tok.loc, "Missing init declaration", "for");
-            self.diagnostics.error(tok.loc, "Invalid condition", "for");
+            if self.eat("(") {
+                let cond_start = self.rest;
+                if let Some(lhs) = self.peek()
+                    && lhs.kind == Kind::Identifier
+                    && lhs.text != "true"
+                    && lhs.text != "false"
+                    && cond_start.get(1).is_some_and(|op| matches!(op.text.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!="))
+                {
+                    self.diagnostics.error(lhs.loc, "Expected loop index", &lhs.text);
+                } else {
+                    self.diagnostics.error(tok.loc, "Invalid condition", "for");
+                    if cond_start.first().is_some_and(|t| t.text == "true")
+                        && cond_start.get(1).is_some_and(|t| t.text == ")")
+                    {
+                        self.diagnostics.error(tok.loc, "Infinite loop detected in the shader", "");
+                    }
+                }
+            } else {
+                self.diagnostics.error(tok.loc, "Invalid condition", "for");
+            }
+            return None;
+        }
+        if self.peek().is_some_and(|t| t.text == "do") {
+            let tok = self.next_token()?;
+            self.diagnostics.error(tok.loc, "This type of loop is not allowed", "do");
             return None;
         }
         if self.peek().is_some_and(|t| t.text == "discard") {
@@ -192,7 +228,7 @@ impl<'a> Parser<'a> {
             (&first.text[..], first.loc, false)
         };
         if !self.stage.vars.contains_key(name) {
-            let reason = if first.kind == super::super::essl::preprocess::Kind::Identifier {
+            let reason = if first.kind == Kind::Identifier {
                 "undeclared identifier"
             } else {
                 "syntax error"
@@ -256,7 +292,8 @@ impl<'a> Parser<'a> {
             self.diagnostics.error(op_token.loc, &format!("cannot convert from '{}' to '{target_ty}'", rhs.angle_type()), tok);
             return None;
         }
-        var.used = true;
+        self.mark_used(name);
+        let var = self.stage.vars.get_mut(name)?;
         match element {
             Some(i) if !var.elements.is_empty() => var.elements[i] = Some(rhs.slot),
             _ => var.slot = Some(rhs.slot),

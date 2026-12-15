@@ -1,7 +1,7 @@
 use super::Texture;
 use super::essl::diagnostics::Diagnostics;
 use super::essl::preprocess::{Kind, Preprocessor, Token, integer_value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Precision {
@@ -121,7 +121,6 @@ struct Variable {
     precision: Option<Precision>,
     slot: Option<usize>,
     order: usize,
-    used: bool,
 }
 
 impl Variable {
@@ -160,6 +159,7 @@ fn execute(code: &[Op], values: &mut [Value], texture: &Units) -> Option<()> {
 
 struct Stage {
     vars: HashMap<String, Variable>,
+    used_globals: HashSet<String>,
     code: Vec<Op>,
     values: Vec<Value>,
     output: usize,
@@ -228,7 +228,7 @@ impl Program {
             }
         }
         let mut attributes: Vec<_> = vertex.vars.iter()
-            .filter(|(_, var)| var.storage == Storage::Attribute && var.used)
+            .filter(|(name, var)| var.storage == Storage::Attribute && vertex.used_globals.contains(name.as_str()))
             .collect();
         attributes.sort_by_key(|(_, var)| var.order);
         let mut attrib_slots = 0;
@@ -238,22 +238,22 @@ impl Program {
                 return Err(format!("Too many attributes ({name})\n"));
             }
         }
-        let vertex_uniforms: usize = vertex.vars.values()
-            .filter(|var| var.storage == Storage::Uniform && var.used)
-            .map(|var| var.ty.uniform_vectors() * var.array_len.unwrap_or(1))
+        let vertex_uniforms: usize = vertex.vars.iter()
+            .filter(|(name, var)| var.storage == Storage::Uniform && vertex.used_globals.contains(name.as_str()))
+            .map(|(_, var)| var.ty.uniform_vectors() * var.array_len.unwrap_or(1))
             .sum();
         if vertex_uniforms > MAX_VERTEX_UNIFORM_VECTORS {
             return Err(format!("VERTEX shader uniforms count exceeds MAX_VERTEX_UNIFORM_VECTORS({MAX_VERTEX_UNIFORM_VECTORS})\n"));
         }
-        let fragment_uniforms: usize = fragment.vars.values()
-            .filter(|var| var.storage == Storage::Uniform && var.used)
-            .map(|var| var.ty.uniform_vectors() * var.array_len.unwrap_or(1))
+        let fragment_uniforms: usize = fragment.vars.iter()
+            .filter(|(name, var)| var.storage == Storage::Uniform && fragment.used_globals.contains(name.as_str()))
+            .map(|(_, var)| var.ty.uniform_vectors() * var.array_len.unwrap_or(1))
             .sum();
         if fragment_uniforms > MAX_FRAGMENT_UNIFORM_VECTORS {
             return Err(format!("FRAGMENT shader uniforms count exceeds MAX_FRAGMENT_UNIFORM_VECTORS({MAX_FRAGMENT_UNIFORM_VECTORS})\n"));
         }
         let mut frag_varyings: Vec<_> = fragment.vars.iter()
-            .filter(|(_, var)| var.storage == Storage::Varying && var.used)
+            .filter(|(name, var)| var.storage == Storage::Varying && fragment.used_globals.contains(name.as_str()))
             .collect();
         frag_varyings.sort_by_key(|(_, var)| var.order);
         let mut varying_vectors = 0;
@@ -414,7 +414,13 @@ impl<'a> Parser<'a> {
             default_int_precision: if vertex { Precision::High } else { Precision::Medium },
             default_sampler_precision: Precision::Low,
             next_order: 0,
-            stage: Stage { vars: HashMap::new(), code: Vec::new(), values: Vec::new(), output: 0 },
+            stage: Stage {
+                vars: HashMap::new(),
+                used_globals: HashSet::new(),
+                code: Vec::new(),
+                values: Vec::new(),
+                output: 0,
+            },
         };
         parser.parse_stage()
     }
@@ -527,7 +533,7 @@ impl<'a> Parser<'a> {
             Vector(_) | Matrix(_) => match explicit.or(self.default_float_precision) {
                 Some(prec) => Some(Some(prec)),
                 None => {
-                    self.diagnostics.error(token.loc, &format!("No precision specified for ({})", token.text), "");
+                    self.diagnostics.error(token.loc, "No precision specified for (float)", "");
                     None
                 }
             },
@@ -568,8 +574,16 @@ impl<'a> Parser<'a> {
         self.next_order += 1;
         self.stage.vars.insert(
             name.to_owned(),
-            Variable { storage, ty, precision, slot, elements: Vec::new(), array_len: None, order, used: false },
+            Variable { storage, ty, precision, slot, elements: Vec::new(), array_len: None, order },
         );
+    }
+
+    pub(super) fn mark_used(&mut self, name: &str) {
+        if let Some(var) = self.stage.vars.get(name)
+            && matches!(var.storage, Storage::Attribute | Storage::Uniform | Storage::Varying)
+        {
+            self.stage.used_globals.insert(name.to_owned());
+        }
     }
 
     fn alloc(&mut self) -> usize {
@@ -628,7 +642,7 @@ impl<'a> Parser<'a> {
                 self.call(source, &args)?
             }
             name if self.stage.vars.contains_key(name) => {
-                self.stage.vars.get_mut(name)?.used = true;
+                self.mark_used(name);
                 let element = self.element(name)?;
                 let var = &self.stage.vars[name];
                 if let Matrix(n) = var.ty && let Some(col) = element {
@@ -1034,5 +1048,43 @@ mod tests {
         let [_, f, l] = Program::diagnostics(vs, "precision mediump float;uniform vec4 u[4097];void main(){gl_FragColor=u[0];}");
         assert!(f.0 && !l.0);
         assert_eq!(l.1, "FRAGMENT shader uniforms count exceeds MAX_FRAGMENT_UNIFORM_VECTORS(4096)\n");
+
+        let a17 = "attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;";
+        let sum17 = "a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6";
+        let [v, f, l] = Program::diagnostics(&format!("{a17}void main(){{gl_Position=vec4(1.);if(true){{gl_Position={sum17};}}}}"), fs);
+        assert!(v.0 && f.0 && !l.0 && l.1 == "Too many attributes (b6)\n");
+
+        let [v, f, l] = Program::diagnostics(&format!("{a17}vec4 f(){{return {sum17};}}void main(){{gl_Position=f();}}"), fs);
+        assert!(v.0 && f.0 && !l.0 && l.1 == "Too many attributes (b6)\n");
+
+        let [v, f, l] = Program::diagnostics(&format!("{a17}vec4 f(){{return {sum17};}}void main(){{gl_Position=vec4(1.);}}"), fs);
+        assert!(v.0 && f.0 && l.0 && l.1.is_empty());
+
+        let [v, _, _] = Program::diagnostics("void main(){int i=0;while(i<2){}gl_Position=vec4(1.);}", fs);
+        assert!(!v.0);
+        assert_eq!(
+            v.1,
+            "ERROR: 0:1: 'while' : This type of loop is not allowed\nERROR: 0:1: 'for' : Missing init declaration\nERROR: 0:1: 'i' : Expected loop index\n"
+        );
+
+        let [v, _, _] = Program::diagnostics("void main(){do{}while(false);gl_Position=vec4(1.);}", fs);
+        assert!(!v.0 && v.1 == "ERROR: 0:1: 'do' : This type of loop is not allowed\n");
+
+        let [v, _, _] = Program::diagnostics("void main(){float a[2];float x=a[-1];gl_Position=vec4(1.);}", fs);
+        assert!(!v.0 && v.1 == "ERROR: 0:1: '[]' : index expression is negative\n");
+
+        let paren60 = format!("#if {}1{}\n{vs}\n#endif\n", "(".repeat(60), ")".repeat(60));
+        let [v, f, l] = Program::diagnostics(&paren60, fs);
+        assert!(v.0 && f.0 && l.0 && v.1.is_empty());
+
+        let mut exp_if = String::from("#define M0 1\n");
+        for i in 1..=20 {
+            exp_if.push_str(&format!("#define M{i} M{}+M{}\n", i - 1, i - 1));
+        }
+        exp_if.push_str(&format!("#if M20\n{vs}\n#endif\n"));
+        let start = std::time::Instant::now();
+        let [v, _, _] = Program::diagnostics(&exp_if, fs);
+        assert!(!v.0);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
     }
 }
