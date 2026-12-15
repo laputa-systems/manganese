@@ -124,8 +124,56 @@ const LOOP_ENTRY_WORK: usize = 1;
 const LOOP_COND_WORK: usize = 1;
 const CALL_WORK: usize = 8;
 const FLOW_WORK: usize = 1;
+const RESET_SLOT_WORK: usize = 1;
+const VERTEX_SETUP_WORK: usize = 1;
+const FRAGMENT_SETUP_WORK: usize = 3;
+const ATTRIBUTE_WORK: usize = 1;
+const VARYING_COMPONENT_WORK: usize = 1;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
+
+struct Dirty {
+    words: Vec<u64>,
+    indices: Vec<usize>,
+}
+
+impl Dirty {
+    fn new(slots: usize) -> Self {
+        Self { words: vec![0; slots.div_ceil(64)], indices: Vec::new() }
+    }
+
+    fn mark_slot(&mut self, slot: usize) {
+        let word = slot >> 6;
+        if word >= self.words.len() {
+            return;
+        }
+        if self.words[word] == 0 {
+            self.indices.push(word);
+        }
+        self.words[word] |= 1u64 << (slot & 63);
+    }
+
+    fn mark_range(&mut self, start: usize, count: usize, len: usize) {
+        if count == 0 || start >= len {
+            return;
+        }
+        let mut slot = start;
+        let end = start.saturating_add(count).min(len);
+        while slot < end {
+            let word = slot >> 6;
+            let bit_start = slot & 63;
+            let chunk_end = ((word + 1) << 6).min(end);
+            let bit_end = chunk_end - (word << 6);
+            let mask = (!0u64 << bit_start)
+                & if bit_end == 64 { !0u64 } else { (1u64 << bit_end) - 1 };
+            if self.words[word] == 0 {
+                self.indices.push(word);
+            }
+            self.words[word] |= mask;
+            slot = chunk_end;
+        }
+    }
+}
 
 fn charge_work(budget: &mut usize, cost: usize) -> bool {
     let cost = cost.max(1);
@@ -173,6 +221,7 @@ fn execute<'a>(
     code: &'a [Op],
     functions: &'a [Vec<Op>],
     values: &mut [Value],
+    dirty: &mut Dirty,
     texture: &Units,
     budget: &mut usize,
 ) -> Flow {
@@ -198,6 +247,7 @@ fn execute<'a>(
                         }
                         if *slot < values.len() {
                             values[*slot] = eval(values, texture);
+                            dirty.mark_slot(*slot);
                         }
                     }
                     Op::Charge(cost) => {
@@ -213,6 +263,7 @@ fn execute<'a>(
                         }
                         let end = dst.saturating_add(*count).min(values.len());
                         if *dst < end {
+                            dirty.mark_range(*dst, end - *dst, values.len());
                             for v in &mut values[*dst..end] {
                                 *v = [0.; 16];
                             }
@@ -223,6 +274,7 @@ fn execute<'a>(
                             flow = Flow::Exhausted;
                             break;
                         }
+                        dirty.mark_range(*dst, *count, values.len());
                         for i in 0..*count {
                             if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
                                 && d < values.len()
@@ -240,6 +292,7 @@ fn execute<'a>(
                         let raw = lane_to_i32(values[*idx_slot][0]);
                         let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
                         let src = base.saturating_add(idx.saturating_mul(*elem_slots));
+                        dirty.mark_range(*dst, *elem_slots, values.len());
                         for i in 0..*elem_slots {
                             if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
                                 && d < values.len()
@@ -255,6 +308,7 @@ fn execute<'a>(
                             break;
                         }
                         let src = dynamic_slot_address(values, *base, terms);
+                        dirty.mark_range(*dst, *count, values.len());
                         for i in 0..*count {
                             if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
                                 && d < values.len()
@@ -270,6 +324,7 @@ fn execute<'a>(
                             break;
                         }
                         let dst = dynamic_slot_address(values, *base, terms);
+                        dirty.mark_range(dst, *count, values.len());
                         for i in 0..*count {
                             if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
                                 && d < values.len()
@@ -615,22 +670,44 @@ struct Stage {
     functions: Vec<Vec<Op>>,
     values: Vec<Value>,
     initial_values: Vec<Value>,
+    dirty: Dirty,
     output: usize,
     depth_range_slot: Option<usize>,
 }
 
 impl Stage {
-    fn reset_invocation(&mut self, depth_range: [f32; 2]) {
-        self.values.copy_from_slice(&self.initial_values);
+    fn reset_invocation(&mut self, depth_range: [f32; 2], budget: &mut usize) -> bool {
+        let mut dirty_slots = 0usize;
+        for &word in &self.dirty.indices {
+            dirty_slots += self.dirty.words[word].count_ones() as usize;
+        }
+        if dirty_slots > 0 && !charge_work(budget, dirty_slots.saturating_mul(RESET_SLOT_WORK)) {
+            return false;
+        }
+        let word_count = self.dirty.indices.len();
+        for index in 0..word_count {
+            let word = self.dirty.indices[index];
+            let mut bits = std::mem::take(&mut self.dirty.words[word]);
+            let base = word << 6;
+            while bits != 0 {
+                let slot = base + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if slot < self.values.len() {
+                    self.values[slot] = self.initial_values[slot];
+                }
+            }
+        }
+        self.dirty.indices.clear();
         if let Some(slot) = self.depth_range_slot {
             self.values[slot][0] = depth_range[0];
             self.values[slot + 1][0] = depth_range[1];
             self.values[slot + 2][0] = depth_range[1] - depth_range[0];
         }
+        true
     }
 
     fn run(&mut self, texture: &Units, budget: &mut usize) -> RunOutcome {
-        match execute(&self.code, &self.functions, &mut self.values, texture, budget) {
+        match execute(&self.code, &self.functions, &mut self.values, &mut self.dirty, texture, budget) {
             Flow::Next | Flow::Return => RunOutcome::Output(*self.values[self.output].first_chunk().unwrap()),
             Flow::Exhausted => RunOutcome::Exhausted,
             Flow::Discard | Flow::Break | Flow::Continue => RunOutcome::Discard,
@@ -766,6 +843,7 @@ pub struct Program {
     fragment: Stage,
     varyings: Vec<(usize, usize, usize)>,
     attrib_locations: [Option<String>; 16],
+    vertex_attributes: Option<Vec<(usize, usize, BaseType)>>,
     vertex_work_bound: Option<usize>,
     fragment_work_bound: Option<usize>,
     fragment_input_dependent: bool,
@@ -819,18 +897,12 @@ impl Program {
             }
         }
         self.attrib_locations[location] = Some(name.to_owned());
+        self.vertex_attributes = self.compute_vertex_attributes();
         Some(())
     }
 
-    pub(super) fn vertex_by_location(&mut self, texture: &Units, depth_range: [f32; 2], locations: &[[f32; 4]])
-        -> Option<([f32; 4], Vec<f32>, f32)>
-    {
-        if self.draw_exhausted {
-            return None;
-        }
-        let bindings = self.attrib_locations.clone();
-        let stage = &mut self.vertex;
-        stage.reset_invocation(depth_range);
+    fn compute_vertex_attributes(&self) -> Option<Vec<(usize, usize, BaseType)>> {
+        let stage = &self.vertex;
         let mut active: Vec<(&String, &Variable)> = stage.vars.iter()
             .filter(|(name, var)| var.storage == Storage::Attribute && stage.used_globals.contains(name.as_str()))
             .collect();
@@ -842,7 +914,7 @@ impl Program {
             let slot = var.slot?;
             let ty = var.ty;
             let slots_needed = ty.attribute_slots();
-            let bound = bindings.iter().position(|binding| binding.as_deref() == Some(name.as_str()));
+            let bound = self.attrib_locations.iter().position(|binding| binding.as_deref() == Some(name.as_str()));
             if let Some(loc) = bound
                 && loc.checked_add(slots_needed).is_some_and(|end| end <= 16)
                 && (loc..loc + slots_needed).all(|l| !used_locs[l])
@@ -861,7 +933,35 @@ impl Program {
                 assigned.push((loc, slot, ty));
             }
         }
-        for (loc, slot, ty) in assigned {
+        Some(assigned)
+    }
+
+    pub(super) fn vertex_by_location(&mut self, texture: &Units, depth_range: [f32; 2], locations: &[[f32; 4]])
+        -> Option<([f32; 4], Vec<f32>, f32)>
+    {
+        if self.draw_exhausted {
+            return None;
+        }
+        let vertex_setup = VERTEX_SETUP_WORK.saturating_add(self.vertex.vars.len());
+        if !charge_work(&mut self.draw_budget, vertex_setup) {
+            self.draw_exhausted = true;
+            return None;
+        }
+        let stage = &mut self.vertex;
+        if !stage.reset_invocation(depth_range, &mut self.draw_budget) {
+            self.draw_exhausted = true;
+            return None;
+        }
+        let assigned = self.vertex_attributes.as_ref()?;
+        let attribute_work = assigned.iter()
+            .map(|&(_, _, ty)| ty.attribute_slots())
+            .sum::<usize>()
+            .saturating_mul(ATTRIBUTE_WORK);
+        if attribute_work > 0 && !charge_work(&mut self.draw_budget, attribute_work) {
+            self.draw_exhausted = true;
+            return None;
+        }
+        for &(loc, slot, ty) in assigned {
             let default = [0., 0., 0., 1.];
             if let BaseType::Mat(n) = ty {
                 for column in 0..n {
@@ -873,6 +973,7 @@ impl Program {
                 let n = ty.components().min(4);
                 stage.values[slot][..n].copy_from_slice(&src[..n]);
             }
+            stage.dirty.mark_slot(slot);
         }
         let position = match stage.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(pos) => pos,
@@ -882,6 +983,13 @@ impl Program {
                 return None;
             }
         };
+        let varying_work = self.varyings.iter()
+            .map(|&(_, _, len)| len.saturating_mul(VARYING_COMPONENT_WORK))
+            .sum::<usize>();
+        if varying_work > 0 && !charge_work(&mut self.draw_budget, varying_work) {
+            self.draw_exhausted = true;
+            return None;
+        }
         let mut data = Vec::new();
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
@@ -1046,14 +1154,29 @@ impl Program {
         if self.draw_exhausted {
             return None;
         }
+        let vertex_setup = VERTEX_SETUP_WORK.saturating_add(self.vertex.vars.len());
+        if !charge_work(&mut self.draw_budget, vertex_setup) {
+            self.draw_exhausted = true;
+            return None;
+        }
         let stage = &mut self.vertex;
-        stage.reset_invocation(depth_range);
+        if !stage.reset_invocation(depth_range, &mut self.draw_budget) {
+            self.draw_exhausted = true;
+            return None;
+        }
         for (name, var) in &stage.vars {
             if var.storage != Storage::Attribute { continue; }
             let mut matches = attributes.iter().filter(|(key, _)| *key == name);
             let (_, values) = matches.next()?;
             if matches.next().is_some() || values.len() != var.ty.components() { return None; }
-            stage.values[var.slot?][..values.len()].copy_from_slice(values);
+            let work = var.ty.attribute_slots().saturating_mul(ATTRIBUTE_WORK);
+            if work > 0 && !charge_work(&mut self.draw_budget, work) {
+                self.draw_exhausted = true;
+                return None;
+            }
+            let slot = var.slot?;
+            stage.values[slot][..values.len()].copy_from_slice(values);
+            stage.dirty.mark_slot(slot);
         }
         let position = match stage.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(pos) => pos,
@@ -1063,6 +1186,13 @@ impl Program {
                 return None;
             }
         };
+        let varying_work = self.varyings.iter()
+            .map(|&(_, _, len)| len.saturating_mul(VARYING_COMPONENT_WORK))
+            .sum::<usize>();
+        if varying_work > 0 && !charge_work(&mut self.draw_budget, varying_work) {
+            self.draw_exhausted = true;
+            return None;
+        }
         let mut data = Vec::new();
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
@@ -1088,20 +1218,44 @@ impl Program {
         {
             return result;
         }
-        self.fragment.reset_invocation(depth_range);
-        if let Some(slot) = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot) {
+        if !charge_work(&mut self.draw_budget, FRAGMENT_SETUP_WORK) {
+            self.draw_exhausted = true;
+            return None;
+        }
+        if !self.fragment.reset_invocation(depth_range, &mut self.draw_budget) {
+            self.draw_exhausted = true;
+            return None;
+        }
+        let frag_coord_slot = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot);
+        let front_facing_slot = self.fragment.vars.get("gl_FrontFacing").and_then(|v| v.slot);
+        let point_coord_slot = self.fragment.vars.get("gl_PointCoord").and_then(|v| v.slot);
+        let input_work = frag_coord_slot.is_some() as usize
+            + front_facing_slot.is_some() as usize
+            + point_coord_slot.is_some() as usize
+            + self.varyings.iter()
+                .map(|&(_, _, len)| len.saturating_mul(VARYING_COMPONENT_WORK))
+                .sum::<usize>();
+        if input_work > 0 && !charge_work(&mut self.draw_budget, input_work) {
+            self.draw_exhausted = true;
+            return None;
+        }
+        if let Some(slot) = frag_coord_slot {
             self.fragment.values[slot][..4].copy_from_slice(&frag_coord);
+            self.fragment.dirty.mark_slot(slot);
         }
-        if let Some(slot) = self.fragment.vars.get("gl_FrontFacing").and_then(|v| v.slot) {
+        if let Some(slot) = front_facing_slot {
             self.fragment.values[slot][0] = if front_facing { 1. } else { 0. };
+            self.fragment.dirty.mark_slot(slot);
         }
-        if let Some(slot) = self.fragment.vars.get("gl_PointCoord").and_then(|v| v.slot) {
+        if let Some(slot) = point_coord_slot {
             self.fragment.values[slot][..2].copy_from_slice(&point_coord);
+            self.fragment.dirty.mark_slot(slot);
         }
         for &(_, dst, len) in &self.varyings {
             for value in &mut self.fragment.values[dst][..len] {
                 *value = inputs.next().expect("linked varying component");
             }
+            self.fragment.dirty.mark_slot(dst);
         }
         let result = match self.fragment.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(color) => Some(color),
@@ -1295,6 +1449,7 @@ mod tests {
                 if step == ".1" { "/512." } else { "/1024." }
             );
             let mut program = Program::link(vs, &fragment).unwrap();
+            let _ = program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty());
             program.begin_draw();
             let before = program.draw_budget;
             let result = program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty());
@@ -1682,6 +1837,43 @@ mod tests {
     }
 
     #[test]
+    fn global_and_local_state_resets_between_invocations() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let fs = "precision highp float;
+            float g;
+            float init = 3.;
+            float arr[4];
+            void main() {
+                g += 1.;
+                arr[2] += g;
+                float l = arr[2];
+                gl_FragColor = vec4(g*0.25, arr[2]*0.25, (l+init)*0.25, 1.);
+            }";
+        let mut program = Program::link(vs, fs).unwrap();
+        let expected = Some([0.25, 0.25, 1., 1.]);
+        for _ in 0..3 {
+            program.begin_draw();
+            assert_eq!(
+                program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+                expected
+            );
+        }
+        let vs_global = "attribute vec4 position;
+            vec4 g;
+            void main(){
+                g += vec4(1.,0.,0.,0.);
+                gl_Position = position + g*1e-20;
+            }";
+        let fs_global = "precision highp float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        let mut program = Program::link(vs_global, fs_global).unwrap();
+        program.bind_attrib_location(0, "position").unwrap();
+        gl.use_program(program);
+        assert!(draw_test_quad(&mut gl).is_some());
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [255, 0, 0, 255].repeat(256));
+    }
+
+    #[test]
     fn wide_struct_equality_in_loops_exhausts_the_draw_budget() {
         let vs = "attribute vec4 position;void main(){gl_Position=position;}";
         let fields: String = (0..1000).map(|i| format!("vec4 f{i};")).collect();
@@ -1857,6 +2049,65 @@ mod tests {
             ("nested dependent loops", nested, false),
         ] {
             let elapsed = time_draw(label, fragment, linear);
+            eprintln!("calibration {label:24} {:8.3} ms", elapsed.as_secs_f64() * 1000.);
+            max = max.max(elapsed);
+        }
+        eprintln!("calibration max {:8.3} ms", max.as_secs_f64() * 1000.);
+
+        fn time_quads(label: &str, vertex: &str, fragment: &str, quads: usize) -> std::time::Duration {
+            let mut program = Program::link(vertex, fragment).unwrap_or_else(|| panic!("{label} failed to link"));
+            program.bind_attrib_location(0, "position").unwrap();
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            let cap = program.draw_budget_cap;
+            assert!(program.vertex_work_bound.is_none_or(|bound| bound <= cap), "{label} vertex preflight");
+            assert!(program.fragment_work_bound.is_none_or(|bound| bound <= cap), "{label} fragment preflight");
+            context.use_program(program);
+            static QUAD: [[f32; 4]; 6] = [
+                [-1., -1., 0., 1.],
+                [1., -1., 0., 1.],
+                [-1., 1., 0., 1.],
+                [1., 1., 0., 1.],
+                [-1., 1., 0., 1.],
+                [1., -1., 0., 1.],
+            ];
+            let attributes: Vec<[(usize, &[f32]); 1]> = (0..quads * 6)
+                .map(|i| [(0, &QUAD[i % 6][..])])
+                .collect();
+            let inputs: Vec<&[(usize, &[f32])]> = attributes.iter().map(|vertex| &vertex[..]).collect();
+            let start = std::time::Instant::now();
+            let result = context.draw_primitives_by_location(Primitive::Triangles, &inputs);
+            let elapsed = start.elapsed();
+            assert!(result.is_none(), "{label} draw unexpectedly succeeded");
+            assert_eq!(context.program.draw_budget, 0, "{label} did not exhaust runtime budget");
+            assert!(context.program.draw_exhausted(), "{label} draw not marked exhausted");
+            let limit = if cfg!(debug_assertions) {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(200)
+            };
+            assert!(elapsed <= limit, "{label} took {elapsed:?}, limit {limit:?}");
+            elapsed
+        }
+
+        let globals: String = (0..15).map(|i| format!("float a{i}[4368];")).collect();
+        let reset_vs = "attribute vec4 position;varying highp vec4 v;void main(){v=position;gl_Position=position;}";
+        let reset_fs = format!(
+            "precision highp float;varying highp vec4 v;{globals}
+             void main(){{float s=0.;for(int i=0;i<100;i++){{s+=1.;}}gl_FragColor=v+vec4(s*1e-20,0.,0.,0.);}}"
+        );
+        let minimal_vs = reset_vs;
+        let minimal_fs = "precision highp float;varying highp vec4 v;void main(){gl_FragColor=v;}";
+        let vertex_heavy_vs = format!(
+            "attribute vec4 position;{globals}
+             void main(){{float s=0.;for(int i=0;i<256;i++){{s+=1.;}}gl_Position=position+vec4(s*1e-20,0.,0.,0.);}}"
+        );
+        let vertex_heavy_fs = "precision highp float;void main(){gl_FragColor=vec4(1.);}";
+        for (label, vertex, fragment, quads) in [
+            ("reset-heavy globals", reset_vs, reset_fs.as_str(), 80),
+            ("minimal varying fragment", minimal_vs, minimal_fs, 25_000),
+            ("vertex-heavy globals", vertex_heavy_vs.as_str(), vertex_heavy_fs, 2_000),
+        ] {
+            let elapsed = time_quads(label, vertex, fragment, quads);
             eprintln!("calibration {label:24} {:8.3} ms", elapsed.as_secs_f64() * 1000.);
             max = max.max(elapsed);
         }
