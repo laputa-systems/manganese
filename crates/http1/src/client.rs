@@ -136,32 +136,21 @@ pub struct Response {
     pub headers: HttpResponseHeaders,
     body: hyper::body::Incoming,
     read_policy: Arc<Mutex<ReadPolicy>>,
-    remaining_available: Option<usize>,
 }
 
 impl Response {
-    /// Continue reading ready bytes up to the limit, closing the connection if a socket read stalls.
-    pub fn read_available_body(&mut self, limit: usize) {
-        self.remaining_available = Some(limit);
+    /// Continue reading ready bytes, closing the connection if a socket read stalls.
+    pub fn read_available_body(&self) {
         let previous = std::mem::replace(&mut *self.read_policy.lock().expect("response read policy lock"), ReadPolicy::Available);
         if let ReadPolicy::Wait(Some(waker)) = previous { waker.wake(); }
     }
 
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, SendError>> {
-        if self.remaining_available == Some(0) {
-            return Some(Err(SendError::Net(NetError::ConnectionAborted)));
-        }
         loop {
             let frame = std::future::poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)).await?;
             match frame {
                 Ok(frame) => match frame.into_data() {
-                    Ok(mut data) => {
-                        if let Some(remaining) = &mut self.remaining_available {
-                            data.truncate(*remaining);
-                            *remaining -= data.len();
-                        }
-                        return Some(Ok(data));
-                    }
+                    Ok(data) => return Some(Ok(data)),
                     Err(_) => continue,
                 },
                 Err(error) => {
@@ -250,7 +239,7 @@ where
                 return Err(SendError::Net(error));
             }
             let ChromiumResponse(headers) = parts.extensions.get::<ChromiumResponse>().cloned().expect("framed responses carry their Chromium headers");
-            Ok(Attempt::Response(Response { headers, body, read_policy, remaining_available: None }))
+            Ok(Attempt::Response(Response { headers, body, read_policy }))
         }
         Err(error) => match response_error(&error) {
             Some(ResponseError::Misdirected) => Ok(Attempt::Misdirected),

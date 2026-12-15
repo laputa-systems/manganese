@@ -634,9 +634,6 @@ struct RestoredDownload {
     redirect: RefCell<Option<Vec<u8>>>,
 }
 
-// URLLoader allocates a 2 MiB response data pipe for a 64-bit Chromium build.
-pub(crate) const REFUSED_BODY_READ_WINDOW: usize = 2 * 1024 * 1024;
-
 pub(crate) struct DownloadStream {
     root: Destination,
     publisher: EventPublisher,

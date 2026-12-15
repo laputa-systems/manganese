@@ -1089,9 +1089,11 @@ the head at once. Compressed responses are decoded to fill the window, and downl
 receive the wire bytes. Cached and revalidated responses are sniffed from their stored
 bodies. A download that the browser refuses can still leave bytes in the HTTP cache.
 Both transports retain a finished response for replay or a resumable, unencoded prefix
-for validation with `Range` and `If-Range`. A refused response stops reading when the next
-read would wait for the peer or the read reaches Chromium's 2 MiB pipe capacity. A download
-with a non-2xx status fails the navigation with `net::ERR_INVALID_RESPONSE`.
+for validation with `Range` and `If-Range`. The amount retained depends on how much data
+arrives before cancellation. Manganese reads the available bytes and abandons the response
+when the next read would wait for the peer. An abandoned HTTP/2 body resets its stream with
+`CANCEL` and leaves the session available for a later request. A download with a non-2xx
+status fails the navigation with `net::ERR_INVALID_RESPONSE`.
 
 The box compares these rules live (`document_sniffing.py`) on a seen and a holdout corpus:
 the navigation reply, the response MIME type and cache flag, the suggested filename, origin

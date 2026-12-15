@@ -1174,7 +1174,7 @@ impl HttpsExchange<'_, '_> {
                         match gate(status, &headers, &protocol, &reason).resolve().await {
                             crate::resource_fetch::HeadAction::Read => {}
                             crate::resource_fetch::HeadAction::ReadAvailable => {
-                                response.read_available_body(crate::download::REFUSED_BODY_READ_WINDOW);
+                                response.read_available_body();
                                 repair_prefix = true;
                             }
                             crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
@@ -1187,7 +1187,7 @@ impl HttpsExchange<'_, '_> {
                     match cdp.http1_head_decision(&response.headers, &sniffed.mime, alpn).await {
                         crate::resource_fetch::HeadAction::Read => {}
                         crate::resource_fetch::HeadAction::ReadAvailable => {
-                            response.read_available_body(crate::download::REFUSED_BODY_READ_WINDOW.saturating_sub(sniffed.held_bytes()));
+                            response.read_available_body();
                             repair_prefix = cdp.transports_cache_repair();
                         }
                         crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
@@ -1391,15 +1391,13 @@ async fn complete_h2_response(
         }
     }
     let mut body = Vec::new();
-    let mut available = crate::download::REFUSED_BODY_READ_WINDOW;
-    let limited = matches!(action, crate::resource_fetch::HeadAction::ReadAvailable);
+    let read_available = matches!(action, crate::resource_fetch::HeadAction::ReadAvailable);
     loop {
-        let result = if !limited {
-            Some(sniffed.next(async || response.next_chunk().await).await)
-        } else if available == 0 {
-            None
+        let next = sniffed.next(async || response.next_chunk().await);
+        let result = if read_available {
+            smol::future::poll_once(next).await
         } else {
-            smol::future::poll_once(sniffed.next(async || response.next_chunk().await)).await
+            Some(next.await)
         };
         let chunk = match result {
             Some(chunk) => chunk,
@@ -1407,15 +1405,10 @@ async fn complete_h2_response(
                 let headers: Vec<_> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
                 return Ok(NetworkResponse::with_body(status, &headers, body));
             }
-            None => return Err(FetchError::Cancelled),
+            None => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::ConnectionAborted))),
         };
         let Some(chunk) = chunk else { break; };
         match chunk {
-            Ok(chunk) if limited => {
-                let count = chunk.len().min(available);
-                cdp.receive_chunk(&chunk[..count], &mut body).await.map_err(body_error)?;
-                available -= count;
-            }
             Ok(chunk) => cdp.receive_chunk(&chunk, &mut body).await.map_err(body_error)?,
             Err(error) if error.kind() == h2_client::ErrorKind::StreamReset
                 && error.reason() == Some(H2_NO_ERROR) => break,

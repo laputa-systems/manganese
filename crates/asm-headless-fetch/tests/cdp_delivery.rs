@@ -898,6 +898,28 @@ fn final_html_documents_commit_the_target_url() {
 }
 
 #[test]
+fn a_refused_h2_attachment_reports_the_same_body_error_as_http1() {
+    // A HEADERS frame with :status 200, attachment disposition, and a declared MIME type.
+    let mut frames = vec![0, 0, 32, 1, 4, 0, 0, 0, 1, 0x88, 0x0f, 10, 10];
+    frames.extend_from_slice(b"attachment");
+    frames.extend_from_slice(b"\x0f\x10\x0fapplication/zip");
+    let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":27,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let reply = page.read_text();
+    assert!(reply.contains("\"errorText\":\"net::ERR_ABORTED\"") && reply.contains("\"isDownload\":true"), "{reply}");
+    let outcome = completion(&service).outcome.expect_err("the stalled attachment body is abandoned");
+    assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(*relay.observations().h2.reset.lock().unwrap(), Some((1, 8)));
+}
+
+#[test]
 fn an_h2_attachment_does_not_commit_the_target_url() {
     let mut frames = vec![0, 0, 14, 1, 4, 0, 0, 0, 1, 0x88, 0x0f, 10, 10];
     frames.extend_from_slice(b"attachment");

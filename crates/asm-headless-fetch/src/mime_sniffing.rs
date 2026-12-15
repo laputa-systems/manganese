@@ -380,8 +380,4 @@ impl<Chunk: AsRef<[u8]>, Error> SniffedBody<Chunk, Error> {
         if self.ended { return None; }
         next().await
     }
-
-    pub(crate) fn held_bytes(&self) -> usize {
-        self.prefix.iter().filter_map(|chunk| chunk.as_ref().ok()).map(|chunk| chunk.as_ref().len()).sum()
-    }
 }

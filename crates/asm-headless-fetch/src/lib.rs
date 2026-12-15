@@ -655,7 +655,7 @@ async fn fetch_prepared_events(
         match gate(status, &headers, &protocol, &reason).resolve().await {
             resource_fetch::HeadAction::Read => {}
             resource_fetch::HeadAction::ReadAvailable => {
-                response.read_available_body(crate::download::REFUSED_BODY_READ_WINDOW);
+                response.read_available_body();
                 repair_prefix = true;
             }
             resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
@@ -668,7 +668,7 @@ async fn fetch_prepared_events(
     match cdp.http1_head_decision(&response.headers, &sniffed.mime, None).await {
         resource_fetch::HeadAction::Read => {}
         resource_fetch::HeadAction::ReadAvailable => {
-            response.read_available_body(crate::download::REFUSED_BODY_READ_WINDOW.saturating_sub(sniffed.held_bytes()));
+            response.read_available_body();
             repair_prefix = cdp.transports_cache_repair();
         }
         resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &response.headers.header_lines())),

@@ -1001,7 +1001,7 @@ fn refused_download_history_matches_frozen_navigation() {
 #[test]
 #[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
 fn refused_download_bodies_match_frozen_navigation() {
-    run_document_policy_probe("document_download_refusal.py", &[], &["candidate"]);
+    run_trusting_policy_probe("document_download_refusal.py", &[], &["candidate"], TLS_FIXTURE_ROOT);
 }
 
 fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {

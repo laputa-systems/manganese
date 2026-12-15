@@ -10,7 +10,11 @@ from http.server import BaseHTTPRequestHandler
 from itertools import groupby
 import json
 from pathlib import Path
+from queue import Queue
 import random
+from select import select
+import socket
+import ssl
 import sys
 from tempfile import TemporaryDirectory
 from threading import Semaphore, Thread
@@ -19,22 +23,40 @@ from time import monotonic, sleep
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'launch'))
 from cdp import Cdp
 from document_cache_restart import browser_session, fixture
-from document_download_rows import ABANDONMENT_DEADLINE, Origin, ending, rows
+from document_download_rows import ABANDONMENT_DEADLINE, Origin, rows
 from document_referrer import stop
+from document_sniffing import H2_PREFACE, Relay, h2_frame, h2_string
+import tls_fixture
 from witness_signals import run_interruptible
 
 BASE = 'http://localhost'
+H2_BASE = 'https://h2-refusal.example.io'
 CACHEABLE = (('Cache-Control', 'max-age=3600'), ('ETag', '"e1"'), ('Last-Modified', 'Mon, 01 Dec 2025 00:00:00 GMT'),
              ('Accept-Ranges', 'bytes'))
 ENCODED = gzip.compress(random.Random(1).randbytes(100_000), mtime=0)
 
 
-def attachment(kind: str, *framing: tuple[str, str]) -> tuple[tuple[str, str], ...]:
-    return (('Content-Type', kind), ('Content-Disposition', 'attachment; filename="f.bin"'), *framing, *CACHEABLE)
+def attachment(kind: str, *framing: tuple[str, str], cacheable: bool = True) -> tuple[tuple[str, str], ...]:
+    cache = CACHEABLE if cacheable else (('Cache-Control', 'no-store'),)
+    return (('Content-Type', kind), ('Content-Disposition', 'attachment; filename="f.bin"'), *framing, *cache)
 
 
 def declared(length: int) -> tuple[str, str]:
     return ('Content-Length', str(length))
+
+
+def send_unfinished(connection: socket.socket, response: bytes) -> str:
+    """Observe the peer closing even when it has stopped reading a large socket write."""
+    remaining = memoryview(response)
+    deadline = monotonic() + ABANDONMENT_DEADLINE
+    connection.setblocking(False)
+    while (timeout := deadline - monotonic()) > 0:
+        readable, writable, _ = select((connection,), (connection,) if remaining else (), (), timeout)
+        if readable:
+            return 'sent another request' if connection.recv(1) else 'abandoned'
+        if writable:
+            remaining = remaining[connection.send(remaining):]
+    return 'still being read'
 
 
 # How the origin answers a request for a range of a response it left unfinished; others ignore ranges.
@@ -50,6 +72,9 @@ RESPONSES = {
     'unsent': (200, attachment('application/zip', declared(5000)), b'', False),
     'partial': (200, attachment('application/zip', declared(100_000)), b'x' * 1000, False),
     'sniffed-partial': (200, attachment('application/octet-stream', declared(100_000)), b'x' * 2000, False),
+    # Cache-prefix length races cancellation. Disable caching and keep-alive draining for this case.
+    'large-partial': (200, attachment('application/zip', declared(3_900_000), ('Connection', 'close'), cacheable=False),
+                      b'x' * 3_800_000, False),
     'chunked-partial': (200, attachment('application/zip', ('Transfer-Encoding', 'chunked')), b'64\r\n' + b'x' * 100 + b'\r\n', False),
     'closing-partial': (200, attachment('application/zip', ('Connection', 'close')), b'x' * 100, False),
     'encoded-partial': (200, attachment('application/zip', declared(len(ENCODED)), ('Content-Encoding', 'gzip')), ENCODED[:5000], False),
@@ -74,15 +99,20 @@ class Handler(BaseHTTPRequestHandler):
         # Entered before the response so a browser can never outrun the record of this request.
         record = [name, seen, 'sent' if complete else 'still being read']
         self.server.requests.append(record)
-        self.connection.sendall(f'{head}\r\n'.encode() + body)
-        if complete:
-            self.close_connection = False
-            return
-        self.server.unsettled += 1
+        if not complete:
+            self.server.unsettled += 1
+        response = f'{head}\r\n'.encode() + body
         try:
-            record[2] = ending(self.connection)
+            if complete:
+                self.connection.sendall(response)
+                self.close_connection = False
+            else:
+                record[2] = send_unfinished(self.connection, response)
+        except ConnectionError:
+            record[2] = 'abandoned'
         finally:
-            self.server.settled.release()
+            if not complete:
+                self.server.settled.release()
 
     def ranged(self, answer: str) -> tuple[int, tuple[tuple[str, str], ...], bytes, bool]:
         if answer == 'replaced':
@@ -105,10 +135,51 @@ class RefusalOrigin(Origin):
         self.requests: list[list[object]] = []
         self.unsettled = 0
         self.settled = Semaphore(0)
+        self.tls = tls_fixture.server_context('h2')
+        self.h2_events: Queue[tuple[str, int, int]] = Queue()
 
     def wait_until_settled(self, deadline: float) -> None:
         while self.unsettled and self.settled.acquire(timeout=max(0, deadline - monotonic())):
             self.unsettled -= 1
+
+    def finish_request(self, request: socket.socket, client_address: object) -> None:
+        if request.recv(1, socket.MSG_PEEK) != b'\x16':
+            super().finish_request(request, client_address)
+            return
+        with self.tls.wrap_socket(request, server_side=True) as stream:
+            self.serve_h2(stream)
+
+    def serve_h2(self, stream: ssl.SSLSocket) -> None:
+        with stream.makefile('rb') as reader:
+            if reader.read(len(H2_PREFACE)) != H2_PREFACE or stream.selected_alpn_protocol() != 'h2':
+                return
+            stream.sendall(h2_frame(4, 0, 0, b''))
+            refused = None
+            canceled = False
+            while len(header := reader.read(9)) == 9:
+                payload = reader.read(int.from_bytes(header[:3], 'big'))
+                kind, flags, number = header[3], header[4], int.from_bytes(header[5:], 'big') & 0x7fffffff
+                if kind == 4 and not flags & 1:
+                    stream.sendall(h2_frame(4, 1, 0, b''))
+                elif kind == 6 and not flags & 1:
+                    stream.sendall(h2_frame(6, 1, 0, payload))
+                elif kind == 7:
+                    return
+                elif kind == 3 and number == refused:
+                    self.h2_events.put(('reset', number, int.from_bytes(payload, 'big')))
+                    canceled = True
+                elif kind == 1 and refused is None:
+                    refused = number
+                    fields = ((b':status', b'200'), (b'content-type', b'application/zip'),
+                              (b'content-disposition', b'attachment; filename="f.bin"'),
+                              (b'cache-control', b'no-store'), (b'content-length', b'5000'))
+                    block = b''.join(b'\x00' + h2_string(name) + h2_string(value) for name, value in fields)
+                    stream.sendall(h2_frame(1, 4, number, block))
+                elif kind == 1:
+                    if canceled:
+                        self.h2_events.put(('reused', refused, number))
+                    # Indexed :status 204. No document commits or launches a favicon fetch.
+                    stream.sendall(h2_frame(1, 5, number, b'\x89'))
 
 
 def observed(event: dict, loader: str) -> list[object] | None:
@@ -166,6 +237,14 @@ def exercise(client: Cdp, origin: RefusalOrigin, download_path: str, share: Path
         for name in RESPONSES:
             for attempt in ('first', 'again', 'later')[:3 if name in REVISITED else 2]:
                 seen[f'{policy}, {name}, {attempt}'] = visit(client, origin, session, f'{BASE}/{policy}/{name}')
+    session = new_tab(client)
+    seen['deny, h2 refused'] = visit(client, origin, session, f'{H2_BASE}/refused')
+    reset = origin.h2_events.get(timeout=ABANDONMENT_DEADLINE)
+    seen['deny, h2 next stream'] = visit(client, origin, session, f'{H2_BASE}/next')
+    reuse = origin.h2_events.get(timeout=ABANDONMENT_DEADLINE)
+    if reset[0] != 'reset' or reset[2] != 8 or reuse[0] != 'reused' or not reset[1] == reuse[1] < reuse[2]:
+        raise ValueError(f'expected RST_STREAM(CANCEL) followed by session reuse, got {reset}, {reuse}')
+    seen['h2 origin'] = [reset, reuse]
     url = f'{BASE}/kept/saved'
     session = new_tab(client)
     seen['deny, saved'] = visit(client, origin, session, url)
@@ -193,11 +272,11 @@ def main() -> None:
         print(root, flush=True)
         fixture.LOG = root / 'relay.jsonl'
         fixture.READY = root / 'unused-readiness'
-        fixture.Socks.http_address = origin.server_address
+        Relay.target = origin.server_address
         worker = Thread(target=origin.serve_forever)
         worker.start()
         try:
-            with fixture.Server(('127.0.0.1', 0), fixture.Socks) as relay:
+            with fixture.Server(('127.0.0.1', 0), Relay) as relay:
                 address = f'127.0.0.1:{relay.server_address[1]}'
                 print(address, flush=True)
                 relay_worker = Thread(target=relay.serve_forever)
@@ -217,7 +296,8 @@ def compare(chrome: Path, root: Path, address: str, origin: RefusalOrigin) -> No
     # The candidate accepts only the appliance's download path; its caller saves those files in `share`.
     for browser, name, download_path, share in ((chrome, 'native', str(root / 'native-share'), root / 'native-share'),
                                                 (None, 'candidate', '/home/browser/Downloads', root / 'share')):
-        with browser_session(browser, root / name, root / 'disk' / name, address) as client:
+        with browser_session(browser, root / name, root / 'disk' / name, address,
+                             extra_switches=(tls_fixture.TRUST_SWITCH,)) as client:
             seen[name] = exercise(client, origin, download_path, share)
     native_rows, candidate_rows = refused_rows(root / 'native'), refused_rows(root / 'candidate')
     differences = [f'{case}:\n  native    {json.dumps(value)}\n  candidate {json.dumps(seen["candidate"][case])}'
