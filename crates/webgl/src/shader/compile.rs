@@ -3,7 +3,7 @@ use super::super::essl::preprocess::integer_value;
 use super::ast::*;
 use super::builtins::{call_builtin, dot, fold_float_op, is_builtin_signature};
 use super::types::*;
-use super::{DynamicTerm, Op, Stage, Value, Variable, i32_to_lane, lane_to_i32, lanes};
+use super::{DynamicTerm, Op, SetCost, Stage, Value, Variable, i32_to_lane, lane_to_i32, lanes};
 use std::collections::{HashMap, HashSet};
 
 const MAX_ALLOC_SLOTS: usize = 65536;
@@ -153,6 +153,37 @@ fn is_deferred_arg_read(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+fn builtin_cost(name: &str, args: &[ValExpr<'_>], result_ty: BaseType) -> SetCost {
+    if matches!(name, "texture2D" | "texture2DProj" | "texture2DLod" | "texture2DProjLod")
+        && let Some(sampler) = args.first()
+    {
+        return SetCost::Texture {
+            sampler_slot: sampler.slot,
+            proj: matches!(name, "texture2DProj" | "texture2DProjLod"),
+        };
+    }
+    let lanes = result_ty.components().max(1);
+    let input = args.first().map_or(1, |arg| match arg.ty {
+        BaseType::Struct(_) | BaseType::Void => 1,
+        ty => ty.components().max(1),
+    });
+    let work = match name {
+        "textureCube" | "textureCubeLod" => 1,
+        "dot" | "length" | "distance" => input.saturating_mul(4),
+        "normalize" => input.saturating_mul(8),
+        "cross" => 8,
+        "reflect" | "refract" | "faceforward" => input.saturating_mul(4),
+        "matrixCompMult" => lanes,
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "log" | "exp2" | "log2" => lanes.saturating_mul(8),
+        "pow" => lanes.saturating_mul(16),
+        "sqrt" | "inversesqrt" => lanes.saturating_mul(4),
+        "mod" | "smoothstep" => lanes.saturating_mul(4),
+        "mix" | "clamp" | "step" | "min" | "max" => lanes.saturating_mul(2),
+        _ => lanes,
+    };
+    SetCost::fixed(work)
 }
 
 pub(super) struct CompileOutput {
@@ -1636,7 +1667,7 @@ impl<'a> Compiler<'a> {
                 }
             };
             lanes(1, |_| if ok { 1. } else { 0. })
-        })));
+        }), SetCost::fixed(1)));
 
         let Some(step_expr) = step else {
             self.diagnostics.error(for_loc, "Missing expression", "for");
@@ -1659,11 +1690,11 @@ impl<'a> Compiler<'a> {
                         delta_int = di;
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                             lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
-                        })));
+                        }), SetCost::fixed(1)));
                     } else {
                         let delta = if inc { 1. } else { -1. };
                         delta_float = delta;
-                        step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
+                        step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta)), SetCost::fixed(1)));
                     }
                 } else {
                     let bad_name = match &expr.kind { ExprKind::Ident(n) => n.as_str(), _ => "" };
@@ -1709,12 +1740,12 @@ impl<'a> Compiler<'a> {
                     delta_int = di;
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                         lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
-                    })));
+                    }), SetCost::fixed(1)));
                 } else {
                     let raw = match sc { ConstVal::Float(a, _) => a[0], _ => 0. };
                     let delta = if *op == AssignOp::Add { raw } else { -raw };
                     delta_float = delta;
-                    step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
+                    step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta)), SetCost::fixed(1)));
                 }
             }
             _ => {
@@ -1760,11 +1791,11 @@ impl<'a> Compiler<'a> {
         Some(())
     }
 
-    fn emit(&mut self, code: &mut Vec<Op>, ty: BaseType, eval: impl Fn(&[Value], &super::Units) -> Value
+    fn emit(&mut self, code: &mut Vec<Op>, ty: BaseType, work: usize, eval: impl Fn(&[Value], &super::Units) -> Value
         + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static) -> Option<ValExpr<'a>>
     {
         let slot = self.alloc()?;
-        code.push(Op::Set(slot, Box::new(eval)));
+        code.push(Op::Set(slot, Box::new(eval), SetCost::fixed(work)));
         Some(ValExpr {
             ty,
             array_len: None,
@@ -2007,12 +2038,12 @@ impl<'a> Compiler<'a> {
                         let is_int = matches!(info.ty, BaseType::Int | BaseType::IVec(_));
                         let new_expr = if is_int {
                             let di: i32 = if inc { 1 } else { -1 };
-                            self.emit(code, info.ty, move |v, _| {
+                            self.emit(code, info.ty, n, move |v, _| {
                                 lanes(n, |i| i32_to_lane(lane_to_i32(v[old_slot][i]).wrapping_add(di)))
                             })?
                         } else {
                             let delta = if inc { 1. } else { -1. };
-                            self.emit(code, info.ty, move |v, _| lanes(n, |i| v[old_slot][i] + delta))?
+                            self.emit(code, info.ty, n, move |v, _| lanes(n, |i| v[old_slot][i] + delta))?
                         };
                         self.write_lvalue(&target, new_expr.slot, code)?;
                         let mut out = new_expr;
@@ -2033,7 +2064,7 @@ impl<'a> Compiler<'a> {
                             );
                             return None;
                         }
-                        let mut out = self.emit(code, BaseType::Bool, move |v, _| {
+                        let mut out = self.emit(code, BaseType::Bool, 1, move |v, _| {
                             lanes(1, |_| if v[arg.slot][0] == 0. { 1. } else { 0. })
                         })?;
                         out.is_const = arg.is_const;
@@ -2076,11 +2107,11 @@ impl<'a> Compiler<'a> {
                                 let prev = arg;
                                 let is_int = matches!(prev.ty, BaseType::Int | BaseType::IVec(_));
                                 let mut out = if is_int {
-                                    self.emit(code, prev.ty, move |v, _| {
+                                    self.emit(code, prev.ty, n, move |v, _| {
                                         lanes(n, |i| i32_to_lane(lane_to_i32(v[prev.slot][i]).wrapping_neg()))
                                     })?
                                 } else {
-                                    self.emit(code, prev.ty, move |v, _| lanes(n, |i| -v[prev.slot][i]))?
+                                    self.emit(code, prev.ty, n, move |v, _| lanes(n, |i| -v[prev.slot][i]))?
                                 };
                                 out.precision = prev.precision;
                                 out.is_const = prev.is_const;
@@ -2127,12 +2158,12 @@ impl<'a> Compiler<'a> {
                 let is_int = matches!(info.ty, BaseType::Int | BaseType::IVec(_));
                 let new_expr = if is_int {
                     let di: i32 = if inc { 1 } else { -1 };
-                    self.emit(code, info.ty, move |v, _| {
+                    self.emit(code, info.ty, n, move |v, _| {
                         lanes(n, |i| i32_to_lane(lane_to_i32(v[saved][i]).wrapping_add(di)))
                     })?
                 } else {
                     let delta = if inc { 1. } else { -1. };
-                    self.emit(code, info.ty, move |v, _| lanes(n, |i| v[saved][i] + delta))?
+                    self.emit(code, info.ty, n, move |v, _| lanes(n, |i| v[saved][i] + delta))?
                 };
                 self.write_lvalue(&target, new_expr.slot, code)?;
                 Some(ValExpr {
@@ -2447,7 +2478,7 @@ impl<'a> Compiler<'a> {
                             self.diagnostics.error(bracket_loc, "matrix field selection out of range", "[]");
                             return None;
                         }
-                        let mut out = self.emit(code, BaseType::Vec(n), move |v, _| lanes(n, |i| v[b.slot][col * n + i]))?;
+                        let mut out = self.emit(code, BaseType::Vec(n), n, move |v, _| lanes(n, |i| v[b.slot][col * n + i]))?;
                         out.precision = b.precision;
                         out.is_const = b.is_const;
                         out.has_call = b.has_call || idx.has_call;
@@ -2463,7 +2494,7 @@ impl<'a> Compiler<'a> {
                         self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
                         return None;
                     }
-                    let mut out = self.emit(code, BaseType::Vec(n), move |v, _| {
+                    let mut out = self.emit(code, BaseType::Vec(n), n, move |v, _| {
                         let col = lane_to_i32(v[idx.slot][0]).clamp(0, (n - 1) as i32) as usize;
                         lanes(n, |i| v[b.slot][col * n + i])
                     })?;
@@ -2484,7 +2515,7 @@ impl<'a> Compiler<'a> {
                             self.diagnostics.error(bracket_loc, "vector field selection out of range", "[]");
                             return None;
                         }
-                        let mut out = self.emit(code, elem_ty, move |v, _| lanes(1, |_| v[b.slot][i]))?;
+                        let mut out = self.emit(code, elem_ty, 1, move |v, _| lanes(1, |_| v[b.slot][i]))?;
                         out.precision = b.precision;
                         out.is_const = b.is_const;
                         out.has_call = b.has_call || idx.has_call;
@@ -2501,7 +2532,7 @@ impl<'a> Compiler<'a> {
                         self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
                         return None;
                     }
-                    let mut out = self.emit(code, elem_ty, move |v, _| {
+                    let mut out = self.emit(code, elem_ty, 1, move |v, _| {
                         let i = lane_to_i32(v[idx.slot][0]).clamp(0, (n - 1) as i32) as usize;
                         lanes(1, |_| v[b.slot][i])
                     })?;
@@ -2571,7 +2602,7 @@ impl<'a> Compiler<'a> {
                 let scalar = b.ty.scalar_base().unwrap();
                 let res_ty = BaseType::make_vec(scalar, indices.len());
                 let idx_clone = indices.clone();
-                let mut out = self.emit(code, res_ty, move |v, _| {
+                let mut out = self.emit(code, res_ty, idx_clone.len(), move |v, _| {
                     lanes(idx_clone.len(), |i| v[b.slot][idx_clone[i]])
                 })?;
                 out.precision = b.precision;
@@ -2703,8 +2734,9 @@ impl<'a> Compiler<'a> {
                 let mut leaves = Vec::new();
                 collect_struct_leaf_slots(a.ty, None, 0, &self.stage.structs, &mut leaves)?;
                 let is_eq = op == Eq;
-                code.push(Op::Charge(leaves.len()));
-                let mut out = self.emit(code, BaseType::Bool, move |v, _| {
+                let components: usize = leaves.iter().map(|&(_, fty)| fty.components()).sum();
+                code.push(Op::Charge(components));
+                let mut out = self.emit(code, BaseType::Bool, 1, move |v, _| {
                     let eq = leaves.iter().all(|&(off, fty)| {
                         let comps = fty.components();
                         let va = &v[a.slot + off];
@@ -2730,7 +2762,7 @@ impl<'a> Compiler<'a> {
             let comps = a.ty.components();
             let is_eq = op == Eq;
             let is_int = matches!(a.ty, BaseType::Int | BaseType::IVec(_));
-            let mut out = self.emit(code, BaseType::Bool, move |v, _| {
+            let mut out = self.emit(code, BaseType::Bool, comps, move |v, _| {
                 let eq = if is_int {
                     (0..comps).all(|i| lane_to_i32(v[a.slot][i]) == lane_to_i32(v[b.slot][i]))
                 } else {
@@ -2764,7 +2796,7 @@ impl<'a> Compiler<'a> {
                 self.binary_type_error(op, op_loc, a, b);
                 return None;
             }
-            let mut out = self.emit(code, BaseType::Bool, move |v, _| {
+            let mut out = self.emit(code, BaseType::Bool, 1, move |v, _| {
                 let x = v[a.slot][0] != 0.;
                 let y = v[b.slot][0] != 0.;
                 let r = match op { And => x && y, Or => x || y, Xor => x ^ y, _ => unreachable!() };
@@ -2795,7 +2827,7 @@ impl<'a> Compiler<'a> {
                 return None;
             }
             let is_int = a.ty == BaseType::Int;
-            let mut out = self.emit(code, BaseType::Bool, move |v, _| {
+            let mut out = self.emit(code, BaseType::Bool, 1, move |v, _| {
                 let r = if is_int {
                     let x = lane_to_i32(v[a.slot][0]);
                     let y = lane_to_i32(v[b.slot][0]);
@@ -2848,7 +2880,11 @@ impl<'a> Compiler<'a> {
             };
             if let Some((ty, n)) = mat_prod {
                 let len = ty.components();
-                let mut out = self.emit(code, ty, move |v, _| {
+                let work = match (a.ty, b.ty) {
+                    (BaseType::Mat(_), BaseType::Mat(_)) => n.saturating_mul(n).saturating_mul(n),
+                    _ => n.saturating_mul(n),
+                };
+                let mut out = self.emit(code, ty, work, move |v, _| {
                     lanes(len, |i| {
                         dot(n, |k| {
                             let row = if a.ty == BaseType::Mat(n) { k * n + i % n } else { k };
@@ -2891,7 +2927,7 @@ impl<'a> Compiler<'a> {
         let b_scalar = b.ty.components() == 1;
 
         let mut out = if is_int {
-            self.emit(code, res_ty, move |v, _| {
+            self.emit(code, res_ty, len, move |v, _| {
                 lanes(len, |i| {
                     let x = lane_to_i32(v[a.slot][if a_scalar { 0 } else { i }]);
                     let y = lane_to_i32(v[b.slot][if b_scalar { 0 } else { i }]);
@@ -2907,7 +2943,7 @@ impl<'a> Compiler<'a> {
             })?
         } else {
             let mat_div_scalar = op == Div && matches!(a.ty, BaseType::Mat(_)) && b.ty == BaseType::Float;
-            self.emit(code, res_ty, move |v, _| {
+            self.emit(code, res_ty, len, move |v, _| {
                 lanes(len, |i| {
                     let x = v[a.slot][if a_scalar { 0 } else { i }];
                     let y = v[b.slot][if b_scalar { 0 } else { i }];
@@ -3188,7 +3224,8 @@ impl<'a> Compiler<'a> {
         let b_args: Vec<_> = args.iter().map(|a| (a.ty, a.slot, a.precision, a.const_val)).collect();
         if let Some(res) = call_builtin(name, name_loc, self.vertex, &b_args, self.diagnostics) {
             let slot = self.alloc()?;
-            code.push(Op::Set(slot, res.eval));
+            let cost = builtin_cost(name, args, res.ty);
+            code.push(Op::Set(slot, res.eval, cost));
             return Some(ValExpr {
                 ty: res.ty,
                 array_len: None,
@@ -3253,7 +3290,7 @@ impl<'a> Compiler<'a> {
 
         if let BaseType::Mat(n) = ty && args.len() == 1 && let BaseType::Mat(src_n) = args[0].ty {
             let m = args[0];
-            let mut out = self.emit(code, ty, move |v, _| {
+            let mut out = self.emit(code, ty, n * n, move |v, _| {
                 lanes(n * n, |i| {
                     let (col, row) = (i / n, i % n);
                     if col < src_n && row < src_n {
@@ -3286,7 +3323,7 @@ impl<'a> Compiler<'a> {
         if args.len() == 1 && args[0].ty.components() == 1 {
             let s = args[0];
             let src_scalar = s.ty.scalar_base().unwrap();
-            let mut out = self.emit(code, ty, move |v, _| {
+            let mut out = self.emit(code, ty, target_len, move |v, _| {
                 let raw = v[s.slot][0];
                 let converted = convert_lane(raw, src_scalar, target_scalar);
                 lanes(target_len, |i| match ty {
@@ -3334,7 +3371,7 @@ impl<'a> Compiler<'a> {
         }
         sources.truncate(target_len);
         let src_clone = sources.clone();
-        let mut out = self.emit(code, ty, move |v, _| {
+        let mut out = self.emit(code, ty, target_len, move |v, _| {
             lanes(target_len, |i| {
                 let (slot, idx, src_scalar) = src_clone[i];
                 convert_lane(v[slot][idx], src_scalar, target_scalar)
@@ -3817,14 +3854,22 @@ impl<'a> Compiler<'a> {
             LValueTarget::Swizzle { addr, components } => {
                 let src = self.load_lvalue_slot(addr, code)?;
                 let comps = components.clone();
+                let work = comps.len();
                 let dst = self.alloc()?;
-                code.push(Op::Set(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src][comps[i]]))));
+                code.push(Op::Set(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src][comps[i]])), SetCost::fixed(work)));
                 dst
             }
             LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components, elem_idx_slot } => {
                 let src = self.load_lvalue_slot(addr, code)?;
                 let (dim, col_static, col_slot, elem_idx_slot) = (*dim, *col_static, *col_slot, *elem_idx_slot);
                 let comps = components.clone();
+                let work = if let Some(ref c) = comps {
+                    c.len()
+                } else if elem_idx_slot.is_some() {
+                    1
+                } else {
+                    dim
+                };
                 let dst = self.alloc()?;
                 code.push(Op::Set(dst, Box::new(move |v, _| {
                     let col = col_static.unwrap_or_else(|| {
@@ -3838,7 +3883,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         lanes(dim, |i| v[src][col * dim + i])
                     }
-                })));
+                }), SetCost::fixed(work)));
                 dst
             }
             LValueTarget::VectorElem { addr, len, idx_slot } => {
@@ -3848,7 +3893,7 @@ impl<'a> Compiler<'a> {
                 code.push(Op::Set(dst, Box::new(move |v, _| {
                     let i = lane_to_i32(v[idx_slot][0]).clamp(0, (len - 1) as i32) as usize;
                     lanes(1, |_| v[src][i])
-                })));
+                }), SetCost::fixed(1)));
                 dst
             }
             LValueTarget::Dummy => 0,
@@ -3869,13 +3914,14 @@ impl<'a> Compiler<'a> {
             LValueTarget::Swizzle { addr, components } => {
                 let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
                 let comps = components.clone();
+                let work = 1usize.saturating_add(comps.len());
                 code.push(Op::Set(slot, Box::new(move |v, _| {
                     let mut out = v[slot];
                     for (src_i, &dst_i) in comps.iter().enumerate() {
                         out[dst_i] = v[src_slot][src_i];
                     }
                     out
-                })));
+                }), SetCost::fixed(work)));
                 if let Some(addr) = back {
                     code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
                 }
@@ -3884,6 +3930,13 @@ impl<'a> Compiler<'a> {
                 let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
                 let (dim, col_static, col_slot, elem_idx_slot) = (*dim, *col_static, *col_slot, *elem_idx_slot);
                 let comps = components.clone();
+                let work = 1usize.saturating_add(if let Some(ref c) = comps {
+                    c.len()
+                } else if elem_idx_slot.is_some() {
+                    1
+                } else {
+                    dim
+                });
                 code.push(Op::Set(slot, Box::new(move |v, _| {
                     let mut out = v[slot];
                     let col = col_static.unwrap_or_else(|| {
@@ -3902,7 +3955,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     out
-                })));
+                }), SetCost::fixed(work)));
                 if let Some(addr) = back {
                     code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
                 }
@@ -3915,7 +3968,7 @@ impl<'a> Compiler<'a> {
                     let i = lane_to_i32(v[idx_slot][0]).clamp(0, (len - 1) as i32) as usize;
                     out[i] = v[src_slot][0];
                     out
-                })));
+                }), SetCost::fixed(2)));
                 if let Some(addr) = back {
                     code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
                 }
