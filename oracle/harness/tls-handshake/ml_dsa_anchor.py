@@ -66,6 +66,7 @@ class Leaf(enum.Enum):
     P521 = 'p521'
     ED25519 = 'ed25519'
     X25519 = 'x25519'
+    BAD_BC = 'bad-bc'
     ML_DSA_44 = 'mldsa44'
 
 
@@ -137,12 +138,23 @@ def forged_leaves(root: IssuedCertificate) -> dict[Leaf, tuple[bytes, KeyFile]]:
     }
     for leaf, spki_der in spki_only.items():
         leaves[leaf] = (fixture.issue(leaf.value, SpkiKey(spki_der), root, names=[('dns', '*.https.test')]).der, dummy_key)
+    ec_key = keys[Leaf.P256]
+    bad_bc_cert = pki.certificate(
+        pki.cn('bad-bc'), ec_key, issuer=root.subject, issuer_key=root.key,
+        not_before=fixture.now() - 30 * fixture.DAY, not_after=fixture.now() + 60 * fixture.DAY,
+        extensions=[pki.extension('2.5.29.19', bytes.fromhex('0500'), critical=True),
+                    pki.key_usage('digitalSignature'), pki.ski(pki.key_id(ec_key)),
+                    pki.aki(pki.key_id(root.key)), pki.eku('serverAuth'), pki.san(('dns', '*.https.test'))],
+    )
+    leaves[Leaf.BAD_BC] = (bad_bc_cert.der, KeyFile(ec_key.path))
     leaves[Leaf.ML_DSA_44] = ((DATA / 'leaf-44.der').read_bytes(), key_file('44'))
     return leaves
 
 
 def serves(leaf: Leaf, scheme: Scheme, version: Version) -> bool:
     """Whether the Rustls origin can put SCHEME on a flight for LEAF under VERSION."""
+    if leaf is Leaf.BAD_BC:
+        return scheme is Scheme.ECDSA_P256_SHA256
     if leaf in (*UNPARSEABLE_LEAVES, Leaf.RSA512):
         return (scheme in (Scheme.RSA_PSS_SHA256, Scheme.ECDSA_P256_SHA256) if version is Version.TLS13
                 else scheme in (Scheme.RSA_PKCS1_SHA256, Scheme.ECDSA_P256_SHA256))
@@ -162,8 +174,8 @@ def alert_for(leaf: Leaf, scheme: Scheme, version: Version) -> Alert:
     if tls12 and ((leaf in RSA_LEAVES) != rsa_suite or leaf is Leaf.P521):
         return Alert.ILLEGAL_PARAMETER
     match leaf:
-        # Neither verifier accepts an Ed25519 key or an RSA key below 1024 bits, so the chain fails first.
-        case Leaf.ED25519 | Leaf.RSA512:
+        # Neither verifier accepts an Ed25519 key, a 512-bit RSA key, or a malformed extension, so the chain fails first.
+        case Leaf.ED25519 | Leaf.RSA512 | Leaf.BAD_BC:
             return Alert.CERTIFICATE_UNKNOWN
         case Leaf.RSA2048:
             fits = scheme in RSA_PSS or (tls12 and scheme is Scheme.RSA_PKCS1_SHA256)
