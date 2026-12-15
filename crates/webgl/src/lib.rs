@@ -390,6 +390,24 @@ impl Context {
         }
     }
 
+    /// Draw a full-screen 16x16 quad feeding clip-space xy to location 0 and uv to location 1.
+    pub fn draw_value_quad(&mut self) -> Option<()> {
+        let tris = [
+            [([ -1., -1., 0., 1.], [0., 0., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.])],
+            [([  1.,  1., 0., 1.], [1., 1., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.])],
+        ];
+        for tri in tris {
+            let mut verts = Vec::with_capacity(3);
+            for (loc0, loc1) in tri {
+                let (clip, varyings, size) = self.program.vertex_by_location(&self.textures, self.depth_range, &[loc0, loc1])?;
+                if !clip.iter().all(|v| v.is_finite()) { return None; }
+                verts.push(Vertex { clip, varyings, size });
+            }
+            self.rasterize([&verts[0], &verts[1], &verts[2]]);
+        }
+        Some(())
+    }
+
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
         let (clip, varyings, size) = self.program.vertex(&self.textures, self.depth_range, inputs)?;
         clip.iter().all(|v| v.is_finite()).then_some(Vertex { clip, varyings, size })

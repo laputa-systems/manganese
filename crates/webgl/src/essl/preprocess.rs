@@ -75,6 +75,11 @@ impl Preprocessor {
         }
     }
 
+    /// Whether `#pragma STDGL invariant(all)` was seen in this shader.
+    pub(crate) fn invariant_all(&self) -> bool {
+        self.directives.settings.invariant_all
+    }
+
     /// The next token the grammar sees.
     pub(crate) fn next(&mut self, diagnostics: &mut Diagnostics) -> Token {
         loop {

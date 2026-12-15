@@ -198,6 +198,7 @@ pub(super) enum ExprKind {
     Binary { op: BinaryOp, op_loc: Loc, lhs: Box<Expr>, rhs: Box<Expr> },
     Assign { op: AssignOp, op_loc: Loc, lhs: Box<Expr>, rhs: Box<Expr> },
     Ternary { cond: Box<Expr>, q_loc: Loc, yes: Box<Expr>, no: Box<Expr> },
+    Comma(Box<Expr>, Box<Expr>),
     Call { name: String, name_loc: Loc, args: Vec<Expr> },
     Index { base: Box<Expr>, bracket_loc: Loc, index: Box<Expr> },
     Field { base: Box<Expr>, field: String, field_loc: Loc },

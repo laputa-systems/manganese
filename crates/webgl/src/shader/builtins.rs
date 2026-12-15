@@ -87,8 +87,10 @@ fn eval_unary_float(name: &str) -> Option<fn(f32) -> f32> {
 
 pub(super) fn call_builtin(
     name: &str,
+    call_loc: Loc,
     vertex: bool,
     args: &[(BaseType, usize, Option<Precision>, Option<ConstVal>)],
+    diagnostics: &mut Diagnostics,
 ) -> Option<BuiltinResult> {
     let prec = args.iter().fold(None, |acc, a| Precision::max(acc, a.2));
 
@@ -320,7 +322,18 @@ pub(super) fn call_builtin(
             let const_val = match cx {
                 Some(ConstVal::Float(a, _)) => {
                     let mut out = [0.; 16];
-                    for i in 0..n { out[i] = f(a[i]); }
+                    for i in 0..n {
+                        let undef = match name {
+                            "log" | "log2" | "inversesqrt" => a[i] <= 0.,
+                            "sqrt" => a[i] < 0.,
+                            "acos" | "asin" => a[i].abs() > 1.,
+                            _ => false,
+                        };
+                        if undef {
+                            diagnostics.warning(call_loc, "operation result is undefined for the values passed in", name);
+                        }
+                        out[i] = f(a[i]);
+                    }
                     Some(ConstVal::Float(out, n))
                 }
                 _ => None,
@@ -339,6 +352,11 @@ pub(super) fn call_builtin(
                     let len = dot(n, |i| (a[i], a[i])).sqrt();
                     if normalize {
                         let mut out = [0.; 16];
+                        if len == 0. {
+                            for _ in 0..n {
+                                diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "normalize");
+                            }
+                        }
                         for i in 0..n { out[i] = a[i] * len.recip(); }
                         Some(ConstVal::Float(out, n))
                     } else {
@@ -442,7 +460,17 @@ pub(super) fn call_builtin(
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, _))) => {
                         let mut out = [0.; 16];
-                        for i in 0..n { out[i] = f(a[i], b[i]); }
+                        for i in 0..n {
+                            let undef = if name == "pow" {
+                                a[i] < 0. || (a[i] == 0. && b[i] <= 0.)
+                            } else {
+                                a[i] == 0. && b[i] == 0.
+                            };
+                            if undef {
+                                diagnostics.warning(call_loc, "operation result is undefined for the values passed in", name);
+                            }
+                            out[i] = f(a[i], b[i]);
+                        }
                         Some(ConstVal::Float(out, n))
                     }
                     _ => None,
@@ -553,6 +581,9 @@ pub(super) fn call_builtin(
                         let mut out = [0.; 16];
                         for i in 0..nz {
                             let k = if en == 1 { 0 } else { i };
+                            if e0[k] >= e1[k] {
+                                diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "smoothstep");
+                            }
                             let t = ((x[i] - e0[k]) / (e1[k] - e0[k])).clamp(0., 1.);
                             out[i] = t * t * (3. - 2. * t);
                         }
@@ -658,6 +689,8 @@ pub(super) fn fold_float_op(
             let r = a * b;
             if a.is_finite() && b.is_finite() && r.is_infinite() {
                 diagnostics.warning(op_loc, "Constant folded multiplication overflowed to infinity", "*");
+            } else if !a.is_nan() && !b.is_nan() && r.is_nan() {
+                diagnostics.warning(op_loc, "Constant folded undefined multiplication generated NaN", "*");
             }
             r
         }
