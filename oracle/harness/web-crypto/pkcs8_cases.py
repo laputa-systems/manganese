@@ -79,12 +79,17 @@ def asn1_integer(value: int) -> bytes:
 
 
 def explicit_curve(curve: str, *, version: int = 1, cofactor: int | None = 1, seed: bytes | None = None,
-                   compressed_base: bool = False, extra_zero_a: bool = False, trim_b: bool = False,
+                   compressed_base: bool = False, pad_base: bool = False, extra_zero_a: bool = False, trim_b: bool = False,
                    prime_delta: int = 0, order_delta: int = 0, extra: bytes = b'') -> bytes:
     size, prime, a, b, generator, order = EXPLICIT_CURVES[curve]
     a_bytes = (b'\x00' if extra_zero_a else b'') + a.to_bytes(size, 'big')
     b_bytes = b.to_bytes((b.bit_length() + 7) // 8, 'big') if trim_b else b.to_bytes(size, 'big')
-    base = bytes([2 | (generator[-1] & 1)]) + generator[:size] if compressed_base else b'\x04' + generator
+    if compressed_base:
+        base = bytes([2 | (generator[-1] & 1)]) + generator[:size]
+    elif pad_base:
+        base = b'\x04\x00' + generator[:size] + b'\x00' + generator[size:]
+    else:
+        base = b'\x04' + generator
     field = der(0x30, PRIME_FIELD + asn1_integer(prime + prime_delta))
     curve_body = der(4, a_bytes) + der(4, b_bytes) + (seed or b'')
     body = asn1_integer(version) + field + der(0x30, curve_body) + der(4, base) + asn1_integer(order + order_delta)
@@ -187,6 +192,7 @@ def ec_documents(key: Key, curve: str) -> list[bytes]:
         explicit_curve(curve, seed=der(3, b'\x00\x11\x22\x33')),
         explicit_curve(curve, seed=bytes.fromhex('0300')),
         explicit_curve(curve, seed=bytes.fromhex('03020800')),
+        explicit_curve(curve, pad_base=True),
         explicit_curve(curve, extra_zero_a=True),
         explicit_curve(curve, trim_b=True),
         explicit_curve(curve, cofactor=2),
@@ -196,8 +202,15 @@ def ec_documents(key: Key, curve: str) -> list[bytes]:
         explicit_curve(curve, order_delta=1),
         explicit_curve(curve, extra=bytes.fromhex('0500')),
     ]
+    pub_a1 = der(0xa1, der(3, b'\x00' + point))
+    bad_context_privates = [
+        der(0x30, bytes.fromhex('020101') + der(4, scalar_bytes(curve, 1)) + bytes.fromhex('8004') + b'junk' + pub_a1),
+        der(0x30, bytes.fromhex('020101') + der(4, scalar_bytes(curve, 1)) + der(0xa0, CURVE_OIDS[curve])
+            + der(0xa0, explicit_curve(curve, prime_delta=2)) + pub_a1),
+    ]
     return [*[key.document(private=private) for private in privates],
             *[key.document(TAILS[0], private=private) for private in privates],
+            *[key.document(private=private) for private in bad_context_privates],
             *[key.document(identifier=EC_PUBLIC_KEY + params) for params in explicit_variants],
             key.document(identifier=EC_PUBLIC_KEY + explicit, private=ec_private(curve, public=compressed_point(curve))),
             key.document(identifier=EC_PUBLIC_KEY + explicit, private=ec_private(curve, curve, point)),

@@ -129,3 +129,30 @@ fn pkcs8_explicit_p256_parameters_import_and_export_as_named_curve() {
     let spki = der(0x30, &[der(0x30, &[hex("06072a8648ce3d0201"), explicit].concat()), der(0x03, &[&[0], g.as_slice()].concat())].concat());
     assert_eq!(EcPublicKey::import_spki(Ecdsa(P256), &spki, Extractable, &[Verify]).unwrap_err(), Error::Data);
 }
+
+#[test]
+fn pkcs8_ec_private_key_rejects_unknown_or_duplicate_context_tags() {
+    let g = hex(concat!(
+        "04",
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+    ));
+    let mut scalar = [0u8; 32];
+    scalar[31] = 1;
+    let named_oid = hex("06082a8648ce3d030107");
+    let pub_a1 = der(0xa1, &der(0x03, &[&[0], g.as_slice()].concat()));
+    let pkcs8 = |inner: &[u8]| {
+        der(0x30, &[hex("020100"), der(0x30, &[hex("06072a8648ce3d0201"), named_oid.clone()].concat()), der(0x04, inner)].concat())
+    };
+
+    let primitive_tag0 = der(0x30, &[hex("020101"), der(0x04, &scalar), hex("80046a756e6b"), pub_a1.clone()].concat());
+    assert_eq!(EcPrivateKey::import_pkcs8(Ecdsa(P256), &pkcs8(&primitive_tag0), Extractable, &[Sign]).unwrap_err(), Error::Data);
+
+    let mut bad_explicit = explicit_p256_params(true, None, false);
+    bad_explicit[20] ^= 1;
+    let duplicate_tag0 = der(
+        0x30,
+        &[hex("020101"), der(0x04, &scalar), der(0xa0, &named_oid), der(0xa0, &bad_explicit), pub_a1].concat(),
+    );
+    assert_eq!(EcPrivateKey::import_pkcs8(Ecdsa(P256), &pkcs8(&duplicate_tag0), Extractable, &[Sign]).unwrap_err(), Error::Data);
+}
