@@ -403,6 +403,10 @@ def diagnostics(holdout: bool) -> Iterator[tuple[str, bytes]]:
             ('overload-builtin-ok', 'float abs(vec2 a,vec2 b){return a.x+b.x;}void main(){gl_Position=vec4(abs(vec2(1.),vec2(2.)));}', fragment),
             ('proto-after-main', 'float f(float x);void main(){gl_Position=vec4(f(1.));}float f(float x){return x;}', fragment),
             ('struct-assign-eq', 'struct S{float a;vec2 b;};void main(){S x=S(1.,vec2(2.));S y;y=x;bool ok=x==y;bool ne=x!=y;gl_Position=vec4(ok?1.:0.);}', fragment),
+            ('float-idx-arith', 'void main(){float a[4];a[0]=1.;a[1]=1.;a[2]=1.;a[3]=1.;for(float i=0.;i<2.;i+=1.){float x=a[int(i+1.)];}gl_Position=vec4(1.);}', fragment),
+            ('float-idx-lval', 'void main(){float a[4];for(float i=0.;i<2.;i+=1.){a[int(i+1.)]=i;}gl_Position=vec4(1.);}', fragment),
+            ('struct-field-assign-nested', 'struct S{float a;vec2 b;};void main(){S s=S(1.,vec2(2.));float x=0.;{float x=3.;s.a=x;s.b=vec2(x);}gl_Position=vec4(s.a,s.b,x);}', fragment),
+            ('struct-field-type-assign', 'struct S{float a;};void main(){S s=S(1.);{s.a=1;}gl_Position=vec4(s.a);}', fragment),
             ('if-paren-60', '#if ' + '(' * 60 + '1' + ')' * 60 + '\n' + vertex + '\n#endif\n', fragment),
             ('if-exp-16', '#define M0 1\n' + ''.join(f'#define M{i} M{i-1}+M{i-1}\n' for i in range(1, 17))
              + '#if M16\n' + vertex + '\n#endif\n', fragment),
