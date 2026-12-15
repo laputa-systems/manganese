@@ -300,7 +300,7 @@ fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>,
     let mut preprocessor = Preprocessor::new(source);
     let eof = loop {
         let token = preprocessor.next(&mut diagnostics);
-        if token.kind == Kind::Eof {
+        if token.kind == Kind::Eof || diagnostics.capped() {
             break token;
         }
         if tokens.len() == MAX_SHADER_BYTES {
@@ -309,6 +309,9 @@ fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>,
         }
         tokens.push(token);
     };
+    if preprocessor.budget_exceeded() || diagnostics.capped() {
+        return (None, diagnostics.into_log());
+    }
     let invariant_all = preprocessor.invariant_all();
     let output = parse::Parser::parse(&tokens, &eof, &mut diagnostics)
         .and_then(|items| compile::Compiler::compile(&items, vertex, invariant_all, &mut diagnostics));
@@ -814,6 +817,36 @@ mod tests {
             let got = p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter())
                 .unwrap_or_else(|| panic!("{name} discarded"));
             assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn preprocessor_work_budget_and_diagnostic_cap() {
+        let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
+        let mut empty_bomb = String::from("#define A0\n");
+        for i in 1..=10 {
+            let prev = format!("A{}", i - 1);
+            empty_bomb.push_str(&format!(
+                "#define A{i} {p} {p} {p} {p} {p} {p} {p} {p} {p} {p}\n",
+                p = prev
+            ));
+        }
+        let body_bomb = format!("{empty_bomb}A10\nvoid main(){{gl_Position=vec4(1.);}}");
+        let if_bomb = format!("{empty_bomb}#if A10 1\nvoid main(){{gl_Position=vec4(1.);}}\n#endif");
+        let mut diag_bomb = String::from("#define E0 $\n");
+        for i in 1..=8 {
+            let prev = format!("E{}", i - 1);
+            diag_bomb.push_str(&format!("#define E{i} {p} {p} {p} {p} {p}\n", p = prev));
+        }
+        diag_bomb.push_str("E8\nvoid main(){gl_Position=vec4(1.);}");
+
+        for (label, src) in [("empty_body", &body_bomb), ("empty_if", &if_bomb), ("diag_fanout", &diag_bomb)] {
+            let start = std::time::Instant::now();
+            let d = Program::diagnostics(src, fs);
+            let elapsed = start.elapsed();
+            assert!(!d[0].0, "{label} should fail compilation");
+            assert!(d[0].1.len() <= 70_000, "{label} log exceeded cap: {} bytes", d[0].1.len());
+            assert!(elapsed.as_secs_f32() < 1.0, "{label} took {:?}", elapsed);
         }
     }
 

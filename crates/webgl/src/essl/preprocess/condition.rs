@@ -57,7 +57,10 @@ impl<'a, S: Source> Evaluation<'a, S> {
     }
 
     pub(super) fn advance(&mut self, env: &mut Env<'_>) {
-        if self.budget_exceeded {
+        if self.budget_exceeded || *env.budget_exceeded || env.diagnostics.capped() {
+            self.budget_exceeded = true;
+            self.valid = false;
+            self.token = Token::eof(self.token.loc);
             return;
         }
         if self.remaining_tokens == 0 {
@@ -69,7 +72,18 @@ impl<'a, S: Source> Evaluation<'a, S> {
             return;
         }
         self.remaining_tokens -= 1;
+        let prev_loc = self.token.loc;
         self.token = self.expander.lex(self.source, env);
+        if *env.budget_exceeded {
+            self.budget_exceeded = true;
+            self.valid = false;
+            self.token = self.source.lex(env);
+            while !self.token.ends_directive() {
+                self.token = self.source.lex(env);
+            }
+            self.token.loc = prev_loc;
+            return;
+        }
         self.observe(env);
     }
 

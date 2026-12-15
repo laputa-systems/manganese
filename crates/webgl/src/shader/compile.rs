@@ -230,6 +230,9 @@ impl<'a> Compiler<'a> {
         };
         c.init_builtins();
         for item in items {
+            if c.diagnostics.capped() {
+                break;
+            }
             let _ = c.compile_top_item(item);
         }
         if !c.diagnostics.failed() {
