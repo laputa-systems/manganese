@@ -123,6 +123,17 @@ enum LValueTarget {
     },
 }
 
+fn is_deferred_arg_read(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(_) => true,
+        ExprKind::Field { base, .. } => is_deferred_arg_read(base),
+        ExprKind::Index { base, index, .. } => {
+            is_deferred_arg_read(base) && matches!(index.kind, ExprKind::IntLit(_) | ExprKind::Ident(_))
+        }
+        _ => false,
+    }
+}
+
 pub(super) struct CompileOutput {
     pub stage: Stage,
     pub bounded_for_draw: bool,
@@ -2686,22 +2697,27 @@ impl<'a> Compiler<'a> {
                 let ret_slot = self.functions[fid].ret_slot;
                 let ret_slot_count = self.functions[fid].ret_slot_count;
 
-                // Phase 1: evaluate all argument expressions & resolve l-values left-to-right
-                let mut in_copies: Vec<(usize, usize, usize)> = Vec::new();
+                // Phase 1: evaluate computed `in` expressions & resolve `out`/`inout` l-values left-to-right.
+                // Pure storage-read `in` arguments (variables, swizzles, struct fields, constant-indexed elements)
+                // are read in Phase 2 after argument side effects, matching ANGLE's SPIR-V argument lowering.
+                let mut in_copies: Vec<(Vec<Op>, usize, usize, usize)> = Vec::new();
                 let mut inout_targets: Vec<(LValueTarget, usize, BaseType, usize, ParamQual)> = Vec::new();
                 for (((param, arg), arg_code), arg_expr) in params.iter().zip(&compiled_args).zip(arg_codes).zip(arg_exprs) {
                     if matches!(param.qual, ParamQual::Out | ParamQual::InOut) {
                         let (target, _) = self.resolve_lvalue(arg_expr, name_loc, "assign", Some(name), false, code)?;
                         inout_targets.push((target, param.slot, param.ty, param.slot_count, param.qual));
+                    } else if is_deferred_arg_read(arg_expr) {
+                        in_copies.push((arg_code, param.slot, arg.slot, param.slot_count));
                     } else {
                         code.extend(arg_code);
                         let tmp = self.alloc_slots(param.slot_count)?;
                         code.push(Op::Copy { dst: tmp, src: arg.slot, count: param.slot_count });
-                        in_copies.push((param.slot, tmp, param.slot_count));
+                        in_copies.push((Vec::new(), param.slot, tmp, param.slot_count));
                     }
                 }
-                // Phase 2: copy evaluated `in` temps and read `inout` targets into parameter slots
-                for (dst, src, count) in in_copies {
+                // Phase 2: copy evaluated `in` temps, read deferred `in` storage args, and read `inout` targets
+                for (deferred_ops, dst, src, count) in in_copies {
+                    code.extend(deferred_ops);
                     code.push(Op::Copy { dst, src, count });
                 }
                 for (target, param_slot, param_ty, param_count, qual) in &inout_targets {
