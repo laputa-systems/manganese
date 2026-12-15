@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Loc {
     pub file: i32,
     pub line: i32,
@@ -16,6 +17,7 @@ enum Severity {
 pub(crate) struct Diagnostics {
     log: String,
     errors: usize,
+    seen_warnings: HashSet<(Loc, String, String)>,
 }
 
 impl Diagnostics {
@@ -25,6 +27,9 @@ impl Diagnostics {
     }
 
     pub(crate) fn warning(&mut self, loc: Loc, reason: &str, token: &str) {
+        if !self.seen_warnings.insert((loc, reason.to_owned(), token.to_owned())) {
+            return;
+        }
         self.located(Severity::Warning, loc, reason, token);
     }
 

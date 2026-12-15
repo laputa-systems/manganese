@@ -1,5 +1,5 @@
 use super::super::essl::preprocess::{Kind, Token, integer_value};
-use super::{Bool, ConstVal, Expr, Int, Matrix, Op, Parser, Sampler, Storage, Type, Vector, lanes};
+use super::{Bool, ConstVal, Expr, Int, Matrix, Op, Parser, Storage, Vector, Void, lanes};
 use std::sync::Arc;
 
 pub(super) struct Function<'a> {
@@ -12,9 +12,10 @@ pub(super) struct Function<'a> {
 
 impl<'a> Parser<'a> {
     pub(super) fn function(&mut self) -> Option<()> {
+        let explicit_ret = self.precision();
         let result_type = self.next_token()?;
-        let ty = Type::parse(&result_type.text)?;
-        let result_prec = self.resolve_precision(result_type, ty, None)?;
+        let ty = if result_type.text == "void" { Void } else { self.parse_type(&result_type.text)? };
+        let result_prec = self.resolve_precision(result_type, ty, explicit_ret)?;
         let function = self.next_token()?;
         self.check_name(function)?;
         let name = function.text.as_str();
@@ -30,7 +31,7 @@ impl<'a> Parser<'a> {
                 self.eat("in");
                 let explicit = self.precision();
                 let token = self.next_token()?;
-                let param = Type::parse(&token.text)?;
+                let param = self.parse_type(&token.text)?;
                 let param_prec = self.resolve_precision(token, param, explicit)?;
                 let id = self.declare_named(Storage::Local, param, param_prec)?;
                 let slot = self.alloc();
@@ -40,6 +41,7 @@ impl<'a> Parser<'a> {
                     slot,
                     precision: param_prec,
                     is_const: false,
+                    is_uniform: false,
                     const_val: None,
                     loop_val: None,
                     var: None,
@@ -51,23 +53,46 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect("{")?;
-        let return_loc = loop {
-            if let Some(tok) = self.peek() && tok.text == "return" {
-                let loc = tok.loc;
-                self.next_token()?;
-                break loc;
+        let result = if ty == Void {
+            while !self.eat("}") {
+                if self.eat("return") {
+                    self.expect(";")?;
+                } else {
+                    self.statement(0)?;
+                }
             }
-            self.statement(0)?;
+            Expr {
+                ty: Void,
+                slot: 0,
+                precision: None,
+                is_const: false,
+                is_uniform: false,
+                const_val: None,
+                loop_val: None,
+                var: None,
+                non_const_var: None,
+                cmp_lhs: None,
+            }
+        } else {
+            let return_loc = loop {
+                if let Some(tok) = self.peek() && tok.text == "return" {
+                    let loc = tok.loc;
+                    self.next_token()?;
+                    break loc;
+                }
+                self.statement(0)?;
+            };
+            let mut result = self.expression(0, 0)?;
+            if result.ty != ty {
+                self.diagnostics.error(return_loc, "function return is not matching type:", "return");
+                return None;
+            }
+            result.precision = result_prec;
+            result.is_const = false;
+            self.expect(";")?;
+            self.expect("}")?;
+            result
         };
-        let mut result = self.expression(0, 0)?;
-        if result.ty != ty {
-            self.diagnostics.error(return_loc, "function return is not matching type:", "return");
-            return None;
-        }
-        result.precision = result_prec;
-        result.is_const = false;
-        self.expect(";")?;
-        self.expect("}")?;
         let code = self.stage.code.split_off(start).into();
         let used_globals = std::mem::replace(&mut self.stage.used_globals, saved_used).into_iter().collect();
         self.stage.vars = globals;
@@ -86,6 +111,9 @@ impl<'a> Parser<'a> {
         self.stage.used_globals.extend(function.used_globals.iter().cloned());
         self.stage.code.push(Op::Call(function.code.clone()));
         let result = function.result;
+        if result.ty == Void {
+            return Some(result);
+        }
         let mut out = self.emit(result.ty, move |v, _| v[result.slot]);
         out.precision = result.precision;
         Some(out)
@@ -179,7 +207,11 @@ impl<'a> Parser<'a> {
             }
             return Some(Some(i));
         }
-        let clamped = idx.loop_val.unwrap_or(0).clamp(0, (size - 1) as i32) as usize;
+        let Some(raw) = idx.loop_val else {
+            self.diagnostics.error(bracket.loc, "Index expression can only contain const or loop symbols", "[]");
+            return None;
+        };
+        let clamped = raw.clamp(0, (size - 1) as i32) as usize;
         Some(Some(clamped))
     }
 
@@ -225,10 +257,21 @@ impl<'a> Parser<'a> {
             self.stage.code.push(Op::Discard);
             return self.expect(";");
         }
+        if self.eat(";") { return Some(()); }
+        if self.peek().is_some_and(|t| t.text == "invariant") {
+            let tok = self.next_token()?;
+            self.diagnostics.error(tok.loc, "only allowed at global scope", "invariant");
+            self.diagnostics.error(tok.loc, "Cannot be qualified as invariant.", "invariant");
+            return None;
+        }
+        let saved_rest = self.rest;
         let explicit = self.precision();
         let first = self.next_token()?;
-        let (name, name_loc, is_init) = if let Some(ty) = Type::parse(&first.text) {
-            if ty == Sampler { return None; }
+        let (name, name_loc, is_init) = if let Some(ty) = self.parse_type(&first.text) {
+            if ty.is_sampler() {
+                self.diagnostics.error(first.loc, &format!("{}s must be uniform", first.text), &first.text);
+                return None;
+            }
             let prec = self.resolve_precision(first, ty, explicit)?;
             let name_loc = self.peek().unwrap_or(self.eof).loc;
             let name = self.declare_named(Storage::Local, ty, prec)?;
@@ -243,6 +286,27 @@ impl<'a> Parser<'a> {
             if self.eat(";") { return Some(()); }
             (name, name_loc, true)
         } else {
+            let is_assign = self.stage.vars.contains_key(&first.text) && {
+                let after_ident = self.rest;
+                let mut probe = after_ident;
+                if probe.first().is_some_and(|t| t.text == "[") {
+                    let mut depth = 0usize;
+                    while let Some((head, tail)) = probe.split_first() {
+                        probe = tail;
+                        if head.text == "[" { depth += 1; }
+                        else if head.text == "]" {
+                            depth -= 1;
+                            if depth == 0 { break; }
+                        }
+                    }
+                }
+                probe.first().is_some_and(|t| matches!(t.text.as_str(), "=" | "+=" | "-=" | "*=" | "/="))
+            };
+            if !is_assign && explicit.is_none() {
+                self.rest = saved_rest;
+                self.expression(0, 0)?;
+                return self.expect(";");
+            }
             (&first.text[..], first.loc, false)
         };
         if !self.stage.vars.contains_key(name) {
@@ -264,8 +328,17 @@ impl<'a> Parser<'a> {
                 self.diagnostics.error(name_loc, "Loop index cannot be statically assigned to within the body of the loop", name);
                 return None;
             }
+            Storage::FragCoord => {
+                self.diagnostics.error(op_token.loc, "l-value required (can't modify gl_FragCoord \"gl_FragCoord\")", "assign");
+                return None;
+            }
             Storage::Uniform => {
                 self.diagnostics.error(op_token.loc, &format!("l-value required (can't modify a uniform \"{name}\")"), "assign");
+                if var.ty.is_sampler() {
+                    let lhs_ty = var.angle_type();
+                    self.diagnostics.error(op_token.loc, "Invalid operation for variables with an opaque type", "=");
+                    self.diagnostics.error(op_token.loc, &format!("cannot convert from '{}' to '{lhs_ty}'", rhs.angle_type()), "assign");
+                }
                 return None;
             }
             Storage::Attribute => {
@@ -302,6 +375,7 @@ impl<'a> Parser<'a> {
                 slot,
                 precision: var_prec,
                 is_const: false,
+                is_uniform: false,
                 const_val: None,
                 loop_val: None,
                 var: None,

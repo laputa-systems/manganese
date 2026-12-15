@@ -40,14 +40,17 @@ impl Precision {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Type {
+    Void,
     Bool,
     Int,
     Vector(usize),
     Matrix(usize),
     Sampler,
+    SamplerCube,
+    Struct(usize),
 }
 
-use Type::{Bool, Int, Matrix, Sampler, Vector};
+use Type::{Bool, Int, Matrix, Sampler, SamplerCube, Struct, Vector, Void};
 
 impl Type {
     fn parse(token: &str) -> Option<Self> {
@@ -62,20 +65,26 @@ impl Type {
             "mat3" => Matrix(3),
             "mat4" => Matrix(4),
             "sampler2D" => Sampler,
+            "samplerCube" => SamplerCube,
             _ => return None,
         })
+    }
+
+    fn is_sampler(self) -> bool {
+        matches!(self, Sampler | SamplerCube)
     }
 
     fn len(self) -> usize {
         match self {
             Vector(n) => n,
             Matrix(n) => n*n,
-            Sampler | Bool | Int => 1,
+            Void | Sampler | SamplerCube | Bool | Int | Struct(_) => 1,
         }
     }
 
     fn angle_name(self) -> &'static str {
         match self {
+            Void => "void",
             Bool => "bool",
             Int => "int",
             Vector(1) => "float",
@@ -86,6 +95,8 @@ impl Type {
             Matrix(3) => "3X3 matrix of float",
             Matrix(4) => "4X4 matrix of float",
             Sampler => "sampler2D",
+            SamplerCube => "samplerCube",
+            Struct(_) => "structure",
             Vector(_) | Matrix(_) => unreachable!(),
         }
     }
@@ -103,6 +114,29 @@ impl Type {
             _ => 1,
         }
     }
+
+    fn varying_footprint(self, array_len: Option<usize>) -> (usize, usize) {
+        let count = array_len.unwrap_or(1);
+        match self {
+            Matrix(n) => (n * count, 4),
+            Vector(n) => (count, n),
+            _ => (count, 1),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StructField {
+    name: String,
+    ty: Type,
+    precision: Option<Precision>,
+    array_len: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct StructDef {
+    name: String,
+    fields: Vec<StructField>,
 }
 
 type Value = [f32; 16];
@@ -110,7 +144,7 @@ type Units = [Option<Texture>; 2];
 type Eval = Box<dyn Fn(&[Value], &Units) -> Value + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Storage { Attribute, Uniform, Varying, Local, Index, Output }
+enum Storage { Attribute, Uniform, Varying, Local, Index, Output, FragCoord }
 
 #[derive(Clone)]
 struct Variable {
@@ -131,6 +165,8 @@ impl Variable {
         };
         if self.storage == Storage::Output {
             format!("out {base}")
+        } else if self.storage == Storage::Uniform && self.ty.is_sampler() {
+            format!("uniform {base}")
         } else {
             base
         }
@@ -159,6 +195,7 @@ fn execute(code: &[Op], values: &mut [Value], texture: &Units) -> Option<()> {
 
 struct Stage {
     vars: HashMap<String, Variable>,
+    structs: Vec<StructDef>,
     used_globals: HashSet<String>,
     code: Vec<Op>,
     values: Vec<Value>,
@@ -200,6 +237,9 @@ impl Program {
         const MAX_VERTEX_ATTRIBS: usize = 16;
         const MAX_VERTEX_UNIFORM_VECTORS: usize = 4096;
         const MAX_FRAGMENT_UNIFORM_VECTORS: usize = 4096;
+        const MAX_VERTEX_TEXTURE_IMAGE_UNITS: usize = 32;
+        const MAX_TEXTURE_IMAGE_UNITS: usize = 32;
+        const MAX_COMBINED_TEXTURE_IMAGE_UNITS: usize = 64;
         const MAX_VARYING_VECTORS: usize = 31;
 
         let mut varyings = Vec::new();
@@ -218,10 +258,33 @@ impl Program {
             }
             if let Some(other) = vertex.vars.get(name) {
                 if input.storage == Storage::Uniform || other.storage == Storage::Uniform {
-                    if input.storage != other.storage || input.ty != other.ty || input.array_len != other.array_len {
+                    if input.storage != other.storage {
                         return Err(format!("Types of uniform '{name}' differ between VERTEX and FRAGMENT shaders.\n"));
                     }
-                    if input.precision != other.precision {
+                    if let (Struct(f_id), Struct(v_id)) = (input.ty, other.ty) {
+                        let fs_def = &fragment.structs[f_id];
+                        let vs_def = &vertex.structs[v_id];
+                        if fs_def.fields.len() != vs_def.fields.len()
+                            || fs_def.fields.iter().zip(&vs_def.fields).any(|(a, b)| a.name != b.name)
+                        {
+                            return Err(format!("Field names of uniform '{name}' differ between VERTEX and FRAGMENT shaders.\n"));
+                        }
+                        for (ff, vf) in fs_def.fields.iter().zip(&vs_def.fields) {
+                            if ff.ty != vf.ty {
+                                return Err(format!("Types of uniform '{name}' member '{name}.{}' differ between VERTEX and FRAGMENT shaders.\n", ff.name));
+                            }
+                            if ff.array_len != vf.array_len {
+                                return Err(format!("Array sizes of uniform '{name}' member '{name}.{}' differ between VERTEX and FRAGMENT shaders.\n", ff.name));
+                            }
+                            if ff.precision != vf.precision {
+                                return Err(format!("Precisions of uniform '{name}' member '{name}.{}' differ between VERTEX and FRAGMENT shaders.\n", ff.name));
+                            }
+                        }
+                    } else if input.ty != other.ty {
+                        return Err(format!("Types of uniform '{name}' differ between VERTEX and FRAGMENT shaders.\n"));
+                    } else if input.array_len != other.array_len {
+                        return Err(format!("Array sizes of uniform '{name}' differ between VERTEX and FRAGMENT shaders.\n"));
+                    } else if input.precision != other.precision {
                         return Err(format!("Precisions of uniform '{name}' differ between VERTEX and FRAGMENT shaders.\n"));
                     }
                 }
@@ -238,28 +301,80 @@ impl Program {
                 return Err(format!("Too many attributes ({name})\n"));
             }
         }
+        let uniform_size = |stage: &Stage, var: &Variable| -> usize {
+            let base = match var.ty {
+                Struct(id) => stage.structs[id].fields.iter()
+                    .map(|f| f.ty.uniform_vectors() * f.array_len.unwrap_or(1))
+                    .sum(),
+                t if t.is_sampler() => 0,
+                t => t.uniform_vectors(),
+            };
+            base * var.array_len.unwrap_or(1)
+        };
         let vertex_uniforms: usize = vertex.vars.iter()
             .filter(|(name, var)| var.storage == Storage::Uniform && vertex.used_globals.contains(name.as_str()))
-            .map(|(_, var)| var.ty.uniform_vectors() * var.array_len.unwrap_or(1))
+            .map(|(_, var)| uniform_size(&vertex, var))
             .sum();
         if vertex_uniforms > MAX_VERTEX_UNIFORM_VECTORS {
             return Err(format!("VERTEX shader uniforms count exceeds MAX_VERTEX_UNIFORM_VECTORS({MAX_VERTEX_UNIFORM_VECTORS})\n"));
         }
         let fragment_uniforms: usize = fragment.vars.iter()
             .filter(|(name, var)| var.storage == Storage::Uniform && fragment.used_globals.contains(name.as_str()))
-            .map(|(_, var)| var.ty.uniform_vectors() * var.array_len.unwrap_or(1))
+            .map(|(_, var)| uniform_size(&fragment, var))
             .sum();
         if fragment_uniforms > MAX_FRAGMENT_UNIFORM_VECTORS {
             return Err(format!("FRAGMENT shader uniforms count exceeds MAX_FRAGMENT_UNIFORM_VECTORS({MAX_FRAGMENT_UNIFORM_VECTORS})\n"));
         }
+        let vertex_samplers: usize = vertex.vars.iter()
+            .filter(|(name, var)| var.storage == Storage::Uniform && var.ty.is_sampler() && vertex.used_globals.contains(name.as_str()))
+            .map(|(_, var)| var.array_len.unwrap_or(1))
+            .sum();
+        if vertex_samplers > MAX_VERTEX_TEXTURE_IMAGE_UNITS {
+            return Err(format!("VERTEX shader texture image units count exceeds MAX_VERTEX_TEXTURE_IMAGE_UNITS({MAX_VERTEX_TEXTURE_IMAGE_UNITS})\n"));
+        }
+        let fragment_samplers: usize = fragment.vars.iter()
+            .filter(|(name, var)| var.storage == Storage::Uniform && var.ty.is_sampler() && fragment.used_globals.contains(name.as_str()))
+            .map(|(_, var)| var.array_len.unwrap_or(1))
+            .sum();
+        if fragment_samplers > MAX_TEXTURE_IMAGE_UNITS {
+            return Err(format!("FRAGMENT shader texture image units count exceeds MAX_TEXTURE_IMAGE_UNITS({MAX_TEXTURE_IMAGE_UNITS})\n"));
+        }
+        if vertex_samplers + fragment_samplers > MAX_COMBINED_TEXTURE_IMAGE_UNITS {
+            return Err(format!("Program texture image units count exceeds MAX_COMBINED_TEXTURE_IMAGE_UNITS({MAX_COMBINED_TEXTURE_IMAGE_UNITS})\n"));
+        }
         let mut frag_varyings: Vec<_> = fragment.vars.iter()
             .filter(|(name, var)| var.storage == Storage::Varying && fragment.used_globals.contains(name.as_str()))
+            .map(|(name, var)| {
+                let (rows, cols) = var.ty.varying_footprint(var.array_len);
+                (name.as_str(), rows, cols, var.order)
+            })
             .collect();
-        frag_varyings.sort_by_key(|(_, var)| var.order);
-        let mut varying_vectors = 0;
-        for (name, var) in frag_varyings {
-            varying_vectors += var.ty.uniform_vectors() * var.array_len.unwrap_or(1);
-            if varying_vectors > MAX_VARYING_VECTORS {
+        frag_varyings.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.3.cmp(&b.3)));
+        let mut grid = [[false; 4]; MAX_VARYING_VECTORS];
+        for (name, rows, cols, _) in frag_varyings {
+            let col_starts: &[usize] = match cols {
+                4 => &[0],
+                3 => &[0],
+                2 => &[0, 2],
+                1 => &[3, 2, 1, 0],
+                _ => &[0],
+            };
+            let mut placed = false;
+            'search: for &col in col_starts {
+                if rows > MAX_VARYING_VECTORS { break; }
+                for start_row in 0..=(MAX_VARYING_VECTORS - rows) {
+                    if (start_row..start_row + rows).all(|r| (col..col + cols).all(|c| !grid[r][c])) {
+                        for row in &mut grid[start_row..start_row + rows] {
+                            for cell in &mut row[col..col + cols] {
+                                *cell = true;
+                            }
+                        }
+                        placed = true;
+                        break 'search;
+                    }
+                }
+            }
+            if !placed {
                 return Err(format!("Could not pack varying {name}\n"));
             }
         }
@@ -375,6 +490,7 @@ struct Expr<'a> {
     slot: usize,
     precision: Option<Precision>,
     is_const: bool,
+    is_uniform: bool,
     const_val: Option<ConstVal>,
     loop_val: Option<i32>,
     var: Option<(&'a str, Loc)>,
@@ -387,9 +503,14 @@ impl<'a> Expr<'a> {
         if self.is_const {
             return format!("const {}", self.ty.angle_name());
         }
-        match (self.ty, self.precision) {
+        let base = match (self.ty, self.precision) {
             (Bool, _) | (_, None) => self.ty.angle_name().to_owned(),
             (_, Some(p)) => format!("{} {}", p.as_str(), self.ty.angle_name()),
+        };
+        if self.is_uniform && self.ty.is_sampler() {
+            format!("uniform {base}")
+        } else {
+            base
         }
     }
 }
@@ -428,6 +549,7 @@ impl<'a> Parser<'a> {
             next_order: 0,
             stage: Stage {
                 vars: HashMap::new(),
+                structs: Vec::new(),
                 used_globals: HashSet::new(),
                 code: Vec::new(),
                 values: Vec::new(),
@@ -437,15 +559,83 @@ impl<'a> Parser<'a> {
         parser.parse_stage()
     }
 
+    fn parse_type(&self, token: &str) -> Option<Type> {
+        Type::parse(token).or_else(|| {
+            self.stage.structs.iter().position(|s| s.name == token).map(Struct)
+        })
+    }
+
     fn parse_stage(mut self) -> Option<Stage> {
         let output = if self.vertex { "gl_Position" } else { "gl_FragColor" };
         if self.vertex {
             self.declare("gl_PointSize", Storage::Output, Vector(1), Some(Precision::Medium));
+        } else {
+            self.declare("gl_FragCoord", Storage::FragCoord, Vector(4), Some(Precision::Medium));
         }
         self.declare(output, Storage::Output, Vector(4), Some(if self.vertex { Precision::High } else { Precision::Medium }));
-        while !self.eat("void") {
-            if self.peek().is_some_and(|token| Type::parse(&token.text).is_some()) {
-                self.function()?;
+        loop {
+            if self.peek().is_some_and(|t| t.text == "void")
+                && self.rest.get(1).is_some_and(|t| t.text == "main")
+            {
+                self.next_token()?;
+                break;
+            }
+            if self.eat("struct") {
+                let name_tok = self.next_token()?;
+                self.check_name(name_tok)?;
+                let name = name_tok.text.clone();
+                self.expect("{")?;
+                let mut fields = Vec::new();
+                while !self.eat("}") {
+                    let explicit = self.precision();
+                    let ty_tok = self.next_token()?;
+                    let ty = self.parse_type(&ty_tok.text)?;
+                    let prec = self.resolve_precision(ty_tok, ty, explicit)?;
+                    let field_tok = self.next_token()?;
+                    let array_len = if self.eat("[") {
+                        let size_tok = self.next_token()?;
+                        let size = integer_value(&size_tok.text).and_then(|v| usize::try_from(v).ok())?;
+                        if size == 0 { return None; }
+                        self.expect("]")?;
+                        Some(size)
+                    } else { None };
+                    fields.push(StructField { name: field_tok.text.clone(), ty, precision: prec, array_len });
+                    self.expect(";")?;
+                }
+                self.expect(";")?;
+                self.stage.structs.push(StructDef { name, fields });
+                continue;
+            }
+            if self.eat("invariant") {
+                if self.peek().is_some_and(|t| t.text == "varying") {
+                    self.next_token()?;
+                    let explicit = self.precision();
+                    let token = self.next_token()?;
+                    let ty = self.parse_type(&token.text)?;
+                    let prec = self.resolve_precision(token, ty, explicit)?;
+                    if ty.is_sampler() { return None; }
+                    loop {
+                        let name = self.declare_named(Storage::Varying, ty, prec)?;
+                        if self.eat("[") {
+                            let size_token = self.next_token()?;
+                            let size = integer_value(&size_token.text).and_then(|v| usize::try_from(v).ok())?;
+                            if size == 0 { return None; }
+                            self.expect("]")?;
+                            if let Some(var) = self.stage.vars.get_mut(name) {
+                                var.array_len = Some(size);
+                            }
+                        }
+                        if !self.eat(",") { break; }
+                    }
+                    self.expect(";")?;
+                    continue;
+                }
+                let target = self.next_token()?;
+                if !self.stage.vars.contains_key(&target.text) {
+                    self.diagnostics.error(target.loc, "undeclared identifier", &target.text);
+                    return None;
+                }
+                self.expect(";")?;
                 continue;
             }
             if self.eat("precision") {
@@ -454,38 +644,46 @@ impl<'a> Parser<'a> {
                 match token.text.as_str() {
                     "float" => self.default_float_precision = Some(prec),
                     "int" => self.default_int_precision = prec,
-                    "sampler2D" => self.default_sampler_precision = prec,
+                    "sampler2D" | "samplerCube" => self.default_sampler_precision = prec,
                     _ => {
                         self.diagnostics.error(token.loc, "illegal type argument for default precision qualifier", &token.text);
                         return None;
                     }
                 }
-            } else {
-                let storage = match self.peek().map(|token| token.text.as_str()) {
-                    Some("attribute") if self.vertex => Storage::Attribute,
-                    Some("uniform") => Storage::Uniform,
-                    Some("varying") => Storage::Varying,
-                    _ => return self.syntax(),
-                };
-                self.next()?;
-                let explicit = self.precision();
-                let token = self.next_token()?;
-                let ty = Type::parse(&token.text)?;
-                let prec = self.resolve_precision(token, ty, explicit)?;
-                if ty == Sampler && storage != Storage::Uniform { return None; }
-                loop {
-                    let name = self.declare_named(storage, ty, prec)?;
-                    if self.eat("[") {
-                        let size_token = self.next_token()?;
-                        let size = integer_value(&size_token.text).and_then(|v| usize::try_from(v).ok())?;
-                        if size == 0 { return None; }
-                        self.expect("]")?;
-                        if let Some(var) = self.stage.vars.get_mut(name) {
-                            var.array_len = Some(size);
-                        }
+                self.expect(";")?;
+                continue;
+            }
+            if self.peek().is_some_and(|t| t.text == "void")
+                || self.peek().is_some_and(|t| Precision::parse(&t.text).is_some())
+                || self.peek().is_some_and(|t| self.parse_type(&t.text).is_some())
+            {
+                self.function()?;
+                continue;
+            }
+            let storage = match self.peek().map(|token| token.text.as_str()) {
+                Some("attribute") if self.vertex => Storage::Attribute,
+                Some("uniform") => Storage::Uniform,
+                Some("varying") => Storage::Varying,
+                _ => return self.syntax(),
+            };
+            self.next()?;
+            let explicit = self.precision();
+            let token = self.next_token()?;
+            let ty = self.parse_type(&token.text)?;
+            let prec = self.resolve_precision(token, ty, explicit)?;
+            if ty.is_sampler() && storage != Storage::Uniform { return None; }
+            loop {
+                let name = self.declare_named(storage, ty, prec)?;
+                if self.eat("[") {
+                    let size_token = self.next_token()?;
+                    let size = integer_value(&size_token.text).and_then(|v| usize::try_from(v).ok())?;
+                    if size == 0 { return None; }
+                    self.expect("]")?;
+                    if let Some(var) = self.stage.vars.get_mut(name) {
+                        var.array_len = Some(size);
                     }
-                    if !self.eat(",") { break; }
                 }
+                if !self.eat(",") { break; }
             }
             self.expect(";")?;
         }
@@ -539,9 +737,9 @@ impl<'a> Parser<'a> {
 
     fn resolve_precision(&mut self, token: &Token, ty: Type, explicit: Option<Precision>) -> Option<Option<Precision>> {
         match ty {
-            Bool => Some(None),
+            Void | Bool | Struct(_) => Some(None),
             Int => Some(Some(explicit.unwrap_or(self.default_int_precision))),
-            Sampler => Some(Some(explicit.unwrap_or(self.default_sampler_precision))),
+            Sampler | SamplerCube => Some(Some(explicit.unwrap_or(self.default_sampler_precision))),
             Vector(_) | Matrix(_) => match explicit.or(self.default_float_precision) {
                 Some(prec) => Some(Some(prec)),
                 None => {
@@ -578,8 +776,8 @@ impl<'a> Parser<'a> {
 
     fn declare(&mut self, name: &str, storage: Storage, ty: Type, precision: Option<Precision>) {
         let slot = match storage {
-            Storage::Attribute | Storage::Uniform => Some(self.alloc()),
-            Storage::Varying if !self.vertex => Some(self.alloc()),
+            Storage::Attribute | Storage::Uniform | Storage::Varying | Storage::FragCoord => Some(self.alloc()),
+            Storage::Output if name != "gl_PointSize" => Some(self.alloc()),
             _ => None,
         };
         let order = self.next_order;
@@ -613,6 +811,7 @@ impl<'a> Parser<'a> {
             slot,
             precision: None,
             is_const: false,
+            is_uniform: false,
             const_val: None,
             loop_val: None,
             var: None,
@@ -698,7 +897,7 @@ impl<'a> Parser<'a> {
                 self.mark_used(name);
                 let element = self.element(name)?;
                 let var = &self.stage.vars[name];
-                if let Matrix(n) = var.ty && let Some(col) = element {
+                if let Matrix(n) = var.ty && var.array_len.is_none() && let Some(col) = element {
                     let slot = var.slot?;
                     let precision = var.precision;
                     let mut out = self.emit(Vector(n), move |v, _| lanes(n, |i| v[slot][col * n + i]));
@@ -720,6 +919,7 @@ impl<'a> Parser<'a> {
                         slot,
                         precision: var.precision,
                         is_const: false,
+                        is_uniform: var.storage == Storage::Uniform,
                         const_val: None,
                         loop_val,
                         var: Some((name, source.loc)),
@@ -737,6 +937,7 @@ impl<'a> Parser<'a> {
                     slot,
                     precision: None,
                     is_const: true,
+                    is_uniform: false,
                     const_val: Some(ConstVal::Bool(b)),
                     loop_val: None,
                     var: None,
@@ -762,6 +963,7 @@ impl<'a> Parser<'a> {
                     slot,
                     precision: None,
                     is_const: true,
+                    is_uniform: false,
                     const_val: Some(const_val),
                     loop_val,
                     var: None,
@@ -775,9 +977,62 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
+        while let Matrix(n) = lhs.ty && self.peek().is_some_and(|t| t.text == "[") {
+            let bracket = self.next_token()?;
+            let idx = self.expression(0, depth + 1)?;
+            self.expect("]")?;
+            if idx.ty != Int {
+                self.diagnostics.error(bracket.loc, "integer expression required", "[]");
+                return None;
+            }
+            if let Some((vname, vloc)) = idx.non_const_var {
+                self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
+                return None;
+            }
+            let col = if let Some(ConstVal::Int(val)) = idx.const_val {
+                if val < 0 {
+                    self.diagnostics.error(bracket.loc, "index expression is negative", "[]");
+                    return None;
+                }
+                let c = usize::try_from(val).ok()?;
+                if c >= n {
+                    self.diagnostics.error(bracket.loc, "array index out of range", "[]");
+                    return None;
+                }
+                c
+            } else {
+                idx.loop_val.unwrap_or(0).clamp(0, (n - 1) as i32) as usize
+            };
+            let slot = lhs.slot;
+            let mut out = self.emit(Vector(n), move |v, _| lanes(n, |i| v[slot][col * n + i]));
+            out.precision = lhs.precision;
+            out.is_const = lhs.is_const;
+            out.non_const_var = lhs.non_const_var;
+            lhs = out;
+        }
         while self.eat(".") {
             let mask_token = self.next_token()?;
             let mask = mask_token.text.as_str();
+            if let Struct(id) = lhs.ty {
+                let Some(field) = self.stage.structs[id].fields.iter().find(|f| f.name == mask).cloned() else {
+                    self.diagnostics.error(mask_token.loc, " no such field in structure", mask);
+                    return None;
+                };
+                let slot = self.alloc();
+                lhs = Expr {
+                    ty: field.ty,
+                    slot,
+                    precision: field.precision,
+                    is_const: false,
+                    is_uniform: lhs.is_uniform,
+                    const_val: None,
+                    loop_val: None,
+                    var: None,
+                    non_const_var: lhs.non_const_var,
+                    cmp_lhs: None,
+                };
+                continue;
+            }
             let Vector(n @ 2..=4) = lhs.ty else {
                 self.diagnostics.error(mask_token.loc, "field selection requires structure, vector, or matrix on left hand side", mask);
                 return None;
@@ -804,6 +1059,7 @@ impl<'a> Parser<'a> {
             let mut out = self.emit(Vector(mask.len()), move |v, _| lanes(indices.len(), |i| v[lhs.slot][indices[i]]));
             out.precision = lhs.precision;
             out.is_const = lhs.is_const;
+            out.non_const_var = lhs.non_const_var;
             lhs = out;
         }
         while let Some(token) = self.peek() {
@@ -811,7 +1067,7 @@ impl<'a> Parser<'a> {
             let precedence = match op {
                 "||" => 1, "&&" => 2, "==" | "!=" => 3,
                 "<" | "<=" | ">" | ">=" => 4,
-                "+" | "-" => 5, "*" | "/" => 6,
+                "+" | "-" => 5, "*" | "/" | "%" => 6,
                 _ => break,
             };
             if precedence < min { break; }
@@ -842,7 +1098,16 @@ impl<'a> Parser<'a> {
 
     fn binary(&mut self, op_token: &Token, a: Expr<'a>, b: Expr<'a>) -> Option<Expr<'a>> {
         let op = op_token.text.chars().next()?;
-        if matches!(a.ty, Bool | Sampler) || matches!(b.ty, Bool | Sampler)
+        if op == '%' {
+            self.diagnostics.error(op_token.loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%");
+            return None;
+        }
+        if a.ty.is_sampler() || b.ty.is_sampler() {
+            self.diagnostics.error(op_token.loc, "Invalid operation for variables with an opaque type", &op_token.text);
+            self.binary_type_error(op_token, a, b);
+            return None;
+        }
+        if matches!(a.ty, Bool | Void | Struct(_)) || matches!(b.ty, Bool | Void | Struct(_))
             || (a.ty == Int) != (b.ty == Int) {
             self.binary_type_error(op_token, a, b);
             return None;
@@ -934,6 +1199,26 @@ impl<'a> Parser<'a> {
         if self.functions.contains_key(name) { return self.invoke(name, args); }
         let precision = args.iter().fold(None, |acc, arg| Precision::max(acc, arg.precision));
         let is_const = args.iter().all(|arg| arg.is_const);
+        let non_const_var = args.iter().find_map(|arg| arg.non_const_var);
+        if let Some(id) = self.stage.structs.iter().position(|s| s.name == name) {
+            let fields = &self.stage.structs[id].fields;
+            if fields.len() != args.len() || fields.iter().zip(args).any(|(f, a)| f.ty != a.ty) {
+                return None;
+            }
+            let slot = self.alloc();
+            return Some(Expr {
+                ty: Struct(id),
+                slot,
+                precision: None,
+                is_const,
+                is_uniform: false,
+                const_val: None,
+                loop_val: None,
+                var: None,
+                non_const_var,
+                cmp_lhs: None,
+            });
+        }
         if let ("float" | "int", &[x]) = (name, args) && matches!(x.ty, Int | Vector(1)) {
             let ty = Type::parse(name)?;
             let mut out = self.emit(ty, move |v, _| lanes(1, |_| {
@@ -942,21 +1227,80 @@ impl<'a> Parser<'a> {
             }));
             out.precision = precision;
             out.is_const = is_const;
+            out.non_const_var = non_const_var;
+            out.const_val = match (ty, x.const_val) {
+                (Int, Some(ConstVal::Float(f))) => Some(ConstVal::Int(f.trunc() as i32)),
+                (Int, Some(ConstVal::Int(n))) => Some(ConstVal::Int(n)),
+                (Vector(1), Some(ConstVal::Int(n))) => Some(ConstVal::Float(n as f32)),
+                (Vector(1), Some(ConstVal::Float(f))) => Some(ConstVal::Float(f)),
+                _ => None,
+            };
+            out.loop_val = match (ty, out.const_val, x.loop_val) {
+                (Int, Some(ConstVal::Int(n)), _) => Some(n),
+                (Int, None, v) => v,
+                _ => None,
+            };
             return Some(out);
         }
-        if let ("texture2D", &[sampler, uv]) = (name, args) {
-            if sampler.ty != Sampler || uv.ty != Vector(2) { return None; }
-            let mut out = self.emit(Vector(4), move |v, texture| {
-                let pixel = texture[v[sampler.slot][0] as usize].as_ref()
-                    .map_or([0.,0.,0.,1.], |level| level.sample([v[uv.slot][0], v[uv.slot][1]]));
-                lanes(4, |i| pixel[i])
-            });
-            out.precision = sampler.precision;
-            return Some(out);
+        match (name, args) {
+            ("texture2D", &[sampler, uv]) | ("texture2D", &[sampler, uv, _]) if sampler.ty == Sampler && uv.ty == Vector(2) => {
+                if args.len() == 3 && (self.vertex || args[2].ty != Vector(1)) { return None; }
+                let mut out = self.emit(Vector(4), move |v, texture| {
+                    let pixel = texture[v[sampler.slot][0] as usize].as_ref()
+                        .map_or([0.,0.,0.,1.], |level| level.sample([v[uv.slot][0], v[uv.slot][1]]));
+                    lanes(4, |i| pixel[i])
+                });
+                out.precision = sampler.precision;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            ("texture2DProj", &[sampler, uv]) | ("texture2DProj", &[sampler, uv, _])
+                if sampler.ty == Sampler && matches!(uv.ty, Vector(3) | Vector(4)) =>
+            {
+                if args.len() == 3 && (self.vertex || args[2].ty != Vector(1)) { return None; }
+                let mut out = self.emit(Vector(4), |_, _| [0.; 16]);
+                out.precision = sampler.precision;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            ("textureCube", &[sampler, dir]) | ("textureCube", &[sampler, dir, _])
+                if sampler.ty == SamplerCube && dir.ty == Vector(3) =>
+            {
+                if args.len() == 3 && (self.vertex || args[2].ty != Vector(1)) { return None; }
+                let mut out = self.emit(Vector(4), |_, _| [0.; 16]);
+                out.precision = sampler.precision;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            ("texture2DLod", &[sampler, uv, lod])
+                if self.vertex && sampler.ty == Sampler && uv.ty == Vector(2) && lod.ty == Vector(1) =>
+            {
+                let mut out = self.emit(Vector(4), |_, _| [0.; 16]);
+                out.precision = sampler.precision;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            ("texture2DProjLod", &[sampler, uv, lod])
+                if self.vertex && sampler.ty == Sampler && matches!(uv.ty, Vector(3) | Vector(4)) && lod.ty == Vector(1) =>
+            {
+                let mut out = self.emit(Vector(4), |_, _| [0.; 16]);
+                out.precision = sampler.precision;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            ("textureCubeLod", &[sampler, dir, lod])
+                if self.vertex && sampler.ty == SamplerCube && dir.ty == Vector(3) && lod.ty == Vector(1) =>
+            {
+                let mut out = self.emit(Vector(4), |_, _| [0.; 16]);
+                out.precision = sampler.precision;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            _ => {}
         }
         if args.iter().any(|a| !matches!(a.ty, Vector(_))) { return None; }
         if let Some(ty) = Type::parse(name) {
-            if ty == Sampler { return None; }
+            if ty.is_sampler() { return None; }
             if let &[scalar] = args && scalar.ty == Vector(1) {
                 let mut out = self.emit(ty, move |v, _| lanes(ty.len(), |i| match ty {
                     Matrix(n) if i%n != i/n => 0.,
