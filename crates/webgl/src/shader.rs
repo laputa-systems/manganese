@@ -504,7 +504,7 @@ struct Expr<'a> {
     is_const: bool,
     storage: Option<Storage>,
     const_val: Option<ConstVal>,
-    loop_val: Option<i32>,
+    loop_val: Option<f32>,
     var: Option<(&'a str, Loc)>,
     non_const_var: Option<(&'a str, Loc)>,
     cmp_lhs: Option<(&'a str, Loc)>,
@@ -928,7 +928,7 @@ impl<'a> Parser<'a> {
                         Some(ConstVal::Float(f)) => Some(ConstVal::Float(-f)),
                         _ => None,
                     };
-                    out.loop_val = arg.loop_val.map(i32::wrapping_neg);
+                    out.loop_val = arg.loop_val.map(|v| -v);
                     out
                 } else {
                     let mut out = arg;
@@ -963,7 +963,7 @@ impl<'a> Parser<'a> {
                         _ => var.slot?,
                     };
                     let (loop_val, non_const_var) = if var.storage == Storage::Index {
-                        (Some(self.stage.values[slot][0].trunc() as i32), None)
+                        (Some(self.stage.values[slot][0]), None)
                     } else {
                         (None, Some((name, source.loc)))
                     };
@@ -1008,10 +1008,10 @@ impl<'a> Parser<'a> {
                             i32::MAX
                         }
                     };
-                    (Int, signed as f32, ConstVal::Int(signed), Some(signed))
+                    (Int, signed as f32, ConstVal::Int(signed), Some(signed as f32))
                 } else {
                     let f = literal.parse::<f32>().ok()?;
-                    (Vector(1), f, ConstVal::Float(f), None)
+                    (Vector(1), f, ConstVal::Float(f), Some(f))
                 };
                 if !value.is_finite() { return None; }
                 let slot = self.alloc();
@@ -1059,7 +1059,7 @@ impl<'a> Parser<'a> {
                 }
                 c
             } else {
-                idx.loop_val.unwrap_or(0).clamp(0, (n - 1) as i32) as usize
+                idx.loop_val.map_or(0, |v| v.trunc() as i32).clamp(0, (n - 1) as i32) as usize
             };
             let slot = lhs.slot;
             let mut out = self.emit(Vector(n), move |v, _| lanes(n, |i| v[slot][col * n + i]));
@@ -1294,11 +1294,11 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         out.loop_val = match (a.loop_val, b.loop_val) {
-            (Some(x), Some(y)) if ty == Int => match op {
-                '+' => Some(x.wrapping_add(y)),
-                '-' => Some(x.wrapping_sub(y)),
-                '*' => Some(x.wrapping_mul(y)),
-                '/' if y != 0 => Some(x.wrapping_div(y)),
+            (Some(x), Some(y)) if matches!(ty, Int | Vector(1)) => match op {
+                '+' => Some(x + y),
+                '-' => Some(x - y),
+                '*' => Some(x * y),
+                '/' if y != 0. => Some(if ty == Int { (x / y).trunc() } else { x / y }),
                 _ => None,
             },
             _ => None,
@@ -1358,8 +1358,10 @@ impl<'a> Parser<'a> {
                 _ => None,
             };
             out.loop_val = match (ty, out.const_val, x.loop_val) {
-                (Int, Some(ConstVal::Int(n)), _) => Some(n),
-                (Int, None, v) => v,
+                (Int, Some(ConstVal::Int(n)), _) => Some(n as f32),
+                (Int, None, v) => v.map(f32::trunc),
+                (Vector(1), Some(ConstVal::Float(f)), _) => Some(f),
+                (Vector(1), None, v) => v,
                 _ => None,
             };
             return Some(out);

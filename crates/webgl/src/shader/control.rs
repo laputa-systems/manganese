@@ -341,7 +341,7 @@ impl<'a> Parser<'a> {
             self.diagnostics.error(bracket.loc, "Index expression can only contain const or loop symbols", "[]");
             return None;
         };
-        let clamped = raw.clamp(0, (size - 1) as i32) as usize;
+        let clamped = (raw.trunc() as i32).clamp(0, (size - 1) as i32) as usize;
         Some(Some(clamped))
     }
 
@@ -506,6 +506,35 @@ impl<'a> Parser<'a> {
             Storage::Output | Storage::Local | Storage::Varying => {}
         }
         if let Some(mask_tok) = swizzle {
+            if let Struct(id) = var.ty {
+                let Some(field) = self.stage.structs[id].fields.iter().find(|f| f.name == mask_tok.text).cloned() else {
+                    self.diagnostics.error(mask_tok.loc, " no such field in structure", &mask_tok.text);
+                    return None;
+                };
+                if rhs.ty != field.ty {
+                    if rhs.ty.len() != field.ty.len() {
+                        self.diagnostics.error(op_token.loc, "dimension mismatch", "=");
+                    }
+                    let target = match (field.ty, field.precision) {
+                        (Bool, _) | (_, None) => field.ty.angle_name().to_owned(),
+                        (_, Some(p)) => format!("{} {}", p.as_str(), field.ty.angle_name()),
+                    };
+                    self.diagnostics.error(
+                        op_token.loc,
+                        &format!("cannot convert from '{}' to '{target}'", rhs.angle_type()),
+                        "assign",
+                    );
+                    return None;
+                }
+                self.mark_used(name);
+                if self.stage.vars.get(name).is_some_and(|v| v.slot.is_none()) {
+                    let slot = self.alloc();
+                    if let Some(v) = self.stage.vars.get_mut(name) {
+                        v.slot = Some(slot);
+                    }
+                }
+                return self.expect(";");
+            }
             let Vector(n @ 2..=4) = var.ty else {
                 self.diagnostics.error(mask_tok.loc, "field selection requires structure, vector, or matrix on left hand side", &mask_tok.text);
                 return None;
