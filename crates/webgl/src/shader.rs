@@ -1435,6 +1435,12 @@ mod tests {
         assert_eq!(v.1, "ERROR: 0:1: 't' : Size of declared variable exceeds implementation-defined limit\n");
 
         let [v, _, _] = Program::diagnostics(
+            "void main(){float[2] a;gl_Position=vec4(1.);}",
+            fs,
+        );
+        assert_eq!(v.1, "ERROR: 0:1: 'first-class array' : not supported\n");
+
+        let [v, _, _] = Program::diagnostics(
             "void main(){float a[2]=float[2](1.,2.);gl_Position=vec4(a[0]);}",
             fs,
         );
