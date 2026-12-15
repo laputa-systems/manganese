@@ -41,6 +41,7 @@ impl<'a> Parser<'a> {
                     precision: param_prec,
                     is_const: false,
                     const_val: None,
+                    loop_val: None,
                     var: None,
                     non_const_var: None,
                     cmp_lhs: None,
@@ -158,24 +159,28 @@ impl<'a> Parser<'a> {
         }
         let idx = self.expression(0, 0)?;
         self.expect("]")?;
+        if idx.ty != Int {
+            self.diagnostics.error(bracket.loc, "integer expression required", "[]");
+            return None;
+        }
         if let Some((vname, vloc)) = idx.non_const_var {
             self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
             return None;
         }
-        let Some(ConstVal::Int(val)) = idx.const_val else {
-            self.diagnostics.error(bracket.loc, "syntax error", "[]");
-            return None;
-        };
-        if val < 0 {
-            self.diagnostics.error(bracket.loc, "index expression is negative", "[]");
-            return None;
+        if let Some(ConstVal::Int(val)) = idx.const_val {
+            if val < 0 {
+                self.diagnostics.error(bracket.loc, "index expression is negative", "[]");
+                return None;
+            }
+            let i = usize::try_from(val).ok()?;
+            if i >= size {
+                self.diagnostics.error(bracket.loc, "array index out of range", "[]");
+                return None;
+            }
+            return Some(Some(i));
         }
-        let i = usize::try_from(val).ok()?;
-        if i >= size {
-            self.diagnostics.error(bracket.loc, "array index out of range", "[]");
-            return None;
-        }
-        Some(Some(i))
+        let clamped = idx.loop_val.unwrap_or(0).clamp(0, (size - 1) as i32) as usize;
+        Some(Some(clamped))
     }
 
     pub(super) fn statement(&mut self, depth: usize) -> Option<()> {
@@ -298,6 +303,7 @@ impl<'a> Parser<'a> {
                 precision: var_prec,
                 is_const: false,
                 const_val: None,
+                loop_val: None,
                 var: None,
                 non_const_var: None,
                 cmp_lhs: None,
@@ -345,8 +351,22 @@ impl<'a> Parser<'a> {
         let else_vars = std::mem::replace(&mut self.stage.vars, outer);
         let else_used = std::mem::replace(&mut self.stage.used_globals, used_before);
         match condition.const_val {
-            Some(ConstVal::Bool(false)) => self.stage.used_globals.extend(else_used),
-            Some(ConstVal::Bool(true)) => self.stage.used_globals.extend(then_used),
+            Some(ConstVal::Bool(false)) => {
+                for name in then_used {
+                    if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
+                        self.stage.used_globals.insert(name);
+                    }
+                }
+                self.stage.used_globals.extend(else_used);
+            }
+            Some(ConstVal::Bool(true)) => {
+                self.stage.used_globals.extend(then_used);
+                for name in else_used {
+                    if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
+                        self.stage.used_globals.insert(name);
+                    }
+                }
+            }
             _ => {
                 self.stage.used_globals.extend(then_used);
                 self.stage.used_globals.extend(else_used);

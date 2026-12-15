@@ -365,7 +365,7 @@ struct Parser<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum ConstVal {
     Bool(bool),
-    Int(i64),
+    Int(i32),
     Float(f32),
 }
 
@@ -376,6 +376,7 @@ struct Expr<'a> {
     precision: Option<Precision>,
     is_const: bool,
     const_val: Option<ConstVal>,
+    loop_val: Option<i32>,
     var: Option<(&'a str, Loc)>,
     non_const_var: Option<(&'a str, Loc)>,
     cmp_lhs: Option<(&'a str, Loc)>,
@@ -613,6 +614,7 @@ impl<'a> Parser<'a> {
             precision: None,
             is_const: false,
             const_val: None,
+            loop_val: None,
             var: None,
             non_const_var: None,
             cmp_lhs: None,
@@ -626,9 +628,8 @@ impl<'a> Parser<'a> {
         let token = source.text.as_str();
         let mut lhs = match token {
             "(" => {
-                let mut value = self.expression(0, depth+1)?;
+                let value = self.expression(0, depth+1)?;
                 self.expect(")")?;
-                value.cmp_lhs = None;
                 value
             }
             "!" => {
@@ -675,6 +676,7 @@ impl<'a> Parser<'a> {
                         Some(ConstVal::Float(f)) => Some(ConstVal::Float(-f)),
                         _ => None,
                     };
+                    out.loop_val = arg.loop_val.map(i32::wrapping_neg);
                     out
                 } else {
                     let mut out = arg;
@@ -708,8 +710,8 @@ impl<'a> Parser<'a> {
                         Some(i) if !var.elements.is_empty() => var.elements[i]?,
                         _ => var.slot?,
                     };
-                    let (const_val, non_const_var) = if var.storage == Storage::Index {
-                        (Some(ConstVal::Int(self.stage.values[slot][0] as i64)), None)
+                    let (loop_val, non_const_var) = if var.storage == Storage::Index {
+                        (Some(self.stage.values[slot][0] as i32), None)
                     } else {
                         (None, Some((name, source.loc)))
                     };
@@ -718,7 +720,8 @@ impl<'a> Parser<'a> {
                         slot,
                         precision: var.precision,
                         is_const: false,
-                        const_val,
+                        const_val: None,
+                        loop_val,
                         var: Some((name, source.loc)),
                         non_const_var,
                         cmp_lhs: None,
@@ -735,19 +738,21 @@ impl<'a> Parser<'a> {
                     precision: None,
                     is_const: true,
                     const_val: Some(ConstVal::Bool(b)),
+                    loop_val: None,
                     var: None,
                     non_const_var: None,
                     cmp_lhs: None,
                 }
             }
             literal if matches!(source.kind, Kind::Float | Kind::Int) => {
-                let (ty, value, const_val) = if source.kind == Kind::Int {
+                let (ty, value, const_val, loop_val) = if source.kind == Kind::Int {
                     if literal.ends_with(['u', 'U']) { return None; }
                     let raw = integer_value(literal)?;
-                    (Int, raw as i64 as f32, ConstVal::Int(raw as i64))
+                    let signed = raw.cast_signed();
+                    (Int, signed as f32, ConstVal::Int(signed), Some(signed))
                 } else {
                     let f = literal.parse::<f32>().ok()?;
-                    (Vector(1), f, ConstVal::Float(f))
+                    (Vector(1), f, ConstVal::Float(f), None)
                 };
                 if !value.is_finite() { return None; }
                 let slot = self.alloc();
@@ -758,6 +763,7 @@ impl<'a> Parser<'a> {
                     precision: None,
                     is_const: true,
                     const_val: Some(const_val),
+                    loop_val,
                     var: None,
                     non_const_var: None,
                     cmp_lhs: None,
@@ -886,7 +892,11 @@ impl<'a> Parser<'a> {
                 '+' => Some(ConstVal::Int(x.wrapping_add(y))),
                 '-' => Some(ConstVal::Int(x.wrapping_sub(y))),
                 '*' => Some(ConstVal::Int(x.wrapping_mul(y))),
-                '/' if y != 0 => Some(ConstVal::Int(x.wrapping_div(y))),
+                '/' if y == 0 => {
+                    self.diagnostics.warning(op_token.loc, "Divide by zero error during constant folding", "/");
+                    Some(ConstVal::Int(i32::MAX))
+                }
+                '/' => Some(ConstVal::Int(x.wrapping_div(y))),
                 _ => None,
             },
             (Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => match op {
@@ -894,6 +904,16 @@ impl<'a> Parser<'a> {
                 '-' => Some(ConstVal::Float(x - y)),
                 '*' => Some(ConstVal::Float(x * y)),
                 '/' => Some(ConstVal::Float(x / y)),
+                _ => None,
+            },
+            _ => None,
+        };
+        out.loop_val = match (a.loop_val, b.loop_val) {
+            (Some(x), Some(y)) if ty == Int => match op {
+                '+' => Some(x.wrapping_add(y)),
+                '-' => Some(x.wrapping_sub(y)),
+                '*' => Some(x.wrapping_mul(y)),
+                '/' if y != 0 => Some(x.wrapping_div(y)),
                 _ => None,
             },
             _ => None,
@@ -1218,5 +1238,14 @@ mod tests {
         exp_if.push_str(&format!("#if M16\n{vs}\n#endif\n"));
         let [v, f, l] = Program::diagnostics(&exp_if, fs);
         assert!(v.0 && f.0 && l.0 && v.1.is_empty());
+
+        let mut over_cap = String::from("#define M0 1\n");
+        for i in 1..=22 {
+            over_cap.push_str(&format!("#define M{i} M{}+M{}\n", i - 1, i - 1));
+        }
+        over_cap.push_str(&format!("#if M22 + 1 2 3\n{vs}\n#else\n{vs}\n#endif\n"));
+        let [v, _, _] = Program::diagnostics(&over_cap, fs);
+        assert!(!v.0);
+        assert_eq!(v.1, "ERROR: 0:24: '' : preprocessor conditional token limit exceeded\n");
     }
 }

@@ -57,6 +57,9 @@ impl<'a, S: Source> Evaluation<'a, S> {
     }
 
     pub(super) fn advance(&mut self, env: &mut Env<'_>) {
+        if self.budget_exceeded {
+            return;
+        }
         if self.remaining_tokens == 0 {
             self.budget_exceeded = true;
             self.valid = false;
@@ -124,12 +127,12 @@ impl<'a, S: Source> Evaluation<'a, S> {
     }
 
     fn binary(&mut self, minimum: u8, depth: usize, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
-        if self.remaining_tokens == 0 {
+        if self.budget_exceeded {
             return Err(SyntaxError);
         }
         let mut left = self.unary(depth, env)?;
         while let Some((level, punct)) = self.precedence() {
-            if self.remaining_tokens == 0 {
+            if self.budget_exceeded {
                 return Err(SyntaxError);
             }
             if level < minimum {
@@ -200,7 +203,7 @@ impl<'a, S: Source> Evaluation<'a, S> {
     }
 
     fn unary(&mut self, depth: usize, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
-        if depth > MAX_CONDITION_DEPTH || self.remaining_tokens == 0 { return Err(SyntaxError); }
+        if depth > MAX_CONDITION_DEPTH || self.budget_exceeded { return Err(SyntaxError); }
         match self.token.kind {
             Kind::Int => {
                 let value = integer_value(&self.token.text).map_or(0, u32::cast_signed);
