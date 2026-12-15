@@ -1092,6 +1092,35 @@ mod tests {
     }
 
     #[test]
+    fn finite_257_and_decrementing_loops_compile_and_match_hydrogen() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let cases = [
+            (
+                "precision highp float;void main(){int s=0;for(int i=0;i<257;i++){s+=1;}gl_FragColor=vec4(float(s)/1024.,0.,0.,1.);}",
+                [257. / 1024., 0., 0., 1.],
+            ),
+            (
+                "precision highp float;void main(){int s=0;for(int i=3;i>0;i--){s+=1;}gl_FragColor=vec4(float(s)/4.,0.,0.,1.);}",
+                [0.75, 0., 0., 1.],
+            ),
+        ];
+        for (fragment, expected) in cases {
+            let [v, f, l] = Program::diagnostics(vs, fragment);
+            assert!(v.0 && f.0 && l.0, "{:?}", (v, f, l));
+            assert!(v.1.is_empty() && f.1.is_empty() && l.1.is_empty());
+            let mut program = Program::link(vs, fragment).unwrap();
+            assert_eq!(
+                program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+                Some(expected)
+            );
+        }
+        let infinite = "precision highp float;void main(){int s=0;for(int i=0;i<2;i--){s+=1;}gl_FragColor=vec4(float(s),0.,0.,1.);}";
+        let [v, f, l] = Program::diagnostics(vs, infinite);
+        assert!(v.0 && f.0 && l.0);
+        assert!(v.1.is_empty() && f.1.is_empty() && l.1.is_empty());
+    }
+
+    #[test]
     fn dot_rounds_each_product_before_accumulating() {
         let delta = 1. / 8192.;
         assert_eq!(builtins::dot(2, |i| [(-1., 1.), (1.+delta, 1.-delta)][i]), 0.);

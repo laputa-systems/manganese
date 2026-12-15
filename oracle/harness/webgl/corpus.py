@@ -1044,6 +1044,10 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
          f('gl_FragColor=vec4(float(u)*.25,0.,0.,1.);', 'uniform int u;'), 'i1:u=NaN'),
         ('r8-uniform-f1-bool-nan', vs,
          f('gl_FragColor=vec4(u?1.:0.,0.,0.,1.);', 'uniform bool u;'), 'f1:u=NaN'),
+        ('r8-loop-257', vs,
+         f('int s=0;for(int i=0;i<257;i++){s+=1;}gl_FragColor=vec4(float(s)/1024.,0.,0.,1.);'), ''),
+        ('r8-loop-decrement', vs,
+         f('int s=0;for(int i=3;i>0;i--){s+=1;}gl_FragColor=vec4(float(s)/4.,0.,0.,1.);'), ''),
     ]
     for name, v, frag, uni in cases:
         yield name, value_request(v, frag, uni)
