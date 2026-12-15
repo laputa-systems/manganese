@@ -155,6 +155,7 @@ struct Variable {
     precision: Option<Precision>,
     slot: Option<usize>,
     order: usize,
+    scope_depth: usize,
 }
 
 impl Variable {
@@ -197,6 +198,8 @@ struct Stage {
     vars: HashMap<String, Variable>,
     structs: Vec<StructDef>,
     used_globals: HashSet<String>,
+    invariant_position: bool,
+    invariant_frag_coord: bool,
     code: Vec<Op>,
     values: Vec<Value>,
     output: usize,
@@ -342,11 +345,18 @@ impl Program {
         if vertex_samplers + fragment_samplers > MAX_COMBINED_TEXTURE_IMAGE_UNITS {
             return Err(format!("Program texture image units count exceeds MAX_COMBINED_TEXTURE_IMAGE_UNITS({MAX_COMBINED_TEXTURE_IMAGE_UNITS})\n"));
         }
+        if fragment.invariant_frag_coord && !vertex.invariant_position {
+            return Err("gl_FragCoord can only be declared invariant if and only if gl_Position is declared invariant.\n".to_owned());
+        }
         let mut frag_varyings: Vec<_> = fragment.vars.iter()
-            .filter(|(name, var)| var.storage == Storage::Varying && fragment.used_globals.contains(name.as_str()))
+            .filter(|(name, var)| {
+                matches!(var.storage, Storage::Varying | Storage::FragCoord)
+                    && fragment.used_globals.contains(name.as_str())
+            })
             .map(|(name, var)| {
                 let (rows, cols) = var.ty.varying_footprint(var.array_len);
-                (name.as_str(), rows, cols, var.order)
+                let order = if var.storage == Storage::FragCoord { usize::MAX } else { var.order };
+                (name.as_str(), rows, cols, order)
             })
             .collect();
         frag_varyings.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)).then_with(|| a.3.cmp(&b.3)));
@@ -464,7 +474,7 @@ impl Program {
 mod control;
 
 struct Parser<'a> {
-    functions: HashMap<&'a str, control::Function<'a>>,
+    functions: HashMap<&'a str, Vec<control::Function<'a>>>,
     budget: usize,
     rest: &'a [Token],
     eof: &'a Token,
@@ -475,6 +485,7 @@ struct Parser<'a> {
     default_int_precision: Precision,
     default_sampler_precision: Precision,
     next_order: usize,
+    scope_depth: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -547,10 +558,13 @@ impl<'a> Parser<'a> {
             default_int_precision: if vertex { Precision::High } else { Precision::Medium },
             default_sampler_precision: Precision::Low,
             next_order: 0,
+            scope_depth: 0,
             stage: Stage {
                 vars: HashMap::new(),
                 structs: Vec::new(),
                 used_globals: HashSet::new(),
+                invariant_position: false,
+                invariant_frag_coord: false,
                 code: Vec::new(),
                 values: Vec::new(),
                 output: 0,
@@ -631,7 +645,11 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let target = self.next_token()?;
-                if !self.stage.vars.contains_key(&target.text) {
+                if target.text == "gl_Position" && self.vertex {
+                    self.stage.invariant_position = true;
+                } else if target.text == "gl_FragCoord" && !self.vertex {
+                    self.stage.invariant_frag_coord = true;
+                } else if !self.stage.vars.contains_key(&target.text) {
                     self.diagnostics.error(target.loc, "undeclared identifier", &target.text);
                     return None;
                 }
@@ -660,16 +678,23 @@ impl<'a> Parser<'a> {
                 self.function()?;
                 continue;
             }
-            let storage = match self.peek().map(|token| token.text.as_str()) {
-                Some("attribute") if self.vertex => Storage::Attribute,
-                Some("uniform") => Storage::Uniform,
-                Some("varying") => Storage::Varying,
-                _ => return self.syntax(),
+            let storage_tok = self.next_token()?;
+            let storage = match storage_tok.text.as_str() {
+                "attribute" if self.vertex => Storage::Attribute,
+                "uniform" => Storage::Uniform,
+                "varying" => Storage::Varying,
+                _ => {
+                    self.diagnostics.error(storage_tok.loc, "syntax error", &storage_tok.text);
+                    return None;
+                }
             };
-            self.next()?;
             let explicit = self.precision();
             let token = self.next_token()?;
             let ty = self.parse_type(&token.text)?;
+            if storage == Storage::Varying && matches!(ty, Bool | Int) {
+                self.diagnostics.error(storage_tok.loc, "cannot be bool or int", "varying");
+                return None;
+            }
             let prec = self.resolve_precision(token, ty, explicit)?;
             if ty.is_sampler() && storage != Storage::Uniform { return None; }
             loop {
@@ -692,7 +717,9 @@ impl<'a> Parser<'a> {
         self.eat("void");
         self.expect(")")?;
         self.expect("{")?;
+        self.scope_depth = 1;
         while !self.eat("}") { self.statement(0)?; }
+        self.scope_depth = 0;
         if !self.rest.is_empty() { return self.syntax(); }
         self.stage.output = self.stage.vars[output].slot?;
         Some(self.stage)
@@ -758,7 +785,9 @@ impl<'a> Parser<'a> {
             "reserved built-in name"
         } else if name.contains("__") {
             "identifiers containing two consecutive underscores (__) are reserved as possible future keywords"
-        } else if self.stage.vars.contains_key(name) || self.functions.contains_key(name) {
+        } else if self.stage.vars.get(name).is_some_and(|v| v.scope_depth == self.scope_depth)
+            || (self.scope_depth == 0 && self.functions.contains_key(name))
+        {
             "redefinition"
         } else {
             return Some(());
@@ -784,13 +813,22 @@ impl<'a> Parser<'a> {
         self.next_order += 1;
         self.stage.vars.insert(
             name.to_owned(),
-            Variable { storage, ty, precision, slot, elements: Vec::new(), array_len: None, order },
+            Variable {
+                storage,
+                ty,
+                precision,
+                slot,
+                elements: Vec::new(),
+                array_len: None,
+                order,
+                scope_depth: self.scope_depth,
+            },
         );
     }
 
     pub(super) fn mark_used(&mut self, name: &str) {
         if let Some(var) = self.stage.vars.get(name)
-            && matches!(var.storage, Storage::Attribute | Storage::Uniform | Storage::Varying)
+            && matches!(var.storage, Storage::Attribute | Storage::Uniform | Storage::Varying | Storage::FragCoord)
         {
             self.stage.used_globals.insert(name.to_owned());
         }
@@ -948,8 +986,13 @@ impl<'a> Parser<'a> {
             literal if matches!(source.kind, Kind::Float | Kind::Int) => {
                 let (ty, value, const_val, loop_val) = if source.kind == Kind::Int {
                     if literal.ends_with(['u', 'U']) { return None; }
-                    let raw = integer_value(literal)?;
-                    let signed = raw.cast_signed();
+                    let signed = match integer_value(literal) {
+                        Some(raw) => raw.cast_signed(),
+                        None => {
+                            self.diagnostics.warning(source.loc, "Integer overflow", literal);
+                            i32::MAX
+                        }
+                    };
                     (Int, signed as f32, ConstVal::Int(signed), Some(signed))
                 } else {
                     let f = literal.parse::<f32>().ok()?;
@@ -1188,14 +1231,15 @@ impl<'a> Parser<'a> {
 
     fn call(&mut self, source: &Token, args: &[Expr<'a>]) -> Option<Expr<'a>> {
         let name = source.text.as_str();
-        let result = self.call_inner(name, args);
-        if result.is_none() {
+        let failed_before = self.diagnostics.failed();
+        let result = self.call_inner(source, name, args);
+        if result.is_none() && !self.diagnostics.failed() && !failed_before {
             self.diagnostics.error(source.loc, "no matching overloaded function found", name);
         }
         result
     }
 
-    fn call_inner(&mut self, name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
+    fn call_inner(&mut self, source: &Token, name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
         if self.functions.contains_key(name) { return self.invoke(name, args); }
         let precision = args.iter().fold(None, |acc, arg| Precision::max(acc, arg.precision));
         let is_const = args.iter().all(|arg| arg.is_const);
@@ -1298,9 +1342,20 @@ impl<'a> Parser<'a> {
             }
             _ => {}
         }
-        if args.iter().any(|a| !matches!(a.ty, Vector(_))) { return None; }
         if let Some(ty) = Type::parse(name) {
             if ty.is_sampler() { return None; }
+            if let (Matrix(n), &[m]) = (ty, args) && let Matrix(src_n) = m.ty {
+                let mut out = self.emit(ty, move |v, _| lanes(n * n, |i| {
+                    let (col, row) = (i / n, i % n);
+                    if col < src_n && row < src_n { v[m.slot][col * src_n + row] }
+                    else if col == row { 1. } else { 0. }
+                }));
+                out.precision = precision;
+                out.is_const = is_const;
+                out.non_const_var = non_const_var;
+                return Some(out);
+            }
+            if args.iter().any(|a| !matches!(a.ty, Vector(_))) { return None; }
             if let &[scalar] = args && scalar.ty == Vector(1) {
                 let mut out = self.emit(ty, move |v, _| lanes(ty.len(), |i| match ty {
                     Matrix(n) if i%n != i/n => 0.,
@@ -1308,22 +1363,31 @@ impl<'a> Parser<'a> {
                 }));
                 out.precision = precision;
                 out.is_const = is_const;
+                out.non_const_var = non_const_var;
                 return Some(out);
             }
             let mut components = Vec::new();
             for arg in args {
-                if components.len() >= ty.len() { return None; }
+                if components.len() >= ty.len() {
+                    self.diagnostics.error(source.loc, "too many arguments", "constructor");
+                    return None;
+                }
                 components.extend((0..arg.ty.len()).map(|i| (arg.slot, i)));
             }
-            if components.len() < ty.len() { return None; }
+            if components.len() < ty.len() {
+                self.diagnostics.error(source.loc, "not enough data provided for construction", "constructor");
+                return None;
+            }
             let mut out = self.emit(ty, move |v, _| lanes(ty.len(), |i| {
                 let (slot, index) = components[i];
                 v[slot][index]
             }));
             out.precision = precision;
             out.is_const = is_const;
+            out.non_const_var = non_const_var;
             return Some(out);
         }
+        if args.iter().any(|a| !matches!(a.ty, Vector(_))) { return None; }
         let x = *args.first()?;
         let n = x.ty.len();
         let compatible = |arg: Expr| arg.ty == x.ty || arg.ty == Vector(1);
