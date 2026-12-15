@@ -1351,7 +1351,7 @@ mod tests {
             let d = Program::diagnostics(src, fs);
             let elapsed = start.elapsed();
             assert!(!d[0].0, "{label} should fail compilation");
-            assert!(d[0].1.len() <= 70_000, "{label} log exceeded cap: {} bytes", d[0].1.len());
+            assert!(d[0].1.len() <= 65_536, "{label} log exceeded cap: {} bytes", d[0].1.len());
             assert!(elapsed.as_secs_f32() < 1.0, "{label} took {:?}", elapsed);
         }
     }

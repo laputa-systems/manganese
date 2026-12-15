@@ -20,7 +20,7 @@ impl Timings {
         let d = Program::diagnostics(vs, fs);
         let diag = start.elapsed();
         assert!(diag < Duration::from_secs(1), "{label} diagnostics took {diag:?}");
-        assert!(d[0].1.len() + d[1].1.len() + d[2].1.len() <= 70_000, "{label} log exceeded cap");
+        assert!(d.iter().all(|(_, log)| log.len() <= 65_536), "{label} log exceeded cap");
         let start = Instant::now();
         let _ = Program::link(vs, fs);
         let link = start.elapsed();

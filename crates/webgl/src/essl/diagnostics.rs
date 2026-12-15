@@ -1,5 +1,3 @@
-use std::fmt::Write;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Loc {
     pub file: i32,
@@ -29,7 +27,7 @@ impl Diagnostics {
             return;
         }
         self.located(Severity::Error, loc, reason, token);
-        if self.errors >= MAX_DIAGNOSTIC_ERRORS || self.log.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
+        if self.errors >= MAX_DIAGNOSTIC_ERRORS {
             self.capped = true;
         }
     }
@@ -39,9 +37,6 @@ impl Diagnostics {
             return;
         }
         self.located(Severity::Warning, loc, reason, token);
-        if self.log.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
-            self.capped = true;
-        }
     }
 
     pub(crate) fn global_error(&mut self, reason: &str) {
@@ -49,8 +44,25 @@ impl Diagnostics {
         if self.capped {
             return;
         }
-        writeln!(self.log, "ERROR: {reason}").expect("write to string");
-        if self.errors >= MAX_DIAGNOSTIC_ERRORS || self.log.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
+        self.append(&format!("ERROR: {reason}\n"));
+        if self.errors >= MAX_DIAGNOSTIC_ERRORS {
+            self.capped = true;
+        }
+    }
+
+    fn append(&mut self, text: &str) {
+        let remaining = MAX_DIAGNOSTIC_LOG_BYTES.saturating_sub(self.log.len());
+        if text.len() <= remaining {
+            self.log.push_str(text);
+            if self.log.len() == MAX_DIAGNOSTIC_LOG_BYTES {
+                self.capped = true;
+            }
+        } else {
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.log.push_str(&text[..end]);
             self.capped = true;
         }
     }
@@ -73,6 +85,40 @@ impl Diagnostics {
             Severity::Warning => "WARNING",
         };
         let line = if loc.line == 0 { "?".to_owned() } else { loc.line.to_string() };
-        writeln!(self.log, "{severity}: {}:{line}: '{token}' : {reason}", loc.file).expect("write to string");
+        self.append(&format!("{severity}: {}:{line}: '{token}' : {reason}\n", loc.file));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_log_never_exceeds_the_cap_at_the_boundary() {
+        let mut diagnostics = Diagnostics::default();
+        let reason_len = MAX_DIAGNOSTIC_LOG_BYTES - "ERROR: ".len() - "\n".len();
+        diagnostics.global_error(&"x".repeat(reason_len));
+        assert_eq!(diagnostics.log.len(), MAX_DIAGNOSTIC_LOG_BYTES);
+        assert!(diagnostics.capped() && diagnostics.failed());
+        diagnostics.global_error("overflow");
+        assert_eq!(diagnostics.log.len(), MAX_DIAGNOSTIC_LOG_BYTES);
+        assert!(!diagnostics.log.contains("overflow"));
+
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.global_error(&"y".repeat(reason_len + 10));
+        assert_eq!(diagnostics.log.len(), MAX_DIAGNOSTIC_LOG_BYTES);
+        assert!(diagnostics.capped());
+
+        let mut diagnostics = Diagnostics::default();
+        let base = "ERROR: 0:1: 't' : \n";
+        diagnostics.error(Loc { file: 0, line: 1 }, &"a".repeat(MAX_DIAGNOSTIC_LOG_BYTES - base.len()), "t");
+        assert_eq!(diagnostics.log.len(), MAX_DIAGNOSTIC_LOG_BYTES);
+        assert!(diagnostics.capped());
+
+        let mut diagnostics = Diagnostics::default();
+        diagnostics.warning(Loc { file: 0, line: 1 }, &"z".repeat(10), "t");
+        diagnostics.warning(Loc { file: 0, line: 1 }, &"w".repeat(MAX_DIAGNOSTIC_LOG_BYTES), "t");
+        assert_eq!(diagnostics.log.len(), MAX_DIAGNOSTIC_LOG_BYTES);
+        assert!(diagnostics.capped());
     }
 }
