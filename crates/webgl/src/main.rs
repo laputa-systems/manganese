@@ -43,9 +43,15 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
                 for entry in uni_spec.split(';') {
                     if entry.is_empty() { continue; }
                     let (lhs, rhs) = entry.split_once('=')?;
-                    let (_kind, name) = lhs.split_once(':')?;
-                    let vals: Vec<f32> = rhs.split(',').map(|s| s.parse::<f32>().ok()).collect::<Option<_>>()?;
-                    let _ = program.uniform(name, &vals);
+                    let (kind, name) = lhs.split_once(':')?;
+                    if !program.has_active_uniform(name) { continue; }
+                    if kind.starts_with('i') {
+                        let vals: Vec<i32> = rhs.split(',').map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+                        program.uniform_i(name, &vals)?;
+                    } else {
+                        let vals: Vec<f32> = rhs.split(',').map(|s| s.parse::<f32>().ok()).collect::<Option<_>>()?;
+                        program.uniform(name, &vals)?;
+                    }
                 }
             }
             let mut context = Context::new(Texture::rgba8(1, 1, &[255, 128, 64, 255])?);

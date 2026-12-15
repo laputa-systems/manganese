@@ -178,6 +178,7 @@ pub(super) struct Compiler<'a> {
     next_def_order: usize,
     next_symbol_id: usize,
     bounded_for_draw: bool,
+    const_slots: HashMap<usize, ConstVal>,
 }
 
 impl<'a> Compiler<'a> {
@@ -225,6 +226,7 @@ impl<'a> Compiler<'a> {
             next_def_order: 0,
             next_symbol_id: 3001,
             bounded_for_draw: true,
+            const_slots: HashMap::new(),
         };
         c.init_builtins();
         for item in items {
@@ -839,12 +841,28 @@ impl<'a> Compiler<'a> {
                                 "=",
                             );
                         } else if storage == Storage::Const {
-                            if !rhs.is_const {
+                            if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
+                                self.diagnostics.error(
+                                    eq_loc,
+                                    "structures containing arrays may not be declared constant",
+                                    "const",
+                                );
+                            } else if !rhs.is_const {
                                 self.diagnostics.error(eq_loc, &format!("assigning non-constant to '{target_str}'"), "=");
                             } else {
                                 const_val = rhs.const_val;
                                 if let Some(cv) = const_val {
                                     self.stage.values[slot] = cv.to_value();
+                                    self.const_slots.insert(slot, cv);
+                                } else {
+                                    for i in 0..slot_count {
+                                        if slot + i < self.stage.values.len() && rhs.slot + i < self.stage.values.len() {
+                                            self.stage.values[slot + i] = self.stage.values[rhs.slot + i];
+                                        }
+                                        if let Some(&cv) = self.const_slots.get(&(rhs.slot + i)) {
+                                            self.const_slots.insert(slot + i, cv);
+                                        }
+                                    }
                                 }
                             }
                         } else if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
@@ -2267,7 +2285,18 @@ impl<'a> Compiler<'a> {
                     cmp_lhs: None,
                 };
                 if let Some(b) = c.const_val.and_then(ConstVal::as_bool) {
-                    out.const_val = if b { y.const_val } else { n.const_val };
+                    let chosen = if b { y } else { n };
+                    out.const_val = chosen.const_val;
+                    if out.is_const && matches!(y.ty, BaseType::Struct(_)) {
+                        for i in 0..y.slot_count {
+                            if out_slot + i < self.stage.values.len() && chosen.slot + i < self.stage.values.len() {
+                                self.stage.values[out_slot + i] = self.stage.values[chosen.slot + i];
+                            }
+                            if let Some(&cv) = self.const_slots.get(&(chosen.slot + i)) {
+                                self.const_slots.insert(out_slot + i, cv);
+                            }
+                        }
+                    }
                 }
                 Some(out)
     }
@@ -2449,10 +2478,10 @@ impl<'a> Compiler<'a> {
                         slot,
                         slot_count: sc,
                         precision: f.precision,
-                        is_const: false,
+                        is_const: b.is_const,
                         has_call: b.has_call,
                         storage: None,
-                        const_val: None,
+                        const_val: if b.is_const { self.const_slots.get(&slot).copied() } else { None },
                         var: None,
                         non_const_var: b.non_const_var,
                         cmp_lhs: None,
@@ -3014,6 +3043,21 @@ impl<'a> Compiler<'a> {
             let mut off = 0usize;
             for (f, a) in fields.iter().zip(args) {
                 let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
+                if is_const {
+                    if let Some(cv) = a.const_val {
+                        self.stage.values[base_slot + off] = cv.to_value();
+                        self.const_slots.insert(base_slot + off, cv);
+                    } else {
+                        for i in 0..sc {
+                            if base_slot + off + i < self.stage.values.len() && a.slot + i < self.stage.values.len() {
+                                self.stage.values[base_slot + off + i] = self.stage.values[a.slot + i];
+                            }
+                            if let Some(&cv) = self.const_slots.get(&(a.slot + i)) {
+                                self.const_slots.insert(base_slot + off + i, cv);
+                            }
+                        }
+                    }
+                }
                 code.push(Op::Copy { dst: base_slot + off, src: a.slot, count: sc });
                 off += sc;
             }
