@@ -58,7 +58,7 @@ enum Op {
         cond_ops: Vec<Op>,
         step: Vec<Op>,
         body: Vec<Op>,
-        iterations: usize,
+        iterations: Option<usize>,
     },
     Call(usize),
     Break,
@@ -77,7 +77,8 @@ enum Flow {
     Exhausted,
 }
 
-pub(super) const MAX_DRAW_WORK: usize = 1_500_000_000;
+pub(super) const MAX_DRAW_WORK: usize = 6_000_000;
+pub(super) const MAX_COMBINED_TEXTURE_IMAGE_UNITS: usize = 64;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
 
@@ -410,53 +411,140 @@ fn execute<'a>(
     }
 }
 
-fn sequence_work(code: &[Op], functions: &[Vec<Op>], memo: &mut [Option<usize>], depth: usize) -> usize {
-    let mut total = 0usize;
+#[derive(Clone, Copy)]
+struct StaticWork {
+    min: usize,
+    always_flows: bool,
+    may_break: bool,
+    may_return: bool,
+    may_discard: bool,
+}
+
+fn sequence_work(code: &[Op], functions: &[Vec<Op>], memo: &mut [Option<Option<StaticWork>>], depth: usize) -> Option<StaticWork> {
+    let mut min = 0usize;
+    let mut always_flows = true;
+    let mut may_break = false;
+    let mut may_return = false;
+    let mut may_discard = false;
     for op in code {
-        let cost = match op {
-            Op::Set(..) | Op::Break | Op::Continue | Op::Return | Op::Discard => 1,
-            Op::Charge(cost) => (*cost).max(1),
+        let work = match op {
+            Op::Set(..) | Op::Break | Op::Continue | Op::Return | Op::Discard => StaticWork {
+                min: 1,
+                always_flows: !matches!(op, Op::Break | Op::Continue | Op::Return | Op::Discard),
+                may_break: matches!(op, Op::Break),
+                may_return: matches!(op, Op::Return),
+                may_discard: matches!(op, Op::Discard),
+            },
+            Op::Charge(cost) => StaticWork {
+                min: (*cost).max(1),
+                always_flows: true,
+                may_break: false,
+                may_return: false,
+                may_discard: false,
+            },
             Op::Zero { count, .. }
             | Op::Copy { count, .. }
             | Op::LoadSlots { count, .. }
-            | Op::StoreSlots { count, .. } => (*count).max(1),
-            Op::LoadIndexed { elem_slots, .. } => (*elem_slots).max(1),
-            Op::Branch(_, yes, no) => 1usize.saturating_add(
-                sequence_work(yes, functions, memo, depth)
-                    .max(sequence_work(no, functions, memo, depth)),
-            ),
+            | Op::StoreSlots { count, .. } => StaticWork {
+                min: (*count).max(1),
+                always_flows: true,
+                may_break: false,
+                may_return: false,
+                may_discard: false,
+            },
+            Op::LoadIndexed { elem_slots, .. } => StaticWork {
+                min: (*elem_slots).max(1),
+                always_flows: true,
+                may_break: false,
+                may_return: false,
+                may_discard: false,
+            },
+            Op::Branch(_, yes, no) => {
+                let yes = sequence_work(yes, functions, memo, depth)?;
+                let no = sequence_work(no, functions, memo, depth)?;
+                StaticWork {
+                    min: 1usize.saturating_add(yes.min.min(no.min)),
+                    always_flows: yes.always_flows && no.always_flows,
+                    may_break: yes.may_break || no.may_break,
+                    may_return: yes.may_return || no.may_return,
+                    may_discard: yes.may_discard || no.may_discard,
+                }
+            }
             Op::Loop { init, cond_ops, step, body, iterations, .. } => {
-                let init_work = sequence_work(init, functions, memo, depth);
-                let cond_work = sequence_work(cond_ops, functions, memo, depth);
-                let step_work = sequence_work(step, functions, memo, depth);
-                let body_work = sequence_work(body, functions, memo, depth);
-                let checks = iterations.saturating_add(1);
-                1usize.saturating_add(init_work)
-                    .saturating_add(checks.saturating_mul(cond_work.saturating_add(1)))
-                    .saturating_add(iterations.saturating_mul(body_work.saturating_add(step_work)))
+                let init = sequence_work(init, functions, memo, depth)?;
+                let cond = sequence_work(cond_ops, functions, memo, depth)?;
+                let step = sequence_work(step, functions, memo, depth)?;
+                let body = sequence_work(body, functions, memo, depth)?;
+                if !init.always_flows || !cond.always_flows || !step.always_flows {
+                    return None;
+                }
+                let iterations = (*iterations)?;
+                let cond_cost = cond.min.saturating_add(1);
+                let base = 1usize.saturating_add(init.min).saturating_add(cond_cost);
+                if iterations == 0 {
+                    StaticWork {
+                        min: base,
+                        always_flows: true,
+                        may_break: false,
+                        may_return: false,
+                        may_discard: false,
+                    }
+                } else {
+                    let body_exits = body.may_break || body.may_return || body.may_discard;
+                    let min = if body_exits {
+                        base.saturating_add(body.min)
+                    } else {
+                        let checks = iterations.saturating_add(1);
+                        let mut total = 1usize.saturating_add(init.min);
+                        total = total.saturating_add(checks.saturating_mul(cond_cost));
+                        total = total.saturating_add(iterations.saturating_mul(body.min.saturating_add(step.min)));
+                        total
+                    };
+                    StaticWork {
+                        min,
+                        always_flows: !(body.may_return || body.may_discard),
+                        may_break: false,
+                        may_return: body.may_return,
+                        may_discard: body.may_discard,
+                    }
+                }
             }
             Op::Call(fid) => {
-                let callee = if let Some(work) = memo[*fid] {
-                    work
-                } else if depth >= MAX_CALL_DEPTH {
-                    usize::MAX / 4
-                } else {
-                    memo[*fid] = Some(usize::MAX / 4);
-                    let work = sequence_work(&functions[*fid], functions, memo, depth + 1);
-                    memo[*fid] = Some(work);
-                    work
+                let callee = match memo[*fid] {
+                    Some(work) => work?,
+                    None => {
+                        if depth >= MAX_CALL_DEPTH {
+                            return None;
+                        }
+                        memo[*fid] = Some(None);
+                        let work = sequence_work(&functions[*fid], functions, memo, depth + 1);
+                        memo[*fid] = Some(work);
+                        work?
+                    }
                 };
-                1usize.saturating_add(callee)
+                StaticWork {
+                    min: 1usize.saturating_add(callee.min),
+                    always_flows: !callee.may_discard,
+                    may_break: false,
+                    may_return: false,
+                    may_discard: callee.may_discard,
+                }
             }
         };
-        total = total.saturating_add(cost);
+        if always_flows {
+            min = min.saturating_add(work.min);
+        }
+        always_flows = always_flows && work.always_flows;
+        may_break |= work.may_break;
+        may_return |= work.may_return;
+        may_discard |= work.may_discard;
     }
-    total
+    Some(StaticWork { min, always_flows, may_break, may_return, may_discard })
 }
 
-fn static_work_bound(stage: &Stage) -> usize {
+fn static_work_bound(stage: &Stage) -> Option<usize> {
     let mut memo = vec![None; stage.functions.len()];
-    sequence_work(&stage.code, &stage.functions, &mut memo, 0)
+    sequence_work(&stage.code, &stage.functions, &mut memo, 0).map(|work| work.min)
 }
 
 enum RunOutcome {
@@ -626,8 +714,8 @@ pub struct Program {
     fragment: Stage,
     varyings: Vec<(usize, usize, usize)>,
     attrib_locations: [Option<String>; 16],
-    vertex_work_bound: usize,
-    fragment_work_bound: usize,
+    vertex_work_bound: Option<usize>,
+    fragment_work_bound: Option<usize>,
     fragment_input_dependent: bool,
     draw_budget: usize,
     draw_budget_cap: usize,
@@ -655,9 +743,8 @@ impl Program {
     pub(super) fn begin_draw(&mut self) {
         self.draw_budget = self.draw_budget_cap;
         self.cached_fragment = None;
-        let invocation_limit = self.draw_budget_cap / (crate::SIDE * crate::SIDE);
-        self.draw_exhausted = self.vertex_work_bound > invocation_limit
-            || self.fragment_work_bound > invocation_limit;
+        self.draw_exhausted = self.vertex_work_bound.is_some_and(|bound| bound > self.draw_budget_cap)
+            || self.fragment_work_bound.is_some_and(|bound| bound > self.draw_budget_cap);
     }
 
     #[cfg(test)]
@@ -876,7 +963,7 @@ impl Program {
     pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
         self.update_uniform(name, |stage, slot, ty| {
             if ty.is_sampler() {
-                if data.len() != 1 || data[0] < 0 {
+                if data.len() != 1 || data[0] < 0 || data[0] as usize >= MAX_COMBINED_TEXTURE_IMAGE_UNITS {
                     return None;
                 }
                 stage.initial_values[slot][0] = data[0] as f32;
@@ -1118,6 +1205,58 @@ mod tests {
         let [v, f, l] = Program::diagnostics(vs, infinite);
         assert!(v.0 && f.0 && l.0);
         assert!(v.1.is_empty() && f.1.is_empty() && l.1.is_empty());
+    }
+
+    #[test]
+    fn inequality_loops_compile_and_render_like_hydrogen() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let cases = [
+            ("precision highp float;void main(){float s=0.;for(float i=0.;i!=2.;i+=1.){s+=1.;}gl_FragColor=vec4(s/4.,0.,0.,1.);}",
+             [0.5, 0., 0., 1.]),
+            ("precision highp float;void main(){int s=0;for(int i=0;i!=4097;i++){s+=1;}gl_FragColor=vec4(float(s)/8192.,0.,0.,1.);}",
+             [4097. / 8192., 0., 0., 1.]),
+        ];
+        for (fragment, expected) in cases {
+            let [v, f, l] = Program::diagnostics(vs, fragment);
+            assert!(v.0 && f.0 && l.0, "{:?}", (v, f, l));
+            assert!(v.1.is_empty() && f.1.is_empty() && l.1.is_empty());
+            let mut program = Program::link(vs, fragment).unwrap();
+            assert_eq!(
+                program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+                Some(expected)
+            );
+            program.bind_attrib_location(0, "position").unwrap();
+            let mut gl = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            gl.use_program(program);
+            assert!(draw_test_quad(&mut gl).is_some());
+            let pixel = expected.map(|v| (v * 255.).round() as u8);
+            assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [pixel; 256].concat());
+        }
+    }
+
+    #[test]
+    fn fractional_float_loop_estimate_never_exceeds_charge() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        for (step, expected) in [(".005", 600. / 1024.), (".019", 158. / 1024.), (".1", 31. / 512.)] {
+            let fragment = format!(
+                "precision highp float;void main(){{float s=0.;for(float i=0.;i<3.;i+={step}){{s+=1.;}}gl_FragColor=vec4(s{},0.,0.,1.);}}",
+                if step == ".1" { "/512." } else { "/1024." }
+            );
+            let mut program = Program::link(vs, &fragment).unwrap();
+            program.begin_draw();
+            let before = program.draw_budget;
+            let result = program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty());
+            let charge = before - program.draw_budget;
+            assert!(charge > 0);
+            assert_eq!(result, Some([expected, 0., 0., 1.]));
+            program.set_draw_budget_cap(charge);
+            program.begin_draw();
+            assert!(!program.draw_exhausted(), "estimate exceeded actual charge {charge} for step {step}");
+            assert_eq!(
+                program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+                result
+            );
+        }
     }
 
     #[test]
@@ -1452,12 +1591,42 @@ mod tests {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
+            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
         let p2 = Program::link(vs, bulk).unwrap();
         ctx.use_program(p2);
         let t1 = std::time::Instant::now();
-        assert!(draw_test_quad(&mut ctx).is_none(), "bulk struct copy loop must exhaust weighted per-draw budget");
+        assert!(draw_test_quad(&mut ctx).is_some(), "100-iteration bulk struct copy must fit the draw budget");
         assert!(t1.elapsed().as_secs_f64() < 1.0, "bulk copy loop took {:?}", t1.elapsed());
+        assert_eq!(ctx.read_pixels([0, 0, 16, 16]).unwrap(), vec![0u8; 16 * 16 * 4]);
+    }
+
+    #[test]
+    fn bulk_copy_runtime_exhaustion_charges_and_rolls_back_atomically() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let bulk = "precision highp float;
+            struct A{mat4 a,b,c,d;};
+            struct B{A a,b,c,d;};
+            struct C{B a,b,c,d;};
+            struct D{C a,b,c,d;};
+            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0]+vec4(gl_FragCoord.x*1e-9,0.,0.,0.);}";
+        let mut program = Program::link(vs, bulk).unwrap();
+        program.bind_attrib_location(0, "position").unwrap();
+        program.set_draw_budget_cap(1_000_000);
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([11, 22, 33, 44]);
+        gl.depth_range(0.25, 0.75).unwrap();
+        gl.depth_test(true);
+        let before_color = gl.read_pixels([0, 0, 16, 16]).unwrap();
+        let before_depth = gl.depth;
+        let start = std::time::Instant::now();
+        assert!(draw_test_quad(&mut gl).is_none());
+        let elapsed = start.elapsed();
+        let charged = gl.program.draw_budget_cap - gl.program.draw_budget;
+        assert!(charged > 0);
+        assert!(elapsed.as_secs_f64() < 1.0, "bulk exhaustion took {elapsed:?}");
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before_color);
+        assert_eq!(gl.depth, before_depth);
     }
 
     #[test]
@@ -1502,14 +1671,32 @@ mod tests {
             Some([0.25, 0.5, 0.75, 1.])
         );
         let mut program = Program::link(vs, "precision highp float;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,vec2(.5));}").unwrap();
+        let texel = [255u8, 128, 64, 255].map(|c| f32::from(c) * (1. / 255.));
+        let sample = |program: &mut Program| {
+            program.fragment(
+                &[Some(crate::Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap()), None],
+                [0., 1.],
+                [0.5, 0.5, 0., 1.],
+                true,
+                [0., 0.],
+                std::iter::empty(),
+            )
+        };
         assert!(program.uniform_i("s", &[-1]).is_none());
-        program.uniform_i("s", &[5]).unwrap();
-        let texture = crate::Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap();
+        assert!(program.uniform_i("s", &[64]).is_none());
+        assert!(program.uniform_i("s", &[100]).is_none());
         program.begin_draw();
-        assert_eq!(
-            program.fragment(&[Some(texture), None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
-            Some([0., 0., 0., 1.])
-        );
+        assert_eq!(sample(&mut program), Some(texel));
+        assert!(program.uniform_i("s", &[63]).is_some());
+        program.begin_draw();
+        assert_eq!(sample(&mut program), Some([0., 0., 0., 1.]));
+        program.uniform_i("s", &[5]).unwrap();
+        program.begin_draw();
+        assert_eq!(sample(&mut program), Some([0., 0., 0., 1.]));
+        program.uniform_i("s", &[0]).unwrap();
+        assert!(program.uniform_i("s", &[64]).is_none());
+        program.begin_draw();
+        assert_eq!(sample(&mut program), Some(texel));
     }
 
     #[test]
@@ -1552,27 +1739,21 @@ mod tests {
     }
 
     #[test]
-    fn v15_nested_64_loop_fits_budget_with_headroom() {
+    fn v15_cached_quad_fits_budget_with_headroom() {
         let vs = "attribute vec2 position;attribute vec2 texcoord;varying highp vec2 uv;void main(){uv=texcoord;gl_Position=vec4(position,0.,1.);}";
         let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<64;i++)for(int j=0;j<64;j++)for(int k=0;k<64;k++)s+=1.;gl_FragColor=vec4(s/262144.,0.,0.,1.);}";
         let mut program = Program::link(vs, fs).unwrap();
-        program.begin_draw();
-        let before = program.draw_budget;
-        assert_eq!(
-            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
-            Some([1., 0., 0., 1.])
-        );
-        let per_fragment = before - program.draw_budget;
-        let weighted_cost = per_fragment * (crate::SIDE * crate::SIDE);
-        assert!(MAX_DRAW_WORK >= weighted_cost * 4, "budget {MAX_DRAW_WORK} < 4 * {weighted_cost}");
-
         program.bind_attrib_location(0, "position").unwrap();
         program.bind_attrib_location(1, "texcoord").unwrap();
         let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
         gl.use_program(program);
         gl.clear([0; 4]);
+        let cap = gl.program.draw_budget_cap;
         assert!(draw_test_quad(&mut gl).is_some());
+        let spent = cap - gl.program.draw_budget;
+        assert!(spent > 0);
         assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [255, 0, 0, 255].repeat(256));
+        assert!(MAX_DRAW_WORK >= spent * 4, "budget {MAX_DRAW_WORK} < 4 * {spent}");
     }
 
     #[test]

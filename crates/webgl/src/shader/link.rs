@@ -9,7 +9,6 @@ const MAX_VERTEX_UNIFORM_VECTORS: u64 = 4096;
 const MAX_FRAGMENT_UNIFORM_VECTORS: u64 = 4096;
 const MAX_VERTEX_TEXTURE_IMAGE_UNITS: u64 = 32;
 const MAX_TEXTURE_IMAGE_UNITS: u64 = 32;
-const MAX_COMBINED_TEXTURE_IMAGE_UNITS: u64 = 64;
 const MAX_VARYING_VECTORS: usize = 31;
 
 #[derive(Clone, Copy)]
@@ -265,9 +264,9 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
             info_log,
         );
     }
-    if vs_samplers.saturating_add(fs_samplers) > MAX_COMBINED_TEXTURE_IMAGE_UNITS {
+    if vs_samplers.saturating_add(fs_samplers) > super::MAX_COMBINED_TEXTURE_IMAGE_UNITS as u64 {
         return (
-            Err(format!("Program texture image units count exceeds MAX_COMBINED_TEXTURE_IMAGE_UNITS({MAX_COMBINED_TEXTURE_IMAGE_UNITS})\n")),
+            Err(format!("Program texture image units count exceeds MAX_COMBINED_TEXTURE_IMAGE_UNITS({})\n", super::MAX_COMBINED_TEXTURE_IMAGE_UNITS)),
             info_log,
         );
     }
