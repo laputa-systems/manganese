@@ -793,7 +793,7 @@ impl<'a> Compiler<'a> {
                         Storage::Varying => "varying",
                         _ => unreachable!(),
                     };
-                    self.diagnostics.error(eq_loc, " cannot initialize this type of qualifier", qtok);
+                    self.diagnostics.error(eq_loc, " cannot initialize this type of qualifier ", qtok);
                 } else {
                     let rhs_opt = self.compile_expr(init_expr, code);
                     if storage != Storage::Uniform && ty.is_sampler() {
@@ -2374,7 +2374,7 @@ impl<'a> Compiler<'a> {
                     return Some(out);
                 }
                 let tok = b.var.map_or("[]", |(n, _)| n);
-                self.diagnostics.error(bracket_loc, " left of '[' is not of type array, matrix, or vector", tok);
+                self.diagnostics.error(bracket_loc, " left of '[' is not of type array, matrix, or vector ", tok);
                 None
     }
 
