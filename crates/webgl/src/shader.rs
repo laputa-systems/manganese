@@ -262,6 +262,63 @@ impl Program {
         link::link_stages(vs.stage, fs.stage).0.ok()
     }
 
+    /// Link without the 256-iteration draw cap, matching ANGLE's link acceptance for prefix-251 value draws.
+    pub fn link_unbounded(vertex: &str, fragment: &str) -> Option<Self> {
+        let vs = compile_stage(vertex, true).0?;
+        let fs = compile_stage(fragment, false).0?;
+        link::link_stages(vs.stage, fs.stage).0.ok()
+    }
+
+    pub(super) fn vertex_by_location(&mut self, texture: &Units, depth_range: [f32; 2], locations: &[[f32; 4]])
+        -> Option<([f32; 4], Vec<f32>, f32)>
+    {
+        let stage = &mut self.vertex;
+        stage.reset_invocation(depth_range);
+        // ANGLE attribute location assignment: position=0, texcoord=1, then lowest free slot for other active attributes
+        let mut active: Vec<(&String, &Variable)> = stage.vars.iter()
+            .filter(|(name, var)| var.storage == Storage::Attribute && stage.used_globals.contains(name.as_str()))
+            .collect();
+        active.sort_by_key(|(_, var)| var.order);
+        let mut used_locs = [false; 16];
+        let mut assigned: Vec<(usize, usize, usize)> = Vec::new(); // (loc, slot, components)
+        let mut unbound: Vec<(usize, usize, usize)> = Vec::new(); // (slots_needed, slot, components)
+        for (name, var) in active {
+            let slot = var.slot?;
+            let comps = var.ty.components();
+            let slots_needed = var.ty.attribute_slots();
+            if name == "position" {
+                for l in 0..slots_needed.min(16) { used_locs[l] = true; }
+                assigned.push((0, slot, comps));
+            } else if name == "texcoord" {
+                for l in 1..(1 + slots_needed).min(16) { used_locs[l] = true; }
+                assigned.push((1, slot, comps));
+            } else {
+                unbound.push((slots_needed, slot, comps));
+            }
+        }
+        for (slots_needed, slot, comps) in unbound {
+            if let Some(loc) = (0..=16usize.saturating_sub(slots_needed))
+                .find(|&start| (start..start + slots_needed).all(|l| !used_locs[l]))
+            {
+                for l in loc..loc + slots_needed { used_locs[l] = true; }
+                assigned.push((loc, slot, comps));
+            }
+        }
+        for (loc, slot, comps) in assigned {
+            let default = [0., 0., 0., 1.];
+            let src = locations.get(loc).copied().unwrap_or(default);
+            let n = comps.min(4);
+            stage.values[slot][..n].copy_from_slice(&src[..n]);
+        }
+        let position = stage.run(texture)?;
+        let mut data = Vec::new();
+        for &(src, _, len) in &self.varyings {
+            data.extend_from_slice(&stage.values[src][..len]);
+        }
+        let size = stage.vars["gl_PointSize"].slot.map_or(1., |slot| stage.values[slot][0]);
+        Some((position, data, size))
+    }
+
     /// Compile and link status paired with error-log presence for the bounded dialect.
     pub fn status(vertex: &str, fragment: &str) -> [(bool, bool); 3] {
         Self::diagnostics(vertex, fragment).map(|(ok, log)| (ok, !log.is_empty()))

@@ -2566,25 +2566,37 @@ impl<'a> Compiler<'a> {
                 let ret_slot = self.functions[fid].ret_slot;
                 let ret_slot_count = self.functions[fid].ret_slot_count;
 
-                let mut writebacks: Vec<(LValueTarget, usize)> = Vec::new();
+                // Phase 1: evaluate all argument expressions & resolve l-values left-to-right
+                let mut in_copies: Vec<(usize, usize, usize)> = Vec::new();
+                let mut inout_targets: Vec<(LValueTarget, usize, BaseType, usize, ParamQual)> = Vec::new();
                 for (((param, arg), arg_code), arg_expr) in params.iter().zip(&compiled_args).zip(arg_codes).zip(arg_exprs) {
                     if matches!(param.qual, ParamQual::Out | ParamQual::InOut) {
                         let (target, _) = self.resolve_lvalue(arg_expr, name_loc, "assign", Some(name), false, code)?;
-                        if param.qual == ParamQual::InOut {
-                            let old_slot = self.read_lvalue(&target, param.ty, code)?;
-                            code.push(Op::Copy { dst: param.slot, src: old_slot, count: param.slot_count });
-                        }
-                        writebacks.push((target, param.slot));
+                        inout_targets.push((target, param.slot, param.ty, param.slot_count, param.qual));
                     } else {
                         code.extend(arg_code);
-                        code.push(Op::Copy { dst: param.slot, src: arg.slot, count: param.slot_count });
+                        let tmp = self.alloc_slots(param.slot_count)?;
+                        code.push(Op::Copy { dst: tmp, src: arg.slot, count: param.slot_count });
+                        in_copies.push((param.slot, tmp, param.slot_count));
                     }
                 }
+                // Phase 2: copy evaluated `in` temps and read `inout` targets into parameter slots
+                for (dst, src, count) in in_copies {
+                    code.push(Op::Copy { dst, src, count });
+                }
+                for (target, param_slot, param_ty, param_count, qual) in &inout_targets {
+                    if *qual == ParamQual::InOut {
+                        let old_slot = self.read_lvalue(target, *param_ty, code)?;
+                        code.push(Op::Copy { dst: *param_slot, src: old_slot, count: *param_count });
+                    }
+                }
+                // Phase 3: call
                 if let Some(cur_fn) = self.current_fn {
                     self.functions[cur_fn].direct_calls.push(fid);
                 }
                 code.push(Op::Call(fid));
-                for (target, param_slot) in writebacks {
+                // Phase 4: writeback `out` and `inout` parameters left-to-right
+                for (target, param_slot, _, _, _) in inout_targets {
                     self.write_lvalue(&target, param_slot, code)?;
                 }
                 let out_slot = if ret_slot_count > 0 {

@@ -38,7 +38,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         let diag = Program::diagnostics(vs, fs);
         let statuses = [u8::from(diag[0].0), u8::from(diag[1].0), u8::from(diag[2].0)];
         if statuses == [1, 1, 1] {
-            let mut program = Program::link(vs, fs)?;
+            let mut program = Program::link_unbounded(vs, fs)?;
             if !uni_spec.is_empty() {
                 for entry in uni_spec.split(';') {
                     if entry.is_empty() { continue; }
@@ -51,8 +51,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
             let mut context = Context::new(Texture::rgba8(1, 1, &[255, 128, 64, 255])?);
             context.use_program(program);
             context.clear([0, 0, 0, 0]);
-            context.draw_triangle([[0, 0], [16, 0], [0, 16]], [false, false])?;
-            context.draw_triangle([[16, 16], [0, 16], [16, 0]], [false, false])?;
+            context.draw_value_quad()?;
             let mut response = Vec::with_capacity(3 + 1024);
             response.extend(statuses);
             response.extend(context.read_pixels([0, 0, 16, 16])?);
