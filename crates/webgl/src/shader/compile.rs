@@ -457,7 +457,6 @@ impl<'a> Compiler<'a> {
                         _ => unreachable!(),
                     };
                     self.diagnostics.error(loc, "illegal type for precision qualifier", tok);
-                    return None;
                 }
                 Some(None)
             }
@@ -599,13 +598,13 @@ impl<'a> Compiler<'a> {
         let mut dummy_code = Vec::new();
         let val = self.compile_expr(expr, &mut dummy_code)?;
         if val.ty != BaseType::Int {
-            self.diagnostics.error(loc, "array size must be an integer", "");
-            return None;
+            self.diagnostics.error(loc, "array size must be a constant integer expression", "");
+            return Some(1);
         }
         let Some(n) = val.const_val.and_then(ConstVal::as_int) else {
             self.diagnostics.error(loc, "constant expression required", "");
             self.diagnostics.error(loc, "array size must be a constant integer expression", "");
-            return None;
+            return Some(1);
         };
         if n < 0 {
             self.diagnostics.error(loc, "array size must be non-negative", "");
@@ -642,17 +641,22 @@ impl<'a> Compiler<'a> {
     }
 
     fn handle_precision_stmt(&mut self, prec: Precision, ty_name: &str, ty_loc: Loc) -> Option<()> {
+        let is_struct = self.lookup_struct(ty_name).is_some();
         let scope = self.scopes.last_mut().unwrap();
         match ty_name {
             "float" => scope.default_float_prec = Some(prec),
             "int" => scope.default_int_prec = prec,
             "sampler2D" | "samplerCube" => scope.default_sampler_prec = prec,
             _ => {
-                let tok = match BaseType::parse_builtin(ty_name).and_then(BaseType::scalar_base) {
-                    Some(BaseType::Float) => "float",
-                    Some(BaseType::Int) => "int",
-                    Some(BaseType::Bool) => "bool",
-                    _ => ty_name,
+                let tok = if is_struct {
+                    "structure"
+                } else {
+                    match BaseType::parse_builtin(ty_name).and_then(BaseType::scalar_base) {
+                        Some(BaseType::Float) => "float",
+                        Some(BaseType::Int) => "int",
+                        Some(BaseType::Bool) => "bool",
+                        _ => ty_name,
+                    }
                 };
                 self.diagnostics.error(ty_loc, "illegal type argument for default precision qualifier", tok);
                 return None;
@@ -682,7 +686,7 @@ impl<'a> Compiler<'a> {
                     return Some(());
                 }
                 let Some(var) = self.scopes[0].vars.get_mut(name) else {
-                    self.diagnostics.error(*name_loc, "undeclared identifier", name);
+                    self.diagnostics.error(*name_loc, "undeclared identifier declared as invariant or precise", name);
                     return None;
                 };
                 if var.storage != Storage::Varying {
@@ -842,10 +846,11 @@ impl<'a> Compiler<'a> {
                             );
                         } else if storage == Storage::Const {
                             if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
+                                self.diagnostics.error(eq_loc, "undefined operation for structs containing arrays", "=");
                                 self.diagnostics.error(
                                     eq_loc,
-                                    "structures containing arrays may not be declared constant",
-                                    "const",
+                                    &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
+                                    "=",
                                 );
                             } else if !rhs.is_const {
                                 self.diagnostics.error(eq_loc, &format!("assigning non-constant to '{target_str}'"), "=");
@@ -894,7 +899,15 @@ impl<'a> Compiler<'a> {
                     self.diagnostics.error(decl.ty.loc, &format!("{sname}s must be uniform"), &sname);
                 }
                 if storage == Storage::Const {
-                    self.diagnostics.error(d.loc, "variables with qualifier 'const' must be initialized", &d.name);
+                    if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
+                        self.diagnostics.error(
+                            d.loc,
+                            "structures containing arrays may not be declared constant since they cannot be initialized",
+                            &d.name,
+                        );
+                    } else {
+                        self.diagnostics.error(d.loc, "variables with qualifier 'const' must be initialized", &d.name);
+                    }
                 } else if storage == Storage::Local {
                     code.push(Op::Zero { dst: slot, count: slot_count });
                 }
@@ -966,7 +979,11 @@ impl<'a> Compiler<'a> {
             }
             let (pty, pprec) = self.resolve_type_spec(&p.ty)?;
             if pty == BaseType::Void {
-                self.diagnostics.error(p.ty.loc, "syntax error", "void");
+                if let Some((ref pname, ploc)) = p.name {
+                    self.diagnostics.error(ploc, "illegal use of type 'void'", pname);
+                } else {
+                    self.diagnostics.error(p.ty.loc, "syntax error", "void");
+                }
                 return None;
             }
             if matches!(p.qual, ParamQual::Out | ParamQual::InOut) {
@@ -1501,7 +1518,11 @@ impl<'a> Compiler<'a> {
         }
         let lhs_is_index = matches!(&cmp_lhs.kind, ExprKind::Ident(n) if n == &d.name);
         if !lhs_is_index {
-            self.diagnostics.error(for_loc, "Invalid condition", "for");
+            if let ExprKind::Ident(n) = &cmp_lhs.kind {
+                self.diagnostics.error(cmp_lhs.loc, "Expected loop index", n);
+            } else {
+                self.diagnostics.error(for_loc, "Invalid condition", "for");
+            }
             self.pop_scope();
             return None;
         }
@@ -1588,7 +1609,9 @@ impl<'a> Compiler<'a> {
                     }
                 } else {
                     let bad_name = match &expr.kind { ExprKind::Ident(n) => n.as_str(), _ => "" };
-                    self.diagnostics.error(expr.loc, "Loop index cannot be statically assigned to within the body of the loop", bad_name);
+                    if self.lookup_var(bad_name).is_some_and(|v| v.storage == Storage::Index) {
+                        self.diagnostics.error(expr.loc, "Loop index cannot be statically assigned to within the body of the loop", bad_name);
+                    }
                     self.diagnostics.error(expr.loc, "Expected loop index", bad_name);
                     self.pop_scope();
                     return None;
@@ -1813,6 +1836,10 @@ impl<'a> Compiler<'a> {
                 let Some(var) = self.lookup_var(name).cloned() else {
                     if self.lookup_struct(name).is_some() {
                         self.diagnostics.error(expr.loc, "syntax error", ")");
+                        return None;
+                    }
+                    if self.fn_by_name.contains_key(name) {
+                        self.diagnostics.error(expr.loc, "variable expected", name);
                         return None;
                     }
                     self.diagnostics.error(expr.loc, "undeclared identifier", name);
@@ -2191,7 +2218,7 @@ impl<'a> Compiler<'a> {
                     || (bin_op == BinaryOp::Mul && matches!((linfo.ty, rval.ty), (BaseType::Vec(n), BaseType::Mat(m)) if n == m));
                 if !compatible {
                     let lstr = linfo.angle_type(&self.stage.structs);
-                    if rval.ty.components() != linfo.ty.components() {
+                    if rval.ty.components() != linfo.ty.components() && rval.ty.components() != 1 {
                         self.diagnostics.error(op_loc, "dimension mismatch", "=");
                     }
                     self.diagnostics.error(
@@ -2622,6 +2649,9 @@ impl<'a> Compiler<'a> {
                 return None;
             }
             if a.ty != b.ty {
+                if a.ty.vector_len().is_some() && b.ty.vector_len().is_some() && a.ty.components() != b.ty.components() {
+                    self.diagnostics.error(op_loc, "dimension mismatch", op.as_str());
+                }
                 self.binary_type_error(op, op_loc, a, b);
                 return None;
             }
@@ -3710,11 +3740,15 @@ impl<'a> Compiler<'a> {
                     return self.resolve_lvalue_inner(chosen, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code);
                 }
                 let _ = is_prefix_incdec;
-                self.diagnostics.error(op_loc, " l-value required", op_tok);
+                self.diagnostics.error(op_loc, "l-value required", op_tok);
+                None
+            }
+            ExprKind::Call { .. } => {
+                self.diagnostics.error(op_loc, "l-value required", op_tok);
                 None
             }
             _ => {
-                // Non-lvalue expression (literal, binary op, call, unary, etc.)
+                // Non-lvalue expression (literal, binary op, unary, etc.)
                 let mut dummy = Vec::new();
                 let is_const_expr = self.compile_expr(expr, &mut dummy).is_some_and(|v| v.is_const);
                 if is_const_expr {

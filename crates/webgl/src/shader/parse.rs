@@ -129,6 +129,18 @@ impl<'a> Parser<'a> {
         false
     }
 
+    fn is_declared_var(&self, name: &str) -> bool {
+        if name.starts_with("gl_") {
+            return true;
+        }
+        for scope in self.type_scopes.iter().rev() {
+            if let Some(&is_ty) = scope.get(name) {
+                return !is_ty;
+            }
+        }
+        false
+    }
+
     fn define_type(&mut self, name: String) {
         if let Some(scope) = self.type_scopes.last_mut() {
             scope.insert(name, true);
@@ -164,6 +176,9 @@ impl<'a> Parser<'a> {
                 }
                 return self.syntax();
             };
+            if self.peek().is_some_and(|t| t.text == ";") {
+                return self.syntax();
+            }
             let ty_tok = self.next_token()?;
             self.expect(";")?;
             return Some(TopItem::Precision {
@@ -179,43 +194,36 @@ impl<'a> Parser<'a> {
             self.diagnostics.error(tok.loc, "storage qualifier supported in GLSL ES 3.00 and above only", &tok.text);
             return None;
         }
-        let mut invariant = false;
-        if self.peek().is_some_and(|t| t.text == "invariant") {
+        if self.peek().is_some_and(|t| t.text == "invariant")
+            && self.peek_n(1).is_some_and(|t| !matches!(t.text.as_str(), "varying" | "attribute" | "uniform" | "const") && t.kind == Kind::Identifier)
+            && self.peek_n(2).is_some_and(|t| t.text == ";")
+        {
             let inv_tok = self.next_token()?;
-            if self.peek().is_some_and(|t| !matches!(t.text.as_str(), "varying" | "attribute" | "uniform" | "const") && t.kind == Kind::Identifier)
-                && self.peek_n(1).is_some_and(|t| t.text == ";")
-            {
-                let name_tok = self.next_token()?;
-                self.expect(";")?;
-                return Some(TopItem::Invariant {
-                    loc: inv_tok.loc,
-                    name: name_tok.text.clone(),
-                    name_loc: name_tok.loc,
-                });
-            }
-            invariant = true;
+            let name_tok = self.next_token()?;
+            self.expect(";")?;
+            return Some(TopItem::Invariant {
+                loc: inv_tok.loc,
+                name: name_tok.text.clone(),
+                name_loc: name_tok.loc,
+            });
         }
 
-        let (mut qualifier, mut qual_loc) = self.parse_storage_qualifier();
-        if qualifier == Qualifier::None
-            && self.peek().is_some_and(|t| Precision::parse(&t.text).is_some())
-            && self.peek_n(1).is_some_and(|t| matches!(t.text.as_str(), "const" | "attribute" | "uniform" | "varying"))
-        {
-            let q_tok = self.peek_n(1).unwrap();
-            self.diagnostics.error(
-                q_tok.loc,
-                "Precision qualifiers have to be after storage qualifiers.",
-                "qualifier sequence",
-            );
-            return None;
-        }
+        let (invariant, qualifier, qual_loc, pre_prec) = self.parse_qualifier_seq(true)?;
         if invariant && qualifier != Qualifier::Varying {
             self.diagnostics.error(start_loc, "Cannot be qualified as invariant.", "invariant");
             return None;
         }
-        let _ = (&mut qualifier, &mut qual_loc);
 
-        let ty = self.parse_type_spec(false)?;
+        if matches!(qualifier, Qualifier::Uniform | Qualifier::Attribute | Qualifier::Varying)
+            && self.peek().is_some_and(|t| t.kind == Kind::Identifier)
+            && self.peek_n(1).is_some_and(|t| t.text == "{")
+        {
+            let tok = self.next_token()?;
+            self.diagnostics.error(tok.loc, "interface blocks supported in GLSL ES 3.00 and above only", &tok.text);
+            return None;
+        }
+
+        let ty = self.parse_type_spec_with_prec(false, pre_prec)?;
 
         if !invariant && qualifier == Qualifier::None && self.peek().is_some_and(|t| t.text == "[") {
             let b_loc = self.next_token()?.loc;
@@ -255,24 +263,84 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn parse_storage_qualifier(&mut self) -> (Qualifier, Loc) {
-        let Some(tok) = self.peek() else {
-            return (Qualifier::None, self.eof.loc);
-        };
-        let q = match tok.text.as_str() {
-            "const" => Qualifier::Const,
-            "attribute" => Qualifier::Attribute,
-            "uniform" => Qualifier::Uniform,
-            "varying" => Qualifier::Varying,
-            _ => return (Qualifier::None, tok.loc),
-        };
-        let loc = tok.loc;
-        self.rest = &self.rest[1..];
-        (q, loc)
+    fn parse_qualifier_seq(&mut self, is_global: bool) -> Option<(bool, Qualifier, Loc, Option<Precision>)> {
+        let mut invariant = false;
+        let mut qualifier = Qualifier::None;
+        let mut qual_loc = self.peek().map_or(self.eof.loc, |t| t.loc);
+        let mut prec: Option<Precision> = None;
+        while let Some(tok) = self.peek() {
+            match tok.text.as_str() {
+                "invariant" => {
+                    let t = self.next_token()?;
+                    if qualifier != Qualifier::None || prec.is_some() {
+                        self.diagnostics.error(
+                            t.loc,
+                            "The invariant qualifier has to be first in the expression.",
+                            "qualifier sequence",
+                        );
+                        return None;
+                    }
+                    if invariant {
+                        self.diagnostics.error(t.loc, "invalid qualifier combination", "invariant");
+                        return None;
+                    }
+                    invariant = true;
+                }
+                "const" | "attribute" | "uniform" | "varying" => {
+                    let t = self.next_token()?;
+                    let q = match t.text.as_str() {
+                        "const" => Qualifier::Const,
+                        "attribute" => Qualifier::Attribute,
+                        "uniform" => Qualifier::Uniform,
+                        "varying" => Qualifier::Varying,
+                        _ => unreachable!(),
+                    };
+                    if prec.is_some() {
+                        self.diagnostics.error(
+                            t.loc,
+                            "Precision qualifiers have to be after storage qualifiers.",
+                            "qualifier sequence",
+                        );
+                        return None;
+                    }
+                    if qualifier != Qualifier::None {
+                        self.diagnostics.error(t.loc, "invalid qualifier combination", &t.text);
+                        return None;
+                    }
+                    if !is_global && q != Qualifier::Const {
+                        self.diagnostics.error(t.loc, "only allowed at global scope", &t.text);
+                        self.diagnostics.error(t.loc, "Local variables can only use the const storage qualifier.", &t.text);
+                        self.diagnostics.error(t.loc, "invalid qualifier combination", &t.text);
+                    } else {
+                        qualifier = q;
+                        qual_loc = t.loc;
+                    }
+                }
+                "lowp" | "mediump" | "highp" => {
+                    let t = self.next_token()?;
+                    let p = Precision::parse(&t.text).unwrap();
+                    if prec.is_some() {
+                        self.diagnostics.error(
+                            t.loc,
+                            "The precision qualifier specified multiple times.",
+                            "qualifier sequence",
+                        );
+                        return None;
+                    }
+                    prec = Some(p);
+                }
+                _ => break,
+            }
+        }
+        Some((invariant, qualifier, qual_loc, prec))
     }
 
     fn parse_type_spec(&mut self, inside_struct: bool) -> Option<TypeSpec> {
         let prec = self.parse_precision_opt();
+        self.parse_type_spec_with_prec(inside_struct, prec)
+    }
+
+    fn parse_type_spec_with_prec(&mut self, inside_struct: bool, prec: Option<Precision>) -> Option<TypeSpec> {
         let Some(tok) = self.peek() else { return self.syntax(); };
         if tok.text == "struct" {
             let struct_tok = self.next_token()?;
@@ -390,6 +458,12 @@ impl<'a> Parser<'a> {
             let init = if self.peek().is_some_and(|t| t.text == "=") {
                 let eq_loc = self.next_token()?.loc;
                 let expr = self.parse_assign(0)?;
+                if !self.peek().is_some_and(|t| matches!(t.text.as_str(), "," | ";"))
+                    && let ExprKind::Ident(ref name) = expr.kind
+                    && !self.is_declared_var(name)
+                {
+                    self.diagnostics.error(expr.loc, "undeclared identifier", name);
+                }
                 Some((expr, eq_loc))
             } else {
                 None
@@ -441,7 +515,7 @@ impl<'a> Parser<'a> {
                             self.diagnostics.error(b_loc, "implicitly sized array supported in GLSL ES 3.00 and above only", "[]");
                             let pname = p_name.as_ref().map_or("", |(n, _)| n.as_str());
                             let ploc = p_name.as_ref().map_or(b_loc, |(_, l)| *l);
-                            self.diagnostics.error(ploc, "implicitly sized arrays only allowed for tessellation shaders or geometry shader inputs", pname);
+                            self.diagnostics.error(ploc, "function parameter array must specify a size", pname);
                             return None;
                         }
                         let expr = self.parse_expr(0)?;
@@ -536,6 +610,9 @@ impl<'a> Parser<'a> {
                     }
                     return self.syntax();
                 };
+                if self.peek().is_some_and(|t| t.text == ";") {
+                    return self.syntax();
+                }
                 let ty_tok = self.next_token()?;
                 self.expect(";")?;
                 Some(Stmt::Precision {
@@ -544,6 +621,7 @@ impl<'a> Parser<'a> {
                     ty_loc: ty_tok.loc,
                 })
             }
+            "else" => self.syntax(),
             "invariant" => {
                 let t = self.next_token()?;
                 self.diagnostics.error(t.loc, "only allowed at global scope", "invariant");
@@ -602,6 +680,12 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let expr = self.parse_expr(0)?;
+                if !self.peek().is_some_and(|t| t.text == ";")
+                    && let ExprKind::Ident(ref name) = expr.kind
+                    && !self.is_declared_var(name)
+                {
+                    self.diagnostics.error(expr.loc, "undeclared identifier", name);
+                }
                 self.expect(";")?;
                 Some(Stmt::Expr(expr))
             }
@@ -664,28 +748,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_local_var_decl(&mut self) -> Option<VarDecl> {
-        let Some(tok) = self.peek() else { return self.syntax(); };
-        let qual_loc = tok.loc;
-        if matches!(tok.text.as_str(), "uniform" | "attribute" | "varying") {
-            let q = self.next_token()?;
-            let kw = q.text.as_str();
-            self.diagnostics.error(qual_loc, "only allowed at global scope", kw);
-            self.diagnostics.error(qual_loc, "Local variables can only use the const storage qualifier.", kw);
-            self.diagnostics.error(qual_loc, "invalid qualifier combination", kw);
+        let (_, qualifier, qual_loc, pre_prec) = self.parse_qualifier_seq(false)?;
+        let ty = self.parse_type_spec_with_prec(false, pre_prec)?;
+        if qualifier == Qualifier::None && self.peek().is_some_and(|t| t.text == "[") {
+            let b_loc = self.next_token()?.loc;
+            let _ = self.parse_expr(0)?;
+            self.expect("]")?;
+            self.diagnostics.error(b_loc, "not supported", "first-class array");
         }
-        if Precision::parse(&tok.text).is_some()
-            && self.peek_n(1).is_some_and(|t| matches!(t.text.as_str(), "const" | "uniform" | "attribute" | "varying"))
-        {
-            let q_tok = self.peek_n(1).unwrap();
-            self.diagnostics.error(
-                q_tok.loc,
-                "Precision qualifiers have to be after storage qualifiers.",
-                "qualifier sequence",
-            );
-            return None;
-        }
-        let qualifier = if self.eat("const") { Qualifier::Const } else { Qualifier::None };
-        let ty = self.parse_type_spec(false)?;
         if qualifier == Qualifier::None
             && self.peek().is_some_and(|t| t.kind == Kind::Identifier)
             && self.peek_n(1).is_some_and(|t| t.text == "(")
@@ -1068,6 +1138,13 @@ impl<'a> Parser<'a> {
                             args,
                         },
                     });
+                }
+                if BaseType::parse_builtin(&tok.text).is_some() {
+                    return self.syntax();
+                }
+                if is_keyword(&tok.text) {
+                    self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+                    return None;
                 }
                 Some(Expr { loc: tok.loc, kind: ExprKind::Ident(tok.text.clone()) })
             }
