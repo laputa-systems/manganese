@@ -1,5 +1,5 @@
 use super::super::essl::preprocess::{Kind, Token, integer_value};
-use super::{Bool, ConstVal, Expr, Int, Matrix, Op, Parser, Storage, Vector, Void, lanes};
+use super::{Bool, ConstVal, Expr, Int, Matrix, Op, Parser, Sampler, SamplerCube, Storage, Struct, Type, Vector, Void, lanes};
 use std::sync::Arc;
 
 pub(super) struct Function<'a> {
@@ -8,21 +8,40 @@ pub(super) struct Function<'a> {
     code: Arc<[Op]>,
     cost: usize,
     used_globals: Vec<String>,
+    is_proto: bool,
 }
 
-fn is_builtin_function(name: &str) -> bool {
-    matches!(
-        name,
-        "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
-        | "pow" | "exp" | "log" | "exp2" | "log2" | "sqrt" | "inversesqrt"
-        | "abs" | "sign" | "floor" | "ceil" | "fract" | "mod" | "min" | "max" | "clamp"
-        | "mix" | "step" | "smoothstep" | "length" | "distance" | "dot" | "cross"
-        | "normalize" | "faceforward" | "reflect" | "refract" | "matrixCompMult"
-        | "lessThan" | "lessThanEqual" | "greaterThan" | "greaterThanEqual"
-        | "equal" | "notEqual" | "any" | "all" | "not"
-        | "texture2D" | "texture2DProj" | "texture2DLod" | "texture2DProjLod"
-        | "textureCube" | "textureCubeLod" | "dFdx" | "dFdy" | "fwidth"
-    )
+fn is_gen_float(ty: Type) -> bool {
+    matches!(ty, Vector(1..=4))
+}
+
+fn is_builtin_signature(name: &str, params: &[Type]) -> bool {
+    match (name, params) {
+        (
+            "radians" | "degrees" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+            | "exp" | "log" | "exp2" | "log2" | "sqrt" | "inversesqrt"
+            | "abs" | "sign" | "floor" | "ceil" | "fract" | "length" | "normalize"
+            | "dFdx" | "dFdy" | "fwidth",
+            &[a],
+        ) => is_gen_float(a),
+        ("pow" | "atan" | "distance" | "dot" | "reflect", &[a, b]) => is_gen_float(a) && a == b,
+        ("mod" | "min" | "max", &[a, b]) => is_gen_float(a) && (b == a || b == Vector(1)),
+        ("step", &[a, b]) => is_gen_float(b) && (a == b || a == Vector(1)),
+        ("cross", &[Vector(3), Vector(3)]) => true,
+        ("matrixCompMult", &[Matrix(n), Matrix(m)]) => n == m,
+        ("clamp", &[a, b, c]) => is_gen_float(a) && b == c && (b == a || b == Vector(1)),
+        ("mix", &[a, b, c]) => is_gen_float(a) && a == b && (c == a || c == Vector(1)),
+        ("smoothstep", &[a, b, c]) => is_gen_float(c) && a == b && (a == c || a == Vector(1)),
+        ("faceforward", &[a, b, c]) => is_gen_float(a) && a == b && b == c,
+        ("refract", &[a, b, Vector(1)]) => is_gen_float(a) && a == b,
+        ("texture2D", &[Sampler, Vector(2)]) | ("texture2D", &[Sampler, Vector(2), Vector(1)]) => true,
+        ("texture2DProj", &[Sampler, Vector(3 | 4)]) | ("texture2DProj", &[Sampler, Vector(3 | 4), Vector(1)]) => true,
+        ("texture2DLod", &[Sampler, Vector(2), Vector(1)]) => true,
+        ("texture2DProjLod", &[Sampler, Vector(3 | 4), Vector(1)]) => true,
+        ("textureCube", &[SamplerCube, Vector(3)]) | ("textureCube", &[SamplerCube, Vector(3), Vector(1)]) => true,
+        ("textureCubeLod", &[SamplerCube, Vector(3), Vector(1)]) => true,
+        _ => false,
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -33,10 +52,6 @@ impl<'a> Parser<'a> {
         let result_prec = self.resolve_precision(result_type, ty, explicit_ret)?;
         let function = self.next_token()?;
         let name = function.text.as_str();
-        if is_builtin_function(name) {
-            self.diagnostics.error(function.loc, "built-in functions cannot be redefined", name);
-            return None;
-        }
         if function.kind != Kind::Identifier || self.parse_type(name).is_some() {
             self.diagnostics.error(function.loc, "syntax error", name);
             return None;
@@ -66,7 +81,7 @@ impl<'a> Parser<'a> {
         let budget = self.budget;
         self.expect("(")?;
         let mut params = Vec::new();
-        if !self.eat(")") {
+        if !self.eat(")") && !(self.peek().is_some_and(|t| t.text == "void") && self.rest.get(1).is_some_and(|t| t.text == ")")) {
             loop {
                 let is_out = if self.eat("out") || self.eat("inout") {
                     true
@@ -78,15 +93,17 @@ impl<'a> Parser<'a> {
                 let token = self.next_token()?;
                 let param = self.parse_type(&token.text)?;
                 let param_prec = self.resolve_precision(token, param, explicit)?;
-                let id = self.declare_named(Storage::Local, param, param_prec)?;
                 let slot = self.alloc();
-                self.stage.vars.get_mut(id)?.slot = Some(slot);
+                if self.peek().is_some_and(|t| t.text != "," && t.text != ")") {
+                    let id = self.declare_named(Storage::Local, param, param_prec)?;
+                    self.stage.vars.get_mut(id)?.slot = Some(slot);
+                }
                 params.push((Expr {
                     ty: param,
                     slot,
                     precision: param_prec,
                     is_const: false,
-                    is_uniform: false,
+                    storage: None,
                     const_val: None,
                     loop_val: None,
                     var: None,
@@ -96,31 +113,36 @@ impl<'a> Parser<'a> {
                 if self.eat(")") { break; }
                 self.expect(",")?;
             }
+        } else if self.eat("void") {
+            self.expect(")")?;
         }
-        if let Some(existing) = self.functions.get(name)
-            && existing.iter().any(|f| {
+        let param_types: Vec<Type> = params.iter().map(|(e, _)| e.ty).collect();
+        if is_builtin_signature(name, &param_types) {
+            self.diagnostics.error(function.loc, "built-in functions cannot be redefined", name);
+            return None;
+        }
+        let is_proto = self.eat(";");
+        let existing_idx = self.functions.get(name).and_then(|list| {
+            list.iter().position(|f| {
                 f.params.len() == params.len()
                     && f.params.iter().zip(&params).all(|((a, _), (b, _))| a.ty == b.ty)
             })
-        {
-            self.diagnostics.error(function.loc, "redefinition", name);
-            return None;
-        }
-        self.expect("{")?;
-        let result = if ty == Void {
-            while !self.eat("}") {
-                if self.eat("return") {
-                    self.expect(";")?;
-                } else {
-                    self.statement(0)?;
-                }
+        });
+        if let Some(idx) = existing_idx {
+            let prev = &self.functions[name][idx];
+            if !is_proto && !prev.is_proto {
+                self.diagnostics.error(function.loc, "redefinition", name);
+                return None;
             }
+        }
+        let result = if is_proto {
+            let slot = self.alloc();
             Expr {
-                ty: Void,
-                slot: 0,
-                precision: None,
+                ty,
+                slot,
+                precision: result_prec,
                 is_const: false,
-                is_uniform: false,
+                storage: None,
                 const_val: None,
                 loop_val: None,
                 var: None,
@@ -128,36 +150,66 @@ impl<'a> Parser<'a> {
                 cmp_lhs: None,
             }
         } else {
-            let return_loc = loop {
-                if let Some(tok) = self.peek() && tok.text == "return" {
-                    let loc = tok.loc;
-                    self.next_token()?;
-                    break loc;
+            self.expect("{")?;
+            if ty == Void {
+                while !self.eat("}") {
+                    if self.eat("return") {
+                        self.expect(";")?;
+                    } else {
+                        self.statement(0)?;
+                    }
                 }
-                self.statement(0)?;
-            };
-            let mut result = self.expression(0, 0)?;
-            if result.ty != ty {
-                self.diagnostics.error(return_loc, "function return is not matching type:", "return");
-                return None;
+                Expr {
+                    ty: Void,
+                    slot: 0,
+                    precision: None,
+                    is_const: false,
+                    storage: None,
+                    const_val: None,
+                    loop_val: None,
+                    var: None,
+                    non_const_var: None,
+                    cmp_lhs: None,
+                }
+            } else {
+                let return_loc = loop {
+                    if let Some(tok) = self.peek() && tok.text == "return" {
+                        let loc = tok.loc;
+                        self.next_token()?;
+                        break loc;
+                    }
+                    self.statement(0)?;
+                };
+                let mut result = self.expression(0, 0)?;
+                if result.ty != ty {
+                    self.diagnostics.error(return_loc, "function return is not matching type:", "return");
+                    return None;
+                }
+                result.precision = result_prec;
+                result.is_const = false;
+                self.expect(";")?;
+                self.expect("}")?;
+                result
             }
-            result.precision = result_prec;
-            result.is_const = false;
-            self.expect(";")?;
-            self.expect("}")?;
-            result
         };
         let code = self.stage.code.split_off(start).into();
         let used_globals = std::mem::replace(&mut self.stage.used_globals, saved_used).into_iter().collect();
         self.stage.vars = globals;
         self.scope_depth = saved_scope;
-        self.functions.entry(name).or_default().push(Function {
+        let entry = Function {
             params,
             result,
             code,
             cost: budget-self.budget,
             used_globals,
-        });
+            is_proto,
+        };
+        let list = self.functions.entry(name).or_default();
+        if let Some(idx) = existing_idx {
+            if !is_proto { list[idx] = entry; }
+        } else {
+            list.push(entry);
+        }
         Some(())
     }
 
@@ -202,8 +254,8 @@ impl<'a> Parser<'a> {
         let predicate: fn(f32, f32) -> bool = match (op, a.ty) {
             ("&&", Bool) => |x,y| x != 0. && y != 0.,
             ("||", Bool) => |x,y| x != 0. || y != 0.,
-            ("==", Bool | Int | Vector(1)) => |x,y| x == y,
-            ("!=", Bool | Int | Vector(1)) => |x,y| x != y,
+            ("==", Bool | Int | Vector(1) | Struct(_)) => |x,y| x == y,
+            ("!=", Bool | Int | Vector(1) | Struct(_)) => |x,y| x != y,
             ("<", Int | Vector(1)) => |x,y| x < y,
             ("<=", Int | Vector(1)) => |x,y| x <= y,
             (">", Int | Vector(1)) => |x,y| x > y,
@@ -347,6 +399,9 @@ impl<'a> Parser<'a> {
             self.stage.code.push(Op::Discard);
             return self.expect(";");
         }
+        if self.eat("break") || self.eat("continue") {
+            return self.expect(";");
+        }
         if self.eat(";") { return Some(()); }
         if self.peek().is_some_and(|t| t.text == "invariant") {
             let tok = self.next_token()?;
@@ -375,7 +430,10 @@ impl<'a> Parser<'a> {
                 self.expect("]")?;
                 return self.expect(";");
             }
-            if self.eat(";") { return Some(()); }
+            if self.eat("break") || self.eat("continue") {
+            return self.expect(";");
+        }
+        if self.eat(";") { return Some(()); }
             (name, name_loc, true)
         } else {
             let is_assign = self.stage.vars.contains_key(&first.text) && {
@@ -520,7 +578,7 @@ impl<'a> Parser<'a> {
                 slot,
                 precision: var_prec,
                 is_const: false,
-                is_uniform: false,
+                storage: None,
                 const_val: None,
                 loop_val: None,
                 var: None,
@@ -618,49 +676,107 @@ impl<'a> Parser<'a> {
         value.checked_mul(sign)
     }
 
+    fn float_const(&mut self) -> Option<f32> {
+        let sign = if self.eat("-") { -1. } else { 1. };
+        let token = self.next_token()?;
+        let val = if token.kind == Kind::Int {
+            integer_value(&token.text)? as f32
+        } else if token.kind == Kind::Float {
+            token.text.parse::<f32>().ok()?
+        } else {
+            return None;
+        };
+        let out = val * sign;
+        out.is_finite().then_some(out)
+    }
+
     fn for_loop(&mut self, depth: usize, for_loc: super::super::essl::diagnostics::Loc) -> Option<()> {
         self.expect("(")?;
-        self.expect("int")?;
+        let explicit = self.precision();
+        let ty_tok = self.next_token()?;
+        let is_float = match ty_tok.text.as_str() {
+            "int" => false,
+            "float" => true,
+            _ => {
+                self.diagnostics.error(ty_tok.loc, "syntax error", &ty_tok.text);
+                return None;
+            }
+        };
+        let idx_ty = if is_float { Vector(1) } else { Int };
+        let idx_prec = self.resolve_precision(ty_tok, idx_ty, explicit)?;
         let outer = self.stage.vars.clone();
         self.scope_depth += 1;
         let name_loc = self.peek().unwrap_or(self.eof).loc;
-        let name = self.declare_named(Storage::Index, Int, Some(self.default_int_precision))?;
+        let name = self.declare_named(Storage::Index, idx_ty, idx_prec)?;
         self.expect("=")?;
-        let Some(mut i) = self.integer() else {
-            self.diagnostics.error(name_loc, "Loop index cannot be initialized with non-constant expression", name);
-            self.diagnostics.error(name_loc, "Expected loop index", name);
-            self.diagnostics.error(name_loc, "Expected loop index", name);
-            return None;
+        let mut cur_f = if is_float {
+            let Some(v) = self.float_const() else {
+                self.diagnostics.error(name_loc, "Loop index cannot be initialized with non-constant expression", name);
+                self.diagnostics.error(name_loc, "Expected loop index", name);
+                self.diagnostics.error(name_loc, "Expected loop index", name);
+                return None;
+            };
+            v
+        } else {
+            let Some(v) = self.integer() else {
+                self.diagnostics.error(name_loc, "Loop index cannot be initialized with non-constant expression", name);
+                self.diagnostics.error(name_loc, "Expected loop index", name);
+                self.diagnostics.error(name_loc, "Expected loop index", name);
+                return None;
+            };
+            v as f32
         };
+        let mut cur_i = cur_f as i32;
         self.expect(";")?;
         if !self.eat(name) {
             self.diagnostics.error(for_loc, "Invalid condition", "for");
             return None;
         }
         let comparison = self.next()?;
-        let Some(end) = self.integer() else {
-            self.diagnostics.error(name_loc, "Loop index cannot be compared with non-constant expression", name);
-            return None;
+        let (end_i, end_f) = if is_float {
+            let Some(v) = self.float_const() else {
+                self.diagnostics.error(name_loc, "Loop index cannot be compared with non-constant expression", name);
+                return None;
+            };
+            (0, v)
+        } else {
+            let Some(v) = self.integer() else {
+                self.diagnostics.error(name_loc, "Loop index cannot be compared with non-constant expression", name);
+                return None;
+            };
+            (v, v as f32)
         };
         self.expect(";")?;
         self.expect(name)?;
         let step_op = self.next_token()?;
-        let step = match step_op.text.as_str() {
-            "++" => 1,
-            "--" => -1,
-            "+=" => match self.integer() {
-                Some(v) => v,
-                None => {
+        let (step_i, step_f) = match step_op.text.as_str() {
+            "++" => (1, 1.0_f32),
+            "--" => (-1, -1.0_f32),
+            "+=" => if is_float {
+                let Some(v) = self.float_const() else {
                     self.diagnostics.error(name_loc, "Loop index cannot be modified by non-constant expression", name);
                     return None;
-                }
+                };
+                (0, v)
+            } else {
+                let Some(v) = self.integer() else {
+                    self.diagnostics.error(name_loc, "Loop index cannot be modified by non-constant expression", name);
+                    return None;
+                };
+                (v, v as f32)
             },
-            "-=" => match self.integer().and_then(i32::checked_neg) {
-                Some(v) => v,
-                None => {
+            "-=" => if is_float {
+                let Some(v) = self.float_const() else {
                     self.diagnostics.error(name_loc, "Loop index cannot be modified by non-constant expression", name);
                     return None;
-                }
+                };
+                (0, -v)
+            } else {
+                let Some(v) = self.integer().and_then(i32::checked_neg) else {
+                    self.diagnostics.error(name_loc, "Loop index cannot be modified by non-constant expression", name);
+                    return None;
+                };
+                (v, v as f32)
             },
             op => {
                 self.diagnostics.error(step_op.loc, "Invalid operator", op);
@@ -670,16 +786,23 @@ impl<'a> Parser<'a> {
         self.expect(")")?;
         let body = self.rest;
         for iteration in 0..=256 {
-            let active = match comparison {
-                "<" => i < end, "<=" => i <= end, ">" => i > end, ">=" => i >= end,
-                "==" => i == end, "!=" => i != end, _ => return None,
+            let active = if is_float {
+                match comparison {
+                    "<" => cur_f < end_f, "<=" => cur_f <= end_f, ">" => cur_f > end_f, ">=" => cur_f >= end_f,
+                    "==" => cur_f == end_f, "!=" => cur_f != end_f, _ => return None,
+                }
+            } else {
+                match comparison {
+                    "<" => cur_i < end_i, "<=" => cur_i <= end_i, ">" => cur_i > end_i, ">=" => cur_i >= end_i,
+                    "==" => cur_i == end_i, "!=" => cur_i != end_i, _ => return None,
+                }
             };
             if !active && iteration > 0 { break; }
             if iteration == 256 { return None; }
             let start = self.stage.code.len();
             let saved = (!active).then(|| self.stage.vars.clone());
             let slot = self.alloc();
-            self.stage.values[slot][0] = i as f32;
+            self.stage.values[slot][0] = if is_float { cur_f } else { cur_i as f32 };
             self.stage.vars.get_mut(name)?.slot = Some(slot);
             self.rest = body;
             self.statement(depth)?;
@@ -688,7 +811,11 @@ impl<'a> Parser<'a> {
                 self.stage.code.truncate(start);
                 break;
             }
-            i = i.checked_add(step)?;
+            if is_float {
+                cur_f += step_f;
+            } else {
+                cur_i = cur_i.checked_add(step_i)?;
+            }
         }
         self.scope_depth -= 1;
         let current = std::mem::replace(&mut self.stage.vars, outer);

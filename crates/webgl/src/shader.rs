@@ -164,12 +164,13 @@ impl Variable {
             (Bool, _) | (_, None) => self.ty.angle_name().to_owned(),
             (_, Some(p)) => format!("{} {}", p.as_str(), self.ty.angle_name()),
         };
-        if self.storage == Storage::Output {
-            format!("out {base}")
-        } else if self.storage == Storage::Uniform && self.ty.is_sampler() {
-            format!("uniform {base}")
-        } else {
-            base
+        match self.storage {
+            Storage::Attribute => format!("attribute {base}"),
+            Storage::Uniform => format!("uniform {base}"),
+            Storage::Varying => format!("varying {base}"),
+            Storage::Output => format!("out {base}"),
+            Storage::FragCoord => format!("FragCoord {base}"),
+            Storage::Local | Storage::Index => base,
         }
     }
 }
@@ -501,7 +502,7 @@ struct Expr<'a> {
     slot: usize,
     precision: Option<Precision>,
     is_const: bool,
-    is_uniform: bool,
+    storage: Option<Storage>,
     const_val: Option<ConstVal>,
     loop_val: Option<i32>,
     var: Option<(&'a str, Loc)>,
@@ -518,10 +519,13 @@ impl<'a> Expr<'a> {
             (Bool, _) | (_, None) => self.ty.angle_name().to_owned(),
             (_, Some(p)) => format!("{} {}", p.as_str(), self.ty.angle_name()),
         };
-        if self.is_uniform && self.ty.is_sampler() {
-            format!("uniform {base}")
-        } else {
-            base
+        match self.storage {
+            Some(Storage::Attribute) => format!("attribute {base}"),
+            Some(Storage::Uniform) => format!("uniform {base}"),
+            Some(Storage::Varying) => format!("varying {base}"),
+            Some(Storage::Output) => format!("out {base}"),
+            Some(Storage::FragCoord) => format!("FragCoord {base}"),
+            Some(Storage::Local | Storage::Index) | None => base,
         }
     }
 }
@@ -587,12 +591,22 @@ impl<'a> Parser<'a> {
             self.declare("gl_FragCoord", Storage::FragCoord, Vector(4), Some(Precision::Medium));
         }
         self.declare(output, Storage::Output, Vector(4), Some(if self.vertex { Precision::High } else { Precision::Medium }));
-        loop {
+        let mut has_main = false;
+        while !self.rest.is_empty() {
             if self.peek().is_some_and(|t| t.text == "void")
                 && self.rest.get(1).is_some_and(|t| t.text == "main")
             {
                 self.next_token()?;
-                break;
+                self.expect("main")?;
+                self.expect("(")?;
+                self.eat("void");
+                self.expect(")")?;
+                self.expect("{")?;
+                self.scope_depth = 1;
+                while !self.eat("}") { self.statement(0)?; }
+                self.scope_depth = 0;
+                has_main = true;
+                continue;
             }
             if self.eat("struct") {
                 let name_tok = self.next_token()?;
@@ -712,15 +726,7 @@ impl<'a> Parser<'a> {
             }
             self.expect(";")?;
         }
-        self.expect("main")?;
-        self.expect("(")?;
-        self.eat("void");
-        self.expect(")")?;
-        self.expect("{")?;
-        self.scope_depth = 1;
-        while !self.eat("}") { self.statement(0)?; }
-        self.scope_depth = 0;
-        if !self.rest.is_empty() { return self.syntax(); }
+        if !has_main { return self.syntax(); }
         self.stage.output = self.stage.vars[output].slot?;
         Some(self.stage)
     }
@@ -849,7 +855,7 @@ impl<'a> Parser<'a> {
             slot,
             precision: None,
             is_const: false,
-            is_uniform: false,
+            storage: None,
             const_val: None,
             loop_val: None,
             var: None,
@@ -888,6 +894,15 @@ impl<'a> Parser<'a> {
                 if let Some(ConstVal::Bool(b)) = arg.const_val {
                     out.const_val = Some(ConstVal::Bool(!b));
                 }
+                out
+            }
+            "++" | "--" => {
+                let arg = self.expression(7, depth + 1)?;
+                self.check_inc_dec(source, arg)?;
+                let delta = if token == "++" { 1. } else { -1. };
+                let mut out = self.emit(arg.ty, move |v, _| lanes(arg.ty.len(), |i| v[arg.slot][i] + delta));
+                out.precision = arg.precision;
+                out.non_const_var = arg.non_const_var;
                 out
             }
             "-" | "+" => {
@@ -948,7 +963,7 @@ impl<'a> Parser<'a> {
                         _ => var.slot?,
                     };
                     let (loop_val, non_const_var) = if var.storage == Storage::Index {
-                        (Some(self.stage.values[slot][0] as i32), None)
+                        (Some(self.stage.values[slot][0].trunc() as i32), None)
                     } else {
                         (None, Some((name, source.loc)))
                     };
@@ -957,7 +972,7 @@ impl<'a> Parser<'a> {
                         slot,
                         precision: var.precision,
                         is_const: false,
-                        is_uniform: var.storage == Storage::Uniform,
+                        storage: Some(var.storage),
                         const_val: None,
                         loop_val,
                         var: Some((name, source.loc)),
@@ -975,7 +990,7 @@ impl<'a> Parser<'a> {
                     slot,
                     precision: None,
                     is_const: true,
-                    is_uniform: false,
+                    storage: None,
                     const_val: Some(ConstVal::Bool(b)),
                     loop_val: None,
                     var: None,
@@ -1006,7 +1021,7 @@ impl<'a> Parser<'a> {
                     slot,
                     precision: None,
                     is_const: true,
-                    is_uniform: false,
+                    storage: None,
                     const_val: Some(const_val),
                     loop_val,
                     var: None,
@@ -1067,7 +1082,7 @@ impl<'a> Parser<'a> {
                     slot,
                     precision: field.precision,
                     is_const: false,
-                    is_uniform: lhs.is_uniform,
+                    storage: lhs.storage,
                     const_val: None,
                     loop_val: None,
                     var: None,
@@ -1105,6 +1120,13 @@ impl<'a> Parser<'a> {
             out.non_const_var = lhs.non_const_var;
             lhs = out;
         }
+        if let Some(tok) = self.peek() && matches!(tok.text.as_str(), "++" | "--") {
+            let op_tok = self.next_token()?;
+            self.check_inc_dec(op_tok, lhs)?;
+            lhs.is_const = false;
+            lhs.storage = None;
+            lhs.var = None;
+        }
         while let Some(token) = self.peek() {
             let op = token.text.as_str();
             let precedence = match op {
@@ -1125,7 +1147,62 @@ impl<'a> Parser<'a> {
             lhs = if precedence <= 4 { self.compare(op_token, lhs, rhs)? }
                 else { self.binary(op_token, lhs, rhs)? };
         }
+        if min == 0 && self.eat("?") {
+            if lhs.ty != Bool {
+                self.diagnostics.error(self.peek().unwrap_or(self.eof).loc, "boolean expression expected", "?");
+                return None;
+            }
+            let yes = self.expression(0, depth + 1)?;
+            self.expect(":")?;
+            let no = self.expression(0, depth + 1)?;
+            if yes.ty != no.ty { return None; }
+            let mut out = self.emit(yes.ty, move |v, _| v[if v[lhs.slot][0] != 0. { yes.slot } else { no.slot }]);
+            out.precision = Precision::max(yes.precision, no.precision);
+            out.is_const = lhs.is_const && yes.is_const && no.is_const;
+            out.non_const_var = lhs.non_const_var.or(yes.non_const_var).or(no.non_const_var);
+            lhs = out;
+        }
         Some(lhs)
+    }
+
+    fn check_inc_dec(&mut self, op_tok: &Token, arg: Expr<'a>) -> Option<()> {
+        if let Some((vname, vloc)) = arg.var && let Some(var) = self.stage.vars.get(vname) {
+            match var.storage {
+                Storage::Index => {
+                    self.diagnostics.error(vloc, "Loop index cannot be statically assigned to within the body of the loop", vname);
+                    return None;
+                }
+                Storage::FragCoord => {
+                    self.diagnostics.error(op_tok.loc, "l-value required (can't modify gl_FragCoord \"gl_FragCoord\")", &op_tok.text);
+                    return None;
+                }
+                Storage::Uniform => {
+                    self.diagnostics.error(op_tok.loc, &format!("l-value required (can't modify a uniform \"{vname}\")"), &op_tok.text);
+                    return None;
+                }
+                Storage::Attribute => {
+                    self.diagnostics.error(op_tok.loc, &format!("l-value required (can't modify an attribute \"{vname}\")"), &op_tok.text);
+                    return None;
+                }
+                Storage::Varying if !self.vertex => {
+                    self.diagnostics.error(op_tok.loc, &format!("l-value required (can't modify a varying \"{vname}\")"), &op_tok.text);
+                    return None;
+                }
+                Storage::Output | Storage::Local | Storage::Varying => {}
+            }
+        }
+        if !matches!(arg.ty, Int | Vector(_) | Matrix(_)) {
+            self.diagnostics.error(
+                op_tok.loc,
+                &format!(
+                    "wrong operand type - no operation '{}' exists that takes an operand of type {} (or there is no acceptable conversion)",
+                    op_tok.text, arg.angle_type(),
+                ),
+                &op_tok.text,
+            );
+            return None;
+        }
+        Some(())
     }
 
     fn binary_type_error(&mut self, op_token: &Token, a: Expr<'a>, b: Expr<'a>) {
@@ -1240,7 +1317,8 @@ impl<'a> Parser<'a> {
     }
 
     fn call_inner(&mut self, source: &Token, name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
-        if self.functions.contains_key(name) { return self.invoke(name, args); }
+        if let Some(res) = self.invoke(name, args) { return Some(res); }
+        if self.diagnostics.failed() { return None; }
         let precision = args.iter().fold(None, |acc, arg| Precision::max(acc, arg.precision));
         let is_const = args.iter().all(|arg| arg.is_const);
         let non_const_var = args.iter().find_map(|arg| arg.non_const_var);
@@ -1255,7 +1333,7 @@ impl<'a> Parser<'a> {
                 slot,
                 precision: None,
                 is_const,
-                is_uniform: false,
+                storage: None,
                 const_val: None,
                 loop_val: None,
                 var: None,
