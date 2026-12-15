@@ -3017,8 +3017,14 @@ Export encodes the key again, so the ignored bytes are not kept. An EC key that
 arrived with a compressed public point is exported with one.
 `pkcs8_cases.py` covers these rules.
 
-Open: for an RSA SPKI whose algorithm identifier has no NULL, Hydrogen returns
-`DataError` and the backend accepts it.
+An SPKI import accepts one parameter encoding for each key type: NULL for RSA,
+the named curve's OID for EC, and no parameters for Ed25519, X25519, ML-KEM and
+ML-DSA. Anything else is a `DataError`, including omitted RSA parameters and a
+curve spelled out as explicit parameters. `spki_cases.py` covers these rules.
+
+Open: a PKCS#8 EC private key whose algorithm identifier spells P-256 out as
+explicit parameters imports in Hydrogen, and the backend returns `DataError`.
+BoringSSL's `ec_key_parse_parameters` accepts that form for private keys only.
 
 Blink and V8 bindings and origin isolation wait on the engine archive. Credential
 persistence and full Web Crypto WPT and adversarial-corpus qualification remain open.
