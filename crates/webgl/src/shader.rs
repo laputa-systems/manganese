@@ -78,6 +78,7 @@ enum Flow {
 }
 
 pub(super) const MAX_DRAW_WORK: usize = 6_000_000;
+pub(super) const MAX_COMBINED_TEXTURE_IMAGE_UNITS: usize = 64;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
 
@@ -962,7 +963,7 @@ impl Program {
     pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
         self.update_uniform(name, |stage, slot, ty| {
             if ty.is_sampler() {
-                if data.len() != 1 || data[0] < 0 {
+                if data.len() != 1 || data[0] < 0 || data[0] as usize >= MAX_COMBINED_TEXTURE_IMAGE_UNITS {
                     return None;
                 }
                 stage.initial_values[slot][0] = data[0] as f32;
@@ -1670,14 +1671,32 @@ mod tests {
             Some([0.25, 0.5, 0.75, 1.])
         );
         let mut program = Program::link(vs, "precision highp float;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,vec2(.5));}").unwrap();
+        let texel = [255u8, 128, 64, 255].map(|c| f32::from(c) * (1. / 255.));
+        let sample = |program: &mut Program| {
+            program.fragment(
+                &[Some(crate::Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap()), None],
+                [0., 1.],
+                [0.5, 0.5, 0., 1.],
+                true,
+                [0., 0.],
+                std::iter::empty(),
+            )
+        };
         assert!(program.uniform_i("s", &[-1]).is_none());
-        program.uniform_i("s", &[5]).unwrap();
-        let texture = crate::Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap();
+        assert!(program.uniform_i("s", &[64]).is_none());
+        assert!(program.uniform_i("s", &[100]).is_none());
         program.begin_draw();
-        assert_eq!(
-            program.fragment(&[Some(texture), None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
-            Some([0., 0., 0., 1.])
-        );
+        assert_eq!(sample(&mut program), Some(texel));
+        assert!(program.uniform_i("s", &[63]).is_some());
+        program.begin_draw();
+        assert_eq!(sample(&mut program), Some([0., 0., 0., 1.]));
+        program.uniform_i("s", &[5]).unwrap();
+        program.begin_draw();
+        assert_eq!(sample(&mut program), Some([0., 0., 0., 1.]));
+        program.uniform_i("s", &[0]).unwrap();
+        assert!(program.uniform_i("s", &[64]).is_none());
+        program.begin_draw();
+        assert_eq!(sample(&mut program), Some(texel));
     }
 
     #[test]
