@@ -269,11 +269,11 @@ impl PageNetwork {
                 crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
                 crate::document_cache::Lookup::Fetch(pending) => pending,
                 crate::document_cache::Lookup::Repair(repair) => {
-                    let result = repair.deliver(&attempt_info, cdp, |request| async {
+                    let result = repair.deliver(&attempt_info, cdp, |request, read| async move {
                         let mut fields = RequestFields::from_info(request, process.headers.as_ref());
                         if process.uses_cookie_owner() { fields.expect_current_cookie_line(); }
                         let parameters = RequestParameters::Document { fields,
-                            transfer: DocumentTransfer::Navigation, capture_cache_body: false };
+                            transfer: DocumentTransfer::CacheRepair { tail_limit: read.tail_limit() }, capture_cache_body: false };
                         let identity = RefCell::new(None);
                         let reply = process.request(url, parameters, |response| {
                             let head = response.head;
@@ -284,7 +284,7 @@ impl PageNetwork {
                             identity.replace(Some(crate::cdp::ResponseIdentity { protocol: head.protocol, status_text: head.status_text,
                                 chain: head.verified_chain, ct: response.certificate_transparency.map(|ct| ct.0),
                                 tls: head.tls.map(|tls| (tls.version, tls.suite)) }));
-                            Ok(HeadAction::Read)
+                            Ok(read.action(head.status))
                         }).await.map_err(FetchError::NetworkRole)?;
                         let identity = identity.into_inner().ok_or(FetchError::InvalidTarget)?;
                         Ok(crate::document_cache::RangeReply { response: reply.response, identity, transferred: reply.encoded_length })
@@ -324,7 +324,8 @@ impl PageNetwork {
                 if matches!(action, HeadAction::Finish) { return Ok(action); }
                 cdp.response_received_head(head.status, &head.mime_type, &head.protocol, false, &head.status_text, &fields);
                 cdp.yield_to_navigation().await;
-                Ok(if cdp.authentication_refused() || cdp.finish_at_download_recovery_head() { HeadAction::Finish } else { HeadAction::Read })
+                Ok(if cdp.authentication_refused() || cdp.finish_at_download_recovery_head() { HeadAction::Finish }
+                    else { cdp.download_head_action(head.status, &head.mime_type, &fields) })
             }, |chunk| async move { cdp.receive_download_chunk(&chunk).await }).await;
             match reply {
                 Ok(reply) if cdp.has_auth_retry() || cdp.authentication_refused() => {
@@ -343,7 +344,9 @@ impl PageNetwork {
                     continue;
                 }
                 Err(failure) => {
-                    if let (Some(write), Some(body)) = (pending, failure.truncated_body) { write.store_truncated(body); }
+                    if let (Some(write), Some(body)) = (pending, cdp.take_refused_prefix().or(failure.truncated_body)) {
+                        write.store_truncated(body);
+                    }
                     let error = FetchError::NetworkRole(failure.error);
                     let code = error.net_error().unwrap_or(crate::cdp::ERR_FAILED);
                     cdp.loading_failed(&crate::cdp::error_text(code), code == crate::cdp::ERR_ABORTED);
@@ -385,7 +388,6 @@ const MAX_RESOURCE_REDIRECTS: usize = 20;
 pub(crate) const MAX_DOCUMENT_REQUESTS: usize = 20;
 const MAX_DOWNLOAD_RETRIES: usize = 5;
 const HTTPS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(3);
-const SHORT_DENIED_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct UpgradeAttempt {
     original: url::Url,
@@ -1609,13 +1611,10 @@ async fn navigate(
                     HeadReply::TargetClosed => { let _ = wake.try_send(()); return; }
                     reply => commits_document = matches!(reply, HeadReply::Document),
                 }
-                let draining = delivery.get() == crate::download::Delivery::Draining;
                 let canceled = smol::future::or(async { let _ = cancellation.as_mut().await; }, async {
-                    if draining {
-                        smol::Timer::after(SHORT_DENIED_BODY_TIMEOUT).await;
-                    } else {
+                    if delivery.get() == crate::download::Delivery::Download {
                         download_cancel.wait_canceled().await;
-                    }
+                    } else { std::future::pending::<()>().await; }
                 });
                 let result = smol::future::or(async { closed().await; None },
                     smol::future::or(async { canceled.await; Some(Err(FetchError::Cancelled)) }, async { Some(request.as_mut().await) })).await;
@@ -1680,7 +1679,7 @@ async fn navigate(
                 network.request(&url, headers, &log, &cdp)).await;
         }
     }
-    if delivery.get() == crate::download::Delivery::Document && !target_closed.is_closed() {
+    if delivery.get().reports_completion() && !target_closed.is_closed() {
         #[cfg(feature = "blink-renderer")]
         if commits_document && let Ok(response) = &result
             && let Some(executor) = network.executor.upgrade() {
@@ -1776,7 +1775,7 @@ fn reply_to_head(command: NavigationCommand, frame_id: &str, loader_id: &str, ur
         frame_id: frame_id.to_owned(), loader_id: Some(loader_id.to_owned()),
         error_text: error.map(crate::cdp::error_text), is_download: head.is_download,
     });
-    if error == Some(crate::cdp::ERR_HTTP_RESPONSE_CODE_FAILURE) {
+    if matches!(error, Some(crate::cdp::ERR_HTTP_RESPONSE_CODE_FAILURE | crate::cdp::ERR_INVALID_RESPONSE)) {
         crate::cdp::error_page_finished(publisher, frame_id, loader_id);
     }
     if commits { HeadReply::Document } else { HeadReply::NoDocument }

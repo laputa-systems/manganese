@@ -137,6 +137,7 @@ impl DocumentPipe<'_> {
             bytes = &bytes[count..];
             if gated {
                 loop {
+                    if self.cancelled.try_recv().is_ok() { return Err(io::ErrorKind::Interrupted.into()); }
                     if self.socket.pipe_reader.borrow().get(&self.route).is_some_and(|reader| reader.outstanding == 0) { break; }
                     let resumed = smol::future::or(async { let _ = self.cancelled.recv().await; false }, async { self.freed.recv().await.is_ok() }).await;
                     if !resumed { return Err(io::ErrorKind::Interrupted.into()); }

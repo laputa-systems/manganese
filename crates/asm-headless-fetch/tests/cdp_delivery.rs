@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -857,12 +857,14 @@ fn document_no_content_and_attachment_publish_one_aborted_network_terminal() {
 
 #[test]
 fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
-    for truncated in [false, true] {
+    for prefix in [b"".as_slice(), b"cut"] {
         let (head_sent, head) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
         let (release, released) = std::sync::mpsc::sync_channel(1);
-        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
-            partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
-            rest: if truncated { b"cut".to_vec() } else { b"actual".to_vec() }, head_sent, release: released,
+        let mut partial = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec();
+        partial.extend_from_slice(prefix);
+        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallBody {
+            partial, request_seen: head_sent, release: released, observed,
         })));
         let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
             .expect("the navigation service starts");
@@ -876,21 +878,129 @@ fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
         assert_eq!(network.len(), 3, "{messages:?}");
         assert!(network[0].contains("Network.requestWillBeSent"));
         assert!(network[1].contains("Network.responseReceived"));
-        assert!(network[1].contains("\"certificateTransparencyCompliance\":\"not-compliant\""), "{}", network[1]);
         assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"canceled\":true"), "{messages:?}");
         assert_same_request(&network);
-        assert!(service.take_completion(launch::PAGE_ID).is_none(), "the body is still pending");
+        let outcome = completion(&service).outcome.expect_err("the refused response was canceled before body completion");
+        assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
         release.send(()).expect("the origin waits for body release");
-        let outcome = completion(&service).outcome;
-        if truncated {
-            assert!(matches!(outcome, Err(FetchError::Http1(_))), "the underlying body failure remains visible");
-        } else {
-            assert_eq!(outcome.expect("the underlying transfer completes").body, b"actual");
-        }
+        assert!(wait_signal(&closed), "the origin observed the closed connection");
+        assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
         page.assert_idle();
         page.close_and_expect_shutdown();
         drop(service);
         relay.stop_and_join();
+        assert!(network[1].contains("\"certificateTransparencyCompliance\":\"not-compliant\""), "{}", network[1]);
+    }
+}
+
+#[test]
+fn bounded_refused_attachment_closes_a_continuously_writing_origin() {
+    const BODY_LIMIT: usize = 4 * 1024 * 1024;
+    const OFFERED: usize = 4 * BODY_LIMIT;
+    for process in [false, true] {
+        let (completed, closed) = smol::channel::bounded(1);
+        let mut relay = spawn_relay(RelayMode::HttpOrigin { completed, run: |stream| {
+            let request = read_origin_request(stream);
+            assert!(request.starts_with("get /attachment "));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Disposition: attachment\r\nContent-Type: application/zip\r\nContent-Length: {OFFERED}\r\n\r\n").unwrap();
+            let block = [b'x'; 64 * 1024];
+            let mut sent = 0;
+            while sent < OFFERED {
+                match stream.write(&block[..block.len().min(OFFERED - sent)]) {
+                    Ok(count) => { assert_ne!(count, 0); sent += count; }
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => break,
+                    Err(error) => panic!("unexpected origin write error: {error}"),
+                }
+            }
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "the origin observes the peer close");
+            assert!(sent < OFFERED, "the origin sent the entire response");
+        } });
+        let service = start_body_limit_service(&relay, process, None);
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"http://forms.test/attachment"}}"#);
+        assert!(page.read_text().contains(r#""isDownload":true"#));
+        let outcome = completion(&service).outcome.expect_err("the refused body is abandoned");
+        assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
+        assert!(wait_signal(&closed), "the streaming origin observed abandonment");
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn bounded_cache_repair_abandons_an_overlong_tail_and_retries() {
+    for process in [false, true] {
+        let (completed, requests) = smol::channel::bounded(4);
+        let origin = |run| RelayMode::HttpOrigin { completed: completed.clone(), run };
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![origin(|initial| {
+            let request = read_origin_request(initial);
+            assert!(!request.contains("\r\nrange:"));
+            initial.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"one\"\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\nabc").unwrap();
+        }), origin(|stream| {
+            let probe = read_origin_request(stream);
+            assert!(probe.contains("\r\nrange: bytes=3-3\r\n"), "{probe}");
+            stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-3/6\r\nContent-Length: 1\r\nETag: \"one\"\r\nConnection: close\r\n\r\nd").unwrap();
+        }), origin(|stream| {
+            let tail = read_origin_request(stream);
+            assert!(tail.contains("\r\nrange: bytes=3-5\r\n"), "{tail}");
+            stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 65536\r\nETag: \"one\"\r\nConnection: close\r\n\r\ndefextra").unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "the overlong tail is abandoned before EOF");
+        }), origin(|stream| {
+            let retry = read_origin_request(stream);
+            assert!(!retry.contains("\r\nrange:"), "{retry}");
+            stream.write_all(PAGE).unwrap();
+        })]));
+        let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("repair-tail-{}-{process}", std::process::id()));
+        std::fs::create_dir(&profile).unwrap();
+        let service = start_body_limit_service(&relay, process, Some(profile.clone()));
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        for id in [1, 2] {
+            page.send_text(format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"http://forms.test/document"}}}}"#).as_bytes());
+            assert!(page.read_text().contains(&format!(r#""id":{id}"#)));
+            let outcome = completion(&service).outcome;
+            if id == 1 {
+                let error = outcome.expect_err("the first load leaves a truncated cache entry");
+                assert_eq!(error.net_error(), Some(http1::net_error::NetError::ContentLengthMismatch.code() as i32));
+            } else {
+                assert_eq!(outcome.unwrap().body, b"<!doctype html>ok!!!");
+            }
+        }
+        for _ in 0..4 { assert!(wait_signal(&requests), "the origin completed the expected request"); }
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+}
+
+fn read_origin_request(stream: &TcpStream) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+    }
+    request.to_ascii_lowercase()
+}
+
+fn start_body_limit_service(relay: &asm_headless_fetch::test_support::Relay, process: bool,
+    profile: Option<std::path::PathBuf>) -> NavigationService {
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    if process {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
+        let role = NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap();
+        if let Some(directory) = profile {
+            let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+            NavigationService::start_with_profile_and_network_role(address, profile, role).unwrap()
+        } else {
+            NavigationService::start_with_network_role(address, role).unwrap()
+        }
+    } else if let Some(profile) = profile {
+        NavigationService::start_with_profile(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, profile).unwrap()
+    } else {
+        NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
     }
 }
 
@@ -920,10 +1030,11 @@ fn a_plain_http_no_content_navigation_publishes_an_aborted_terminal() {
 #[test]
 fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
     let (head_sent, head) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
-    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallBody {
         partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
-        rest: b"actual".to_vec(), head_sent, release: released,
+        request_seen: head_sent, release: released, observed,
     })));
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
         .expect("the navigation service starts");
@@ -933,8 +1044,11 @@ fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
     assert!(page.read_text().contains("\"isDownload\":true"));
     page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
     assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
+    let outcome = completion(&service).outcome.expect_err("the refused response was canceled before body completion");
+    assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
     release.send(()).expect("the origin waits for body release");
-    assert_eq!(completion(&service).outcome.expect("the underlying transfer completes").body, b"actual");
+    assert!(wait_signal(&closed), "the origin observed the closed connection");
+    assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
     page.assert_idle();
     page.close_and_expect_shutdown();
     drop(service);
@@ -962,6 +1076,28 @@ fn final_html_documents_commit_the_target_url() {
         drop(service);
         relay.stop_and_join();
     }
+}
+
+#[test]
+fn a_refused_h2_attachment_reports_the_same_body_error_as_http1() {
+    // A HEADERS frame with :status 200, attachment disposition, and a declared MIME type.
+    let mut frames = vec![0, 0, 32, 1, 4, 0, 0, 0, 1, 0x88, 0x0f, 10, 10];
+    frames.extend_from_slice(b"attachment");
+    frames.extend_from_slice(b"\x0f\x10\x0fapplication/zip");
+    let mut origin = HttpsOrigin::new(OriginScript::H2WireResponse(frames));
+    origin.alpn = vec![b"h2".to_vec()];
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":27,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let reply = page.read_text();
+    assert!(reply.contains("\"errorText\":\"net::ERR_ABORTED\"") && reply.contains("\"isDownload\":true"), "{reply}");
+    let outcome = completion(&service).outcome.expect_err("the stalled attachment body is abandoned");
+    assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+    assert_eq!(*relay.observations().h2.reset.lock().unwrap(), Some((1, 8)));
 }
 
 #[test]

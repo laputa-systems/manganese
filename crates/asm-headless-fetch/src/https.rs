@@ -570,8 +570,12 @@ impl std::fmt::Debug for NetworkResponse {
 
 impl NetworkResponse {
     pub(crate) fn head_only(status: i32, headers: &[(&[u8], &[u8])]) -> Self {
+        Self::with_body(status, headers, Vec::new())
+    }
+
+    pub(crate) fn with_body(status: i32, headers: &[(&[u8], &[u8])], body: Vec<u8>) -> Self {
         let headers = headers.iter().map(|(name, value)| (name.to_vec(), value.to_vec())).collect();
-        Self { status, headers, body: Vec::new() }
+        Self { status, headers, body }
     }
 }
 
@@ -985,12 +989,18 @@ async fn https_request_through(
                 let HttpsRequest::Document(_, sessions, gate) = &kind else { unreachable!("a repair belongs to a cached document"); };
                 let (sessions, gate) = (*sessions, *gate);
                 let exchange = &exchange;
-                let result = repair.deliver(&info, cdp, |info| async move {
-                    let private = Cdp::recording_identity();
+                let result = repair.deliver(&info, cdp, |info, read| async move {
+                    let private = Cdp::recording_cache_repair(read.tail_limit());
                     let request = http1::client::PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
                     let mut kind = HttpsRequest::IsolatedDocument(&info, sessions);
+                    let range_gate = |status, fields: &[(&[u8], &[u8])], protocol: &str, reason: &str| {
+                        match gate(status, fields, protocol, reason) {
+                            crate::resource_fetch::HeadDecision::Immediate(crate::resource_fetch::HeadAction::Read) => read.action(status).into(),
+                            other => other,
+                        }
+                    };
                     let response = Box::pin(exchange.send(&mut kind, &info, &request, Some((sessions, SessionPartition::Navigation)),
-                        crate::content_decoding::BodyMode::Document, Some(gate), &private)).await?;
+                        crate::content_decoding::BodyMode::Document, Some(&range_gate), &private)).await?;
                     let identity = private.take_response_identity().ok_or(FetchError::InvalidTarget)?;
                     Ok(crate::document_cache::RangeReply { response, identity, transferred: private.transport_length().unwrap_or(0) })
                 }).await?;
@@ -1022,7 +1032,7 @@ async fn https_request_through(
         match (outcome, pending.filter(|_| !challenged)) {
             (Ok(response), Some(write)) => Ok(write.finish(response, cdp.take_encoded_body(), cdp)),
             (Err(error), Some(write)) => {
-                if let Some(body) = cdp.take_truncated_body() { write.store_truncated(body); }
+                if let Some(body) = cdp.take_refused_prefix().or_else(|| cdp.take_truncated_body()) { write.store_truncated(body); }
                 Err(error)
             }
             (outcome, None) => outcome,
@@ -1156,12 +1166,17 @@ impl HttpsExchange<'_, '_> {
                     };
                     crate::netlog::response_headers(log, &response.headers);
                     log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
+                    let mut repair_prefix = false;
                     if let Some(gate) = head_gate {
                         let status = response.headers.response_code();
                         let headers = response.headers.header_lines();
                         let (protocol, reason) = crate::resource_fetch::http1_response_identity(&response.headers, alpn);
                         match gate(status, &headers, &protocol, &reason).resolve().await {
                             crate::resource_fetch::HeadAction::Read => {}
+                            crate::resource_fetch::HeadAction::ReadAvailable => {
+                                response.read_available_body();
+                                repair_prefix = true;
+                            }
                             crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
                             crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
                         }
@@ -1171,6 +1186,10 @@ impl HttpsExchange<'_, '_> {
                     cdp.set_empty_body(sniffed.empty);
                     match cdp.http1_head_decision(&response.headers, &sniffed.mime, alpn).await {
                         crate::resource_fetch::HeadAction::Read => {}
+                        crate::resource_fetch::HeadAction::ReadAvailable => {
+                            response.read_available_body();
+                            repair_prefix = cdp.transports_cache_repair();
+                        }
                         crate::resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(response.headers.response_code(), &response.headers.header_lines())),
                         crate::resource_fetch::HeadAction::Reject => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::Failed))),
                     }
@@ -1186,6 +1205,9 @@ impl HttpsExchange<'_, '_> {
                                 cdp.receive_chunk(&chunk, &mut body).await.map_err(body_error)?;
                             }
                             Some(Err(error)) => {
+                                if matches!(error, SendError::Net(http1::net_error::NetError::ConnectionAborted)) && repair_prefix {
+                                    return Ok(NetworkResponse::with_body(response.headers.response_code(), &response.headers.header_lines(), body));
+                                }
                                 if matches!(error, SendError::Net(http1::net_error::NetError::ContentLengthMismatch))
                                     && !response.headers.has_header(b"content-encoding") {
                                     cdp.preserve_truncated_body(response.headers.response_code(), body);
@@ -1346,14 +1368,19 @@ async fn complete_h2_response(
     let mut sniffed = SniffedBody::read(plan, async || response.next_chunk().await).await;
     cdp.set_empty_body(sniffed.empty);
     let headers: Vec<(&[u8], &[u8])> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+    let gate_read_available = matches!(action, crate::resource_fetch::HeadAction::ReadAvailable);
     let action = match action {
+        crate::resource_fetch::HeadAction::ReadAvailable => {
+            cdp.response_head_decision(status, &sniffed.mime, "h2", "", &headers).await;
+            action
+        }
         crate::resource_fetch::HeadAction::Read if !cdp.h2_native_head(status, &headers, &sniffed.mime, response.encoded_header_length()).await =>
             crate::resource_fetch::HeadAction::Reject,
         crate::resource_fetch::HeadAction::Read => cdp.response_head_decision(status, &sniffed.mime, "h2", "", &headers).await,
         action => action,
     };
     match action {
-        crate::resource_fetch::HeadAction::Read => {}
+        crate::resource_fetch::HeadAction::Read | crate::resource_fetch::HeadAction::ReadAvailable => {}
         crate::resource_fetch::HeadAction::Finish => {
             crate::netlog::h2_session_close(log, h2_session_id);
             return Ok(NetworkResponse::head_only(status, &headers));
@@ -1364,7 +1391,23 @@ async fn complete_h2_response(
         }
     }
     let mut body = Vec::new();
-    while let Some(chunk) = sniffed.next(async || response.next_chunk().await).await {
+    let read_available = matches!(action, crate::resource_fetch::HeadAction::ReadAvailable);
+    loop {
+        let next = sniffed.next(async || response.next_chunk().await);
+        let result = if read_available {
+            smol::future::poll_once(next).await
+        } else {
+            Some(next.await)
+        };
+        let chunk = match result {
+            Some(chunk) => chunk,
+            None if gate_read_available || cdp.transports_cache_repair() => {
+                let headers: Vec<_> = response.headers().iter().map(|(name, value)| (name.as_str().as_bytes(), value.as_bytes())).collect();
+                return Ok(NetworkResponse::with_body(status, &headers, body));
+            }
+            None => return Err(FetchError::Http1(SendError::Net(http1::net_error::NetError::ConnectionAborted))),
+        };
+        let Some(chunk) = chunk else { break; };
         match chunk {
             Ok(chunk) => cdp.receive_chunk(&chunk, &mut body).await.map_err(body_error)?,
             Err(error) if error.kind() == h2_client::ErrorKind::StreamReset

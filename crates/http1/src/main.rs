@@ -448,6 +448,51 @@ fn read_exact(input: &mut impl Read, size: usize) -> io::Result<Option<Vec<u8>>>
     Ok(Some(buf))
 }
 
+#[test]
+fn an_available_refused_body_is_read_past_two_mebibytes_before_stalling() {
+    let prefix = 3_800_000;
+    let mut segments = vec![b"HTTP/1.1 200 OK\r\nContent-Length: 3900000\r\n\r\n".to_vec()];
+    segments.extend(vec![b'x'; prefix].chunks(MAX_SEGMENT).map(<[u8]>::to_vec));
+    let info = RequestInfo {
+        url: RequestUrl::parse("http://localhost/attachment").unwrap(),
+        method: b"GET".to_vec(),
+        cache_load: CacheLoad::Normal,
+        upload: UploadBody::None,
+        caller_headers: Vec::new(),
+        referrer: None,
+        user_agent: Vec::new(),
+        accept_language: Vec::new(),
+        cookie_line: Vec::new(),
+    };
+    let request = PreparedRequest::new(&info).unwrap();
+    let stream = Arc::new(Mutex::new(StreamState {
+        script: Arc::new(Script { segments, end: End::Hang, request_len: request.wire_bytes().len() }),
+        socks: SocksPhase::Tunnel, socks_reply: VecDeque::new(), sent: Vec::new(), next_segment: 0, reader: None,
+    }));
+    let connected = Connected { stream: ScriptedStream(stream.clone()), liveness: Arc::new(ScriptLiveness(stream)),
+        verdict: Arc::new(ConnectionVerdict::default()) };
+    let executor = smol::LocalExecutor::new();
+    smol::block_on(executor.run(smol::future::or(async {
+        let drivers = RefCell::new(Vec::new());
+        let spawn = |future| drivers.borrow_mut().push(executor.spawn(future));
+        let client::Attempt::Response(mut response) = client::send_attempt(&request, connected,
+            http1::response_reader::Misdirection::Accept, &spawn).await.unwrap() else { panic!("expected an attachment response") };
+        response.read_available_body();
+        let mut received = 0;
+        loop {
+            match response.next_chunk().await {
+                Some(Ok(chunk)) => received += chunk.len(),
+                Some(Err(SendError::Net(http1::net_error::NetError::ConnectionAborted))) => break,
+                other => panic!("expected an aborted connection, got {other:?}"),
+            }
+        }
+        assert_eq!(received, prefix);
+    }, async {
+        smol::Timer::after(Duration::from_secs(5)).await;
+        panic!("the stalled response did not abort");
+    })));
+}
+
 fn main() -> io::Result<()> {
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();

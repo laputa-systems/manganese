@@ -26,6 +26,29 @@ pub(crate) struct RangeReply {
     pub(crate) transferred: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RangeRead {
+    Complete,
+    Tail { limit: usize, refused: bool },
+}
+
+impl RangeRead {
+    pub(crate) fn action(self, status: i32) -> crate::resource_fetch::HeadAction {
+        use crate::resource_fetch::HeadAction;
+        match self {
+            Self::Tail { refused: true, .. } if status == 206 => HeadAction::ReadAvailable,
+            Self::Tail { .. } | Self::Complete => HeadAction::Read,
+        }
+    }
+
+    pub(crate) fn tail_limit(self) -> Option<usize> {
+        match self {
+            Self::Tail { limit, .. } => Some(limit),
+            Self::Complete => None,
+        }
+    }
+}
+
 pub(crate) enum Repair {
     Sparse(sparse::Repair),
     Truncated(truncated::Resume),
@@ -33,9 +56,12 @@ pub(crate) enum Repair {
 
 impl Repair {
     pub(crate) async fn deliver<F, Fut>(self, base: &RequestInfo, cdp: &Cdp, fetch: F) -> Result<Option<NetworkResponse>, FetchError>
-    where F: FnMut(RequestInfo) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
+    where F: FnMut(RequestInfo, RangeRead) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
         let result = match self {
-            Self::Sparse(repair) => repair.deliver(base, cdp, fetch).await,
+            Self::Sparse(repair) => {
+                let mut fetch = fetch;
+                repair.deliver(base, cdp, |request| fetch(request, RangeRead::Complete)).await
+            }
             Self::Truncated(resume) => resume.deliver(base, cdp, fetch).await,
         };
         if let Err(error) = &result && !matches!(error, FetchError::NetworkRole(crate::network_role::RequestError::Network(crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED))) {
@@ -524,13 +550,23 @@ impl Flight {
 
     pub(crate) fn divert(&self) { self.diverted.replace(Diverted::Collecting(Vec::new())); }
 
-    pub(crate) fn collect(&self, chunk: &[u8]) {
+    pub(crate) fn collect(&self, chunk: &[u8]) -> bool {
         let mut diverted = self.diverted.borrow_mut();
-        let Diverted::Collecting(body) = &mut *diverted else { return; };
+        let Diverted::Collecting(body) = &mut *diverted else {
+            return !matches!(*diverted, Diverted::Unstorable);
+        };
         if chunk.len() > MAX_ENTRY_BYTES - body.len() {
             *diverted = Diverted::Unstorable;
-        } else {
-            body.extend_from_slice(chunk);
+            return false;
+        }
+        body.extend_from_slice(chunk);
+        true
+    }
+
+    pub(crate) fn take_prefix(&self) -> Option<Vec<u8>> {
+        match self.diverted.take() {
+            Diverted::Collecting(body) if !body.is_empty() => Some(body),
+            _ => None,
         }
     }
 

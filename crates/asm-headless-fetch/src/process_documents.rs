@@ -269,7 +269,12 @@ impl ProcessDocuments {
                     decision_id.map(|id| Control::Decide { id, action })
                 }
                 Notice::DownloadData { id, bytes } => {
-                    self.until_close(consume(bytes)).await?;
+                    self.until_close(consume(bytes)).await.map_err(|error| {
+                        match error.get_ref().and_then(|cause| cause.downcast_ref::<http1::net_error::NetError>()) {
+                            Some(code) => RequestError::Network(code.code() as i32),
+                            None => RequestError::Control(error),
+                        }
+                    })?;
                     Some(Control::DownloadCredit { id })
                 }
                 Notice::UploadNeeded { id } => {
@@ -640,9 +645,9 @@ async fn dispatch<'trace>(socket: &Socket, requests: &Receiver<Request>, native:
                 request.cancelled = true;
                 request.response = InboundResponse::default();
                 request.mark(id, "browser.cancel_requested");
+                socket.send(&ClientMessage::Cancel { id }).await?;
                 if let Some(navigation) = navigations.values_mut().find(|navigation| navigation.id == id)
                     && navigation.has_pending_credit() { navigation.acknowledge(socket).await?; }
-                socket.send(&ClientMessage::Cancel { id }).await?;
             }
             Event::Control(Control::Decide { id, action }) => {
                 if let Some(request) = active.get_mut(&id) && request.waits_for_decision && !request.cancelled {
@@ -1197,7 +1202,7 @@ mod tests {
                 match accepted {
                     HeadAction::Finish => assert!(outcome.ok().expect("the head-only request succeeds").response.body.is_empty()),
                     HeadAction::Reject => assert!(outcome.is_err()),
-                    HeadAction::Read => unreachable!(),
+                    HeadAction::Read | HeadAction::ReadAvailable => unreachable!(),
                 }
                 documents.close();
                 worker.await.unwrap();

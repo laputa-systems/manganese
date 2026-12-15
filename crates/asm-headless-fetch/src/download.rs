@@ -502,12 +502,14 @@ pub(crate) enum Delivery {
     #[default]
     Document,
     Download,
+    RefusedByDefault,
     Denied,
-    Draining,
 }
 
 impl Delivery {
-    pub(crate) fn outlives_navigation(self) -> bool { matches!(self, Self::Download | Self::Draining) }
+    pub(crate) fn outlives_navigation(self) -> bool { self != Self::Document }
+
+    pub(crate) fn reports_completion(self) -> bool { matches!(self, Self::Document | Self::RefusedByDefault) }
 }
 
 pub(crate) struct DownloadContext {
@@ -632,9 +634,6 @@ struct RestoredDownload {
     redirect: RefCell<Option<Vec<u8>>>,
 }
 
-// Chromium has a short body in hand before it cancels a denied download, so its cache keeps it.
-const SHORT_DENIED_BODY: u64 = 64 * 1024;
-
 pub(crate) struct DownloadStream {
     root: Destination,
     publisher: EventPublisher,
@@ -678,6 +677,7 @@ impl DownloadStream {
             // With no download policy, Chromium types generic bytes named `.crx` as an extension.
             let extension = mime == "application/octet-stream" && filename(fields, url, mime).to_ascii_lowercase().ends_with(".crx");
             self.record_refusal(if extension { "application/x-chrome-extension" } else { mime }, fields, total);
+            self.delivery.set(Delivery::RefusedByDefault);
             return;
         }
         let guid = RandomIds.browser_id();
@@ -697,8 +697,7 @@ impl DownloadStream {
         transfer.progress("inProgress", None);
         if transfer.destination.is_none() {
             transfer.stop = Some(profile_history::DownloadStop::RefusedByPolicy);
-            let short = wire_length.is_some_and(|length| length <= SHORT_DENIED_BODY);
-            self.delivery.set(if short { Delivery::Draining } else { Delivery::Denied });
+            self.delivery.set(Delivery::Denied);
         } else {
             self.delivery.set(Delivery::Download);
             self.start_checkpoint(&mut transfer);
@@ -847,6 +846,12 @@ impl DownloadStream {
     }
 
     pub(crate) fn consumes_response(&self) -> bool { self.delivery.get() != Delivery::Document }
+
+    pub(crate) fn refused(&self) -> bool { matches!(self.delivery.get(), Delivery::RefusedByDefault | Delivery::Denied) }
+
+    pub(crate) fn policy_refuses(&self) -> bool {
+        matches!(self.publisher.download_behavior(), DownloadBehavior::Default | DownloadBehavior::HeadlessDefault | DownloadBehavior::Deny)
+    }
 
     pub(crate) fn finish_at_recovery_head(&self) -> bool {
         self.restored.as_ref().is_some_and(|restored| restored.short.get() == ShortResume::NeedsFull

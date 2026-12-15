@@ -36,7 +36,7 @@ pub(crate) fn http1_response_identity(headers: &http1::response_headers::HttpRes
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) enum HeadAction { Read, Finish, Reject }
+pub(crate) enum HeadAction { Read, Finish, Reject, ReadAvailable }
 
 pub(crate) enum HeadDecision {
     Immediate(HeadAction),

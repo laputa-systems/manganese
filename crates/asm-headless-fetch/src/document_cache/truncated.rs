@@ -6,8 +6,8 @@ use http1::request_url::Scheme;
 use http_cache::cache::Cached;
 use http_cache::chromium_metadata;
 
-use super::{DocumentCache, Lookup, MAX_ENTRY_BYTES, RangeReply, Repair, https_connection, now};
-use super::sparse::{no_store, range_request, strong_tag, valid_range};
+use super::{DocumentCache, Lookup, MAX_ENTRY_BYTES, RangeRead, RangeReply, Repair, https_connection, now};
+use super::sparse::{no_store, range_request, strong_tag, valid_range, valid_range_head};
 use crate::cdp::ResponseIdentity;
 use crate::{Cdp, FetchError, NetworkResponse};
 
@@ -52,32 +52,49 @@ pub(super) fn lookup(cache: &Rc<DocumentCache>, key: &str, scheme: Scheme, reque
 
 impl Resume {
     pub(super) async fn deliver<F, Fut>(mut self, base: &RequestInfo, cdp: &Cdp, mut fetch: F) -> Result<Option<NetworkResponse>, FetchError>
-    where F: FnMut(RequestInfo) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
+    where F: FnMut(RequestInfo, RangeRead) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
         let start = self.prefix.len() as u64;
         let probe_span = start..start + 1;
-        let probe = fetch(range_request(base, &probe_span, b"If-Range", &self.tag)).await?;
-        if probe.response.status == 200 { return Ok(Some(self.replacement(base, probe, cdp))); }
+        let probe = fetch(range_request(base, &probe_span, b"If-Range", &self.tag), RangeRead::Complete).await?;
+        if probe.response.status == 200 { return Ok(Some(self.replacement(base, probe, cdp).await)); }
         if !valid_range(&probe.response, &probe_span, self.total, &self.tag) {
             self.replace_entry(None, &[]);
             return Ok(None);
         }
 
         let remainder = start..self.total;
-        let tail = fetch(range_request(base, &remainder, b"If-Range", &self.tag)).await?;
-        if tail.response.status == 200 { return Ok(Some(self.replacement(base, tail, cdp))); }
-        if !valid_range(&tail.response, &remainder, self.total, &self.tag) || tail.response.body.first() != probe.response.body.first() {
+        let stored = self.policy.headers();
+        let fields = stored.header_lines();
+        let mime = cdp.stored_type(200, &fields, &self.prefix);
+        let refused = cdp.refuses_download(&mime, &fields);
+        let limit = usize::try_from(self.total - start).expect("repair fits within the cache entry limit");
+        let read = RangeRead::Tail { limit, refused };
+        let tail = match fetch(range_request(base, &remainder, b"If-Range", &self.tag), read).await {
+            Err(error) if error.net_error() == Some(http1::net_error::NetError::ContentLengthMismatch.code() as i32) => {
+                self.replace_entry(None, &[]);
+                return Ok(None);
+            }
+            result => result?,
+        };
+        if tail.response.status == 200 { return Ok(Some(self.replacement(base, tail, cdp).await)); }
+        let received = tail.response.body.len() as u64;
+        if !valid_range_head(&tail.response, &remainder, self.total, &self.tag)
+            || received > self.total - start
+            || (!refused && received != self.total - start)
+            || tail.response.body.first().is_some_and(|first| Some(first) != probe.response.body.first()) {
             self.replace_entry(None, &[]);
             return Ok(None);
         }
 
         self.prefix.extend_from_slice(&tail.response.body);
+        let complete = self.prefix.len() as u64 == self.total;
         let mut head = tail.identity;
         if head.ct.is_none() && head.tls == probe.identity.tls && head.chain.is_some() && head.chain == probe.identity.chain {
             head.ct = probe.identity.ct;
         }
         let metadata = if no_store(&probe.response) || no_store(&tail.response) {
             None
-        } else { complete_metadata(self.scheme, &self.policy, &head) };
+        } else { metadata(self.scheme, &self.policy, &head, complete) };
         self.replace_entry(metadata, &self.prefix);
         let stored = self.policy.headers();
         let protocol = match self.scheme {
@@ -87,11 +104,11 @@ impl Resume {
         };
         let status = stored.status_line().splitn(3, |&byte| byte == b' ').nth(2).unwrap_or_default();
         let response = NetworkResponse { status: 200, headers: http_cache::headers::lines(stored), body: self.prefix };
-        publish(cdp, &head, protocol, &String::from_utf8_lossy(status), probe.transferred.saturating_add(tail.transferred), &response);
+        publish(cdp, &head, protocol, &String::from_utf8_lossy(status), probe.transferred.saturating_add(tail.transferred), &response).await;
         Ok(Some(response))
     }
 
-    fn replacement(self, base: &RequestInfo, reply: RangeReply, cdp: &Cdp) -> NetworkResponse {
+    async fn replacement(self, base: &RequestInfo, reply: RangeReply, cdp: &Cdp) -> NetworkResponse {
         let response = reply.response;
         let head = reply.identity;
         let version = match head.protocol.as_str() { "http/1.0" => "HTTP/1.0", "h2" => "HTTP/2.0", _ => "HTTP/1.1" };
@@ -99,10 +116,10 @@ impl Resume {
         let headers = http_cache::headers::build(status.as_bytes(), &response.headers);
         let metadata = if !headers.has_header(b"content-encoding") && response.body.len() <= MAX_ENTRY_BYTES {
             PreparedRequest::new(base).ok().and_then(|request| Cached::complete_get(&headers, |name| request.header(name), now(), now()))
-                .and_then(|cached| complete_metadata(self.scheme, &cached, &head))
+                .and_then(|cached| metadata(self.scheme, &cached, &head, true))
         } else { None };
         self.replace_entry(metadata, &response.body);
-        publish(cdp, &head, &head.protocol, &head.status_text, reply.transferred, &response);
+        publish(cdp, &head, &head.protocol, &head.status_text, reply.transferred, &response).await;
         response
     }
 
@@ -114,14 +131,16 @@ impl Resume {
     }
 }
 
-fn complete_metadata(scheme: Scheme, policy: &Cached, head: &ResponseIdentity) -> Option<Vec<u8>> {
-    match scheme {
-        Scheme::Http => chromium_metadata::encode(policy),
-        Scheme::Https => chromium_metadata::encode_https(policy, https_connection(&head.protocol, head.tls?)?, head.chain.as_deref()?),
+fn metadata(scheme: Scheme, policy: &Cached, head: &ResponseIdentity, complete: bool) -> Option<Vec<u8>> {
+    match (scheme, complete) {
+        (Scheme::Http, true) => chromium_metadata::encode(policy),
+        (Scheme::Http, false) => chromium_metadata::encode_truncated(policy),
+        (Scheme::Https, true) => chromium_metadata::encode_https(policy, https_connection(&head.protocol, head.tls?)?, head.chain.as_deref()?),
+        (Scheme::Https, false) => chromium_metadata::encode_truncated_https(policy, https_connection(&head.protocol, head.tls?)?, head.chain.as_deref()?),
     }
 }
 
-fn publish(cdp: &Cdp, head: &ResponseIdentity, protocol: &str, status_text: &str, transferred: usize, response: &NetworkResponse) {
+async fn publish(cdp: &Cdp, head: &ResponseIdentity, protocol: &str, status_text: &str, transferred: usize, response: &NetworkResponse) {
     if let Some((version, suite)) = head.tls {
         cdp.set_verified_chain(head.chain.as_deref());
         cdp.set_certificate_transparency(head.ct);
@@ -130,5 +149,9 @@ fn publish(cdp: &Cdp, head: &ResponseIdentity, protocol: &str, status_text: &str
     let fields: Vec<_> = response.headers.iter().map(|(name, value)| (name.as_slice(), value.as_slice())).collect();
     let mime = cdp.stored_type(200, &fields, &response.body);
     cdp.response_received_head(200, &mime, protocol, false, status_text, &fields);
+    if cdp.consumes_download() {
+        cdp.replay_download(response.body.clone());
+        cdp.finish_download().await;
+    }
     cdp.body_finished(transferred, &fields, &response.body);
 }

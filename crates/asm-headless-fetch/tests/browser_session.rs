@@ -1004,6 +1004,12 @@ fn refused_download_history_matches_frozen_navigation() {
     run_document_policy_probe("document_download_rows.py", &[], &["candidate", "reopen"]);
 }
 
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn refused_download_bodies_match_frozen_navigation() {
+    run_trusting_policy_probe("document_download_refusal.py", &[], &["candidate"], TLS_FIXTURE_ROOT);
+}
+
 fn run_document_policy_probe(script: &str, args: &[&str], profiles: &[&str]) {
     run_trusting_policy_probe(script, args, profiles, ROOT);
 }
@@ -1022,16 +1028,18 @@ fn run_trusting_policy_probe(script: &str, args: &[&str], profiles: &[&str], anc
         let mut output = BufReader::new(fixture.0.stdout.take().unwrap()).lines();
         let scratch = PathBuf::from(output.next().expect("probe publishes its profile root").unwrap());
         let relay = output.next().expect("probe publishes the SOCKS relay").unwrap().parse().unwrap();
+        let share = scratch.join("share");
+        std::fs::create_dir(&share).unwrap();
         for name in profiles {
             assert_eq!(output.next().expect("probe requests the candidate browser").unwrap(), "start");
             let counter = Arc::new(ConnectionCounter::default());
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let directory = scratch.join(name);
             let service = match transport {
-                CacheProbeTransport::Local => NavigationService::start_with_profile(address, relay, Arc::clone(&counter), move || trusting(anchor), directory),
+                CacheProbeTransport::Local => NavigationService::start_with_profile_and_download_directory(address, relay, Arc::clone(&counter), move || trusting(anchor), directory, share.clone()),
                 CacheProbeTransport::Process => {
                     let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
-                    NavigationService::start_with_profile_and_network_role(address, profile, trusting_witness_role(relay, anchor))
+                    NavigationService::start_process_with_profile(address, trusting_witness_role(relay, anchor), profile, share.clone())
                 }
             }.unwrap();
             writeln!(input, "http://{}", service.endpoint().local_addr()).unwrap();

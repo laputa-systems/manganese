@@ -2,11 +2,13 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
+use futures_io::{AsyncRead, AsyncWrite};
 use h12tiny_core::io::FuturesIo;
 use http_body::{Body, Frame, SizeHint};
 use hyper::ext::{Http1RequestBody, Http1RequestHead};
@@ -133,9 +135,16 @@ fn response_error(error: &(dyn StdError + 'static)) -> Option<ResponseError> {
 pub struct Response {
     pub headers: HttpResponseHeaders,
     body: hyper::body::Incoming,
+    read_policy: Arc<Mutex<ReadPolicy>>,
 }
 
 impl Response {
+    /// Continue reading ready bytes, closing the connection if a socket read stalls.
+    pub fn read_available_body(&self) {
+        let previous = std::mem::replace(&mut *self.read_policy.lock().expect("response read policy lock"), ReadPolicy::Available);
+        if let ReadPolicy::Wait(Some(waker)) = previous { waker.wake(); }
+    }
+
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, SendError>> {
         loop {
             let frame = std::future::poll_fn(|cx| Pin::new(&mut self.body).poll_frame(cx)).await?;
@@ -152,6 +161,40 @@ impl Response {
                 }
             }
         }
+    }
+}
+
+struct ResponseStream<S> {
+    stream: S,
+    read_policy: Arc<Mutex<ReadPolicy>>,
+}
+
+enum ReadPolicy { Wait(Option<Waker>), Available }
+
+impl<S: AsyncRead + Unpin> AsyncRead for ResponseStream<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &mut [u8]) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_read(cx, bytes);
+        if result.is_pending() {
+            match &mut *self.read_policy.lock().expect("response read policy lock") {
+                ReadPolicy::Available => return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into())),
+                ReadPolicy::Wait(waker) => *waker = Some(cx.waker().clone()),
+            }
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ResponseStream<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_close(cx)
     }
 }
 
@@ -178,9 +221,11 @@ pub async fn send_attempt<S>(
 where
     S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + 'static,
 {
+    let read_policy = Arc::new(Mutex::new(ReadPolicy::Wait(None)));
+    let stream = ResponseStream { stream: connected.stream, read_policy: Arc::clone(&read_policy) };
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .read_buf_exact_size(Some(TRANSPORT_READ_SIZE))
-        .handshake::<_, RequestBody>(FuturesIo::new(connected.stream))
+        .handshake::<_, RequestBody>(FuturesIo::new(stream))
         .await
         .map_err(SendError::Transport)?;
     spawn(Box::pin(async move {
@@ -194,7 +239,7 @@ where
                 return Err(SendError::Net(error));
             }
             let ChromiumResponse(headers) = parts.extensions.get::<ChromiumResponse>().cloned().expect("framed responses carry their Chromium headers");
-            Ok(Attempt::Response(Response { headers, body }))
+            Ok(Attempt::Response(Response { headers, body, read_policy }))
         }
         Err(error) => match response_error(&error) {
             Some(ResponseError::Misdirected) => Ok(Attempt::Misdirected),

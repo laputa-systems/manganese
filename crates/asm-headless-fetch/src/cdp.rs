@@ -28,7 +28,7 @@ pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
 pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 const ERR_BLOCKED_BY_RESPONSE: i32 = -27;
 pub(crate) const ERR_INVALID_AUTH_CREDENTIALS: i32 = -338;
-const ERR_INVALID_RESPONSE: i32 = -320;
+pub(crate) const ERR_INVALID_RESPONSE: i32 = -320;
 pub(crate) const ERR_HTTP_RESPONSE_CODE_FAILURE: i32 = -379;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
@@ -183,6 +183,7 @@ pub struct Cdp {
     record_response_identity: bool,
     response_identity: RefCell<Option<ResponseIdentity>>,
     cache_body_capture: RefCell<CacheBodyCapture>,
+    cache_tail_limit: Cell<Option<usize>>,
     cached_download: RefCell<Option<Vec<u8>>>,
     download: Option<std::rc::Rc<crate::download::DownloadStream>>,
     document_capture: Option<DocumentCapture>,
@@ -276,7 +277,7 @@ impl Cdp {
     }
 
     pub fn disabled() -> Self {
-        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), challenger: Challenger::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), cached_download: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None), empty_body: Cell::default() }
+        Cdp { enabled: false, state: RefCell::new(State::default()), document_capture: None, live_document: Cell::default(), fetch_publisher: None, authentication: RefCell::default(), challenger: Challenger::default(), credentials: RefCell::default(), download: None, response_head: None, native_head: None, native_target: None, native_session: RefCell::default(), transport_head: None, transport_head_decision: None, transport_body: None, resource_stream: None, transport_length: Cell::default(), transport_payload: Cell::default(), record_response_identity: false, response_identity: RefCell::default(), cache_body_capture: RefCell::default(), cache_tail_limit: Cell::default(), cached_download: RefCell::default(), navigation: None, redirect_response: RefCell::new(None), redirect_followed: std::cell::Cell::new(false), verified_chain: RefCell::new(None), certificate_transparency: Cell::new(None), tls_parameters: Cell::new(None), empty_body: Cell::default() }
     }
 
     #[cfg(test)]
@@ -294,8 +295,12 @@ impl Cdp {
 
     pub(crate) fn with_transport_body(transport_head: smol::channel::Sender<TransportHead>, transfer: DocumentTransfer,
         outgoing: smol::channel::Sender<OutgoingChunk>, transport_head_decision: Option<smol::channel::Receiver<HeadAction>>) -> Self {
+        let tail_limit = match transfer {
+            DocumentTransfer::CacheRepair { tail_limit } => tail_limit,
+            _ => None,
+        };
         Self { transport_body: Some(TransportBody { transfer: Some(transfer), outgoing, delivery: Cell::default(), transferred: Cell::default() }),
-            transport_head_decision,
+            transport_head_decision, cache_tail_limit: Cell::new(tail_limit),
             ..Self::with_transport_head(transport_head) }
     }
 
@@ -377,6 +382,10 @@ impl Cdp {
     }
 
     pub(crate) fn recording_identity() -> Self { Self { record_response_identity: true, ..Self::disabled() } }
+
+    pub(crate) fn recording_cache_repair(tail_limit: Option<usize>) -> Self {
+        Self { cache_tail_limit: Cell::new(tail_limit), ..Self::recording_identity() }
+    }
 
     pub(crate) fn take_response_identity(&self) -> Option<ResponseIdentity> { self.response_identity.take() }
 
@@ -646,6 +655,8 @@ impl Cdp {
         self.yield_to_navigation().await;
         if self.authentication_refused() { return HeadAction::Finish; }
         if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
+        let download_action = self.download_head_action(status, mime, fields);
+        if !matches!(download_action, HeadAction::Read) { return download_action; }
         let action = self.await_transport_head_decision().await;
         let native_redirect = self.native_target.as_ref().filter(|_| http1::redirect::is_redirect_status(status)).and_then(|target| {
             let location = fields.iter().find(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty())?.1;
@@ -717,6 +728,7 @@ impl Cdp {
     }
 
     pub(crate) fn publish_response_head(&self, status: i32, mime_type: &str, protocol: &str, from_disk_cache: bool, status_text: &str, headers: &[(&[u8], &[u8])]) -> bool {
+        if status != 206 { self.cache_tail_limit.set(None); }
         if self.record_response_identity || (status == 206 && !from_disk_cache && self.navigation.is_some()) {
             self.response_identity.replace(Some(ResponseIdentity { protocol: protocol.to_owned(), status_text: status_text.to_owned(),
                 chain: self.verified_chain.borrow().clone(), ct: self.certificate_transparency.get(), tls: self.tls_parameters.get() }));
@@ -789,11 +801,6 @@ impl Cdp {
         if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
         let following = redirect.is_some();
         if let Some(head) = &self.response_head {
-            if starts_download && let Some(download) = &self.download {
-                let state = self.state.borrow();
-                download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
-                if download.consumes_response() && let Some(navigation) = &self.navigation { navigation.flight.divert(); }
-            }
             let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
             let referrer_policy = if following {
                 headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
@@ -813,6 +820,11 @@ impl Cdp {
             if !following && self.navigation.is_some() && let Some(error) = response.navigation_error() {
                 self.publish_loading_failed(&LoadingFailure { error_text: error_text(error), canceled: error == ERR_ABORTED, blocked_reason: None });
             }
+            if starts_download && let Some(download) = &self.download {
+                let state = self.state.borrow();
+                download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
+                if download.consumes_response() && let Some(navigation) = &self.navigation { navigation.flight.divert(); }
+            }
             head.try_send(response).expect("the response head has a waiting receiver");
         }
         following
@@ -820,6 +832,31 @@ impl Cdp {
 
     pub(crate) fn receive_downloads(&mut self, download: std::rc::Rc<crate::download::DownloadStream>) {
         self.download = Some(download);
+    }
+
+    pub(crate) fn download_head_action(&self, status: i32, mime: &str, fields: &[(&[u8], &[u8])]) -> HeadAction {
+        if self.navigation.is_some() && !(200..300).contains(&status) && status != 304
+            && !http1::redirect::is_redirect_status(status) && crate::download::is_download(200, fields, mime) {
+            HeadAction::Finish
+        } else if self.download.as_ref().is_some_and(|download| download.refused()) {
+            HeadAction::ReadAvailable
+        } else {
+            HeadAction::Read
+        }
+    }
+
+    pub(crate) fn take_refused_prefix(&self) -> Option<Vec<u8>> {
+        if !self.download.as_ref().is_some_and(|download| download.refused()) { return None; }
+        self.navigation.as_ref()?.flight.take_prefix()
+    }
+
+    pub(crate) fn refuses_download(&self, mime: &str, fields: &[(&[u8], &[u8])]) -> bool {
+        self.download.as_ref().is_some_and(|download| download.policy_refuses())
+            && crate::download::is_download(200, fields, mime)
+    }
+
+    pub(crate) fn transports_cache_repair(&self) -> bool {
+        self.transport_body.as_ref().is_some_and(|body| matches!(body.transfer, Some(DocumentTransfer::CacheRepair { .. })))
     }
 
     pub(crate) fn finish_at_download_recovery_head(&self) -> bool {
@@ -848,9 +885,12 @@ impl Cdp {
                 .map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
             ack.recv().await.map_err(|_| http1::client::SendError::Net(http1::net_error::NetError::ConnectionAborted))?;
         } else if let Some(download) = &self.download && download.consumes_response() {
-            self.collect_download(chunk);
+            self.collect_download(download, chunk).map_err(http1::client::SendError::Net)?;
             download.append(chunk).await;
         } else {
+            if let Some(limit) = self.cache_tail_limit.get() && chunk.len() > limit.saturating_sub(body.len()) {
+                return Err(http1::client::SendError::Net(http1::net_error::NetError::ContentLengthMismatch));
+            }
             body.extend_from_slice(chunk);
             if self.live_document.get() && let Some(capture) = &self.document_capture {
                 capture.receive_chunk(chunk, timestamp());
@@ -862,13 +902,16 @@ impl Cdp {
     pub(crate) async fn receive_download_chunk(&self, chunk: &[u8]) -> std::io::Result<()> {
         let download = self.download.as_ref().filter(|download| download.consumes_response())
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "download body followed a document response"))?;
-        self.collect_download(chunk);
+        self.collect_download(download, chunk).map_err(|error| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, error))?;
         download.append(chunk).await;
         Ok(())
     }
 
-    fn collect_download(&self, chunk: &[u8]) {
-        if let Some(navigation) = &self.navigation { navigation.flight.collect(chunk); }
+    fn collect_download(&self, download: &crate::download::DownloadStream, chunk: &[u8]) -> Result<(), http1::net_error::NetError> {
+        if let Some(navigation) = &self.navigation && !navigation.flight.collect(chunk) && download.refused() {
+            return Err(http1::net_error::NetError::ConnectionAborted);
+        }
+        Ok(())
     }
 
     pub(crate) fn consumes_download(&self) -> bool {
@@ -1112,6 +1155,45 @@ fn error_name(code: i32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::error_text;
+
+    #[test]
+    fn bounded_refused_body_rejects_the_first_chunk_past_the_cache_limit() {
+        use super::{Cdp, MAX_ENTRY_BYTES};
+        use crate::download::{Delivery, DownloadContext, DownloadStream, files::Destination};
+        use http1::{client::SendError, net_error::NetError};
+        use std::{cell::Cell, rc::Rc, sync::Arc};
+
+        let endpoint = crate::test_support::endpoint();
+        let (lifetime, _closed) = smol::channel::bounded(1);
+        let context = DownloadContext::new(Destination::Local(Default::default()), endpoint.event_publisher(), None, None, lifetime);
+        let available = [7; crate::network_role::BODY_FRAME];
+        for process in [false, true] {
+            let (head, _received) = smol::channel::bounded(1);
+            let mut cdp = Cdp::with_navigation(head, "frame".into(), "loader".into(), |_| {});
+            cdp.receive_downloads(Rc::new(DownloadStream::new(&context, "frame".into(),
+                Rc::new(Cell::new(Delivery::RefusedByDefault)), Arc::default(), String::new())));
+            cdp.cache_flight().divert();
+            smol::block_on(async {
+                let mut body = Vec::new();
+                for chunk in vec![7; MAX_ENTRY_BYTES].chunks(available.len()) {
+                    if process {
+                        cdp.receive_download_chunk(chunk).await.unwrap();
+                    } else {
+                        cdp.receive_chunk(chunk, &mut body).await.unwrap();
+                    }
+                }
+                if process {
+                    let error = cdp.receive_download_chunk(&available).await.unwrap_err();
+                    assert_eq!(error.get_ref().unwrap().downcast_ref::<NetError>(), Some(&NetError::ConnectionAborted));
+                } else {
+                    assert!(matches!(cdp.receive_chunk(&available, &mut body).await,
+                        Err(SendError::Net(NetError::ConnectionAborted))));
+                }
+                assert!(body.is_empty());
+                assert!(cdp.take_refused_prefix().is_none());
+            });
+        }
+    }
 
     #[test]
     fn aborted_document_keeps_the_transport_recorder_and_suppresses_later_live_terminals() {
