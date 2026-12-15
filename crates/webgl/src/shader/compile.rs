@@ -156,7 +156,6 @@ fn is_deferred_arg_read(expr: &Expr) -> bool {
 
 pub(super) struct CompileOutput {
     pub stage: Stage,
-    pub bounded_for_draw: bool,
 }
 
 pub(super) struct Compiler<'a> {
@@ -177,7 +176,6 @@ pub(super) struct Compiler<'a> {
     next_order: usize,
     next_def_order: usize,
     next_symbol_id: usize,
-    bounded_for_draw: bool,
     fatal_nesting: bool,
     const_slots: HashMap<usize, ConstVal>,
 }
@@ -226,7 +224,6 @@ impl<'a> Compiler<'a> {
             next_order: 0,
             next_def_order: 0,
             next_symbol_id: 3001,
-            bounded_for_draw: true,
             fatal_nesting: false,
             const_slots: HashMap::new(),
         };
@@ -244,7 +241,6 @@ impl<'a> Compiler<'a> {
         }
         Some(CompileOutput {
             stage: c.stage,
-            bounded_for_draw: c.bounded_for_draw,
         })
     }
 
@@ -1485,12 +1481,12 @@ impl<'a> Compiler<'a> {
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             return None;
         }
-        let Some(init_const) = init_val.const_val else {
+        if init_val.const_val.is_none() {
             self.diagnostics.error(d.loc, "Loop index cannot be initialized with non-constant expression", &d.name);
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             return None;
-        };
+        }
 
         let idx_slot = self.alloc()?;
         init_ops.push(Op::Copy { dst: idx_slot, src: init_val.slot, count: 1 });
@@ -1554,11 +1550,11 @@ impl<'a> Compiler<'a> {
             self.pop_scope();
             return None;
         }
-        let Some(end_const) = rhs_val.const_val else {
+        if rhs_val.const_val.is_none() {
             self.diagnostics.error(d.loc, "Loop index cannot be compared with non-constant expression", &d.name);
             self.pop_scope();
             return None;
-        };
+        }
         let cond_slot = self.alloc()?;
         let rhs_slot = rhs_val.slot;
         let cmp_op_copy = *cmp_op;
@@ -1599,7 +1595,7 @@ impl<'a> Compiler<'a> {
             return None;
         };
         let mut step_ops = Vec::new();
-        let step_delta: f32 = match &step_expr.kind {
+        match &step_expr.kind {
             ExprKind::PostIncDec { expr, .. } | ExprKind::Unary { op: UnaryOp::PreInc | UnaryOp::PreDec, expr, .. } => {
                 let inc = match &step_expr.kind {
                     ExprKind::PostIncDec { inc, .. } => *inc,
@@ -1612,11 +1608,9 @@ impl<'a> Compiler<'a> {
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                             lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
                         })));
-                        di as f32
                     } else {
                         let delta = if inc { 1. } else { -1. };
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
-                        delta
                     }
                 } else {
                     let bad_name = match &expr.kind { ExprKind::Ident(n) => n.as_str(), _ => "" };
@@ -1662,12 +1656,10 @@ impl<'a> Compiler<'a> {
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                         lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
                     })));
-                    di as f32
                 } else {
                     let raw = match sc { ConstVal::Float(a, _) => a[0], _ => 0. };
                     let delta = if *op == AssignOp::Add { raw } else { -raw };
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
-                    delta
                 }
             }
             _ => {
@@ -1675,39 +1667,6 @@ impl<'a> Compiler<'a> {
                 self.pop_scope();
                 return None;
             }
-        };
-
-        // Check static iteration bound for Program::link bounded-draw guarantee
-        let start_f = match init_const {
-            ConstVal::Int(a, _) => a[0] as f32,
-            ConstVal::Float(a, _) => a[0],
-            _ => 0.,
-        };
-        let end_f = match end_const {
-            ConstVal::Int(a, _) => a[0] as f32,
-            ConstVal::Float(a, _) => a[0],
-            _ => 0.,
-        };
-        let mut sim = start_f;
-        let mut bounded = false;
-        for _ in 0..=256 {
-            let active = match cmp_op {
-                BinaryOp::Lt => sim < end_f,
-                BinaryOp::Le => sim <= end_f,
-                BinaryOp::Gt => sim > end_f,
-                BinaryOp::Ge => sim >= end_f,
-                BinaryOp::Eq => sim == end_f,
-                BinaryOp::Ne => sim != end_f,
-                _ => false,
-            };
-            if !active {
-                bounded = true;
-                break;
-            }
-            sim += step_delta;
-        }
-        if !bounded {
-            self.bounded_for_draw = false;
         }
 
         // Compile body in the SAME scope as the loop index (so `for(int i=0;..){int i=1;}` is redefinition)
@@ -2677,10 +2636,25 @@ impl<'a> Compiler<'a> {
                     self.binary_type_error(op, op_loc, a, b);
                     return None;
                 }
-                let sc = a.slot_count;
+                let mut leaves = Vec::new();
+                collect_struct_leaf_slots(a.ty, None, 0, &self.stage.structs, &mut leaves);
                 let is_eq = op == Eq;
+                code.push(Op::Charge(leaves.len()));
                 let mut out = self.emit(code, BaseType::Bool, move |v, _| {
-                    let eq = (0..sc).all(|k| v[a.slot + k] == v[b.slot + k]);
+                    let eq = leaves.iter().all(|&(off, fty)| {
+                        let comps = fty.components();
+                        let va = &v[a.slot + off];
+                        let vb = &v[b.slot + off];
+                        match fty {
+                            BaseType::Int | BaseType::IVec(_) => {
+                                (0..comps).all(|i| lane_to_i32(va[i]) == lane_to_i32(vb[i]))
+                            }
+                            BaseType::Bool | BaseType::BVec(_) => {
+                                (0..comps).all(|i| (va[i] != 0.) == (vb[i] != 0.))
+                            }
+                            _ => (0..comps).all(|i| va[i] == vb[i]),
+                        }
+                    });
                     lanes(1, |_| if eq == is_eq { 1. } else { 0. })
                 })?;
                 out.is_const = a.is_const && b.is_const;
@@ -3910,6 +3884,30 @@ impl<'a> Compiler<'a> {
             }
         }
         Some(())
+    }
+}
+
+fn collect_struct_leaf_slots(
+    ty: BaseType,
+    array_len: Option<usize>,
+    base_offset: usize,
+    structs: &[StructDef],
+    out: &mut Vec<(usize, BaseType)>,
+) {
+    let count = array_len.unwrap_or(1);
+    let elem_slots = checked_slot_count(ty, None, structs).unwrap_or(1);
+    for idx in 0..count {
+        let elem_off = base_offset + idx * elem_slots;
+        match ty {
+            BaseType::Struct(sid) => {
+                let mut foff = elem_off;
+                for f in &structs[sid].fields {
+                    collect_struct_leaf_slots(f.ty, f.array_len, foff, structs, out);
+                    foff += checked_slot_count(f.ty, f.array_len, structs).unwrap_or(1);
+                }
+            }
+            _ => out.push((elem_off, ty)),
+        }
     }
 }
 

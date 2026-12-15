@@ -290,7 +290,7 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         return (Err(err), info_log);
     }
 
-    (Ok(Program { vertex, fragment, varyings }), info_log)
+    (Ok(Program { vertex, fragment, varyings, draw_budget: super::MAX_DRAW_WORK, draw_exhausted: false }), info_log)
 }
 
 #[derive(Clone, Copy)]

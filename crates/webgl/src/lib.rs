@@ -331,16 +331,18 @@ impl Context {
 
     /// Validate all vertices before assembling non-indexed primitives in input order.
     pub fn draw_primitives(&mut self, mode: Primitive, attributes: &[&[(&str, &[f32])]]) -> Option<()> {
+        self.program.begin_draw();
         let vertices: Vec<_> = attributes.iter().map(|inputs| self.vertex(inputs)).collect::<Option<_>>()?;
         let indices: Vec<_> = (0..vertices.len()).collect();
         self.assemble(mode, &indices, |i| &vertices[i]);
-        Some(())
+        (!self.program.draw_exhausted()).then_some(())
     }
 
     /// Draw indexed primitives with the same position and texcoord mapping as
     /// draw_triangle. Validate the entire element array before writing pixels.
     pub fn draw_elements(&mut self, mode: Primitive, points: &[[u8; 2]], flip: [bool; 2],
                          elements: Elements<'_>) -> Option<()> {
+        self.program.begin_draw();
         let indices: Vec<usize> = match elements {
             Elements::Bytes(bytes) => bytes.iter().copied().map(usize::from).collect(),
             Elements::Shorts(words) => words.iter().copied().map(usize::from).collect(),
@@ -356,23 +358,34 @@ impl Context {
             vertices[index] = Some(self.vertex(&[("position", &position), ("texcoord", &uv)])?);
         }
         self.assemble(mode, &indices, |i| vertices[i].as_ref().expect("validated element"));
-        Some(())
+        (!self.program.draw_exhausted()).then_some(())
     }
 
     fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
         let mut draw = |order: [usize; 3]| {
-            self.rasterize(order.map(get));
+            if !self.program.draw_exhausted() {
+                self.rasterize(order.map(get));
+            }
         };
         match mode {
             Primitive::Points => {
-                for &i in indices { self.point(get(i)); }
+                for &i in indices {
+                    if self.program.draw_exhausted() { break; }
+                    self.point(get(i));
+                }
             }
             Primitive::Lines => {
-                for &[a,b] in indices.as_chunks::<2>().0 { self.line(get(a), get(b)); }
+                for &[a,b] in indices.as_chunks::<2>().0 {
+                    if self.program.draw_exhausted() { break; }
+                    self.line(get(a), get(b));
+                }
             }
             Primitive::LineStrip | Primitive::LineLoop => {
-                for &[a,b] in indices.array_windows::<2>() { self.line(get(a), get(b)); }
-                if mode == Primitive::LineLoop && indices.len() > 1 {
+                for &[a,b] in indices.array_windows::<2>() {
+                    if self.program.draw_exhausted() { break; }
+                    self.line(get(a), get(b));
+                }
+                if mode == Primitive::LineLoop && indices.len() > 1 && !self.program.draw_exhausted() {
                     self.line(get(indices[indices.len()-1]), get(indices[0]));
                 }
             }
@@ -392,6 +405,7 @@ impl Context {
 
     /// Draw a full-screen 16x16 quad feeding clip-space xy to location 0 and uv to location 1.
     pub fn draw_value_quad(&mut self) -> Option<()> {
+        self.program.begin_draw();
         let tris = [
             [([ -1., -1., 0., 1.], [0., 0., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.])],
             [([  1.,  1., 0., 1.], [1., 1., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.])],
@@ -404,6 +418,9 @@ impl Context {
                 verts.push(Vertex { clip, varyings, size });
             }
             self.rasterize([&verts[0], &verts[1], &verts[2]]);
+            if self.program.draw_exhausted() {
+                return None;
+            }
         }
         Some(())
     }
@@ -484,7 +501,10 @@ impl Context {
                     front_facing,
                     point_coord,
                     inputs,
-                ) else { continue };
+                ) else {
+                    if self.program.draw_exhausted() { return; }
+                    continue;
+                };
                 self.fragment_output(x, y, z, color);
             }
         }

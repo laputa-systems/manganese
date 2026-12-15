@@ -38,7 +38,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         let diag = Program::diagnostics(vs, fs);
         let statuses = [u8::from(diag[0].0), u8::from(diag[1].0), u8::from(diag[2].0)];
         if statuses == [1, 1, 1] {
-            let mut program = Program::link_unbounded(vs, fs)?;
+            let mut program = Program::link(vs, fs)?;
             if !uni_spec.is_empty() {
                 for entry in uni_spec.split(';') {
                     if entry.is_empty() { continue; }

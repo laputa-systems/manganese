@@ -38,6 +38,7 @@ struct Variable {
 
 enum Op {
     Set(usize, Eval),
+    Charge(usize),
     Zero { dst: usize, count: usize },
     Copy { dst: usize, src: usize, count: usize },
     LoadIndexed { dst: usize, base: usize, elem_slots: usize, len: usize, idx_slot: usize },
@@ -67,103 +68,178 @@ enum Flow {
     Exhausted,
 }
 
-const MAX_EXEC_STEPS: usize = 100_000_000;
+pub(super) const MAX_DRAW_WORK: usize = 5_000_000;
+
+fn charge_work(budget: &mut usize, cost: usize) -> bool {
+    let cost = cost.max(1);
+    if *budget < cost {
+        *budget = 0;
+        return false;
+    }
+    *budget -= cost;
+    true
+}
 
 fn execute(
     code: &[Op],
     functions: &[Vec<Op>],
     values: &mut [Value],
     texture: &Units,
-    steps: &mut usize,
+    budget: &mut usize,
 ) -> Flow {
     for op in code {
-        if *steps == 0 {
-            return Flow::Exhausted;
-        }
-        *steps -= 1;
         match op {
             Op::Set(slot, eval) => {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
                 if *slot < values.len() {
                     values[*slot] = eval(values, texture);
                 }
             }
+            Op::Charge(cost) => {
+                if !charge_work(budget, *cost) {
+                    return Flow::Exhausted;
+                }
+            }
             Op::Zero { dst, count } => {
-                let end = (*dst + *count).min(values.len());
-                for v in &mut values[*dst..end] {
-                    *v = [0.; 16];
+                if !charge_work(budget, *count) {
+                    return Flow::Exhausted;
+                }
+                let end = dst.saturating_add(*count).min(values.len());
+                if *dst < end {
+                    for v in &mut values[*dst..end] {
+                        *v = [0.; 16];
+                    }
                 }
             }
             Op::Copy { dst, src, count } => {
+                if !charge_work(budget, *count) {
+                    return Flow::Exhausted;
+                }
                 for i in 0..*count {
-                    if *dst + i < values.len() && *src + i < values.len() {
-                        values[*dst + i] = values[*src + i];
+                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                        && d < values.len()
+                        && s < values.len()
+                    {
+                        values[d] = values[s];
                     }
                 }
             }
             Op::LoadIndexed { dst, base, elem_slots, len, idx_slot } => {
+                if !charge_work(budget, *elem_slots) {
+                    return Flow::Exhausted;
+                }
                 let raw = lane_to_i32(values[*idx_slot][0]);
                 let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
                 let src = base.saturating_add(idx.saturating_mul(*elem_slots));
                 for i in 0..*elem_slots {
-                    if *dst + i < values.len() && src + i < values.len() {
-                        values[*dst + i] = values[src + i];
+                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                        && d < values.len()
+                        && s < values.len()
+                    {
+                        values[d] = values[s];
                     }
                 }
             }
             Op::StoreIndexed { base, elem_slots, len, idx_slot, src } => {
+                if !charge_work(budget, *elem_slots) {
+                    return Flow::Exhausted;
+                }
                 let raw = lane_to_i32(values[*idx_slot][0]);
                 let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
                 let dst = base.saturating_add(idx.saturating_mul(*elem_slots));
                 for i in 0..*elem_slots {
-                    if dst + i < values.len() && *src + i < values.len() {
-                        values[dst + i] = values[*src + i];
+                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                        && d < values.len()
+                        && s < values.len()
+                    {
+                        values[d] = values[s];
                     }
                 }
             }
             Op::Branch(test, yes, no) => {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
                 let branch = if values[*test][0] != 0. { yes } else { no };
-                let flow = execute(branch, functions, values, texture, steps);
+                let flow = execute(branch, functions, values, texture, budget);
                 if flow != Flow::Next {
                     return flow;
                 }
             }
             Op::Loop { init, cond_slot, cond_ops, step, body } => {
-                let flow = execute(init, functions, values, texture, steps);
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
+                let flow = execute(init, functions, values, texture, budget);
                 if flow != Flow::Next {
                     return flow;
                 }
                 loop {
-                    let cflow = execute(cond_ops, functions, values, texture, steps);
+                    if !charge_work(budget, 1) {
+                        return Flow::Exhausted;
+                    }
+                    let cflow = execute(cond_ops, functions, values, texture, budget);
                     if cflow != Flow::Next {
                         return cflow;
                     }
                     if values[*cond_slot][0] == 0. {
                         break;
                     }
-                    match execute(body, functions, values, texture, steps) {
+                    match execute(body, functions, values, texture, budget) {
                         Flow::Next | Flow::Continue => {}
                         Flow::Break => break,
                         other => return other,
                     }
-                    let sflow = execute(step, functions, values, texture, steps);
+                    let sflow = execute(step, functions, values, texture, budget);
                     if sflow != Flow::Next {
                         return sflow;
                     }
                 }
             }
             Op::Call(fid) => {
-                match execute(&functions[*fid], functions, values, texture, steps) {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
+                match execute(&functions[*fid], functions, values, texture, budget) {
                     Flow::Next | Flow::Return => {}
                     other => return other,
                 }
             }
-            Op::Break => return Flow::Break,
-            Op::Continue => return Flow::Continue,
-            Op::Return => return Flow::Return,
-            Op::Discard => return Flow::Discard,
+            Op::Break => {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
+                return Flow::Break;
+            }
+            Op::Continue => {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
+                return Flow::Continue;
+            }
+            Op::Return => {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
+                return Flow::Return;
+            }
+            Op::Discard => {
+                if !charge_work(budget, 1) {
+                    return Flow::Exhausted;
+                }
+                return Flow::Discard;
+            }
         }
     }
     Flow::Next
+}
+
+enum RunOutcome {
+    Output([f32; 4]),
+    Discard,
+    Exhausted,
 }
 
 struct Stage {
@@ -190,11 +266,11 @@ impl Stage {
         }
     }
 
-    fn run(&mut self, texture: &Units) -> Option<[f32; 4]> {
-        let mut steps = MAX_EXEC_STEPS;
-        match execute(&self.code, &self.functions, &mut self.values, texture, &mut steps) {
-            Flow::Next | Flow::Return => Some(*self.values[self.output].first_chunk().unwrap()),
-            Flow::Discard | Flow::Exhausted | Flow::Break | Flow::Continue => None,
+    fn run(&mut self, texture: &Units, budget: &mut usize) -> RunOutcome {
+        match execute(&self.code, &self.functions, &mut self.values, texture, budget) {
+            Flow::Next | Flow::Return => RunOutcome::Output(*self.values[self.output].first_chunk().unwrap()),
+            Flow::Exhausted => RunOutcome::Exhausted,
+            Flow::Discard | Flow::Break | Flow::Continue => RunOutcome::Discard,
         }
     }
 }
@@ -326,6 +402,8 @@ pub struct Program {
     vertex: Stage,
     fragment: Stage,
     varyings: Vec<(usize, usize, usize)>,
+    draw_budget: usize,
+    draw_exhausted: bool,
 }
 
 impl std::fmt::Debug for Program {
@@ -338,26 +416,28 @@ impl std::fmt::Debug for Program {
 }
 
 impl Program {
-    /// Reject unsupported syntax, unbounded loops and inconsistent interfaces.
+    /// Link vertex and fragment shaders, rejecting invalid syntax or inconsistent interfaces.
     pub fn link(vertex: &str, fragment: &str) -> Option<Self> {
         let vs = compile_stage(vertex, true).0?;
         let fs = compile_stage(fragment, false).0?;
-        if !vs.bounded_for_draw || !fs.bounded_for_draw {
-            return None;
-        }
         link::link_stages(vs.stage, fs.stage).0.ok()
     }
 
-    /// Link without the 256-iteration draw cap, matching ANGLE's link acceptance for prefix-251 value draws.
-    pub fn link_unbounded(vertex: &str, fragment: &str) -> Option<Self> {
-        let vs = compile_stage(vertex, true).0?;
-        let fs = compile_stage(fragment, false).0?;
-        link::link_stages(vs.stage, fs.stage).0.ok()
+    pub(super) fn begin_draw(&mut self) {
+        self.draw_budget = MAX_DRAW_WORK;
+        self.draw_exhausted = false;
+    }
+
+    pub(super) fn draw_exhausted(&self) -> bool {
+        self.draw_exhausted
     }
 
     pub(super) fn vertex_by_location(&mut self, texture: &Units, depth_range: [f32; 2], locations: &[[f32; 4]])
         -> Option<([f32; 4], Vec<f32>, f32)>
     {
+        if self.draw_exhausted {
+            return None;
+        }
         let stage = &mut self.vertex;
         stage.reset_invocation(depth_range);
         // ANGLE attribute location assignment: position=0, texcoord=1, then lowest free slot for other active attributes
@@ -396,7 +476,14 @@ impl Program {
             let n = comps.min(4);
             stage.values[slot][..n].copy_from_slice(&src[..n]);
         }
-        let position = stage.run(texture)?;
+        let position = match stage.run(texture, &mut self.draw_budget) {
+            RunOutcome::Output(pos) => pos,
+            RunOutcome::Discard => return None,
+            RunOutcome::Exhausted => {
+                self.draw_exhausted = true;
+                return None;
+            }
+        };
         let mut data = Vec::new();
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
@@ -520,6 +607,9 @@ impl Program {
     pub(super) fn vertex(&mut self, texture: &Units, depth_range: [f32; 2], attributes: &[(&str, &[f32])])
         -> Option<([f32; 4], Vec<f32>, f32)>
     {
+        if self.draw_exhausted {
+            return None;
+        }
         let stage = &mut self.vertex;
         stage.reset_invocation(depth_range);
         for (name, var) in &stage.vars {
@@ -529,7 +619,14 @@ impl Program {
             if matches.next().is_some() || values.len() != var.ty.components() { return None; }
             stage.values[var.slot?][..values.len()].copy_from_slice(values);
         }
-        let position = stage.run(texture)?;
+        let position = match stage.run(texture, &mut self.draw_budget) {
+            RunOutcome::Output(pos) => pos,
+            RunOutcome::Discard => return None,
+            RunOutcome::Exhausted => {
+                self.draw_exhausted = true;
+                return None;
+            }
+        };
         let mut data = Vec::new();
         for &(src, _, len) in &self.varyings {
             data.extend_from_slice(&stage.values[src][..len]);
@@ -547,6 +644,9 @@ impl Program {
         point_coord: [f32; 2],
         mut inputs: impl Iterator<Item = f32>,
     ) -> Option<[f32; 4]> {
+        if self.draw_exhausted {
+            return None;
+        }
         self.fragment.reset_invocation(depth_range);
         if let Some(slot) = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot) {
             self.fragment.values[slot][..4].copy_from_slice(&frag_coord);
@@ -562,7 +662,14 @@ impl Program {
                 *value = inputs.next().expect("linked varying component");
             }
         }
-        self.fragment.run(texture)
+        match self.fragment.run(texture, &mut self.draw_budget) {
+            RunOutcome::Output(color) => Some(color),
+            RunOutcome::Discard => None,
+            RunOutcome::Exhausted => {
+                self.draw_exhausted = true;
+                None
+            }
+        }
     }
 }
 
@@ -646,11 +753,19 @@ mod tests {
 
     #[test]
     fn reject_nonconstant_bounds_index_writes_and_unbounded_expansion() {
-        for header in ["i<n;i++", "i<2;i=i+1", "i<2;i--", "i<257;i++"] {
+        for header in ["i<n;i++", "i<2;i=i+1"] {
             let source = format!("precision highp float;void main(){{int n=2;
                 for(int i=0;{header}){{gl_FragColor=vec4(1.);}}}}");
             assert!(Program::link(VERTEX, &source).is_none());
         }
+        let inf = "precision highp float;void main(){for(int i=0;i<2;i--){gl_FragColor=vec4(1.);}}";
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let p = Program::link(vs, inf).unwrap();
+        let mut ctx = Context::new(crate::Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
+        ctx.use_program(p);
+        let t0 = std::time::Instant::now();
+        assert!(ctx.draw_value_quad().is_none(), "non-terminating loop must exhaust per-draw budget");
+        assert!(t0.elapsed().as_secs_f64() < 1.0, "non-terminating loop took {:?}", t0.elapsed());
     }
 
     #[test]
@@ -971,6 +1086,71 @@ mod tests {
         assert_eq!(
             p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
             Some([0., 0., 0., 1.])
+        );
+    }
+
+    #[test]
+    fn per_draw_work_budget_bounds_nested_loops_and_bulk_copies() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let nested = "precision highp float;void main(){float s=0.;for(int i=0;i<256;i++)for(int j=0;j<256;j++)for(int k=0;k<256;k++)s+=.0001;gl_FragColor=vec4(s,0.,0.,1.);}";
+        let p = Program::link(vs, nested).unwrap();
+        let mut ctx = Context::new(crate::Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
+        ctx.use_program(p);
+        let t0 = std::time::Instant::now();
+        assert!(ctx.draw_value_quad().is_none(), "triple 256 loop must exhaust per-draw budget");
+        assert!(t0.elapsed().as_secs_f64() < 1.0, "triple 256 loop took {:?}", t0.elapsed());
+
+        let bulk = "precision highp float;
+            struct A{mat4 a,b,c,d;};
+            struct B{A a,b,c,d;};
+            struct C{B a,b,c,d;};
+            struct D{C a,b,c,d;};
+            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
+        let p2 = Program::link(vs, bulk).unwrap();
+        ctx.use_program(p2);
+        let t1 = std::time::Instant::now();
+        assert!(ctx.draw_value_quad().is_none(), "bulk struct copy loop must exhaust weighted per-draw budget");
+        assert!(t1.elapsed().as_secs_f64() < 1.0, "bulk copy loop took {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn wide_struct_equality_in_loops_exhausts_the_draw_budget() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let fields: String = (0..1000).map(|i| format!("vec4 f{i};")).collect();
+        let fs = format!("precision highp float;struct S{{{fields}}};
+            void main(){{S a;S b;float s=0.;
+            for(int i=0;i<256;i++)for(int j=0;j<256;j++){{if(a==b)s+=1.;}}
+            gl_FragColor=vec4(s);}}");
+        let mut ctx = Context::new(crate::Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
+        ctx.use_program(Program::link(vs, &fs).unwrap());
+        let t0 = std::time::Instant::now();
+        assert!(ctx.draw_value_quad().is_none());
+        assert!(t0.elapsed().as_secs_f64() < 1.0, "struct equality loop took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn struct_equality_compares_int_fields_by_type() {
+        let fs = "precision highp float;
+            struct S { int x; };
+            struct N { S s; ivec2 v; };
+            void main() {
+                S a = S(-1);
+                S b = S(-1);
+                S z = S(0);
+                S m = S(-2147483647 - 1);
+                N n1 = N(S(-1), ivec2(-1, 0));
+                N n2 = N(S(-1), ivec2(-1, -2147483647 - 1));
+                gl_FragColor = vec4(
+                    a == b ? 1. : 0.,
+                    z == m ? 1. : 0.,
+                    n1 == n2 ? 1. : 0.,
+                    a != b ? 0. : 1.
+                );
+            }";
+        let mut p = Program::link(VERTEX, fs).unwrap();
+        assert_eq!(
+            p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([1., 0., 0., 1.])
         );
     }
 }
