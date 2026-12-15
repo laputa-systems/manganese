@@ -1,6 +1,7 @@
 use rsa::pkcs1::{self, EncodeRsaPrivateKey};
+use pkcs8::der::asn1::AnyRef;
 use rsa::pkcs8::der::{Decode, asn1::Null};
-use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, PrivateKeyInfoRef, SubjectPublicKeyInfoRef, Version};
+use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey, SubjectPublicKeyInfoRef};
 use rsa::sha2::{Sha256, Sha384, Sha512};
 use rsa::traits::PublicKeyParts;
 use rsa::{BoxedUint, Oaep, Pkcs1v15Sign, PrivateKey, Pss, PublicKey};
@@ -10,6 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::jwk::{Expected, JwkKeyType};
 use crate::key::{GraviolaRng, permitted_usages, require_some_usage};
+use crate::private_key_info::ImportedPrivateKeyInfo;
 use crate::{Error, Extractability, HashAlgorithm, JsonWebKey, KeyUsage, digest};
 
 const MIN_MODULUS_BITS: usize = 512;
@@ -178,10 +180,11 @@ impl RsaPrivateKey {
 
     pub fn import_pkcs8(algorithm: RsaAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = permitted_usages(usages, algorithm.private_usages())?;
-        let info = PrivateKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
-        if info.version() != Version::V1 || info.algorithm.oid != pkcs1::ALGORITHM_OID
-            || info.algorithm.parameters.is_some_and(|value| value != Null.into()) { return Err(Error::Data); }
-        let components = pkcs1::RsaPrivateKeyRef::from_der(info.private_key.as_bytes()).map_err(|_| Error::Data)?;
+        let info = ImportedPrivateKeyInfo::from_der(der)?;
+        if info.algorithm.oid.as_bytes() != pkcs1::ALGORITHM_OID.as_bytes() || info.algorithm.parameters != Some(AnyRef::NULL) {
+            return Err(Error::Data);
+        }
+        let components = pkcs1::RsaPrivateKeyRef::from_der(info.private_key).map_err(|_| Error::Data)?;
         let key = checked_private_components(components)?;
         require_some_usage(&usages)?;
         Ok(Self { key, algorithm, extractable, usages })
@@ -276,8 +279,9 @@ impl RsaPublicKey {
     pub fn import_spki(algorithm: RsaAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = permitted_usages(usages, algorithm.public_usages())?;
         let info = SubjectPublicKeyInfoRef::from_der(der).map_err(|_| Error::Data)?;
-        if info.algorithm.oid != pkcs1::ALGORITHM_OID
-            || info.algorithm.parameters.is_some_and(|value| value != Null.into()) { return Err(Error::Data); }
+        if info.algorithm.oid != pkcs1::ALGORITHM_OID || info.algorithm.parameters != Some(Null.into()) {
+            return Err(Error::Data);
+        }
         let encoded = info.subject_public_key.as_bytes().ok_or(Error::Data)?;
         let components = pkcs1::RsaPublicKeyRef::from_der(encoded).map_err(|_| Error::Data)?;
         let key = public_components(components.modulus.as_bytes(), components.public_exponent.as_bytes())?;

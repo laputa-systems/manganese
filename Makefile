@@ -352,7 +352,7 @@ tls-handshake-anchor:
 .PHONY: tls-handshake-ml-dsa-anchor
 tls-handshake-ml-dsa-anchor:
 	mkdir -p .work/tmp
-	TMPDIR=$(CURDIR)/.work/tmp CARGO_TARGET_DIR=$(CURDIR)/.work/tmp/target RUSTC_WRAPPER=kache cargo build --locked --offline --target x86_64-unknown-linux-musl -p tls-client --example ml_dsa_peer
+	TMPDIR=$(CURDIR)/.work/tmp CARGO_TARGET_DIR=$(CURDIR)/.work/tmp/target RUSTC_WRAPPER=kache cargo build --locked --offline --target x86_64-unknown-linux-musl -p tls-client --example handshake_peer
 	python3 -B oracle/harness/tls-handshake/ml_dsa_anchor.py
 
 .PHONY: https-fixture

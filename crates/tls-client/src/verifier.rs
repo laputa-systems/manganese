@@ -1,13 +1,14 @@
 use std::fmt;
 use std::hash::Hasher;
 
-use cert_verify::{Curve, Digest, HandshakeKey, SignatureAlgorithm, TrustEntry, Verifier};
+use cert_verify::{Curve, Digest, HandshakeKey, HandshakeSignatureError, LeafKey, SignatureAlgorithm, TrustEntry, Verifier};
 use rustls::client::danger::{HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput};
-use rustls::crypto::{Identity, SignatureScheme, VerifiedIdentity};
+use rustls::crypto::kx::NamedGroup;
+use rustls::crypto::{CipherSuite, Identity, SignatureScheme, VerifiedIdentity};
 use rustls::error::{CertificateError, Error, OtherError, PeerMisbehaved};
 use rustls::SignerPublicKey;
 
-use crate::policy::VERIFY_SCHEMES;
+use crate::policy::{SUPPORTED_GROUPS, VERIFY_SCHEMES};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Version {
@@ -44,9 +45,49 @@ fn verify_signature(input: &SignatureVerificationInput<'_>, version: Version) ->
     let SignerPublicKey::X509(certificate) = input.signer else {
         return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
     };
-    match cert_verify::verify_handshake_signature(certificate, algorithm, key, input.message, input.signature.signature()) {
-        true => Ok(HandshakeSignatureValid::assertion()),
-        false => Err(Error::InvalidCertificate(CertificateError::BadSignature)),
+    cert_verify::verify_handshake_signature(certificate, algorithm, key, input.message, input.signature.signature())
+        .map(|()| HandshakeSignatureValid::assertion())
+        .map_err(|error| match error {
+            HandshakeSignatureError::KeyMismatch => wrong_key(),
+            HandshakeSignatureError::BadSignature => Error::InvalidCertificate(CertificateError::BadSignature),
+            HandshakeSignatureError::UnreadableCertificate => Error::InvalidCertificate(CertificateError::BadEncoding),
+        })
+}
+
+/// The server's key does not fit what was negotiated, which sends `illegal_parameter`.
+pub(crate) fn wrong_key() -> Error {
+    PeerMisbehaved::SignedKxWithWrongAlgorithm.into()
+}
+
+/// BoringSSL's `ssl_check_leaf_certificate`, which a TLS 1.2 client applies to the
+/// leaf key before it verifies the chain. A key it cannot read is left to that
+/// verification.
+pub(crate) fn suite_accepts_leaf(suite: CipherSuite, identity: &ServerIdentity<'_, '_>) -> bool {
+    let ecdsa = match suite {
+        CipherSuite::TLS13_AES_128_GCM_SHA256 | CipherSuite::TLS13_AES_256_GCM_SHA384 | CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => {
+            return true;
+        }
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => true,
+        _ => false,
+    };
+    let Identity::X509(certificates) = identity.identity else {
+        return true;
+    };
+    match cert_verify::leaf_key(&certificates.end_entity) {
+        None => true,
+        Some(LeafKey::Rsa) => !ecdsa,
+        Some(LeafKey::Ed25519) => ecdsa,
+        Some(LeafKey::Ec(curve)) => {
+            let group = match curve {
+                Curve::P256 => NamedGroup::secp256r1,
+                Curve::P384 => NamedGroup::secp384r1,
+                Curve::P521 => NamedGroup::secp521r1,
+            };
+            ecdsa && SUPPORTED_GROUPS.iter().any(|offered| offered.name() == group)
+        }
+        Some(LeafKey::MlDsa) => false,
     }
 }
 

@@ -17,7 +17,7 @@ mod verify;
 pub use ct::{SctHashAlgorithm, SctSignatureAlgorithm, SctStatus, SignedCertificateTimestamp};
 #[doc(inline)]
 pub use path::SctOrigin;
-pub use handshake::{HandshakeKey, verify_handshake_signature};
+pub use handshake::{HandshakeKey, HandshakeSignatureError, LeafKey, leaf_key, verify_handshake_signature};
 pub use keys::{Curve, sha256};
 pub use path::CtCompliance;
 pub use signature::{Digest, SignatureAlgorithm};

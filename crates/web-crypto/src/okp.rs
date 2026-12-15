@@ -2,11 +2,12 @@ use graviola::key_agreement::x25519;
 use graviola::signing::eddsa::{Ed25519SigningKey, Ed25519VerifyingKey};
 use pkcs8::der::asn1::{BitStringRef, OctetStringRef};
 use pkcs8::der::{Decode, Encode};
-use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef, Version};
+use pkcs8::{AlgorithmIdentifierRef, ObjectIdentifier, PrivateKeyInfo, SubjectPublicKeyInfoRef};
 use zeroize::Zeroizing;
 
 use crate::jwk::{Expected, JwkKeyType};
 use crate::key::{permitted_usages, require_some_usage};
+use crate::private_key_info::ImportedPrivateKeyInfo;
 use crate::{CryptoKey, DerivedKeyAlgorithm, Error, Extractability, JsonWebKey, KeyUsage, mask_partial_byte, subtle_crypto};
 
 /// Web Crypto algorithms whose keys use the JWK OKP representation.
@@ -190,8 +191,8 @@ impl OkpPrivateKey {
     /// Imports the RFC 8410 PKCS#8 private key for the selected algorithm.
     pub fn import_pkcs8(algorithm: OkpAlgorithm, der: &[u8], extractable: Extractability, usages: &[KeyUsage]) -> Result<Self, Error> {
         let usages = permitted_usages(usages, algorithm.private_usages())?;
-        let key = PrivateKeyInfo::from_der(der).map_err(|_| Error::Data)?;
-        if key.algorithm != algorithm.identifier() || key.version() != Version::V1 { return Err(Error::Data); }
+        let key = ImportedPrivateKeyInfo::from_der(der)?;
+        if key.algorithm != algorithm.identifier() { return Err(Error::Data); }
         let octets = OctetStringRef::from_der(key.private_key).map_err(|_| Error::Data)?;
         let material = PrivateMaterial::from_bytes(algorithm, octets.as_bytes())?;
         require_some_usage(&usages)?;

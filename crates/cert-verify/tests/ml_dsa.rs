@@ -1,6 +1,6 @@
 //! ML-DSA keys, certificates and signatures made with OpenSSL 3.5.
 
-use cert_verify::{HandshakeKey, SignatureAlgorithm, TrustEntry, TrustKind, Verifier, load_trust_data, verify_handshake_signature};
+use cert_verify::{HandshakeKey, HandshakeSignatureError, SignatureAlgorithm, TrustEntry, TrustKind, Verifier, load_trust_data, verify_handshake_signature};
 
 const HOST: &[u8] = b"verified.https.test";
 const TIME: i64 = 1_800_000_000;
@@ -29,7 +29,7 @@ fn parameter_sets() -> [ParameterSet; 3] {
     [parameter_set!(MlDsa44, "44"), parameter_set!(MlDsa65, "65"), parameter_set!(MlDsa87, "87")]
 }
 
-fn signed(set: &ParameterSet, algorithm: SignatureAlgorithm, message: &[u8], signature: &[u8]) -> bool {
+fn signed(set: &ParameterSet, algorithm: SignatureAlgorithm, message: &[u8], signature: &[u8]) -> Result<(), HandshakeSignatureError> {
     verify_handshake_signature(set.leaf, algorithm, HandshakeKey::Any, message, signature)
 }
 
@@ -45,15 +45,16 @@ fn a_handshake_signature_verifies_only_with_its_message_key_and_parameter_set() 
     for (index, set) in sets.iter().enumerate() {
         let other = &sets[(index + 1) % sets.len()];
         let algorithm = set.algorithm;
-        assert!(signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, set.signature), "{algorithm:?}");
+        let bad = Err(HandshakeSignatureError::BadSignature);
+        assert_eq!(signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, set.signature), Ok(()), "{algorithm:?}");
         for at in [0, set.signature.len() / 2, set.signature.len() - 1] {
-            assert!(!signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, &flipped(set.signature, at)), "{algorithm:?} byte {at}");
+            assert_eq!(signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, &flipped(set.signature, at)), bad, "{algorithm:?} byte {at}");
         }
-        assert!(!signed(set, algorithm, &flipped(CERTIFICATE_VERIFY_INPUT, 0), set.signature), "{algorithm:?}");
-        assert!(!signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, &set.signature[..set.signature.len() - 1]), "{algorithm:?}");
-        assert!(!signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, &[set.signature, &[0]].concat()), "{algorithm:?}");
-        assert!(!signed(set, other.algorithm, CERTIFICATE_VERIFY_INPUT, set.signature), "{algorithm:?}");
-        assert!(!signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, other.signature), "{algorithm:?}");
+        assert_eq!(signed(set, algorithm, &flipped(CERTIFICATE_VERIFY_INPUT, 0), set.signature), bad, "{algorithm:?}");
+        assert_eq!(signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, &set.signature[..set.signature.len() - 1]), bad, "{algorithm:?}");
+        assert_eq!(signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, &[set.signature, &[0]].concat()), bad, "{algorithm:?}");
+        assert_eq!(signed(set, other.algorithm, CERTIFICATE_VERIFY_INPUT, set.signature), Err(HandshakeSignatureError::KeyMismatch), "{algorithm:?}");
+        assert_eq!(signed(set, algorithm, CERTIFICATE_VERIFY_INPUT, other.signature), bad, "{algorithm:?}");
     }
 }
 
