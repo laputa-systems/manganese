@@ -60,7 +60,246 @@ pub(super) fn dot(n: usize, pair: impl Fn(usize) -> (f32, f32)) -> f32 {
     })
 }
 
-fn eval_unary_float(name: &str) -> Option<fn(f32) -> f32> {
+const PI: f32 = std::f32::consts::PI;
+const DEG_TO_RAD: f32 = PI / 180.0;
+const RAD_TO_DEG: f32 = 180.0 / PI;
+const PI2: f32 = 0.15915494;
+const SIN5_A: f32 = 74.43889;
+const SIN5_B: f32 = -41.16937;
+const SIN5_C: f32 = 6.2823086;
+const LOG2_LN2: f32 = std::f32::consts::LN_2;
+
+fn min_sw(x: f32, y: f32) -> f32 {
+    if x < y { x } else { y }
+}
+
+fn max_sw(x: f32, y: f32) -> f32 {
+    if x > y { x } else { y }
+}
+
+fn sin5(x: f32) -> f32 {
+    let x2 = x * x;
+    ((SIN5_A * x2 + SIN5_B) * x2 + SIN5_C) * x
+}
+
+fn sw_sin(x: f32) -> f32 {
+    let x2 = x * -PI2 + 0.25;
+    let z = 0.25 - (x2 - x2.round_ties_even()).abs();
+    sin5(z)
+}
+
+fn sw_cos(x: f32) -> f32 {
+    let x2 = x * PI2;
+    let z = 0.25 - (x2 - x2.round_ties_even()).abs();
+    sin5(z)
+}
+
+fn sw_tan(x: f32) -> f32 {
+    sw_sin(x) / sw_cos(x)
+}
+
+fn asin_4_terms(x: f32) -> f32 {
+    let absx = x.abs();
+    let poly = 1.5707288 + absx * (-0.2121144 + absx * (0.0742610 + absx * -0.0187293));
+    let r = 1.5707964 - (1.0 - absx).sqrt() * poly;
+    f32::from_bits(r.to_bits() | (x.to_bits() & 0x80000000))
+}
+
+fn asin_8_terms(x: f32) -> f32 {
+    let absx = x.abs();
+    let poly = std::f32::consts::FRAC_PI_2
+        + absx
+            * (-0.2145988
+                + absx
+                    * (0.08897899
+                        + absx
+                            * (-0.050174305
+                                + absx
+                                    * (0.03089188
+                                        + absx
+                                            * (-0.017088126
+                                                + absx * (0.006700901 + absx * -0.0012624911))))));
+    let r = 1.5707964 - (1.0 - absx).sqrt() * poly;
+    f32::from_bits(r.to_bits() | (x.to_bits() & 0x80000000))
+}
+
+fn sw_asin_highp(x: f32) -> f32 {
+    x.asin()
+}
+
+fn sw_asin_relaxed(x: f32) -> f32 {
+    asin_8_terms(x)
+}
+
+fn sw_acos(x: f32) -> f32 {
+    1.5707964 - asin_4_terms(x)
+}
+
+fn atan_01(x: f32) -> f32 {
+    let x2 = x * x;
+    x + x
+        * (x2
+            * (-0.33333147
+                + x2
+                    * (0.19993551
+                        + x2
+                            * (-0.142089
+                                + x2
+                                    * (0.10656264
+                                        + x2
+                                            * (-0.07528964
+                                                + x2
+                                                    * (0.042909614
+                                                        + x2
+                                                            * (-0.016165737
+                                                                + x2 * 0.0028662257))))))))
+}
+
+fn sw_atan(x: f32) -> f32 {
+    let absx = x.abs();
+    let o = absx >= 1.0;
+    let y = if o { 1.0 / absx } else { absx };
+    let theta = atan_01(y);
+    let r = if o { 1.5707964 - theta } else { theta };
+    f32::from_bits(r.to_bits() | (x.to_bits() & 0x80000000))
+}
+
+fn sw_atan2(y: f32, x: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let half_pi = 1.5707964_f32;
+    let quarter_pi = std::f32::consts::FRAC_PI_4;
+    let s = y < 0.0;
+    let mut theta = if s { -pi } else { 0.0 };
+    let x0 = f32::from_bits((y.to_bits() & 0x80000000) ^ x.to_bits());
+    let y0 = y.abs();
+    let q = x0 < 0.0;
+    if q {
+        theta += half_pi;
+    }
+    let (x1, y1) = if q { (y0, -x0) } else { (x0, y0) };
+    let o = y1 >= x1;
+    let (x2, y2) = if o { (y1, x1) } else { (x1, y1) };
+    let zero_x = x2 == 0.0;
+    let inf_y = y2.to_bits() & 0x7fffffff == 0x7f800000;
+    let atan2_theta = atan_01(y2 / x2);
+    let add = if !zero_x && !inf_y {
+        if o { half_pi - atan2_theta } else { atan2_theta }
+    } else if inf_y {
+        quarter_pi
+    } else {
+        0.0
+    };
+    theta += add;
+    let precision_loss = s && q && o && !inf_y;
+    if precision_loss { -atan2_theta } else { theta }
+}
+
+fn sw_exp2(x: f32) -> f32 {
+    let x0 = max_sw(min_sw(x, 128.0), f32::from_bits(0xC2FDFFFF));
+    let i = (x0 - 0.5).round_ties_even() as i32;
+    let ii = f32::from_bits((i.wrapping_add(127) << 23).cast_unsigned());
+    let f = x0 - i as f32;
+    let mut ff = f32::from_bits(0x3AF61905);
+    ff = ff * f + f32::from_bits(0x3C134806);
+    ff = ff * f + f32::from_bits(0x3D64AA23);
+    ff = ff * f + f32::from_bits(0x3E75EAD4);
+    ff = ff * f + f32::from_bits(0x3F31727B);
+    ff = ff * f + 1.0;
+    ii * ff
+}
+
+fn sw_log2(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let x1bits = ((bits & 0x7F800000) >> 8) | 1.0_f32.to_bits();
+    let mut x1 = (f32::from_bits(x1bits) - 1.4960938) * 256.0;
+    let x0 = f32::from_bits((bits & 0x007FFFFF) | 1.0_f32.to_bits());
+    let x2 = (9.5428179e-2 * x0 + 4.7779095e-1) * x0 + 1.9782813e-1;
+    let x3 = ((1.6618466e-2 * x0 + 2.0350508e-1) * x0 + 0.273829) * x0 + 0.04049669;
+    x1 += (x0 - 1.0) * (x2 / x3);
+    if bits == 0x7F800000 { x } else { x1 }
+}
+
+fn sw_exp(x: f32) -> f32 {
+    sw_exp2(std::f32::consts::LOG2_E * x)
+}
+
+fn sw_log(x: f32) -> f32 {
+    std::f32::consts::LN_2 * sw_log2(x)
+}
+
+fn sw_pow(x: f32, y: f32) -> f32 {
+    let l = sw_log2(x);
+    sw_exp2(l * y)
+}
+
+fn sw_sqrt(x: f32) -> f32 {
+    x.sqrt()
+}
+
+fn sw_inversesqrt(x: f32) -> f32 {
+    1.0 / sw_sqrt(x)
+}
+
+fn sw_abs(x: f32) -> f32 {
+    x.abs()
+}
+
+fn sw_sign(x: f32) -> f32 {
+    if x < 0.0 {
+        -1.0
+    } else if x > 0.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn sw_floor(x: f32) -> f32 {
+    x.floor()
+}
+
+fn sw_ceil(x: f32) -> f32 {
+    x.ceil()
+}
+
+fn sw_fract(x: f32) -> f32 {
+    min_sw(x - sw_floor(x), f32::from_bits(0x3F7FFFFF))
+}
+
+fn sw_radians(d: f32) -> f32 {
+    d * DEG_TO_RAD
+}
+
+fn sw_degrees(r: f32) -> f32 {
+    r * RAD_TO_DEG
+}
+
+fn eval_unary_float(name: &str, relaxed: bool) -> Option<fn(f32) -> f32> {
+    Some(match name {
+        "radians" => sw_radians,
+        "degrees" => sw_degrees,
+        "sin" => sw_sin,
+        "cos" => sw_cos,
+        "tan" => sw_tan,
+        "asin" => if relaxed { sw_asin_relaxed } else { sw_asin_highp },
+        "acos" => sw_acos,
+        "atan" => sw_atan,
+        "exp" => sw_exp,
+        "log" => sw_log,
+        "exp2" => sw_exp2,
+        "log2" => sw_log2,
+        "sqrt" => sw_sqrt,
+        "inversesqrt" => sw_inversesqrt,
+        "abs" => sw_abs,
+        "sign" => sw_sign,
+        "floor" => sw_floor,
+        "ceil" => sw_ceil,
+        "fract" => sw_fract,
+        _ => return None,
+    })
+}
+
+fn fold_unary_float(name: &str) -> Option<fn(f32) -> f32> {
     Some(match name {
         "radians" => |d| d * (std::f32::consts::PI / 180.),
         "degrees" => |r| r * (180. / std::f32::consts::PI),
@@ -73,11 +312,11 @@ fn eval_unary_float(name: &str) -> Option<fn(f32) -> f32> {
         "exp" => f32::exp,
         "log" => f32::ln,
         "exp2" => f32::exp2,
-        "log2" => f32::log2,
+        "log2" => |x| x.ln() / LOG2_LN2,
         "sqrt" => f32::sqrt,
-        "inversesqrt" => |x| x.sqrt().recip(),
+        "inversesqrt" => |x| 1.0 / x.sqrt(),
         "abs" => f32::abs,
-        "sign" => |a| if a == 0. { 0. } else { a.signum() },
+        "sign" => sw_sign,
         "floor" => f32::floor,
         "ceil" => f32::ceil,
         "fract" => |a| a - a.floor(),
@@ -94,7 +333,6 @@ pub(super) fn call_builtin(
 ) -> Option<BuiltinResult> {
     let prec = args.iter().fold(None, |acc, a| Precision::max(acc, a.2));
 
-    // Texture built-ins
     match (name, args) {
         ("texture2D", &[(BaseType::Sampler2D, s, sp, _), (BaseType::Vec(2), uv, _, _)])
         | ("texture2D", &[(BaseType::Sampler2D, s, sp, _), (BaseType::Vec(2), uv, _, _), (BaseType::Float, _, _, _)]) => {
@@ -181,7 +419,6 @@ pub(super) fn call_builtin(
         _ => {}
     }
 
-    // Vector relational built-ins
     match (name, args) {
         ("any", &[(BaseType::BVec(n), s, _, cv)]) => {
             let const_val = match cv {
@@ -310,7 +547,6 @@ pub(super) fn call_builtin(
         });
     }
 
-    // All remaining built-ins operate on float / vec2 / vec3 / vec4
     let &(tx, sx, _, cx) = args.first()?;
     let n = tx.is_float_gen()?;
     if args.iter().any(|a| a.0.is_float_gen().is_none()) {
@@ -318,7 +554,9 @@ pub(super) fn call_builtin(
     }
 
     if args.len() == 1 {
-        if let Some(f) = eval_unary_float(name) {
+        let relaxed = matches!(prec, Some(Precision::Low | Precision::Medium));
+        if let Some(f) = eval_unary_float(name, relaxed) {
+            let fold = fold_unary_float(name)?;
             let const_val = match cx {
                 Some(ConstVal::Float(a, _)) => {
                     let mut out = [0.; 16];
@@ -332,7 +570,7 @@ pub(super) fn call_builtin(
                         if undef {
                             diagnostics.warning(call_loc, "operation result is undefined for the values passed in", name);
                         }
-                        out[i] = f(a[i]);
+                        out[i] = fold(a[i]);
                     }
                     Some(ConstVal::Float(out, n))
                 }
@@ -456,12 +694,13 @@ pub(super) fn call_builtin(
                 });
             }
             "pow" | "atan" if tx == ty => {
-                let f: fn(f32, f32) -> f32 = if name == "pow" { f32::powf } else { f32::atan2 };
+                let fold: fn(f32, f32) -> f32 = if name == "pow" { f32::powf } else { f32::atan2 };
+                let is_pow = name == "pow";
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, _))) => {
                         let mut out = [0.; 16];
                         for i in 0..n {
-                            let undef = if name == "pow" {
+                            let undef = if is_pow {
                                 a[i] < 0. || (a[i] == 0. && b[i] <= 0.)
                             } else {
                                 a[i] == 0. && b[i] == 0.
@@ -469,7 +708,7 @@ pub(super) fn call_builtin(
                             if undef {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", name);
                             }
-                            out[i] = f(a[i], b[i]);
+                            out[i] = fold(a[i], b[i]);
                         }
                         Some(ConstVal::Float(out, n))
                     }
@@ -478,20 +717,29 @@ pub(super) fn call_builtin(
                 return Some(BuiltinResult {
                     ty: tx,
                     precision: prec,
-                    eval: Box::new(move |v, _| lanes(n, |i| f(v[sx][i], v[sy][i]))),
+                    eval: Box::new(move |v, _| lanes(n, |i| {
+                        let a = v[sx][i];
+                        let b = v[sy][i];
+                        if is_pow { sw_pow(a, b) } else { sw_atan2(a, b) }
+                    })),
                     const_val,
                 });
             }
             "min" | "max" | "mod" if compatible => {
-                let f: fn(f32, f32) -> f32 = match name {
+                let fold: fn(f32, f32) -> f32 = match name {
                     "min" => f32::min,
                     "max" => f32::max,
+                    _ => |a, b| a - b * (a / b).floor(),
+                };
+                let run: fn(f32, f32) -> f32 = match name {
+                    "min" => min_sw,
+                    "max" => max_sw,
                     _ => |a, b| a - b * (a / b).floor(),
                 };
                 let const_val = match (cx, cy) {
                     (Some(ConstVal::Float(a, _)), Some(ConstVal::Float(b, bn))) => {
                         let mut out = [0.; 16];
-                        for i in 0..n { out[i] = f(a[i], b[if bn == 1 { 0 } else { i }]); }
+                        for i in 0..n { out[i] = fold(a[i], b[if bn == 1 { 0 } else { i }]); }
                         Some(ConstVal::Float(out, n))
                     }
                     _ => None,
@@ -499,7 +747,7 @@ pub(super) fn call_builtin(
                 return Some(BuiltinResult {
                     ty: tx,
                     precision: prec,
-                    eval: Box::new(move |v, _| lanes(n, |i| f(v[sx][i], component(sy, ty, v, i)))),
+                    eval: Box::new(move |v, _| lanes(n, |i| run(v[sx][i], component(sy, ty, v, i)))),
                     const_val,
                 });
             }
@@ -519,7 +767,7 @@ pub(super) fn call_builtin(
                 return Some(BuiltinResult {
                     ty,
                     precision: prec,
-                    eval: Box::new(move |v, _| lanes(ny, |i| if v[sy][i] < component(sx, tx, v, i) { 0. } else { 1. })),
+                    eval: Box::new(move |v, _| lanes(ny, |i| if v[sy][i] >= component(sx, tx, v, i) { 1. } else { 0. })),
                     const_val,
                 });
             }
@@ -562,7 +810,7 @@ pub(super) fn call_builtin(
                             if lo[k] > hi[k] {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "clamp");
                             }
-                            out[i] = a[i].max(lo[k]).min(hi[k]);
+                            out[i] = min_sw(max_sw(a[i], lo[k]), hi[k]);
                         }
                         Some(ConstVal::Float(out, n))
                     }
@@ -572,7 +820,7 @@ pub(super) fn call_builtin(
                     ty: tx,
                     precision: prec,
                     eval: Box::new(move |v, _| lanes(n, |i| {
-                        v[sx][i].max(component(sy, ty, v, i)).min(component(sz, tz, v, i))
+                        min_sw(max_sw(v[sx][i], component(sy, ty, v, i)), component(sz, tz, v, i))
                     })),
                     const_val,
                 });
@@ -587,7 +835,7 @@ pub(super) fn call_builtin(
                             if e0[k] >= e1[k] {
                                 diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "smoothstep");
                             }
-                            let t = ((x[i] - e0[k]) / (e1[k] - e0[k])).clamp(0., 1.);
+                            let t = min_sw(max_sw((x[i] - e0[k]) / (e1[k] - e0[k]), 0.0), 1.0);
                             out[i] = t * t * (3. - 2. * t);
                         }
                         Some(ConstVal::Float(out, nz))
@@ -600,7 +848,7 @@ pub(super) fn call_builtin(
                     eval: Box::new(move |v, _| lanes(nz, |i| {
                         let e0 = component(sx, tx, v, i);
                         let e1 = component(sy, ty, v, i);
-                        let t = ((v[sz][i] - e0) / (e1 - e0)).clamp(0., 1.);
+                        let t = min_sw(max_sw((v[sz][i] - e0) / (e1 - e0), 0.0), 1.0);
                         t * t * (3. - 2. * t)
                     })),
                     const_val,

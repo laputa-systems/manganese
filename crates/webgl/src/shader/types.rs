@@ -164,7 +164,7 @@ pub(super) struct StructDef {
     pub contains_sampler: bool,
     pub contains_array: bool,
     pub nesting_depth: usize,
-    pub private_components: Option<u64>,
+    pub private_bytes: Option<u64>,
     pub uniform_bytes: Option<u64>,
     pub uniform_vectors: Option<u64>,
     pub sampler_count: Option<u64>,
@@ -181,14 +181,14 @@ impl StructDef {
         nesting_depth: usize,
         existing: &[StructDef],
     ) -> Self {
-        let mut private_components = Some(0u64);
+        let mut private_bytes = Some(0u64);
         let mut uniform_bytes = Some(0u64);
         let mut uniform_vectors = Some(0u64);
         let mut sampler_count = Some(0u64);
         let mut slot_count = Some(0usize);
         for f in &fields {
-            private_components = private_components.and_then(|s| {
-                s.checked_add(checked_private_components(f.ty, f.array_len, existing)?)
+            private_bytes = private_bytes.and_then(|s| {
+                s.checked_add(checked_private_bytes(f.ty, f.array_len, existing)?)
             });
             uniform_bytes = uniform_bytes.and_then(|s| {
                 s.checked_add(checked_uniform_bytes(f.ty, f.array_len, existing)?)
@@ -210,7 +210,7 @@ impl StructDef {
             contains_sampler,
             contains_array,
             nesting_depth,
-            private_components,
+            private_bytes,
             uniform_bytes,
             uniform_vectors,
             sampler_count,
@@ -271,13 +271,17 @@ pub(super) fn format_angle_type(
     }
 }
 
-pub(super) const MAX_PRIVATE_COMPONENTS: u64 = 16384;
-pub(super) const MAX_UNIFORM_BYTES: u64 = i32::MAX as u64;
+pub(super) const MAX_VARIABLE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(super) const MAX_PRIVATE_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_TOTAL_PRIVATE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(super) fn checked_private_components(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<u64> {
+pub(super) fn checked_private_bytes(ty: BaseType, array_len: Option<usize>, structs: &[StructDef]) -> Option<u64> {
     let base: u64 = match ty {
-        BaseType::Struct(id) => structs[id].private_components?,
-        _ => ty.components() as u64,
+        BaseType::Struct(id) => structs[id].private_bytes?,
+        BaseType::Mat(n) => (n as u64).checked_mul(n as u64)?.checked_mul(4)?,
+        BaseType::Vec(n) | BaseType::IVec(n) | BaseType::BVec(n) => (n as u64).checked_mul(4)?,
+        BaseType::Void | BaseType::Bool | BaseType::Int | BaseType::Float
+        | BaseType::Sampler2D | BaseType::SamplerCube => 4,
     };
     let count = array_len.unwrap_or(1) as u64;
     base.checked_mul(count)

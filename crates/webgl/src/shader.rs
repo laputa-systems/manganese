@@ -36,13 +36,21 @@ struct Variable {
     order: usize,
 }
 
+#[derive(Clone)]
+pub(super) struct DynamicTerm {
+    pub idx_slot: usize,
+    pub len: usize,
+    pub stride: usize,
+}
+
 enum Op {
     Set(usize, Eval),
     Charge(usize),
     Zero { dst: usize, count: usize },
     Copy { dst: usize, src: usize, count: usize },
     LoadIndexed { dst: usize, base: usize, elem_slots: usize, len: usize, idx_slot: usize },
-    StoreIndexed { base: usize, elem_slots: usize, len: usize, idx_slot: usize, src: usize },
+    LoadSlots { dst: usize, base: usize, terms: Vec<DynamicTerm>, count: usize },
+    StoreSlots { base: usize, terms: Vec<DynamicTerm>, src: usize, count: usize },
     Branch(usize, Vec<Op>, Vec<Op>),
     Loop {
         init: Vec<Op>,
@@ -68,7 +76,9 @@ enum Flow {
     Exhausted,
 }
 
-pub(super) const MAX_DRAW_WORK: usize = 5_000_000;
+pub(super) const MAX_DRAW_WORK: usize = 2_000_000;
+const MAX_EXECUTION_DEPTH: usize = 1024;
+const MAX_CALL_DEPTH: usize = 256;
 
 fn charge_work(budget: &mut usize, cost: usize) -> bool {
     let cost = cost.max(1);
@@ -80,160 +90,355 @@ fn charge_work(budget: &mut usize, cost: usize) -> bool {
     true
 }
 
-fn execute(
-    code: &[Op],
-    functions: &[Vec<Op>],
+fn dynamic_slot_address(values: &[Value], base: usize, terms: &[DynamicTerm]) -> usize {
+    let mut address = base;
+    for term in terms {
+        let raw = lane_to_i32(values[term.idx_slot][0]);
+        let index = raw.clamp(0, (term.len as i32).saturating_sub(1)) as usize;
+        address = address.saturating_add(index.saturating_mul(term.stride));
+    }
+    address
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopStage {
+    Init,
+    Cond,
+    Body,
+    Step,
+}
+
+#[derive(Clone, Copy)]
+enum ExecFrame<'a> {
+    Block { code: &'a [Op], pc: usize, call: bool },
+    Branch,
+    Call,
+    Loop {
+        cond_slot: usize,
+        cond_ops: &'a [Op],
+        step: &'a [Op],
+        body: &'a [Op],
+        stage: LoopStage,
+    },
+}
+
+fn execute<'a>(
+    code: &'a [Op],
+    functions: &'a [Vec<Op>],
     values: &mut [Value],
     texture: &Units,
     budget: &mut usize,
 ) -> Flow {
-    for op in code {
-        match op {
-            Op::Set(slot, eval) => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                if *slot < values.len() {
-                    values[*slot] = eval(values, texture);
+    let mut frames = vec![ExecFrame::Block { code, pc: 0, call: false }];
+    let mut depth = 0usize;
+    let mut call_depth = 0usize;
+    let mut flow = Flow::Next;
+    loop {
+        if flow != Flow::Next
+            && let Some(ExecFrame::Block { call, .. }) = frames.last()
+        {
+            let call = *call;
+            frames.pop();
+            depth = depth.saturating_sub(1);
+            if call {
+                call_depth -= 1;
+            }
+            continue;
+        }
+        let Some(frame) = frames.last_mut() else {
+            return flow;
+        };
+        match frame {
+            ExecFrame::Block { code, pc, .. } => {
+                if *pc < code.len() {
+                    let op = &code[*pc];
+                    *pc += 1;
+                    let mut exhausted = false;
+                    match op {
+                        Op::Set(slot, eval) => {
+                            if !charge_work(budget, 1) {
+                                exhausted = true;
+                            } else if *slot < values.len() {
+                                values[*slot] = eval(values, texture);
+                            }
+                        }
+                        Op::Charge(cost) => {
+                            if !charge_work(budget, *cost) {
+                                exhausted = true;
+                            }
+                        }
+                        Op::Zero { dst, count } => {
+                            if !charge_work(budget, *count) {
+                                exhausted = true;
+                            } else {
+                                let end = dst.saturating_add(*count).min(values.len());
+                                if *dst < end {
+                                    for v in &mut values[*dst..end] {
+                                        *v = [0.; 16];
+                                    }
+                                }
+                            }
+                        }
+                        Op::Copy { dst, src, count } => {
+                            if !charge_work(budget, *count) {
+                                exhausted = true;
+                            } else {
+                                for i in 0..*count {
+                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                        && d < values.len()
+                                        && s < values.len()
+                                    {
+                                        values[d] = values[s];
+                                    }
+                                }
+                            }
+                        }
+                        Op::LoadIndexed { dst, base, elem_slots, len, idx_slot } => {
+                            if !charge_work(budget, *elem_slots) {
+                                exhausted = true;
+                            } else {
+                                let raw = lane_to_i32(values[*idx_slot][0]);
+                                let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
+                                let src = base.saturating_add(idx.saturating_mul(*elem_slots));
+                                for i in 0..*elem_slots {
+                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                        && d < values.len()
+                                        && s < values.len()
+                                    {
+                                        values[d] = values[s];
+                                    }
+                                }
+                            }
+                        }
+                        Op::LoadSlots { dst, base, terms, count } => {
+                            if !charge_work(budget, *count) {
+                                exhausted = true;
+                            } else {
+                                let src = dynamic_slot_address(values, *base, terms);
+                                for i in 0..*count {
+                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                        && d < values.len()
+                                        && s < values.len()
+                                    {
+                                        values[d] = values[s];
+                                    }
+                                }
+                            }
+                        }
+                        Op::StoreSlots { base, terms, src, count } => {
+                            if !charge_work(budget, *count) {
+                                exhausted = true;
+                            } else {
+                                let dst = dynamic_slot_address(values, *base, terms);
+                                for i in 0..*count {
+                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                        && d < values.len()
+                                        && s < values.len()
+                                    {
+                                        values[d] = values[s];
+                                    }
+                                }
+                            }
+                        }
+                        Op::Branch(test, yes, no) => {
+                            if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
+                                exhausted = true;
+                            } else {
+                                let branch = if values[*test][0] != 0. { yes } else { no };
+                                depth += 1;
+                                frames.push(ExecFrame::Branch);
+                                frames.push(ExecFrame::Block { code: branch, pc: 0, call: false });
+                                continue;
+                            }
+                        }
+                        Op::Loop { init, cond_slot, cond_ops, step, body } => {
+                            if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
+                                exhausted = true;
+                            } else {
+                                depth += 1;
+                                frames.push(ExecFrame::Loop {
+                                    cond_slot: *cond_slot,
+                                    cond_ops,
+                                    step,
+                                    body,
+                                    stage: LoopStage::Init,
+                                });
+                                frames.push(ExecFrame::Block { code: init, pc: 0, call: false });
+                                continue;
+                            }
+                        }
+                        Op::Call(fid) => {
+                            if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH || call_depth + 1 > MAX_CALL_DEPTH {
+                                exhausted = true;
+                            } else {
+                                depth += 1;
+                                call_depth += 1;
+                                frames.push(ExecFrame::Call);
+                                frames.push(ExecFrame::Block { code: &functions[*fid], pc: 0, call: true });
+                                continue;
+                            }
+                        }
+                        Op::Break => {
+                            if !charge_work(budget, 1) {
+                                exhausted = true;
+                            } else {
+                                flow = Flow::Break;
+                            }
+                        }
+                        Op::Continue => {
+                            if !charge_work(budget, 1) {
+                                exhausted = true;
+                            } else {
+                                flow = Flow::Continue;
+                            }
+                        }
+                        Op::Return => {
+                            if !charge_work(budget, 1) {
+                                exhausted = true;
+                            } else {
+                                flow = Flow::Return;
+                            }
+                        }
+                        Op::Discard => {
+                            if !charge_work(budget, 1) {
+                                exhausted = true;
+                            } else {
+                                flow = Flow::Discard;
+                            }
+                        }
+                    }
+                    if exhausted {
+                        flow = Flow::Exhausted;
+                    }
+                    if flow != Flow::Next {
+                        let Some(ExecFrame::Block { call, .. }) = frames.pop() else {
+                            unreachable!();
+                        };
+                        depth = depth.saturating_sub(1);
+                        if call {
+                            call_depth -= 1;
+                        }
+                    }
+                } else {
+                    let Some(ExecFrame::Block { call, .. }) = frames.pop() else {
+                        unreachable!();
+                    };
+                    depth = depth.saturating_sub(1);
+                    if call {
+                        call_depth -= 1;
+                    }
+                    flow = Flow::Next;
                 }
             }
-            Op::Charge(cost) => {
-                if !charge_work(budget, *cost) {
-                    return Flow::Exhausted;
+            ExecFrame::Branch => {
+                frames.pop();
+                if flow == Flow::Next {
+                    flow = Flow::Next;
                 }
             }
-            Op::Zero { dst, count } => {
-                if !charge_work(budget, *count) {
-                    return Flow::Exhausted;
+            ExecFrame::Call => {
+                frames.pop();
+                if matches!(flow, Flow::Next | Flow::Return) {
+                    flow = Flow::Next;
                 }
-                let end = dst.saturating_add(*count).min(values.len());
-                if *dst < end {
-                    for v in &mut values[*dst..end] {
-                        *v = [0.; 16];
+            }
+            ExecFrame::Loop { cond_slot, cond_ops, step, body, stage } => {
+                let cond_slot = *cond_slot;
+                let cond_ops = *cond_ops;
+                let step = *step;
+                let body = *body;
+                let stage = *stage;
+                if flow != Flow::Next && !(stage == LoopStage::Body && matches!(flow, Flow::Break | Flow::Continue)) {
+                    frames.pop();
+                    continue;
+                }
+                match stage {
+                    LoopStage::Init => {
+                        if flow != Flow::Next {
+                            frames.pop();
+                            continue;
+                        }
+                        if depth + 1 > MAX_EXECUTION_DEPTH {
+                            frames.pop();
+                            flow = Flow::Exhausted;
+                            continue;
+                        }
+                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                            *stage = LoopStage::Cond;
+                        }
+                        depth += 1;
+                        frames.push(ExecFrame::Block { code: cond_ops, pc: 0, call: false });
+                    }
+                    LoopStage::Cond => {
+                        if flow != Flow::Next {
+                            frames.pop();
+                            continue;
+                        }
+                        if !charge_work(budget, 1) {
+                            frames.pop();
+                            flow = Flow::Exhausted;
+                            continue;
+                        }
+                        if values[cond_slot][0] == 0. {
+                            frames.pop();
+                            flow = Flow::Next;
+                            continue;
+                        }
+                        if depth + 1 > MAX_EXECUTION_DEPTH {
+                            frames.pop();
+                            flow = Flow::Exhausted;
+                            continue;
+                        }
+                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                            *stage = LoopStage::Body;
+                        }
+                        depth += 1;
+                        frames.push(ExecFrame::Block { code: body, pc: 0, call: false });
+                    }
+                    LoopStage::Body => {
+                        if flow == Flow::Break {
+                            frames.pop();
+                            flow = Flow::Next;
+                            continue;
+                        }
+                        if flow == Flow::Continue {
+                            flow = Flow::Next;
+                        }
+                        if flow != Flow::Next {
+                            frames.pop();
+                            continue;
+                        }
+                        if depth + 1 > MAX_EXECUTION_DEPTH {
+                            frames.pop();
+                            flow = Flow::Exhausted;
+                            continue;
+                        }
+                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                            *stage = LoopStage::Step;
+                        }
+                        depth += 1;
+                        frames.push(ExecFrame::Block { code: step, pc: 0, call: false });
+                    }
+                    LoopStage::Step => {
+                        if flow != Flow::Next {
+                            frames.pop();
+                            continue;
+                        }
+                        if depth + 1 > MAX_EXECUTION_DEPTH {
+                            frames.pop();
+                            flow = Flow::Exhausted;
+                            continue;
+                        }
+                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                            *stage = LoopStage::Cond;
+                        }
+                        depth += 1;
+                        frames.push(ExecFrame::Block { code: cond_ops, pc: 0, call: false });
                     }
                 }
-            }
-            Op::Copy { dst, src, count } => {
-                if !charge_work(budget, *count) {
-                    return Flow::Exhausted;
-                }
-                for i in 0..*count {
-                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                        && d < values.len()
-                        && s < values.len()
-                    {
-                        values[d] = values[s];
-                    }
-                }
-            }
-            Op::LoadIndexed { dst, base, elem_slots, len, idx_slot } => {
-                if !charge_work(budget, *elem_slots) {
-                    return Flow::Exhausted;
-                }
-                let raw = lane_to_i32(values[*idx_slot][0]);
-                let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
-                let src = base.saturating_add(idx.saturating_mul(*elem_slots));
-                for i in 0..*elem_slots {
-                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                        && d < values.len()
-                        && s < values.len()
-                    {
-                        values[d] = values[s];
-                    }
-                }
-            }
-            Op::StoreIndexed { base, elem_slots, len, idx_slot, src } => {
-                if !charge_work(budget, *elem_slots) {
-                    return Flow::Exhausted;
-                }
-                let raw = lane_to_i32(values[*idx_slot][0]);
-                let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
-                let dst = base.saturating_add(idx.saturating_mul(*elem_slots));
-                for i in 0..*elem_slots {
-                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                        && d < values.len()
-                        && s < values.len()
-                    {
-                        values[d] = values[s];
-                    }
-                }
-            }
-            Op::Branch(test, yes, no) => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                let branch = if values[*test][0] != 0. { yes } else { no };
-                let flow = execute(branch, functions, values, texture, budget);
-                if flow != Flow::Next {
-                    return flow;
-                }
-            }
-            Op::Loop { init, cond_slot, cond_ops, step, body } => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                let flow = execute(init, functions, values, texture, budget);
-                if flow != Flow::Next {
-                    return flow;
-                }
-                loop {
-                    if !charge_work(budget, 1) {
-                        return Flow::Exhausted;
-                    }
-                    let cflow = execute(cond_ops, functions, values, texture, budget);
-                    if cflow != Flow::Next {
-                        return cflow;
-                    }
-                    if values[*cond_slot][0] == 0. {
-                        break;
-                    }
-                    match execute(body, functions, values, texture, budget) {
-                        Flow::Next | Flow::Continue => {}
-                        Flow::Break => break,
-                        other => return other,
-                    }
-                    let sflow = execute(step, functions, values, texture, budget);
-                    if sflow != Flow::Next {
-                        return sflow;
-                    }
-                }
-            }
-            Op::Call(fid) => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                match execute(&functions[*fid], functions, values, texture, budget) {
-                    Flow::Next | Flow::Return => {}
-                    other => return other,
-                }
-            }
-            Op::Break => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                return Flow::Break;
-            }
-            Op::Continue => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                return Flow::Continue;
-            }
-            Op::Return => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                return Flow::Return;
-            }
-            Op::Discard => {
-                if !charge_work(budget, 1) {
-                    return Flow::Exhausted;
-                }
-                return Flow::Discard;
             }
         }
     }
-    Flow::Next
 }
 
 enum RunOutcome {
@@ -402,6 +607,7 @@ pub struct Program {
     vertex: Stage,
     fragment: Stage,
     varyings: Vec<(usize, usize, usize)>,
+    attrib_locations: [Option<String>; 16],
     draw_budget: usize,
     draw_exhausted: bool,
 }
@@ -432,32 +638,47 @@ impl Program {
         self.draw_exhausted
     }
 
+    /// Bind an active vertex attribute name to a location for location-based draws.
+    pub fn bind_attrib_location(&mut self, location: usize, name: &str) -> Option<()> {
+        if location >= self.attrib_locations.len() {
+            return None;
+        }
+        for binding in &mut self.attrib_locations {
+            if binding.as_deref() == Some(name) {
+                *binding = None;
+            }
+        }
+        self.attrib_locations[location] = Some(name.to_owned());
+        Some(())
+    }
+
     pub(super) fn vertex_by_location(&mut self, texture: &Units, depth_range: [f32; 2], locations: &[[f32; 4]])
         -> Option<([f32; 4], Vec<f32>, f32)>
     {
         if self.draw_exhausted {
             return None;
         }
+        let bindings = self.attrib_locations.clone();
         let stage = &mut self.vertex;
         stage.reset_invocation(depth_range);
-        // ANGLE attribute location assignment: position=0, texcoord=1, then lowest free slot for other active attributes
         let mut active: Vec<(&String, &Variable)> = stage.vars.iter()
             .filter(|(name, var)| var.storage == Storage::Attribute && stage.used_globals.contains(name.as_str()))
             .collect();
         active.sort_by_key(|(_, var)| var.order);
         let mut used_locs = [false; 16];
-        let mut assigned: Vec<(usize, usize, usize)> = Vec::new(); // (loc, slot, components)
-        let mut unbound: Vec<(usize, usize, usize)> = Vec::new(); // (slots_needed, slot, components)
+        let mut assigned: Vec<(usize, usize, usize)> = Vec::new();
+        let mut unbound: Vec<(usize, usize, usize)> = Vec::new();
         for (name, var) in active {
             let slot = var.slot?;
             let comps = var.ty.components();
             let slots_needed = var.ty.attribute_slots();
-            if name == "position" {
-                for l in 0..slots_needed.min(16) { used_locs[l] = true; }
-                assigned.push((0, slot, comps));
-            } else if name == "texcoord" {
-                for l in 1..(1 + slots_needed).min(16) { used_locs[l] = true; }
-                assigned.push((1, slot, comps));
+            let bound = bindings.iter().position(|binding| binding.as_deref() == Some(name.as_str()));
+            if let Some(loc) = bound
+                && loc.checked_add(slots_needed).is_some_and(|end| end <= 16)
+                && (loc..loc + slots_needed).all(|l| !used_locs[l])
+            {
+                used_locs[loc..loc + slots_needed].fill(true);
+                assigned.push((loc, slot, comps));
             } else {
                 unbound.push((slots_needed, slot, comps));
             }
@@ -466,7 +687,7 @@ impl Program {
             if let Some(loc) = (0..=16usize.saturating_sub(slots_needed))
                 .find(|&start| (start..start + slots_needed).all(|l| !used_locs[l]))
             {
-                for l in loc..loc + slots_needed { used_locs[l] = true; }
+                used_locs[loc..loc + slots_needed].fill(true);
                 assigned.push((loc, slot, comps));
             }
         }
@@ -676,7 +897,24 @@ impl Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Context;
+    use crate::{Context, Primitive};
+
+    fn draw_test_quad(context: &mut Context) -> Option<()> {
+        let quad = [
+            ([-1., -1., 0., 1.], [0., 0., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., 1., 0., 1.], [1., 1., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+        ];
+        let attributes: Vec<[(usize, &[f32]); 2]> = quad
+            .iter()
+            .map(|(clip, uv)| [(0, &clip[..]), (1, &uv[..])])
+            .collect();
+        let vertices: Vec<&[(usize, &[f32])]> = attributes.iter().map(|vertex| &vertex[..]).collect();
+        context.draw_primitives_by_location(Primitive::Triangles, &vertices)
+    }
 
     const VERTEX: &str = "
         attribute vec2 corner;
@@ -764,7 +1002,7 @@ mod tests {
         let mut ctx = Context::new(crate::Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
         ctx.use_program(p);
         let t0 = std::time::Instant::now();
-        assert!(ctx.draw_value_quad().is_none(), "non-terminating loop must exhaust per-draw budget");
+        assert!(draw_test_quad(&mut ctx).is_none(), "non-terminating loop must exhaust per-draw budget");
         assert!(t0.elapsed().as_secs_f64() < 1.0, "non-terminating loop took {:?}", t0.elapsed());
     }
 
@@ -1034,7 +1272,6 @@ mod tests {
 
     #[test]
     fn interpreter_semantics_reset_short_circuit_i32_and_builtins() {
-        // 1. Multi-fragment state reset: globals, function locals, unwritten gl_FragColor
         let mut p = Program::link(
             VERTEX,
             "precision highp float;float g=0.;float bump(){float x;x+=.25;return x;}void main(){g+=.5;gl_FragColor=vec4(g,bump(),0.,1.);}",
@@ -1046,7 +1283,6 @@ mod tests {
             );
         }
 
-        // 2. Ternary short-circuit (untaken assignment & discard do not execute)
         let mut p = Program::link(
             VERTEX,
             "precision highp float;float kill(){discard;return 1.;}void main(){float a=.5;float b=true?a:(a=.25);float c=false?kill():b;gl_FragColor=vec4(a,c,0.,1.);}",
@@ -1056,7 +1292,6 @@ mod tests {
             Some([0.5, 0.5, 0., 1.])
         );
 
-        // 3. Global initialized from uniform
         let mut p = Program::link(
             VERTEX,
             "precision highp float;uniform float u;float g=u;void main(){gl_FragColor=vec4(g,0.,0.,1.);}",
@@ -1067,7 +1302,6 @@ mod tests {
             Some([0.75, 0., 0., 1.])
         );
 
-        // 4. Runtime 32-bit i32 semantics: 2^24+1-2^24 == 1 and 65536*65536 == 0
         let mut p = Program::link(
             VERTEX,
             "precision highp float;uniform int u;void main(){int a=u+1-u;int b=65536;int c=b*b;gl_FragColor=vec4(float(a)*.5,float(c),0.,1.);}",
@@ -1078,7 +1312,6 @@ mod tests {
             Some([0.5, 0., 0., 1.])
         );
 
-        // 5. textureCube unbound returns (0,0,0,1)
         let mut p = Program::link(
             VERTEX,
             "precision highp float;uniform samplerCube c;void main(){gl_FragColor=textureCube(c,vec3(1.,0.,0.));}",
@@ -1097,7 +1330,7 @@ mod tests {
         let mut ctx = Context::new(crate::Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
         ctx.use_program(p);
         let t0 = std::time::Instant::now();
-        assert!(ctx.draw_value_quad().is_none(), "triple 256 loop must exhaust per-draw budget");
+        assert!(draw_test_quad(&mut ctx).is_none(), "triple 256 loop must exhaust per-draw budget");
         assert!(t0.elapsed().as_secs_f64() < 1.0, "triple 256 loop took {:?}", t0.elapsed());
 
         let bulk = "precision highp float;
@@ -1109,7 +1342,7 @@ mod tests {
         let p2 = Program::link(vs, bulk).unwrap();
         ctx.use_program(p2);
         let t1 = std::time::Instant::now();
-        assert!(ctx.draw_value_quad().is_none(), "bulk struct copy loop must exhaust weighted per-draw budget");
+        assert!(draw_test_quad(&mut ctx).is_none(), "bulk struct copy loop must exhaust weighted per-draw budget");
         assert!(t1.elapsed().as_secs_f64() < 1.0, "bulk copy loop took {:?}", t1.elapsed());
     }
 
@@ -1124,7 +1357,7 @@ mod tests {
         let mut ctx = Context::new(crate::Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
         ctx.use_program(Program::link(vs, &fs).unwrap());
         let t0 = std::time::Instant::now();
-        assert!(ctx.draw_value_quad().is_none());
+        assert!(draw_test_quad(&mut ctx).is_none());
         assert!(t0.elapsed().as_secs_f64() < 1.0, "struct equality loop took {:?}", t0.elapsed());
     }
 
@@ -1153,4 +1386,200 @@ mod tests {
             Some([1., 0., 0., 1.])
         );
     }
+    fn evaluate_fragment(shader: &str) -> Option<[f32; 4]> {
+        let mut program = Program::link(VERTEX, shader)?;
+        program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter())
+    }
+
+    #[test]
+    fn variable_size_limits_and_constructors_match_angle() {
+        let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
+        let [v, _, _] = Program::diagnostics("void main(){float a[16383];gl_Position=vec4(a[0]);}", fs);
+        assert!(v.0, "{}", v.1);
+        let [v, _, _] = Program::diagnostics("void main(){float a[16384];gl_Position=vec4(a[0]);}", fs);
+        assert_eq!(v.1, "ERROR: 0:1: 'a' : Size of declared private variable exceeds implementation-defined limit\n");
+
+        let [v, _, _] = Program::diagnostics("uniform vec4 a[134217727];void main(){gl_Position=vec4(1.);}", fs);
+        assert!(v.0, "{}", v.1);
+        let [v, _, _] = Program::diagnostics("uniform vec4 a[134217728];void main(){gl_Position=a[0];}", fs);
+        assert_eq!(v.1, "ERROR: 0:1: 'a' : Size of declared variable exceeds implementation-defined limit\n");
+
+        let [v, _, _] = Program::diagnostics(
+            "void f(float x[100000]){gl_Position=vec4(x[0]);}void main(){gl_Position=vec4(1.);}",
+            fs,
+        );
+        assert_eq!(v.1, "ERROR: 0:1: 'x' : Size of declared private variable exceeds implementation-defined limit\n");
+
+        let declarations = |count: usize| {
+            (0..count).map(|i| format!("float a{i}[16383];")).collect::<String>()
+        };
+        let ok = format!("void main(){{{}gl_Position=vec4(a0[0]);}}", declarations(256));
+        let [v, _, _] = Program::diagnostics(&ok, fs);
+        assert!(v.0, "{}", v.1);
+        let over = format!("void main(){{{}gl_Position=vec4(a0[0]);}}", declarations(257));
+        let [v, _, _] = Program::diagnostics(&over, fs);
+        assert_eq!(v.1, "ERROR: 0:?: '' : Total size of declared private variables exceeds implementation-defined limit\n");
+
+        let [v, _, _] = Program::diagnostics(
+            "void main(){float[100000](0.);gl_Position=vec4(1.);}",
+            fs,
+        );
+        assert!(v.1.contains("ERROR: 0:1: '[]' : array constructor supported in GLSL ES 3.00 and above only\n"), "{}", v.1);
+        assert!(v.1.contains("Size of declared private variable exceeds implementation-defined limit"), "{}", v.1);
+        assert!(v.1.contains("ERROR: 0:1: 'constructor' : array constructor needs one argument per array element\n"), "{}", v.1);
+
+        let [v, _, _] = Program::diagnostics(
+            "struct S{float a[46341];};struct T{S a[46341];};void main(){T t;gl_Position=vec4(t.a[2].a[3]);}",
+            fs,
+        );
+        assert_eq!(v.1, "ERROR: 0:1: 't' : Size of declared variable exceeds implementation-defined limit\n");
+    }
+
+    #[test]
+    fn nested_dynamic_lvalues_compile_and_evaluate() {
+        let shader = "precision highp float;struct S{vec2 v;};void f(inout float x){x=.5;}void main(){
+            vec2 a[2];a[0]=vec2(0.);a[1]=vec2(.25,.25);
+            for(int i=0;i<2;i++)a[i][1]=.5;
+            mat3 m=mat3(0.);for(int i=0;i<3;i++)m[i][1]=.25;
+            S s[2];for(int i=0;i<2;i++)s[i].v[1]=.75;
+            vec3 b[2];for(int i=0;i<2;i++)f(b[i][2]);
+            gl_FragColor=vec4(a[1].x+a[1].y,m[1][1],s[1].v[1],b[1][2]);}";
+        assert_eq!(evaluate_fragment(shader), Some([0.75, 0.25, 0.75, 0.5]));
+
+        let shader = "precision highp float;void main(){mat3 m=mat3(0.);for(int i=1;i<2;i++){m[i][2]=.5;m[i][0]+=.25;}gl_FragColor=vec4(m[1][0],m[1][2],0.,1.);}";
+        assert_eq!(evaluate_fragment(shader), Some([0.25, 0.5, 0., 1.]));
+    }
+
+    #[test]
+    fn call_depth_limit_and_deep_control_flow_are_bounded() {
+        let chain = |count: usize| {
+            let mut fs = String::from("precision highp float;float f0(float x){return x;}");
+            for i in 1..count {
+                fs.push_str(&format!("float f{i}(float x){{return f{}(x);}}", i - 1));
+            }
+            fs.push_str(&format!("void main(){{gl_FragColor=vec4(f{}(1.),0.,0.,1.);}}", count - 1));
+            fs
+        };
+        let ok = chain(255);
+        let [_, f, l] = Program::diagnostics(VERTEX, &ok);
+        assert!(f.0 && l.0, "{}", f.1);
+        let over = chain(256);
+        let [_, f, _] = Program::diagnostics(VERTEX, &over);
+        assert_eq!(f.1, "ERROR: Call stack too deep (larger than 256) in function: main\n");
+
+        let source = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut functions = String::from("precision highp float;");
+                let depth = 100;
+                for i in 0..11 {
+                    functions.push_str(&format!("void f{i}(){{"));
+                    functions.push_str(&"if(true){".repeat(depth));
+                    if i > 0 {
+                        functions.push_str(&format!("f{}();", i - 1));
+                    }
+                    functions.push_str(&"}".repeat(depth));
+                    functions.push('}');
+                }
+                functions.push_str("void main(){f10();gl_FragColor=vec4(1.);}");
+                let mut program = Program::link(VERTEX, &functions).unwrap();
+                let start = std::time::Instant::now();
+                assert!(program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()).is_none());
+                assert!(start.elapsed().as_secs_f64() < 1.0);
+            })
+            .unwrap();
+        assert!(source.join().is_ok());
+    }
+
+    #[test]
+    fn transcendental_precision_matches_swiftshader_and_angle_folding() {
+        let draw = |fragment: &str, uniforms: &[(&str, &[f32])]| {
+            let mut program = Program::link(
+                "attribute vec4 position;void main(){gl_Position=position;}",
+                fragment,
+            ).unwrap();
+            for &(name, values) in uniforms {
+                program.uniform(name, values).unwrap();
+            }
+            let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            context.use_program(program);
+            context.clear([0; 4]);
+            assert!(draw_test_quad(&mut context).is_some());
+            context.read_pixels([0, 0, 1, 1]).unwrap()
+        };
+        assert_eq!(draw("precision highp float;void main(){gl_FragColor=vec4(sin(1000.)*.5+.5,0.,0.,1.);}", &[]), [233, 0, 0, 255]);
+        assert_eq!(draw("precision highp float;uniform float u;void main(){gl_FragColor=vec4(sin(u)*.5+.5,0.,0.,1.);}", &[("u", &[1000.])]), [233, 0, 0, 255]);
+        assert_eq!(draw("precision highp float;uniform float u;void main(){gl_FragColor=vec4(exp2(u)*.25,0.,0.,1.);}", &[("u", &[1.7])]), [207, 0, 0, 255]);
+        assert_eq!(draw("precision highp float;uniform float u;void main(){gl_FragColor=vec4(log2(u)*.25,0.,0.,1.);}", &[("u", &[3.5])]), [115, 0, 0, 255]);
+        assert_eq!(
+            draw("precision mediump float;uniform float u;void main(){float p=inversesqrt(u);gl_FragColor=vec4(fract(p*100000.),fract(p*1000.),0.,1.);}", &[("u", &[3.])]),
+            [7, 89, 0, 255],
+        );
+        assert_eq!(
+            draw("precision highp float;uniform float s;void main(){mat2 m=mat2(1.,2.,3.,4.);mat2 r=m/s;gl_FragColor=vec4(r[0],r[1]);}", &[("s", &[7.])]),
+            [36, 73, 109, 146],
+        );
+        let hash = draw(
+            "precision highp float;void main(){vec2 p=gl_FragCoord.xy/16.;float h1=fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);float h2=fract(sin(p.x*1000.+p.y*123.456)*43758.5453);float h3=fract(sin(dot(p*1000.,vec2(12.9898,78.233)))*43758.5453);gl_FragColor=vec4(h1,h2,h3,1.);}",
+            &[],
+        );
+        assert_eq!(hash, [169, 210, 212, 255]);
+        assert_eq!(
+            draw("precision highp float;void main(){gl_FragColor=vec4(fract(sin(-1234.5)*100.),fract(cos(5678.25)*100.),fract(exp2(-1234.5*.01)*100.),fract(log2(abs(5678.25))*100.));}", &[]),
+            [118, 48, 5, 31],
+        );
+    }
+
+    #[test]
+    fn bool_uniforms_normalize_nonzero_values() {
+        let fs = "precision highp float;uniform bool b;uniform bvec2 v;void main(){gl_FragColor=vec4(float(b),v.x?1.:0.,v.y?1.:0.,1.);}";
+        let mut program = Program::link(VERTEX, fs).unwrap();
+        program.uniform("b", &[-0.25]).unwrap();
+        program.uniform("v", &[0.5, -0.0]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([1., 1., 0., 1.])
+        );
+        program.uniform_i("b", &[-7]).unwrap();
+        program.uniform_i("v", &[0, 3]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([1., 0., 1., 1.])
+        );
+        program.uniform_i("b", &[0]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
+            Some([0., 0., 1., 1.])
+        );
+    }
+
+    #[test]
+    fn bind_attrib_location_and_location_draw_follow_bindings() {
+        let vs = "attribute vec2 first;attribute vec2 second;void main(){gl_Position=vec4(second,0.,1.);}";
+        let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let mut program = Program::link(vs, fs).unwrap();
+        assert!(program.bind_attrib_location(16, "first").is_none());
+        program.bind_attrib_location(0, "second").unwrap();
+        program.bind_attrib_location(1, "first").unwrap();
+        let mut context = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        context.use_program(program);
+        context.clear([0; 4]);
+        let quad = [
+            ([-1., -1., 0., 1.], [0., 0., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., 1., 0., 1.], [1., 1., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+        ];
+        let attributes: Vec<[(usize, &[f32]); 2]> = quad
+            .iter()
+            .map(|(clip, uv)| [(0, &clip[..]), (1, &uv[..])])
+            .collect();
+        let vertices: Vec<&[(usize, &[f32])]> = attributes.iter().map(|vertex| &vertex[..]).collect();
+        context.draw_primitives_by_location(Primitive::Triangles, &vertices).unwrap();
+        assert_eq!(context.read_pixels([2, 2, 1, 1]).unwrap(), [255, 0, 0, 255]);
+        assert_eq!(context.read_pixels([12, 12, 1, 1]).unwrap(), [255, 0, 0, 255]);
+    }
+
 }

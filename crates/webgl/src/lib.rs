@@ -403,26 +403,30 @@ impl Context {
         }
     }
 
-    /// Draw a full-screen 16x16 quad feeding clip-space xy to location 0 and uv to location 1.
-    pub fn draw_value_quad(&mut self) -> Option<()> {
+    /// Validate all vertices before assembling location-indexed non-indexed primitives.
+    pub fn draw_primitives_by_location(&mut self, mode: Primitive, attributes: &[&[(usize, &[f32])]]) -> Option<()> {
         self.program.begin_draw();
-        let tris = [
-            [([ -1., -1., 0., 1.], [0., 0., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.])],
-            [([  1.,  1., 0., 1.], [1., 1., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.])],
-        ];
-        for tri in tris {
-            let mut verts = Vec::with_capacity(3);
-            for (loc0, loc1) in tri {
-                let (clip, varyings, size) = self.program.vertex_by_location(&self.textures, self.depth_range, &[loc0, loc1])?;
-                if !clip.iter().all(|v| v.is_finite()) { return None; }
-                verts.push(Vertex { clip, varyings, size });
+        let mut vertices = Vec::with_capacity(attributes.len());
+        for inputs in attributes {
+            let mut locations = [[0., 0., 0., 1.]; 16];
+            let mut seen = 0u16;
+            for &(location, values) in *inputs {
+                if location >= 16 || values.len() > 4 || seen & (1 << location) != 0 {
+                    return None;
+                }
+                seen |= 1 << location;
+                locations[location] = [0., 0., 0., 1.];
+                locations[location][..values.len()].copy_from_slice(values);
             }
-            self.rasterize([&verts[0], &verts[1], &verts[2]]);
-            if self.program.draw_exhausted() {
+            let (clip, varyings, size) = self.program.vertex_by_location(&self.textures, self.depth_range, &locations)?;
+            if !clip.iter().all(|v| v.is_finite()) {
                 return None;
             }
+            vertices.push(Vertex { clip, varyings, size });
         }
-        Some(())
+        let indices: Vec<usize> = (0..vertices.len()).collect();
+        self.assemble(mode, &indices, |i| &vertices[i]);
+        (!self.program.draw_exhausted()).then_some(())
     }
 
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {

@@ -27,6 +27,48 @@ fn configure(context: &mut Context, bytes: &[u8], constant: [u8;4]) -> Option<()
     Some(())
 }
 
+fn apply_uniforms(program: &mut Program, spec: &str) -> Option<()> {
+    for entry in spec.split(';') {
+        if entry.is_empty() {
+            continue;
+        }
+        let (lhs, rhs) = entry.split_once('=')?;
+        let (kind, name) = lhs.split_once(':')?;
+        if !program.has_active_uniform(name) {
+            continue;
+        }
+        match kind {
+            "f1" | "f2" | "f3" | "f4" | "m2" => {
+                let values: Vec<f32> = rhs.split(',').map(|s| s.parse::<f32>().ok()).collect::<Option<_>>()?;
+                program.uniform(name, &values)?;
+            }
+            "i1" | "i2" | "i3" | "i4" => {
+                let values: Vec<i32> = rhs.split(',').map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+                program.uniform_i(name, &values)?;
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+fn draw_harness_quad(context: &mut Context) -> Option<()> {
+    let quad = [
+        ([-1., -1., 0., 1.], [0., 0., 0., 1.]),
+        ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+        ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+        ([1., 1., 0., 1.], [1., 1., 0., 1.]),
+        ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+        ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+    ];
+    let attributes: Vec<[(usize, &[f32]); 2]> = quad
+        .iter()
+        .map(|(clip, uv)| [(0, &clip[..]), (1, &uv[..])])
+        .collect();
+    let vertices: Vec<&[(usize, &[f32])]> = attributes.iter().map(|vertex| &vertex[..]).collect();
+    context.draw_primitives_by_location(Primitive::Triangles, &vertices)
+}
+
 fn render(request: &[u8]) -> Option<Vec<u8>> {
     if let Some((&251, source)) = request.split_first() {
         if !source.is_ascii() { return None; }
@@ -39,25 +81,13 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         let statuses = [u8::from(diag[0].0), u8::from(diag[1].0), u8::from(diag[2].0)];
         if statuses == [1, 1, 1] {
             let mut program = Program::link(vs, fs)?;
-            if !uni_spec.is_empty() {
-                for entry in uni_spec.split(';') {
-                    if entry.is_empty() { continue; }
-                    let (lhs, rhs) = entry.split_once('=')?;
-                    let (kind, name) = lhs.split_once(':')?;
-                    if !program.has_active_uniform(name) { continue; }
-                    if kind.starts_with('i') {
-                        let vals: Vec<i32> = rhs.split(',').map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
-                        program.uniform_i(name, &vals)?;
-                    } else {
-                        let vals: Vec<f32> = rhs.split(',').map(|s| s.parse::<f32>().ok()).collect::<Option<_>>()?;
-                        program.uniform(name, &vals)?;
-                    }
-                }
-            }
+            program.bind_attrib_location(0, "position")?;
+            program.bind_attrib_location(1, "texcoord")?;
+            apply_uniforms(&mut program, uni_spec)?;
             let mut context = Context::new(Texture::rgba8(1, 1, &[255, 128, 64, 255])?);
             context.use_program(program);
             context.clear([0, 0, 0, 0]);
-            context.draw_value_quad()?;
+            draw_harness_quad(&mut context)?;
             let mut response = Vec::with_capacity(3 + 1024);
             response.extend(statuses);
             response.extend(context.read_pixels([0, 0, 16, 16])?);
@@ -112,7 +142,7 @@ fn render(request: &[u8]) -> Option<Vec<u8>> {
         let mut program = Program::link(include_str!("transform.vert"), include_str!("modulate.frag"))?;
         program.uniform("transform", &[0.,1.,0.,0., -1.,0.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.])?;
         program.uniform("tint", &[r,g,b,a].map(|v| f32::from(v)/256.))?;
-        program.uniform("probe", &[-1., 1.0001220703125, 1., 0.9998779296875])?;
+        program.uniform("probe", &[-1., 1.0001221, 1., 0.9998779])?;
         context.use_program(program);
     }
     context.clear([r,g,b,a]);
@@ -188,4 +218,35 @@ fn main() -> io::Result<()> {
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_spec_uses_kind_prefix() {
+        let mut program = Program::link(
+            "attribute vec4 position;uniform float x;void main(){gl_Position=vec4(position.xy*(x+.5),position.z,position.w);}",
+            "precision highp float;uniform int i;uniform bool b;void main(){gl_FragColor=vec4(float(i)/4.,b?1.:0.,0.,1.);}",
+        ).unwrap();
+        apply_uniforms(&mut program, "f1:x=0.5;i1:i=3;i1:b=-2").unwrap();
+        let mut context = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        context.use_program(program);
+        context.clear([0; 4]);
+        draw_harness_quad(&mut context).unwrap();
+        assert_eq!(context.read_pixels([0, 0, 1, 1]).unwrap(), [191, 255, 0, 255]);
+
+        let mut program = Program::link(
+            "attribute vec4 position;void main(){gl_Position=position;}",
+            "precision highp float;uniform int i;void main(){gl_FragColor=vec4(float(i)/4.,0.,0.,1.);}",
+        ).unwrap();
+        apply_uniforms(&mut program, "i9:i=3").unwrap();
+        let mut context = Context::new(Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        context.use_program(program);
+        context.clear([0; 4]);
+        draw_harness_quad(&mut context).unwrap();
+        assert_eq!(context.read_pixels([0, 0, 1, 1]).unwrap(), [0, 0, 0, 255]);
+    }
+
 }
