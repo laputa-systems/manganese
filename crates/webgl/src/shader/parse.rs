@@ -158,7 +158,12 @@ impl<'a> Parser<'a> {
     fn parse_top_item(&mut self) -> Option<TopItem> {
         if self.peek().is_some_and(|t| t.text == "precision") {
             self.next_token()?;
-            let Some(prec) = self.parse_precision_opt() else { return self.syntax(); };
+            let Some(prec) = self.parse_precision_opt() else {
+                if let Some(t) = self.peek() && is_future_reserved(&t.text) {
+                    self.diagnostics.error(t.loc, "Illegal use of reserved word", &t.text);
+                }
+                return self.syntax();
+            };
             let ty_tok = self.next_token()?;
             self.expect(";")?;
             return Some(TopItem::Precision {
@@ -211,6 +216,13 @@ impl<'a> Parser<'a> {
         let _ = (&mut qualifier, &mut qual_loc);
 
         let ty = self.parse_type_spec(false)?;
+
+        if !invariant && qualifier == Qualifier::None && self.peek().is_some_and(|t| t.text == "[") {
+            let b_loc = self.next_token()?.loc;
+            let _ = self.parse_expr(0)?;
+            self.expect("]")?;
+            self.diagnostics.error(b_loc, "not supported", "first-class array");
+        }
 
         if self.eat(";") {
             return Some(TopItem::Var(VarDecl {
@@ -518,7 +530,12 @@ impl<'a> Parser<'a> {
             }
             "precision" => {
                 self.next_token()?;
-                let Some(prec) = self.parse_precision_opt() else { return self.syntax(); };
+                let Some(prec) = self.parse_precision_opt() else {
+                    if let Some(t) = self.peek() && is_future_reserved(&t.text) {
+                        self.diagnostics.error(t.loc, "Illegal use of reserved word", &t.text);
+                    }
+                    return self.syntax();
+                };
                 let ty_tok = self.next_token()?;
                 self.expect(";")?;
                 Some(Stmt::Precision {
@@ -669,6 +686,33 @@ impl<'a> Parser<'a> {
         }
         let qualifier = if self.eat("const") { Qualifier::Const } else { Qualifier::None };
         let ty = self.parse_type_spec(false)?;
+        if qualifier == Qualifier::None
+            && self.peek().is_some_and(|t| t.kind == Kind::Identifier)
+            && self.peek_n(1).is_some_and(|t| t.text == "(")
+        {
+            let name_tok = self.next_token()?;
+            self.check_decl_ident(name_tok)?;
+            self.expect("(")?;
+            if !self.eat(")") {
+                let mut depth = 1usize;
+                while depth > 0 {
+                    let t = self.next_token()?;
+                    if t.text == "(" {
+                        depth += 1;
+                    } else if t.text == ")" {
+                        depth -= 1;
+                    }
+                }
+            }
+            self.expect(";")?;
+            return Some(VarDecl {
+                invariant: false,
+                qualifier,
+                qual_loc,
+                ty,
+                declarators: Vec::new(),
+            });
+        }
         if self.eat(";") {
             return Some(VarDecl {
                 invariant: false,
