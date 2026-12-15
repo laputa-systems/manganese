@@ -559,6 +559,9 @@ pub(super) fn call_builtin(
                         let mut out = [0.; 16];
                         for i in 0..n {
                             let k = if ln == 1 { 0 } else { i };
+                            if lo[k] > hi[k] {
+                                diagnostics.warning(call_loc, "operation result is undefined for the values passed in", "clamp");
+                            }
                             out[i] = a[i].max(lo[k]).min(hi[k]);
                         }
                         Some(ConstVal::Float(out, n))

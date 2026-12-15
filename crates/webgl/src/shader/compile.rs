@@ -124,6 +124,7 @@ enum LValueTarget {
         len: usize,
         idx_slot: usize,
     },
+    Dummy,
 }
 
 fn stmts_have_return(stmts: &[Stmt]) -> bool {
@@ -441,7 +442,6 @@ impl<'a> Compiler<'a> {
             BaseType::Void => {
                 if explicit.is_some() {
                     self.diagnostics.error(loc, "illegal type for precision qualifier", "void");
-                    return None;
                 }
                 Some(None)
             }
@@ -490,6 +490,9 @@ impl<'a> Compiler<'a> {
                 if let Some(bt) = BaseType::parse_builtin(name) {
                     bt
                 } else if let Some(id) = self.lookup_struct(name) {
+                    if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl_") {
+                        self.diagnostics.error(spec.loc, "reserved built-in name", name);
+                    }
                     BaseType::Struct(id)
                 } else {
                     self.diagnostics.error(spec.loc, "syntax error", name);
@@ -507,7 +510,7 @@ impl<'a> Compiler<'a> {
 
     fn define_struct(&mut self, decl: &'a StructDecl) -> Option<usize> {
         if let Some((ref name, loc)) = decl.name {
-            self.check_identifier(name, loc)?;
+            let _ = self.check_identifier(name, loc);
             let is_global = self.scopes.len() == 1;
             let scope = self.scopes.last().unwrap();
             if scope.structs.contains_key(name)
@@ -557,7 +560,6 @@ impl<'a> Compiler<'a> {
                         &format!("Reference of struct type {sname} exceeds maximum allowed nesting level of 4"),
                         &fd.name,
                     );
-                    return None;
                 }
                 let array_len = if let Some((ref expr, bloc)) = fd.array_size {
                     contains_array = true;
@@ -599,6 +601,7 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let Some(n) = val.const_val.and_then(ConstVal::as_int) else {
+            self.diagnostics.error(loc, "constant expression required", "");
             self.diagnostics.error(loc, "array size must be a constant integer expression", "");
             return None;
         };
@@ -772,6 +775,8 @@ impl<'a> Compiler<'a> {
             let array_len = if let Some((ref expr, bloc)) = d.array_size {
                 if storage == Storage::Attribute {
                     self.diagnostics.error(decl.qual_loc, "cannot declare arrays of this qualifier", "attribute");
+                } else if storage == Storage::Const {
+                    self.diagnostics.error(decl.qual_loc, "cannot declare arrays of this qualifier", "const");
                 }
                 Some(self.eval_array_size(expr, bloc)?)
             } else {
@@ -924,17 +929,10 @@ impl<'a> Compiler<'a> {
         if ret_ty.is_sampler() {
             let rtok = ret_ty.angle_name(&self.stage.structs);
             self.diagnostics.error(func.ret_ty.loc, &format!("{rtok}s can't be function return values"), &rtok);
-            if let Some(ref body) = func.body
-                && !body.iter().any(|s| matches!(s, Stmt::Return { value: Some(_), .. }))
-            {
-                self.diagnostics.error(func.name_loc, "Function does not return a value", &func.name);
-            }
-            return None;
         }
         if let BaseType::Struct(sid) = ret_ty && self.stage.structs[sid].contains_array {
             let rtok = ret_ty.angle_name(&self.stage.structs);
             self.diagnostics.error(func.ret_ty.loc, "structures containing arrays can't be function return values", &rtok);
-            return None;
         }
         let mut param_sigs = Vec::new();
         let mut param_names: Vec<Option<(String, Loc)>> = Vec::new();
@@ -1003,8 +1001,13 @@ impl<'a> Compiler<'a> {
         let func_id = if let Some(id) = existing_id {
             let prev = &self.functions[id];
             if prev.ret_ty != ret_ty {
-                let prev_tok = prev.ret_ty.angle_name(&self.stage.structs);
-                self.diagnostics.error(func.name_loc, "function must have the same return type in all of its declarations", &prev_tok);
+                let new_tok = match ret_ty.scalar_base() {
+                    Some(BaseType::Float) => "float".to_owned(),
+                    Some(BaseType::Int) => "int".to_owned(),
+                    Some(BaseType::Bool) => "bool".to_owned(),
+                    _ => ret_ty.angle_name(&self.stage.structs),
+                };
+                self.diagnostics.error(func.name_loc, "function must have the same return type in all of its declarations", &new_tok);
             }
             for (i, (a, b)) in prev.params.iter().zip(&param_sigs).enumerate() {
                 if a.qual != b.qual || a.is_const != b.is_const {
@@ -1023,7 +1026,6 @@ impl<'a> Compiler<'a> {
             }
             if func.body.is_some() && prev.defined {
                 self.diagnostics.error(func.name_loc, "function already has a body", &func.name);
-                return None;
             }
             id
         } else {
@@ -1376,7 +1378,40 @@ impl<'a> Compiler<'a> {
         }
         let (idx_ty, idx_prec) = self.resolve_type_spec(&decl.ty)?;
         if !matches!(idx_ty, BaseType::Int | BaseType::Float) {
-            self.diagnostics.error(for_loc, "Invalid init declaration", "for");
+            let tok = match idx_ty.scalar_base() {
+                Some(BaseType::Float) => "float".to_owned(),
+                Some(BaseType::Int) => "int".to_owned(),
+                Some(BaseType::Bool) => "bool".to_owned(),
+                _ => idx_ty.angle_name(&self.stage.structs),
+            };
+            self.diagnostics.error(decl.ty.loc, "Invalid type for loop index", &tok);
+            let d = &decl.declarators[0];
+            let slot_count = checked_slot_count(idx_ty, None, &self.stage.structs).unwrap_or(1).max(1);
+            let slot = self.alloc_slots(slot_count).unwrap_or(0);
+            self.push_scope();
+            self.scopes.last_mut().unwrap().vars.insert(
+                d.name.clone(),
+                VarSym {
+                    ty: idx_ty,
+                    array_len: None,
+                    precision: idx_prec,
+                    storage: Storage::Local,
+                    slot: Some(slot),
+                    slot_count,
+                    const_val: None,
+                    invariant: false,
+                },
+            );
+            let mut dummy = Vec::new();
+            if let Some(c) = cond {
+                let _ = self.compile_expr(c, &mut dummy);
+            }
+            self.diagnostics.error(for_loc, "Invalid condition", "for");
+            if let Some(s) = step {
+                let _ = self.compile_expr(s, &mut dummy);
+            }
+            self.diagnostics.error(for_loc, "Invalid expression", "for");
+            self.pop_scope();
             return None;
         }
         let d = &decl.declarators[0];
@@ -1760,10 +1795,23 @@ impl<'a> Compiler<'a> {
                 let Some(var) = self.lookup_var(name).cloned() else {
                     if self.lookup_struct(name).is_some() {
                         self.diagnostics.error(expr.loc, "syntax error", ")");
-                    } else {
-                        self.diagnostics.error(expr.loc, "undeclared identifier", name);
+                        return None;
                     }
-                    return None;
+                    self.diagnostics.error(expr.loc, "undeclared identifier", name);
+                    return Some(ValExpr {
+                        ty: BaseType::Float,
+                        array_len: None,
+                        slot: 0,
+                        slot_count: 1,
+                        precision: Some(Precision::High),
+                        is_const: true,
+                        has_call: false,
+                        storage: None,
+                        const_val: None,
+                        var: None,
+                        non_const_var: None,
+                        cmp_lhs: None,
+                    });
                 };
                 self.mark_used(name);
                 let is_const = var.storage == Storage::Const;
@@ -2626,7 +2674,13 @@ impl<'a> Compiler<'a> {
 
         if matches!(op, Lt | Le | Gt | Ge) {
             if a.ty != b.ty || !matches!(a.ty, BaseType::Int | BaseType::Float) || a.array_len.is_some() || b.array_len.is_some() {
-                if !matches!(a.ty, BaseType::Int | BaseType::Float) || !matches!(b.ty, BaseType::Int | BaseType::Float) || a.array_len.is_some() || b.array_len.is_some() {
+                if a.array_len.is_some() || b.array_len.is_some() {
+                    self.diagnostics.error(op_loc, "Invalid operation for arrays", op.as_str());
+                } else if matches!(a.ty, BaseType::Struct(_)) || matches!(b.ty, BaseType::Struct(_)) {
+                    self.diagnostics.error(op_loc, "Invalid operation for structs", op.as_str());
+                } else if a.ty == BaseType::Bool || b.ty == BaseType::Bool {
+                    self.diagnostics.error(op_loc, "comparison operator not defined for booleans", op.as_str());
+                } else if !matches!(a.ty, BaseType::Int | BaseType::Float) || !matches!(b.ty, BaseType::Int | BaseType::Float) {
                     self.diagnostics.error(op_loc, "comparison operator only defined for scalars", op.as_str());
                 }
                 self.binary_type_error(op, op_loc, a, b);
@@ -2983,6 +3037,9 @@ impl<'a> Compiler<'a> {
         if let Some(ty) = BaseType::parse_builtin(name) {
             if ty == BaseType::Void || ty.is_sampler() {
                 self.diagnostics.error(name_loc, "cannot construct this type", name);
+                if args.is_empty() {
+                    self.diagnostics.error(name_loc, "constructor does not have any arguments", "constructor");
+                }
                 return Some(ValExpr {
                     ty: BaseType::Float,
                     array_len: None,
@@ -3234,7 +3291,22 @@ impl<'a> Compiler<'a> {
             ExprKind::Ident(name) => {
                 let Some(var) = self.lookup_var(name).cloned() else {
                     self.diagnostics.error(expr.loc, "undeclared identifier", name);
-                    return None;
+                    self.diagnostics.error(op_loc, "l-value required (can't modify a const)", op_tok);
+                    let info = ValExpr {
+                        ty: BaseType::Float,
+                        array_len: None,
+                        slot: 0,
+                        slot_count: 1,
+                        precision: Some(Precision::High),
+                        is_const: true,
+                        has_call: false,
+                        storage: None,
+                        const_val: None,
+                        var: None,
+                        non_const_var: None,
+                        cmp_lhs: None,
+                    };
+                    return Some((LValueTarget::Dummy, info));
                 };
                 match var.storage {
                     Storage::Index => {
@@ -3251,7 +3323,11 @@ impl<'a> Compiler<'a> {
                         return None;
                     }
                     Storage::Uniform => {
-                        self.diagnostics.error(op_loc, &format!("l-value required (can't modify a uniform \"{name}\")"), op_tok);
+                        if name == "gl_DepthRange" {
+                            self.diagnostics.error(op_loc, "l-value required (can't modify gl_DepthRange \"gl_DepthRange\")", op_tok);
+                        } else {
+                            self.diagnostics.error(op_loc, &format!("l-value required (can't modify a uniform \"{name}\")"), op_tok);
+                        }
                         return None;
                     }
                     Storage::Attribute => {
@@ -3663,6 +3739,7 @@ impl<'a> Compiler<'a> {
                 })));
                 dst
             }
+            LValueTarget::Dummy => 0,
         })
     }
 
@@ -3671,6 +3748,7 @@ impl<'a> Compiler<'a> {
             LValueTarget::Static { slot, slot_count } => {
                 code.push(Op::Copy { dst: *slot, src: src_slot, count: *slot_count });
             }
+            LValueTarget::Dummy => {}
             LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset, .. } => {
                 code.push(Op::StoreIndexed {
                     base: *base + *field_offset,
