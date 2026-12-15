@@ -1029,6 +1029,15 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
         # Round 8 (r8) seen value cases
         ('r8-V15-nested-64-cube', vs,
          f('float s=0.;for(int i=0;i<64;i++)for(int j=0;j<64;j++)for(int k=0;k<64;k++)s+=1.;gl_FragColor=vec4(s/262144.,0.,0.,1.);'), ''),
+        ('r8-mat2-attribute',
+         'attribute mat2 position;varying highp vec4 v;void main(){v=vec4(position[0]*.5+.5,position[1]);gl_Position=vec4(position[0],0.,1.);}',
+         f('gl_FragColor=v;', 'varying highp vec4 v;'), ''),
+        ('r8-mat3-attribute',
+         'attribute mat3 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[1].y);gl_Position=vec4(position[0].xy,0.,1.);}',
+         f('gl_FragColor=v;', 'varying highp vec4 v;'), ''),
+        ('r8-mat4-attribute',
+         'attribute mat4 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[3].w);gl_Position=vec4(position[0].xy,0.,1.);}',
+         f('gl_FragColor=v;', 'varying highp vec4 v;'), ''),
     ]
     for name, v, frag, uni in cases:
         yield name, value_request(v, frag, uni)

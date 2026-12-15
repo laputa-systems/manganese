@@ -697,36 +697,43 @@ impl Program {
             .collect();
         active.sort_by_key(|(_, var)| var.order);
         let mut used_locs = [false; 16];
-        let mut assigned: Vec<(usize, usize, usize)> = Vec::new();
-        let mut unbound: Vec<(usize, usize, usize)> = Vec::new();
+        let mut assigned: Vec<(usize, usize, BaseType)> = Vec::new();
+        let mut unbound: Vec<(usize, usize, BaseType)> = Vec::new();
         for (name, var) in active {
             let slot = var.slot?;
-            let comps = var.ty.components();
-            let slots_needed = var.ty.attribute_slots();
+            let ty = var.ty;
+            let slots_needed = ty.attribute_slots();
             let bound = bindings.iter().position(|binding| binding.as_deref() == Some(name.as_str()));
             if let Some(loc) = bound
                 && loc.checked_add(slots_needed).is_some_and(|end| end <= 16)
                 && (loc..loc + slots_needed).all(|l| !used_locs[l])
             {
                 used_locs[loc..loc + slots_needed].fill(true);
-                assigned.push((loc, slot, comps));
+                assigned.push((loc, slot, ty));
             } else {
-                unbound.push((slots_needed, slot, comps));
+                unbound.push((slots_needed, slot, ty));
             }
         }
-        for (slots_needed, slot, comps) in unbound {
+        for (slots_needed, slot, ty) in unbound {
             if let Some(loc) = (0..=16usize.saturating_sub(slots_needed))
                 .find(|&start| (start..start + slots_needed).all(|l| !used_locs[l]))
             {
                 used_locs[loc..loc + slots_needed].fill(true);
-                assigned.push((loc, slot, comps));
+                assigned.push((loc, slot, ty));
             }
         }
-        for (loc, slot, comps) in assigned {
+        for (loc, slot, ty) in assigned {
             let default = [0., 0., 0., 1.];
-            let src = locations.get(loc).copied().unwrap_or(default);
-            let n = comps.min(4);
-            stage.values[slot][..n].copy_from_slice(&src[..n]);
+            if let BaseType::Mat(n) = ty {
+                for column in 0..n {
+                    let src = locations.get(loc + column).copied().unwrap_or(default);
+                    stage.values[slot][column * n..(column + 1) * n].copy_from_slice(&src[..n]);
+                }
+            } else {
+                let src = locations.get(loc).copied().unwrap_or(default);
+                let n = ty.components().min(4);
+                stage.values[slot][..n].copy_from_slice(&src[..n]);
+            }
         }
         let position = match stage.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(pos) => pos,
@@ -1408,6 +1415,45 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(draw_test_quad(&mut ctx).is_none());
         assert!(t0.elapsed().as_secs_f64() < 1.0, "struct equality loop took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn matrix_attributes_upload_each_column_from_its_location() {
+        let quad = [
+            ([-1., -1., 0., 1.], [0., 0., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., 1., 0., 1.], [1., 1., 0., 1.]),
+            ([-1., 1., 0., 1.], [0., 1., 0., 1.]),
+            ([1., -1., 0., 1.], [1., 0., 0., 1.]),
+        ];
+        let render = |vertex: &str| {
+            let fragment = "precision highp float;varying highp vec4 v;void main(){gl_FragColor=v;}";
+            let mut program = Program::link(vertex, fragment).unwrap();
+            program.bind_attrib_location(0, "position").unwrap();
+            program.bind_attrib_location(1, "texcoord").unwrap();
+            let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+            gl.use_program(program);
+            gl.clear([0; 4]);
+            let vertices: Vec<[(usize, &[f32]); 2]> = quad
+                .iter()
+                .map(|(clip, uv)| [(0, &clip[..]), (1, &uv[..])])
+                .collect();
+            let inputs: Vec<&[(usize, &[f32])]> = vertices.iter().map(|v| &v[..]).collect();
+            gl.draw_primitives_by_location(Primitive::Triangles, &inputs).unwrap();
+            gl.read_pixels([0, 0, 16, 16]).unwrap()
+        };
+        let matrix2 = "attribute mat2 position;varying highp vec4 v;void main(){v=vec4(position[0]*.5+.5,position[1]);gl_Position=vec4(position[0],0.,1.);}";
+        let vector2 = "attribute vec4 position;attribute vec4 texcoord;varying highp vec4 v;void main(){v=vec4(position.xy*.5+.5,texcoord.xy);gl_Position=vec4(position.xy,0.,1.);}";
+        assert_eq!(render(matrix2), render(vector2));
+
+        let matrix3 = "attribute mat3 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[1].y);gl_Position=vec4(position[0].xy,0.,1.);}";
+        let vector3 = "attribute vec4 position;attribute vec4 texcoord;varying highp vec4 v;void main(){v=vec4(position.x*.5+.5,texcoord.x,.5,texcoord.y);gl_Position=vec4(position.xy,0.,1.);}";
+        assert_eq!(render(matrix3), render(vector3));
+
+        let matrix4 = "attribute mat4 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[3].w);gl_Position=vec4(position[0].xy,0.,1.);}";
+        let vector4 = "attribute vec4 position;attribute vec4 texcoord;varying highp vec4 v;void main(){v=vec4(position.x*.5+.5,texcoord.x,.5,1.);gl_Position=vec4(position.xy,0.,1.);}";
+        assert_eq!(render(matrix4), render(vector4));
     }
 
     #[test]
