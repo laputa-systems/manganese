@@ -368,6 +368,29 @@ impl<'a> Compiler<'a> {
             self.diagnostics.error(loc, "syntax error", name);
             return None;
         }
+        if matches!(
+            name,
+            "gl_Position"
+                | "gl_PointSize"
+                | "gl_FragColor"
+                | "gl_FragData"
+                | "gl_FragCoord"
+                | "gl_FrontFacing"
+                | "gl_PointCoord"
+                | "gl_DepthRange"
+                | "gl_DepthRangeParameters"
+                | "gl_MaxVertexAttribs"
+                | "gl_MaxVertexUniformVectors"
+                | "gl_MaxVaryingVectors"
+                | "gl_MaxVertexTextureImageUnits"
+                | "gl_MaxCombinedTextureImageUnits"
+                | "gl_MaxTextureImageUnits"
+                | "gl_MaxFragmentUniformVectors"
+                | "gl_MaxDrawBuffers"
+        ) {
+            self.diagnostics.error(loc, "redeclaration of built-in is not allowed", name);
+            return None;
+        }
         if name.starts_with("gl_") || name.starts_with("webgl_") || name.starts_with("_webgl_") {
             self.diagnostics.error(loc, "reserved built-in name", name);
             return None;
@@ -490,7 +513,7 @@ impl<'a> Compiler<'a> {
                 max_child_depth = max_child_depth.max(child.nesting_depth);
             }
             for fd in &fdecl.declarators {
-                self.check_identifier(&fd.name, fd.loc)?;
+                let _ = self.check_identifier(&fd.name, fd.loc);
                 if !seen_fields.insert(fd.name.clone()) {
                     self.diagnostics.error(fd.loc, "Duplicate field name in structure", &fd.name);
                     return None;
@@ -547,8 +570,12 @@ impl<'a> Compiler<'a> {
             self.diagnostics.error(loc, "array size must be a constant integer expression", "");
             return None;
         };
-        if n <= 0 {
+        if n < 0 {
             self.diagnostics.error(loc, "array size must be non-negative", "");
+            return Some(1);
+        }
+        if n == 0 {
+            self.diagnostics.error(loc, "array size must be greater than zero", "");
             return Some(1);
         }
         Some(n as usize)
@@ -641,7 +668,9 @@ impl<'a> Compiler<'a> {
             return Some(());
         }
         if ty == BaseType::Void {
-            self.diagnostics.error(decl.ty.loc, "syntax error", "void");
+            for d in &decl.declarators {
+                self.diagnostics.error(d.loc, "illegal use of type 'void'", &d.name);
+            }
             return None;
         }
         let storage = match decl.qualifier {
@@ -729,30 +758,27 @@ impl<'a> Compiler<'a> {
                     self.diagnostics.error(eq_loc, "cannot initialize this type of qualifier", "=");
                     return None;
                 }
-                let rhs = self.compile_expr(init_expr, code)?;
-                if rhs.ty != ty || rhs.array_len != array_len {
-                    let target_str = format_angle_type(ty, prec, storage == Storage::Const, Some(storage), &self.stage.structs);
-                    if rhs.ty.components() != ty.components() && !matches!(ty, BaseType::Struct(_)) {
-                        self.diagnostics.error(eq_loc, "dimension mismatch", "=");
-                    }
-                    self.diagnostics.error(
-                        eq_loc,
-                        &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
-                        "=",
-                    );
-                    return None;
-                }
-                if storage == Storage::Const {
-                    if !rhs.is_const {
-                        self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
-                        return None;
-                    }
-                    const_val = rhs.const_val;
-                    if let Some(cv) = const_val {
-                        self.stage.values[slot] = cv.to_value();
-                    }
-                } else {
-                    if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
+                if let Some(rhs) = self.compile_expr(init_expr, code) {
+                    if rhs.ty != ty || rhs.array_len != array_len {
+                        let target_str = format_angle_type(ty, prec, storage == Storage::Const, Some(storage), &self.stage.structs);
+                        if rhs.ty.components() != ty.components() && !matches!(ty, BaseType::Struct(_)) {
+                            self.diagnostics.error(eq_loc, "dimension mismatch", "=");
+                        }
+                        self.diagnostics.error(
+                            eq_loc,
+                            &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
+                            "=",
+                        );
+                    } else if storage == Storage::Const {
+                        if !rhs.is_const {
+                            self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
+                        } else {
+                            const_val = rhs.const_val;
+                            if let Some(cv) = const_val {
+                                self.stage.values[slot] = cv.to_value();
+                            }
+                        }
+                    } else if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
                         self.diagnostics.error(eq_loc, "undefined operation for structs containing arrays", "=");
                         let target_str = format_angle_type(ty, prec, false, Some(storage), &self.stage.structs);
                         self.diagnostics.error(
@@ -760,20 +786,20 @@ impl<'a> Compiler<'a> {
                             &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
                             "=",
                         );
-                        return None;
-                    }
-                    if is_global && !rhs.is_const {
-                        if rhs.has_call {
-                            self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
-                            return None;
+                    } else {
+                        if is_global && !rhs.is_const {
+                            if rhs.has_call {
+                                self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
+                            } else {
+                                self.diagnostics.warning(
+                                    eq_loc,
+                                    "global variable initializers should be constant expressions (uniforms and globals are allowed in global initializers for legacy compatibility)",
+                                    "=",
+                                );
+                            }
                         }
-                        self.diagnostics.warning(
-                            eq_loc,
-                            "global variable initializers should be constant expressions (uniforms and globals are allowed in global initializers for legacy compatibility)",
-                            "=",
-                        );
+                        code.push(Op::Copy { dst: slot, src: rhs.slot, count: slot_count });
                     }
-                    code.push(Op::Copy { dst: slot, src: rhs.slot, count: slot_count });
                 }
             } else if storage == Storage::Const {
                 self.diagnostics.error(d.loc, "variables with qualifier 'const' must be initialized", &d.name);
@@ -815,9 +841,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_func(&mut self, func: &'a FuncDecl) -> Option<()> {
-        self.check_identifier(&func.name, func.name_loc)?;
+        let _ = self.check_identifier(&func.name, func.name_loc);
         if self.scopes[0].vars.contains_key(&func.name) || self.scopes[0].structs.contains_key(&func.name) {
-            self.diagnostics.error(func.name_loc, "redefinition", &func.name);
+            self.diagnostics.error(func.name_loc, "redefinition of a function", &func.name);
             return None;
         }
         let (ret_ty, ret_prec) = self.resolve_type_spec(&func.ret_ty)?;
@@ -829,6 +855,11 @@ impl<'a> Compiler<'a> {
         if ret_ty.is_sampler() {
             let rtok = ret_ty.angle_name(&self.stage.structs);
             self.diagnostics.error(func.ret_ty.loc, &format!("{rtok}s can't be function return values"), &rtok);
+            if let Some(ref body) = func.body
+                && !body.iter().any(|s| matches!(s, Stmt::Return { value: Some(_), .. }))
+            {
+                self.diagnostics.error(func.name_loc, "Function does not return a value", &func.name);
+            }
             return None;
         }
         if let BaseType::Struct(sid) = ret_ty && self.stage.structs[sid].contains_array {
@@ -978,7 +1009,7 @@ impl<'a> Compiler<'a> {
 
         let mut body_code = Vec::new();
         for stmt in stmts {
-            self.compile_stmt(stmt, &mut body_code)?;
+            let _ = self.compile_stmt(stmt, &mut body_code);
         }
 
         let used = std::mem::replace(&mut self.current_used_globals, prev_used);
@@ -995,7 +1026,7 @@ impl<'a> Compiler<'a> {
         let main_id = self.fn_by_name.get("main")
             .and_then(|ids| ids.iter().copied().find(|&id| self.functions[id].defined && self.functions[id].params.is_empty()));
         let Some(main_id) = main_id else {
-            self.diagnostics.error(Loc { file: 0, line: 1 }, "syntax error", "");
+            self.diagnostics.error(Loc { file: -1, line: -1 }, "Missing main()", "");
             return None;
         };
 
@@ -1091,7 +1122,7 @@ impl<'a> Compiler<'a> {
             Stmt::Block(stmts) => {
                 self.push_scope();
                 for s in stmts {
-                    self.compile_stmt(s, code)?;
+                    let _ = self.compile_stmt(s, code);
                 }
                 self.pop_scope();
                 Some(())
@@ -1245,7 +1276,13 @@ impl<'a> Compiler<'a> {
         code: &mut Vec<Op>,
     ) -> Option<()> {
         let Some(ForInit::Decl(decl)) = init else {
-            self.diagnostics.error(for_loc, "Missing init declaration", "for");
+            self.diagnostics.error(for_loc, "Invalid init declaration", "for");
+            if let Some(Expr { kind: ExprKind::Binary { lhs, .. }, .. }) = cond
+                && let ExprKind::Ident(n) = &lhs.kind
+            {
+                self.diagnostics.error(lhs.loc, "Expected loop index", n);
+                self.diagnostics.error(lhs.loc, "Expected loop index", n);
+            }
             return None;
         };
         if decl.qualifier != Qualifier::None || decl.declarators.len() != 1 {
@@ -1309,7 +1346,8 @@ impl<'a> Compiler<'a> {
 
         // Validate condition: must be `<loop_index> <relop> <const_expr>`
         let Some(cond_expr) = cond else {
-            self.diagnostics.error(for_loc, "Invalid condition", "for");
+            self.diagnostics.error(for_loc, "Missing condition", "for");
+            self.diagnostics.error(for_loc, "Infinite loop detected in the shader", "");
             self.pop_scope();
             return None;
         };
@@ -1386,7 +1424,7 @@ impl<'a> Compiler<'a> {
 
         // Validate step: i++, ++i, i--, --i, i += const, i -= const
         let Some(step_expr) = step else {
-            self.diagnostics.error(for_loc, "Invalid expression", "for");
+            self.diagnostics.error(for_loc, "Missing expression", "for");
             self.pop_scope();
             return None;
         };
@@ -2236,7 +2274,9 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
                 if let BaseType::Struct(id) = b.ty {
-                    let (offset, f) = self.find_struct_field(id, field, field_loc)?;
+                    let Some((offset, f)) = self.find_struct_field(id, field, field_loc) else {
+                        return Some(b);
+                    };
                     let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
                     let slot = if b.slot + offset + sc <= self.stage.values.len() {
                         b.slot + offset
@@ -2262,7 +2302,23 @@ impl<'a> Compiler<'a> {
                     self.diagnostics.error(field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
                     return None;
                 };
-                let indices = self.parse_swizzle(field, n, field_loc)?;
+                let Some(indices) = self.parse_swizzle(field, n, field_loc) else {
+                    let scalar = b.ty.scalar_base().unwrap();
+                    return Some(ValExpr {
+                        ty: scalar,
+                        array_len: None,
+                        slot: b.slot,
+                        slot_count: 1,
+                        precision: b.precision,
+                        is_const: false,
+                        has_call: b.has_call,
+                        storage: None,
+                        const_val: None,
+                        var: None,
+                        non_const_var: b.non_const_var,
+                        cmp_lhs: None,
+                    });
+                };
                 let scalar = b.ty.scalar_base().unwrap();
                 let res_ty = BaseType::make_vec(scalar, indices.len());
                 let idx_clone = indices.clone();
@@ -2777,7 +2833,7 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let b_args: Vec<_> = args.iter().map(|a| (a.ty, a.slot, a.precision, a.const_val)).collect();
-        if let Some(res) = call_builtin(name, self.vertex, &b_args) {
+        if let Some(res) = call_builtin(name, name_loc, self.vertex, &b_args, self.diagnostics) {
             let slot = self.alloc()?;
             code.push(Op::Set(slot, res.eval));
             return Some(ValExpr {

@@ -186,11 +186,24 @@ impl<'a> Parser<'a> {
             invariant = true;
         }
 
-        let (qualifier, qual_loc) = self.parse_storage_qualifier();
+        let (mut qualifier, mut qual_loc) = self.parse_storage_qualifier();
+        if qualifier == Qualifier::None
+            && self.peek().is_some_and(|t| Precision::parse(&t.text).is_some())
+            && self.peek_n(1).is_some_and(|t| matches!(t.text.as_str(), "const" | "attribute" | "uniform" | "varying"))
+        {
+            let q_tok = self.peek_n(1).unwrap();
+            self.diagnostics.error(
+                q_tok.loc,
+                "Precision qualifiers have to be after storage qualifiers.",
+                "qualifier sequence",
+            );
+            return None;
+        }
         if invariant && qualifier != Qualifier::Varying {
             self.diagnostics.error(start_loc, "Cannot be qualified as invariant.", "invariant");
             return None;
         }
+        let _ = (&mut qualifier, &mut qual_loc);
 
         let ty = self.parse_type_spec(false)?;
 
@@ -432,7 +445,7 @@ impl<'a> Parser<'a> {
     fn starts_local_decl(&self) -> bool {
         let Some(tok) = self.peek() else { return false };
         match tok.text.as_str() {
-            "const" | "struct" | "lowp" | "mediump" | "highp" => true,
+            "const" | "uniform" | "attribute" | "varying" | "struct" | "lowp" | "mediump" | "highp" => true,
             _ if self.is_type_name(&tok.text) => {
                 // Distinguish constructor call `vec4(...)` from declaration `vec4 x`
                 !self.peek_n(1).is_some_and(|t| t.text == "(")
@@ -594,6 +607,24 @@ impl<'a> Parser<'a> {
     fn parse_local_var_decl(&mut self) -> Option<VarDecl> {
         let Some(tok) = self.peek() else { return self.syntax(); };
         let qual_loc = tok.loc;
+        if matches!(tok.text.as_str(), "uniform" | "attribute" | "varying") {
+            let kw = tok.text.as_str();
+            self.diagnostics.error(qual_loc, "only allowed at global scope", kw);
+            self.diagnostics.error(qual_loc, "Local variables can only use the const storage qualifier.", kw);
+            self.diagnostics.error(qual_loc, "invalid qualifier combination", kw);
+            return None;
+        }
+        if Precision::parse(&tok.text).is_some()
+            && self.peek_n(1).is_some_and(|t| matches!(t.text.as_str(), "const" | "uniform" | "attribute" | "varying"))
+        {
+            let q_tok = self.peek_n(1).unwrap();
+            self.diagnostics.error(
+                q_tok.loc,
+                "Precision qualifiers have to be after storage qualifiers.",
+                "qualifier sequence",
+            );
+            return None;
+        }
         let qualifier = if self.eat("const") { Qualifier::Const } else { Qualifier::None };
         let ty = self.parse_type_spec(false)?;
         if self.eat(";") {
@@ -662,6 +693,10 @@ impl<'a> Parser<'a> {
             "*=" => AssignOp::Mul,
             "/=" => AssignOp::Div,
             "%=" => AssignOp::Mod,
+            "&=" | "|=" | "^=" | "<<=" | ">>=" => {
+                self.diagnostics.error(tok.loc, "bit-wise operator supported in GLSL ES 3.00 and above only", &tok.text);
+                return None;
+            }
             _ => return Some(lhs),
         };
         let op_loc = self.next_token()?.loc;
@@ -730,6 +765,10 @@ impl<'a> Parser<'a> {
                 "*" => (7, BinaryOp::Mul),
                 "/" => (7, BinaryOp::Div),
                 "%" => (7, BinaryOp::Mod),
+                "&" | "|" | "^" | "<<" | ">>" => {
+                    self.diagnostics.error(tok.loc, "bit-wise operator supported in GLSL ES 3.00 and above only", &tok.text);
+                    return None;
+                }
                 _ => break,
             };
             if prec < min_prec {
@@ -766,6 +805,10 @@ impl<'a> Parser<'a> {
                 "!" => Some(UnaryOp::Not),
                 "++" => Some(UnaryOp::PreInc),
                 "--" => Some(UnaryOp::PreDec),
+                "~" => {
+                    self.diagnostics.error(tok.loc, "bit-wise operator supported in GLSL ES 3.00 and above only", "~");
+                    return None;
+                }
                 _ => None,
             };
             let Some(op) = op else { break };
