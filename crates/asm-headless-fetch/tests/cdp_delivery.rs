@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -820,6 +820,117 @@ fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
         drop(service);
         relay.stop_and_join();
         assert!(network[1].contains("\"certificateTransparencyCompliance\":\"not-compliant\""), "{}", network[1]);
+    }
+}
+
+#[test]
+fn bounded_refused_attachment_closes_a_continuously_writing_origin() {
+    const BODY_LIMIT: usize = 4 * 1024 * 1024;
+    const OFFERED: usize = 4 * BODY_LIMIT;
+    for process in [false, true] {
+        let (completed, closed) = smol::channel::bounded(1);
+        let mut relay = spawn_relay(RelayMode::HttpOrigin { completed, run: |stream| {
+            let request = read_origin_request(stream);
+            assert!(request.starts_with("get /attachment "));
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Disposition: attachment\r\nContent-Type: application/zip\r\nContent-Length: {OFFERED}\r\n\r\n").unwrap();
+            let block = [b'x'; 64 * 1024];
+            let mut sent = 0;
+            while sent < OFFERED {
+                match stream.write(&block[..block.len().min(OFFERED - sent)]) {
+                    Ok(count) => { assert_ne!(count, 0); sent += count; }
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset) => break,
+                    Err(error) => panic!("unexpected origin write error: {error}"),
+                }
+            }
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "the origin observes the peer close");
+            assert!(sent < OFFERED, "the origin sent the entire response");
+        } });
+        let service = start_body_limit_service(&relay, process, None);
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Page.navigate","params":{"url":"http://forms.test/attachment"}}"#);
+        assert!(page.read_text().contains(r#""isDownload":true"#));
+        let outcome = completion(&service).outcome.expect_err("the refused body is abandoned");
+        assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
+        assert!(wait_signal(&closed), "the streaming origin observed abandonment");
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+    }
+}
+
+#[test]
+fn bounded_cache_repair_abandons_an_overlong_tail_and_retries() {
+    for process in [false, true] {
+        let (completed, requests) = smol::channel::bounded(4);
+        let origin = |run| RelayMode::HttpOrigin { completed: completed.clone(), run };
+        let mut relay = spawn_relay(RelayMode::Concurrent(vec![origin(|initial| {
+            let request = read_origin_request(initial);
+            assert!(!request.contains("\r\nrange:"));
+            initial.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"one\"\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\nabc").unwrap();
+        }), origin(|stream| {
+            let probe = read_origin_request(stream);
+            assert!(probe.contains("\r\nrange: bytes=3-3\r\n"), "{probe}");
+            stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-3/6\r\nContent-Length: 1\r\nETag: \"one\"\r\nConnection: close\r\n\r\nd").unwrap();
+        }), origin(|stream| {
+            let tail = read_origin_request(stream);
+            assert!(tail.contains("\r\nrange: bytes=3-5\r\n"), "{tail}");
+            stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 65536\r\nETag: \"one\"\r\nConnection: close\r\n\r\ndefextra").unwrap();
+            assert_eq!(stream.read(&mut [0]).unwrap(), 0, "the overlong tail is abandoned before EOF");
+        }), origin(|stream| {
+            let retry = read_origin_request(stream);
+            assert!(!retry.contains("\r\nrange:"), "{retry}");
+            stream.write_all(PAGE).unwrap();
+        })]));
+        let profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("repair-tail-{}-{process}", std::process::id()));
+        std::fs::create_dir(&profile).unwrap();
+        let service = start_body_limit_service(&relay, process, Some(profile.clone()));
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        for id in [1, 2] {
+            page.send_text(format!(r#"{{"id":{id},"method":"Page.navigate","params":{{"url":"http://forms.test/document"}}}}"#).as_bytes());
+            assert!(page.read_text().contains(&format!(r#""id":{id}"#)));
+            let outcome = completion(&service).outcome;
+            if id == 1 {
+                let error = outcome.expect_err("the first load leaves a truncated cache entry");
+                assert_eq!(error.net_error(), Some(http1::net_error::NetError::ContentLengthMismatch.code() as i32));
+            } else {
+                assert_eq!(outcome.unwrap().body, b"<!doctype html>ok!!!");
+            }
+        }
+        for _ in 0..4 { assert!(wait_signal(&requests), "the origin completed the expected request"); }
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+}
+
+fn read_origin_request(stream: &TcpStream) -> String {
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+    }
+    request.to_ascii_lowercase()
+}
+
+fn start_body_limit_service(relay: &asm_headless_fetch::test_support::Relay, process: bool,
+    profile: Option<std::path::PathBuf>) -> NavigationService {
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    if process {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
+        command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
+        let role = NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap();
+        if let Some(directory) = profile {
+            let profile = NavigationProfile { directory, disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
+            NavigationService::start_with_profile_and_network_role(address, profile, role).unwrap()
+        } else {
+            NavigationService::start_with_network_role(address, role).unwrap()
+        }
+    } else if let Some(profile) = profile {
+        NavigationService::start_with_profile(address, relay.address(), Arc::clone(relay.counter()), fixture_tls, profile).unwrap()
+    } else {
+        NavigationService::start(address, relay.address(), Arc::clone(relay.counter()), fixture_tls).unwrap()
     }
 }
 

@@ -382,7 +382,7 @@ async fn http_request_through(
                     let (egress, retained, spawn) = (&egress, &retained, &spawn);
                     async move {
                         let request = PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
-                        let private = Cdp::recording_identity();
+                        let private = Cdp::recording_cache_repair(read.tail_limit());
                         let gate = |status, _: &[(&[u8], &[u8])], _: &str, _: &str| read.action(status).into();
                         let response = fetch_prepared_events(egress, retained, relay, &request, log, &private, spawn, None, mode, Some(&gate)).await
                             .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))?;

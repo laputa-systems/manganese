@@ -273,7 +273,7 @@ impl PageNetwork {
                         let mut fields = RequestFields::from_info(request, process.headers.as_ref());
                         if process.uses_cookie_owner() { fields.expect_current_cookie_line(); }
                         let parameters = RequestParameters::Document { fields,
-                            transfer: DocumentTransfer::CacheRepair, capture_cache_body: false };
+                            transfer: DocumentTransfer::CacheRepair { tail_limit: read.tail_limit() }, capture_cache_body: false };
                         let identity = RefCell::new(None);
                         let reply = process.request(url, parameters, |response| {
                             let head = response.head;

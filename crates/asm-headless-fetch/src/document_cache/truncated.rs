@@ -67,8 +67,15 @@ impl Resume {
         let fields = stored.header_lines();
         let mime = cdp.stored_type(200, &fields, &self.prefix);
         let refused = cdp.refuses_download(&mime, &fields);
-        let read = if refused { RangeRead::Available } else { RangeRead::Complete };
-        let tail = fetch(range_request(base, &remainder, b"If-Range", &self.tag), read).await?;
+        let limit = usize::try_from(self.total - start).expect("repair fits within the cache entry limit");
+        let read = RangeRead::Tail { limit, refused };
+        let tail = match fetch(range_request(base, &remainder, b"If-Range", &self.tag), read).await {
+            Err(error) if error.net_error() == Some(http1::net_error::NetError::ContentLengthMismatch.code() as i32) => {
+                self.replace_entry(None, &[]);
+                return Ok(None);
+            }
+            result => result?,
+        };
         if tail.response.status == 200 { return Ok(Some(self.replacement(base, tail, cdp).await)); }
         let received = tail.response.body.len() as u64;
         if !valid_range_head(&tail.response, &remainder, self.total, &self.tag)

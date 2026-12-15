@@ -49,6 +49,10 @@ pub enum RelayMode {
     Capture {
         response: Vec<u8>,
     },
+    HttpOrigin {
+        run: fn(&mut StdTcpStream),
+        completed: AsyncSender<()>,
+    },
     Replay {
         response: Vec<u8>,
         hold_open: bool,
@@ -281,6 +285,13 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_ind
         forward(stream, *target, observations, stop);
         return;
     }
+    if let RelayMode::HttpOrigin { run, completed } = mode {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        run(stream);
+        let _ = completed.try_send(());
+        return;
+    }
     if let RelayMode::Capture { response } = mode {
         let captured = read_http_request(stream);
         *observations.request_bytes.lock().expect("request bytes lock") = captured;
@@ -338,6 +349,7 @@ fn handle_connection(stream: &mut StdTcpStream, mode: &RelayMode, connection_ind
         RelayMode::Concurrent(_) => unreachable!("the relay selected the tunnel script before accepting"),
         RelayMode::Forward(_) => unreachable!("the forwarding origin served the tunnel"),
         RelayMode::Capture { .. } => unreachable!("the capture mode answered above"),
+        RelayMode::HttpOrigin { .. } => unreachable!("the HTTP origin answered above"),
         RelayMode::Replay { .. } => unreachable!("the replay mode answered above"),
     }
 }

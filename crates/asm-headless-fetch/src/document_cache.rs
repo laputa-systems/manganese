@@ -27,14 +27,24 @@ pub(crate) struct RangeReply {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum RangeRead { Complete, Available }
+pub(crate) enum RangeRead {
+    Complete,
+    Tail { limit: usize, refused: bool },
+}
 
 impl RangeRead {
     pub(crate) fn action(self, status: i32) -> crate::resource_fetch::HeadAction {
         use crate::resource_fetch::HeadAction;
         match self {
-            Self::Available if status == 206 => HeadAction::ReadAvailable,
-            Self::Available | Self::Complete => HeadAction::Read,
+            Self::Tail { refused: true, .. } if status == 206 => HeadAction::ReadAvailable,
+            Self::Tail { .. } | Self::Complete => HeadAction::Read,
+        }
+    }
+
+    pub(crate) fn tail_limit(self) -> Option<usize> {
+        match self {
+            Self::Tail { limit, .. } => Some(limit),
+            Self::Complete => None,
         }
     }
 }
@@ -540,14 +550,17 @@ impl Flight {
 
     pub(crate) fn divert(&self) { self.diverted.replace(Diverted::Collecting(Vec::new())); }
 
-    pub(crate) fn collect(&self, chunk: &[u8]) {
+    pub(crate) fn collect(&self, chunk: &[u8]) -> bool {
         let mut diverted = self.diverted.borrow_mut();
-        let Diverted::Collecting(body) = &mut *diverted else { return; };
+        let Diverted::Collecting(body) = &mut *diverted else {
+            return !matches!(*diverted, Diverted::Unstorable);
+        };
         if chunk.len() > MAX_ENTRY_BYTES - body.len() {
             *diverted = Diverted::Unstorable;
-        } else {
-            body.extend_from_slice(chunk);
+            return false;
         }
+        body.extend_from_slice(chunk);
+        true
     }
 
     pub(crate) fn take_prefix(&self) -> Option<Vec<u8>> {

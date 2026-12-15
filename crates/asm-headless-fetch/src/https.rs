@@ -990,7 +990,7 @@ async fn https_request_through(
                 let (sessions, gate) = (*sessions, *gate);
                 let exchange = &exchange;
                 let result = repair.deliver(&info, cdp, |info, read| async move {
-                    let private = Cdp::recording_identity();
+                    let private = Cdp::recording_cache_repair(read.tail_limit());
                     let request = http1::client::PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
                     let mut kind = HttpsRequest::IsolatedDocument(&info, sessions);
                     let range_gate = |status, fields: &[(&[u8], &[u8])], protocol: &str, reason: &str| {
