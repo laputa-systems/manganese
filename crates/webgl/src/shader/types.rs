@@ -163,6 +163,7 @@ pub(super) struct StructDef {
     pub fields: Vec<StructField>,
     pub contains_sampler: bool,
     pub contains_array: bool,
+    pub nesting_depth: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -327,7 +328,7 @@ impl ConstVal {
                 for i in 0..n { out[i] = if a[i] { 1. } else { 0. }; }
             }
             Self::Int(a, n) => {
-                for i in 0..n { out[i] = a[i] as f32; }
+                for i in 0..n { out[i] = f32::from_bits(a[i].cast_unsigned()); }
             }
             Self::Float(a, n) => {
                 out[..n].copy_from_slice(&a[..n]);

@@ -66,10 +66,10 @@ fn check_interface_match_inner(
         return Err(format!("Field names of {parent_target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 5. Precision (for uniforms, non-struct, non-bool)
+    // 5. Precision (for uniforms, non-struct, non-bool, non-sampler)
     if check_precision
         && !both_struct
-        && !matches!(vs.ty, BaseType::Bool | BaseType::BVec(_))
+        && !matches!(vs.ty, BaseType::Bool | BaseType::BVec(_) | BaseType::Sampler2D | BaseType::SamplerCube)
         && vs.precision != fs.precision
     {
         return Err(format!("Precisions of {target} differ between VERTEX and FRAGMENT shaders.\n"));

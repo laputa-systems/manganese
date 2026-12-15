@@ -242,12 +242,13 @@ impl Plane {
         Self { origin: p[a], coefficients, depth }
     }
 
-    fn at(&self, center: [i32; 2]) -> (f32, impl Iterator<Item=f32> + '_) {
+    fn at(&self, center: [i32; 2]) -> (f32, f32, impl Iterator<Item=f32> + '_) {
         let x = center[0].wrapping_sub(self.origin[0]) as f32 / SUBPIXELS as f32;
         let y = center[1].wrapping_sub(self.origin[1]) as f32 / SUBPIXELS as f32;
         let eval = move |&[a,b,c]: &[f32;3]| x*a + (c+y*b);
-        let rhw = eval(&self.coefficients[0]).recip();
-        (eval(&self.depth), self.coefficients[1..].iter().map(move |v| eval(v)*rhw))
+        let rhw_inv = eval(&self.coefficients[0]);
+        let rhw = rhw_inv.recip();
+        (eval(&self.depth), rhw_inv, self.coefficients[1..].iter().map(move |v| eval(v)*rhw))
     }
 }
 
@@ -390,7 +391,7 @@ impl Context {
     }
 
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
-        let (clip, varyings, size) = self.program.vertex(&self.textures, inputs)?;
+        let (clip, varyings, size) = self.program.vertex(&self.textures, self.depth_range, inputs)?;
         clip.iter().all(|v| v.is_finite()).then_some(Vertex { clip, varyings, size })
     }
 
@@ -424,13 +425,48 @@ impl Context {
         let polygon = clip(corners);
         if polygon.len() < 3 { return; }
         let plane = Plane::setup(vertices, self.depth_range, mode);
+        let front_facing = match mode {
+            Primitive::Points | Primitive::Lines => true,
+            _ => {
+                let p = vertices.map(|v| project(v.clip));
+                let area = (p[1][0] - p[0][0]) as i64 * (p[2][1] - p[0][1]) as i64
+                    - (p[1][1] - p[0][1]) as i64 * (p[2][0] - p[0][0]) as i64;
+                area >= 0
+            }
+        };
+        let point_info = if mode == Primitive::Points {
+            let v = vertices[0];
+            let [cx, cy] = [
+                7.5 + v.clip[0] * reciprocal(v.clip[3]) * 8.,
+                7.5 + v.clip[1] * reciprocal(v.clip[3]) * 8.,
+            ];
+            let size = v.size.clamp(1., 1023.);
+            Some((cx, cy, size))
+        } else {
+            None
+        };
         let (xs, ys) = self.bounds();
         for y in ys {
             for x in xs.clone() {
                 let center = [SUBPIXELS*x as i32, SUBPIXELS*y as i32];
                 if !covers(&polygon, center) { continue; }
-                let (z, inputs) = plane.at(center);
-                let Some(color) = self.program.fragment(&self.textures, inputs) else { continue };
+                let (z, inv_w, inputs) = plane.at(center);
+                let frag_coord = [x as f32 + 0.5, y as f32 + 0.5, z, inv_w];
+                let point_coord = if let Some((cx, cy, size)) = point_info {
+                    let s = (0.5 + (x as f32 - cx) / size).clamp(0., 1.);
+                    let t = (0.5 - (y as f32 - cy) / size).clamp(0., 1.);
+                    [s, t]
+                } else {
+                    [0., 0.]
+                };
+                let Some(color) = self.program.fragment(
+                    &self.textures,
+                    self.depth_range,
+                    frag_coord,
+                    front_facing,
+                    point_coord,
+                    inputs,
+                ) else { continue };
                 self.fragment_output(x, y, z, color);
             }
         }

@@ -4,7 +4,33 @@ use super::ast::*;
 use super::types::{BaseType, Precision};
 use std::collections::HashMap;
 
-const MAX_PARSE_DEPTH: usize = 208;
+const MAX_STMT_DEPTH: usize = 208;
+const MAX_EXPR_DEPTH: usize = 256;
+
+fn is_future_reserved(word: &str) -> bool {
+    matches!(
+        word,
+        "asm" | "class" | "union" | "enum" | "typedef" | "template" | "this" | "packed"
+        | "goto" | "switch" | "default" | "inline" | "noinline" | "volatile" | "public"
+        | "static" | "extern" | "external" | "interface" | "flat" | "long" | "short"
+        | "double" | "half" | "fixed" | "unsigned" | "superp" | "input" | "output"
+        | "hvec2" | "hvec3" | "hvec4" | "dvec2" | "dvec3" | "dvec4" | "fvec2" | "fvec3" | "fvec4"
+        | "sampler1D" | "sampler3D" | "sampler1DShadow" | "sampler2DShadow"
+        | "sampler2DRect" | "sampler3DRect" | "sampler2DRectShadow"
+        | "sizeof" | "cast" | "namespace" | "using"
+    )
+}
+
+fn is_keyword(word: &str) -> bool {
+    BaseType::parse_builtin(word).is_some()
+        || matches!(
+            word,
+            "attribute" | "const" | "uniform" | "varying" | "break" | "continue" | "do"
+            | "for" | "while" | "if" | "else" | "in" | "out" | "inout" | "true" | "false"
+            | "lowp" | "mediump" | "highp" | "precision" | "invariant" | "discard"
+            | "return" | "struct"
+        )
+}
 
 pub(super) struct Parser<'a> {
     rest: &'a [Token],
@@ -66,6 +92,28 @@ impl<'a> Parser<'a> {
     fn syntax<T>(&mut self) -> Option<T> {
         let tok = self.peek().unwrap_or(self.eof);
         self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+        None
+    }
+
+    fn check_decl_ident(&mut self, tok: &Token) -> Option<()> {
+        if tok.kind != Kind::Identifier {
+            self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+            return None;
+        }
+        if is_future_reserved(&tok.text) {
+            self.diagnostics.error(tok.loc, "Illegal use of reserved word", &tok.text);
+            self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+            return None;
+        }
+        if is_keyword(&tok.text) {
+            self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+            return None;
+        }
+        Some(())
+    }
+
+    fn expr_too_complex<T>(&mut self) -> Option<T> {
+        self.diagnostics.global_error("Expression too complex.");
         None
     }
 
@@ -161,6 +209,7 @@ impl<'a> Parser<'a> {
             && self.peek_n(1).is_some_and(|t| t.text == "(")
         {
             let name_tok = self.next_token()?;
+            self.check_decl_ident(name_tok)?;
             let func = self.parse_func_tail(ty, name_tok.text.clone(), name_tok.loc)?;
             return Some(TopItem::Func(func));
         }
@@ -226,10 +275,7 @@ impl<'a> Parser<'a> {
     fn parse_struct_decl(&mut self) -> Option<StructDecl> {
         let name = if self.peek().is_some_and(|t| t.text != "{") {
             let n = self.next_token()?;
-            if n.kind != Kind::Identifier || BaseType::parse_builtin(&n.text).is_some() {
-                self.diagnostics.error(n.loc, "syntax error", &n.text);
-                return None;
-            }
+            self.check_decl_ident(n)?;
             Some((n.text.clone(), n.loc))
         } else {
             None
@@ -244,10 +290,7 @@ impl<'a> Parser<'a> {
             let mut declarators = Vec::new();
             loop {
                 let f_tok = self.next_token()?;
-                if f_tok.kind != Kind::Identifier {
-                    self.diagnostics.error(f_tok.loc, "syntax error", &f_tok.text);
-                    return None;
-                }
+                self.check_decl_ident(f_tok)?;
                 let array_size = if self.peek().is_some_and(|t| t.text == "[") {
                     let b_loc = self.next_token()?.loc;
                     let expr = self.parse_expr(0)?;
@@ -275,10 +318,7 @@ impl<'a> Parser<'a> {
         let mut decls = Vec::new();
         loop {
             let tok = self.next_token()?;
-            if tok.kind != Kind::Identifier || BaseType::parse_builtin(&tok.text).is_some() {
-                self.diagnostics.error(tok.loc, "syntax error", &tok.text);
-                return None;
-            }
+            self.check_decl_ident(tok)?;
             let array_size = if self.peek().is_some_and(|t| t.text == "[") {
                 let b_loc = self.next_token()?.loc;
                 let expr = self.parse_expr(0)?;
@@ -330,10 +370,7 @@ impl<'a> Parser<'a> {
                     let ty = self.parse_type_spec(false)?;
                     let p_name = if self.peek().is_some_and(|t| t.text != "," && t.text != ")") {
                         let t = self.next_token()?;
-                        if t.kind != Kind::Identifier || BaseType::parse_builtin(&t.text).is_some() {
-                            self.diagnostics.error(t.loc, "syntax error", &t.text);
-                            return None;
-                        }
+                        self.check_decl_ident(t)?;
                         Some((t.text.clone(), t.loc))
                     } else {
                         None
@@ -400,7 +437,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_stmt(&mut self, depth: usize) -> Option<Stmt> {
-        if depth > MAX_PARSE_DEPTH {
+        if depth > MAX_STMT_DEPTH {
             return None;
         }
         let Some(tok) = self.peek() else { return self.syntax(); };
@@ -579,8 +616,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign(&mut self, depth: usize) -> Option<Expr> {
-        if depth > MAX_PARSE_DEPTH {
-            return None;
+        if depth >= MAX_EXPR_DEPTH {
+            return self.expr_too_complex();
         }
         let lhs = self.parse_ternary(depth)?;
         let Some(tok) = self.peek() else { return Some(lhs) };
@@ -609,6 +646,9 @@ impl<'a> Parser<'a> {
     fn parse_ternary(&mut self, depth: usize) -> Option<Expr> {
         let cond = self.parse_binary(1, depth)?;
         if self.peek().is_some_and(|t| t.text == "?") {
+            if depth + 1 >= MAX_EXPR_DEPTH {
+                return self.expr_too_complex();
+            }
             let q_loc = self.next_token()?.loc;
             let yes = self.parse_expr(depth + 1)?;
             self.expect(":")?;
@@ -627,10 +667,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binary(&mut self, min_prec: u8, depth: usize) -> Option<Expr> {
-        if depth > MAX_PARSE_DEPTH {
-            return None;
+        if depth >= MAX_EXPR_DEPTH {
+            return self.expr_too_complex();
         }
         let mut lhs = self.parse_unary(depth)?;
+        let mut chain = depth;
         while let Some(tok) = self.peek() {
             let (prec, op) = match tok.text.as_str() {
                 "||" => (1, BinaryOp::Or),
@@ -652,8 +693,12 @@ impl<'a> Parser<'a> {
             if prec < min_prec {
                 break;
             }
+            chain += 1;
+            if chain >= MAX_EXPR_DEPTH {
+                return self.expr_too_complex();
+            }
             let op_loc = self.next_token()?.loc;
-            let rhs = self.parse_binary(prec + 1, depth + 1)?;
+            let rhs = self.parse_binary(prec + 1, chain)?;
             lhs = Expr {
                 loc: lhs.loc,
                 kind: ExprKind::Binary {
@@ -668,8 +713,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self, depth: usize) -> Option<Expr> {
-        if depth > MAX_PARSE_DEPTH {
-            return None;
+        if depth >= MAX_EXPR_DEPTH {
+            return self.expr_too_complex();
         }
         let mut ops = Vec::new();
         while let Some(tok) = self.peek() {
@@ -682,13 +727,13 @@ impl<'a> Parser<'a> {
                 _ => None,
             };
             let Some(op) = op else { break };
-            if depth + ops.len() >= MAX_PARSE_DEPTH {
-                return None;
+            if depth + ops.len() >= MAX_EXPR_DEPTH {
+                return self.expr_too_complex();
             }
             let op_loc = self.next_token()?.loc;
             ops.push((op, op_loc));
         }
-        let mut expr = self.parse_postfix(depth)?;
+        let mut expr = self.parse_postfix(depth + ops.len())?;
         for (op, op_loc) in ops.into_iter().rev() {
             expr = Expr {
                 loc: op_loc,
@@ -700,12 +745,17 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self, depth: usize) -> Option<Expr> {
         let mut expr = self.parse_primary(depth)?;
+        let mut chain = depth;
         loop {
             let Some(tok) = self.peek() else { break };
             match tok.text.as_str() {
                 "[" => {
+                    chain += 1;
+                    if chain >= MAX_EXPR_DEPTH {
+                        return self.expr_too_complex();
+                    }
                     let bracket_loc = self.next_token()?.loc;
-                    let index = self.parse_expr(depth + 1)?;
+                    let index = self.parse_expr(chain)?;
                     self.expect("]")?;
                     expr = Expr {
                         loc: expr.loc,
@@ -717,6 +767,10 @@ impl<'a> Parser<'a> {
                     };
                 }
                 "." => {
+                    chain += 1;
+                    if chain >= MAX_EXPR_DEPTH {
+                        return self.expr_too_complex();
+                    }
                     self.next_token()?;
                     let field_tok = self.next_token()?;
                     if field_tok.kind != Kind::Identifier {
@@ -733,6 +787,10 @@ impl<'a> Parser<'a> {
                     };
                 }
                 "++" | "--" => {
+                    chain += 1;
+                    if chain >= MAX_EXPR_DEPTH {
+                        return self.expr_too_complex();
+                    }
                     let op_tok = self.next_token()?;
                     let inc = op_tok.text == "++";
                     expr = Expr {
@@ -751,14 +809,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self, depth: usize) -> Option<Expr> {
-        if depth > MAX_PARSE_DEPTH {
-            return None;
+        if depth >= MAX_EXPR_DEPTH {
+            return self.expr_too_complex();
         }
         let tok = self.next_token()?;
         match tok.kind {
             Kind::Int => Some(Expr { loc: tok.loc, kind: ExprKind::IntLit(tok.text.clone()) }),
             Kind::Float => Some(Expr { loc: tok.loc, kind: ExprKind::FloatLit(tok.text.clone()) }),
             Kind::Identifier => {
+                if is_future_reserved(&tok.text) {
+                    self.diagnostics.error(tok.loc, "Illegal use of reserved word", &tok.text);
+                    self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+                    return None;
+                }
                 if tok.text == "true" {
                     return Some(Expr { loc: tok.loc, kind: ExprKind::BoolLit(true) });
                 }
@@ -792,8 +855,8 @@ impl<'a> Parser<'a> {
                 while self.peek().is_some_and(|t| t.text == "(") {
                     self.next_token()?;
                     parens += 1;
-                    if depth + parens > MAX_PARSE_DEPTH {
-                        return None;
+                    if depth + parens >= MAX_EXPR_DEPTH {
+                        return self.expr_too_complex();
                     }
                 }
                 let inner = self.parse_expr(depth + 1)?;
