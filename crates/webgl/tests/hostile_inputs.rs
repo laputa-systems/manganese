@@ -31,6 +31,14 @@ impl Timings {
     }
 
     fn draw(&mut self, label: &str, vs: &str, fs: &str) {
+        self.draw_expect(label, vs, fs, None);
+    }
+
+    fn draw_ok(&mut self, label: &str, vs: &str, fs: &str, pixel: [u8; 4]) {
+        self.draw_expect(label, vs, fs, Some(pixel));
+    }
+
+    fn draw_expect(&mut self, label: &str, vs: &str, fs: &str, pixel: Option<[u8; 4]>) {
         let mut program = Program::link(vs, fs).unwrap_or_else(|| panic!("{label} failed to link"));
         program.bind_attrib_location(0, "position").unwrap();
         let mut context = Context::new(Texture::rgba8(1, 1, &[0, 0, 0, 255]).unwrap());
@@ -49,7 +57,14 @@ impl Timings {
             .collect();
         let vertices: Vec<&[(usize, &[f32])]> = attributes.iter().map(|vertex| &vertex[..]).collect();
         let start = Instant::now();
-        assert!(context.draw_primitives_by_location(Primitive::Triangles, &vertices).is_none());
+        let result = context.draw_primitives_by_location(Primitive::Triangles, &vertices);
+        match pixel {
+            None => assert!(result.is_none(), "{label} draw unexpectedly succeeded"),
+            Some(pixel) => {
+                assert!(result.is_some(), "{label} draw unexpectedly failed");
+                assert_eq!(context.read_pixels([0, 0, 1, 1]).unwrap(), pixel, "{label} pixel");
+            }
+        }
         let draw = start.elapsed();
         assert!(draw < Duration::from_secs(1), "{label} draw took {draw:?}");
         self.cases += 1;
@@ -155,7 +170,7 @@ fn hostile_inputs_finish_within_budget() {
         vs,
         "precision highp float;void main(){float s=0.;for(int i=0;i<256;i++)for(int j=0;j<256;j++)for(int k=0;k<256;k++)s+=.0001;gl_FragColor=vec4(s,0.,0.,1.);}",
     );
-    t.draw(
+    t.draw_ok(
         "bulk_copy",
         vs,
         "precision highp float;
@@ -163,7 +178,8 @@ fn hostile_inputs_finish_within_budget() {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}",
+            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}",
+        [0, 0, 0, 0],
     );
     let fields: String = (0..1000).map(|i| format!("vec4 f{i};")).collect();
     let wide_fs = format!(

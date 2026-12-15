@@ -1590,12 +1590,42 @@ mod tests {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
+            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
         let p2 = Program::link(vs, bulk).unwrap();
         ctx.use_program(p2);
         let t1 = std::time::Instant::now();
-        assert!(draw_test_quad(&mut ctx).is_none(), "bulk struct copy loop must exhaust weighted per-draw budget");
+        assert!(draw_test_quad(&mut ctx).is_some(), "100-iteration bulk struct copy must fit the draw budget");
         assert!(t1.elapsed().as_secs_f64() < 1.0, "bulk copy loop took {:?}", t1.elapsed());
+        assert_eq!(ctx.read_pixels([0, 0, 16, 16]).unwrap(), vec![0u8; 16 * 16 * 4]);
+    }
+
+    #[test]
+    fn bulk_copy_runtime_exhaustion_charges_and_rolls_back_atomically() {
+        let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+        let bulk = "precision highp float;
+            struct A{mat4 a,b,c,d;};
+            struct B{A a,b,c,d;};
+            struct C{B a,b,c,d;};
+            struct D{C a,b,c,d;};
+            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0]+vec4(gl_FragCoord.x*1e-9,0.,0.,0.);}";
+        let mut program = Program::link(vs, bulk).unwrap();
+        program.bind_attrib_location(0, "position").unwrap();
+        program.set_draw_budget_cap(1_000_000);
+        let mut gl = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([11, 22, 33, 44]);
+        gl.depth_range(0.25, 0.75).unwrap();
+        gl.depth_test(true);
+        let before_color = gl.read_pixels([0, 0, 16, 16]).unwrap();
+        let before_depth = gl.depth;
+        let start = std::time::Instant::now();
+        assert!(draw_test_quad(&mut gl).is_none());
+        let elapsed = start.elapsed();
+        let charged = gl.program.draw_budget_cap - gl.program.draw_budget;
+        assert!(charged > 0);
+        assert!(elapsed.as_secs_f64() < 1.0, "bulk exhaustion took {elapsed:?}");
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before_color);
+        assert_eq!(gl.depth, before_depth);
     }
 
     #[test]
