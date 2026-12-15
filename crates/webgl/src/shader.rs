@@ -207,6 +207,88 @@ pub(super) fn lanes(n: usize, f: impl Fn(usize) -> f32) -> Value {
     data
 }
 
+fn resolve_uniform_path(stage: &Stage, path: &str) -> Option<(usize, BaseType, bool)> {
+    let bytes = path.as_bytes();
+    let mut pos = 0usize;
+    let start = pos;
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    if pos == start {
+        return None;
+    }
+    let root = &path[start..pos];
+    let var = stage.vars.get(root)?;
+    if var.storage != Storage::Uniform {
+        return None;
+    }
+    let active = stage.used_globals.contains(root);
+    let mut slot = var.slot?;
+    let mut ty = var.ty;
+    let mut array_len = var.array_len;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'[' => {
+                let len = array_len?;
+                pos += 1;
+                let idx_start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                    pos += 1;
+                }
+                if pos == idx_start || pos >= bytes.len() || bytes[pos] != b']' {
+                    return None;
+                }
+                let idx: usize = path[idx_start..pos].parse().ok()?;
+                pos += 1;
+                if idx >= len {
+                    return None;
+                }
+                let elem_slots = types::checked_slot_count(ty, None, &stage.structs)?;
+                slot = slot.checked_add(idx.checked_mul(elem_slots)?)?;
+                array_len = None;
+            }
+            b'.' => {
+                if array_len.is_some() {
+                    return None;
+                }
+                let BaseType::Struct(sid) = ty else { return None };
+                pos += 1;
+                let f_start = pos;
+                while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                    pos += 1;
+                }
+                if pos == f_start {
+                    return None;
+                }
+                let fname = &path[f_start..pos];
+                let mut offset = 0usize;
+                let mut matched = None;
+                for f in &stage.structs[sid].fields {
+                    if f.name == fname {
+                        matched = Some((offset, f.ty, f.array_len));
+                        break;
+                    }
+                    offset = offset.checked_add(types::checked_slot_count(f.ty, f.array_len, &stage.structs)?)?;
+                }
+                let (foff, fty, flen) = matched?;
+                slot = slot.checked_add(foff)?;
+                ty = fty;
+                array_len = flen;
+            }
+            _ => return None,
+        }
+    }
+
+    if matches!(ty, BaseType::Struct(_)) {
+        return None;
+    }
+    if slot >= stage.values.len() {
+        return None;
+    }
+    Some((slot, ty, active))
+}
+
 fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>, String) {
     const MAX_SHADER_BYTES: usize = 16384;
     let mut diagnostics = Diagnostics::default();
@@ -361,24 +443,70 @@ impl Program {
         found.then_some(())
     }
 
+    /// Whether `name` resolves to an active uniform location in any stage (matching WebGL `getUniformLocation`).
+    pub fn has_active_uniform(&self, name: &str) -> bool {
+        [&self.vertex, &self.fragment].into_iter().any(|stage| {
+            resolve_uniform_path(stage, name).is_some_and(|(_, _, active)| active)
+        })
+    }
+
     /// Upload one float, vector or column-major matrix to all declaring stages.
     pub fn uniform(&mut self, name: &str, data: &[f32]) -> Option<()> {
         let mut found = false;
         for stage in [&mut self.vertex, &mut self.fragment] {
-            if let Some(var) = stage.vars.get(name) {
-                if var.storage != Storage::Uniform || var.ty.is_sampler() || data.len() != var.ty.components() {
+            if let Some((slot, ty, _)) = resolve_uniform_path(stage, name) {
+                if ty.is_sampler() || data.len() != ty.components() {
                     return None;
                 }
-                let slot = var.slot?;
-                if matches!(var.ty, BaseType::Int | BaseType::IVec(_)) {
+                if matches!(ty, BaseType::Int | BaseType::IVec(_)) {
                     for (i, &val) in data.iter().enumerate() {
                         let lane = i32_to_lane(val.trunc() as i32);
+                        stage.initial_values[slot][i] = lane;
+                        stage.values[slot][i] = lane;
+                    }
+                } else if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
+                    for (i, &val) in data.iter().enumerate() {
+                        let lane = if val != 0. { 1. } else { 0. };
                         stage.initial_values[slot][i] = lane;
                         stage.values[slot][i] = lane;
                     }
                 } else {
                     stage.initial_values[slot][..data.len()].copy_from_slice(data);
                     stage.values[slot][..data.len()].copy_from_slice(data);
+                }
+                found = true;
+            }
+        }
+        found.then_some(())
+    }
+
+    /// Upload one integer or boolean scalar/vector uniform with exact 32-bit integer values.
+    pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
+        let mut found = false;
+        for stage in [&mut self.vertex, &mut self.fragment] {
+            if let Some((slot, ty, _)) = resolve_uniform_path(stage, name) {
+                if ty.is_sampler() {
+                    if data.len() != 1 || data[0] < 0 || data[0] > 1 {
+                        return None;
+                    }
+                    stage.initial_values[slot][0] = data[0] as f32;
+                    stage.values[slot][0] = data[0] as f32;
+                    found = true;
+                    continue;
+                }
+                if !matches!(ty, BaseType::Int | BaseType::IVec(_) | BaseType::Bool | BaseType::BVec(_))
+                    || data.len() != ty.components()
+                {
+                    return None;
+                }
+                for (i, &val) in data.iter().enumerate() {
+                    let lane = if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
+                        if val != 0 { 1. } else { 0. }
+                    } else {
+                        i32_to_lane(val)
+                    };
+                    stage.initial_values[slot][i] = lane;
+                    stage.values[slot][i] = lane;
                 }
                 found = true;
             }
