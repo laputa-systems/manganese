@@ -12,25 +12,51 @@ enum Severity {
     Warning,
 }
 
+const MAX_DIAGNOSTIC_ERRORS: usize = 256;
+const MAX_DIAGNOSTIC_LOG_BYTES: usize = 65_536;
+
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     log: String,
     errors: usize,
+    capped: bool,
 }
 
 impl Diagnostics {
     pub(crate) fn error(&mut self, loc: Loc, reason: &str, token: &str) {
         self.errors += 1;
+        if self.capped {
+            return;
+        }
         self.located(Severity::Error, loc, reason, token);
+        if self.errors >= MAX_DIAGNOSTIC_ERRORS || self.log.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
+            self.capped = true;
+        }
     }
 
     pub(crate) fn warning(&mut self, loc: Loc, reason: &str, token: &str) {
+        if self.capped {
+            return;
+        }
         self.located(Severity::Warning, loc, reason, token);
+        if self.log.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
+            self.capped = true;
+        }
     }
 
     pub(crate) fn global_error(&mut self, reason: &str) {
         self.errors += 1;
+        if self.capped {
+            return;
+        }
         writeln!(self.log, "ERROR: {reason}").expect("write to string");
+        if self.errors >= MAX_DIAGNOSTIC_ERRORS || self.log.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
+            self.capped = true;
+        }
+    }
+
+    pub(crate) fn capped(&self) -> bool {
+        self.capped
     }
 
     pub(crate) fn failed(&self) -> bool {

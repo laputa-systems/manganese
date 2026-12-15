@@ -50,6 +50,23 @@ pub(super) type Macros = HashMap<String, Rc<Macro>>;
 pub(super) struct Env<'a> {
     pub macros: &'a mut Macros,
     pub diagnostics: &'a mut Diagnostics,
+    pub work_remaining: &'a mut usize,
+    pub budget_exceeded: &'a mut bool,
+}
+
+impl Env<'_> {
+    pub(super) fn charge(&mut self, units: usize) -> bool {
+        if *self.budget_exceeded || self.diagnostics.capped() {
+            return false;
+        }
+        if units > *self.work_remaining {
+            *self.work_remaining = 0;
+            *self.budget_exceeded = true;
+            return false;
+        }
+        *self.work_remaining -= units;
+        true
+    }
 }
 
 /// A stream of unexpanded tokens.
@@ -116,7 +133,13 @@ impl Expander {
 
     pub(super) fn lex(&mut self, source: &mut impl Source, env: &mut Env<'_>) -> Token {
         loop {
+            if *env.budget_exceeded || env.diagnostics.capped() {
+                return Token::eof(Loc::default());
+            }
             let mut token = self.token(source, env);
+            if !env.charge(1) {
+                return Token::eof(Loc::default());
+            }
             if token.kind != Kind::Identifier {
                 return token;
             }
@@ -199,7 +222,18 @@ impl Expander {
     }
 
     fn push(&mut self, definition: Rc<Macro>, name: &Token, source: &mut impl Source, env: &mut Env<'_>) {
-        let Some(tokens) = self.replacement(&definition, name, source, env) else { return };
+        if !env.charge(1) {
+            definition.expansions.set(definition.expansions.get() - 1);
+            return;
+        }
+        let Some(tokens) = self.replacement(&definition, name, source, env) else {
+            definition.expansions.set(definition.expansions.get() - 1);
+            return;
+        };
+        if !env.charge(tokens.len()) {
+            definition.expansions.set(definition.expansions.get() - 1);
+            return;
+        }
         definition.disabled.set(true);
         self.context_tokens += tokens.len();
         self.frames.push(Frame { definition, tokens, next: 0 });
@@ -283,6 +317,9 @@ impl Expander {
         let mut last;
         loop {
             let mut token = self.token(source, env);
+            if !env.charge(1) {
+                return None;
+            }
             if token.kind == Kind::Eof {
                 env.diagnostics.error(name.loc, "unterminated macro invocation", &name.text);
                 self.unget(token);

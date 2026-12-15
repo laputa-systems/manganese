@@ -331,16 +331,18 @@ impl Context {
 
     /// Validate all vertices before assembling non-indexed primitives in input order.
     pub fn draw_primitives(&mut self, mode: Primitive, attributes: &[&[(&str, &[f32])]]) -> Option<()> {
+        self.program.begin_draw();
         let vertices: Vec<_> = attributes.iter().map(|inputs| self.vertex(inputs)).collect::<Option<_>>()?;
         let indices: Vec<_> = (0..vertices.len()).collect();
         self.assemble(mode, &indices, |i| &vertices[i]);
-        Some(())
+        (!self.program.draw_exhausted()).then_some(())
     }
 
     /// Draw indexed primitives with the same position and texcoord mapping as
     /// draw_triangle. Validate the entire element array before writing pixels.
     pub fn draw_elements(&mut self, mode: Primitive, points: &[[u8; 2]], flip: [bool; 2],
                          elements: Elements<'_>) -> Option<()> {
+        self.program.begin_draw();
         let indices: Vec<usize> = match elements {
             Elements::Bytes(bytes) => bytes.iter().copied().map(usize::from).collect(),
             Elements::Shorts(words) => words.iter().copied().map(usize::from).collect(),
@@ -356,23 +358,34 @@ impl Context {
             vertices[index] = Some(self.vertex(&[("position", &position), ("texcoord", &uv)])?);
         }
         self.assemble(mode, &indices, |i| vertices[i].as_ref().expect("validated element"));
-        Some(())
+        (!self.program.draw_exhausted()).then_some(())
     }
 
     fn assemble<'a>(&mut self, mode: Primitive, indices: &[usize], get: impl Fn(usize) -> &'a Vertex + Copy) {
         let mut draw = |order: [usize; 3]| {
-            self.rasterize(order.map(get));
+            if !self.program.draw_exhausted() {
+                self.rasterize(order.map(get));
+            }
         };
         match mode {
             Primitive::Points => {
-                for &i in indices { self.point(get(i)); }
+                for &i in indices {
+                    if self.program.draw_exhausted() { break; }
+                    self.point(get(i));
+                }
             }
             Primitive::Lines => {
-                for &[a,b] in indices.as_chunks::<2>().0 { self.line(get(a), get(b)); }
+                for &[a,b] in indices.as_chunks::<2>().0 {
+                    if self.program.draw_exhausted() { break; }
+                    self.line(get(a), get(b));
+                }
             }
             Primitive::LineStrip | Primitive::LineLoop => {
-                for &[a,b] in indices.array_windows::<2>() { self.line(get(a), get(b)); }
-                if mode == Primitive::LineLoop && indices.len() > 1 {
+                for &[a,b] in indices.array_windows::<2>() {
+                    if self.program.draw_exhausted() { break; }
+                    self.line(get(a), get(b));
+                }
+                if mode == Primitive::LineLoop && indices.len() > 1 && !self.program.draw_exhausted() {
                     self.line(get(indices[indices.len()-1]), get(indices[0]));
                 }
             }
@@ -390,22 +403,30 @@ impl Context {
         }
     }
 
-    /// Draw a full-screen 16x16 quad feeding clip-space xy to location 0 and uv to location 1.
-    pub fn draw_value_quad(&mut self) -> Option<()> {
-        let tris = [
-            [([ -1., -1., 0., 1.], [0., 0., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.])],
-            [([  1.,  1., 0., 1.], [1., 1., 0., 1.]), ([-1., 1., 0., 1.], [0., 1., 0., 1.]), ([1., -1., 0., 1.], [1., 0., 0., 1.])],
-        ];
-        for tri in tris {
-            let mut verts = Vec::with_capacity(3);
-            for (loc0, loc1) in tri {
-                let (clip, varyings, size) = self.program.vertex_by_location(&self.textures, self.depth_range, &[loc0, loc1])?;
-                if !clip.iter().all(|v| v.is_finite()) { return None; }
-                verts.push(Vertex { clip, varyings, size });
+    /// Validate all vertices before assembling location-indexed non-indexed primitives.
+    pub fn draw_primitives_by_location(&mut self, mode: Primitive, attributes: &[&[(usize, &[f32])]]) -> Option<()> {
+        self.program.begin_draw();
+        let mut vertices = Vec::with_capacity(attributes.len());
+        for inputs in attributes {
+            let mut locations = [[0., 0., 0., 1.]; 16];
+            let mut seen = 0u16;
+            for &(location, values) in *inputs {
+                if location >= 16 || values.len() > 4 || seen & (1 << location) != 0 {
+                    return None;
+                }
+                seen |= 1 << location;
+                locations[location] = [0., 0., 0., 1.];
+                locations[location][..values.len()].copy_from_slice(values);
             }
-            self.rasterize([&verts[0], &verts[1], &verts[2]]);
+            let (clip, varyings, size) = self.program.vertex_by_location(&self.textures, self.depth_range, &locations)?;
+            if !clip.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            vertices.push(Vertex { clip, varyings, size });
         }
-        Some(())
+        let indices: Vec<usize> = (0..vertices.len()).collect();
+        self.assemble(mode, &indices, |i| &vertices[i]);
+        (!self.program.draw_exhausted()).then_some(())
     }
 
     fn vertex(&mut self, inputs: &[(&str, &[f32])]) -> Option<Vertex> {
@@ -484,7 +505,10 @@ impl Context {
                     front_facing,
                     point_coord,
                     inputs,
-                ) else { continue };
+                ) else {
+                    if self.program.draw_exhausted() { return; }
+                    continue;
+                };
                 self.fragment_output(x, y, z, color);
             }
         }

@@ -822,9 +822,9 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
             ('h-uv-grad', vs, f('gl_FragColor=vec4(uv,0.,1.);', 'varying highp vec2 uv;'), ''),
             ('h-struct-sum', vs, f('S s=S(.25,.5);gl_FragColor=vec4(s.a+s.b,s.a,s.b,1.);', 'struct S{float a;float b;};'), ''),
             ('h-loop-accum', vs, f('float s=0.;for(int i=0;i<5;i++){if(i==2)continue;s+=.125;}gl_FragColor=vec4(s,0.,0.,1.);'), ''),
-            ('h-int-wrap', vs, f('int a=u+1-u;int b=65536;gl_FragColor=vec4(float(a)*.5,float(b*b),0.,1.);', 'uniform int u;'), 'i1:u=16777216'),
-            ('h-ternary-sc', vs, f('float a=.25;float b=true?a:(a=.75);gl_FragColor=vec4(a,b,0.,1.);'), ''),
-            ('h-global-reset', vs, f('g+=.25;gl_FragColor=vec4(g,0.,0.,1.);', 'float g=0.;'), ''),
+            ('h-nested-loop-mod', vs, f('float s=0.;for(int i=1;i<5;i++){for(int j=1;j<4;j++){s+=mod(float(i*j),3.)*.125;}}gl_FragColor=vec4(s,0.,0.,1.);'), ''),
+            ('h-struct-array-swizzle', vs, f('struct P{vec2 v;float w[2];};P p[2];p[0].v=vec2(.25,.5);p[0].w[0]=.75;p[0].w[1]=.25;p[1].v=p[0].v.yx*.5;p[1].w[1]=p[0].w[0]+p[0].w[1];gl_FragColor=vec4(p[1].v,p[1].w[1],1.);'), ''),
+            ('h-matrix-col', vs, f('mat3 m=mat3(.25,.5,.75,1.,.25,.5,.75,1.,.25);vec3 v=m[1];v.z=v.x+v.y;m[2]=v*.5;gl_FragColor=vec4(m[2].xy,m[1].z,1.);'), ''),
             ('h-fragcoord', vs, f('gl_FragColor=vec4(gl_FragCoord.xy/16.,0.,1.);'), ''),
         ]
         for name, v, frag, uni in cases:
@@ -1108,6 +1108,19 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
          f('gl_FragColor=vec4(s.a,s.b,x,1.);', 'struct S{float a;float b;};const S s=S(.25,.75);const float x=(s.a<s.b?s.b:s.a);'), ''),
         ('r13-const-struct-nested', vs,
          f('gl_FragColor=vec4(o.i.a,o.c,x,1.);', 'struct I{float a;float b;};struct O{I i;float c;};const O o=O(I(.25,.5),.75);const float x=o.i.a+o.i.b;'), ''),
+        # Round 7 (r7) seen value cases
+        ('r7-hash-fragcoord', vs,
+         f('vec2 p=gl_FragCoord.xy/16.;float h1=fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);float h2=fract(sin(p.x*1000.+p.y*123.456)*43758.5453);float h3=fract(sin(dot(p*1000.,vec2(12.9898,78.233)))*43758.5453);gl_FragColor=vec4(h1,h2,h3,1.);'), ''),
+        ('r7-math-unary', vs,
+         f('vec2 p=gl_FragCoord.xy/16.+.125;gl_FragColor=vec4(fract(sin(p.x*1000.)*43758.5453),fract(cos(p.y*1000.)*43758.5453),fract(pow(p.x,2.3)*100.),fract(exp(p.y)*100.));'), ''),
+        ('r7-math-atan', vs,
+         f('float y=gl_FragCoord.y/8.-.9;float x=gl_FragCoord.x/8.-.9;float a=atan(y,x);gl_FragColor=vec4(a*.5+.5,fract(asin(y*.9)*100.),fract(acos(x*.9)*100.),1.);'), ''),
+        ('r7-math-large-args', vs,
+         f('gl_FragColor=vec4(fract(sin(u)*100.),fract(cos(v)*100.),fract(exp2(u*.01)*100.),fract(log2(abs(v))*100.));', 'uniform float u;uniform float v;'), 'f1:u=-1234.5;f1:v=5678.25'),
+        ('r7-matdiv', vs,
+         f('mat2 m=mat2(1.,2.,3.,4.);mat2 r=m/s;gl_FragColor=vec4(r[0],r[1]);', 'uniform float s;'), 'f1:s=7.'),
+        ('r7-nested-lval', vs,
+         f('vec2 a[2];a[0]=vec2(0.);a[1]=vec2(.25,.25);for(int i=0;i<2;i++)a[i][1]=.5;mat3 m=mat3(0.);for(int i=0;i<3;i++)m[i][1]=.25;S s[2];for(int i=0;i<2;i++)s[i].v[1]=.75;vec3 b[2];for(int i=0;i<2;i++)f(b[i][2]);gl_FragColor=vec4(a[1].x+a[1].y,m[1][1],s[1].v[1],b[1][2]);', 'struct S{vec2 v;};void f(inout float x){x=.5;}'), ''),
     ]
     for name, v, frag, uni in cases:
         yield name, value_request(v, frag, uni)

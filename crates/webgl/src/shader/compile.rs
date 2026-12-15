@@ -3,7 +3,7 @@ use super::super::essl::preprocess::integer_value;
 use super::ast::*;
 use super::builtins::{call_builtin, dot, fold_float_op, is_builtin_signature};
 use super::types::*;
-use super::{Op, Stage, Value, Variable, i32_to_lane, lane_to_i32, lanes};
+use super::{DynamicTerm, Op, Stage, Value, Variable, i32_to_lane, lane_to_i32, lanes};
 use std::collections::{HashMap, HashSet};
 
 const MAX_ALLOC_SLOTS: usize = 65536;
@@ -93,26 +93,27 @@ impl<'a> ValExpr<'a> {
     }
 }
 
+#[derive(Clone)]
+struct SlotRef {
+    base: usize,
+    terms: Vec<DynamicTerm>,
+    slot_count: usize,
+}
+
+impl SlotRef {
+    fn new(base: usize, slot_count: usize) -> Self {
+        Self { base, terms: Vec::new(), slot_count }
+    }
+}
+
 enum LValueTarget {
-    Static {
-        slot: usize,
-        slot_count: usize,
-    },
-    DynamicElem {
-        base: usize,
-        elem_slots: usize,
-        len: usize,
-        idx_slot: usize,
-        field_offset: usize,
-        slot_count: usize,
-    },
+    Slots(SlotRef),
     Swizzle {
-        slot: usize,
-        dyn_info: Option<(usize, usize, usize, usize, usize)>,
+        addr: SlotRef,
         components: Vec<usize>,
     },
     MatrixCol {
-        slot: usize,
+        addr: SlotRef,
         dim: usize,
         col_static: Option<usize>,
         col_slot: Option<usize>,
@@ -120,7 +121,7 @@ enum LValueTarget {
         elem_idx_slot: Option<usize>,
     },
     VectorElem {
-        slot: usize,
+        addr: SlotRef,
         len: usize,
         idx_slot: usize,
     },
@@ -156,7 +157,6 @@ fn is_deferred_arg_read(expr: &Expr) -> bool {
 
 pub(super) struct CompileOutput {
     pub stage: Stage,
-    pub bounded_for_draw: bool,
 }
 
 pub(super) struct Compiler<'a> {
@@ -177,7 +177,8 @@ pub(super) struct Compiler<'a> {
     next_order: usize,
     next_def_order: usize,
     next_symbol_id: usize,
-    bounded_for_draw: bool,
+    fatal_nesting: bool,
+    total_private_bytes: u64,
     const_slots: HashMap<usize, ConstVal>,
 }
 
@@ -225,12 +226,19 @@ impl<'a> Compiler<'a> {
             next_order: 0,
             next_def_order: 0,
             next_symbol_id: 3001,
-            bounded_for_draw: true,
+            fatal_nesting: false,
+            total_private_bytes: 0,
             const_slots: HashMap::new(),
         };
         c.init_builtins();
         for item in items {
+            if c.diagnostics.capped() || c.fatal_nesting {
+                break;
+            }
             let _ = c.compile_top_item(item);
+        }
+        if c.total_private_bytes > MAX_TOTAL_PRIVATE_BYTES {
+            c.diagnostics.error(Loc::default(), "Total size of declared private variables exceeds implementation-defined limit", "");
         }
         if !c.diagnostics.failed() {
             c.finalize()?;
@@ -239,7 +247,6 @@ impl<'a> Compiler<'a> {
         }
         Some(CompileOutput {
             stage: c.stage,
-            bounded_for_draw: c.bounded_for_draw,
         })
     }
 
@@ -267,18 +274,20 @@ impl<'a> Compiler<'a> {
             self.declare_builtin(name, Storage::Const, BaseType::Int, None, Some(Precision::Medium), Some(ConstVal::scalar_int(val)));
         }
         let dr_id = self.stage.structs.len();
-        self.stage.structs.push(StructDef {
-            name: "gl_DepthRangeParameters".to_owned(),
-            symbol_id: 0,
-            fields: vec![
+        let dr_def = StructDef::new(
+            "gl_DepthRangeParameters".to_owned(),
+            0,
+            vec![
                 StructField { name: "near".to_owned(), ty: BaseType::Float, precision: Some(Precision::High), array_len: None },
                 StructField { name: "far".to_owned(), ty: BaseType::Float, precision: Some(Precision::High), array_len: None },
                 StructField { name: "diff".to_owned(), ty: BaseType::Float, precision: Some(Precision::High), array_len: None },
             ],
-            contains_sampler: false,
-            contains_array: false,
-            nesting_depth: 1,
-        });
+            false,
+            false,
+            1,
+            &self.stage.structs,
+        );
+        self.stage.structs.push(dr_def);
         self.scopes[0].structs.insert("gl_DepthRangeParameters".to_owned(), dr_id);
         let dr_slot = self.alloc_slots(3).unwrap();
         self.stage.values[dr_slot][0] = 0.;
@@ -561,6 +570,8 @@ impl<'a> Compiler<'a> {
                         &format!("Reference of struct type {sname} exceeds maximum allowed nesting level of 4"),
                         &fd.name,
                     );
+                    self.fatal_nesting = true;
+                    return None;
                 }
                 let array_len = if let Some((ref expr, bloc)) = fd.array_size {
                     contains_array = true;
@@ -580,14 +591,16 @@ impl<'a> Compiler<'a> {
         let symbol_id = self.next_symbol_id;
         self.next_symbol_id += 1;
         let name = decl.name.as_ref().map_or_else(String::new, |(n, _)| n.clone());
-        self.stage.structs.push(StructDef {
-            name: name.clone(),
+        let def = StructDef::new(
+            name.clone(),
             symbol_id,
             fields,
             contains_sampler,
             contains_array,
-            nesting_depth: 1 + max_child_depth,
-        });
+            1 + max_child_depth,
+            &self.stage.structs,
+        );
+        self.stage.structs.push(def);
         if !name.is_empty() {
             self.scopes.last_mut().unwrap().structs.insert(name, id);
         }
@@ -618,24 +631,22 @@ impl<'a> Compiler<'a> {
     }
 
     fn check_variable_size(&mut self, name: &str, loc: Loc, storage: Storage, ty: BaseType, array_len: Option<usize>) -> bool {
-        match storage {
-            Storage::Uniform => {
-                let too_big = checked_uniform_bytes(ty, array_len, &self.stage.structs)
-                    .is_none_or(|bytes| bytes > MAX_UNIFORM_BYTES);
-                if too_big {
-                    self.diagnostics.error(loc, "Size of declared variable exceeds implementation-defined limit", name);
-                    return false;
-                }
+        let variable_size = if storage == Storage::Uniform {
+            checked_uniform_bytes(ty, array_len, &self.stage.structs)
+        } else {
+            checked_private_bytes(ty, array_len, &self.stage.structs)
+        }
+        .unwrap_or(u64::MAX);
+        if variable_size >= MAX_VARIABLE_BYTES {
+            self.diagnostics.error(loc, "Size of declared variable exceeds implementation-defined limit", name);
+            return false;
+        }
+        if matches!(storage, Storage::Varying | Storage::Local | Storage::Global | Storage::Const) {
+            if variable_size >= MAX_PRIVATE_BYTES {
+                self.diagnostics.error(loc, "Size of declared private variable exceeds implementation-defined limit", name);
+                return false;
             }
-            Storage::Varying | Storage::Local | Storage::Global | Storage::Const => {
-                let too_big = checked_private_components(ty, array_len, &self.stage.structs)
-                    .is_none_or(|comps| comps >= MAX_PRIVATE_COMPONENTS);
-                if too_big {
-                    self.diagnostics.error(loc, "Size of declared private variable exceeds implementation-defined limit", name);
-                    return false;
-                }
-            }
-            _ => {}
+            self.total_private_bytes = self.total_private_bytes.saturating_add(variable_size);
         }
         true
     }
@@ -733,7 +744,6 @@ impl<'a> Compiler<'a> {
             Qualifier::Varying => Storage::Varying,
         };
 
-        // Qualifier vs type checks
         if storage == Storage::Attribute {
             if matches!(ty, BaseType::Bool | BaseType::BVec(_) | BaseType::Int | BaseType::IVec(_)) {
                 self.diagnostics.error(decl.qual_loc, "cannot be bool or int", "attribute");
@@ -758,11 +768,12 @@ impl<'a> Compiler<'a> {
                 return None;
             }
         }
-        if storage != Storage::Uniform {
-            if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_sampler {
-                self.diagnostics.error(decl.ty.loc, "structures must be uniform (structure contains a sampler)", "structure");
-                return None;
-            }
+        if storage != Storage::Uniform
+            && let BaseType::Struct(id) = ty
+            && self.stage.structs[id].contains_sampler
+        {
+            self.diagnostics.error(decl.ty.loc, "structures must be uniform (structure contains a sampler)", "structure");
+            return None;
         }
 
         for d in &decl.declarators {
@@ -790,10 +801,14 @@ impl<'a> Compiler<'a> {
             };
             let size_ok = self.check_variable_size(&d.name, d.loc, storage, ty, array_len);
 
-            // Allocate runtime slots (huge uniform arrays only need 1 dummy slot because link rejects >4096 if used)
-            let slot_count = checked_slot_count(ty, array_len, &self.stage.structs).unwrap_or(1);
-            let alloc_n = if !size_ok || (storage == Storage::Uniform && slot_count > 4096) { 1 } else { slot_count.max(1) };
-            let slot = self.alloc_slots(alloc_n)?;
+            let full_slot_count = checked_slot_count(ty, array_len, &self.stage.structs).unwrap_or(1).max(1);
+            let fits = self.stage.values.len().checked_add(full_slot_count).is_some_and(|end| end <= MAX_ALLOC_SLOTS);
+            let slot_count = if size_ok && fits && !(storage == Storage::Uniform && full_slot_count > 4096) {
+                full_slot_count
+            } else {
+                1
+            };
+            let slot = self.alloc_slots(slot_count)?;
 
             let mut const_val = None;
             if let Some((ref init_expr, eq_loc)) = d.init {
@@ -807,6 +822,13 @@ impl<'a> Compiler<'a> {
                     self.diagnostics.error(eq_loc, " cannot initialize this type of qualifier ", qtok);
                 } else {
                     let rhs_opt = self.compile_expr(init_expr, code);
+                    if let Some((_, bracket_loc)) = &d.array_size {
+                        self.diagnostics.error(
+                            *bracket_loc,
+                            "first-class arrays (array initializer) supported in GLSL ES 3.00 and above only",
+                            "[]",
+                        );
+                    }
                     if storage != Storage::Uniform && ty.is_sampler() {
                         let sname = ty.angle_name(&self.stage.structs);
                         self.diagnostics.error(decl.ty.loc, &format!("{sname}s must be uniform"), &sname);
@@ -999,8 +1021,11 @@ impl<'a> Compiler<'a> {
             } else {
                 None
             };
+            let (pname, ploc) = p.name.as_ref().map_or(("", p.ty.loc), |(n, l)| (n.as_str(), *l));
+            let size_ok = self.check_variable_size(pname, ploc, Storage::Local, pty, array_len);
             let sc = checked_slot_count(pty, array_len, &self.stage.structs).unwrap_or(1).max(1);
-            let slot = self.alloc_slots(sc)?;
+            let slot_count = if size_ok { sc } else { 1 };
+            let slot = self.alloc_slots(slot_count)?;
             param_sigs.push(FuncParamSig {
                 ty: pty,
                 array_len,
@@ -1008,7 +1033,7 @@ impl<'a> Compiler<'a> {
                 is_const: p.is_const,
                 qual: p.qual,
                 slot,
-                slot_count: sc,
+                slot_count,
             });
             param_names.push(p.name.clone());
         }
@@ -1024,7 +1049,6 @@ impl<'a> Compiler<'a> {
             return None;
         }
 
-        // Check existing overloads
         let existing_id = self.fn_by_name.get(&func.name).and_then(|ids| {
             ids.iter().copied().find(|&id| {
                 let f = &self.functions[id];
@@ -1152,16 +1176,15 @@ impl<'a> Compiler<'a> {
             return None;
         };
 
-        // Check undefined calls and recursion across all defined functions in definition order
         let mut def_ids: Vec<usize> = (0..self.functions.len())
             .filter(|&id| self.functions[id].defined)
             .collect();
         def_ids.sort_by_key(|&id| self.functions[id].def_order);
         let mut visited = vec![false; self.functions.len()];
-        let mut stack: Vec<usize> = Vec::new();
+        let mut depths = vec![0u32; self.functions.len()];
         for id in def_ids {
             if !visited[id] {
-                self.check_call_graph(id, &mut visited, &mut stack)?;
+                self.check_call_graph(id, &mut visited, &mut depths)?;
             }
         }
 
@@ -1170,7 +1193,6 @@ impl<'a> Compiler<'a> {
             return None;
         }
 
-        // Propagate static global usage from main transitively
         let mut reachable = vec![false; self.functions.len()];
         let mut work = vec![main_id];
         reachable[main_id] = true;
@@ -1183,10 +1205,8 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        // Global initializers may also reference uniforms
         self.stage.used_globals.extend(self.current_used_globals.iter().cloned());
 
-        // Append call to main after any global initializer ops
         self.stage.code.push(Op::Call(main_id));
 
         let output_name = if self.vertex {
@@ -1201,34 +1221,70 @@ impl<'a> Compiler<'a> {
         Some(())
     }
 
-    fn check_call_graph(&mut self, id: usize, visited: &mut [bool], stack: &mut Vec<usize>) -> Option<()> {
-        stack.push(id);
-        let calls = self.functions[id].direct_calls.clone();
-        for callee in calls {
-            if !self.functions[callee].defined {
-                let caller_name = &self.functions[id].name;
-                let callee_name = &self.functions[callee].name;
-                self.diagnostics.global_error(&format!("Function {callee_name}() called by {caller_name}() is undefined"));
-                return None;
-            }
-            if let Some(pos) = stack.iter().position(|&x| x == callee) {
-                let cycle = &stack[pos..];
-                if cycle.len() == 1 {
-                    let name = &self.functions[callee].name;
-                    self.diagnostics.global_error(&format!("Recursive function call in the following call chain: {name}"));
-                } else {
-                    let mut chain: Vec<&str> = cycle.iter().rev().map(|&fid| self.functions[fid].name.as_str()).collect();
-                    chain.insert(0, self.functions[callee].name.as_str());
-                    self.diagnostics.global_error(&format!("Recursive function call in the following call chain: {}", chain.join(" <- ")));
+    fn check_call_graph(&mut self, start: usize, visited: &mut [bool], depths: &mut [u32]) -> Option<()> {
+        struct Frame {
+            id: usize,
+            calls: Vec<usize>,
+            next: usize,
+            max_depth: u32,
+        }
+        let mut frames = vec![Frame {
+            id: start,
+            calls: self.functions[start].direct_calls.clone(),
+            next: 0,
+            max_depth: 0,
+        }];
+        let mut stack = vec![start];
+        while let Some(frame) = frames.last_mut() {
+            let id = frame.id;
+            if frame.next < frame.calls.len() {
+                let callee = frame.calls[frame.next];
+                frame.next += 1;
+                if !self.functions[callee].defined {
+                    let caller_name = &self.functions[id].name;
+                    let callee_name = &self.functions[callee].name;
+                    self.diagnostics.global_error(&format!("Function {callee_name}() called by {caller_name}() is undefined"));
+                    return None;
                 }
-                return None;
-            }
-            if !visited[callee] {
-                self.check_call_graph(callee, visited, stack)?;
+                if let Some(pos) = stack.iter().position(|&x| x == callee) {
+                    let cycle = &stack[pos..];
+                    if cycle.len() == 1 {
+                        let name = &self.functions[callee].name;
+                        self.diagnostics.global_error(&format!("Recursive function call in the following call chain: {name}"));
+                    } else {
+                        let mut chain: Vec<&str> = cycle.iter().rev().map(|&fid| self.functions[fid].name.as_str()).collect();
+                        chain.insert(0, self.functions[callee].name.as_str());
+                        self.diagnostics.global_error(&format!("Recursive function call in the following call chain: {}", chain.join(" <- ")));
+                    }
+                    return None;
+                }
+                if !visited[callee] {
+                    stack.push(callee);
+                    frames.push(Frame {
+                        id: callee,
+                        calls: self.functions[callee].direct_calls.clone(),
+                        next: 0,
+                        max_depth: 0,
+                    });
+                } else {
+                    frame.max_depth = frame.max_depth.max(depths[callee]);
+                }
+            } else {
+                let depth = frame.max_depth + 1;
+                frames.pop();
+                stack.pop();
+                depths[id] = depth;
+                if depth > 256 {
+                    let name = &self.functions[id].name;
+                    self.diagnostics.global_error(&format!("Call stack too deep (larger than 256) in function: {name}"));
+                    return None;
+                }
+                visited[id] = true;
+                if let Some(parent) = frames.last_mut() {
+                    parent.max_depth = parent.max_depth.max(depth);
+                }
             }
         }
-        stack.pop();
-        visited[id] = true;
         Some(())
     }
 
@@ -1474,12 +1530,12 @@ impl<'a> Compiler<'a> {
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             return None;
         }
-        let Some(init_const) = init_val.const_val else {
+        if init_val.const_val.is_none() {
             self.diagnostics.error(d.loc, "Loop index cannot be initialized with non-constant expression", &d.name);
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             self.diagnostics.error(d.loc, "Expected loop index", &d.name);
             return None;
-        };
+        }
 
         let idx_slot = self.alloc()?;
         init_ops.push(Op::Copy { dst: idx_slot, src: init_val.slot, count: 1 });
@@ -1499,7 +1555,6 @@ impl<'a> Compiler<'a> {
             },
         );
 
-        // Validate condition: must be `<loop_index> <relop> <const_expr>`
         let Some(cond_expr) = cond else {
             self.diagnostics.error(for_loc, "Missing condition", "for");
             self.diagnostics.error(for_loc, "Infinite loop detected in the shader", "");
@@ -1543,11 +1598,11 @@ impl<'a> Compiler<'a> {
             self.pop_scope();
             return None;
         }
-        let Some(end_const) = rhs_val.const_val else {
+        if rhs_val.const_val.is_none() {
             self.diagnostics.error(d.loc, "Loop index cannot be compared with non-constant expression", &d.name);
             self.pop_scope();
             return None;
-        };
+        }
         let cond_slot = self.alloc()?;
         let rhs_slot = rhs_val.slot;
         let cmp_op_copy = *cmp_op;
@@ -1581,14 +1636,13 @@ impl<'a> Compiler<'a> {
             lanes(1, |_| if ok { 1. } else { 0. })
         })));
 
-        // Validate step: i++, ++i, i--, --i, i += const, i -= const
         let Some(step_expr) = step else {
             self.diagnostics.error(for_loc, "Missing expression", "for");
             self.pop_scope();
             return None;
         };
         let mut step_ops = Vec::new();
-        let step_delta: f32 = match &step_expr.kind {
+        match &step_expr.kind {
             ExprKind::PostIncDec { expr, .. } | ExprKind::Unary { op: UnaryOp::PreInc | UnaryOp::PreDec, expr, .. } => {
                 let inc = match &step_expr.kind {
                     ExprKind::PostIncDec { inc, .. } => *inc,
@@ -1601,11 +1655,9 @@ impl<'a> Compiler<'a> {
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                             lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
                         })));
-                        di as f32
                     } else {
                         let delta = if inc { 1. } else { -1. };
                         step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
-                        delta
                     }
                 } else {
                     let bad_name = match &expr.kind { ExprKind::Ident(n) => n.as_str(), _ => "" };
@@ -1651,12 +1703,10 @@ impl<'a> Compiler<'a> {
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| {
                         lanes(1, |_| i32_to_lane(lane_to_i32(v[idx_slot][0]).wrapping_add(di)))
                     })));
-                    di as f32
                 } else {
                     let raw = match sc { ConstVal::Float(a, _) => a[0], _ => 0. };
                     let delta = if *op == AssignOp::Add { raw } else { -raw };
                     step_ops.push(Op::Set(idx_slot, Box::new(move |v, _| lanes(1, |_| v[idx_slot][0] + delta))));
-                    delta
                 }
             }
             _ => {
@@ -1664,42 +1714,8 @@ impl<'a> Compiler<'a> {
                 self.pop_scope();
                 return None;
             }
-        };
-
-        // Check static iteration bound for Program::link bounded-draw guarantee
-        let start_f = match init_const {
-            ConstVal::Int(a, _) => a[0] as f32,
-            ConstVal::Float(a, _) => a[0],
-            _ => 0.,
-        };
-        let end_f = match end_const {
-            ConstVal::Int(a, _) => a[0] as f32,
-            ConstVal::Float(a, _) => a[0],
-            _ => 0.,
-        };
-        let mut sim = start_f;
-        let mut bounded = false;
-        for _ in 0..=256 {
-            let active = match cmp_op {
-                BinaryOp::Lt => sim < end_f,
-                BinaryOp::Le => sim <= end_f,
-                BinaryOp::Gt => sim > end_f,
-                BinaryOp::Ge => sim >= end_f,
-                BinaryOp::Eq => sim == end_f,
-                BinaryOp::Ne => sim != end_f,
-                _ => false,
-            };
-            if !active {
-                bounded = true;
-                break;
-            }
-            sim += step_delta;
-        }
-        if !bounded {
-            self.bounded_for_draw = false;
         }
 
-        // Compile body in the SAME scope as the loop index (so `for(int i=0;..){int i=1;}` is redefinition)
         let mut body_ops = Vec::new();
         self.loop_depth += 1;
         let res = match body {
@@ -1912,11 +1928,14 @@ impl<'a> Compiler<'a> {
             ExprKind::Call { name, name_loc, args } => self.compile_call(name, *name_loc, args, code),
             ExprKind::ArrayCtor { ty_name, size, size_loc, args, .. } => {
                 self.diagnostics.error(*size_loc, "array constructor supported in GLSL ES 3.00 and above only", "[]");
-                self.diagnostics.error(*size_loc, "first-class arrays (array initializer) supported in GLSL ES 3.00 and above only", "[]");
                 let ty = BaseType::parse_builtin(ty_name)
                     .or_else(|| self.lookup_struct(ty_name).map(BaseType::Struct))
                     .unwrap_or(BaseType::Float);
                 let n = self.eval_array_size(size, *size_loc).unwrap_or_else(|| args.len().max(1));
+                self.check_variable_size("", *size_loc, Storage::Local, ty, Some(n));
+                if n != args.len() {
+                    self.diagnostics.error(expr.loc, "array constructor needs one argument per array element", "constructor");
+                }
                 Some(ValExpr {
                     ty,
                     array_len: Some(n),
@@ -1956,7 +1975,7 @@ impl<'a> Compiler<'a> {
                         }
                         let inc = op == UnaryOp::PreInc;
                         let op_tok = if inc { "++" } else { "--" };
-                        let (target, info) = self.resolve_lvalue(inner, op_loc, op_tok, None, true, code)?;
+                        let (target, info) = self.resolve_lvalue(inner, op_loc, op_tok, None, code)?;
                         if !matches!(info.ty, BaseType::Int | BaseType::Float | BaseType::Vec(_) | BaseType::IVec(_) | BaseType::Mat(_)) {
                             self.diagnostics.error(
                                 op_loc,
@@ -1968,7 +1987,7 @@ impl<'a> Compiler<'a> {
                             );
                             return None;
                         }
-                        let old_slot = self.read_lvalue(&target, info.ty, code)?;
+                        let old_slot = self.read_lvalue(&target, code)?;
                         let n = info.ty.components();
                         let is_int = matches!(info.ty, BaseType::Int | BaseType::IVec(_));
                         let new_expr = if is_int {
@@ -2074,7 +2093,7 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     fn compile_post_incdec(&mut self, inc: bool, op_loc: Loc, inner: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
                 let op_tok = if inc { "++" } else { "--" };
-                let (target, info) = self.resolve_lvalue(inner, op_loc, op_tok, None, false, code)?;
+                let (target, info) = self.resolve_lvalue(inner, op_loc, op_tok, None, code)?;
                 if !matches!(info.ty, BaseType::Int | BaseType::Float | BaseType::Vec(_) | BaseType::IVec(_) | BaseType::Mat(_)) {
                     self.diagnostics.error(
                         op_loc,
@@ -2086,7 +2105,7 @@ impl<'a> Compiler<'a> {
                     );
                     return None;
                 }
-                let old_slot = self.read_lvalue(&target, info.ty, code)?;
+                let old_slot = self.read_lvalue(&target, code)?;
                 let saved = self.alloc()?;
                 code.push(Op::Copy { dst: saved, src: old_slot, count: 1 });
                 let n = info.ty.components();
@@ -2123,7 +2142,7 @@ impl<'a> Compiler<'a> {
                     self.diagnostics.error(op_loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%=");
                     return None;
                 }
-                let Some((target, linfo)) = self.resolve_lvalue(lhs, op_loc, "assign", None, false, code) else {
+                let Some((target, linfo)) = self.resolve_lvalue(lhs, op_loc, "assign", None, code) else {
                     if let ExprKind::Ident(name) = &lhs.kind
                         && let Some(var) = self.lookup_var(name).cloned()
                         && var.ty.is_sampler()
@@ -2197,7 +2216,7 @@ impl<'a> Compiler<'a> {
                     AssignOp::Div => BinaryOp::Div,
                     _ => unreachable!(),
                 };
-                let old_slot = self.read_lvalue(&target, linfo.ty, code)?;
+                let old_slot = self.read_lvalue(&target, code)?;
                 let old_expr = ValExpr {
                     ty: linfo.ty,
                     array_len: None,
@@ -2353,12 +2372,11 @@ impl<'a> Compiler<'a> {
                             }
                             return None;
                         }
-                        let offset = i.saturating_mul(elem_slots);
-                        let slot = if b.slot + offset + elem_slots <= self.stage.values.len() {
-                            b.slot + offset
-                        } else {
-                            b.slot
-                        };
+                        let slot = i
+                            .checked_mul(elem_slots)
+                            .and_then(|off| b.slot.checked_add(off))
+                            .filter(|&s| s.checked_add(elem_slots).is_some_and(|e| e <= self.stage.values.len()))
+                            .unwrap_or(b.slot);
                         return Some(ValExpr {
                             ty: b.ty,
                             array_len: None,
@@ -2374,11 +2392,11 @@ impl<'a> Compiler<'a> {
                             cmp_lhs: None,
                         });
                     }
-                    if !dynamic_vs_uniform {
-                        if let Some((vname, vloc)) = idx.non_const_var {
-                            self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
-                            return None;
-                        }
+                    if !dynamic_vs_uniform
+                        && let Some((vname, vloc)) = idx.non_const_var
+                    {
+                        self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
+                        return None;
                     }
                     let dst = self.alloc_slots(elem_slots)?;
                     code.push(Op::LoadIndexed {
@@ -2494,11 +2512,11 @@ impl<'a> Compiler<'a> {
                         return Some(b);
                     };
                     let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
-                    let slot = if b.slot + offset + sc <= self.stage.values.len() {
-                        b.slot + offset
-                    } else {
-                        b.slot
-                    };
+                    let slot = b
+                        .slot
+                        .checked_add(offset)
+                        .filter(|&s| s.checked_add(sc).is_some_and(|e| e <= self.stage.values.len()))
+                        .unwrap_or(b.slot);
                     return Some(ValExpr {
                         ty: f.ty,
                         array_len: f.array_len,
@@ -2572,7 +2590,8 @@ impl<'a> Compiler<'a> {
             if f.name == name {
                 return Some((offset, f.clone()));
             }
-            offset = offset.saturating_add(checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1));
+            let fslots = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1);
+            offset = offset.checked_add(fslots)?;
         }
         self.diagnostics.error(loc, " no such field in structure", name);
         None
@@ -2666,10 +2685,25 @@ impl<'a> Compiler<'a> {
                     self.binary_type_error(op, op_loc, a, b);
                     return None;
                 }
-                let sc = a.slot_count;
+                let mut leaves = Vec::new();
+                collect_struct_leaf_slots(a.ty, None, 0, &self.stage.structs, &mut leaves)?;
                 let is_eq = op == Eq;
+                code.push(Op::Charge(leaves.len()));
                 let mut out = self.emit(code, BaseType::Bool, move |v, _| {
-                    let eq = (0..sc).all(|k| v[a.slot + k] == v[b.slot + k]);
+                    let eq = leaves.iter().all(|&(off, fty)| {
+                        let comps = fty.components();
+                        let va = &v[a.slot + off];
+                        let vb = &v[b.slot + off];
+                        match fty {
+                            BaseType::Int | BaseType::IVec(_) => {
+                                (0..comps).all(|i| lane_to_i32(va[i]) == lane_to_i32(vb[i]))
+                            }
+                            BaseType::Bool | BaseType::BVec(_) => {
+                                (0..comps).all(|i| (va[i] != 0.) == (vb[i] != 0.))
+                            }
+                            _ => (0..comps).all(|i| va[i] == vb[i]),
+                        }
+                    });
                     lanes(1, |_| if eq == is_eq { 1. } else { 0. })
                 })?;
                 out.is_const = a.is_const && b.is_const;
@@ -2774,7 +2808,6 @@ impl<'a> Compiler<'a> {
             return Some(out);
         }
 
-        // Arithmetic: +, -, *, /
         if matches!(a.ty, BaseType::Struct(_)) || matches!(b.ty, BaseType::Struct(_)) {
             self.diagnostics.error(op_loc, "Invalid operation for structs", op.as_str());
             self.binary_type_error(op, op_loc, a, b);
@@ -2815,8 +2848,8 @@ impl<'a> Compiler<'a> {
                 out.non_const_var = non_const_var;
                 if let (Some(ConstVal::Float(av, _)), Some(ConstVal::Float(bv, _))) = (a.const_val, b.const_val) {
                     let mut cv = [0.; 16];
-                    for i in 0..len {
-                        cv[i] = dot(n, |k| {
+                    for (i, slot) in cv.iter_mut().take(len).enumerate() {
+                        *slot = dot(n, |k| {
                             let row = if a.ty == BaseType::Mat(n) { k * n + i % n } else { k };
                             let col = if b.ty == BaseType::Vec(n) { k } else if a.ty == BaseType::Vec(n) { i * n + k } else { i / n * n + k };
                             (av[row], bv[col])
@@ -2858,6 +2891,7 @@ impl<'a> Compiler<'a> {
                 })
             })?
         } else {
+            let mat_div_scalar = op == Div && matches!(a.ty, BaseType::Mat(_)) && b.ty == BaseType::Float;
             self.emit(code, res_ty, move |v, _| {
                 lanes(len, |i| {
                     let x = v[a.slot][if a_scalar { 0 } else { i }];
@@ -2866,6 +2900,10 @@ impl<'a> Compiler<'a> {
                         Add => x + y,
                         Sub => x - y,
                         Mul => x * y,
+                        Div if mat_div_scalar => {
+                            let inv = 1.0 / y;
+                            x * inv
+                        }
                         Div => x / y,
                         _ => unreachable!(),
                     }
@@ -2912,14 +2950,11 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile_call(&mut self, name: &'a str, name_loc: Loc, arg_exprs: &'a [Expr], code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
-        // Check if a variable shadows the function name
-        if let Some(var) = self.lookup_var(name) {
-            let _ = var;
+        if self.lookup_var(name).is_some() {
             self.diagnostics.error(name_loc, "function name expected", name);
             return None;
         }
 
-        // 1. User-defined functions (check overloads by arg types; defer emitting arg ops to avoid double eval on out/inout)
         if let Some(ids) = self.fn_by_name.get(name).cloned() {
             let mut compiled_args = Vec::with_capacity(arg_exprs.len());
             let mut arg_codes = Vec::with_capacity(arg_exprs.len());
@@ -2940,15 +2975,12 @@ impl<'a> Compiler<'a> {
                 let ret_slot = self.functions[fid].ret_slot;
                 let ret_slot_count = self.functions[fid].ret_slot_count;
 
-                // Phase 1: evaluate computed `in` expressions & resolve `out`/`inout` l-values left-to-right.
-                // Pure storage-read `in` arguments (variables, swizzles, struct fields, constant-indexed elements)
-                // are read in Phase 2 after argument side effects, matching ANGLE's SPIR-V argument lowering.
                 let mut in_copies: Vec<(Vec<Op>, usize, usize, usize)> = Vec::new();
-                let mut inout_targets: Vec<(LValueTarget, usize, BaseType, usize, ParamQual)> = Vec::new();
+                let mut inout_targets: Vec<(LValueTarget, usize, usize, ParamQual)> = Vec::new();
                 for (((param, arg), arg_code), arg_expr) in params.iter().zip(&compiled_args).zip(arg_codes).zip(arg_exprs) {
                     if matches!(param.qual, ParamQual::Out | ParamQual::InOut) {
-                        let (target, _) = self.resolve_lvalue(arg_expr, name_loc, "assign", Some(name), false, code)?;
-                        inout_targets.push((target, param.slot, param.ty, param.slot_count, param.qual));
+                        let (target, _) = self.resolve_lvalue(arg_expr, name_loc, "assign", Some(name), code)?;
+                        inout_targets.push((target, param.slot, param.slot_count, param.qual));
                     } else if is_deferred_arg_read(arg_expr) {
                         in_copies.push((arg_code, param.slot, arg.slot, param.slot_count));
                     } else {
@@ -2958,24 +2990,21 @@ impl<'a> Compiler<'a> {
                         in_copies.push((Vec::new(), param.slot, tmp, param.slot_count));
                     }
                 }
-                // Phase 2: copy evaluated `in` temps, read deferred `in` storage args, and read `inout` targets
                 for (deferred_ops, dst, src, count) in in_copies {
                     code.extend(deferred_ops);
                     code.push(Op::Copy { dst, src, count });
                 }
-                for (target, param_slot, param_ty, param_count, qual) in &inout_targets {
+                for (target, param_slot, param_count, qual) in &inout_targets {
                     if *qual == ParamQual::InOut {
-                        let old_slot = self.read_lvalue(target, *param_ty, code)?;
+                        let old_slot = self.read_lvalue(target, code)?;
                         code.push(Op::Copy { dst: *param_slot, src: old_slot, count: *param_count });
                     }
                 }
-                // Phase 3: call
                 if let Some(cur_fn) = self.current_fn {
                     self.functions[cur_fn].direct_calls.push(fid);
                 }
                 code.push(Op::Call(fid));
-                // Phase 4: writeback `out` and `inout` parameters left-to-right
-                for (target, param_slot, _, _, _) in inout_targets {
+                for (target, param_slot, _, _) in inout_targets {
                     self.write_lvalue(&target, param_slot, code)?;
                 }
                 let out_slot = if ret_slot_count > 0 {
@@ -3003,11 +3032,9 @@ impl<'a> Compiler<'a> {
             for ac in arg_codes {
                 code.extend(ac);
             }
-            // Fall through to built-in check if user only overloaded a built-in with a different signature!
             return self.compile_builtin_or_ctor(name, name_loc, &compiled_args, code);
         }
 
-        // Compile arguments once for struct ctor / type ctor / built-in
         let mut compiled_args = Vec::with_capacity(arg_exprs.len());
         for ae in arg_exprs {
             compiled_args.push(self.compile_expr(ae, code)?);
@@ -3025,8 +3052,8 @@ impl<'a> Compiler<'a> {
         let is_const = args.iter().all(|a| a.is_const);
         let non_const_var = args.iter().find_map(|a| a.non_const_var);
 
-        // 1. Struct constructor
         if let Some(id) = self.lookup_struct(name) {
+            let size_ok = self.check_variable_size("", name_loc, Storage::Local, BaseType::Struct(id), None);
             let fields = self.stage.structs[id].fields.clone();
             for a in args {
                 if a.ty.is_sampler() {
@@ -3069,33 +3096,40 @@ impl<'a> Compiler<'a> {
                 });
             }
             let total_slots = checked_slot_count(BaseType::Struct(id), None, &self.stage.structs).unwrap_or(1).max(1);
-            let base_slot = self.alloc_slots(total_slots)?;
+            let slot_count = if size_ok { total_slots } else { 1 };
+            let base_slot = self.alloc_slots(slot_count)?;
             let mut off = 0usize;
             for (f, a) in fields.iter().zip(args) {
                 let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
-                if is_const {
-                    if let Some(cv) = a.const_val {
-                        self.stage.values[base_slot + off] = cv.to_value();
-                        self.const_slots.insert(base_slot + off, cv);
-                    } else {
-                        for i in 0..sc {
-                            if base_slot + off + i < self.stage.values.len() && a.slot + i < self.stage.values.len() {
-                                self.stage.values[base_slot + off + i] = self.stage.values[a.slot + i];
-                            }
-                            if let Some(&cv) = self.const_slots.get(&(a.slot + i)) {
-                                self.const_slots.insert(base_slot + off + i, cv);
+                if size_ok {
+                    let dst = base_slot.checked_add(off)?;
+                    if is_const {
+                        if let Some(cv) = a.const_val {
+                            self.stage.values[dst] = cv.to_value();
+                            self.const_slots.insert(dst, cv);
+                        } else {
+                            for i in 0..sc {
+                                if let (Some(d), Some(s)) = (dst.checked_add(i), a.slot.checked_add(i))
+                                    && d < self.stage.values.len()
+                                    && s < self.stage.values.len()
+                                {
+                                    self.stage.values[d] = self.stage.values[s];
+                                }
+                                if let Some(&cv) = a.slot.checked_add(i).and_then(|s| self.const_slots.get(&s)) {
+                                    self.const_slots.insert(dst.checked_add(i)?, cv);
+                                }
                             }
                         }
                     }
+                    code.push(Op::Copy { dst, src: a.slot, count: sc });
+                    off = off.checked_add(sc)?;
                 }
-                code.push(Op::Copy { dst: base_slot + off, src: a.slot, count: sc });
-                off += sc;
             }
             return Some(ValExpr {
                 ty: BaseType::Struct(id),
                 array_len: None,
                 slot: base_slot,
-                slot_count: total_slots,
+                slot_count,
                 precision: None,
                 is_const,
                 has_call: args.iter().any(|a| a.has_call),
@@ -3107,7 +3141,6 @@ impl<'a> Compiler<'a> {
             });
         }
 
-        // 2. Built-in type constructor
         if let Some(ty) = BaseType::parse_builtin(name) {
             if ty == BaseType::Void || ty.is_sampler() {
                 self.diagnostics.error(name_loc, "cannot construct this type", name);
@@ -3129,10 +3162,10 @@ impl<'a> Compiler<'a> {
                     cmp_lhs: None,
                 });
             }
+            self.check_variable_size("", name_loc, Storage::Local, ty, None);
             return self.compile_type_ctor(ty, name_loc, args, code);
         }
 
-        // 3. Built-in function
         if args.iter().any(|a| a.array_len.is_some()) {
             self.diagnostics.error(name_loc, "no matching overloaded function found", name);
             return None;
@@ -3203,7 +3236,6 @@ impl<'a> Compiler<'a> {
         let has_call = args.iter().any(|a| a.has_call);
         let non_const_var = args.iter().find_map(|a| a.non_const_var);
 
-        // Matrix from matrix
         if let BaseType::Mat(n) = ty && args.len() == 1 && let BaseType::Mat(src_n) = args[0].ty {
             let m = args[0];
             let mut out = self.emit(code, ty, move |v, _| {
@@ -3224,9 +3256,9 @@ impl<'a> Compiler<'a> {
             out.non_const_var = non_const_var;
             if let Some(ConstVal::Float(a, _)) = m.const_val {
                 let mut cv = [0.; 16];
-                for i in 0..n * n {
+                for (i, slot) in cv.iter_mut().take(n * n).enumerate() {
                     let (col, row) = (i / n, i % n);
-                    cv[i] = if col < src_n && row < src_n { a[col * src_n + row] } else if col == row { 1. } else { 0. };
+                    *slot = if col < src_n && row < src_n { a[col * src_n + row] } else if col == row { 1. } else { 0. };
                 }
                 out.const_val = Some(ConstVal::Float(cv, n * n));
             }
@@ -3236,7 +3268,6 @@ impl<'a> Compiler<'a> {
         let target_scalar = ty.scalar_base().unwrap();
         let target_len = ty.components();
 
-        // Scalar broadcast to vector or diagonal matrix
         if args.len() == 1 && args[0].ty.components() == 1 {
             let s = args[0];
             let src_scalar = s.ty.scalar_base().unwrap();
@@ -3258,8 +3289,8 @@ impl<'a> Compiler<'a> {
                 out.const_val = Some(match target_scalar {
                     BaseType::Float => {
                         let mut a = [0.; 16];
-                        for i in 0..target_len {
-                            a[i] = match ty { BaseType::Mat(n) if i % n != i / n => 0., _ => conv };
+                        for (i, slot) in a.iter_mut().take(target_len).enumerate() {
+                            *slot = match ty { BaseType::Mat(n) if i % n != i / n => 0., _ => conv };
                         }
                         ConstVal::Float(a, target_len)
                     }
@@ -3271,7 +3302,6 @@ impl<'a> Compiler<'a> {
             return Some(out);
         }
 
-        // General component-gathering constructor (including vec4(mat2), float(vec2), etc.)
         let mut sources: Vec<(usize, usize, BaseType)> = Vec::new();
         for a in args {
             if sources.len() >= target_len {
@@ -3305,14 +3335,14 @@ impl<'a> Compiler<'a> {
             for a in args {
                 let vals = a.const_val.unwrap().to_value();
                 let src_scalar = a.ty.scalar_base().unwrap();
-                for i in 0..a.ty.components() {
-                    flat.push(convert_lane(vals[i], src_scalar, target_scalar));
+                for &val in vals.iter().take(a.ty.components()) {
+                    flat.push(convert_lane(val, src_scalar, target_scalar));
                 }
             }
             out.const_val = Some(match target_scalar {
                 BaseType::Float => {
                     let mut a = [0.; 16];
-                    for i in 0..target_len { a[i] = flat[i]; }
+                    a[..target_len].copy_from_slice(&flat[..target_len]);
                     ConstVal::Float(a, target_len)
                 }
                 BaseType::Int => {
@@ -3338,11 +3368,10 @@ impl<'a> Compiler<'a> {
         op_loc: Loc,
         op_tok: &str,
         out_fn_name: Option<&str>,
-        is_prefix_incdec: bool,
         code: &mut Vec<Op>,
     ) -> Option<(LValueTarget, ValExpr<'a>)> {
         let mut is_loop_idx = false;
-        let res = self.resolve_lvalue_inner(expr, op_loc, op_tok, is_prefix_incdec, &mut is_loop_idx, code);
+        let res = self.resolve_lvalue_inner(expr, op_loc, op_tok, &mut is_loop_idx, code);
         if res.is_none()
             && !is_loop_idx
             && let Some(fn_name) = out_fn_name
@@ -3357,7 +3386,6 @@ impl<'a> Compiler<'a> {
         expr: &'a Expr,
         op_loc: Loc,
         op_tok: &str,
-        is_prefix_incdec: bool,
         is_loop_idx: &mut bool,
         code: &mut Vec<Op>,
     ) -> Option<(LValueTarget, ValExpr<'a>)> {
@@ -3448,10 +3476,10 @@ impl<'a> Compiler<'a> {
                     non_const_var: Some((name.as_str(), expr.loc)),
                     cmp_lhs: None,
                 };
-                Some((LValueTarget::Static { slot, slot_count: var.slot_count }, info))
+                Some((LValueTarget::Slots(SlotRef::new(slot, var.slot_count)), info))
             }
             ExprKind::Field { base, field, field_loc } => {
-                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code)?;
+                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_loop_idx, code)?;
                 if base_info.array_len.is_some() {
                     self.diagnostics.error(*field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
                     return None;
@@ -3459,20 +3487,16 @@ impl<'a> Compiler<'a> {
                 if let BaseType::Struct(id) = base_info.ty {
                     let (offset, f) = self.find_struct_field(id, field, *field_loc)?;
                     let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
-                    let target = match base_target {
-                        LValueTarget::Static { slot, .. } => LValueTarget::Static { slot: slot + offset, slot_count: sc },
-                        LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset, .. } => {
-                            LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset: field_offset + offset, slot_count: sc }
-                        }
-                        _ => {
-                            self.diagnostics.error(*field_loc, "unsupported nested dynamic l-value", field);
-                            return None;
-                        }
+                    let LValueTarget::Slots(mut addr) = base_target else {
+                        self.diagnostics.error(*field_loc, "unsupported nested dynamic l-value", field);
+                        return None;
                     };
+                    addr.base = addr.base.checked_add(offset)?;
+                    addr.slot_count = sc;
                     let info = ValExpr {
                         ty: f.ty,
                         array_len: f.array_len,
-                        slot: 0,
+                        slot: addr.base,
                         slot_count: sc,
                         precision: f.precision,
                         is_const: false,
@@ -3483,14 +3507,13 @@ impl<'a> Compiler<'a> {
                         non_const_var: base_info.non_const_var,
                         cmp_lhs: None,
                     };
-                    return Some((target, info));
+                    return Some((LValueTarget::Slots(addr), info));
                 }
                 let Some(vec_len) = base_info.ty.vector_len() else {
                     self.diagnostics.error(*field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
                     return None;
                 };
                 let indices = self.parse_swizzle(field, vec_len, *field_loc)?;
-                // Check duplicates in swizzle
                 for i in 0..indices.len() {
                     if indices[i + 1..].contains(&indices[i]) {
                         self.diagnostics.error(op_loc, " l-value of swizzle cannot have duplicate components", op_tok);
@@ -3500,23 +3523,14 @@ impl<'a> Compiler<'a> {
                 let scalar = base_info.ty.scalar_base().unwrap();
                 let res_ty = BaseType::make_vec(scalar, indices.len());
                 let target = match base_target {
-                    LValueTarget::Static { slot, .. } => LValueTarget::Swizzle {
-                        slot,
-                        dyn_info: None,
-                        components: indices,
-                    },
-                    LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset, .. } => LValueTarget::Swizzle {
-                        slot: 0,
-                        dyn_info: Some((base, elem_slots, len, idx_slot, field_offset)),
-                        components: indices,
-                    },
-                    LValueTarget::Swizzle { slot, dyn_info, components: prev } => {
+                    LValueTarget::Slots(addr) => LValueTarget::Swizzle { addr, components: indices },
+                    LValueTarget::Swizzle { addr, components: prev } => {
                         let composed: Vec<usize> = indices.iter().map(|&i| prev[i]).collect();
-                        LValueTarget::Swizzle { slot, dyn_info, components: composed }
+                        LValueTarget::Swizzle { addr, components: composed }
                     }
-                    LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components: None, elem_idx_slot: None } => {
+                    LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components: None, elem_idx_slot: None } => {
                         LValueTarget::MatrixCol {
-                            slot,
+                            addr,
                             dim,
                             col_static,
                             col_slot,
@@ -3546,7 +3560,7 @@ impl<'a> Compiler<'a> {
                 Some((target, info))
             }
             ExprKind::Index { base, bracket_loc, index } => {
-                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code)?;
+                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_loop_idx, code)?;
                 let idx = self.compile_expr(index, code)?;
                 if idx.ty != BaseType::Int || idx.array_len.is_some() {
                     self.diagnostics.error(*bracket_loc, "integer expression required", "[]");
@@ -3554,12 +3568,9 @@ impl<'a> Compiler<'a> {
                 }
                 if let Some(len) = base_info.array_len {
                     let elem_slots = checked_slot_count(base_info.ty, None, &self.stage.structs).unwrap_or(1).max(1);
-                    let base_slot = match base_target {
-                        LValueTarget::Static { slot, .. } => slot,
-                        _ => {
-                            self.diagnostics.error(*bracket_loc, "unsupported nested dynamic l-value", "[]");
-                            return None;
-                        }
+                    let LValueTarget::Slots(mut addr) = base_target else {
+                        self.diagnostics.error(*bracket_loc, "unsupported nested dynamic l-value", "[]");
+                        return None;
                     };
                     if let Some(val) = idx.const_val.and_then(ConstVal::as_int) {
                         if val < 0 {
@@ -3575,10 +3586,13 @@ impl<'a> Compiler<'a> {
                             }
                             return None;
                         }
+                        let off = i.checked_mul(elem_slots)?;
+                        addr.base = addr.base.checked_add(off)?;
+                        addr.slot_count = elem_slots;
                         let info = ValExpr {
                             ty: base_info.ty,
                             array_len: None,
-                            slot: base_slot + i * elem_slots,
+                            slot: addr.base,
                             slot_count: elem_slots,
                             precision: base_info.precision,
                             is_const: false,
@@ -3589,12 +3603,14 @@ impl<'a> Compiler<'a> {
                             non_const_var: base_info.non_const_var,
                             cmp_lhs: None,
                         };
-                        return Some((LValueTarget::Static { slot: base_slot + i * elem_slots, slot_count: elem_slots }, info));
+                        return Some((LValueTarget::Slots(addr), info));
                     }
                     if let Some((vname, vloc)) = idx.non_const_var {
                         self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
                         return None;
                     }
+                    addr.terms.push(DynamicTerm { idx_slot: idx.slot, len, stride: elem_slots });
+                    addr.slot_count = elem_slots;
                     let info = ValExpr {
                         ty: base_info.ty,
                         array_len: None,
@@ -3609,25 +3625,12 @@ impl<'a> Compiler<'a> {
                         non_const_var: base_info.non_const_var,
                         cmp_lhs: None,
                     };
-                    return Some((
-                        LValueTarget::DynamicElem {
-                            base: base_slot,
-                            elem_slots,
-                            len,
-                            idx_slot: idx.slot,
-                            field_offset: 0,
-                            slot_count: elem_slots,
-                        },
-                        info,
-                    ));
+                    return Some((LValueTarget::Slots(addr), info));
                 }
                 if let BaseType::Mat(dim) = base_info.ty {
-                    let mat_slot = match base_target {
-                        LValueTarget::Static { slot, .. } => slot,
-                        _ => {
-                            self.diagnostics.error(*bracket_loc, "unsupported nested dynamic l-value", "[]");
-                            return None;
-                        }
+                    let LValueTarget::Slots(addr) = base_target else {
+                        self.diagnostics.error(*bracket_loc, "unsupported nested dynamic l-value", "[]");
+                        return None;
                     };
                     let (col_static, col_slot) = if let Some(val) = idx.const_val.and_then(ConstVal::as_int) {
                         if val < 0 {
@@ -3663,7 +3666,7 @@ impl<'a> Compiler<'a> {
                     };
                     return Some((
                         LValueTarget::MatrixCol {
-                            slot: mat_slot,
+                            addr,
                             dim,
                             col_static,
                             col_slot,
@@ -3700,9 +3703,12 @@ impl<'a> Compiler<'a> {
                             return None;
                         }
                         let target = match base_target {
-                            LValueTarget::Static { slot, .. } => LValueTarget::Swizzle { slot, dyn_info: None, components: vec![i] },
-                            LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components: None, elem_idx_slot: None } => {
-                                LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components: Some(vec![i]), elem_idx_slot: None }
+                            LValueTarget::Slots(addr) => LValueTarget::Swizzle { addr, components: vec![i] },
+                            LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components: None, elem_idx_slot: None } => {
+                                LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components: Some(vec![i]), elem_idx_slot: None }
+                            }
+                            LValueTarget::Swizzle { addr, components: prev } => {
+                                LValueTarget::Swizzle { addr, components: vec![prev[i]] }
                             }
                             _ => {
                                 self.diagnostics.error(*bracket_loc, "unsupported nested dynamic l-value", "[]");
@@ -3716,9 +3722,9 @@ impl<'a> Compiler<'a> {
                         return None;
                     }
                     let target = match base_target {
-                        LValueTarget::Static { slot, .. } => LValueTarget::VectorElem { slot, len: vec_len, idx_slot: idx.slot },
-                        LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components: None, elem_idx_slot: None } => {
-                            LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components: None, elem_idx_slot: Some(idx.slot) }
+                        LValueTarget::Slots(addr) => LValueTarget::VectorElem { addr, len: vec_len, idx_slot: idx.slot },
+                        LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components: None, elem_idx_slot: None } => {
+                            LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components: None, elem_idx_slot: Some(idx.slot) }
                         }
                         _ => {
                             self.diagnostics.error(*bracket_loc, "unsupported nested dynamic l-value", "[]");
@@ -3737,9 +3743,8 @@ impl<'a> Compiler<'a> {
                     && let Some(b) = c.const_val.and_then(ConstVal::as_bool)
                 {
                     let chosen = if b { yes } else { no };
-                    return self.resolve_lvalue_inner(chosen, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code);
+                    return self.resolve_lvalue_inner(chosen, op_loc, op_tok, is_loop_idx, code);
                 }
-                let _ = is_prefix_incdec;
                 self.diagnostics.error(op_loc, "l-value required", op_tok);
                 None
             }
@@ -3748,7 +3753,6 @@ impl<'a> Compiler<'a> {
                 None
             }
             _ => {
-                // Non-lvalue expression (literal, binary op, unary, etc.)
                 let mut dummy = Vec::new();
                 let is_const_expr = self.compile_expr(expr, &mut dummy).is_some_and(|v| v.is_const);
                 if is_const_expr {
@@ -3761,36 +3765,50 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn read_lvalue(&mut self, target: &LValueTarget, ty: BaseType, code: &mut Vec<Op>) -> Option<usize> {
-        let _ = ty;
+    fn load_lvalue_slot(&mut self, addr: &SlotRef, code: &mut Vec<Op>) -> Option<usize> {
+        if addr.terms.is_empty() && addr.base < self.stage.values.len() {
+            Some(addr.base)
+        } else {
+            let tmp = self.alloc()?;
+            code.push(Op::LoadSlots { dst: tmp, base: addr.base, terms: addr.terms.clone(), count: 1 });
+            Some(tmp)
+        }
+    }
+
+    fn prepare_lvalue_slot(&mut self, addr: &SlotRef, code: &mut Vec<Op>) -> Option<(usize, Option<SlotRef>)> {
+        if addr.terms.is_empty() && addr.base < self.stage.values.len() {
+            Some((addr.base, None))
+        } else {
+            let tmp = self.alloc()?;
+            code.push(Op::LoadSlots { dst: tmp, base: addr.base, terms: addr.terms.clone(), count: 1 });
+            Some((tmp, Some(addr.clone())))
+        }
+    }
+
+    fn read_lvalue(&mut self, target: &LValueTarget, code: &mut Vec<Op>) -> Option<usize> {
         Some(match target {
-            LValueTarget::Static { slot, .. } => *slot,
-            LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset, slot_count } => {
-                let dst = self.alloc_slots(*slot_count)?;
-                code.push(Op::LoadIndexed {
-                    dst,
-                    base: *base + *field_offset,
-                    elem_slots: *elem_slots,
-                    len: *len,
-                    idx_slot: *idx_slot,
-                });
-                dst
-            }
-            LValueTarget::Swizzle { slot, dyn_info, components } => {
-                let src_slot = if let Some((base, elem_slots, len, idx_slot, field_offset)) = *dyn_info {
-                    let tmp = self.alloc()?;
-                    code.push(Op::LoadIndexed { dst: tmp, base: base + field_offset, elem_slots, len, idx_slot });
-                    tmp
+            LValueTarget::Slots(addr) => {
+                let count = addr.slot_count.max(1);
+                if addr.terms.is_empty()
+                    && addr.base.checked_add(count).is_some_and(|end| end <= self.stage.values.len())
+                {
+                    addr.base
                 } else {
-                    *slot
-                };
+                    let dst = self.alloc_slots(count)?;
+                    code.push(Op::LoadSlots { dst, base: addr.base, terms: addr.terms.clone(), count });
+                    dst
+                }
+            }
+            LValueTarget::Swizzle { addr, components } => {
+                let src = self.load_lvalue_slot(addr, code)?;
                 let comps = components.clone();
                 let dst = self.alloc()?;
-                code.push(Op::Set(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src_slot][comps[i]]))));
+                code.push(Op::Set(dst, Box::new(move |v, _| lanes(comps.len(), |i| v[src][comps[i]]))));
                 dst
             }
-            LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components, elem_idx_slot } => {
-                let (slot, dim, col_static, col_slot, elem_idx_slot) = (*slot, *dim, *col_static, *col_slot, *elem_idx_slot);
+            LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components, elem_idx_slot } => {
+                let src = self.load_lvalue_slot(addr, code)?;
+                let (dim, col_static, col_slot, elem_idx_slot) = (*dim, *col_static, *col_slot, *elem_idx_slot);
                 let comps = components.clone();
                 let dst = self.alloc()?;
                 code.push(Op::Set(dst, Box::new(move |v, _| {
@@ -3798,22 +3816,23 @@ impl<'a> Compiler<'a> {
                         lane_to_i32(v[col_slot.unwrap()][0]).clamp(0, (dim - 1) as i32) as usize
                     });
                     if let Some(ref c) = comps {
-                        lanes(c.len(), |i| v[slot][col * dim + c[i]])
+                        lanes(c.len(), |i| v[src][col * dim + c[i]])
                     } else if let Some(ei) = elem_idx_slot {
                         let r = lane_to_i32(v[ei][0]).clamp(0, (dim - 1) as i32) as usize;
-                        lanes(1, |_| v[slot][col * dim + r])
+                        lanes(1, |_| v[src][col * dim + r])
                     } else {
-                        lanes(dim, |i| v[slot][col * dim + i])
+                        lanes(dim, |i| v[src][col * dim + i])
                     }
                 })));
                 dst
             }
-            LValueTarget::VectorElem { slot, len, idx_slot } => {
-                let (slot, len, idx_slot) = (*slot, *len, *idx_slot);
+            LValueTarget::VectorElem { addr, len, idx_slot } => {
+                let src = self.load_lvalue_slot(addr, code)?;
+                let (len, idx_slot) = (*len, *idx_slot);
                 let dst = self.alloc()?;
                 code.push(Op::Set(dst, Box::new(move |v, _| {
                     let i = lane_to_i32(v[idx_slot][0]).clamp(0, (len - 1) as i32) as usize;
-                    lanes(1, |_| v[slot][i])
+                    lanes(1, |_| v[src][i])
                 })));
                 dst
             }
@@ -3823,45 +3842,32 @@ impl<'a> Compiler<'a> {
 
     fn write_lvalue(&mut self, target: &LValueTarget, src_slot: usize, code: &mut Vec<Op>) -> Option<()> {
         match target {
-            LValueTarget::Static { slot, slot_count } => {
-                code.push(Op::Copy { dst: *slot, src: src_slot, count: *slot_count });
-            }
-            LValueTarget::Dummy => {}
-            LValueTarget::DynamicElem { base, elem_slots, len, idx_slot, field_offset, .. } => {
-                code.push(Op::StoreIndexed {
-                    base: *base + *field_offset,
-                    elem_slots: *elem_slots,
-                    len: *len,
-                    idx_slot: *idx_slot,
-                    src: src_slot,
-                });
-            }
-            LValueTarget::Swizzle { slot, dyn_info, components } => {
-                let comps = components.clone();
-                if let Some((base, elem_slots, len, idx_slot, field_offset)) = *dyn_info {
-                    let tmp = self.alloc()?;
-                    code.push(Op::LoadIndexed { dst: tmp, base: base + field_offset, elem_slots, len, idx_slot });
-                    code.push(Op::Set(tmp, Box::new(move |v, _| {
-                        let mut out = v[tmp];
-                        for (src_i, &dst_i) in comps.iter().enumerate() {
-                            out[dst_i] = v[src_slot][src_i];
-                        }
-                        out
-                    })));
-                    code.push(Op::StoreIndexed { base: base + field_offset, elem_slots, len, idx_slot, src: tmp });
+            LValueTarget::Slots(addr) => {
+                let count = addr.slot_count.max(1);
+                if addr.terms.is_empty() {
+                    code.push(Op::Copy { dst: addr.base, src: src_slot, count });
                 } else {
-                    let slot = *slot;
-                    code.push(Op::Set(slot, Box::new(move |v, _| {
-                        let mut out = v[slot];
-                        for (src_i, &dst_i) in comps.iter().enumerate() {
-                            out[dst_i] = v[src_slot][src_i];
-                        }
-                        out
-                    })));
+                    code.push(Op::StoreSlots { base: addr.base, terms: addr.terms.clone(), src: src_slot, count });
                 }
             }
-            LValueTarget::MatrixCol { slot, dim, col_static, col_slot, components, elem_idx_slot } => {
-                let (slot, dim, col_static, col_slot, elem_idx_slot) = (*slot, *dim, *col_static, *col_slot, *elem_idx_slot);
+            LValueTarget::Dummy => {}
+            LValueTarget::Swizzle { addr, components } => {
+                let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
+                let comps = components.clone();
+                code.push(Op::Set(slot, Box::new(move |v, _| {
+                    let mut out = v[slot];
+                    for (src_i, &dst_i) in comps.iter().enumerate() {
+                        out[dst_i] = v[src_slot][src_i];
+                    }
+                    out
+                })));
+                if let Some(addr) = back {
+                    code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
+                }
+            }
+            LValueTarget::MatrixCol { addr, dim, col_static, col_slot, components, elem_idx_slot } => {
+                let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
+                let (dim, col_static, col_slot, elem_idx_slot) = (*dim, *col_static, *col_slot, *elem_idx_slot);
                 let comps = components.clone();
                 code.push(Op::Set(slot, Box::new(move |v, _| {
                     let mut out = v[slot];
@@ -3882,19 +3888,51 @@ impl<'a> Compiler<'a> {
                     }
                     out
                 })));
+                if let Some(addr) = back {
+                    code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
+                }
             }
-            LValueTarget::VectorElem { slot, len, idx_slot } => {
-                let (slot, len, idx_slot) = (*slot, *len, *idx_slot);
+            LValueTarget::VectorElem { addr, len, idx_slot } => {
+                let (slot, back) = self.prepare_lvalue_slot(addr, code)?;
+                let (len, idx_slot) = (*len, *idx_slot);
                 code.push(Op::Set(slot, Box::new(move |v, _| {
                     let mut out = v[slot];
                     let i = lane_to_i32(v[idx_slot][0]).clamp(0, (len - 1) as i32) as usize;
                     out[i] = v[src_slot][0];
                     out
                 })));
+                if let Some(addr) = back {
+                    code.push(Op::StoreSlots { base: addr.base, terms: addr.terms, src: slot, count: 1 });
+                }
             }
         }
         Some(())
     }
+}
+
+fn collect_struct_leaf_slots(
+    ty: BaseType,
+    array_len: Option<usize>,
+    base_offset: usize,
+    structs: &[StructDef],
+    out: &mut Vec<(usize, BaseType)>,
+) -> Option<()> {
+    let count = array_len.unwrap_or(1);
+    let elem_slots = checked_slot_count(ty, None, structs)?;
+    for idx in 0..count {
+        let elem_off = base_offset.checked_add(idx.checked_mul(elem_slots)?)?;
+        match ty {
+            BaseType::Struct(sid) => {
+                let mut foff = elem_off;
+                for f in &structs[sid].fields {
+                    collect_struct_leaf_slots(f.ty, f.array_len, foff, structs, out)?;
+                    foff = foff.checked_add(checked_slot_count(f.ty, f.array_len, structs)?)?;
+                }
+            }
+            _ => out.push((elem_off, ty)),
+        }
+    }
+    Some(())
 }
 
 fn convert_lane(raw: f32, src: BaseType, dst: BaseType) -> f32 {

@@ -575,8 +575,26 @@ impl<'a> Parser<'a> {
         match tok.text.as_str() {
             "const" | "uniform" | "attribute" | "varying" | "struct" | "lowp" | "mediump" | "highp" => true,
             _ if self.is_type_name(&tok.text) => {
-                // Distinguish constructor call `vec4(...)` from declaration `vec4 x`
-                !self.peek_n(1).is_some_and(|t| t.text == "(")
+                if self.peek_n(1).is_some_and(|t| t.text == "(") {
+                    return false;
+                }
+                if self.peek_n(1).is_some_and(|t| t.text == "[") {
+                    let mut depth = 0usize;
+                    for (i, t) in self.rest.iter().enumerate().skip(1) {
+                        match t.text.as_str() {
+                            "[" => depth += 1,
+                            "]" => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    return !self.rest.get(i + 1).is_some_and(|n| n.text == "(");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return true;
+                }
+                true
             }
             _ => false,
         }
@@ -992,8 +1010,7 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix_tail(&mut self, mut expr: Expr, depth: usize) -> Option<Expr> {
         let mut chain = depth;
-        loop {
-            let Some(tok) = self.peek() else { break };
+        while let Some(tok) = self.peek() {
             match tok.text.as_str() {
                 "[" => {
                     chain += 1;
@@ -1162,7 +1179,6 @@ impl<'a> Parser<'a> {
                     self.expect(")")?;
                     parens -= 1;
                     if parens > 0 && !self.peek().is_some_and(|t| t.text == ")") {
-                        // Continue parsing postfix/binary/ternary/assign for the outer paren!
                         expr = self.parse_expr_tail(expr, depth + 1)?;
                     }
                 }

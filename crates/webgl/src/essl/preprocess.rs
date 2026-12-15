@@ -54,11 +54,15 @@ fn predefine(macros: &mut Macros, name: &str, value: u32) {
     macros.insert(name.to_owned(), Rc::new(Macro::new(name.to_owned(), Shape::Object, body, true)));
 }
 
+const MAX_PREPROCESS_WORK: usize = 1_000_000;
+
 pub(crate) struct Preprocessor {
     directives: DirectiveParser,
     expander: Expander,
     macros: Macros,
     delivered: bool,
+    work_remaining: usize,
+    budget_exceeded: bool,
 }
 
 impl Preprocessor {
@@ -72,6 +76,8 @@ impl Preprocessor {
             expander: Expander::new(Defined::Identifier),
             macros,
             delivered: false,
+            work_remaining: MAX_PREPROCESS_WORK,
+            budget_exceeded: false,
         }
     }
 
@@ -80,11 +86,32 @@ impl Preprocessor {
         self.directives.settings.invariant_all
     }
 
+    pub(crate) fn budget_exceeded(&self) -> bool {
+        self.budget_exceeded
+    }
+
     /// The next token the grammar sees.
     pub(crate) fn next(&mut self, diagnostics: &mut Diagnostics) -> Token {
         loop {
-            let mut env = Env { macros: &mut self.macros, diagnostics };
+            if self.budget_exceeded || diagnostics.capped() {
+                return Token::eof(Loc::default());
+            }
+            let mut env = Env {
+                macros: &mut self.macros,
+                diagnostics,
+                work_remaining: &mut self.work_remaining,
+                budget_exceeded: &mut self.budget_exceeded,
+            };
             let mut token = self.expander.lex(&mut self.directives, &mut env);
+            if self.budget_exceeded {
+                if !diagnostics.failed() {
+                    diagnostics.error(token.loc, "out of memory", &token.text);
+                }
+                return Token::eof(Loc::default());
+            }
+            if diagnostics.capped() {
+                return Token::eof(Loc::default());
+            }
             // ANGLE stops the stream after refusing the version, and its end has no position.
             if self.directives.settings.rejected_version {
                 return Token::eof(Loc::default());

@@ -3707,6 +3707,6 @@ timestamps. Live and replayed DOMContentLoaded timestamps can differ.
 The `webgl` box diagnostic surface (MGB1 prefix `252`) compares vertex compile,
 fragment compile and program link status, `getError`, and exact UTF-8 info log
 text against frozen Hydrogen with ANGLE SwiftShader. Its scope is single-error
-sources: Manganese stops at the first shader error, whereas ANGLE recovers and
-reports subsequent errors in the same stage. Seen, holdout and fuzz diagnostic
-inputs stay within single-error sources.
+sources: multi-error diagnostic recovery and ordering are outside the box
+contract. Seen, holdout and fuzz diagnostic inputs stay within single-error
+sources.
