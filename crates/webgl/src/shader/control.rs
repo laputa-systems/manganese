@@ -1,10 +1,10 @@
 use super::super::essl::preprocess::{Kind, Token, integer_value};
-use super::{Bool, Expr, Int, Matrix, Op, Parser, Sampler, Storage, Type, Vector, lanes};
+use super::{Bool, ConstVal, Expr, Int, Matrix, Op, Parser, Sampler, Storage, Type, Vector, lanes};
 use std::sync::Arc;
 
-pub(super) struct Function {
-    params: Vec<Expr>,
-    result: Expr,
+pub(super) struct Function<'a> {
+    params: Vec<Expr<'a>>,
+    result: Expr<'a>,
     code: Arc<[Op]>,
     cost: usize,
     used_globals: Vec<String>,
@@ -35,7 +35,16 @@ impl<'a> Parser<'a> {
                 let id = self.declare_named(Storage::Local, param, param_prec)?;
                 let slot = self.alloc();
                 self.stage.vars.get_mut(id)?.slot = Some(slot);
-                params.push(Expr { ty: param, slot, precision: param_prec, is_const: false });
+                params.push(Expr {
+                    ty: param,
+                    slot,
+                    precision: param_prec,
+                    is_const: false,
+                    const_val: None,
+                    var: None,
+                    non_const_var: None,
+                    cmp_lhs: None,
+                });
                 if self.eat(")") { break; }
                 self.expect(",")?;
             }
@@ -65,7 +74,7 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
-    pub(super) fn invoke(&mut self, name: &str, args: &[Expr]) -> Option<Expr> {
+    pub(super) fn invoke(&mut self, name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
         let function = self.functions.get(name)?;
         if function.params.len() != args.len() { return None; }
         self.budget = self.budget.checked_sub(function.cost)?;
@@ -81,7 +90,7 @@ impl<'a> Parser<'a> {
         Some(out)
     }
 
-    pub(super) fn compare(&mut self, op_token: &Token, a: Expr, b: Expr) -> Option<Expr> {
+    pub(super) fn compare(&mut self, op_token: &Token, a: Expr<'a>, b: Expr<'a>) -> Option<Expr<'a>> {
         let op = op_token.text.as_str();
         if a.ty != b.ty {
             self.binary_type_error(op_token, a, b);
@@ -105,6 +114,29 @@ impl<'a> Parser<'a> {
             if predicate(v[a.slot][0], v[b.slot][0]) { 1. } else { 0. }
         }));
         out.is_const = a.is_const && b.is_const;
+        out.non_const_var = a.non_const_var.or(b.non_const_var);
+        out.const_val = match (op, a.const_val, b.const_val) {
+            ("&&", Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) => Some(ConstVal::Bool(x && y)),
+            ("||", Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) => Some(ConstVal::Bool(x || y)),
+            ("==", Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) => Some(ConstVal::Bool(x == y)),
+            ("!=", Some(ConstVal::Bool(x)), Some(ConstVal::Bool(y))) => Some(ConstVal::Bool(x != y)),
+            ("==", Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => Some(ConstVal::Bool(x == y)),
+            ("!=", Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => Some(ConstVal::Bool(x != y)),
+            ("<", Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => Some(ConstVal::Bool(x < y)),
+            ("<=", Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => Some(ConstVal::Bool(x <= y)),
+            (">", Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => Some(ConstVal::Bool(x > y)),
+            (">=", Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => Some(ConstVal::Bool(x >= y)),
+            ("==", Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => Some(ConstVal::Bool(x == y)),
+            ("!=", Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => Some(ConstVal::Bool(x != y)),
+            ("<", Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => Some(ConstVal::Bool(x < y)),
+            ("<=", Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => Some(ConstVal::Bool(x <= y)),
+            (">", Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => Some(ConstVal::Bool(x > y)),
+            (">=", Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => Some(ConstVal::Bool(x >= y)),
+            _ => None,
+        };
+        if !matches!(op, "&&" | "||") {
+            out.cmp_lhs = a.var;
+        }
         Some(out)
     }
 
@@ -124,31 +156,21 @@ impl<'a> Parser<'a> {
             self.diagnostics.error(bracket.loc, "syntax error", &bracket.text);
             return None;
         }
-        let index_token = self.next_token()?;
-        let i = if let Some(var) = self.stage.vars.get(&index_token.text) {
-            if var.storage != Storage::Index {
-                self.diagnostics.error(index_token.loc, "Index expression can only contain const or loop symbols", &index_token.text);
-                return None;
-            }
-            usize::try_from(self.stage.values[var.slot?][0] as i32).ok()?
-        } else if index_token.text == "-" {
-            let mag = self.next_token()?;
-            let Some(val) = integer_value(&mag.text).and_then(|v| i32::try_from(v).ok()) else {
-                self.diagnostics.error(mag.loc, "Index expression can only contain const or loop symbols", &mag.text);
-                return None;
-            };
-            if val != 0 {
-                self.diagnostics.error(bracket.loc, "index expression is negative", "[]");
-                return None;
-            }
-            0
-        } else if let Some(val) = integer_value(&index_token.text) {
-            usize::try_from(val).ok()?
-        } else {
-            self.diagnostics.error(index_token.loc, "Index expression can only contain const or loop symbols", &index_token.text);
+        let idx = self.expression(0, 0)?;
+        self.expect("]")?;
+        if let Some((vname, vloc)) = idx.non_const_var {
+            self.diagnostics.error(vloc, "Index expression can only contain const or loop symbols", vname);
+            return None;
+        }
+        let Some(ConstVal::Int(val)) = idx.const_val else {
+            self.diagnostics.error(bracket.loc, "syntax error", "[]");
             return None;
         };
-        self.expect("]")?;
+        if val < 0 {
+            self.diagnostics.error(bracket.loc, "index expression is negative", "[]");
+            return None;
+        }
+        let i = usize::try_from(val).ok()?;
         if i >= size {
             self.diagnostics.error(bracket.loc, "array index out of range", "[]");
             return None;
@@ -171,25 +193,16 @@ impl<'a> Parser<'a> {
             let tok = self.next_token()?;
             self.diagnostics.error(tok.loc, "This type of loop is not allowed", "while");
             self.diagnostics.error(tok.loc, "Missing init declaration", "for");
-            if self.eat("(") {
-                let cond_start = self.rest;
-                if let Some(lhs) = self.peek()
-                    && lhs.kind == Kind::Identifier
-                    && lhs.text != "true"
-                    && lhs.text != "false"
-                    && cond_start.get(1).is_some_and(|op| matches!(op.text.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!="))
-                {
-                    self.diagnostics.error(lhs.loc, "Expected loop index", &lhs.text);
-                } else {
-                    self.diagnostics.error(tok.loc, "Invalid condition", "for");
-                    if cond_start.first().is_some_and(|t| t.text == "true")
-                        && cond_start.get(1).is_some_and(|t| t.text == ")")
-                    {
-                        self.diagnostics.error(tok.loc, "Infinite loop detected in the shader", "");
-                    }
-                }
+            self.expect("(")?;
+            let cond = self.expression(0, 0)?;
+            self.expect(")")?;
+            if let Some((lhs_name, lhs_loc)) = cond.cmp_lhs {
+                self.diagnostics.error(lhs_loc, "Expected loop index", lhs_name);
             } else {
                 self.diagnostics.error(tok.loc, "Invalid condition", "for");
+                if cond.const_val == Some(ConstVal::Bool(true)) {
+                    self.diagnostics.error(tok.loc, "Infinite loop detected in the shader", "");
+                }
             }
             return None;
         }
@@ -279,7 +292,16 @@ impl<'a> Parser<'a> {
                 Some(i) if !var.elements.is_empty() => var.elements[i]?,
                 _ => var.slot?,
             };
-            rhs = self.binary(op_token, Expr { ty: var_ty, slot, precision: var_prec, is_const: false }, rhs)?;
+            rhs = self.binary(op_token, Expr {
+                ty: var_ty,
+                slot,
+                precision: var_prec,
+                is_const: false,
+                const_val: None,
+                var: None,
+                non_const_var: None,
+                cmp_lhs: None,
+            }, rhs)?;
         }
         let var = self.stage.vars.get_mut(name)?;
         if rhs.ty != var.ty {
@@ -313,12 +335,23 @@ impl<'a> Parser<'a> {
         }
         let start = self.stage.code.len();
         let outer = self.stage.vars.clone();
+        let used_before = self.stage.used_globals.clone();
         self.statement(depth)?;
         let yes = self.stage.code.split_off(start);
         let then_vars = std::mem::replace(&mut self.stage.vars, outer.clone());
+        let then_used = std::mem::replace(&mut self.stage.used_globals, used_before.clone());
         if self.eat("else") { self.statement(depth)?; }
         let no = self.stage.code.split_off(start);
         let else_vars = std::mem::replace(&mut self.stage.vars, outer);
+        let else_used = std::mem::replace(&mut self.stage.used_globals, used_before);
+        match condition.const_val {
+            Some(ConstVal::Bool(false)) => self.stage.used_globals.extend(else_used),
+            Some(ConstVal::Bool(true)) => self.stage.used_globals.extend(then_used),
+            _ => {
+                self.stage.used_globals.extend(then_used);
+                self.stage.used_globals.extend(else_used);
+            }
+        }
         self.stage.code.push(Op::Branch(condition.slot, yes, no));
         for (name, var) in &then_vars {
             let Some(other) = else_vars.get(name) else { continue };

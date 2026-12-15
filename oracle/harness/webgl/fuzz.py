@@ -105,20 +105,32 @@ def main() -> None:
         elif kind == 8:
             vertex = _after_version(_insert_in_main(vertex, f'vec2 {name}=vec2(1.);float x={name}.z;'), f'#line {line} {file}\n')
         elif kind == 9:
+            k = shader_rng.randrange(1, 20)
             stmt = shader_rng.choice([
                 f'int n=2;for(int {name}=0;{name}<n;{name}++){{}}',
                 f'for(int {name}=0;{name}<2;{name}={name}+1){{}}',
                 f'for(int {name}=0;{name}<2;{name}++){{{name}=1;}}',
                 f'int {name}=0;while({name}<2){{}}',
+                f'int {name}=0;while({name}<2&&true){{}}',
+                f'int {name}=0;while({name}==0||{name}==1){{}}',
                 'while(true){}',
+                f'while({k}=={k}){{}}',
+                'while(!false){}',
+                'while((true)){}',
+                f'while({k}=={k + 1}){{}}',
                 'do{}while(false);',
             ])
             vertex = _after_version(_insert_in_main(vertex, stmt), f'#line {line} {file}\n')
         elif kind == 10:
+            k = shader_rng.randrange(1, 5)
             stmt = shader_rng.choice([
                 f'float {name}[2];int idx=0;float x={name}[idx];',
-                f'float {name}[2];float x={name}[-{shader_rng.randrange(1, 5)}];',
-                f'float {name}[2];float x={name}[{shader_rng.randrange(2, 6)}];',
+                f'float {name}[2];float x={name}[-{k}];',
+                f'float {name}[2];float x={name}[-({k})];',
+                f'float {name}[2];float x={name}[1-{k + 1}];',
+                f'float {name}[2];float x={name}[-2147483648];',
+                f'float {name}[2];float x={name}[{k + 1}];',
+                f'float {name}[2];float x={name}[({k})+2];',
             ])
             vertex = _after_version(_insert_in_main(vertex, stmt), f'#line {line} {file}\n')
         elif kind == 11:
@@ -143,9 +155,10 @@ def main() -> None:
                 vertex = f'varying vec4 {name}[{count}];void main(){{{name}[0]=vec4(1.);gl_Position=vec4(1.);}}'
                 fragment = f'precision mediump float;varying vec4 {name}[{count}];void main(){{gl_FragColor=vec4(1.);if(true){{gl_FragColor={name}[0];}}}}'
             else:
+                cond = shader_rng.choice(['true', 'false', '!true', '1==1'])
                 vertex = (
                     'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
-                    'void main(){gl_Position=vec4(1.);if(true){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}}'
+                    f'void main(){{gl_Position=vec4(1.);if({cond}){{gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}}}}'
                 )
                 fragment = corpus.DIAGNOSTIC_FRAGMENT
         elif kind == 13:

@@ -28,7 +28,7 @@ impl Operand {
 struct SyntaxError;
 
 const MAX_CONDITION_DEPTH: usize = 256;
-const MAX_CONDITION_TOKENS: usize = 65_536;
+const MAX_CONDITION_TOKENS: usize = 4_194_304;
 
 /// An integer expression in a directive. `token` holds the first token past the expression.
 pub(super) struct Evaluation<'a, S> {
@@ -39,6 +39,7 @@ pub(super) struct Evaluation<'a, S> {
     pub valid: bool,
     ignoring: u32,
     remaining_tokens: usize,
+    budget_exceeded: bool,
 }
 
 impl<'a, S: Source> Evaluation<'a, S> {
@@ -51,19 +52,17 @@ impl<'a, S: Source> Evaluation<'a, S> {
             valid: true,
             ignoring: 0,
             remaining_tokens: MAX_CONDITION_TOKENS,
+            budget_exceeded: false,
         }
     }
 
     pub(super) fn advance(&mut self, env: &mut Env<'_>) {
         if self.remaining_tokens == 0 {
-            self.token = Token {
-                kind: Kind::Newline,
-                text: "\n".to_owned(),
-                loc: self.token.loc,
-                leading_space: false,
-                expansion_disabled: false,
-            };
+            self.budget_exceeded = true;
             self.valid = false;
+            while !self.token.ends_directive() {
+                self.token = self.source.lex(env);
+            }
             return;
         }
         self.remaining_tokens -= 1;
@@ -90,7 +89,11 @@ impl<'a, S: Source> Evaluation<'a, S> {
         match self.binary(1, 0, env) {
             Ok(value) => Some(value),
             Err(SyntaxError) => {
-                env.diagnostics.error(self.token.loc, "invalid expression", "syntax error");
+                if self.budget_exceeded {
+                    env.diagnostics.error(self.token.loc, "preprocessor conditional token limit exceeded", "");
+                } else {
+                    env.diagnostics.error(self.token.loc, "invalid expression", "syntax error");
+                }
                 None
             }
         }

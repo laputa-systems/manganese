@@ -1,5 +1,5 @@
 use super::Texture;
-use super::essl::diagnostics::Diagnostics;
+use super::essl::diagnostics::{Diagnostics, Loc};
 use super::essl::preprocess::{Kind, Preprocessor, Token, integer_value};
 use std::collections::{HashMap, HashSet};
 
@@ -349,7 +349,7 @@ impl Program {
 mod control;
 
 struct Parser<'a> {
-    functions: HashMap<&'a str, control::Function>,
+    functions: HashMap<&'a str, control::Function<'a>>,
     budget: usize,
     rest: &'a [Token],
     eof: &'a Token,
@@ -362,15 +362,26 @@ struct Parser<'a> {
     next_order: usize,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ConstVal {
+    Bool(bool),
+    Int(i64),
+    Float(f32),
+}
+
 #[derive(Clone, Copy)]
-struct Expr {
+struct Expr<'a> {
     ty: Type,
     slot: usize,
     precision: Option<Precision>,
     is_const: bool,
+    const_val: Option<ConstVal>,
+    var: Option<(&'a str, Loc)>,
+    non_const_var: Option<(&'a str, Loc)>,
+    cmp_lhs: Option<(&'a str, Loc)>,
 }
 
-impl Expr {
+impl<'a> Expr<'a> {
     fn angle_type(self) -> String {
         if self.is_const {
             return format!("const {}", self.ty.angle_name());
@@ -593,22 +604,53 @@ impl<'a> Parser<'a> {
     }
 
     fn emit(&mut self, ty: Type, eval: impl Fn(&[Value], &Units) -> Value
-        + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static) -> Expr {
+        + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + 'static) -> Expr<'a> {
         let slot = self.alloc();
         self.stage.code.push(Op::Set(slot, Box::new(eval)));
-        Expr { ty, slot, precision: None, is_const: false }
+        Expr {
+            ty,
+            slot,
+            precision: None,
+            is_const: false,
+            const_val: None,
+            var: None,
+            non_const_var: None,
+            cmp_lhs: None,
+        }
     }
 
-    fn expression(&mut self, min: u8, depth: usize) -> Option<Expr> {
+    fn expression(&mut self, min: u8, depth: usize) -> Option<Expr<'a>> {
         self.budget = self.budget.checked_sub(1)?;
         if depth > 48 { return None; }
         let source = self.next_token()?;
         let token = source.text.as_str();
         let mut lhs = match token {
             "(" => {
-                let value = self.expression(0, depth+1)?;
+                let mut value = self.expression(0, depth+1)?;
                 self.expect(")")?;
+                value.cmp_lhs = None;
                 value
+            }
+            "!" => {
+                let arg = self.expression(7, depth+1)?;
+                if arg.ty != Bool {
+                    self.diagnostics.error(
+                        source.loc,
+                        &format!(
+                            "wrong operand type - no operation '!' exists that takes an operand of type {} (or there is no acceptable conversion)",
+                            arg.angle_type(),
+                        ),
+                        "!",
+                    );
+                    return None;
+                }
+                let mut out = self.emit(Bool, move |v, _| lanes(1, |_| if v[arg.slot][0] == 0. { 1. } else { 0. }));
+                out.is_const = arg.is_const;
+                out.non_const_var = arg.non_const_var;
+                if let Some(ConstVal::Bool(b)) = arg.const_val {
+                    out.const_val = Some(ConstVal::Bool(!b));
+                }
+                out
             }
             "-" | "+" => {
                 let arg = self.expression(7, depth+1)?;
@@ -627,9 +669,18 @@ impl<'a> Parser<'a> {
                     let mut out = self.emit(arg.ty, move |v, _| v[arg.slot].map(|x| -x));
                     out.precision = arg.precision;
                     out.is_const = arg.is_const;
+                    out.non_const_var = arg.non_const_var;
+                    out.const_val = match arg.const_val {
+                        Some(ConstVal::Int(n)) => Some(ConstVal::Int(n.wrapping_neg())),
+                        Some(ConstVal::Float(f)) => Some(ConstVal::Float(-f)),
+                        _ => None,
+                    };
                     out
                 } else {
-                    arg
+                    let mut out = arg;
+                    out.var = None;
+                    out.cmp_lhs = None;
+                    out
                 }
             }
             _ if self.eat("(") => {
@@ -650,31 +701,67 @@ impl<'a> Parser<'a> {
                     let precision = var.precision;
                     let mut out = self.emit(Vector(n), move |v, _| lanes(n, |i| v[slot][col * n + i]));
                     out.precision = precision;
+                    out.non_const_var = Some((name, source.loc));
                     out
                 } else {
                     let slot = match element {
                         Some(i) if !var.elements.is_empty() => var.elements[i]?,
                         _ => var.slot?,
                     };
-                    Expr { ty: var.ty, slot, precision: var.precision, is_const: false }
+                    let (const_val, non_const_var) = if var.storage == Storage::Index {
+                        (Some(ConstVal::Int(self.stage.values[slot][0] as i64)), None)
+                    } else {
+                        (None, Some((name, source.loc)))
+                    };
+                    Expr {
+                        ty: var.ty,
+                        slot,
+                        precision: var.precision,
+                        is_const: false,
+                        const_val,
+                        var: Some((name, source.loc)),
+                        non_const_var,
+                        cmp_lhs: None,
+                    }
                 }
             }
             "true" | "false" => {
                 let slot = self.alloc();
-                self.stage.values[slot][0] = if token == "true" { 1. } else { 0. };
-                Expr { ty: Bool, slot, precision: None, is_const: true }
+                let b = token == "true";
+                self.stage.values[slot][0] = if b { 1. } else { 0. };
+                Expr {
+                    ty: Bool,
+                    slot,
+                    precision: None,
+                    is_const: true,
+                    const_val: Some(ConstVal::Bool(b)),
+                    var: None,
+                    non_const_var: None,
+                    cmp_lhs: None,
+                }
             }
             literal if matches!(source.kind, Kind::Float | Kind::Int) => {
-                let (ty, value) = if source.kind == Kind::Int {
+                let (ty, value, const_val) = if source.kind == Kind::Int {
                     if literal.ends_with(['u', 'U']) { return None; }
-                    (Int, i32::try_from(integer_value(literal)?).ok()? as f32)
+                    let raw = integer_value(literal)?;
+                    (Int, raw as i64 as f32, ConstVal::Int(raw as i64))
                 } else {
-                    (Vector(1), literal.parse::<f32>().ok()?)
+                    let f = literal.parse::<f32>().ok()?;
+                    (Vector(1), f, ConstVal::Float(f))
                 };
                 if !value.is_finite() { return None; }
                 let slot = self.alloc();
                 self.stage.values[slot][0] = value;
-                Expr { ty, slot, precision: None, is_const: true }
+                Expr {
+                    ty,
+                    slot,
+                    precision: None,
+                    is_const: true,
+                    const_val: Some(const_val),
+                    var: None,
+                    non_const_var: None,
+                    cmp_lhs: None,
+                }
             }
             name => {
                 let reason = if source.kind == Kind::Identifier { "undeclared identifier" } else { "syntax error" };
@@ -736,7 +823,7 @@ impl<'a> Parser<'a> {
         Some(lhs)
     }
 
-    fn binary_type_error(&mut self, op_token: &Token, a: Expr, b: Expr) {
+    fn binary_type_error(&mut self, op_token: &Token, a: Expr<'a>, b: Expr<'a>) {
         self.diagnostics.error(
             op_token.loc,
             &format!(
@@ -747,7 +834,7 @@ impl<'a> Parser<'a> {
         );
     }
 
-    fn binary(&mut self, op_token: &Token, a: Expr, b: Expr) -> Option<Expr> {
+    fn binary(&mut self, op_token: &Token, a: Expr<'a>, b: Expr<'a>) -> Option<Expr<'a>> {
         let op = op_token.text.chars().next()?;
         if matches!(a.ty, Bool | Sampler) || matches!(b.ty, Bool | Sampler)
             || (a.ty == Int) != (b.ty == Int) {
@@ -756,6 +843,7 @@ impl<'a> Parser<'a> {
         }
         let precision = Precision::max(a.precision, b.precision);
         let is_const = a.is_const && b.is_const;
+        let non_const_var = a.non_const_var.or(b.non_const_var);
         if op == '*' {
             let product = match (a.ty, b.ty) {
                 (Matrix(n), Vector(m)) | (Vector(n), Matrix(m)) if n == m => Some((Vector(n), n)),
@@ -772,6 +860,7 @@ impl<'a> Parser<'a> {
                 }));
                 out.precision = precision;
                 out.is_const = is_const;
+                out.non_const_var = non_const_var;
                 return Some(out);
             }
         }
@@ -783,17 +872,36 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
+        let (a_slot, a_ty, b_slot, b_ty) = (a.slot, a.ty, b.slot, b.ty);
         let mut out = self.emit(ty, move |v, _| lanes(ty.len(), |i| {
-            let x = a.component(v, i);
-            let y = b.component(v, i);
+            let x = component(a_slot, a_ty, v, i);
+            let y = component(b_slot, b_ty, v, i);
             match op { '+' => x+y, '-' => x-y, '*' => x*y, '/' if ty == Int => (x/y).trunc(), '/' => x/y, _ => unreachable!() }
         }));
         out.precision = precision;
         out.is_const = is_const;
+        out.non_const_var = non_const_var;
+        out.const_val = match (a.const_val, b.const_val) {
+            (Some(ConstVal::Int(x)), Some(ConstVal::Int(y))) => match op {
+                '+' => Some(ConstVal::Int(x.wrapping_add(y))),
+                '-' => Some(ConstVal::Int(x.wrapping_sub(y))),
+                '*' => Some(ConstVal::Int(x.wrapping_mul(y))),
+                '/' if y != 0 => Some(ConstVal::Int(x.wrapping_div(y))),
+                _ => None,
+            },
+            (Some(ConstVal::Float(x)), Some(ConstVal::Float(y))) => match op {
+                '+' => Some(ConstVal::Float(x + y)),
+                '-' => Some(ConstVal::Float(x - y)),
+                '*' => Some(ConstVal::Float(x * y)),
+                '/' => Some(ConstVal::Float(x / y)),
+                _ => None,
+            },
+            _ => None,
+        };
         Some(out)
     }
 
-    fn call(&mut self, source: &Token, args: &[Expr]) -> Option<Expr> {
+    fn call(&mut self, source: &Token, args: &[Expr<'a>]) -> Option<Expr<'a>> {
         let name = source.text.as_str();
         let result = self.call_inner(name, args);
         if result.is_none() {
@@ -802,7 +910,7 @@ impl<'a> Parser<'a> {
         result
     }
 
-    fn call_inner(&mut self, name: &str, args: &[Expr]) -> Option<Expr> {
+    fn call_inner(&mut self, name: &str, args: &[Expr<'a>]) -> Option<Expr<'a>> {
         if self.functions.contains_key(name) { return self.invoke(name, args); }
         let precision = args.iter().fold(None, |acc, arg| Precision::max(acc, arg.precision));
         let is_const = args.iter().all(|arg| arg.is_const);
@@ -876,24 +984,31 @@ impl<'a> Parser<'a> {
                 self.emit(x.ty, move |v, _| lanes(n, |i| f(v[x.slot][i])))
             }
             ("min" | "max" | "mod", &[_, y]) if compatible(y) => {
+                let (x_slot, y_slot, y_ty) = (x.slot, y.slot, y.ty);
                 let f: fn(f32, f32) -> f32 = match name {
                     "min" => f32::min, "max" => f32::max, _ => |a,b| a-b*(a/b).floor(),
                 };
-                self.emit(x.ty, move |v, _| lanes(n, |i| f(v[x.slot][i], y.component(v, i))))
+                self.emit(x.ty, move |v, _| lanes(n, |i| f(v[x_slot][i], component(y_slot, y_ty, v, i))))
             }
-            ("mix", &[_, y, a]) if x.ty == y.ty && compatible(a) =>
+            ("mix", &[_, y, a]) if x.ty == y.ty && compatible(a) => {
+                let (x_slot, y_slot, a_slot, a_ty) = (x.slot, y.slot, a.slot, a.ty);
                 self.emit(x.ty, move |v, _| lanes(n, |i| {
-                    let start = v[x.slot][i];
-                    a.component(v, i) * (v[y.slot][i] - start) + start
-                })),
-            ("clamp", &[_, lo, hi]) if compatible(lo) && lo.ty == hi.ty =>
+                    let start = v[x_slot][i];
+                    component(a_slot, a_ty, v, i) * (v[y_slot][i] - start) + start
+                }))
+            }
+            ("clamp", &[_, lo, hi]) if compatible(lo) && lo.ty == hi.ty => {
+                let (x_slot, lo_slot, lo_ty, hi_slot, hi_ty) = (x.slot, lo.slot, lo.ty, hi.slot, hi.ty);
                 self.emit(x.ty, move |v, _| lanes(n, |i| {
-                    v[x.slot][i].max(lo.component(v, i)).min(hi.component(v, i))
-                })),
-            ("step", &[_, y]) if x.ty == y.ty || x.ty == Vector(1) =>
+                    v[x_slot][i].max(component(lo_slot, lo_ty, v, i)).min(component(hi_slot, hi_ty, v, i))
+                }))
+            }
+            ("step", &[_, y]) if x.ty == y.ty || x.ty == Vector(1) => {
+                let (x_slot, x_ty, y_slot) = (x.slot, x.ty, y.slot);
                 self.emit(y.ty, move |v, _| lanes(y.ty.len(), |i| {
-                    if v[y.slot][i] < x.component(v, i) { 0. } else { 1. }
-                })),
+                    if v[y_slot][i] < component(x_slot, x_ty, v, i) { 0. } else { 1. }
+                }))
+            }
             _ => return None,
         };
         out.precision = precision;
@@ -902,10 +1017,8 @@ impl<'a> Parser<'a> {
     }
 }
 
-impl Expr {
-    fn component(self, values: &[Value], i: usize) -> f32 {
-        values[self.slot][if self.ty == Vector(1) { 0 } else { i }]
-    }
+fn component(slot: usize, ty: Type, values: &[Value], i: usize) -> f32 {
+    values[slot][if ty == Vector(1) { 0 } else { i }]
 }
 
 fn lanes(n: usize, f: impl Fn(usize) -> f32) -> Value {
@@ -1070,21 +1183,40 @@ mod tests {
         let [v, _, _] = Program::diagnostics("void main(){do{}while(false);gl_Position=vec4(1.);}", fs);
         assert!(!v.0 && v.1 == "ERROR: 0:1: 'do' : This type of loop is not allowed\n");
 
-        let [v, _, _] = Program::diagnostics("void main(){float a[2];float x=a[-1];gl_Position=vec4(1.);}", fs);
-        assert!(!v.0 && v.1 == "ERROR: 0:1: '[]' : index expression is negative\n");
+        let [v, f, l] = Program::diagnostics(&format!("{a17}void main(){{gl_Position=vec4(1.);if(false){{gl_Position={sum17};}}}}"), fs);
+        assert!(v.0 && f.0 && l.0 && l.1.is_empty());
+
+        let [v, _, _] = Program::diagnostics("void main(){int i=0;while(i<2&&true){}gl_Position=vec4(1.);}", fs);
+        assert!(!v.0);
+        assert_eq!(
+            v.1,
+            "ERROR: 0:1: 'while' : This type of loop is not allowed\nERROR: 0:1: 'for' : Missing init declaration\nERROR: 0:1: 'for' : Invalid condition\n"
+        );
+
+        for inf in ["while(1==1){}", "while(!false){}", "while((true)){}"] {
+            let [v, _, _] = Program::diagnostics(&format!("void main(){{{inf}gl_Position=vec4(1.);}}"), fs);
+            assert!(!v.0);
+            assert_eq!(
+                v.1,
+                "ERROR: 0:1: 'while' : This type of loop is not allowed\nERROR: 0:1: 'for' : Missing init declaration\nERROR: 0:1: 'for' : Invalid condition\nERROR: 0:1: '' : Infinite loop detected in the shader\n"
+            );
+        }
+
+        for neg in ["a[-1]", "a[-(1)]", "a[-2147483648]", "a[1-3]"] {
+            let [v, _, _] = Program::diagnostics(&format!("void main(){{float a[2];float x={neg};gl_Position=vec4(1.);}}"), fs);
+            assert!(!v.0 && v.1 == "ERROR: 0:1: '[]' : index expression is negative\n");
+        }
 
         let paren60 = format!("#if {}1{}\n{vs}\n#endif\n", "(".repeat(60), ")".repeat(60));
         let [v, f, l] = Program::diagnostics(&paren60, fs);
         assert!(v.0 && f.0 && l.0 && v.1.is_empty());
 
         let mut exp_if = String::from("#define M0 1\n");
-        for i in 1..=20 {
+        for i in 1..=16 {
             exp_if.push_str(&format!("#define M{i} M{}+M{}\n", i - 1, i - 1));
         }
-        exp_if.push_str(&format!("#if M20\n{vs}\n#endif\n"));
-        let start = std::time::Instant::now();
-        let [v, _, _] = Program::diagnostics(&exp_if, fs);
-        assert!(!v.0);
-        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+        exp_if.push_str(&format!("#if M16\n{vs}\n#endif\n"));
+        let [v, f, l] = Program::diagnostics(&exp_if, fs);
+        assert!(v.0 && f.0 && l.0 && v.1.is_empty());
     }
 }

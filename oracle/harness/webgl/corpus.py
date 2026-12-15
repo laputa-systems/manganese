@@ -194,6 +194,8 @@ def diagnostics(holdout: bool) -> Iterator[tuple[str, bytes]]:
              'void main(){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}', fragment),
             ('attr-if', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
              'void main(){gl_Position=vec4(1.);if(true){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}}', fragment),
+            ('attr-if-false', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
+             'void main(){gl_Position=vec4(1.);if(false){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}}', fragment),
             ('attr-fn', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
              'vec4 f(){return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}void main(){gl_Position=f();}', fragment),
             ('vuni-4097', 'uniform vec4 u[4097];void main(){gl_Position=u[0];}', fragment),
@@ -203,10 +205,19 @@ def diagnostics(holdout: bool) -> Iterator[tuple[str, bytes]]:
             ('varying-if', 'varying vec4 v[32];void main(){v[0]=vec4(1.);gl_Position=vec4(1.);}',
              'precision mediump float;varying vec4 v[32];void main(){gl_FragColor=vec4(1.);if(true){gl_FragColor=v[0];}}'),
             ('while-cond-i', vertex.replace('{', '{int i=0;while(i<2){}'), fragment),
+            ('while-and', vertex.replace('{', '{int i=0;while(i<2&&true){}'), fragment),
+            ('while-or', vertex.replace('{', '{int i=0;while(i==0||i==1){}'), fragment),
             ('while-true', vertex.replace('{', '{while(true){}'), fragment),
+            ('while-1eq1', vertex.replace('{', '{while(1==1){}'), fragment),
+            ('while-notfalse', vertex.replace('{', '{while(!false){}'), fragment),
+            ('while-paren-true', vertex.replace('{', '{while((true)){}'), fragment),
             ('do-loop', vertex.replace('{', '{do{}while(false);'), fragment),
             ('array-neg-idx', vertex.replace('{', '{float a[2];float x=a[-1];'), fragment),
+            ('array-neg-paren', vertex.replace('{', '{float a[2];float x=a[-(1)];'), fragment),
+            ('array-int-min', vertex.replace('{', '{float a[2];float x=a[-2147483648];'), fragment),
             ('if-paren-60', '#if ' + '(' * 60 + '1' + ')' * 60 + '\n' + vertex + '\n#endif\n', fragment),
+            ('if-exp-16', '#define M0 1\n' + ''.join(f'#define M{i} M{i-1}+M{i-1}\n' for i in range(1, 17))
+             + '#if M16\n' + vertex + '\n#endif\n', fragment),
             ('warn-macro-dd', '#define A__B 1.\n' + vertex.replace('1.', 'A__B'), fragment),
             ('warn-pragma', '#pragma foo(bar)\n' + vertex, fragment),
         ]
