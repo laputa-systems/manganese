@@ -76,7 +76,7 @@ enum Flow {
     Exhausted,
 }
 
-pub(super) const MAX_DRAW_WORK: usize = 2_000_000;
+pub(super) const MAX_DRAW_WORK: usize = 6_000_000;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
 
@@ -129,312 +129,280 @@ fn execute<'a>(
     texture: &Units,
     budget: &mut usize,
 ) -> Flow {
-    let mut frames = vec![ExecFrame::Block { code, pc: 0, call: false }];
+    let mut frames: Vec<ExecFrame<'a>> = Vec::new();
     let mut depth = 0usize;
     let mut call_depth = 0usize;
+    let mut cur_code = code;
+    let mut cur_pc = 0usize;
+    let mut cur_call = false;
     let mut flow = Flow::Next;
+    let mut have_cur = true;
     loop {
-        if flow != Flow::Next
-            && let Some(ExecFrame::Block { call, .. }) = frames.last()
-        {
-            let call = *call;
-            frames.pop();
+        if have_cur {
+            let mut suspended = false;
+            while cur_pc < cur_code.len() {
+                let op = &cur_code[cur_pc];
+                cur_pc += 1;
+                match op {
+                    Op::Set(slot, eval) => {
+                        if !charge_work(budget, 1) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        if *slot < values.len() {
+                            values[*slot] = eval(values, texture);
+                        }
+                    }
+                    Op::Charge(cost) => {
+                        if !charge_work(budget, *cost) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                    }
+                    Op::Zero { dst, count } => {
+                        if !charge_work(budget, *count) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        let end = dst.saturating_add(*count).min(values.len());
+                        if *dst < end {
+                            for v in &mut values[*dst..end] {
+                                *v = [0.; 16];
+                            }
+                        }
+                    }
+                    Op::Copy { dst, src, count } => {
+                        if !charge_work(budget, *count) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        for i in 0..*count {
+                            if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                && d < values.len()
+                                && s < values.len()
+                            {
+                                values[d] = values[s];
+                            }
+                        }
+                    }
+                    Op::LoadIndexed { dst, base, elem_slots, len, idx_slot } => {
+                        if !charge_work(budget, *elem_slots) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        let raw = lane_to_i32(values[*idx_slot][0]);
+                        let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
+                        let src = base.saturating_add(idx.saturating_mul(*elem_slots));
+                        for i in 0..*elem_slots {
+                            if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                && d < values.len()
+                                && s < values.len()
+                            {
+                                values[d] = values[s];
+                            }
+                        }
+                    }
+                    Op::LoadSlots { dst, base, terms, count } => {
+                        if !charge_work(budget, *count) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        let src = dynamic_slot_address(values, *base, terms);
+                        for i in 0..*count {
+                            if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                && d < values.len()
+                                && s < values.len()
+                            {
+                                values[d] = values[s];
+                            }
+                        }
+                    }
+                    Op::StoreSlots { base, terms, src, count } => {
+                        if !charge_work(budget, *count) {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        let dst = dynamic_slot_address(values, *base, terms);
+                        for i in 0..*count {
+                            if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
+                                && d < values.len()
+                                && s < values.len()
+                            {
+                                values[d] = values[s];
+                            }
+                        }
+                    }
+                    Op::Branch(test, yes, no) => {
+                        if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        let branch = if values[*test][0] != 0. { yes } else { no };
+                        frames.push(ExecFrame::Block { code: cur_code, pc: cur_pc, call: cur_call });
+                        frames.push(ExecFrame::Branch);
+                        depth += 1;
+                        cur_code = branch;
+                        cur_pc = 0;
+                        cur_call = false;
+                        suspended = true;
+                        break;
+                    }
+                    Op::Loop { init, cond_slot, cond_ops, step, body } => {
+                        if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        frames.push(ExecFrame::Block { code: cur_code, pc: cur_pc, call: cur_call });
+                        frames.push(ExecFrame::Loop {
+                            cond_slot: *cond_slot,
+                            cond_ops,
+                            step,
+                            body,
+                            stage: LoopStage::Init,
+                        });
+                        depth += 1;
+                        cur_code = init;
+                        cur_pc = 0;
+                        cur_call = false;
+                        suspended = true;
+                        break;
+                    }
+                    Op::Call(fid) => {
+                        if !charge_work(budget, 1)
+                            || depth + 1 > MAX_EXECUTION_DEPTH
+                            || call_depth + 1 > MAX_CALL_DEPTH
+                        {
+                            flow = Flow::Exhausted;
+                            break;
+                        }
+                        frames.push(ExecFrame::Block { code: cur_code, pc: cur_pc, call: cur_call });
+                        frames.push(ExecFrame::Call);
+                        depth += 1;
+                        call_depth += 1;
+                        cur_code = &functions[*fid];
+                        cur_pc = 0;
+                        cur_call = true;
+                        suspended = true;
+                        break;
+                    }
+                    Op::Break => {
+                        flow = if charge_work(budget, 1) { Flow::Break } else { Flow::Exhausted };
+                        break;
+                    }
+                    Op::Continue => {
+                        flow = if charge_work(budget, 1) { Flow::Continue } else { Flow::Exhausted };
+                        break;
+                    }
+                    Op::Return => {
+                        flow = if charge_work(budget, 1) { Flow::Return } else { Flow::Exhausted };
+                        break;
+                    }
+                    Op::Discard => {
+                        flow = if charge_work(budget, 1) { Flow::Discard } else { Flow::Exhausted };
+                        break;
+                    }
+                }
+            }
+            if suspended {
+                continue;
+            }
             depth = depth.saturating_sub(1);
-            if call {
+            if cur_call {
                 call_depth -= 1;
             }
-            continue;
+            have_cur = false;
         }
-        let Some(frame) = frames.last_mut() else {
-            return flow;
-        };
-        match frame {
-            ExecFrame::Block { code, pc, .. } => {
-                if *pc < code.len() {
-                    let op = &code[*pc];
-                    *pc += 1;
-                    let mut exhausted = false;
-                    match op {
-                        Op::Set(slot, eval) => {
-                            if !charge_work(budget, 1) {
-                                exhausted = true;
-                            } else if *slot < values.len() {
-                                values[*slot] = eval(values, texture);
-                            }
-                        }
-                        Op::Charge(cost) => {
-                            if !charge_work(budget, *cost) {
-                                exhausted = true;
-                            }
-                        }
-                        Op::Zero { dst, count } => {
-                            if !charge_work(budget, *count) {
-                                exhausted = true;
-                            } else {
-                                let end = dst.saturating_add(*count).min(values.len());
-                                if *dst < end {
-                                    for v in &mut values[*dst..end] {
-                                        *v = [0.; 16];
-                                    }
-                                }
-                            }
-                        }
-                        Op::Copy { dst, src, count } => {
-                            if !charge_work(budget, *count) {
-                                exhausted = true;
-                            } else {
-                                for i in 0..*count {
-                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                                        && d < values.len()
-                                        && s < values.len()
-                                    {
-                                        values[d] = values[s];
-                                    }
-                                }
-                            }
-                        }
-                        Op::LoadIndexed { dst, base, elem_slots, len, idx_slot } => {
-                            if !charge_work(budget, *elem_slots) {
-                                exhausted = true;
-                            } else {
-                                let raw = lane_to_i32(values[*idx_slot][0]);
-                                let idx = raw.clamp(0, (*len as i32).saturating_sub(1)) as usize;
-                                let src = base.saturating_add(idx.saturating_mul(*elem_slots));
-                                for i in 0..*elem_slots {
-                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                                        && d < values.len()
-                                        && s < values.len()
-                                    {
-                                        values[d] = values[s];
-                                    }
-                                }
-                            }
-                        }
-                        Op::LoadSlots { dst, base, terms, count } => {
-                            if !charge_work(budget, *count) {
-                                exhausted = true;
-                            } else {
-                                let src = dynamic_slot_address(values, *base, terms);
-                                for i in 0..*count {
-                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                                        && d < values.len()
-                                        && s < values.len()
-                                    {
-                                        values[d] = values[s];
-                                    }
-                                }
-                            }
-                        }
-                        Op::StoreSlots { base, terms, src, count } => {
-                            if !charge_work(budget, *count) {
-                                exhausted = true;
-                            } else {
-                                let dst = dynamic_slot_address(values, *base, terms);
-                                for i in 0..*count {
-                                    if let (Some(d), Some(s)) = (dst.checked_add(i), src.checked_add(i))
-                                        && d < values.len()
-                                        && s < values.len()
-                                    {
-                                        values[d] = values[s];
-                                    }
-                                }
-                            }
-                        }
-                        Op::Branch(test, yes, no) => {
-                            if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
-                                exhausted = true;
-                            } else {
-                                let branch = if values[*test][0] != 0. { yes } else { no };
-                                depth += 1;
-                                frames.push(ExecFrame::Branch);
-                                frames.push(ExecFrame::Block { code: branch, pc: 0, call: false });
-                                continue;
-                            }
-                        }
-                        Op::Loop { init, cond_slot, cond_ops, step, body } => {
-                            if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
-                                exhausted = true;
-                            } else {
-                                depth += 1;
-                                frames.push(ExecFrame::Loop {
-                                    cond_slot: *cond_slot,
-                                    cond_ops,
-                                    step,
-                                    body,
-                                    stage: LoopStage::Init,
-                                });
-                                frames.push(ExecFrame::Block { code: init, pc: 0, call: false });
-                                continue;
-                            }
-                        }
-                        Op::Call(fid) => {
-                            if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH || call_depth + 1 > MAX_CALL_DEPTH {
-                                exhausted = true;
-                            } else {
-                                depth += 1;
-                                call_depth += 1;
-                                frames.push(ExecFrame::Call);
-                                frames.push(ExecFrame::Block { code: &functions[*fid], pc: 0, call: true });
-                                continue;
-                            }
-                        }
-                        Op::Break => {
-                            if !charge_work(budget, 1) {
-                                exhausted = true;
-                            } else {
-                                flow = Flow::Break;
-                            }
-                        }
-                        Op::Continue => {
-                            if !charge_work(budget, 1) {
-                                exhausted = true;
-                            } else {
-                                flow = Flow::Continue;
-                            }
-                        }
-                        Op::Return => {
-                            if !charge_work(budget, 1) {
-                                exhausted = true;
-                            } else {
-                                flow = Flow::Return;
-                            }
-                        }
-                        Op::Discard => {
-                            if !charge_work(budget, 1) {
-                                exhausted = true;
-                            } else {
-                                flow = Flow::Discard;
-                            }
-                        }
-                    }
-                    if exhausted {
-                        flow = Flow::Exhausted;
-                    }
+        let mut resumed = false;
+        while !resumed {
+            let Some(frame) = frames.last().copied() else {
+                return flow;
+            };
+            match frame {
+                ExecFrame::Block { code, pc, call } => {
+                    frames.pop();
                     if flow != Flow::Next {
-                        let Some(ExecFrame::Block { call, .. }) = frames.pop() else {
-                            unreachable!();
-                        };
                         depth = depth.saturating_sub(1);
                         if call {
                             call_depth -= 1;
                         }
+                        continue;
                     }
-                } else {
-                    let Some(ExecFrame::Block { call, .. }) = frames.pop() else {
-                        unreachable!();
-                    };
-                    depth = depth.saturating_sub(1);
-                    if call {
-                        call_depth -= 1;
-                    }
-                    flow = Flow::Next;
+                    cur_code = code;
+                    cur_pc = pc;
+                    cur_call = call;
+                    have_cur = true;
+                    resumed = true;
                 }
-            }
-            ExecFrame::Branch => {
-                frames.pop();
-                if flow == Flow::Next {
-                    flow = Flow::Next;
-                }
-            }
-            ExecFrame::Call => {
-                frames.pop();
-                if matches!(flow, Flow::Next | Flow::Return) {
-                    flow = Flow::Next;
-                }
-            }
-            ExecFrame::Loop { cond_slot, cond_ops, step, body, stage } => {
-                let cond_slot = *cond_slot;
-                let cond_ops = *cond_ops;
-                let step = *step;
-                let body = *body;
-                let stage = *stage;
-                if flow != Flow::Next && !(stage == LoopStage::Body && matches!(flow, Flow::Break | Flow::Continue)) {
+                ExecFrame::Branch => {
                     frames.pop();
-                    continue;
                 }
-                match stage {
-                    LoopStage::Init => {
-                        if flow != Flow::Next {
-                            frames.pop();
-                            continue;
-                        }
-                        if depth + 1 > MAX_EXECUTION_DEPTH {
-                            frames.pop();
-                            flow = Flow::Exhausted;
-                            continue;
-                        }
-                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
-                            *stage = LoopStage::Cond;
-                        }
-                        depth += 1;
-                        frames.push(ExecFrame::Block { code: cond_ops, pc: 0, call: false });
+                ExecFrame::Call => {
+                    frames.pop();
+                    if matches!(flow, Flow::Next | Flow::Return) {
+                        flow = Flow::Next;
                     }
-                    LoopStage::Cond => {
-                        if flow != Flow::Next {
-                            frames.pop();
-                            continue;
-                        }
-                        if !charge_work(budget, 1) {
-                            frames.pop();
-                            flow = Flow::Exhausted;
-                            continue;
-                        }
-                        if values[cond_slot][0] == 0. {
-                            frames.pop();
-                            flow = Flow::Next;
-                            continue;
-                        }
-                        if depth + 1 > MAX_EXECUTION_DEPTH {
-                            frames.pop();
-                            flow = Flow::Exhausted;
-                            continue;
-                        }
-                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
-                            *stage = LoopStage::Body;
-                        }
-                        depth += 1;
-                        frames.push(ExecFrame::Block { code: body, pc: 0, call: false });
+                }
+                ExecFrame::Loop { cond_slot, cond_ops, step, body, stage } => {
+                    if stage == LoopStage::Body && flow == Flow::Break {
+                        frames.pop();
+                        flow = Flow::Next;
+                        continue;
                     }
-                    LoopStage::Body => {
-                        if flow == Flow::Break {
-                            frames.pop();
-                            flow = Flow::Next;
-                            continue;
-                        }
-                        if flow == Flow::Continue {
-                            flow = Flow::Next;
-                        }
-                        if flow != Flow::Next {
-                            frames.pop();
-                            continue;
-                        }
-                        if depth + 1 > MAX_EXECUTION_DEPTH {
-                            frames.pop();
-                            flow = Flow::Exhausted;
-                            continue;
-                        }
-                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
-                            *stage = LoopStage::Step;
-                        }
-                        depth += 1;
-                        frames.push(ExecFrame::Block { code: step, pc: 0, call: false });
+                    if stage == LoopStage::Body && flow == Flow::Continue {
+                        flow = Flow::Next;
                     }
-                    LoopStage::Step => {
-                        if flow != Flow::Next {
-                            frames.pop();
-                            continue;
-                        }
-                        if depth + 1 > MAX_EXECUTION_DEPTH {
-                            frames.pop();
-                            flow = Flow::Exhausted;
-                            continue;
-                        }
-                        if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
-                            *stage = LoopStage::Cond;
-                        }
-                        depth += 1;
-                        frames.push(ExecFrame::Block { code: cond_ops, pc: 0, call: false });
+                    if flow != Flow::Next {
+                        frames.pop();
+                        continue;
                     }
+                    if depth + 1 > MAX_EXECUTION_DEPTH {
+                        frames.pop();
+                        flow = Flow::Exhausted;
+                        continue;
+                    }
+                    match stage {
+                        LoopStage::Init => {
+                            if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                                *stage = LoopStage::Cond;
+                            }
+                            depth += 1;
+                            cur_code = cond_ops;
+                        }
+                        LoopStage::Cond => {
+                            if !charge_work(budget, 1) {
+                                frames.pop();
+                                flow = Flow::Exhausted;
+                                continue;
+                            }
+                            if values[cond_slot][0] == 0. {
+                                frames.pop();
+                                continue;
+                            }
+                            if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                                *stage = LoopStage::Body;
+                            }
+                            depth += 1;
+                            cur_code = body;
+                        }
+                        LoopStage::Body => {
+                            if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                                *stage = LoopStage::Step;
+                            }
+                            depth += 1;
+                            cur_code = step;
+                        }
+                        LoopStage::Step => {
+                            if let Some(ExecFrame::Loop { stage, .. }) = frames.last_mut() {
+                                *stage = LoopStage::Cond;
+                            }
+                            depth += 1;
+                            cur_code = cond_ops;
+                        }
+                    }
+                    cur_pc = 0;
+                    cur_call = false;
+                    have_cur = true;
+                    resumed = true;
                 }
             }
         }
