@@ -208,3 +208,30 @@ fn hostile_inputs_finish_within_budget() {
         t.cases, t.diag, t.link, t.draw
     );
 }
+
+#[test]
+fn exhausted_draw_preserves_framebuffer() {
+    let vs = "attribute vec4 position;void main(){gl_Position=position;}";
+    let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<128;i++)for(int j=0;j<128;j++)for(int k=0;k<60;k++)s+=1.;gl_FragColor=vec4(1.,0.,0.,1.);}";
+    let mut program = Program::link(vs, fs).unwrap();
+    program.bind_attrib_location(0, "position").unwrap();
+    let mut context = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());
+    context.use_program(program);
+    context.clear([11, 22, 33, 44]);
+    let before = context.read_pixels([0, 0, 16, 16]).unwrap();
+    let quad = [
+        [-1., -1., 0., 1.],
+        [1., -1., 0., 1.],
+        [-1., 1., 0., 1.],
+        [1., 1., 0., 1.],
+        [-1., 1., 0., 1.],
+        [1., -1., 0., 1.],
+    ];
+    let vertices: Vec<[(usize, &[f32]); 1]> = quad.iter().map(|clip| [(0, &clip[..])]).collect();
+    let inputs: Vec<&[(usize, &[f32])]> = vertices.iter().map(|v| &v[..]).collect();
+    let start = Instant::now();
+    assert!(context.draw_primitives_by_location(Primitive::Triangles, &inputs).is_none());
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "exhausted draw took {elapsed:?}");
+    assert_eq!(context.read_pixels([0, 0, 16, 16]).unwrap(), before);
+}
