@@ -28,7 +28,6 @@ impl Operand {
 struct SyntaxError;
 
 const MAX_CONDITION_DEPTH: usize = 256;
-const MAX_CONDITION_TOKENS: usize = 4_194_304;
 
 /// An integer expression in a directive. `token` holds the first token past the expression.
 pub(super) struct Evaluation<'a, S> {
@@ -38,7 +37,6 @@ pub(super) struct Evaluation<'a, S> {
     pub token: Token,
     pub valid: bool,
     ignoring: u32,
-    remaining_tokens: usize,
     budget_exceeded: bool,
 }
 
@@ -51,7 +49,6 @@ impl<'a, S: Source> Evaluation<'a, S> {
             token,
             valid: true,
             ignoring: 0,
-            remaining_tokens: MAX_CONDITION_TOKENS,
             budget_exceeded: false,
         }
     }
@@ -63,15 +60,6 @@ impl<'a, S: Source> Evaluation<'a, S> {
             self.token = Token::eof(self.token.loc);
             return;
         }
-        if self.remaining_tokens == 0 {
-            self.budget_exceeded = true;
-            self.valid = false;
-            while !self.token.ends_directive() {
-                self.token = self.source.lex(env);
-            }
-            return;
-        }
-        self.remaining_tokens -= 1;
         let prev_loc = self.token.loc;
         self.token = self.expander.lex(self.source, env);
         if *env.budget_exceeded {
