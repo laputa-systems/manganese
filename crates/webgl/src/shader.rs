@@ -1433,6 +1433,18 @@ mod tests {
             fs,
         );
         assert_eq!(v.1, "ERROR: 0:1: 't' : Size of declared variable exceeds implementation-defined limit\n");
+
+        let [v, _, _] = Program::diagnostics(
+            "void main(){float a[2]=float[2](1.,2.);gl_Position=vec4(a[0]);}",
+            fs,
+        );
+        assert_eq!(
+            v.1,
+            "ERROR: 0:1: '[]' : array constructor supported in GLSL ES 3.00 and above only\n\
+             ERROR: 0:1: '[]' : first-class arrays (array initializer) supported in GLSL ES 3.00 and above only\n\
+             ERROR: 0:1: '=' : Invalid operation for arrays\n\
+             ERROR: 0:1: '=' : cannot convert from 'const array[2] of float' to 'highp array[2] of float'\n"
+        );
     }
 
     #[test]

@@ -822,6 +822,13 @@ impl<'a> Compiler<'a> {
                     self.diagnostics.error(eq_loc, " cannot initialize this type of qualifier ", qtok);
                 } else {
                     let rhs_opt = self.compile_expr(init_expr, code);
+                    if let Some((_, bracket_loc)) = &d.array_size {
+                        self.diagnostics.error(
+                            *bracket_loc,
+                            "first-class arrays (array initializer) supported in GLSL ES 3.00 and above only",
+                            "[]",
+                        );
+                    }
                     if storage != Storage::Uniform && ty.is_sampler() {
                         let sname = ty.angle_name(&self.stage.structs);
                         self.diagnostics.error(decl.ty.loc, &format!("{sname}s must be uniform"), &sname);
