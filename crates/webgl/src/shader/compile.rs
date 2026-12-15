@@ -74,6 +74,9 @@ impl<'a> ValExpr<'a> {
     fn angle_type(&self, structs: &[StructDef]) -> String {
         if let Some(n) = self.array_len {
             let elem = self.ty.angle_name(structs);
+            if self.is_const {
+                return format!("const array[{n}] of {elem}");
+            }
             let prec = match (self.ty, self.precision) {
                 (BaseType::Bool | BaseType::BVec(_) | BaseType::Void | BaseType::Struct(_), _) | (_, None) => String::new(),
                 (_, Some(p)) => format!("{} ", p.as_str()),
@@ -121,6 +124,22 @@ enum LValueTarget {
         len: usize,
         idx_slot: usize,
     },
+}
+
+fn stmts_have_return(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_return)
+}
+
+fn stmt_has_return(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { value: Some(_), .. } => true,
+        Stmt::Block(inner) => stmts_have_return(inner),
+        Stmt::If { then_branch, else_branch, .. } => {
+            stmt_has_return(then_branch) || else_branch.as_deref().is_some_and(stmt_has_return)
+        }
+        Stmt::For { body, .. } => stmt_has_return(body),
+        _ => false,
+    }
 }
 
 fn is_deferred_arg_read(expr: &Expr) -> bool {
@@ -507,7 +526,9 @@ impl<'a> Compiler<'a> {
         for fdecl in &decl.fields {
             let (fty, fprec) = self.resolve_type_spec(&fdecl.ty)?;
             if fty == BaseType::Void {
-                self.diagnostics.error(fdecl.ty.loc, "syntax error", "void");
+                for fd in &fdecl.declarators {
+                    self.diagnostics.error(fd.loc, "illegal use of type 'void'", &fd.name);
+                }
                 return None;
             }
             if fty.is_sampler() {
@@ -622,7 +643,13 @@ impl<'a> Compiler<'a> {
             "int" => scope.default_int_prec = prec,
             "sampler2D" | "samplerCube" => scope.default_sampler_prec = prec,
             _ => {
-                self.diagnostics.error(ty_loc, "illegal type argument for default precision qualifier", ty_name);
+                let tok = match BaseType::parse_builtin(ty_name).and_then(BaseType::scalar_base) {
+                    Some(BaseType::Float) => "float",
+                    Some(BaseType::Int) => "int",
+                    Some(BaseType::Bool) => "bool",
+                    _ => ty_name,
+                };
+                self.diagnostics.error(ty_loc, "illegal type argument for default precision qualifier", tok);
                 return None;
             }
         }
@@ -689,8 +716,7 @@ impl<'a> Compiler<'a> {
             Qualifier::Const => Storage::Const,
             Qualifier::Attribute => {
                 if !self.vertex {
-                    self.diagnostics.error(decl.qual_loc, "syntax error", "attribute");
-                    return None;
+                    self.diagnostics.error(decl.qual_loc, " supported in vertex shaders only", "attribute");
                 }
                 Storage::Attribute
             }
@@ -724,11 +750,6 @@ impl<'a> Compiler<'a> {
             }
         }
         if storage != Storage::Uniform {
-            if ty.is_sampler() {
-                let sname = ty.angle_name(&self.stage.structs);
-                self.diagnostics.error(decl.ty.loc, &format!("{sname}s must be uniform"), &sname);
-                return None;
-            }
             if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_sampler {
                 self.diagnostics.error(decl.ty.loc, "structures must be uniform (structure contains a sampler)", "structure");
                 return None;
@@ -766,57 +787,94 @@ impl<'a> Compiler<'a> {
             let mut const_val = None;
             if let Some((ref init_expr, eq_loc)) = d.init {
                 if matches!(storage, Storage::Attribute | Storage::Uniform | Storage::Varying) {
-                    self.diagnostics.error(eq_loc, "cannot initialize this type of qualifier", "=");
-                    return None;
-                }
-                if let Some(rhs) = self.compile_expr(init_expr, code) {
-                    if rhs.ty != ty || rhs.array_len != array_len {
-                        let target_str = format_angle_type(ty, prec, storage == Storage::Const, Some(storage), &self.stage.structs);
-                        if rhs.ty.components() != ty.components() && !matches!(ty, BaseType::Struct(_)) {
-                            self.diagnostics.error(eq_loc, "dimension mismatch", "=");
-                        }
-                        self.diagnostics.error(
-                            eq_loc,
-                            &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
-                            "=",
-                        );
-                    } else if storage == Storage::Const {
-                        if !rhs.is_const {
-                            self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
+                    let qtok = match storage {
+                        Storage::Attribute => "attribute",
+                        Storage::Uniform => "uniform",
+                        Storage::Varying => "varying",
+                        _ => unreachable!(),
+                    };
+                    self.diagnostics.error(eq_loc, " cannot initialize this type of qualifier", qtok);
+                } else {
+                    let rhs_opt = self.compile_expr(init_expr, code);
+                    if storage != Storage::Uniform && ty.is_sampler() {
+                        let sname = ty.angle_name(&self.stage.structs);
+                        self.diagnostics.error(decl.ty.loc, &format!("{sname}s must be uniform"), &sname);
+                    }
+                    if let Some(rhs) = rhs_opt {
+                        let target_str = if let Some(n) = array_len {
+                            let elem = ty.angle_name(&self.stage.structs);
+                            let p = prec.map_or(String::new(), |p| format!("{} ", p.as_str()));
+                            format!("{p}array[{n}] of {elem}")
                         } else {
-                            const_val = rhs.const_val;
-                            if let Some(cv) = const_val {
-                                self.stage.values[slot] = cv.to_value();
+                            format_angle_type(ty, prec, storage == Storage::Const, Some(storage), &self.stage.structs)
+                        };
+                        if ty.is_sampler() || rhs.ty.is_sampler() {
+                            self.diagnostics.error(eq_loc, "Invalid operation for variables with an opaque type", "=");
+                            self.diagnostics.error(
+                                eq_loc,
+                                &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
+                                "=",
+                            );
+                        } else if array_len.is_some() || rhs.array_len.is_some() {
+                            self.diagnostics.error(eq_loc, "Invalid operation for arrays", "=");
+                            self.diagnostics.error(
+                                eq_loc,
+                                &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
+                                "=",
+                            );
+                        } else if rhs.ty != ty {
+                            if rhs.ty == BaseType::Void {
+                                self.diagnostics.error(eq_loc, "operation with void operands", "=");
+                            } else if rhs.ty.components() != ty.components() && !matches!(ty, BaseType::Struct(_)) {
+                                self.diagnostics.error(eq_loc, "dimension mismatch", "=");
                             }
-                        }
-                    } else if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
-                        self.diagnostics.error(eq_loc, "undefined operation for structs containing arrays", "=");
-                        let target_str = format_angle_type(ty, prec, false, Some(storage), &self.stage.structs);
-                        self.diagnostics.error(
-                            eq_loc,
-                            &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
-                            "=",
-                        );
-                    } else {
-                        if is_global && !rhs.is_const {
-                            if rhs.has_call {
-                                self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
+                            self.diagnostics.error(
+                                eq_loc,
+                                &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
+                                "=",
+                            );
+                        } else if storage == Storage::Const {
+                            if !rhs.is_const {
+                                self.diagnostics.error(eq_loc, &format!("assigning non-constant to '{target_str}'"), "=");
                             } else {
-                                self.diagnostics.warning(
-                                    eq_loc,
-                                    "global variable initializers should be constant expressions (uniforms and globals are allowed in global initializers for legacy compatibility)",
-                                    "=",
-                                );
+                                const_val = rhs.const_val;
+                                if let Some(cv) = const_val {
+                                    self.stage.values[slot] = cv.to_value();
+                                }
                             }
+                        } else if let BaseType::Struct(id) = ty && self.stage.structs[id].contains_array {
+                            self.diagnostics.error(eq_loc, "undefined operation for structs containing arrays", "=");
+                            self.diagnostics.error(
+                                eq_loc,
+                                &format!("cannot convert from '{}' to '{target_str}'", rhs.angle_type(&self.stage.structs)),
+                                "=",
+                            );
+                        } else {
+                            if is_global && !rhs.is_const {
+                                if rhs.has_call {
+                                    self.diagnostics.error(eq_loc, "global variable initializers must be constant expressions", "=");
+                                } else {
+                                    self.diagnostics.warning(
+                                        eq_loc,
+                                        "global variable initializers should be constant expressions (uniforms and globals are allowed in global initializers for legacy compatibility)",
+                                        "=",
+                                    );
+                                }
+                            }
+                            code.push(Op::Copy { dst: slot, src: rhs.slot, count: slot_count });
                         }
-                        code.push(Op::Copy { dst: slot, src: rhs.slot, count: slot_count });
                     }
                 }
-            } else if storage == Storage::Const {
-                self.diagnostics.error(d.loc, "variables with qualifier 'const' must be initialized", &d.name);
-                return None;
-            } else if storage == Storage::Local {
-                code.push(Op::Zero { dst: slot, count: slot_count });
+            } else {
+                if storage != Storage::Uniform && ty.is_sampler() {
+                    let sname = ty.angle_name(&self.stage.structs);
+                    self.diagnostics.error(decl.ty.loc, &format!("{sname}s must be uniform"), &sname);
+                }
+                if storage == Storage::Const {
+                    self.diagnostics.error(d.loc, "variables with qualifier 'const' must be initialized", &d.name);
+                } else if storage == Storage::Local {
+                    code.push(Op::Zero { dst: slot, count: slot_count });
+                }
             }
 
             let is_invariant = decl.invariant || (self.vertex && self.invariant_all && storage == Storage::Varying);
@@ -881,6 +939,10 @@ impl<'a> Compiler<'a> {
         let mut param_sigs = Vec::new();
         let mut param_names: Vec<Option<(String, Loc)>> = Vec::new();
         for p in &func.params {
+            if p.is_const && matches!(p.qual, ParamQual::Out | ParamQual::InOut) {
+                let qtok = if p.qual == ParamQual::Out { "out" } else { "inout" };
+                self.diagnostics.error(p.qual_loc, "invalid parameter qualifier", qtok);
+            }
             if matches!(p.ty.kind, TypeSpecKind::StructDef(_)) {
                 let ptok = p.name.as_ref().map_or("", |(n, _)| n.as_str());
                 self.diagnostics.error(p.ty.loc, "Function parameter type cannot be a structure definition", ptok);
@@ -918,6 +980,11 @@ impl<'a> Compiler<'a> {
             param_names.push(p.name.clone());
         }
 
+        if func.name == "main" && !param_sigs.is_empty() {
+            self.diagnostics.error(func.name_loc, "function cannot take any parameter(s)", "main");
+            return None;
+        }
+
         let param_base_types: Vec<BaseType> = param_sigs.iter().map(|p| p.ty).collect();
         if param_sigs.iter().all(|p| p.array_len.is_none()) && is_builtin_signature(&func.name, &param_base_types) {
             self.diagnostics.error(func.name_loc, "built-in functions cannot be redefined", &func.name);
@@ -941,17 +1008,21 @@ impl<'a> Compiler<'a> {
             }
             for (i, (a, b)) in prev.params.iter().zip(&param_sigs).enumerate() {
                 if a.qual != b.qual || a.is_const != b.is_const {
-                    let qtok = match b.qual {
-                        ParamQual::In => "in",
-                        ParamQual::Out => "out",
-                        ParamQual::InOut => "inout",
+                    let qtok = if b.is_const && !a.is_const {
+                        "const"
+                    } else {
+                        match b.qual {
+                            ParamQual::In => "in",
+                            ParamQual::Out => "out",
+                            ParamQual::InOut => "inout",
+                        }
                     };
                     self.diagnostics.error(func.params[i].qual_loc, "function must have the same parameter qualifiers in all of its declarations", qtok);
                     return None;
                 }
             }
             if func.body.is_some() && prev.defined {
-                self.diagnostics.error(func.name_loc, "redefinition", &func.name);
+                self.diagnostics.error(func.name_loc, "function already has a body", &func.name);
                 return None;
             }
             id
@@ -1021,6 +1092,9 @@ impl<'a> Compiler<'a> {
         let mut body_code = Vec::new();
         for stmt in stmts {
             let _ = self.compile_stmt(stmt, &mut body_code);
+        }
+        if canonical_ret_ty != BaseType::Void && !stmts_have_return(stmts) {
+            self.diagnostics.error(func.name_loc, "Function does not return a value", &func.name);
         }
 
         let used = std::mem::replace(&mut self.current_used_globals, prev_used);
@@ -1743,6 +1817,28 @@ impl<'a> Compiler<'a> {
             ExprKind::Index { base, bracket_loc, index } => self.compile_index(base, *bracket_loc, index, code),
             ExprKind::Field { base, field, field_loc } => self.compile_field(base, field, *field_loc, code),
             ExprKind::Call { name, name_loc, args } => self.compile_call(name, *name_loc, args, code),
+            ExprKind::ArrayCtor { ty_name, size, size_loc, args, .. } => {
+                self.diagnostics.error(*size_loc, "array constructor supported in GLSL ES 3.00 and above only", "[]");
+                self.diagnostics.error(*size_loc, "first-class arrays (array initializer) supported in GLSL ES 3.00 and above only", "[]");
+                let ty = BaseType::parse_builtin(ty_name)
+                    .or_else(|| self.lookup_struct(ty_name).map(BaseType::Struct))
+                    .unwrap_or(BaseType::Float);
+                let n = self.eval_array_size(size, *size_loc).unwrap_or_else(|| args.len().max(1));
+                Some(ValExpr {
+                    ty,
+                    array_len: Some(n),
+                    slot: 0,
+                    slot_count: 1,
+                    precision: None,
+                    is_const: true,
+                    has_call: false,
+                    storage: None,
+                    const_val: None,
+                    var: None,
+                    non_const_var: None,
+                    cmp_lhs: None,
+                })
+            }
         }
     }
 
@@ -2146,7 +2242,11 @@ impl<'a> Compiler<'a> {
                         }
                         let i = val as usize;
                         if i >= len {
-                            self.diagnostics.error(bracket_loc, "array index out of range", "[]");
+                            if b.storage == Some(Storage::FragData) {
+                                self.diagnostics.error(bracket_loc, "array index for gl_FragData must be zero when GL_EXT_draw_buffers is disabled", "[]");
+                            } else {
+                                self.diagnostics.error(bracket_loc, "array index out of range", "[]");
+                            }
                             return None;
                         }
                         let offset = i.saturating_mul(elem_slots);
@@ -2207,7 +2307,7 @@ impl<'a> Compiler<'a> {
                         }
                         let col = val as usize;
                         if col >= n {
-                            self.diagnostics.error(bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(bracket_loc, "matrix field selection out of range", "[]");
                             return None;
                         }
                         let mut out = self.emit(code, BaseType::Vec(n), move |v, _| lanes(n, |i| v[b.slot][col * n + i]))?;
@@ -2244,7 +2344,7 @@ impl<'a> Compiler<'a> {
                         }
                         let i = val as usize;
                         if i >= n {
-                            self.diagnostics.error(bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(bracket_loc, "vector field selection out of range", "[]");
                             return None;
                         }
                         let mut out = self.emit(code, elem_ty, move |v, _| lanes(1, |_| v[b.slot][i]))?;
@@ -2273,7 +2373,8 @@ impl<'a> Compiler<'a> {
                     out.non_const_var = b.non_const_var;
                     return Some(out);
                 }
-                self.diagnostics.error(bracket_loc, "left of '[' is not of type array, matrix, or vector", "[]");
+                let tok = b.var.map_or("[]", |(n, _)| n);
+                self.diagnostics.error(bracket_loc, " left of '[' is not of type array, matrix, or vector", tok);
                 None
     }
 
@@ -2281,8 +2382,8 @@ impl<'a> Compiler<'a> {
     fn compile_field(&mut self, base: &'a Expr, field: &str, field_loc: Loc, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
                 let b = self.compile_expr(base, code)?;
                 if b.array_len.is_some() {
-                    self.diagnostics.error(field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
-                    return None;
+                    self.diagnostics.error(field_loc, " field selection requires structure or vector on left hand side", field);
+                    return Some(b);
                 }
                 if let BaseType::Struct(id) = b.ty {
                     let Some((offset, f)) = self.find_struct_field(id, field, field_loc) else {
@@ -2310,8 +2411,8 @@ impl<'a> Compiler<'a> {
                     });
                 }
                 let Some(n) = b.ty.vector_len() else {
-                    self.diagnostics.error(field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
-                    return None;
+                    self.diagnostics.error(field_loc, " field selection requires structure or vector on left hand side", field);
+                    return Some(b);
                 };
                 let Some(indices) = self.parse_swizzle(field, n, field_loc) else {
                     let scalar = b.ty.scalar_base().unwrap();
@@ -2414,13 +2515,36 @@ impl<'a> Compiler<'a> {
             self.diagnostics.error(op_loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%");
             return None;
         }
+        if a.ty == BaseType::Void || b.ty == BaseType::Void {
+            self.diagnostics.error(op_loc, "operation with void operands", op.as_str());
+            self.binary_type_error(op, op_loc, a, b);
+            return Some(ValExpr {
+                ty: BaseType::Void,
+                array_len: None,
+                slot: 0,
+                slot_count: 0,
+                precision: None,
+                is_const: false,
+                has_call: false,
+                storage: None,
+                const_val: None,
+                var: None,
+                non_const_var: None,
+                cmp_lhs: None,
+            });
+        }
         if a.ty.is_sampler() || b.ty.is_sampler() {
             self.diagnostics.error(op_loc, "Invalid operation for variables with an opaque type", op.as_str());
             self.binary_type_error(op, op_loc, a, b);
             return None;
         }
         if matches!(op, Eq | Ne) {
-            if a.ty != b.ty || a.array_len != b.array_len || a.array_len.is_some() {
+            if a.array_len.is_some() || b.array_len.is_some() {
+                self.diagnostics.error(op_loc, "Invalid operation for arrays", op.as_str());
+                self.binary_type_error(op, op_loc, a, b);
+                return None;
+            }
+            if a.ty != b.ty {
                 self.binary_type_error(op, op_loc, a, b);
                 return None;
             }
@@ -2478,6 +2602,9 @@ impl<'a> Compiler<'a> {
 
         if matches!(op, And | Or | Xor) {
             if a.ty != BaseType::Bool || b.ty != BaseType::Bool || a.array_len.is_some() || b.array_len.is_some() {
+                if a.ty != BaseType::Bool || a.array_len.is_some() {
+                    self.diagnostics.error(op_loc, &format!("Left hand side of {} must be a scalar bool", op.as_str()), op.as_str());
+                }
                 self.binary_type_error(op, op_loc, a, b);
                 return None;
             }
@@ -2498,7 +2625,10 @@ impl<'a> Compiler<'a> {
         }
 
         if matches!(op, Lt | Le | Gt | Ge) {
-            if a.ty != b.ty || !matches!(a.ty, BaseType::Int | BaseType::Float) || a.array_len.is_some() {
+            if a.ty != b.ty || !matches!(a.ty, BaseType::Int | BaseType::Float) || a.array_len.is_some() || b.array_len.is_some() {
+                if !matches!(a.ty, BaseType::Int | BaseType::Float) || !matches!(b.ty, BaseType::Int | BaseType::Float) || a.array_len.is_some() || b.array_len.is_some() {
+                    self.diagnostics.error(op_loc, "comparison operator only defined for scalars", op.as_str());
+                }
                 self.binary_type_error(op, op_loc, a, b);
                 return None;
             }
@@ -2791,9 +2921,24 @@ impl<'a> Compiler<'a> {
                     return None;
                 }
             }
-            if fields.len() != args.len()
-                || fields.iter().zip(args).any(|(f, a)| f.ty != a.ty || f.array_len != a.array_len)
-            {
+            if fields.len() != args.len() {
+                self.diagnostics.error(name_loc, "Number of constructor parameters does not match the number of structure fields", "constructor");
+                return Some(ValExpr {
+                    ty: BaseType::Struct(id),
+                    array_len: None,
+                    slot: 0,
+                    slot_count: 1,
+                    precision: None,
+                    is_const,
+                    has_call: args.iter().any(|a| a.has_call),
+                    storage: None,
+                    const_val: None,
+                    var: None,
+                    non_const_var,
+                    cmp_lhs: None,
+                });
+            }
+            if fields.iter().zip(args).any(|(f, a)| f.ty != a.ty || f.array_len != a.array_len) {
                 self.diagnostics.error(name_loc, "Structure constructor arguments do not match structure fields", "constructor");
                 return Some(ValExpr {
                     ty: BaseType::Struct(id),
@@ -2837,8 +2982,21 @@ impl<'a> Compiler<'a> {
         // 2. Built-in type constructor
         if let Some(ty) = BaseType::parse_builtin(name) {
             if ty == BaseType::Void || ty.is_sampler() {
-                self.diagnostics.error(name_loc, "no matching overloaded function found", name);
-                return None;
+                self.diagnostics.error(name_loc, "cannot construct this type", name);
+                return Some(ValExpr {
+                    ty: BaseType::Float,
+                    array_len: None,
+                    slot: 0,
+                    slot_count: 1,
+                    precision: None,
+                    is_const: true,
+                    has_call: false,
+                    storage: None,
+                    const_val: None,
+                    var: None,
+                    non_const_var: None,
+                    cmp_lhs: None,
+                });
             }
             return self.compile_type_ctor(ty, name_loc, args, code);
         }
@@ -2869,19 +3027,45 @@ impl<'a> Compiler<'a> {
         }
 
         self.diagnostics.error(name_loc, "no matching overloaded function found", name);
-        None
+        let fallback_prec = if self.vertex { None } else { self.scopes.last().unwrap().default_float_prec };
+        Some(ValExpr {
+            ty: BaseType::Float,
+            array_len: None,
+            slot: 0,
+            slot_count: 1,
+            precision: fallback_prec,
+            is_const: true,
+            has_call: false,
+            storage: None,
+            const_val: None,
+            var: None,
+            non_const_var: None,
+            cmp_lhs: None,
+        })
     }
 
     fn compile_type_ctor(&mut self, ty: BaseType, loc: Loc, args: &[ValExpr<'a>], code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
         if args.is_empty() {
-            self.diagnostics.error(loc, "not enough data provided for construction", "constructor");
+            self.diagnostics.error(loc, "constructor does not have any arguments", "constructor");
             return None;
         }
         for a in args {
-            if a.ty.is_sampler() || matches!(a.ty, BaseType::Struct(_) | BaseType::Void) || a.array_len.is_some() {
+            if a.array_len.is_some() {
+                self.diagnostics.error(loc, "constructing from a non-dereferenced array", "constructor");
+                return None;
+            }
+            if matches!(a.ty, BaseType::Struct(_)) {
+                self.diagnostics.error(loc, "a struct cannot be used as a constructor argument for this type", "constructor");
+                return None;
+            }
+            if a.ty.is_sampler() || a.ty == BaseType::Void {
                 self.diagnostics.error(loc, &format!("cannot convert a variable with type {}", a.ty.angle_name(&self.stage.structs)), "constructor");
                 return None;
             }
+        }
+        if matches!(ty, BaseType::Mat(_)) && args.len() > 1 && args.iter().any(|a| matches!(a.ty, BaseType::Mat(_))) {
+            self.diagnostics.error(loc, "constructing matrix from matrix can only take one argument", "constructor");
+            return None;
         }
         let precision = args.iter().fold(None, |acc, a| Precision::max(acc, a.precision));
         let is_const = args.iter().all(|a| a.is_const);
@@ -3059,7 +3243,11 @@ impl<'a> Compiler<'a> {
                         return None;
                     }
                     Storage::Const => {
-                        self.diagnostics.error(op_loc, "l-value required (can't modify a const)", op_tok);
+                        if var.const_val.is_none() {
+                            self.diagnostics.error(op_loc, &format!("l-value required (can't modify a const \"{name}\")"), op_tok);
+                        } else {
+                            self.diagnostics.error(op_loc, "l-value required (can't modify a const)", op_tok);
+                        }
                         return None;
                     }
                     Storage::Uniform => {
@@ -3230,7 +3418,11 @@ impl<'a> Compiler<'a> {
                         }
                         let i = val as usize;
                         if i >= len {
-                            self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            if base_info.storage == Some(Storage::FragData) {
+                                self.diagnostics.error(*bracket_loc, "array index for gl_FragData must be zero when GL_EXT_draw_buffers is disabled", "[]");
+                            } else {
+                                self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            }
                             return None;
                         }
                         let info = ValExpr {
@@ -3294,7 +3486,7 @@ impl<'a> Compiler<'a> {
                         }
                         let c = val as usize;
                         if c >= dim {
-                            self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(*bracket_loc, "matrix field selection out of range", "[]");
                             return None;
                         }
                         (Some(c), None)
@@ -3354,7 +3546,7 @@ impl<'a> Compiler<'a> {
                         }
                         let i = val as usize;
                         if i >= vec_len {
-                            self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(*bracket_loc, "vector field selection out of range", "[]");
                             return None;
                         }
                         let target = match base_target {
@@ -3397,8 +3589,8 @@ impl<'a> Compiler<'a> {
                     let chosen = if b { yes } else { no };
                     return self.resolve_lvalue_inner(chosen, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code);
                 }
-                let msg = if is_prefix_incdec { "l-value required" } else { " l-value required" };
-                self.diagnostics.error(op_loc, msg, op_tok);
+                let _ = is_prefix_incdec;
+                self.diagnostics.error(op_loc, " l-value required", op_tok);
                 None
             }
             _ => {
@@ -3408,8 +3600,7 @@ impl<'a> Compiler<'a> {
                 if is_const_expr {
                     self.diagnostics.error(op_loc, "l-value required (can't modify a const)", op_tok);
                 } else {
-                    let msg = if is_prefix_incdec { "l-value required" } else { " l-value required" };
-                    self.diagnostics.error(op_loc, msg, op_tok);
+                    self.diagnostics.error(op_loc, " l-value required", op_tok);
                 }
                 None
             }

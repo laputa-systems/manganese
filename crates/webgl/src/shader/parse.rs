@@ -169,6 +169,11 @@ impl<'a> Parser<'a> {
         }
 
         let start_loc = self.peek()?.loc;
+        if self.peek().is_some_and(|t| matches!(t.text.as_str(), "in" | "out")) {
+            let tok = self.next_token()?;
+            self.diagnostics.error(tok.loc, "storage qualifier supported in GLSL ES 3.00 and above only", &tok.text);
+            return None;
+        }
         let mut invariant = false;
         if self.peek().is_some_and(|t| t.text == "invariant") {
             let inv_tok = self.next_token()?;
@@ -304,6 +309,11 @@ impl<'a> Parser<'a> {
         }
         let mut fields = Vec::new();
         while !self.eat("}") {
+            if self.peek().is_some_and(|t| matches!(t.text.as_str(), "const" | "uniform" | "attribute" | "varying")) {
+                let q = self.next_token()?;
+                self.diagnostics.error(q.loc, "invalid qualifier on struct member", &q.text);
+                return None;
+            }
             let f_ty = self.parse_type_spec(true)?;
             let mut declarators = Vec::new();
             loop {
@@ -311,8 +321,18 @@ impl<'a> Parser<'a> {
                 self.check_decl_ident(f_tok)?;
                 let array_size = if self.peek().is_some_and(|t| t.text == "[") {
                     let b_loc = self.next_token()?.loc;
+                    if self.eat("]") {
+                        self.diagnostics.error(b_loc, "implicitly sized array supported in GLSL ES 3.00 and above only", "[]");
+                        self.diagnostics.error(f_tok.loc, "implicitly sized arrays only allowed for tessellation shaders or geometry shader inputs", &f_tok.text);
+                        return None;
+                    }
                     let expr = self.parse_expr(0)?;
                     self.expect("]")?;
+                    if self.peek().is_some_and(|t| t.text == "[") {
+                        let b2 = self.next_token()?.loc;
+                        self.diagnostics.error(b2, "arrays of arrays supported in GLSL ES 3.10 and above only", "[]");
+                        return None;
+                    }
                     Some((expr, b_loc))
                 } else {
                     None
@@ -339,8 +359,18 @@ impl<'a> Parser<'a> {
             self.check_decl_ident(tok)?;
             let array_size = if self.peek().is_some_and(|t| t.text == "[") {
                 let b_loc = self.next_token()?.loc;
+                if self.eat("]") {
+                    self.diagnostics.error(b_loc, "implicitly sized array supported in GLSL ES 3.00 and above only", "[]");
+                    self.diagnostics.error(tok.loc, "implicitly sized arrays only allowed for tessellation shaders or geometry shader inputs", &tok.text);
+                    return None;
+                }
                 let expr = self.parse_expr(0)?;
                 self.expect("]")?;
+                if self.peek().is_some_and(|t| t.text == "[") {
+                    let b2 = self.next_token()?.loc;
+                    self.diagnostics.error(b2, "arrays of arrays supported in GLSL ES 3.10 and above only", "[]");
+                    return None;
+                }
                 Some((expr, b_loc))
             } else {
                 None
@@ -395,8 +425,20 @@ impl<'a> Parser<'a> {
                     };
                     let array_size = if self.peek().is_some_and(|t| t.text == "[") {
                         let b_loc = self.next_token()?.loc;
+                        if self.eat("]") {
+                            self.diagnostics.error(b_loc, "implicitly sized array supported in GLSL ES 3.00 and above only", "[]");
+                            let pname = p_name.as_ref().map_or("", |(n, _)| n.as_str());
+                            let ploc = p_name.as_ref().map_or(b_loc, |(_, l)| *l);
+                            self.diagnostics.error(ploc, "implicitly sized arrays only allowed for tessellation shaders or geometry shader inputs", pname);
+                            return None;
+                        }
                         let expr = self.parse_expr(0)?;
                         self.expect("]")?;
+                        if self.peek().is_some_and(|t| t.text == "[") {
+                            let b2 = self.next_token()?.loc;
+                            self.diagnostics.error(b2, "arrays of arrays supported in GLSL ES 3.10 and above only", "[]");
+                            return None;
+                        }
                         Some((expr, b_loc))
                     } else {
                         None
@@ -608,11 +650,11 @@ impl<'a> Parser<'a> {
         let Some(tok) = self.peek() else { return self.syntax(); };
         let qual_loc = tok.loc;
         if matches!(tok.text.as_str(), "uniform" | "attribute" | "varying") {
-            let kw = tok.text.as_str();
+            let q = self.next_token()?;
+            let kw = q.text.as_str();
             self.diagnostics.error(qual_loc, "only allowed at global scope", kw);
             self.diagnostics.error(qual_loc, "Local variables can only use the const storage qualifier.", kw);
             self.diagnostics.error(qual_loc, "invalid qualifier combination", kw);
-            return None;
         }
         if Precision::parse(&tok.text).is_some()
             && self.peek_n(1).is_some_and(|t| matches!(t.text.as_str(), "const" | "uniform" | "attribute" | "varying"))
@@ -866,6 +908,10 @@ impl<'a> Parser<'a> {
                         self.diagnostics.error(field_tok.loc, "syntax error", &field_tok.text);
                         return None;
                     }
+                    if self.peek().is_some_and(|t| t.text == "(") {
+                        self.diagnostics.error(field_tok.loc, "methods supported in GLSL ES 3.00 and above only", "");
+                        return None;
+                    }
                     expr = Expr {
                         loc: expr.loc,
                         kind: ExprKind::Field {
@@ -930,6 +976,33 @@ impl<'a> Parser<'a> {
                 }
                 if tok.text == "false" {
                     return Some(Expr { loc: tok.loc, kind: ExprKind::BoolLit(false) });
+                }
+                if self.is_type_name(&tok.text) && self.peek().is_some_and(|t| t.text == "[") {
+                    let b_loc = self.next_token()?.loc;
+                    let size = self.parse_expr(depth + 1)?;
+                    self.expect("]")?;
+                    if self.eat("(") {
+                        let mut args = Vec::new();
+                        if !self.eat(")") {
+                            loop {
+                                args.push(self.parse_assign(depth + 1)?);
+                                if self.eat(")") {
+                                    break;
+                                }
+                                self.expect(",")?;
+                            }
+                        }
+                        return Some(Expr {
+                            loc: tok.loc,
+                            kind: ExprKind::ArrayCtor {
+                                ty_name: tok.text.clone(),
+                                size: Box::new(size),
+                                size_loc: b_loc,
+                                args,
+                            },
+                        });
+                    }
+                    return self.syntax();
                 }
                 if self.eat("(") {
                     let mut args = Vec::new();
