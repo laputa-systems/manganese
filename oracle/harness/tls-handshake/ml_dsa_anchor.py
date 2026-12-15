@@ -15,13 +15,21 @@ import threading
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'oracle/harness/https'))
 import fixture
+import pki
 from pki import Certificate as IssuedCertificate, Key
 
 PEER = ROOT / '.work/tmp/target/x86_64-unknown-linux-musl/debug/examples/handshake_peer'
 DATA = ROOT / 'crates/cert-verify/tests/data/ml-dsa'
 WORK = ROOT / '.work/tmp/tls-handshake/certificate-verify'
-ERRORS = {-107: 'net::ERR_SSL_PROTOCOL_ERROR', -202: 'net::ERR_CERT_AUTHORITY_INVALID', -207: 'net::ERR_CERT_INVALID'}
+ERRORS = {
+    -107: 'net::ERR_SSL_PROTOCOL_ERROR',
+    -202: 'net::ERR_CERT_AUTHORITY_INVALID',
+    -207: 'net::ERR_CERT_INVALID',
+    -211: 'net::ERR_CERT_WEAK_KEY',
+}
 LEVELS = ('44', '65', '87')
+P224_GENERATOR = bytes.fromhex('04b70e0cbd6bb4bf7f321390b94a03c1d356c21122343280d6115c1d21bd376388b5f723fb4c22dfe6cd4375a05a07476444d5819985007e34')
+X25519_PUBLIC = bytes([9]) + bytes(31)
 
 
 class Mode(enum.StrEnum):
@@ -50,22 +58,29 @@ class Scheme(enum.IntEnum):
 class Leaf(enum.Enum):
     RSA2048 = 'rsa2048'
     RSA1024 = 'rsa1024'
+    RSA512 = 'rsa512'
+    RSA511 = 'rsa511'
+    P224 = 'p224'
     P256 = 'p256'
     P384 = 'p384'
     P521 = 'p521'
     ED25519 = 'ed25519'
+    X25519 = 'x25519'
+    BAD_BC = 'bad-bc'
     ML_DSA_44 = 'mldsa44'
 
 
 class Alert(enum.StrEnum):
     """An alert as `handshake_peer` and the harness report it."""
 
+    DECODE_ERROR = 'alert DecodeError'
     ILLEGAL_PARAMETER = 'alert IllegalParameter'
     DECRYPT_ERROR = 'alert DecryptError'
     CERTIFICATE_UNKNOWN = 'alert CertificateUnknown'
 
 
-RSA_LEAVES = (Leaf.RSA2048, Leaf.RSA1024)
+RSA_LEAVES = (Leaf.RSA2048, Leaf.RSA1024, Leaf.RSA512)
+UNPARSEABLE_LEAVES = (Leaf.RSA511, Leaf.P224, Leaf.X25519)
 RSA_PSS = (Scheme.RSA_PSS_SHA256, Scheme.RSA_PSS_SHA512)
 TLS12_ECDSA = (Scheme.ECDSA_P256_SHA256, Scheme.ECDSA_P384_SHA384)
 
@@ -90,18 +105,59 @@ def case(name, leaf, key, expected, origin=None, alerts=None):
     return item
 
 
+class SpkiKey:
+    """A public-key-only SPKI for issuing certificates whose key type cannot sign."""
+
+    def __init__(self, spki_der: bytes):
+        self.public = spki_der
+
+    def spki(self, algorithm=None) -> bytes:
+        return self.public
+
+
+def rsa_spki(bits: int) -> bytes:
+    modulus = (1 << (bits - 1)) | 1
+    return pki.seq(
+        pki.seq(pki.oid('1.2.840.113549.1.1.1'), pki.null()),
+        pki.bitstring(pki.seq(pki.integer(modulus), pki.integer(65537))),
+    )
+
+
 def forged_leaves(root: IssuedCertificate) -> dict[Leaf, tuple[bytes, KeyFile]]:
     keys = {Leaf.RSA2048: Key('rsa', 'leaf'), Leaf.RSA1024: Key('rsa', 'rsaleaf', bits=1024),
             Leaf.P256: Key('ec', 'ecleaf'), Leaf.P384: Key('ec', 'ecleaf', curve='P-384'),
             Leaf.P521: Key('ec', 'ecleaf', curve='P-521'), Leaf.ED25519: Key('ed25519', 'edleaf')}
     leaves = {leaf: (fixture.issue(leaf.value, key, root, names=[('dns', '*.https.test')]).der, KeyFile(key.path))
               for leaf, key in keys.items()}
+    dummy_key = KeyFile(keys[Leaf.RSA2048].path)
+    spki_only = {
+        Leaf.RSA512: rsa_spki(512),
+        Leaf.RSA511: rsa_spki(511),
+        Leaf.P224: pki.seq(pki.seq(pki.oid('1.2.840.10045.2.1'), pki.oid('1.3.132.0.33')), pki.bitstring(P224_GENERATOR)),
+        Leaf.X25519: pki.seq(pki.seq(pki.oid('1.3.101.110')), pki.bitstring(X25519_PUBLIC)),
+    }
+    for leaf, spki_der in spki_only.items():
+        leaves[leaf] = (fixture.issue(leaf.value, SpkiKey(spki_der), root, names=[('dns', '*.https.test')]).der, dummy_key)
+    ec_key = keys[Leaf.P256]
+    bad_bc_cert = pki.certificate(
+        pki.cn('bad-bc'), ec_key, issuer=root.subject, issuer_key=root.key,
+        not_before=fixture.now() - 30 * fixture.DAY, not_after=fixture.now() + 60 * fixture.DAY,
+        extensions=[pki.extension('2.5.29.19', bytes.fromhex('0500'), critical=True),
+                    pki.key_usage('digitalSignature'), pki.ski(pki.key_id(ec_key)),
+                    pki.aki(pki.key_id(root.key)), pki.eku('serverAuth'), pki.san(('dns', '*.https.test'))],
+    )
+    leaves[Leaf.BAD_BC] = (bad_bc_cert.der, KeyFile(ec_key.path))
     leaves[Leaf.ML_DSA_44] = ((DATA / 'leaf-44.der').read_bytes(), key_file('44'))
     return leaves
 
 
 def serves(leaf: Leaf, scheme: Scheme, version: Version) -> bool:
     """Whether the Rustls origin can put SCHEME on a flight for LEAF under VERSION."""
+    if leaf is Leaf.BAD_BC:
+        return scheme is Scheme.ECDSA_P256_SHA256
+    if leaf in (*UNPARSEABLE_LEAVES, Leaf.RSA512):
+        return (scheme in (Scheme.RSA_PSS_SHA256, Scheme.ECDSA_P256_SHA256) if version is Version.TLS13
+                else scheme in (Scheme.RSA_PKCS1_SHA256, Scheme.ECDSA_P256_SHA256))
     if version is Version.TLS13:
         return scheme is not Scheme.RSA_PKCS1_SHA256
     return leaf is not Leaf.ML_DSA_44 and scheme not in (Scheme.ED25519, Scheme.ML_DSA_44)
@@ -109,6 +165,8 @@ def serves(leaf: Leaf, scheme: Scheme, version: Version) -> bool:
 
 def alert_for(leaf: Leaf, scheme: Scheme, version: Version) -> Alert:
     """The alert BoringSSL sends a forged signature of SCHEME over LEAF's key."""
+    if leaf in UNPARSEABLE_LEAVES:
+        return Alert.DECODE_ERROR
     tls12 = version is Version.TLS12
     # A TLS 1.2 client rejects a key its cipher suite cannot use, or a curve it never offered,
     # before it verifies the chain. The origin picks an RSA suite for an RSA scheme.
@@ -116,8 +174,8 @@ def alert_for(leaf: Leaf, scheme: Scheme, version: Version) -> Alert:
     if tls12 and ((leaf in RSA_LEAVES) != rsa_suite or leaf is Leaf.P521):
         return Alert.ILLEGAL_PARAMETER
     match leaf:
-        # Neither verifier accepts an Ed25519 key, so the chain fails before any signature check.
-        case Leaf.ED25519:
+        # Neither verifier accepts an Ed25519 key, a 512-bit RSA key, or a malformed extension, so the chain fails first.
+        case Leaf.ED25519 | Leaf.RSA512 | Leaf.BAD_BC:
             return Alert.CERTIFICATE_UNKNOWN
         case Leaf.RSA2048:
             fits = scheme in RSA_PSS or (tls12 and scheme is Scheme.RSA_PKCS1_SHA256)
@@ -139,7 +197,10 @@ def forged_case(leaf: Leaf, der: bytes, key: KeyFile, scheme: Scheme, version: V
     name = f'{leaf.value}-{scheme:04x}-{version}'
     command = ['/fixture/handshake_peer', Mode.FORGE, '127.0.0.1:{port}', '{leaf}', f'{scheme:#06x}', version]
     alert = alert_for(leaf, scheme, version)
-    expected = 'net::ERR_CERT_INVALID' if alert is Alert.CERTIFICATE_UNKNOWN else 'net::ERR_SSL_PROTOCOL_ERROR'
+    if alert is Alert.CERTIFICATE_UNKNOWN:
+        expected = 'net::ERR_CERT_WEAK_KEY' if leaf is Leaf.RSA512 else 'net::ERR_CERT_INVALID'
+    else:
+        expected = 'net::ERR_SSL_PROTOCOL_ERROR'
     return {'name': name, 'host': f'{name}.https.test', 'chain': [Certificate(der)], 'key': key,
             'expected': expected, 'origin': [Mode.FORGE, f'{scheme:#06x}', version], 'alerts': [alert],
             'force': {'command': command, 'chain_arguments': []}}

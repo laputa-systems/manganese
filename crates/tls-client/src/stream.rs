@@ -12,7 +12,7 @@ use rustls::enums::ApplicationProtocol;
 use rustls::{ClientSide, Connection, NeedsInput, Tcp, TlsInputBuffer, VecInput};
 
 use crate::net_error::NetError;
-use crate::verifier::{CertificateFailure, CertificatePolicy, rejection, suite_accepts_leaf, wrong_key};
+use crate::verifier::{CertificateFailure, CertificatePolicy, check_leaf_certificate, rejection, wrong_key};
 
 const READ_SIZE: usize = 4096;
 const WRITE_BUFFER_LIMIT: usize = 64 * 1024;
@@ -209,10 +209,10 @@ pub(crate) async fn handshake<T: AsyncRead + AsyncWrite + Unpin>(
             },
             ClientHandshake::VerifyServerIdentity(verify) => {
                 let verified = match verify.presented_identity() {
-                    Ok(identity) if watch.suite.is_some_and(|suite| suite_accepts_leaf(suite, &identity)) => {
-                        Ok(certificates.verify(host, &identity))
-                    }
-                    Ok(_) => Err(wrong_key()),
+                    Ok(identity) => match watch.suite {
+                        Some(suite) => check_leaf_certificate(suite, &identity).map(|()| certificates.verify(host, &identity)),
+                        None => Err(wrong_key()),
+                    },
                     Err(error) => return Err(TlsFailure::handshake(error, false)),
                 };
                 let verified = match verified {

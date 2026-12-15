@@ -1,5 +1,4 @@
-use crate::cert::ParsedCertificate;
-use crate::der::BitString;
+use crate::der::{self, BitString, Parser};
 use crate::keys::{self, Curve, MlDsa, PublicKey};
 use crate::signature::{Digest, SignatureAlgorithm};
 
@@ -41,14 +40,32 @@ pub enum LeafKey {
     MlDsa,
 }
 
+/// BoringSSL's `ssl_cert_skip_to_spki`: locates the leaf SPKI without validating
+/// extensions or trailing certificate fields.
+fn skip_to_spki(certificate: &[u8]) -> Option<&[u8]> {
+    let mut outer = Parser::new(certificate);
+    let mut cert = outer.read_sequence()?;
+    if outer.has_more() {
+        return None;
+    }
+    let mut tbs = cert.read_sequence()?;
+    tbs.read_optional_tag(der::context_constructed(0))?;
+    tbs.read_tag(der::INTEGER)?;
+    tbs.read_sequence()?;
+    tbs.read_sequence()?;
+    tbs.read_sequence()?;
+    tbs.read_sequence()?;
+    tbs.read_raw_tlv()
+}
+
 /// Returns `None` for a certificate or a key that cannot be read.
 pub fn leaf_key(certificate: &[u8]) -> Option<LeafKey> {
-    let parsed = ParsedCertificate::parse(certificate)?;
-    match keys::parse_public_key(&parsed.spki_tlv) {
+    let spki_tlv = skip_to_spki(certificate)?;
+    match keys::parse_public_key(spki_tlv) {
         Some(PublicKey::Rsa { .. }) => Some(LeafKey::Rsa),
         Some(PublicKey::Ec(curve)) => Some(LeafKey::Ec(curve)),
         Some(PublicKey::MlDsa(_)) => Some(LeafKey::MlDsa),
-        None => keys::is_ed25519_public_key(&parsed.spki_tlv).then_some(LeafKey::Ed25519),
+        None => keys::is_ed25519_public_key(spki_tlv).then_some(LeafKey::Ed25519),
     }
 }
 
@@ -89,12 +106,12 @@ pub fn verify_handshake_signature(
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), HandshakeSignatureError> {
-    let parsed = ParsedCertificate::parse(certificate).ok_or(HandshakeSignatureError::UnreadableCertificate)?;
-    let public_key = keys::parse_public_key(&parsed.spki_tlv).ok_or(HandshakeSignatureError::UnreadableCertificate)?;
+    let spki_tlv = skip_to_spki(certificate).ok_or(HandshakeSignatureError::UnreadableCertificate)?;
+    let public_key = keys::parse_public_key(spki_tlv).ok_or(HandshakeSignatureError::UnreadableCertificate)?;
     if !key_signs_with(&public_key, algorithm, key) {
         return Err(HandshakeSignatureError::KeyMismatch);
     }
-    if keys::verify_signed_data(algorithm, message, BitString { bytes: signature, unused_bits: 0 }, &public_key, &parsed.spki_tlv) {
+    if keys::verify_signed_data(algorithm, message, BitString { bytes: signature, unused_bits: 0 }, &public_key, spki_tlv) {
         Ok(())
     } else {
         Err(HandshakeSignatureError::BadSignature)

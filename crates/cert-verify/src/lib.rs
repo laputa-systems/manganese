@@ -22,4 +22,4 @@ pub use keys::{Curve, sha256};
 pub use path::CtCompliance;
 pub use signature::{Digest, SignatureAlgorithm};
 pub use trust_data::{TrustData, load as load_trust_data};
-pub use verify::{ERR_SSL_SERVER_CERT_BAD_FORMAT, OK, Outcome, TrustEntry, TrustKind, Verifier};
+pub use verify::{ERR_CERT_INVALID, ERR_CERT_WEAK_KEY, ERR_SSL_SERVER_CERT_BAD_FORMAT, OK, Outcome, TrustEntry, TrustKind, Verifier};

@@ -143,12 +143,13 @@ macro_rules! leaf {
 }
 
 const LEAF_KEY_ROOT: &[u8] = leaf!("root");
+const UNUSABLE_LEAF_ROOT: &[u8] = leaf!("unusable-root");
 
 /// The alert and failure of a handshake in which the origin labels junk with `scheme`.
 fn forged(leaf: &'static [u8], scheme: SignatureScheme, version: OriginVersion) -> (AlertDescription, TlsFailure) {
     let origin = Origin::new(server_config(CertificateDer::from(leaf), ForgedSignature(scheme), version));
     let origin_failure = origin.failure.clone();
-    let Err(failure) = run(browser(&[LEAF_KEY_ROOT, parameter_sets()[0].root]).connect(origin, "verified.https.test", &[])) else {
+    let Err(failure) = run(browser(&[LEAF_KEY_ROOT, UNUSABLE_LEAF_ROOT, parameter_sets()[0].root]).connect(origin, "verified.https.test", &[])) else {
         panic!("{scheme:?} under {version:?} must fail the handshake");
     };
     let received = origin_failure.lock().expect("failure lock").clone();
@@ -202,5 +203,48 @@ fn an_ed25519_leaf_fails_certificate_verification() {
         let (alert, failure) = forged(leaf!("ed25519"), scheme, version);
         assert!(matches!(failure, TlsFailure::Certificate(_)), "{version:?}: {failure}");
         assert_eq!(alert, AlertDescription::CertificateUnknown, "{version:?}");
+    }
+}
+
+#[test]
+fn an_unparseable_leaf_key_sends_decode_error() {
+    use OriginVersion::{Tls12, Tls13};
+    use SignatureScheme as S;
+
+    for leaf in [leaf!("p224"), leaf!("rsa511"), leaf!("x25519")] {
+        for (scheme, version) in [
+            (S::ECDSA_NISTP256_SHA256, Tls13),
+            (S::RSA_PSS_SHA256, Tls13),
+            (S::ECDSA_NISTP256_SHA256, Tls12),
+            (S::RSA_PKCS1_SHA256, Tls12),
+        ] {
+            let (alert, failure) = forged(leaf, scheme, version);
+            assert_eq!(alert, AlertDescription::DecodeError, "{scheme:?} under {version:?}");
+            assert_eq!(failure.net_error(), Some(NetError::SslProtocolError.code()), "{scheme:?} under {version:?}: {failure}");
+        }
+    }
+}
+
+#[test]
+fn a_512_bit_rsa_leaf_fails_as_weak_key_or_illegal_parameter() {
+    use OriginVersion::{Tls12, Tls13};
+    use SignatureScheme as S;
+
+    for (scheme, version) in [(S::RSA_PSS_SHA256, Tls13), (S::ECDSA_NISTP256_SHA256, Tls13), (S::RSA_PKCS1_SHA256, Tls12)] {
+        let (alert, failure) = forged(leaf!("rsa512"), scheme, version);
+        assert_eq!(alert, AlertDescription::CertificateUnknown, "{scheme:?} under {version:?}");
+        assert_eq!(failure.net_error(), Some(cert_verify::ERR_CERT_WEAK_KEY), "{scheme:?} under {version:?}: {failure}");
+    }
+    let (alert, failure) = forged(leaf!("rsa512"), S::ECDSA_NISTP256_SHA256, Tls12);
+    assert_eq!(alert, AlertDescription::IllegalParameter);
+    assert_eq!(failure.net_error(), Some(NetError::SslProtocolError.code()));
+}
+
+#[test]
+fn a_leaf_with_a_readable_key_and_malformed_extension_fails_as_cert_invalid() {
+    for version in [OriginVersion::Tls13, OriginVersion::Tls12] {
+        let (alert, failure) = forged(leaf!("bad-basic-constraints"), SignatureScheme::ECDSA_NISTP256_SHA256, version);
+        assert_eq!(alert, AlertDescription::CertificateUnknown, "{version:?}");
+        assert_eq!(failure.net_error(), Some(cert_verify::ERR_CERT_INVALID), "{version:?}: {failure}");
     }
 }
