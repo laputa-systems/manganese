@@ -122,44 +122,139 @@ def shader_request(vertex: str, fragment: str) -> bytes:
 def diagnostics(holdout: bool) -> Iterator[tuple[str, bytes]]:
     vertex, fragment = DIAGNOSTIC_VERTEX, DIAGNOSTIC_FRAGMENT
     if holdout:
+        uv_vertex = 'attribute vec2 pos;varying vec2 uv;\nvoid main(){uv=pos*.5+.5;gl_Position=vec4(pos,0.,1.);}'
+        uv_head = 'precision mediump float;varying vec2 uv;\n'
         pairs = [
-            ('version-100', '#version 100\n' + vertex, fragment),
-            ('version-101', '#version 101\n' + vertex, fragment),
-            ('disabled-branch', '#if 2 > 1\n' + vertex + '\n#else\n?\n#endif\n', fragment),
-            ('missing-brace', vertex, fragment[:-1]),
-            ('empty-source', '', fragment),
-            ('redeclared-local', vertex.replace('{', '{float a;float a;'), fragment),
-            ('webgl-prefix', vertex.replace('{', '{float webgl_x;'), fragment),
-            ('double-underscore', vertex.replace('{', '{float x__y;'), fragment),
-            ('bad-precision', vertex, fragment.replace('float;', 'bool;')),
-            ('missing-varying', vertex, 'varying mediump vec3 p;' + fragment.replace('vec4(1.)', 'vec4(p,1.)')),
-            ('assign-nonconst', vertex.replace('{', '{int i=1;float x;x=i;'), fragment),
-            ('assign-fs-prec', vertex, fragment.replace('{', '{int i=1;float x;x=i;')),
-            ('addassign-mismatch', vertex.replace('{', '{float x=1.;int i=1;x+=i;'), fragment),
-            ('binop-int-float', vertex.replace('{', '{float x=1.+1;'), fragment),
-            ('call-arg-mismatch', 'float f(float x){return x;}' + vertex.replace('1.', 'f(1)'), fragment),
-            ('assign-to-attr', 'attribute float a;' + vertex.replace('{', '{a=1.;'), fragment),
-            ('assign-to-fs-var', 'varying float v;void main(){v=1.;gl_Position=vec4(1.);}',
-             'precision mediump float;varying float v;void main(){v=1.;gl_FragColor=vec4(1.);}'),
-            ('discard-vs', vertex.replace('{', '{discard;'), fragment),
-            ('loop-nonconst-init', vertex.replace('{', '{int n=0;for(int i=n;i<2;i++){}'), fragment),
-            ('loop-nonconst-step', vertex.replace('{', '{int n=1;for(int i=0;i<2;i+=n){}'), fragment),
-            ('loop-while', vertex.replace('{', '{while(false){}'), fragment),
-            ('array-oob', vertex.replace('{', '{float a[2];float x=a[2];'), fragment),
-            ('uniform-precision', 'uniform highp float u;' + vertex.replace('1.', 'u'),
-             'precision mediump float;uniform lowp float u;' + fragment.replace('1.', 'u')),
-            ('varying-precision-ok', 'varying highp float v;void main(){v=1.;gl_Position=vec4(1.);}',
-             'varying lowp float v;' + fragment.replace('1.', 'v')),
-            ('attr-16-ok', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5;'
-             'void main(){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5;}', fragment),
-            ('attr-unused-17', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
-             'void main(){gl_Position=a0;}', fragment),
-            ('attr-mat4-5', 'attribute mat4 m0,m1,m2,m3,m4;void main(){gl_Position=m0[0]+m1[0]+m2[0]+m3[0]+m4[0];}', fragment),
-            ('funi-4097', vertex, 'precision mediump float;uniform vec4 u[4097];void main(){gl_FragColor=u[0];}'),
-            ('vuni-4096-ok', 'uniform vec4 u[4096];void main(){gl_Position=u[0];}', fragment),
-            ('varying-31-ok', 'varying vec4 v[31];void main(){v[0]=vec4(1.);gl_Position=vec4(1.);}',
-             'precision mediump float;varying vec4 v[31];void main(){gl_FragColor=v[0];}'),
-            ('warn-ext-after', 'uniform float x;\n#extension GL_NO_ext : enable\n' + vertex, fragment),
+            # Syntax and lexing
+            ('paren-in-helper', uv_vertex,
+             uv_head + 'float ring(vec2 p){return smoothstep(.4,.5,length(p-.5);}\nvoid main(){gl_FragColor=vec4(ring(uv));}'),
+            ('struct-no-semicolon', 'attribute vec3 pos;\nstruct Light{vec3 dir;float power;}\nuniform Light sun;\n'
+             'void main(){gl_Position=vec4(pos*sun.power,1.);}', fragment),
+            ('stray-dollar', 'attribute vec4 pos;\nvoid main(){gl_Position=pos*2.$;}', fragment),
+            ('warn-int-overflow', 'attribute vec4 pos;\nvoid main(){int seed=9999999999;gl_Position=pos+float(seed);}', fragment),
+            # Undeclared and redeclared identifiers
+            ('loop-index-out-of-scope', 'attribute vec4 pos;uniform float w[4];\n'
+             'void main(){float s=0.;for(int i=0;i<4;i++){s+=w[i];}\ngl_Position=pos*s*float(i);}', fragment),
+            ('call-before-definition', uv_vertex,
+             uv_head + 'void main(){gl_FragColor=vec4(tone(uv.x));}\nfloat tone(float x){return x*x;}'),
+            ('parameter-redeclared', 'attribute vec2 pos;\nvec2 fold(vec2 p){vec2 p=abs(p);return p;}\n'
+             'void main(){gl_Position=vec4(fold(pos),0.,1.);}', fragment),
+            ('builtin-redefined', 'attribute vec4 pos;\nfloat length(vec2 v){return abs(v.x)+abs(v.y);}\n'
+             'void main(){gl_Position=pos*length(pos.xy);}', fragment),
+            # Reserved names
+            ('gl-function-name', 'attribute vec4 pos;\nfloat gl_fade(float t){return t*t*(3.-2.*t);}\n'
+             'void main(){gl_Position=pos*gl_fade(.5);}', fragment),
+            ('gl-struct-name', uv_vertex, uv_head + 'struct gl_Tint{vec3 rgb;float a;} tint;\n'
+             'void main(){tint.rgb=vec3(uv,1.);tint.a=1.;gl_FragColor=vec4(tint.rgb,tint.a);}'),
+            ('dunder-parameter', 'attribute vec3 pos;\nvec3 lift(vec3 p,float h__0){return p+vec3(0.,h__0,0.);}\n'
+             'void main(){gl_Position=vec4(lift(pos,.5),1.);}', fragment),
+            ('gl-macro-name', '#define GL_HIGH_QUALITY\nattribute vec4 pos;\nvoid main(){\n#ifdef GL_HIGH_QUALITY\n'
+             'gl_Position=pos*2.;\n#else\ngl_Position=pos;\n#endif\n}', fragment),
+            # Fragment precision
+            ('fs-varying-no-precision', uv_vertex,
+             'varying vec2 uv;uniform sampler2D tex;\nvoid main(){gl_FragColor=texture2D(tex,uv);}'),
+            ('fs-local-no-precision', uv_vertex,
+             'varying mediump vec2 uv;uniform sampler2D tex;\nvoid main(){vec4 c=texture2D(tex,uv);gl_FragColor=c.bgra;}'),
+            ('fs-parameter-no-precision', 'attribute vec3 pos;varying vec3 col;\nvoid main(){col=pos;gl_Position=vec4(pos,1.);}',
+             'precision mediump int;varying lowp vec3 col;\nlowp vec3 gamma(vec3 c){return c*c;}\n'
+             'void main(){gl_FragColor=vec4(gamma(col),1.);}'),
+            ('fs-struct-field-no-precision', vertex,
+             'struct Mat{lowp vec3 tint;float gloss;};uniform Mat m;\nvoid main(){gl_FragColor=vec4(m.tint*m.gloss,1.);}'),
+            # Type and l-value mismatches
+            ('swizzle-duplicate-lvalue', uv_vertex, uv_head + 'void main(){vec4 c=vec4(uv,0.,1.);c.xx=uv;gl_FragColor=c;}'),
+            ('fragcoord-write', uv_vertex, uv_head + 'void main(){gl_FragCoord.z=uv.x;gl_FragColor=vec4(uv,0.,1.);}'),
+            ('vector-matrix-size', 'attribute vec3 n;uniform mat4 mv;varying vec3 vn;\nvoid main(){vn=n*mv;gl_Position=vec4(vn,1.);}',
+             'precision mediump float;varying vec3 vn;\nvoid main(){gl_FragColor=vec4(vn,1.);}'),
+            ('varying-int', vertex, 'precision mediump float;varying int k;\nvoid main(){gl_FragColor=vec4(1.);}'),
+            ('modulus-operator', 'attribute vec4 pos;attribute float id;\n'
+             'void main(){int k=int(id);int r=k%2;gl_Position=pos*float(r);}', fragment),
+            # Appendix A loops and indexing
+            ('loop-condition-reversed', 'attribute vec4 pos;uniform vec4 off[4];\n'
+             'void main(){vec4 p=pos;for(int i=0;4>i;i++)p+=off[i];gl_Position=p;}', fragment),
+            ('loop-index-inout', uv_vertex, uv_head + 'void skip(inout int k){k++;}\n'
+             'void main(){float s=0.;for(int i=0;i<4;i++){skip(i);s+=uv.y;}gl_FragColor=vec4(s);}'),
+            ('loop-multiply-step', uv_vertex, uv_head + 'void main(){vec4 c=vec4(0.);\n'
+             'for(int i=1;i<16;i*=2)c+=vec4(uv,0.,1.)/float(i);gl_FragColor=c;}'),
+            ('vertex-local-dynamic-index', 'attribute vec2 pos;attribute float id;\n'
+             'void main(){vec2 c[3];c[0]=vec2(0.);c[1]=vec2(.5);c[2]=vec2(1.);\ngl_Position=vec4(pos+c[int(id)],0.,1.);}',
+             fragment),
+            ('sampler-dynamic-index', uv_vertex, uv_head + 'uniform sampler2D s[2];\n'
+             'void main(){int k=int(uv.x*2.);gl_FragColor=texture2D(s[k],uv);}'),
+            # Varying and uniform link mismatches
+            ('varying-name-case', 'attribute vec2 pos;varying vec2 vUv;\nvoid main(){vUv=pos;gl_Position=vec4(pos,0.,1.);}',
+             'precision mediump float;varying vec2 vUV;\nvoid main(){gl_FragColor=vec4(vUV,0.,1.);}'),
+            ('uniform-array-size', 'attribute vec4 pos;uniform highp vec4 tint[4];\nvoid main(){gl_Position=pos+tint[1];}',
+             'precision mediump float;uniform highp vec4 tint[3];\nvoid main(){gl_FragColor=tint[0]*tint[2];}'),
+            ('uniform-struct-field', 'attribute vec3 pos;struct Fog{highp vec3 color;highp float near;};uniform Fog fog;\n'
+             'void main(){gl_Position=vec4(pos*fog.near+fog.color,1.);}',
+             'precision mediump float;struct Fog{highp vec3 color;highp float start;};uniform Fog fog;\n'
+             'void main(){gl_FragColor=vec4(fog.color,fog.start);}'),
+            ('uniform-sampler-type', 'attribute vec2 pos;uniform sampler2D env;\n'
+             'void main(){gl_Position=vec4(pos,texture2DLod(env,pos,0.).r,1.);}',
+             'precision mediump float;uniform samplerCube env;\nvoid main(){gl_FragColor=textureCube(env,vec3(1.));}'),
+            ('fragcoord-invariant', uv_vertex, 'precision mediump float;invariant gl_FragCoord;varying vec2 uv;\n'
+             'void main(){gl_FragColor=vec4(gl_FragCoord.xy/16.,uv);}'),
+            # Resource limits
+            ('attributes-mat3-helper', 'attribute mat3 m0,m1,m2,m3,m4;attribute vec2 p,q;\n'
+             'vec3 sum(){return m0[0]+m1[1]+m2[2]+m3[0]+m4[1];}\nvoid main(){gl_Position=vec4(sum()+vec3(p+q,0.),1.);}', fragment),
+            ('samplers-33-branch', uv_vertex, uv_head + 'uniform sampler2D s[33];\n'
+             'void main(){gl_FragColor=vec4(0.);if(uv.x>.5)gl_FragColor=texture2D(s[32],uv);}'),
+            ('vertex-samplers-33-helper', 'attribute vec2 pos;uniform sampler2D s[33];\n'
+             'float height(){return texture2DLod(s[32],pos,0.).r;}\nvoid main(){gl_Position=vec4(pos,height(),1.);}', fragment),
+            ('fragment-uniforms-pack-helper', uv_vertex, uv_head + 'uniform vec4 a[4090];uniform vec3 b[7];\n'
+             'vec4 pick(){return a[1]+vec4(b[2],0.);}\nvoid main(){gl_FragColor=vec4(0.);if(uv.y<.5)gl_FragColor=pick();}'),
+            ('varyings-vec3-branch', 'varying vec3 a[24],b[10];\nvoid main(){a[0]=vec3(1.);b[0]=a[0];gl_Position=vec4(1.);}',
+             'precision mediump float;varying vec3 a[24],b[10];\n'
+             'void main(){gl_FragColor=vec4(0.);if(gl_FragCoord.x>4.)gl_FragColor.rgb=a[1]+b[2];}'),
+            # #version, #extension and #pragma
+            ('version-after-define', '#define HI 1\n#version 100\nattribute vec4 pos;\nvoid main(){gl_Position=pos*float(HI);}',
+             fragment),
+            ('extension-all-enable', uv_vertex, '#extension all : enable\n' + uv_head + 'void main(){gl_FragColor=vec4(uv,0.,1.);}'),
+            ('extension-no-behavior', '#extension GL_OES_standard_derivatives\nattribute vec4 pos;\nvoid main(){gl_Position=pos;}',
+             fragment),
+            ('fwidth-unrequested', uv_vertex,
+             uv_head + 'void main(){float w=fwidth(uv.x);gl_FragColor=vec4(smoothstep(0.,w,uv.x));}'),
+            ('pragma-optimize-value', '#pragma optimize(fast)\nattribute vec4 pos;\nvoid main(){gl_Position=pos;}', fragment),
+            # Preprocessor errors and warnings
+            ('error-directive', vertex, 'precision mediump float;\n#ifndef QUALITY\n#error QUALITY must be defined\n#endif\n'
+             'void main(){gl_FragColor=vec4(1.);}'),
+            ('macro-redefined', '#define SCALE .5\nattribute vec4 pos;\n#define SCALE 2.\nvoid main(){gl_Position=pos*SCALE;}',
+             fragment),
+            ('unterminated-ifdef', '#ifdef GL_ES\nprecision highp float;\nattribute vec4 pos;\nvoid main(){gl_Position=pos;}\n',
+             fragment),
+            ('if-undefined-identifier', '#if QUALITY > 1\n#define TAPS 9\n#endif\nattribute vec4 pos;\nvoid main(){gl_Position=pos;}',
+             fragment),
+            ('warn-eof-in-endif', uv_vertex, uv_head + '#ifdef GL_ES\nvoid main(){gl_FragColor=vec4(uv,0.,1.);}\n#endif'),
+            # Valid programs
+            ('ok-loop-index-expressions', uv_vertex, uv_head + 'void main(){float a[4];for(int i=0;i<4;i++)a[3-i]=float(i)*.25;\n'
+             'float s=0.;for(float t=0.;t<1.;t+=.25){s+=a[int(t*4.)];if(s>1.)break;}\ngl_FragColor=vec4(s,uv,1.);}'),
+            ('ok-attributes-mat4-exact', 'attribute mat4 a,b,c,d;\nvec4 col(mat4 m){return m[3];}\n'
+             'void main(){gl_Position=col(a)+col(b)+col(c)+col(d);}', fragment),
+            ('ok-attributes-dead-branch', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;\n'
+             'void main(){gl_Position=a0;if(false){gl_Position=a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}}', fragment),
+            ('ok-samplers-32', uv_vertex, uv_head + 'uniform sampler2D s[32];\n'
+             'void main(){gl_FragColor=texture2D(s[0],uv)+texture2D(s[31],uv.yx);}'),
+            ('ok-varyings-float-packing', 'varying vec3 a[31];varying float f[31];\n'
+             'void main(){a[0]=vec3(1.);f[0]=1.;gl_Position=vec4(1.);}',
+             'precision mediump float;varying vec3 a[31];varying float f[31];\nvoid main(){gl_FragColor=vec4(a[30],f[30]);}'),
+            ('ok-version-after-comment', '/* shared */\n#version 100\n#pragma optimize(off)\n#pragma debug(on)\n'
+             '#if defined(GL_ES) && __VERSION__ == 100\nattribute vec4 p;\n#endif\nvoid main(){gl_Position=p;}', fragment),
+            ('ok-fragment-highp', uv_vertex,
+             '#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n'
+             'precision lowp sampler2D;varying vec2 uv;uniform sampler2D t;\nvoid main(){gl_FragColor=texture2D(t,uv).abgr;}'),
+            ('ok-varying-unwritten', 'attribute vec4 pos;varying vec3 n;invariant gl_Position;\nvoid main(){gl_Position=pos;}',
+             'precision mediump float;varying vec3 n;\nvoid main(){gl_FragColor=vec4(normalize(n+1.),1.);}'),
+            ('ok-vertex-uniform-dynamic-index', 'attribute vec2 p;attribute float k;uniform vec4 pal[8];\n'
+             'void main(){gl_Position=vec4(p,0.,1.)+pal[int(k)]*.0;}', fragment),
+            ('ok-function-macros', uv_vertex, '#define SQ(x) ((x)*(x))\n#define LEN2(v) (SQ(v.x)+SQ(v.y))\n'
+             '#if defined(SQ) && __VERSION__ >= 100\nprecision mediump float;\n#endif\n'
+             'varying vec2 uv;void main(){gl_FragColor=vec4(LEN2(uv));}\n#undef SQ\n'),
+            ('ok-overloads-and-shadowing', 'attribute vec2 p;\nfloat max(vec2 v){return max(v.x,v.y);}\n'
+             'struct S{float a;vec2 b;};\nfloat k(float x);\n'
+             'void main(){S s=S(1.,p);S t=s;float w=k(max(p));{float w=2.;t.a=w;}\n'
+             'gl_Position=vec4(s==t?w:0.,0.,0.,1.);}\nfloat k(float x){return x*.5;}', fragment),
+            ('ok-comment-characters', "// cost: $0.02 @ 60 fps, \"quoted\" 'single'\nattribute vec4 pos;\n"
+             '/* #error not a directive */\nvoid main(){gl_Position=pos;}', fragment),
         ]
     else:
         pairs = [
