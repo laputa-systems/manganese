@@ -1197,7 +1197,7 @@ mod tests {
                 match accepted {
                     HeadAction::Finish => assert!(outcome.ok().expect("the head-only request succeeds").response.body.is_empty()),
                     HeadAction::Reject => assert!(outcome.is_err()),
-                    HeadAction::Read => unreachable!(),
+                    HeadAction::Read | HeadAction::ReadAvailable => unreachable!(),
                 }
                 documents.close();
                 worker.await.unwrap();

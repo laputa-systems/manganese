@@ -43,7 +43,6 @@ RANGED = {'partial': 'whole', 'sniffed-partial': 'stalls', 'replaced': 'replaced
 REVISITED = ('partial', 'replaced')
 # Status, headers and the bytes written with the head. A response that states more than it writes,
 # or ends neither by its last chunk nor by closing, is left unfinished.
-# A response that is not sniffed publishes its head before any body byte.
 RESPONSES = {
     'complete': (200, attachment('application/zip', declared(5)), b'whole', True),
     'long-complete': (200, attachment('application/zip', declared(60_000)), b'x' * 60_000, True),
@@ -88,7 +87,8 @@ class Handler(BaseHTTPRequestHandler):
     def ranged(self, answer: str) -> tuple[int, tuple[tuple[str, str], ...], bytes, bool]:
         if answer == 'replaced':
             return 200, attachment('application/zip', declared(5)), b'fresh', True
-        start, end = (int(bound) for bound in self.headers['Range'].removeprefix('bytes=').split('-'))
+        first, last = self.headers['Range'].removeprefix('bytes=').split('-')
+        start, end = int(first), int(last) if last else 99_999
         headers = attachment('application/zip', declared(end - start + 1), ('Content-Range', f'bytes {start}-{end}/100000'))
         body = b'x' * (end - start + 1)
         if answer == 'whole' or len(body) == 1:

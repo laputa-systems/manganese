@@ -24,6 +24,7 @@ BASE = 'http://localhost'
 # How long the origin waits for a browser to abandon a body it will never finish.
 ABANDONMENT_DEADLINE = 3
 LARGE = b'x' * 200_000
+SNIFF_PREFIX = b'x' * 2048
 ATTACHMENT = (('Content-Type', 'application/octet-stream'), ('Content-Disposition', 'attachment; filename="f.bin"'))
 VALIDATORS = (('ETag', '"e1"'), ('Last-Modified', 'Mon, 01 Dec 2025 00:00:00 GMT'))
 # Chromium counts a length-less or encoded body only when it ends, and an end that is already there
@@ -33,9 +34,9 @@ UNFINISHED = ('chunked', 'closed', 'encoded')
 DOWNLOADS = {
     'small': (200, ATTACHMENT + VALIDATORS, b'small'),
     'large': (200, ATTACHMENT, LARGE),
-    'chunked': (200, ATTACHMENT + (('Transfer-Encoding', 'chunked'),), b'chunked body'),
-    'closed': (200, ATTACHMENT + (('Connection', 'close'),), b'to close'),
-    'encoded': (200, ATTACHMENT + (('Content-Encoding', 'gzip'),), gzip.compress(b'y' * 1000, mtime=0)),
+    'chunked': (200, ATTACHMENT + (('Transfer-Encoding', 'chunked'),), SNIFF_PREFIX),
+    'closed': (200, ATTACHMENT + (('Connection', 'close'),), SNIFF_PREFIX),
+    'encoded': (200, ATTACHMENT + (('Content-Encoding', 'gzip'),), gzip.compress(SNIFF_PREFIX, compresslevel=0, mtime=0)),
     'empty': (200, ATTACHMENT, b''),
     'untyped': (200, (('Content-Disposition', 'attachment'),), b'hello'),
     'sniffed': (200, (('Content-Type', 'text/plain'), ('Content-Disposition', 'attachment; filename="a.png"')),
@@ -65,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             # The gzip trailer is what an unfinished encoded body lacks.
-            self.wfile.write(body[:-4] if name == 'encoded' else body)
+            self.wfile.write(body[:-8] if name == 'encoded' else body)
         except ConnectionError:
             self.close_connection = True
             return

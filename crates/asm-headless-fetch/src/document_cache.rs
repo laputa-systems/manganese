@@ -26,6 +26,19 @@ pub(crate) struct RangeReply {
     pub(crate) transferred: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RangeRead { Complete, Available }
+
+impl RangeRead {
+    pub(crate) fn action(self, status: i32) -> crate::resource_fetch::HeadAction {
+        use crate::resource_fetch::HeadAction;
+        match self {
+            Self::Available if status == 206 => HeadAction::ReadAvailable,
+            Self::Available | Self::Complete => HeadAction::Read,
+        }
+    }
+}
+
 pub(crate) enum Repair {
     Sparse(sparse::Repair),
     Truncated(truncated::Resume),
@@ -33,9 +46,12 @@ pub(crate) enum Repair {
 
 impl Repair {
     pub(crate) async fn deliver<F, Fut>(self, base: &RequestInfo, cdp: &Cdp, fetch: F) -> Result<Option<NetworkResponse>, FetchError>
-    where F: FnMut(RequestInfo) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
+    where F: FnMut(RequestInfo, RangeRead) -> Fut, Fut: Future<Output = Result<RangeReply, FetchError>> {
         let result = match self {
-            Self::Sparse(repair) => repair.deliver(base, cdp, fetch).await,
+            Self::Sparse(repair) => {
+                let mut fetch = fetch;
+                repair.deliver(base, cdp, |request| fetch(request, RangeRead::Complete)).await
+            }
             Self::Truncated(resume) => resume.deliver(base, cdp, fetch).await,
         };
         if let Err(error) = &result && !matches!(error, FetchError::NetworkRole(crate::network_role::RequestError::Network(crate::network_role::ERR_COOKIE_SNAPSHOT_CHANGED))) {
@@ -531,6 +547,13 @@ impl Flight {
             *diverted = Diverted::Unstorable;
         } else {
             body.extend_from_slice(chunk);
+        }
+    }
+
+    pub(crate) fn take_prefix(&self) -> Option<Vec<u8>> {
+        match self.diverted.take() {
+            Diverted::Collecting(body) if !body.is_empty() => Some(body),
+            _ => None,
         }
     }
 

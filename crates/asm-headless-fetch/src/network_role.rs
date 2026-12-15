@@ -153,6 +153,7 @@ pub(crate) enum DocumentTransfer {
     /// cannot wait for body bytes.
     AuthenticatingNavigation,
     DownloadRecovery,
+    CacheRepair,
 }
 
 #[derive(Debug)]
@@ -243,7 +244,7 @@ impl RequestFields {
         if self.method != b"GET" || !matches!(&self.upload, RequestBody::None) { return None; }
         let original = self.clone().into_info(url, Some(context)).ok()?;
         let payload = match transfer {
-            DocumentTransfer::Navigation | DocumentTransfer::AuthenticatingNavigation => context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
+            DocumentTransfer::Navigation | DocumentTransfer::AuthenticatingNavigation | DocumentTransfer::CacheRepair => context.document_get_with_options(-1, url, &original.caller_headers, crate::UserActivation::Active,
                 original.referrer.as_deref(), original.cache_load),
             DocumentTransfer::DownloadRecovery => {
                 if !matches!(original.cache_load, CacheLoad::Normal) { return None; }

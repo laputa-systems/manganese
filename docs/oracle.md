@@ -1087,10 +1087,11 @@ sniffed over at most 1,024 decoded bytes, and the response head waits for the an
 for a named attachment. `X-Content-Type-Options: nosniff` and other declared types publish
 the head at once. Compressed responses are decoded to fill the window, and downloads still
 receive the wire bytes. Cached and revalidated responses are sniffed from their stored
-bodies. A response that becomes a download enters the cache like any other and is replayed
-from it, including after a restart. A download that policy denies is still read for the
-cache when its declared length is at most 64 KiB. A download with a non-2xx status fails
-the navigation with `net::ERR_INVALID_RESPONSE`.
+bodies. A download that the browser refuses can still leave bytes in the HTTP cache.
+Both transports retain a finished response for replay or a resumable, unencoded prefix
+for validation with `Range` and `If-Range`. A refused response stops reading when the next
+read would wait for the peer or the read reaches Chromium's 2 MiB pipe capacity. A download
+with a non-2xx status fails the navigation with `net::ERR_INVALID_RESPONSE`.
 
 The box compares these rules live (`document_sniffing.py`) on a seen and a holdout corpus:
 the navigation reply, the response MIME type and cache flag, the suggested filename, origin
@@ -1122,9 +1123,17 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   --test browser_session refused_download_history -- --ignored --test-threads=1
 ```
 
-Hydrogen writes the row for a short attachment only after reading its body; Manganese writes it
-at the response head. Without a download policy Manganese still reads the attachment's body,
-which Hydrogen cancels.
+On the old fixture, Hydrogen recorded the same close-delimited response with either zero or
+eight total bytes. The History witness now sends enough bytes to sniff the type and
+withholds the end of each lengthless or encoded response until the browser cancels it.
+It still compares `total_bytes` and the rest of the row exactly.
+
+`refused_download_bodies_match_frozen_navigation` uses a live origin to compare TCP
+abandonment, cache hits and range requests on repeat visits, navigation replies, Browser
+and Network events, and History rows. It also allows a previously refused download and
+checks the published file. Run it the same way as the History test, substituting
+`refused_download_bodies`. On Threadripper run both tests with `TMPDIR=$HOME/.s` under
+`unshare -Urn sh -c '/sbin/ip link set lo up && exec "$@"' sh …`.
 
 Without a download policy Hydrogen does not refuse a `.crx` download: it hands it to its
 extension installer, which saves the file under the user's download directory and completes

@@ -236,7 +236,11 @@ pub(super) fn range_request(base: &RequestInfo, interval: &Range<u64>, validator
 }
 
 pub(super) fn valid_range(response: &NetworkResponse, interval: &Range<u64>, total: u64, expected_tag: &[u8]) -> bool {
-    if response.status != 206 || response.body.len() as u64 != interval.end - interval.start { return false; }
+    response.body.len() as u64 == interval.end - interval.start && valid_range_head(response, interval, total, expected_tag)
+}
+
+pub(super) fn valid_range_head(response: &NetworkResponse, interval: &Range<u64>, total: u64, expected_tag: &[u8]) -> bool {
+    if response.status != 206 { return false; }
     let headers = http_cache::headers::build(b"HTTP/1.1 206 Partial Content", &response.headers);
     let Some(content) = headers.normalized_header(b"content-range").and_then(|value| ContentRange::parse(&value)) else { return false; };
     !headers.has_header(b"content-encoding") && strong_tag(&headers).is_some_and(|tag| tag == expected_tag)

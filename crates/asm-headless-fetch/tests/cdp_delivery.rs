@@ -787,12 +787,14 @@ fn document_no_content_and_attachment_publish_one_aborted_network_terminal() {
 
 #[test]
 fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
-    for truncated in [false, true] {
+    for prefix in [b"".as_slice(), b"cut"] {
         let (head_sent, head) = smol::channel::bounded(1);
+        let (observed, closed) = smol::channel::bounded(1);
         let (release, released) = std::sync::mpsc::sync_channel(1);
-        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
-            partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
-            rest: if truncated { b"cut".to_vec() } else { b"actual".to_vec() }, head_sent, release: released,
+        let mut partial = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec();
+        partial.extend_from_slice(prefix);
+        let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallBody {
+            partial, request_seen: head_sent, release: released, observed,
         })));
         let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
             .expect("the navigation service starts");
@@ -806,21 +808,18 @@ fn a_stalled_attachment_fails_the_document_before_its_body_completes() {
         assert_eq!(network.len(), 3, "{messages:?}");
         assert!(network[0].contains("Network.requestWillBeSent"));
         assert!(network[1].contains("Network.responseReceived"));
-        assert!(network[1].contains("\"certificateTransparencyCompliance\":\"not-compliant\""), "{}", network[1]);
         assert!(network[2].contains("Network.loadingFailed") && network[2].contains("\"canceled\":true"), "{messages:?}");
         assert_same_request(&network);
-        assert!(service.take_completion(launch::PAGE_ID).is_none(), "the body is still pending");
+        let outcome = completion(&service).outcome.expect_err("the refused response was canceled before body completion");
+        assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
         release.send(()).expect("the origin waits for body release");
-        let outcome = completion(&service).outcome;
-        if truncated {
-            assert!(matches!(outcome, Err(FetchError::Http1(_))), "the underlying body failure remains visible");
-        } else {
-            assert_eq!(outcome.expect("the underlying transfer completes").body, b"actual");
-        }
+        assert!(wait_signal(&closed), "the origin observed the closed connection");
+        assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
         page.assert_idle();
         page.close_and_expect_shutdown();
         drop(service);
         relay.stop_and_join();
+        assert!(network[1].contains("\"certificateTransparencyCompliance\":\"not-compliant\""), "{}", network[1]);
     }
 }
 
@@ -850,10 +849,11 @@ fn a_plain_http_no_content_navigation_publishes_an_aborted_terminal() {
 #[test]
 fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
     let (head_sent, head) = smol::channel::bounded(1);
+    let (observed, closed) = smol::channel::bounded(1);
     let (release, released) = std::sync::mpsc::sync_channel(1);
-    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::DeferredBody {
+    let mut relay = spawn_relay(RelayMode::Https(HttpsOrigin::new(OriginScript::StallBody {
         partial: b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Disposition: attachment\r\nContent-Length: 6\r\n\r\n".to_vec(),
-        rest: b"actual".to_vec(), head_sent, release: released,
+        request_seen: head_sent, release: released, observed,
     })));
     let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls)
         .expect("the navigation service starts");
@@ -863,8 +863,11 @@ fn enabling_network_after_an_aborted_document_does_not_publish_a_late_finish() {
     assert!(page.read_text().contains("\"isDownload\":true"));
     page.send_text(br#"{"id":24,"method":"Network.enable"}"#);
     assert_eq!(page.read_text(), r#"{"id":24,"result":{}}"#);
+    let outcome = completion(&service).outcome.expect_err("the refused response was canceled before body completion");
+    assert_eq!(outcome.net_error(), Some(http1::net_error::NetError::ConnectionAborted.code() as i32));
     release.send(()).expect("the origin waits for body release");
-    assert_eq!(completion(&service).outcome.expect("the underlying transfer completes").body, b"actual");
+    assert!(wait_signal(&closed), "the origin observed the closed connection");
+    assert!(relay.observations().peer_closed.load(std::sync::atomic::Ordering::SeqCst));
     page.assert_idle();
     page.close_and_expect_shutdown();
     drop(service);

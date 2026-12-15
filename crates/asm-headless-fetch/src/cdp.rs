@@ -28,7 +28,7 @@ pub(crate) const ERR_BLOCKED_BY_CLIENT: i32 = -20;
 pub(crate) const ERR_ALPN_NEGOTIATION_FAILED: i32 = -122;
 const ERR_BLOCKED_BY_RESPONSE: i32 = -27;
 pub(crate) const ERR_INVALID_AUTH_CREDENTIALS: i32 = -338;
-const ERR_INVALID_RESPONSE: i32 = -320;
+pub(crate) const ERR_INVALID_RESPONSE: i32 = -320;
 pub(crate) const ERR_HTTP_RESPONSE_CODE_FAILURE: i32 = -379;
 pub(crate) const ERR_HTTP2_PROTOCOL_ERROR: i32 = -337;
 pub(crate) const ERR_HTTP2_SERVER_REFUSED_STREAM: i32 = -351;
@@ -646,6 +646,8 @@ impl Cdp {
         self.yield_to_navigation().await;
         if self.authentication_refused() { return HeadAction::Finish; }
         if self.finish_at_download_recovery_head() { return HeadAction::Finish; }
+        let download_action = self.download_head_action(status, mime, fields);
+        if !matches!(download_action, HeadAction::Read) { return download_action; }
         let action = self.await_transport_head_decision().await;
         let native_redirect = self.native_target.as_ref().filter(|_| http1::redirect::is_redirect_status(status)).and_then(|target| {
             let location = fields.iter().find(|(name, value)| name.eq_ignore_ascii_case(b"location") && !value.is_empty())?.1;
@@ -789,11 +791,6 @@ impl Cdp {
         if redirect.is_none() { self.response_received(status, mime_type, protocol, from_disk_cache); }
         let following = redirect.is_some();
         if let Some(head) = &self.response_head {
-            if starts_download && let Some(download) = &self.download {
-                let state = self.state.borrow();
-                download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
-                if download.consumes_response() && let Some(navigation) = &self.navigation { navigation.flight.divert(); }
-            }
             let set_cookies = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"set-cookie")).map(|(_, value)| value.to_vec()).collect();
             let referrer_policy = if following {
                 headers.iter().rev().filter(|(name, _)| name.eq_ignore_ascii_case(b"referrer-policy"))
@@ -813,6 +810,11 @@ impl Cdp {
             if !following && self.navigation.is_some() && let Some(error) = response.navigation_error() {
                 self.publish_loading_failed(&LoadingFailure { error_text: error_text(error), canceled: error == ERR_ABORTED, blocked_reason: None });
             }
+            if starts_download && let Some(download) = &self.download {
+                let state = self.state.borrow();
+                download.begin(&state.request.as_ref().expect("a download has a request").url, protocol, mime_type, headers);
+                if download.consumes_response() && let Some(navigation) = &self.navigation { navigation.flight.divert(); }
+            }
             head.try_send(response).expect("the response head has a waiting receiver");
         }
         following
@@ -820,6 +822,31 @@ impl Cdp {
 
     pub(crate) fn receive_downloads(&mut self, download: std::rc::Rc<crate::download::DownloadStream>) {
         self.download = Some(download);
+    }
+
+    pub(crate) fn download_head_action(&self, status: i32, mime: &str, fields: &[(&[u8], &[u8])]) -> HeadAction {
+        if self.navigation.is_some() && !(200..300).contains(&status) && status != 304
+            && !http1::redirect::is_redirect_status(status) && crate::download::is_download(200, fields, mime) {
+            HeadAction::Finish
+        } else if self.download.as_ref().is_some_and(|download| download.refused()) {
+            HeadAction::ReadAvailable
+        } else {
+            HeadAction::Read
+        }
+    }
+
+    pub(crate) fn take_refused_prefix(&self) -> Option<Vec<u8>> {
+        if !self.download.as_ref().is_some_and(|download| download.refused()) { return None; }
+        self.navigation.as_ref()?.flight.take_prefix()
+    }
+
+    pub(crate) fn refuses_download(&self, mime: &str, fields: &[(&[u8], &[u8])]) -> bool {
+        self.download.as_ref().is_some_and(|download| download.policy_refuses())
+            && crate::download::is_download(200, fields, mime)
+    }
+
+    pub(crate) fn transports_cache_repair(&self) -> bool {
+        self.transport_body.as_ref().is_some_and(|body| matches!(body.transfer, Some(DocumentTransfer::CacheRepair)))
     }
 
     pub(crate) fn finish_at_download_recovery_head(&self) -> bool {

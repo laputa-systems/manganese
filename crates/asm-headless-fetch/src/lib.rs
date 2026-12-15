@@ -378,12 +378,13 @@ async fn http_request_through(
             crate::document_cache::Lookup::Reading(reader) => return reader.receive(cdp).await,
             crate::document_cache::Lookup::Fetch(pending) => pending,
             crate::document_cache::Lookup::Repair(repair) => {
-                let result = repair.deliver(&info, cdp, |info| {
+                let result = repair.deliver(&info, cdp, |info, read| {
                     let (egress, retained, spawn) = (&egress, &retained, &spawn);
                     async move {
                         let request = PreparedRequest::new(&info).map_err(|_| FetchError::InvalidTarget)?;
                         let private = Cdp::recording_identity();
-                        let response = fetch_prepared_events(egress, retained, relay, &request, log, &private, spawn, None, mode, None).await
+                        let gate = |status, _: &[(&[u8], &[u8])], _: &str, _: &str| read.action(status).into();
+                        let response = fetch_prepared_events(egress, retained, relay, &request, log, &private, spawn, None, mode, Some(&gate)).await
                             .map_err(|error| FetchError::Http1(error.map_connect(HttpsDialError::Connect)))?;
                         let identity = private.take_response_identity().ok_or(FetchError::InvalidTarget)?;
                         Ok(crate::document_cache::RangeReply { response, identity, transferred: private.transport_length().unwrap_or(0) })
@@ -425,7 +426,7 @@ async fn http_request_through(
         match (result, pending.filter(|_| !challenged)) {
             (Ok(response), Some(write)) => Ok(write.finish(response, cdp.take_encoded_body(), cdp)),
             (Err(error), Some(write)) => {
-                if let Some(body) = cdp.take_truncated_body() { write.store_truncated(body); }
+                if let Some(body) = cdp.take_refused_prefix().or_else(|| cdp.take_truncated_body()) { write.store_truncated(body); }
                 Err(error)
             }
             (result, None) => result,
@@ -647,11 +648,16 @@ async fn fetch_prepared_events(
     netlog::response_headers(log, &response.headers);
     log.end(SourceType::UrlRequest, 1, "HTTP_TRANSACTION_READ_HEADERS");
     let status = response.headers.response_code();
+    let mut repair_prefix = false;
     if let Some(gate) = head_gate {
         let headers = response.headers.header_lines();
         let (protocol, reason) = resource_fetch::http1_response_identity(&response.headers, None);
         match gate(status, &headers, &protocol, &reason).resolve().await {
             resource_fetch::HeadAction::Read => {}
+            resource_fetch::HeadAction::ReadAvailable => {
+                response.read_available_body(crate::download::REFUSED_BODY_READ_WINDOW);
+                repair_prefix = true;
+            }
             resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &headers)),
             resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),
         }
@@ -661,6 +667,10 @@ async fn fetch_prepared_events(
     cdp.set_empty_body(sniffed.empty);
     match cdp.http1_head_decision(&response.headers, &sniffed.mime, None).await {
         resource_fetch::HeadAction::Read => {}
+        resource_fetch::HeadAction::ReadAvailable => {
+            response.read_available_body(crate::download::REFUSED_BODY_READ_WINDOW.saturating_sub(sniffed.held_bytes()));
+            repair_prefix = cdp.transports_cache_repair();
+        }
         resource_fetch::HeadAction::Finish => return Ok(NetworkResponse::head_only(status, &response.headers.header_lines())),
         resource_fetch::HeadAction::Reject => return Err(SendError::Net(http1::net_error::NetError::Failed)),
     }
@@ -684,6 +694,10 @@ async fn fetch_prepared_events(
                 }
             }
             Some(Err(error)) => {
+                if matches!(error, SendError::Net(http1::net_error::NetError::ConnectionAborted))
+                    && repair_prefix {
+                    return Ok(NetworkResponse::with_body(status, &response.headers.header_lines(), body));
+                }
                 if matches!(error, SendError::Net(http1::net_error::NetError::ContentLengthMismatch))
                     && !response.headers.has_header(b"content-encoding") {
                     cdp.preserve_truncated_body(status, body);
