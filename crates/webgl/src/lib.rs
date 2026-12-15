@@ -3,7 +3,7 @@
 //! Single-sample WebGL1 RGBA8 context with bounded ESSL 1.00 shaders.
 //!
 //! Each draw runs under a per-draw budget of 6,000,000 weighted work units;
-//! V15's cached full-screen quad costs 1,339,943 units. A draw that exhausts
+//! V15's cached full-screen quad costs 1,340,022 units. A draw that exhausts
 //! the budget is rolled back atomically. A shader whose uncached per-fragment
 //! work exceeds the budget fails atomically with status only, a deliberate
 //! divergence from Hydrogen, whose SwiftShader backend has no such budget.

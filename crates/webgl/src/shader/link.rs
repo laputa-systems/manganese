@@ -288,11 +288,12 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         || ["gl_FragCoord", "gl_FrontFacing", "gl_PointCoord"]
             .iter()
             .any(|name| fragment.used_globals.contains(*name));
-    (Ok(Program {
+    let mut program = Program {
         vertex,
         fragment,
         varyings,
         attrib_locations: std::array::from_fn(|_| None),
+        vertex_attributes: None,
         vertex_work_bound,
         fragment_work_bound,
         fragment_input_dependent,
@@ -300,7 +301,9 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         draw_budget_cap: super::MAX_DRAW_WORK,
         draw_exhausted: false,
         cached_fragment: None,
-    }), info_log)
+    };
+    program.vertex_attributes = program.compute_vertex_attributes();
+    (Ok(program), info_log)
 }
 
 #[derive(Clone, Copy)]

@@ -242,6 +242,7 @@ impl<'a> Compiler<'a> {
                 functions: Vec::new(),
                 values: Vec::new(),
                 initial_values: Vec::new(),
+                dirty: super::Dirty::new(0),
                 output: 0,
                 depth_range_slot: None,
             },
@@ -1249,6 +1250,7 @@ impl<'a> Compiler<'a> {
         };
         self.stage.output = self.stage.vars[output_name].slot?;
         self.stage.initial_values = self.stage.values.clone();
+        self.stage.dirty = super::Dirty::new(self.stage.values.len());
         Some(())
     }
 
