@@ -1026,6 +1026,9 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
          f('mat2 m=mat2(1.,2.,3.,4.);mat2 r=m/s;gl_FragColor=vec4(r[0],r[1]);', 'uniform float s;'), 'f1:s=7.'),
         ('r7-nested-lval', vs,
          f('vec2 a[2];a[0]=vec2(0.);a[1]=vec2(.25,.25);for(int i=0;i<2;i++)a[i][1]=.5;mat3 m=mat3(0.);for(int i=0;i<3;i++)m[i][1]=.25;S s[2];for(int i=0;i<2;i++)s[i].v[1]=.75;vec3 b[2];for(int i=0;i<2;i++)f(b[i][2]);gl_FragColor=vec4(a[1].x+a[1].y,m[1][1],s[1].v[1],b[1][2]);', 'struct S{vec2 v;};void f(inout float x){x=.5;}'), ''),
+        # Round 8 (r8) seen value cases
+        ('r8-V15-nested-64-cube', vs,
+         f('float s=0.;for(int i=0;i<64;i++)for(int j=0;j<64;j++)for(int k=0;k<64;k++)s+=1.;gl_FragColor=vec4(s/262144.,0.,0.,1.);'), ''),
     ]
     for name, v, frag, uni in cases:
         yield name, value_request(v, frag, uni)

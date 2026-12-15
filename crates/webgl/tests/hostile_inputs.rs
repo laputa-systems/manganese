@@ -163,7 +163,7 @@ fn hostile_inputs_finish_within_budget() {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}",
+            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}",
     );
     let fields: String = (0..1000).map(|i| format!("vec4 f{i};")).collect();
     let wide_fs = format!(
@@ -212,7 +212,7 @@ fn hostile_inputs_finish_within_budget() {
 #[test]
 fn exhausted_draw_preserves_framebuffer() {
     let vs = "attribute vec4 position;void main(){gl_Position=position;}";
-    let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<128;i++)for(int j=0;j<128;j++)for(int k=0;k<60;k++)s+=1.;gl_FragColor=vec4(1.,0.,0.,1.);}";
+    let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<128;i++)for(int j=0;j<128;j++)for(int k=0;k<80;k++)s+=1.;gl_FragColor=vec4(1.,0.,0.,1.);}";
     let mut program = Program::link(vs, fs).unwrap();
     program.bind_attrib_location(0, "position").unwrap();
     let mut context = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());

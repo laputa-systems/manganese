@@ -58,6 +58,7 @@ enum Op {
         cond_ops: Vec<Op>,
         step: Vec<Op>,
         body: Vec<Op>,
+        iterations: usize,
     },
     Call(usize),
     Break,
@@ -76,7 +77,7 @@ enum Flow {
     Exhausted,
 }
 
-pub(super) const MAX_DRAW_WORK: usize = 6_000_000;
+pub(super) const MAX_DRAW_WORK: usize = 1_500_000_000;
 const MAX_EXECUTION_DEPTH: usize = 1024;
 const MAX_CALL_DEPTH: usize = 256;
 
@@ -247,7 +248,7 @@ fn execute<'a>(
                         suspended = true;
                         break;
                     }
-                    Op::Loop { init, cond_slot, cond_ops, step, body } => {
+                    Op::Loop { init, cond_slot, cond_ops, step, body, .. } => {
                         if !charge_work(budget, 1) || depth + 1 > MAX_EXECUTION_DEPTH {
                             flow = Flow::Exhausted;
                             break;
@@ -407,6 +408,55 @@ fn execute<'a>(
             }
         }
     }
+}
+
+fn sequence_work(code: &[Op], functions: &[Vec<Op>], memo: &mut [Option<usize>], depth: usize) -> usize {
+    let mut total = 0usize;
+    for op in code {
+        let cost = match op {
+            Op::Set(..) | Op::Break | Op::Continue | Op::Return | Op::Discard => 1,
+            Op::Charge(cost) => (*cost).max(1),
+            Op::Zero { count, .. }
+            | Op::Copy { count, .. }
+            | Op::LoadSlots { count, .. }
+            | Op::StoreSlots { count, .. } => (*count).max(1),
+            Op::LoadIndexed { elem_slots, .. } => (*elem_slots).max(1),
+            Op::Branch(_, yes, no) => 1usize.saturating_add(
+                sequence_work(yes, functions, memo, depth)
+                    .max(sequence_work(no, functions, memo, depth)),
+            ),
+            Op::Loop { init, cond_ops, step, body, iterations, .. } => {
+                let init_work = sequence_work(init, functions, memo, depth);
+                let cond_work = sequence_work(cond_ops, functions, memo, depth);
+                let step_work = sequence_work(step, functions, memo, depth);
+                let body_work = sequence_work(body, functions, memo, depth);
+                let checks = iterations.saturating_add(1);
+                1usize.saturating_add(init_work)
+                    .saturating_add(checks.saturating_mul(cond_work.saturating_add(1)))
+                    .saturating_add(iterations.saturating_mul(body_work.saturating_add(step_work)))
+            }
+            Op::Call(fid) => {
+                let callee = if let Some(work) = memo[*fid] {
+                    work
+                } else if depth >= MAX_CALL_DEPTH {
+                    usize::MAX / 4
+                } else {
+                    memo[*fid] = Some(usize::MAX / 4);
+                    let work = sequence_work(&functions[*fid], functions, memo, depth + 1);
+                    memo[*fid] = Some(work);
+                    work
+                };
+                1usize.saturating_add(callee)
+            }
+        };
+        total = total.saturating_add(cost);
+    }
+    total
+}
+
+fn static_work_bound(stage: &Stage) -> usize {
+    let mut memo = vec![None; stage.functions.len()];
+    sequence_work(&stage.code, &stage.functions, &mut memo, 0)
 }
 
 enum RunOutcome {
@@ -576,8 +626,13 @@ pub struct Program {
     fragment: Stage,
     varyings: Vec<(usize, usize, usize)>,
     attrib_locations: [Option<String>; 16],
+    vertex_work_bound: usize,
+    fragment_work_bound: usize,
+    fragment_input_dependent: bool,
     draw_budget: usize,
+    draw_budget_cap: usize,
     draw_exhausted: bool,
+    cached_fragment: Option<Option<[f32; 4]>>,
 }
 
 impl std::fmt::Debug for Program {
@@ -598,8 +653,16 @@ impl Program {
     }
 
     pub(super) fn begin_draw(&mut self) {
-        self.draw_budget = MAX_DRAW_WORK;
-        self.draw_exhausted = false;
+        self.draw_budget = self.draw_budget_cap;
+        self.cached_fragment = None;
+        let invocation_limit = self.draw_budget_cap / (crate::SIDE * crate::SIDE);
+        self.draw_exhausted = self.vertex_work_bound > invocation_limit
+            || self.fragment_work_bound > invocation_limit;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_draw_budget_cap(&mut self, budget: usize) {
+        self.draw_budget_cap = budget;
     }
 
     pub(super) fn draw_exhausted(&self) -> bool {
@@ -719,6 +782,9 @@ impl Program {
                 found = true;
             }
         }
+        if found {
+            self.cached_fragment = None;
+        }
         found.then_some(())
     }
 
@@ -756,6 +822,9 @@ impl Program {
                 found = true;
             }
         }
+        if found {
+            self.cached_fragment = None;
+        }
         found.then_some(())
     }
 
@@ -789,6 +858,9 @@ impl Program {
                 }
                 found = true;
             }
+        }
+        if found {
+            self.cached_fragment = None;
         }
         found.then_some(())
     }
@@ -836,6 +908,11 @@ impl Program {
         if self.draw_exhausted {
             return None;
         }
+        if !self.fragment_input_dependent
+            && let Some(result) = self.cached_fragment
+        {
+            return result;
+        }
         self.fragment.reset_invocation(depth_range);
         if let Some(slot) = self.fragment.vars.get("gl_FragCoord").and_then(|v| v.slot) {
             self.fragment.values[slot][..4].copy_from_slice(&frag_coord);
@@ -851,14 +928,18 @@ impl Program {
                 *value = inputs.next().expect("linked varying component");
             }
         }
-        match self.fragment.run(texture, &mut self.draw_budget) {
+        let result = match self.fragment.run(texture, &mut self.draw_budget) {
             RunOutcome::Output(color) => Some(color),
             RunOutcome::Discard => None,
             RunOutcome::Exhausted => {
                 self.draw_exhausted = true;
-                None
+                return None;
             }
+        };
+        if !self.fragment_input_dependent {
+            self.cached_fragment = Some(result);
         }
+        result
     }
 }
 
@@ -1306,7 +1387,7 @@ mod tests {
             struct B{A a,b,c,d;};
             struct C{B a,b,c,d;};
             struct D{C a,b,c,d;};
-            void main(){D x;D y;for(int i=0;i<100;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
+            void main(){D x;D y;for(int i=0;i<100000;i++){y=x;}gl_FragColor=y.a.a.a.a[0];}";
         let p2 = Program::link(vs, bulk).unwrap();
         ctx.use_program(p2);
         let t1 = std::time::Instant::now();
@@ -1327,6 +1408,30 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(draw_test_quad(&mut ctx).is_none());
         assert!(t0.elapsed().as_secs_f64() < 1.0, "struct equality loop took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn v15_nested_64_loop_fits_budget_with_headroom() {
+        let vs = "attribute vec2 position;attribute vec2 texcoord;varying highp vec2 uv;void main(){uv=texcoord;gl_Position=vec4(position,0.,1.);}";
+        let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<64;i++)for(int j=0;j<64;j++)for(int k=0;k<64;k++)s+=1.;gl_FragColor=vec4(s/262144.,0.,0.,1.);}";
+        let mut program = Program::link(vs, fs).unwrap();
+        program.begin_draw();
+        let before = program.draw_budget;
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([1., 0., 0., 1.])
+        );
+        let per_fragment = before - program.draw_budget;
+        let weighted_cost = per_fragment * (crate::SIDE * crate::SIDE);
+        assert!(MAX_DRAW_WORK >= weighted_cost * 4, "budget {MAX_DRAW_WORK} < 4 * {weighted_cost}");
+
+        program.bind_attrib_location(0, "position").unwrap();
+        program.bind_attrib_location(1, "texcoord").unwrap();
+        let mut gl = Context::new(crate::Texture::rgba8(1, 1, &[0; 4]).unwrap());
+        gl.use_program(program);
+        gl.clear([0; 4]);
+        assert!(draw_test_quad(&mut gl).is_some());
+        assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), [255, 0, 0, 255].repeat(256));
     }
 
     #[test]

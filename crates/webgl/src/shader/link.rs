@@ -283,13 +283,24 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         return (Err(err), info_log);
     }
 
+    let vertex_work_bound = super::static_work_bound(&vertex);
+    let fragment_work_bound = super::static_work_bound(&fragment);
+    let fragment_input_dependent = !varyings.is_empty()
+        || ["gl_FragCoord", "gl_FrontFacing", "gl_PointCoord"]
+            .iter()
+            .any(|name| fragment.used_globals.contains(*name));
     (Ok(Program {
         vertex,
         fragment,
         varyings,
         attrib_locations: std::array::from_fn(|_| None),
+        vertex_work_bound,
+        fragment_work_bound,
+        fragment_input_dependent,
         draw_budget: super::MAX_DRAW_WORK,
+        draw_budget_cap: super::MAX_DRAW_WORK,
         draw_exhausted: false,
+        cached_fragment: None,
     }), info_log)
 }
 

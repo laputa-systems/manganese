@@ -658,9 +658,10 @@ mod tests {
     #[test]
     fn exhausted_draw_leaves_color_and_depth_unchanged() {
         let vs = "attribute vec4 position;void main(){gl_Position=position;}";
-        let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<128;i++)for(int j=0;j<128;j++)for(int k=0;k<60;k++)s+=1.;gl_FragColor=vec4(1.,0.,0.,1.);}";
+        let fs = "precision highp float;void main(){float s=0.;for(int i=0;i<4;i++)s+=1.;gl_FragColor=vec4(1.,gl_FragCoord.x*.001,0.,1.);}";
         let mut program = Program::link(vs, fs).unwrap();
         program.bind_attrib_location(0, "position").unwrap();
+        program.set_draw_budget_cap(20_000);
         let mut gl = Context::new(Texture::rgba8(1, 1, &[255; 4]).unwrap());
         gl.use_program(program);
         gl.clear([11, 22, 33, 44]);
@@ -668,11 +669,13 @@ mod tests {
         gl.depth_test(true);
         let before_color = gl.read_pixels([0, 0, 16, 16]).unwrap();
         let before_depth = gl.depth;
-        let vertices: Vec<[(usize, &[f32]); 1]> = [
+        let triangle = [
             [-1., -1., 0.5, 1.],
             [1., -1., 0.5, 1.],
             [-1., 1., 0.5, 1.],
-        ].iter().map(|clip| [(0, &clip[..])]).collect();
+        ];
+        let clip: Vec<[f32; 4]> = (0..20).flat_map(|_| triangle).collect();
+        let vertices: Vec<[(usize, &[f32]); 1]> = clip.iter().map(|clip| [(0, &clip[..])]).collect();
         let inputs: Vec<&[(usize, &[f32])]> = vertices.iter().map(|v| &v[..]).collect();
         assert!(gl.draw_primitives_by_location(Primitive::Triangles, &inputs).is_none());
         assert_eq!(gl.read_pixels([0, 0, 16, 16]).unwrap(), before_color);
