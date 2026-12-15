@@ -1,5 +1,6 @@
 use super::super::diagnostics::Diagnostics;
 use super::super::diagnostics::Loc;
+use super::expand::{Env, Source};
 use super::token::Kind;
 use super::token::Punct;
 use super::token::Token;
@@ -16,6 +17,12 @@ pub(super) struct Scanner {
     line: i32,
     file: i32,
     line_start: bool,
+}
+
+impl Source for Scanner {
+    fn lex(&mut self, env: &mut Env<'_>) -> Token {
+        self.lex(env.diagnostics)
+    }
 }
 
 impl Scanner {

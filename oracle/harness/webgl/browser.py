@@ -29,7 +29,8 @@ def serve(stream: BinaryIO, client: Cdp, page: str, setup: str) -> None:
             if len(data) != size:
                 raise EOFError('short WebGL request')
             reply = client.evaluate(page, f'draw({json.dumps(list(data))})')
-            if not isinstance(reply, list) or not 1 <= len(reply) <= 1025:
+            limit = 65536 if data[:1] == b'\xfc' else 1025
+            if not isinstance(reply, list) or not 1 <= len(reply) <= limit:
                 raise ValueError('invalid browser response')
             result = bytes(reply)
             stream.write(len(result).to_bytes(4) + result)

@@ -6,11 +6,6 @@ pub(crate) struct Loc {
     pub line: i32,
 }
 
-impl Loc {
-    /// The location ANGLE gives to nodes it synthesizes without a source token.
-    pub(crate) const NONE: Self = Self { file: -1, line: -1 };
-}
-
 #[derive(Clone, Copy)]
 enum Severity {
     Error,

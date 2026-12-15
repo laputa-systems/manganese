@@ -4,9 +4,7 @@ mod expand;
 mod scanner;
 mod token;
 
-pub(crate) use directive::Settings;
 pub(crate) use token::Kind;
-pub(crate) use token::Punct;
 pub(crate) use token::Token;
 pub(crate) use token::integer_value;
 
@@ -77,19 +75,15 @@ impl Preprocessor {
         }
     }
 
-    pub(crate) fn settings(&self) -> &Settings {
-        &self.directives.settings
-    }
-
     /// The next token the grammar sees.
     pub(crate) fn next(&mut self, diagnostics: &mut Diagnostics) -> Token {
-        // ANGLE stops the stream after refusing the version, and its end has no position.
-        if self.directives.settings.rejected_version && self.delivered {
-            return Token::eof(Loc::default());
-        }
         loop {
             let mut env = Env { macros: &mut self.macros, diagnostics };
             let mut token = self.expander.lex(&mut self.directives, &mut env);
+            // ANGLE stops the stream after refusing the version, and its end has no position.
+            if self.directives.settings.rejected_version {
+                return Token::eof(Loc::default());
+            }
             match token.kind {
                 Kind::BadNumber => diagnostics.error(token.loc, "invalid number", &token.text),
                 Kind::Other => diagnostics.error(token.loc, "invalid character", &token.text),

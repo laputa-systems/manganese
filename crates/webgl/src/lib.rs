@@ -14,6 +14,7 @@
 //! # assert!(example().is_some());
 //! ```
 
+mod essl;
 mod output;
 mod shader;
 #[doc(inline)]

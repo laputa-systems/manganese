@@ -28,12 +28,21 @@ fn configure(context: &mut Context, bytes: &[u8], constant: [u8;4]) -> Option<()
 }
 
 fn render(request: &[u8]) -> Option<Vec<u8>> {
-    if let Some(source) = request.strip_prefix(&[255]) {
+    if let Some((&mode @ (252 | 255), source)) = request.split_first() {
         if !source.is_ascii() { return None; }
         let (vs, fs) = std::str::from_utf8(source).ok()?.split_once('\0')?;
         if fs.contains('\0') { return None; }
-        return Some(Program::status(vs, fs).into_iter()
-            .flat_map(|(ok, log)| [ok as u8, log as u8]).collect());
+        if mode == 255 {
+            return Some(Program::status(vs, fs).into_iter()
+                .flat_map(|(ok, log)| [u8::from(ok), u8::from(log)]).collect());
+        }
+        let mut response = Vec::new();
+        for (ok, log) in Program::diagnostics(vs, fs) {
+            response.extend([u8::from(ok), 0, 0]);
+            response.extend(log.into_bytes());
+            response.push(0);
+        }
+        return Some(response);
     }
     let extended = request.first() == Some(&253);
     let request = if extended { &request[1..] } else { request };

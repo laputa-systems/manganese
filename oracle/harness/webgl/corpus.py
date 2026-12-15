@@ -109,3 +109,94 @@ def validation(holdout: bool) -> Iterator[bytes]:
         yield b'\xff' + (vs + '\0' + fs.replace('{', '{'+body)).encode()
     yield b'\xff' + (vs.replace('{', '{discard;') + '\0' + fs).encode()
     yield b'\xff' + (vs + '\0varying highp vec3 p;' + fs.replace('vec4(1.)', 'vec4(p,1.)')).encode()
+
+
+DIAGNOSTIC_VERTEX = 'void main(){gl_Position=vec4(1.);}'
+DIAGNOSTIC_FRAGMENT = 'precision mediump float;void main(){gl_FragColor=vec4(1.);}'
+
+
+def shader_request(vertex: str, fragment: str) -> bytes:
+    return b'\xfc' + (vertex + '\0' + fragment).encode('ascii')
+
+
+def diagnostics(holdout: bool) -> Iterator[tuple[str, bytes]]:
+    vertex, fragment = DIAGNOSTIC_VERTEX, DIAGNOSTIC_FRAGMENT
+    if holdout:
+        pairs = [
+            ('version-100', '#version 100\n' + vertex, fragment),
+            ('version-101', '#version 101\n' + vertex, fragment),
+            ('disabled-branch', '#if 2 > 1\n' + vertex + '\n#else\n?\n#endif\n', fragment),
+            ('missing-brace', vertex, fragment[:-1]),
+            ('empty-source', '', fragment),
+            ('redeclared-local', vertex.replace('{', '{float a;float a;'), fragment),
+            ('webgl-prefix', vertex.replace('{', '{float webgl_x;'), fragment),
+            ('double-underscore', vertex.replace('{', '{float x__y;'), fragment),
+            ('bad-precision', vertex, fragment.replace('float;', 'bool;')),
+            ('missing-varying', vertex, 'varying mediump vec3 p;' + fragment.replace('vec4(1.)', 'vec4(p,1.)')),
+            ('assign-nonconst', vertex.replace('{', '{int i=1;float x;x=i;'), fragment),
+            ('assign-fs-prec', vertex, fragment.replace('{', '{int i=1;float x;x=i;')),
+            ('addassign-mismatch', vertex.replace('{', '{float x=1.;int i=1;x+=i;'), fragment),
+            ('binop-int-float', vertex.replace('{', '{float x=1.+1;'), fragment),
+            ('call-arg-mismatch', 'float f(float x){return x;}' + vertex.replace('1.', 'f(1)'), fragment),
+            ('assign-to-attr', 'attribute float a;' + vertex.replace('{', '{a=1.;'), fragment),
+            ('assign-to-fs-var', 'varying float v;void main(){v=1.;gl_Position=vec4(1.);}',
+             'precision mediump float;varying float v;void main(){v=1.;gl_FragColor=vec4(1.);}'),
+            ('discard-vs', vertex.replace('{', '{discard;'), fragment),
+            ('loop-nonconst-init', vertex.replace('{', '{int n=0;for(int i=n;i<2;i++){}'), fragment),
+            ('loop-nonconst-step', vertex.replace('{', '{int n=1;for(int i=0;i<2;i+=n){}'), fragment),
+            ('loop-while', vertex.replace('{', '{while(false){}'), fragment),
+            ('array-oob', vertex.replace('{', '{float a[2];float x=a[2];'), fragment),
+            ('uniform-precision', 'uniform highp float u;' + vertex.replace('1.', 'u'),
+             'precision mediump float;uniform lowp float u;' + fragment.replace('1.', 'u')),
+            ('varying-precision-ok', 'varying highp float v;void main(){v=1.;gl_Position=vec4(1.);}',
+             'varying lowp float v;' + fragment.replace('1.', 'v')),
+            ('attr-16-ok', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5;'
+             'void main(){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5;}', fragment),
+            ('attr-unused-17', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
+             'void main(){gl_Position=a0;}', fragment),
+            ('attr-mat4-5', 'attribute mat4 m0,m1,m2,m3,m4;void main(){gl_Position=m0[0]+m1[0]+m2[0]+m3[0]+m4[0];}', fragment),
+            ('funi-4097', vertex, 'precision mediump float;uniform vec4 u[4097];void main(){gl_FragColor=u[0];}'),
+            ('vuni-4096-ok', 'uniform vec4 u[4096];void main(){gl_Position=u[0];}', fragment),
+            ('varying-31-ok', 'varying vec4 v[31];void main(){v[0]=vec4(1.);gl_Position=vec4(1.);}',
+             'precision mediump float;varying vec4 v[31];void main(){gl_FragColor=v[0];}'),
+            ('warn-ext-after', 'uniform float x;\n#extension GL_NO_ext : enable\n' + vertex, fragment),
+        ]
+    else:
+        pairs = [
+            ('macro', '#define ONE 1.\n' + vertex.replace('1.', 'ONE'), fragment),
+            ('extension-warning', '#extension GL_NO_such_extension : enable\n' + vertex, fragment),
+            ('extension-required', '#extension GL_NO_such_extension : require\n' + vertex, fragment),
+            ('version-300', '#version 300 es\n' + vertex, fragment),
+            ('missing-semicolon', '#line 42 7\n' + vertex.replace(';', ''), fragment),
+            ('undeclared', vertex.replace('1.', 'missing'), fragment),
+            ('call-undeclared', vertex.replace('1.', 'nope(1.)'), fragment),
+            ('reserved-built-in', vertex.replace('{', '{float gl_test;'), fragment),
+            ('reserved-webgl', vertex.replace('{', '{float _webgl_x;'), fragment),
+            ('missing-precision', vertex, fragment.replace('precision mediump float;', '').replace('{', '{float x=1.;')),
+            ('varying-type', 'varying mediump vec2 p;' + vertex,
+             'varying mediump vec3 p;' + fragment.replace('vec4(1.)', 'vec4(p,1.)')),
+            ('uniform-type', 'uniform vec2 u;' + vertex.replace('1.', 'u.x'),
+             'precision mediump float;uniform vec3 u;' + fragment.replace('1.', 'u.x')),
+            ('assign-mismatch', vertex.replace('{', '{float x=1;'), fragment),
+            ('assign-vec', 'void main(){gl_Position=vec3(1.);}', fragment),
+            ('binop-mismatch', 'void main(){gl_Position=vec4(1.)+vec3(1.);}', fragment),
+            ('if-nonbool', vertex.replace('{', '{if(1){}'), fragment),
+            ('return-mismatch', 'float f(){return 1;}' + vertex, fragment),
+            ('unary-bool', vertex.replace('{', '{bool b=-true;'), fragment),
+            ('assign-to-uniform', 'uniform float u;' + vertex.replace('{', '{u=1.;'), fragment),
+            ('swizzle-oob', vertex.replace('{', '{vec2 v=vec2(1.);float x=v.z;'), fragment),
+            ('loop-nonconst-bound', vertex.replace('{', '{int n=2;for(int i=0;i<n;i++){}'), fragment),
+            ('loop-bad-step', vertex.replace('{', '{for(int i=0;i<2;i=i+1){}'), fragment),
+            ('loop-write-idx', vertex.replace('{', '{for(int i=0;i<2;i++){i=1;}'), fragment),
+            ('array-nonconst-idx', vertex,
+             'precision mediump float;void main(){float a[2];int i=0;gl_FragColor=vec4(a[i]);}'),
+            ('attr-17', 'attribute vec4 a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,b0,b1,b2,b3,b4,b5,b6;'
+             'void main(){gl_Position=a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+b0+b1+b2+b3+b4+b5+b6;}', fragment),
+            ('vuni-4097', 'uniform vec4 u[4097];void main(){gl_Position=u[0];}', fragment),
+            ('varying-32', 'varying vec4 v[32];void main(){v[0]=vec4(1.);gl_Position=vec4(1.);}',
+             'precision mediump float;varying vec4 v[32];void main(){gl_FragColor=v[0];}'),
+            ('warn-macro-dd', '#define A__B 1.\n' + vertex.replace('1.', 'A__B'), fragment),
+            ('warn-pragma', '#pragma foo(bar)\n' + vertex, fragment),
+        ]
+    for name, vs, fs in pairs:
+        yield name, shader_request(vs, fs)

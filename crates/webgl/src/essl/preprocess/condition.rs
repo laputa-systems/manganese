@@ -63,7 +63,7 @@ impl<'a, S: Source> Evaluation<'a, S> {
 
     /// Evaluate starting at the current token. `None` follows a syntax error.
     pub(super) fn run(&mut self, env: &mut Env<'_>) -> Option<i32> {
-        match self.binary(1, env) {
+        match self.binary(1, 0, env) {
             Ok(value) => Some(value),
             Err(SyntaxError) => {
                 env.diagnostics.error(self.token.loc, "invalid expression", "syntax error");
@@ -96,8 +96,8 @@ impl<'a, S: Source> Evaluation<'a, S> {
         Some((level, punct))
     }
 
-    fn binary(&mut self, minimum: u8, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
-        let mut left = self.unary(env)?;
+    fn binary(&mut self, minimum: u8, depth: usize, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
+        let mut left = self.unary(depth, env)?;
         while let Some((level, punct)) = self.precedence() {
             if level < minimum {
                 break;
@@ -109,7 +109,7 @@ impl<'a, S: Source> Evaluation<'a, S> {
             };
             self.ignoring += u32::from(short_circuit);
             self.advance(env);
-            let right = self.binary(level + 1, env)?;
+            let right = self.binary(level + 1, depth + 1, env)?;
             self.ignoring -= u32::from(short_circuit);
             left = self.apply(punct, left, right, env);
         }
@@ -166,7 +166,8 @@ impl<'a, S: Source> Evaluation<'a, S> {
         }
     }
 
-    fn unary(&mut self, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
+    fn unary(&mut self, depth: usize, env: &mut Env<'_>) -> Result<i32, SyntaxError> {
+        if depth > 48 { return Err(SyntaxError); }
         match self.token.kind {
             Kind::Int => {
                 let value = integer_value(&self.token.text).map_or(0, u32::cast_signed);
@@ -184,7 +185,7 @@ impl<'a, S: Source> Evaluation<'a, S> {
             }
             Kind::Punct(punct @ (Punct::Bang | Punct::Tilde | Punct::Minus | Punct::Plus)) => {
                 self.advance(env);
-                let value = self.unary(env)?;
+                let value = self.unary(depth + 1, env)?;
                 Ok(match punct {
                     Punct::Bang => i32::from(value == 0),
                     Punct::Tilde => !value,
@@ -194,7 +195,7 @@ impl<'a, S: Source> Evaluation<'a, S> {
             }
             Kind::Punct(Punct::LeftParen) => {
                 self.advance(env);
-                let value = self.binary(1, env)?;
+                let value = self.binary(1, depth + 1, env)?;
                 if !self.token.is(Punct::RightParen) {
                     return Err(SyntaxError);
                 }

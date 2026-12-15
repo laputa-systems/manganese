@@ -55,22 +55,34 @@
     for (const wrap of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
         gl.texParameteri(target, wrap, gl.CLAMP_TO_EDGE);
     window.draw = data => {
-        if (data[0] === 255) {
+        if (data[0] === 255 || data[0] === 252) {
+            const exact = data[0] === 252;
             if (data.slice(1).some(x => x > 127)) return [0];
             const sources = String.fromCharCode(...data.slice(1)).split('\0');
             if (sources.length !== 2) return [0];
             const program = gl.createProgram();
             const result = [];
+            const encoder = new TextEncoder();
+            function report(status, log) {
+                result.push(+status);
+                if (exact) {
+                    const code = gl.getError();
+                    const bytes = encoder.encode(log ?? '');
+                    result.push(code >> 8, code & 255, ...bytes, 0);
+                } else {
+                    result.push(+!!log);
+                }
+            }
             for (const type of [gl.VERTEX_SHADER, gl.FRAGMENT_SHADER]) {
                 const shader = gl.createShader(type);
                 gl.shaderSource(shader, sources.shift());
                 gl.compileShader(shader);
-                result.push(+gl.getShaderParameter(shader, gl.COMPILE_STATUS), +!!gl.getShaderInfoLog(shader));
+                report(gl.getShaderParameter(shader, gl.COMPILE_STATUS), gl.getShaderInfoLog(shader));
                 gl.attachShader(program, shader);
                 gl.deleteShader(shader);
             }
             gl.linkProgram(program);
-            result.push(+gl.getProgramParameter(program, gl.LINK_STATUS), +!!gl.getProgramInfoLog(program));
+            report(gl.getProgramParameter(program, gl.LINK_STATUS), gl.getProgramInfoLog(program));
             gl.deleteProgram(program);
             return result;
         }

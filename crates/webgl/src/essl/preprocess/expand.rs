@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 const MAX_CONTEXT_TOKENS: usize = 10000;
-const MAX_EXPANSION_DEPTH: usize = 1000;
+const MAX_EXPANSION_DEPTH: usize = 64;
 
 #[derive(Debug)]
 pub(super) enum Shape {

@@ -1,4 +1,5 @@
-use super::{Bool, Expr, Int, Op, Parser, Sampler, Storage, Type, Vector, lanes};
+use super::super::essl::preprocess::{Token, integer_value};
+use super::{Bool, Expr, Int, Matrix, Op, Parser, Sampler, Storage, Type, Vector, lanes};
 use std::sync::Arc;
 
 pub(super) struct Function {
@@ -10,10 +11,13 @@ pub(super) struct Function {
 
 impl<'a> Parser<'a> {
     pub(super) fn function(&mut self) -> Option<()> {
-        let ty = Type::parse(self.next()?)?;
-        let name = self.next()?;
-        if name == "main" || name.starts_with("gl_") || self.functions.len() >= 32
-            || self.functions.contains_key(name) || self.stage.vars.contains_key(name) { return None; }
+        let result_type = self.next_token()?;
+        let ty = Type::parse(&result_type.text)?;
+        let result_prec = self.resolve_precision(result_type, ty, None)?;
+        let function = self.next_token()?;
+        self.check_name(function)?;
+        let name = function.text.as_str();
+        if name == "main" || self.functions.len() >= 32 { return None; }
         let globals = self.stage.vars.clone();
         let start = self.stage.code.len();
         let budget = self.budget;
@@ -22,21 +26,34 @@ impl<'a> Parser<'a> {
         if !self.eat(")") {
             loop {
                 self.eat("in");
-                self.precision();
-                let param = Type::parse(self.next()?)?;
-                let id = self.next()?;
-                self.declare(id, Storage::Local, param)?;
+                let explicit = self.precision();
+                let token = self.next_token()?;
+                let param = Type::parse(&token.text)?;
+                let param_prec = self.resolve_precision(token, param, explicit)?;
+                let id = self.declare_named(Storage::Local, param, param_prec)?;
                 let slot = self.alloc();
                 self.stage.vars.get_mut(id)?.slot = Some(slot);
-                params.push(Expr { ty: param, slot });
+                params.push(Expr { ty: param, slot, precision: param_prec, is_const: false });
                 if self.eat(")") { break; }
                 self.expect(",")?;
             }
         }
         self.expect("{")?;
-        while !self.eat("return") { self.statement(0)?; }
-        let result = self.expression(0, 0)?;
-        if result.ty != ty { return None; }
+        let return_loc = loop {
+            if let Some(tok) = self.peek() && tok.text == "return" {
+                let loc = tok.loc;
+                self.next_token()?;
+                break loc;
+            }
+            self.statement(0)?;
+        };
+        let mut result = self.expression(0, 0)?;
+        if result.ty != ty {
+            self.diagnostics.error(return_loc, "function return is not matching type:", "return");
+            return None;
+        }
+        result.precision = result_prec;
+        result.is_const = false;
         self.expect(";")?;
         self.expect("}")?;
         let code = self.stage.code.split_off(start).into();
@@ -55,11 +72,17 @@ impl<'a> Parser<'a> {
         }
         self.stage.code.push(Op::Call(function.code.clone()));
         let result = function.result;
-        Some(self.emit(result.ty, move |v, _| v[result.slot]))
+        let mut out = self.emit(result.ty, move |v, _| v[result.slot]);
+        out.precision = result.precision;
+        Some(out)
     }
 
-    pub(super) fn compare(&mut self, op: &str, a: Expr, b: Expr) -> Option<Expr> {
-        if a.ty != b.ty { return None; }
+    pub(super) fn compare(&mut self, op_token: &Token, a: Expr, b: Expr) -> Option<Expr> {
+        let op = op_token.text.as_str();
+        if a.ty != b.ty {
+            self.binary_type_error(op_token, a, b);
+            return None;
+        }
         let predicate: fn(f32, f32) -> bool = match (op, a.ty) {
             ("&&", Bool) => |x,y| x != 0. && y != 0.,
             ("||", Bool) => |x,y| x != 0. || y != 0.,
@@ -69,24 +92,56 @@ impl<'a> Parser<'a> {
             ("<=", Int | Vector(1)) => |x,y| x <= y,
             (">", Int | Vector(1)) => |x,y| x > y,
             (">=", Int | Vector(1)) => |x,y| x >= y,
-            _ => return None,
+            _ => {
+                self.binary_type_error(op_token, a, b);
+                return None;
+            }
         };
-        Some(self.emit(Bool, move |v, _| lanes(1, |_| {
+        let mut out = self.emit(Bool, move |v, _| lanes(1, |_| {
             if predicate(v[a.slot][0], v[b.slot][0]) { 1. } else { 0. }
-        })))
+        }));
+        out.is_const = a.is_const && b.is_const;
+        Some(out)
     }
 
     pub(super) fn element(&mut self, name: &str) -> Option<Option<usize>> {
-        let size = self.stage.vars.get(name)?.elements.len();
-        if size == 0 { return Some(None); }
-        self.expect("[")?;
-        let index = self.next()?;
-        let i = if let Some(var) = self.stage.vars.get(index) {
-            if var.storage != Storage::Index { return None; }
+        let var = self.stage.vars.get(name)?;
+        let size = if !var.elements.is_empty() {
+            var.elements.len()
+        } else if let Some(len) = var.array_len {
+            len
+        } else if let Matrix(n) = var.ty && self.peek().is_some_and(|t| t.text == "[") {
+            n
+        } else {
+            return Some(None);
+        };
+        let bracket = self.next_token()?;
+        if bracket.text != "[" {
+            self.diagnostics.error(bracket.loc, "syntax error", &bracket.text);
+            return None;
+        }
+        let index_token = self.next_token()?;
+        let i = if let Some(var) = self.stage.vars.get(&index_token.text) {
+            if var.storage != Storage::Index {
+                self.diagnostics.error(index_token.loc, "Index expression can only contain const or loop symbols", &index_token.text);
+                return None;
+            }
             usize::try_from(self.stage.values[var.slot?][0] as i32).ok()?
-        } else { index.parse().ok()? };
+        } else if index_token.text == "-" {
+            self.diagnostics.error(bracket.loc, "array index out of range", "[]");
+            return None;
+        } else if let Some(val) = integer_value(&index_token.text) {
+            usize::try_from(val).ok()?
+        } else {
+            self.diagnostics.error(index_token.loc, "Index expression can only contain const or loop symbols", &index_token.text);
+            return None;
+        };
         self.expect("]")?;
-        (i < size).then_some(Some(i))
+        if i >= size {
+            self.diagnostics.error(bracket.loc, "array index out of range", "[]");
+            return None;
+        }
+        Some(Some(i))
     }
 
     pub(super) fn statement(&mut self, depth: usize) -> Option<()> {
@@ -100,17 +155,29 @@ impl<'a> Parser<'a> {
         }
         if self.eat("if") { return self.branch(depth+1); }
         if self.eat("for") { return self.for_loop(depth+1); }
-        if self.eat("discard") {
-            if self.vertex { return None; }
+        if self.peek().is_some_and(|t| t.text == "while") {
+            let tok = self.next_token()?;
+            self.diagnostics.error(tok.loc, "This type of loop is not allowed", "while");
+            self.diagnostics.error(tok.loc, "Missing init declaration", "for");
+            self.diagnostics.error(tok.loc, "Invalid condition", "for");
+            return None;
+        }
+        if self.peek().is_some_and(|t| t.text == "discard") {
+            let tok = self.next_token()?;
+            if self.vertex {
+                self.diagnostics.error(tok.loc, "discard supported in fragment shaders only", "discard");
+                return None;
+            }
             self.stage.code.push(Op::Discard);
             return self.expect(";");
         }
-        self.precision();
-        let first = self.next()?;
-        let name = if let Some(ty) = Type::parse(first) {
+        let explicit = self.precision();
+        let first = self.next_token()?;
+        let (name, name_loc, is_init) = if let Some(ty) = Type::parse(&first.text) {
             if ty == Sampler { return None; }
-            let name = self.next()?;
-            self.declare(name, Storage::Local, ty)?;
+            let prec = self.resolve_precision(first, ty, explicit)?;
+            let name_loc = self.peek().unwrap_or(self.eof).loc;
+            let name = self.declare_named(Storage::Local, ty, prec)?;
             if self.eat("[") {
                 let size = self.next()?.parse::<usize>().ok()?;
                 if !(1..=256).contains(&size) { return None; }
@@ -120,24 +187,79 @@ impl<'a> Parser<'a> {
                 return self.expect(";");
             }
             if self.eat(";") { return Some(()); }
-            name
-        } else { first };
+            (name, name_loc, true)
+        } else {
+            (&first.text[..], first.loc, false)
+        };
+        if !self.stage.vars.contains_key(name) {
+            let reason = if first.kind == super::super::essl::preprocess::Kind::Identifier {
+                "undeclared identifier"
+            } else {
+                "syntax error"
+            };
+            self.diagnostics.error(name_loc, reason, name);
+            return None;
+        }
         let element = self.element(name)?;
-        let op = self.next()?;
+        let op_token = self.next_token()?;
+        let op = op_token.text.as_str();
         let mut rhs = self.expression(0, 0)?;
         let var = self.stage.vars.get(name)?;
-        if !matches!(var.storage, Storage::Output | Storage::Local)
-            && !(self.vertex && var.storage == Storage::Varying) { return None; }
+        match var.storage {
+            Storage::Index => {
+                self.diagnostics.error(name_loc, "Loop index cannot be statically assigned to within the body of the loop", name);
+                return None;
+            }
+            Storage::Uniform => {
+                self.diagnostics.error(op_token.loc, &format!("l-value required (can't modify a uniform \"{name}\")"), "assign");
+                return None;
+            }
+            Storage::Attribute => {
+                self.diagnostics.error(op_token.loc, &format!("l-value required (can't modify an attribute \"{name}\")"), "assign");
+                return None;
+            }
+            Storage::Varying if !self.vertex => {
+                self.diagnostics.error(op_token.loc, &format!("l-value required (can't modify a varying \"{name}\")"), "assign");
+                return None;
+            }
+            Storage::Output | Storage::Local | Storage::Varying => {}
+        }
         if op != "=" {
             if !matches!(op, "+=" | "-=" | "*=" | "/=") { return None; }
-            let slot = match element { Some(i) => var.elements[i]?, None => var.slot? };
-            rhs = self.binary(op.chars().next()?, Expr { ty: var.ty, slot }, rhs)?;
+            let var_ty = var.ty;
+            let var_prec = var.precision;
+            let var_angle = var.angle_type();
+            let compatible = var_ty == rhs.ty
+                || (matches!(var_ty, Vector(_) | Matrix(_)) && rhs.ty == Vector(1))
+                || (op == "*=" && matches!((var_ty, rhs.ty), (Vector(n), Matrix(m)) if n == m));
+            if !compatible {
+                if rhs.ty.len() != var_ty.len() {
+                    self.diagnostics.error(op_token.loc, "dimension mismatch", "=");
+                }
+                self.diagnostics.error(op_token.loc, &format!("cannot convert from '{}' to '{var_angle}'", rhs.angle_type()), "assign");
+                return None;
+            }
+            let slot = match element {
+                Some(i) if !var.elements.is_empty() => var.elements[i]?,
+                _ => var.slot?,
+            };
+            rhs = self.binary(op_token, Expr { ty: var_ty, slot, precision: var_prec, is_const: false }, rhs)?;
         }
         let var = self.stage.vars.get_mut(name)?;
-        if rhs.ty != var.ty { return None; }
+        if rhs.ty != var.ty {
+            let target_ty = var.angle_type();
+            let target_len = var.ty.len();
+            if rhs.ty.len() != target_len {
+                self.diagnostics.error(op_token.loc, "dimension mismatch", "=");
+            }
+            let tok = if is_init { "=" } else { "assign" };
+            self.diagnostics.error(op_token.loc, &format!("cannot convert from '{}' to '{target_ty}'", rhs.angle_type()), tok);
+            return None;
+        }
+        var.used = true;
         match element {
-            Some(i) => var.elements[i] = Some(rhs.slot),
-            None => var.slot = Some(rhs.slot),
+            Some(i) if !var.elements.is_empty() => var.elements[i] = Some(rhs.slot),
+            _ => var.slot = Some(rhs.slot),
         }
         self.expect(";")
     }
@@ -145,8 +267,13 @@ impl<'a> Parser<'a> {
     fn branch(&mut self, depth: usize) -> Option<()> {
         self.expect("(")?;
         let condition = self.expression(0, 0)?;
-        if condition.ty != Bool { return None; }
+        let close = self.peek().unwrap_or(self.eof).loc;
         self.expect(")")?;
+        if condition.ty != Bool {
+            self.diagnostics.error(close, "boolean expression expected", "");
+            self.diagnostics.error(close, "boolean expression expected", "");
+            return None;
+        }
         let start = self.stage.code.len();
         let outer = self.stage.vars.clone();
         self.statement(depth)?;
@@ -177,25 +304,54 @@ impl<'a> Parser<'a> {
 
     fn integer(&mut self) -> Option<i32> {
         let sign = if self.eat("-") { -1 } else { 1 };
-        self.next()?.parse::<i32>().ok()?.checked_mul(sign)
+        let token = self.next_token()?;
+        let value = integer_value(&token.text).and_then(|v| i32::try_from(v).ok())?;
+        value.checked_mul(sign)
     }
 
     fn for_loop(&mut self, depth: usize) -> Option<()> {
         self.expect("(")?;
         self.expect("int")?;
-        let name = self.next()?;
-        self.declare(name, Storage::Index, Int)?;
+        let name_loc = self.peek().unwrap_or(self.eof).loc;
+        let name = self.declare_named(Storage::Index, Int, Some(self.default_int_precision))?;
         self.expect("=")?;
-        let mut i = self.integer()?;
+        let Some(mut i) = self.integer() else {
+            self.diagnostics.error(name_loc, "Loop index cannot be initialized with non-constant expression", name);
+            self.diagnostics.error(name_loc, "Expected loop index", name);
+            self.diagnostics.error(name_loc, "Expected loop index", name);
+            return None;
+        };
         self.expect(";")?;
         self.expect(name)?;
         let comparison = self.next()?;
-        let end = self.integer()?;
+        let Some(end) = self.integer() else {
+            self.diagnostics.error(name_loc, "Loop index cannot be compared with non-constant expression", name);
+            return None;
+        };
         self.expect(";")?;
         self.expect(name)?;
-        let step = match self.next()? {
-            "++" => 1, "--" => -1,
-            "+=" => self.integer()?, "-=" => self.integer()?.checked_neg()?,
+        let step_op = self.next_token()?;
+        let step = match step_op.text.as_str() {
+            "++" => 1,
+            "--" => -1,
+            "+=" => match self.integer() {
+                Some(v) => v,
+                None => {
+                    self.diagnostics.error(name_loc, "Loop index cannot be modified by non-constant expression", name);
+                    return None;
+                }
+            },
+            "-=" => match self.integer().and_then(i32::checked_neg) {
+                Some(v) => v,
+                None => {
+                    self.diagnostics.error(name_loc, "Loop index cannot be modified by non-constant expression", name);
+                    return None;
+                }
+            },
+            "=" => {
+                self.diagnostics.error(step_op.loc, "Invalid operator", "=");
+                return None;
+            }
             _ => return None,
         };
         self.expect(")")?;
