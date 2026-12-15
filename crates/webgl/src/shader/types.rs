@@ -193,7 +193,12 @@ pub(super) fn format_angle_type(
 ) -> String {
     let name = ty.angle_name(structs);
     if is_const {
-        return format!("const {name}");
+        return match (ty, precision) {
+            (BaseType::Bool | BaseType::BVec(_) | BaseType::Void | BaseType::Struct(_), _) | (_, None) => {
+                format!("const {name}")
+            }
+            (_, Some(p)) => format!("const {} {name}", p.as_str()),
+        };
     }
     let base = match (ty, precision) {
         (BaseType::Bool | BaseType::BVec(_) | BaseType::Void | BaseType::Struct(_), _) | (_, None) => name,

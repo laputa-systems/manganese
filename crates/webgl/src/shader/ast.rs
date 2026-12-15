@@ -200,6 +200,7 @@ pub(super) enum ExprKind {
     Ternary { cond: Box<Expr>, q_loc: Loc, yes: Box<Expr>, no: Box<Expr> },
     Comma(Box<Expr>, Box<Expr>),
     Call { name: String, name_loc: Loc, args: Vec<Expr> },
+    ArrayCtor { ty_name: String, size: Box<Expr>, size_loc: Loc, args: Vec<Expr> },
     Index { base: Box<Expr>, bracket_loc: Loc, index: Box<Expr> },
     Field { base: Box<Expr>, field: String, field_loc: Loc },
 }
