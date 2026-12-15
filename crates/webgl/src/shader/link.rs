@@ -131,13 +131,14 @@ pub(super) fn link_stages(vertex: Stage, fragment: Stage) -> (Result<Program, St
         if let Some(vvar) = vertex.vars.get(*name)
             && vvar.storage == Storage::Uniform
         {
+            let both_used = vertex.used_globals.contains(name.as_str()) && fragment.used_globals.contains(name.as_str());
             if let Err(err) = check_interface_match(
                 "uniform",
                 name,
                 None,
                 VarDesc { ty: vvar.ty, array_len: vvar.array_len, precision: vvar.precision, structs: &vertex.structs },
                 VarDesc { ty: fvar.ty, array_len: fvar.array_len, precision: fvar.precision, structs: &fragment.structs },
-                true,
+                both_used,
             ) {
                 return (Err(err), info_log);
             }

@@ -705,6 +705,7 @@ impl<'a> Parser<'a> {
                 }
             }
             self.expect(";")?;
+            self.diagnostics.error(name_tok.loc, "local function prototype declarations are not allowed", "function");
             return Some(VarDecl {
                 invariant: false,
                 qualifier,
