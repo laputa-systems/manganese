@@ -17,7 +17,7 @@ use super::*;
 
 #[doc(inline)]
 pub use crate::https::test_support::{
-    Closing, Credential, HTTPS_URL, H2Cancellation, H2Headers, H2Observations, HttpsCancellation, HttpsOrigin, OriginScript, Phase, Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, rsa_fixture_tls,
+    Closing, Credential, FIXTURE_VERIFICATION_TIME, HTTPS_URL, H2Cancellation, H2Headers, H2Observations, HttpsCancellation, HttpsOrigin, OriginScript, Phase, Presented, ROOT, TlsObservations, Versions, cancel_h2, cancel_https, cancel_https_traced, fixture_tls, https_fetch, rsa_fixture_tls,
 };
 
 const WITNESS_URL: &str = "http://manganese.invalid:8123/witness";

@@ -157,6 +157,7 @@ impl std::error::Error for CertificateFailure {}
 pub struct CertificatePolicy {
     verifier: Verifier,
     trust: Vec<TrustEntry>,
+    verification_time: Option<i64>,
 }
 
 impl fmt::Debug for CertificatePolicy {
@@ -168,7 +169,16 @@ impl fmt::Debug for CertificatePolicy {
 impl CertificatePolicy {
     /// Trust the embedded Chrome Root Store and the given additional entries.
     pub fn new(trust: Vec<TrustEntry>) -> Self {
-        Self { verifier: Verifier::new(cert_verify::load_trust_data()), trust }
+        Self { verifier: Verifier::new(cert_verify::load_trust_data()), trust, verification_time: None }
+    }
+
+    /// Pin the Unix timestamp in seconds used for certificate and CT verification.
+    ///
+    /// Test and fixture hook only; production callers must not set this and should
+    /// rely on the wall clock used by [`CertificatePolicy::new`].
+    pub fn with_verification_time(mut self, unix_seconds: i64) -> Self {
+        self.verification_time = Some(unix_seconds);
+        self
     }
 
     pub(crate) fn verify(&self, host: &str, identity: &ServerIdentity<'_, '_>) -> Result<(VerifiedIdentity<'static>, cert_verify::Outcome), CertificateFailure> {
@@ -178,7 +188,7 @@ impl CertificatePolicy {
         let mut chain = Vec::with_capacity(1 + certificates.intermediates.len());
         chain.push(certificates.end_entity.to_vec());
         chain.extend(certificates.intermediates.iter().map(|certificate| certificate.to_vec()));
-        let time = identity.now.as_secs() as i64;
+        let time = self.verification_time.unwrap_or_else(|| identity.now.as_secs() as i64);
         let outcome = self.verifier.verify(time, host.as_bytes(), &chain, &self.trust, identity.signed_certificate_timestamps, identity.ocsp_response);
         match outcome.error {
             cert_verify::OK => Ok((VerifiedIdentity::assertion(identity.identity.clone().into_owned()), outcome)),

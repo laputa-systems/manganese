@@ -919,7 +919,7 @@ fn hsts_profile_rejects_unreadable_state_without_overwriting_it() {
 }
 
 #[test]
-#[ignore = "requires the pinned Chromium source table and a timely frozen Hydrogen browser"]
+#[ignore = "requires the pinned Chromium source table in MANGANESE_HSTS_PRELOAD and frozen Hydrogen in MANGANESE_FROZEN_CHROME"]
 fn hsts_static_preloads_match_frozen_navigation_and_relay_targets() {
     let source = std::env::var_os("MANGANESE_HSTS_PRELOAD").expect("fetch transport_security_state_static.json");
     let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");
@@ -958,6 +958,12 @@ fn automatic_https_upgrade_and_fallback_match_frozen_navigation() {
 #[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
 fn authentication_after_https_upgrade_matches_frozen_navigation() {
     run_trusting_policy_probe("document_https_upgrades.py", &["--authentication"], &["candidate"], TLS_FIXTURE_ROOT);
+}
+
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn certificate_transparency_compliance_matches_frozen_navigation() {
+    run_trusting_policy_probe("document_ct_compliance.py", &[], &["candidate"], TLS_FIXTURE_ROOT);
 }
 
 /// The CA of the harness's `*.example.io` TLS origins.

@@ -108,6 +108,7 @@ def main() -> None:
                 raise TimeoutError('TLS peer did not become ready')
             sleep(0.05)
         observations = []
+        network_cts = []
         first_connections = None
         expected_chain = [base64.b64encode(cert.der).decode('ascii') for cert in case['chain']]
         expected_chain.append(policy['CACertificates'][0])
@@ -178,10 +179,28 @@ def main() -> None:
                 raise ValueError('verified certificate chain differs')
             details = response.get('securityDetails', {})
             actual_tls = (response.get('securityState'), details.get('protocol'), details.get('cipher'),
-                          details.get('keyExchange'), details.get('certificateTransparencyCompliance'))
-            expected_tls = ('secure', 'TLS 1.3', 'AES_256_GCM', '', 'unknown' if expected_cached else 'not-compliant')
-            if actual_tls != expected_tls or (expected_cached and response.get('encodedDataLength') != 0):
-                raise ValueError(f'unexpected TLS metadata: {actual_tls}, encodedDataLength={response.get("encodedDataLength")}')
+                          details.get('keyExchange'))
+            if actual_tls != ('secure', 'TLS 1.3', 'AES_256_GCM', ''):
+                raise ValueError(f'unexpected TLS metadata: {actual_tls}')
+            ct = details.get('certificateTransparencyCompliance')
+            if expected_cached:
+                if ct != 'unknown' or response.get('encodedDataLength') != 0:
+                    raise ValueError(f'unexpected cached TLS metadata: ct={ct}, encodedDataLength={response.get("encodedDataLength")}')
+            else:
+                network_cts.append((use_candidate, ct))
+        hydrogen_cts = [ct for use_candidate, ct in network_cts if not use_candidate]
+        if not hydrogen_cts:
+            _, browser = session.start_browser('headless', extra=('--disk-cache-dir=/profile/ct-probe-cache',))
+            probe = json.loads(session.sidecar(['python3', '-B', '/witness/peer.py', 'observe'], mounts, timeout=90))
+            if browser.wait(timeout=15) != 0:
+                raise RuntimeError('browser did not exit cleanly')
+            browser = None
+            if probe['response'].get('fromDiskCache'):
+                raise ValueError('expected a live network observation for Hydrogen CT baseline')
+            hydrogen_cts.append(probe['response'].get('securityDetails', {}).get('certificateTransparencyCompliance'))
+        expected_network_ct = hydrogen_cts[0]
+        if expected_network_ct not in ('not-compliant', 'unknown') or any(ct != expected_network_ct for _, ct in network_cts):
+            raise ValueError(f'unexpected network CT compliance: expected {expected_network_ct!r}, observed {network_cts!r}')
         result = {'run_dir': str(run_dir), 'network': observations[0], 'cached': observations[1]}
         if args.sparse:
             result['disjoint'], result['overlap'] = observations[2:]

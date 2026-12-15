@@ -248,3 +248,17 @@ fn a_leaf_with_a_readable_key_and_malformed_extension_fails_as_cert_invalid() {
         assert_eq!(failure.net_error(), Some(cert_verify::ERR_CERT_INVALID), "{version:?}: {failure}");
     }
 }
+
+#[test]
+fn verification_time_controls_ct_log_list_timeliness() {
+    let set = parameter_set!(ML_DSA_44, "44");
+    for (unix_seconds, expected) in [
+        (1_797_255_586, tls_client::CtCompliance::NotEnoughScts),
+        (1_797_255_587, tls_client::CtCompliance::BuildNotTimely),
+    ] {
+        let trust = vec![TrustEntry { kind: TrustKind::Anchor, der: set.root.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }];
+        let client = BrowserTls::new(CertificatePolicy::new(trust).with_verification_time(unix_seconds));
+        let stream = run(client.connect(Origin::ml_dsa(&set, CertificateVerify::Signed), "verified.https.test", &[])).unwrap();
+        assert_eq!(stream.certificate_transparency(), Some(expected), "timestamp {unix_seconds}");
+    }
+}

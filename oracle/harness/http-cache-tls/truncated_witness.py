@@ -140,10 +140,14 @@ def main() -> None:
             raise ValueError('unexpected truncation error')
         if [item['response']['fromDiskCache'] for item in observations] != [False, False, True]:
             raise ValueError('unexpected disk cache flags')
+        hydrogen_step = 1 if (args.candidate is not None and args.candidate_first) else 0
+        expected_network_ct = observations[hydrogen_step]['response']['securityDetails'].get('certificateTransparencyCompliance')
+        if expected_network_ct not in ('not-compliant', 'unknown'):
+            raise ValueError(f'unexpected Hydrogen network CT compliance: {expected_network_ct!r}')
         for index, observation in enumerate(observations):
             response = observation['response']
             details = response['securityDetails']
-            expected_ct = 'unknown' if index == 2 else 'not-compliant'
+            expected_ct = 'unknown' if index == 2 else expected_network_ct
             actual = (response['status'], response['protocol'], response['securityState'], details['protocol'],
                       details['cipher'], details.get('certificateTransparencyCompliance'))
             if actual != (200, 'http/1.1', 'secure', 'TLS 1.3', 'AES_256_GCM', expected_ct):

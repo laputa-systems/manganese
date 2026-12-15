@@ -1220,6 +1220,21 @@ pub fn serve(relay: SocketAddr, tls: BrowserTls) -> io::Result<()> {
 /// Returns an error for sandbox or socket initialization, invalid bootstrap,
 /// or a malformed control session.
 pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
+    serve_with_inherited_trust_anchor_inner(relay, None)
+}
+
+/// Runs the network role using the trust anchor granted by its launcher and a
+/// fixed Unix verification timestamp in seconds.
+///
+/// # Errors
+/// Returns an error for sandbox or socket initialization, invalid bootstrap,
+/// or a malformed control session.
+#[cfg(feature = "test-support")]
+pub fn serve_with_inherited_trust_anchor_at(relay: SocketAddr, verification_time: i64) -> io::Result<()> {
+    serve_with_inherited_trust_anchor_inner(relay, Some(verification_time))
+}
+
+fn serve_with_inherited_trust_anchor_inner(relay: SocketAddr, verification_time: Option<i64>) -> io::Result<()> {
     serve_with_bootstrap(relay, || {
         let (channel, bootstrap) = services::Channel::attach_stdin_with_bootstrap()?;
         let (anchor, managed) = match load_anchor(&channel, bootstrap)? {
@@ -1229,7 +1244,11 @@ pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
         let anchors = std::iter::once((TrustKind::Anchor, anchor)).chain(managed.into_iter().map(|der|
             (TrustKind::AnchorWithEnforcedConstraints, der))).map(|(kind, der)|
             TrustEntry { kind, der, dns_names: Vec::new(), cidrs: Vec::new() }).collect();
-        Ok((channel, BrowserTls::new(CertificatePolicy::new(anchors))))
+        let mut policy = CertificatePolicy::new(anchors);
+        if let Some(time) = verification_time {
+            policy = policy.with_verification_time(time);
+        }
+        Ok((channel, BrowserTls::new(policy)))
     })
 }
 
