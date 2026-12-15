@@ -1747,7 +1747,7 @@ impl<'a> Compiler<'a> {
             (Some(init_const), Some(bound_const)) => {
                 loop_iterations(idx_ty, init_const, cmp_op_copy, bound_const, delta_int, delta_float)
             }
-            _ => usize::MAX / 4,
+            _ => None,
         };
         code.push(Op::Loop {
             init: init_ops,
@@ -3925,66 +3925,96 @@ impl<'a> Compiler<'a> {
     }
 }
 
-fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, delta_int: i32, delta_float: f32) -> usize {
-    let huge = usize::MAX / 4;
+const MAX_FLOAT_LOOP_ITERATIONS: usize = 4096;
+
+fn modular_inverse_power_of_two(odd: u64, modulus: u64) -> u64 {
+    let mut inverse = 1u64;
+    for _ in 0..6 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+    }
+    inverse & (modulus - 1)
+}
+
+fn loop_iterations(ty: BaseType, init: ConstVal, op: BinaryOp, bound: ConstVal, delta_int: i32, delta_float: f32) -> Option<usize> {
     if ty == BaseType::Int {
-        let Some(start) = init.as_int() else { return huge };
-        let Some(limit) = bound.as_int() else { return huge };
-        let (a, b, d) = (start as i128, limit as i128, delta_int as i128);
-        let count = match op {
-            BinaryOp::Lt if a < b => (d > 0).then(|| ((b - a - 1) / d + 1) as u128),
-            BinaryOp::Lt => Some(0),
-            BinaryOp::Le if a <= b => (d > 0).then(|| ((b - a) / d + 1) as u128),
-            BinaryOp::Le => Some(0),
-            BinaryOp::Gt if a > b => (d < 0).then(|| ((a - b - 1) / (-d) + 1) as u128),
-            BinaryOp::Gt => Some(0),
-            BinaryOp::Ge if a >= b => (d < 0).then(|| ((a - b) / (-d) + 1) as u128),
-            BinaryOp::Ge => Some(0),
-            BinaryOp::Eq if a != b => Some(0),
-            BinaryOp::Eq if d == 0 => None,
-            BinaryOp::Eq => Some(1),
-            BinaryOp::Ne if d == 0 => if a == b { Some(0) } else { None },
+        let start = init.as_int()?;
+        let limit = bound.as_int()?;
+        let condition = |cur: i32| match op {
+            BinaryOp::Lt => cur < limit,
+            BinaryOp::Le => cur <= limit,
+            BinaryOp::Gt => cur > limit,
+            BinaryOp::Ge => cur >= limit,
+            BinaryOp::Eq => cur == limit,
+            BinaryOp::Ne => cur != limit,
+            _ => false,
+        };
+        if !condition(start) {
+            return Some(0);
+        }
+        return match op {
+            BinaryOp::Eq => (delta_int != 0).then_some(1),
             BinaryOp::Ne => {
-                let mut cur = a;
-                let mut count = 0u128;
-                loop {
-                    if cur == b {
-                        break;
-                    }
-                    count += 1;
-                    if count > 4096 {
-                        return huge;
-                    }
-                    cur = cur.wrapping_add(d);
+                if delta_int == 0 {
+                    return None;
                 }
-                Some(count)
+                let modulus = 1u64 << 32;
+                let diff = (i64::from(limit) - i64::from(start)).rem_euclid(modulus as i64) as u64;
+                let step = u64::from(delta_int as u32);
+                let shift = step.trailing_zeros();
+                let gcd = 1u64 << shift;
+                if diff % gcd != 0 {
+                    return None;
+                }
+                let reduced_mod = modulus >> shift;
+                let reduced_step = step >> shift;
+                let reduced_diff = diff >> shift;
+                let inverse = modular_inverse_power_of_two(reduced_step, reduced_mod);
+                let mut count = (reduced_diff.wrapping_mul(inverse)) & (reduced_mod - 1);
+                if count == 0 {
+                    count = reduced_mod;
+                }
+                usize::try_from(count).ok()
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let (a, b, d) = (i128::from(start), i128::from(limit), i128::from(delta_int));
+                let count = match op {
+                    BinaryOp::Lt if delta_int > 0 => ((b - a - 1) / d + 1) as u128,
+                    BinaryOp::Le if delta_int > 0 => ((b - a) / d + 1) as u128,
+                    BinaryOp::Gt if delta_int < 0 => ((a - b - 1) / (-d) + 1) as u128,
+                    BinaryOp::Ge if delta_int < 0 => ((a - b) / (-d) + 1) as u128,
+                    _ => return None,
+                };
+                usize::try_from(count).ok()
             }
             _ => None,
         };
-        return count.and_then(|n| usize::try_from(n).ok()).unwrap_or(huge);
     }
-    let (ConstVal::Float(init, _), ConstVal::Float(bound, _)) = (init, bound) else { return huge };
-    let (a, b, d) = (f64::from(init[0]), f64::from(bound[0]), f64::from(delta_float));
-    if !a.is_finite() || !b.is_finite() || !d.is_finite() || d == 0.0 {
-        return huge;
+    let (ConstVal::Float(init, _), ConstVal::Float(bound, _)) = (init, bound) else { return None };
+    let mut cur = init[0];
+    let limit = bound[0];
+    let step = delta_float;
+    if !cur.is_finite() || !limit.is_finite() || !step.is_finite() || step == 0.0 {
+        return None;
     }
-    let count = match op {
-        BinaryOp::Lt if a < b => (d > 0.0).then(|| ((b - a) / d).ceil()),
-        BinaryOp::Lt => Some(0.0),
-        BinaryOp::Le if a <= b => (d > 0.0).then(|| ((b - a) / d).floor() + 1.0),
-        BinaryOp::Le => Some(0.0),
-        BinaryOp::Gt if a > b => (d < 0.0).then(|| ((a - b) / (-d)).ceil()),
-        BinaryOp::Gt => Some(0.0),
-        BinaryOp::Ge if a >= b => (d < 0.0).then(|| ((a - b) / (-d)).floor() + 1.0),
-        BinaryOp::Ge => Some(0.0),
-        BinaryOp::Eq if a != b => Some(0.0),
-        BinaryOp::Eq => Some(1.0),
-        BinaryOp::Ne if a == b => Some(0.0),
-        _ => None,
+    let condition = |cur: f32| match op {
+        BinaryOp::Lt => cur < limit,
+        BinaryOp::Le => cur <= limit,
+        BinaryOp::Gt => cur > limit,
+        BinaryOp::Ge => cur >= limit,
+        BinaryOp::Eq => cur == limit,
+        BinaryOp::Ne => cur != limit,
+        _ => false,
     };
-    count.filter(|n| n.is_finite() && *n >= 0.0 && *n <= usize::MAX as f64)
-        .map(|n| n as usize)
-        .unwrap_or(huge)
+    if !condition(cur) {
+        return Some(0);
+    }
+    for count in 0..MAX_FLOAT_LOOP_ITERATIONS {
+        cur += step;
+        if !condition(cur) {
+            return Some(count + 1);
+        }
+    }
+    None
 }
 
 fn collect_struct_leaf_slots(
