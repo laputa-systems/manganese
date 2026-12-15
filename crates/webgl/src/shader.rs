@@ -802,30 +802,11 @@ impl Program {
         })
     }
 
-    /// Upload one float, vector or column-major matrix to all declaring stages.
-    pub fn uniform(&mut self, name: &str, data: &[f32]) -> Option<()> {
+    fn update_uniform(&mut self, name: &str, mut update: impl FnMut(&mut Stage, usize, BaseType) -> Option<()>) -> Option<()> {
         let mut found = false;
         for stage in [&mut self.vertex, &mut self.fragment] {
             if let Some((slot, ty, _)) = resolve_uniform_path(stage, name) {
-                if ty.is_sampler() || data.len() != ty.components() {
-                    return None;
-                }
-                if matches!(ty, BaseType::Int | BaseType::IVec(_)) {
-                    for (i, &val) in data.iter().enumerate() {
-                        let lane = i32_to_lane(val.trunc() as i32);
-                        stage.initial_values[slot][i] = lane;
-                        stage.values[slot][i] = lane;
-                    }
-                } else if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
-                    for (i, &val) in data.iter().enumerate() {
-                        let lane = if val != 0. { 1. } else { 0. };
-                        stage.initial_values[slot][i] = lane;
-                        stage.values[slot][i] = lane;
-                    }
-                } else {
-                    stage.initial_values[slot][..data.len()].copy_from_slice(data);
-                    stage.values[slot][..data.len()].copy_from_slice(data);
-                }
+                update(stage, slot, ty)?;
                 found = true;
             }
         }
@@ -835,41 +816,89 @@ impl Program {
         found.then_some(())
     }
 
-    /// Upload one integer or boolean scalar/vector uniform with exact 32-bit integer values.
-    pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
-        let mut found = false;
-        for stage in [&mut self.vertex, &mut self.fragment] {
-            if let Some((slot, ty, _)) = resolve_uniform_path(stage, name) {
-                if ty.is_sampler() {
-                    if data.len() != 1 || data[0] < 0 || data[0] > 1 {
-                        return None;
-                    }
-                    stage.initial_values[slot][0] = data[0] as f32;
-                    stage.values[slot][0] = data[0] as f32;
-                    found = true;
-                    continue;
-                }
-                if !matches!(ty, BaseType::Int | BaseType::IVec(_) | BaseType::Bool | BaseType::BVec(_))
-                    || data.len() != ty.components()
-                {
-                    return None;
-                }
+    /// Upload one float, boolean, vector or column-major matrix to all declaring stages.
+    pub fn uniform(&mut self, name: &str, data: &[f32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if !matches!(ty, BaseType::Float | BaseType::Vec(_) | BaseType::Mat(_) | BaseType::Bool | BaseType::BVec(_))
+                || data.len() != ty.components()
+            {
+                return None;
+            }
+            if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
                 for (i, &val) in data.iter().enumerate() {
-                    let lane = if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
-                        if val != 0 { 1. } else { 0. }
-                    } else {
-                        i32_to_lane(val)
-                    };
+                    let lane = if val != 0. { 1. } else { 0. };
                     stage.initial_values[slot][i] = lane;
                     stage.values[slot][i] = lane;
                 }
-                found = true;
+            } else {
+                stage.initial_values[slot][..data.len()].copy_from_slice(data);
+                stage.values[slot][..data.len()].copy_from_slice(data);
             }
-        }
-        if found {
-            self.cached_fragment = None;
-        }
-        found.then_some(())
+            Some(())
+        })
+    }
+
+    /// Upload a scalar or vector uniform as WebGL `uniform1f` through `uniform4f` do.
+    pub fn uniform_f(&mut self, name: &str, data: &[f32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if !matches!(ty, BaseType::Float | BaseType::Vec(_) | BaseType::Bool | BaseType::BVec(_))
+                || data.len() != ty.components()
+            {
+                return None;
+            }
+            if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
+                for (i, &val) in data.iter().enumerate() {
+                    let lane = if val != 0. { 1. } else { 0. };
+                    stage.initial_values[slot][i] = lane;
+                    stage.values[slot][i] = lane;
+                }
+            } else {
+                stage.initial_values[slot][..data.len()].copy_from_slice(data);
+                stage.values[slot][..data.len()].copy_from_slice(data);
+            }
+            Some(())
+        })
+    }
+
+    /// Upload a 2x2 matrix uniform as WebGL `uniformMatrix2fv` does.
+    pub fn uniform_matrix2(&mut self, name: &str, data: &[f32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if ty != BaseType::Mat(2) || data.len() != 4 {
+                return None;
+            }
+            stage.initial_values[slot][..4].copy_from_slice(data);
+            stage.values[slot][..4].copy_from_slice(data);
+            Some(())
+        })
+    }
+
+    /// Upload one integer or boolean scalar/vector uniform with exact 32-bit integer values.
+    pub fn uniform_i(&mut self, name: &str, data: &[i32]) -> Option<()> {
+        self.update_uniform(name, |stage, slot, ty| {
+            if ty.is_sampler() {
+                if data.len() != 1 || data[0] < 0 {
+                    return None;
+                }
+                stage.initial_values[slot][0] = data[0] as f32;
+                stage.values[slot][0] = data[0] as f32;
+                return Some(());
+            }
+            if !matches!(ty, BaseType::Int | BaseType::IVec(_) | BaseType::Bool | BaseType::BVec(_))
+                || data.len() != ty.components()
+            {
+                return None;
+            }
+            for (i, &val) in data.iter().enumerate() {
+                let lane = if matches!(ty, BaseType::Bool | BaseType::BVec(_)) {
+                    if val != 0 { 1. } else { 0. }
+                } else {
+                    i32_to_lane(val)
+                };
+                stage.initial_values[slot][i] = lane;
+                stage.values[slot][i] = lane;
+            }
+            Some(())
+        })
     }
 
     pub(super) fn vertex(&mut self, texture: &Units, depth_range: [f32; 2], attributes: &[(&str, &[f32])])
@@ -1362,7 +1391,7 @@ mod tests {
             VERTEX,
             "precision highp float;uniform int u;void main(){int a=u+1-u;int b=65536;int c=b*b;gl_FragColor=vec4(float(a)*.5,float(c),0.,1.);}",
         ).unwrap();
-        p.uniform("u", &[16777216.0]).unwrap();
+        p.uniform_i("u", &[16777216]).unwrap();
         assert_eq!(
             p.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], [0., 0.].into_iter()),
             Some([0.5, 0., 0., 1.])
@@ -1415,6 +1444,43 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(draw_test_quad(&mut ctx).is_none());
         assert!(t0.elapsed().as_secs_f64() < 1.0, "struct equality loop took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn uniform_pairings_match_webgl_setter_families() {
+        let vs = "attribute vec2 position;void main(){gl_Position=vec4(position,0.,1.);}";
+        let mut program = Program::link(vs, "precision highp float;uniform int i;void main(){gl_FragColor=vec4(float(i)*.25,0.,0.,1.);}").unwrap();
+        program.uniform_i("i", &[3]).unwrap();
+        assert!(program.uniform("i", &[1.0]).is_none());
+        assert!(program.uniform_f("i", &[1.0]).is_none());
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0.75, 0., 0., 1.])
+        );
+        let mut program = Program::link(vs, "precision highp float;uniform bool b;void main(){gl_FragColor=vec4(b?1.:0.,0.,0.,1.);}").unwrap();
+        program.uniform("b", &[f32::NAN]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([1., 0., 0., 1.])
+        );
+        let mut program = Program::link(vs, "precision highp float;uniform mat2 m;void main(){gl_FragColor=vec4(m[0],m[1]);}").unwrap();
+        assert!(program.uniform_f("m", &[0.25, 0.5, 0.75, 1.0]).is_none());
+        assert!(program.uniform_i("m", &[1, 2, 3, 4]).is_none());
+        assert!(program.uniform_matrix2("m", &[0.25, 0.5, 0.75]).is_none());
+        program.uniform_matrix2("m", &[0.25, 0.5, 0.75, 1.0]).unwrap();
+        assert_eq!(
+            program.fragment(&[None, None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0.25, 0.5, 0.75, 1.])
+        );
+        let mut program = Program::link(vs, "precision highp float;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,vec2(.5));}").unwrap();
+        assert!(program.uniform_i("s", &[-1]).is_none());
+        program.uniform_i("s", &[5]).unwrap();
+        let texture = crate::Texture::rgba8(1, 1, &[255, 128, 64, 255]).unwrap();
+        program.begin_draw();
+        assert_eq!(
+            program.fragment(&[Some(texture), None], [0., 1.], [0.5, 0.5, 0., 1.], true, [0., 0.], std::iter::empty()),
+            Some([0., 0., 0., 1.])
+        );
     }
 
     #[test]

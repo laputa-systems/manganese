@@ -1038,6 +1038,12 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
         ('r8-mat4-attribute',
          'attribute mat4 position;varying highp vec4 v;void main(){v=vec4(position[0].x*.5+.5,position[1].x,position[2].x*.5+.5,position[3].w);gl_Position=vec4(position[0].xy,0.,1.);}',
          f('gl_FragColor=v;', 'varying highp vec4 v;'), ''),
+        ('r8-uniform-i1-decimal', vs,
+         f('gl_FragColor=vec4(float(u)*.25,0.,0.,1.);', 'uniform int u;'), 'i1:u=3.9'),
+        ('r8-uniform-i1-nan', vs,
+         f('gl_FragColor=vec4(float(u)*.25,0.,0.,1.);', 'uniform int u;'), 'i1:u=NaN'),
+        ('r8-uniform-f1-bool-nan', vs,
+         f('gl_FragColor=vec4(u?1.:0.,0.,0.,1.);', 'uniform bool u;'), 'f1:u=NaN'),
     ]
     for name, v, frag, uni in cases:
         yield name, value_request(v, frag, uni)

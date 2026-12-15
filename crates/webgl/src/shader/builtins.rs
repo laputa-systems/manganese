@@ -343,8 +343,8 @@ pub(super) fn call_builtin(
                 ty: BaseType::Vec(4),
                 precision: sp,
                 eval: Box::new(move |v: &[Value], texture: &Units| {
-                    let unit = (v[s][0] as usize).min(1);
-                    let pixel = texture[unit].as_ref()
+                    let unit = v[s][0];
+                    let pixel = match unit { u if u == 0. => texture[0].as_ref(), u if u == 1. => texture[1].as_ref(), _ => None }
                         .map_or([0., 0., 0., 1.], |level| level.sample([v[uv][0], v[uv][1]]));
                     lanes(4, |i| pixel[i])
                 }),
@@ -360,9 +360,9 @@ pub(super) fn call_builtin(
                 ty: BaseType::Vec(4),
                 precision: sp,
                 eval: Box::new(move |v: &[Value], texture: &Units| {
-                    let unit = (v[s][0] as usize).min(1);
+                    let unit = v[s][0];
                     let q = v[uv][n - 1];
-                    let pixel = texture[unit].as_ref()
+                    let pixel = match unit { u if u == 0. => texture[0].as_ref(), u if u == 1. => texture[1].as_ref(), _ => None }
                         .map_or([0., 0., 0., 1.], |level| level.sample([v[uv][0] / q, v[uv][1] / q]));
                     lanes(4, |i| pixel[i])
                 }),
@@ -386,8 +386,8 @@ pub(super) fn call_builtin(
                 ty: BaseType::Vec(4),
                 precision: sp,
                 eval: Box::new(move |v: &[Value], texture: &Units| {
-                    let unit = (v[s][0] as usize).min(1);
-                    let pixel = texture[unit].as_ref()
+                    let unit = v[s][0];
+                    let pixel = match unit { u if u == 0. => texture[0].as_ref(), u if u == 1. => texture[1].as_ref(), _ => None }
                         .map_or([0., 0., 0., 1.], |level| level.sample([v[uv][0], v[uv][1]]));
                     lanes(4, |i| pixel[i])
                 }),
@@ -399,9 +399,9 @@ pub(super) fn call_builtin(
                 ty: BaseType::Vec(4),
                 precision: sp,
                 eval: Box::new(move |v: &[Value], texture: &Units| {
-                    let unit = (v[s][0] as usize).min(1);
+                    let unit = v[s][0];
                     let q = v[uv][n - 1];
-                    let pixel = texture[unit].as_ref()
+                    let pixel = match unit { u if u == 0. => texture[0].as_ref(), u if u == 1. => texture[1].as_ref(), _ => None }
                         .map_or([0., 0., 0., 1.], |level| level.sample([v[uv][0] / q, v[uv][1] / q]));
                     lanes(4, |i| pixel[i])
                 }),
