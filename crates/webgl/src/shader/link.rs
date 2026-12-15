@@ -28,6 +28,18 @@ fn check_interface_match(
     fs: VarDesc<'_>,
     check_precision: bool,
 ) -> Result<(), String> {
+    check_interface_match_inner(kind, root_name, member_path, vs, fs, check_precision, None)
+}
+
+fn check_interface_match_inner(
+    kind: &str,
+    root_name: &str,
+    member_path: Option<&str>,
+    vs: VarDesc<'_>,
+    fs: VarDesc<'_>,
+    check_precision: bool,
+    field_name_err: Option<&str>,
+) -> Result<(), String> {
     let target = match member_path {
         Some(path) => format!("{kind} '{root_name}' member '{path}'"),
         None => format!("{kind} '{root_name}'"),
@@ -49,7 +61,12 @@ fn check_interface_match(
         return Err(format!("Array sizes of {target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 4. Precision (for uniforms, non-struct, non-bool)
+    // 4. Field name (checked after type/array, before precision, matching ANGLE)
+    if let Some(parent_target) = field_name_err {
+        return Err(format!("Field names of {parent_target} differ between VERTEX and FRAGMENT shaders.\n"));
+    }
+
+    // 5. Precision (for uniforms, non-struct, non-bool)
     if check_precision
         && !both_struct
         && !matches!(vs.ty, BaseType::Bool | BaseType::BVec(_))
@@ -58,7 +75,7 @@ fn check_interface_match(
         return Err(format!("Precisions of {target} differ between VERTEX and FRAGMENT shaders.\n"));
     }
 
-    // 5. Struct name, field count, then each field recursively by structure
+    // 6. Struct name, field count, then each field recursively by structure
     if let (BaseType::Struct(v_id), BaseType::Struct(f_id)) = (vs.ty, fs.ty) {
         let v_def = &vs.structs[v_id];
         let f_def = &fs.structs[f_id];
@@ -73,8 +90,8 @@ fn check_interface_match(
                 Some(p) => format!("{p}.{}", vf.name),
                 None => format!("{root_name}.{}", vf.name),
             };
-            // ANGLE checks field type/array/precision before field name mismatch
-            check_interface_match(
+            let name_mismatch = (vf.name != ff.name).then_some(target.as_str());
+            check_interface_match_inner(
                 kind,
                 root_name,
                 Some(&child_path),
@@ -91,10 +108,8 @@ fn check_interface_match(
                     structs: fs.structs,
                 },
                 check_precision,
+                name_mismatch,
             )?;
-            if vf.name != ff.name {
-                return Err(format!("Field names of {target} differ between VERTEX and FRAGMENT shaders.\n"));
-            }
         }
     }
 

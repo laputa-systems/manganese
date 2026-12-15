@@ -193,7 +193,6 @@ pub(super) enum ExprKind {
     IntLit(String),
     FloatLit(String),
     Ident(String),
-    Paren(Box<Expr>),
     Unary { op: UnaryOp, op_loc: Loc, expr: Box<Expr> },
     PostIncDec { inc: bool, op_loc: Loc, expr: Box<Expr> },
     Binary { op: BinaryOp, op_loc: Loc, lhs: Box<Expr>, rhs: Box<Expr> },

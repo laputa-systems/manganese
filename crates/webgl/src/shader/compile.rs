@@ -982,47 +982,7 @@ impl<'a> Compiler<'a> {
                 Some(())
             }
             Stmt::If { cond, close_loc, then_branch, else_branch } => {
-                let cv = self.compile_expr(cond, code)?;
-                if cv.ty != BaseType::Bool {
-                    self.diagnostics.error(*close_loc, "boolean expression expected", "");
-                    self.diagnostics.error(*close_loc, "boolean expression expected", "");
-                    return None;
-                }
-                let saved_used = self.current_used_globals.clone();
-                let mut then_code = Vec::new();
-                self.compile_stmt(then_branch, &mut then_code)?;
-                let then_used = std::mem::replace(&mut self.current_used_globals, saved_used.clone());
-
-                let mut else_code = Vec::new();
-                if let Some(eb) = else_branch {
-                    self.compile_stmt(eb, &mut else_code)?;
-                }
-                let else_used = std::mem::replace(&mut self.current_used_globals, saved_used);
-
-                match cv.const_val.and_then(ConstVal::as_bool) {
-                    Some(false) => {
-                        for name in then_used {
-                            if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
-                                self.current_used_globals.insert(name);
-                            }
-                        }
-                        self.current_used_globals.extend(else_used);
-                    }
-                    Some(true) => {
-                        self.current_used_globals.extend(then_used);
-                        for name in else_used {
-                            if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
-                                self.current_used_globals.insert(name);
-                            }
-                        }
-                    }
-                    None => {
-                        self.current_used_globals.extend(then_used);
-                        self.current_used_globals.extend(else_used);
-                    }
-                }
-                code.push(Op::Branch(cv.slot, then_code, else_code));
-                Some(())
+                self.compile_if(cond, *close_loc, then_branch, else_branch.as_deref(), code)
             }
             Stmt::While { loc, cond, .. } => {
                 self.diagnostics.error(*loc, "This type of loop is not allowed", "while");
@@ -1098,6 +1058,58 @@ impl<'a> Compiler<'a> {
                 Some(())
             }
         }
+    }
+
+    #[inline(never)]
+    fn compile_if(
+        &mut self,
+        cond: &'a Expr,
+        close_loc: Loc,
+        then_branch: &'a Stmt,
+        else_branch: Option<&'a Stmt>,
+        code: &mut Vec<Op>,
+    ) -> Option<()> {
+        let cv = self.compile_expr(cond, code)?;
+        if cv.ty != BaseType::Bool {
+            self.diagnostics.error(close_loc, "boolean expression expected", "");
+            self.diagnostics.error(close_loc, "boolean expression expected", "");
+            return None;
+        }
+        let saved_used = self.current_used_globals.clone();
+        let mut then_code = Vec::new();
+        self.compile_stmt(then_branch, &mut then_code)?;
+        let then_used = std::mem::replace(&mut self.current_used_globals, saved_used.clone());
+
+        let mut else_code = Vec::new();
+        if let Some(eb) = else_branch {
+            self.compile_stmt(eb, &mut else_code)?;
+        }
+        let else_used = std::mem::replace(&mut self.current_used_globals, saved_used);
+
+        match cv.const_val.and_then(ConstVal::as_bool) {
+            Some(false) => {
+                for name in then_used {
+                    if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
+                        self.current_used_globals.insert(name);
+                    }
+                }
+                self.current_used_globals.extend(else_used);
+            }
+            Some(true) => {
+                self.current_used_globals.extend(then_used);
+                for name in else_used {
+                    if self.stage.vars.get(&name).is_some_and(|v| v.storage == Storage::Varying) {
+                        self.current_used_globals.insert(name);
+                    }
+                }
+            }
+            None => {
+                self.current_used_globals.extend(then_used);
+                self.current_used_globals.extend(else_used);
+            }
+        }
+        code.push(Op::Branch(cv.slot, then_code, else_code));
+        Some(())
     }
 
     fn compile_for(
@@ -1389,7 +1401,6 @@ impl<'a> Compiler<'a> {
 
     fn compile_expr(&mut self, expr: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
         match &expr.kind {
-            ExprKind::Paren(inner) => self.compile_expr(inner, code),
             ExprKind::BoolLit(b) => {
                 let slot = self.alloc();
                 self.stage.values[slot][0] = if *b { 1. } else { 0. };
@@ -1486,15 +1497,54 @@ impl<'a> Compiler<'a> {
                     cmp_lhs: None,
                 })
             }
-            ExprKind::Unary { op, op_loc, expr: inner } => {
+            ExprKind::Unary { op, op_loc, expr: inner } => self.compile_unary(*op, *op_loc, inner, code),
+            ExprKind::PostIncDec { inc, op_loc, expr: inner } => self.compile_post_incdec(*inc, *op_loc, inner, code),
+            ExprKind::Assign { op, op_loc, lhs, rhs } => self.compile_assign(*op, *op_loc, lhs, rhs, code),
+            ExprKind::Binary { op, op_loc, lhs, rhs } => {
+                let l = self.compile_expr(lhs, code)?;
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let start = code.len();
+                    let r = self.compile_expr(rhs, code)?;
+                    let rhs_code = code.split_off(start);
+                    let (yes, no) = if *op == BinaryOp::And { (rhs_code, Vec::new()) } else { (Vec::new(), rhs_code) };
+                    code.push(Op::Branch(l.slot, yes, no));
+                    return self.compile_binary(*op, *op_loc, l, r, code);
+                }
+                let r = self.compile_expr(rhs, code)?;
+                self.compile_binary(*op, *op_loc, l, r, code)
+            }
+            ExprKind::Ternary { cond, q_loc, yes, no } => self.compile_ternary(cond, *q_loc, yes, no, code),
+            ExprKind::Index { base, bracket_loc, index } => self.compile_index(base, *bracket_loc, index, code),
+            ExprKind::Field { base, field, field_loc } => self.compile_field(base, field, *field_loc, code),
+            ExprKind::Call { name, name_loc, args } => self.compile_call(name, *name_loc, args, code),
+        }
+    }
+
+    #[inline(never)]
+    fn compile_unary(&mut self, op: UnaryOp, op_loc: Loc, inner: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
                 match op {
                     UnaryOp::PreInc | UnaryOp::PreDec => {
-                        let inc = *op == UnaryOp::PreInc;
+                        let mut chain = vec![(op, op_loc)];
+                        let mut cur = inner;
+                        while let ExprKind::Unary { op: u @ (UnaryOp::PreInc | UnaryOp::PreDec), op_loc: uloc, expr: next } = &cur.kind {
+                            chain.push((*u, *uloc));
+                            cur = next;
+                        }
+                        if chain.len() > 1 {
+                            let (inner_op, inner_loc) = chain.pop().unwrap();
+                            let _ = self.compile_unary(inner_op, inner_loc, cur, code);
+                            for (u, uloc) in chain.into_iter().rev() {
+                                let tok = if u == UnaryOp::PreInc { "++" } else { "--" };
+                                self.diagnostics.error(uloc, "l-value required", tok);
+                            }
+                            return None;
+                        }
+                        let inc = op == UnaryOp::PreInc;
                         let op_tok = if inc { "++" } else { "--" };
-                        let (target, info) = self.resolve_lvalue(inner, *op_loc, op_tok, None, true, code)?;
+                        let (target, info) = self.resolve_lvalue(inner, op_loc, op_tok, None, true, code)?;
                         if !matches!(info.ty, BaseType::Int | BaseType::Float | BaseType::Vec(_) | BaseType::IVec(_) | BaseType::Mat(_)) {
                             self.diagnostics.error(
-                                *op_loc,
+                                op_loc,
                                 &format!(
                                     "wrong operand type - no operation '{op_tok}' exists that takes an operand of type {} (or there is no acceptable conversion)",
                                     info.angle_type(&self.stage.structs),
@@ -1517,7 +1567,7 @@ impl<'a> Compiler<'a> {
                         let arg = self.compile_expr(inner, code)?;
                         if arg.ty != BaseType::Bool || arg.array_len.is_some() {
                             self.diagnostics.error(
-                                *op_loc,
+                                op_loc,
                                 &format!(
                                     "wrong operand type - no operation '!' exists that takes an operand of type {} (or there is no acceptable conversion)",
                                     arg.angle_type(&self.stage.structs),
@@ -1537,54 +1587,65 @@ impl<'a> Compiler<'a> {
                         Some(out)
                     }
                     UnaryOp::Neg | UnaryOp::Pos => {
-                        let arg = self.compile_expr(inner, code)?;
-                        let tok = if *op == UnaryOp::Neg { "-" } else { "+" };
-                        if !matches!(arg.ty, BaseType::Int | BaseType::Float | BaseType::Vec(_) | BaseType::IVec(_) | BaseType::Mat(_))
-                            || arg.array_len.is_some()
-                        {
-                            self.diagnostics.error(
-                                *op_loc,
-                                &format!(
-                                    "wrong operand type - no operation '{tok}' exists that takes an operand of type {} (or there is no acceptable conversion)",
-                                    arg.angle_type(&self.stage.structs),
-                                ),
-                                tok,
-                            );
-                            return None;
+                        let mut chain = vec![(op, op_loc)];
+                        let mut cur = inner;
+                        while let ExprKind::Unary { op: u @ (UnaryOp::Neg | UnaryOp::Pos), op_loc: uloc, expr: next } = &cur.kind {
+                            chain.push((*u, *uloc));
+                            cur = next;
                         }
-                        if *op == UnaryOp::Pos {
-                            let mut out = arg;
-                            out.var = None;
-                            out.storage = None;
-                            out.cmp_lhs = None;
-                            return Some(out);
+                        let mut arg = self.compile_expr(cur, code)?;
+                        for (u, uloc) in chain.into_iter().rev() {
+                            let tok = if u == UnaryOp::Neg { "-" } else { "+" };
+                            if !matches!(arg.ty, BaseType::Int | BaseType::Float | BaseType::Vec(_) | BaseType::IVec(_) | BaseType::Mat(_))
+                                || arg.array_len.is_some()
+                            {
+                                self.diagnostics.error(
+                                    uloc,
+                                    &format!(
+                                        "wrong operand type - no operation '{tok}' exists that takes an operand of type {} (or there is no acceptable conversion)",
+                                        arg.angle_type(&self.stage.structs),
+                                    ),
+                                    tok,
+                                );
+                                return None;
+                            }
+                            if u == UnaryOp::Pos {
+                                arg.var = None;
+                                arg.storage = None;
+                                arg.cmp_lhs = None;
+                            } else {
+                                let n = arg.ty.components();
+                                let prev = arg;
+                                let mut out = self.emit(code, prev.ty, move |v, _| lanes(n, |i| -v[prev.slot][i]));
+                                out.precision = prev.precision;
+                                out.is_const = prev.is_const;
+                                out.non_const_var = prev.non_const_var;
+                                out.const_val = match prev.const_val {
+                                    Some(ConstVal::Int(mut a, len)) => {
+                                        for x in &mut a[..len] { *x = x.wrapping_neg(); }
+                                        Some(ConstVal::Int(a, len))
+                                    }
+                                    Some(ConstVal::Float(mut a, len)) => {
+                                        for x in &mut a[..len] { *x = -*x; }
+                                        Some(ConstVal::Float(a, len))
+                                    }
+                                    _ => None,
+                                };
+                                arg = out;
+                            }
                         }
-                        let n = arg.ty.components();
-                        let mut out = self.emit(code, arg.ty, move |v, _| lanes(n, |i| -v[arg.slot][i]));
-                        out.precision = arg.precision;
-                        out.is_const = arg.is_const;
-                        out.non_const_var = arg.non_const_var;
-                        out.const_val = match arg.const_val {
-                            Some(ConstVal::Int(mut a, len)) => {
-                                for x in &mut a[..len] { *x = x.wrapping_neg(); }
-                                Some(ConstVal::Int(a, len))
-                            }
-                            Some(ConstVal::Float(mut a, len)) => {
-                                for x in &mut a[..len] { *x = -*x; }
-                                Some(ConstVal::Float(a, len))
-                            }
-                            _ => None,
-                        };
-                        Some(out)
+                        Some(arg)
                     }
                 }
-            }
-            ExprKind::PostIncDec { inc, op_loc, expr: inner } => {
-                let op_tok = if *inc { "++" } else { "--" };
-                let (target, info) = self.resolve_lvalue(inner, *op_loc, op_tok, None, false, code)?;
+    }
+
+    #[inline(never)]
+    fn compile_post_incdec(&mut self, inc: bool, op_loc: Loc, inner: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
+                let op_tok = if inc { "++" } else { "--" };
+                let (target, info) = self.resolve_lvalue(inner, op_loc, op_tok, None, false, code)?;
                 if !matches!(info.ty, BaseType::Int | BaseType::Float | BaseType::Vec(_) | BaseType::IVec(_) | BaseType::Mat(_)) {
                     self.diagnostics.error(
-                        *op_loc,
+                        op_loc,
                         &format!(
                             "wrong operand type - no operation '{op_tok}' exists that takes an operand of type {} (or there is no acceptable conversion)",
                             info.angle_type(&self.stage.structs),
@@ -1596,7 +1657,7 @@ impl<'a> Compiler<'a> {
                 let old_slot = self.read_lvalue(&target, info.ty, code);
                 let saved = self.alloc();
                 code.push(Op::Copy { dst: saved, src: old_slot, count: 1 });
-                let delta = if *inc { 1. } else { -1. };
+                let delta = if inc { 1. } else { -1. };
                 let n = info.ty.components();
                 let new_expr = self.emit(code, info.ty, move |v, _| lanes(n, |i| v[saved][i] + delta));
                 self.write_lvalue(&target, new_expr.slot, code);
@@ -1613,19 +1674,36 @@ impl<'a> Compiler<'a> {
                     non_const_var: info.non_const_var,
                     cmp_lhs: None,
                 })
-            }
-            ExprKind::Assign { op, op_loc, lhs, rhs } => {
-                if *op == AssignOp::Mod {
-                    self.diagnostics.error(*op_loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%=");
+    }
+
+    #[inline(never)]
+    fn compile_assign(&mut self, op: AssignOp, op_loc: Loc, lhs: &'a Expr, rhs: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
+                if op == AssignOp::Mod {
+                    self.diagnostics.error(op_loc, "integer modulus operator supported in GLSL ES 3.00 and above only", "%=");
                     return None;
                 }
-                let (target, linfo) = self.resolve_lvalue(lhs, *op_loc, "assign", None, false, code)?;
+                let Some((target, linfo)) = self.resolve_lvalue(lhs, op_loc, "assign", None, false, code) else {
+                    if let ExprKind::Ident(name) = &lhs.kind
+                        && let Some(var) = self.lookup_var(name).cloned()
+                        && var.ty.is_sampler()
+                    {
+                        let rval = self.compile_expr(rhs, code)?;
+                        let lstr = format_angle_type(var.ty, var.precision, false, Some(var.storage), &self.stage.structs);
+                        self.diagnostics.error(op_loc, "Invalid operation for variables with an opaque type", op.as_str());
+                        self.diagnostics.error(
+                            op_loc,
+                            &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
+                            "assign",
+                        );
+                    }
+                    return None;
+                };
                 let rval = self.compile_expr(rhs, code)?;
                 if linfo.ty.is_sampler() || rval.ty.is_sampler() {
                     let lstr = linfo.angle_type(&self.stage.structs);
-                    self.diagnostics.error(*op_loc, "Invalid operation for variables with an opaque type", op.as_str());
+                    self.diagnostics.error(op_loc, "Invalid operation for variables with an opaque type", op.as_str());
                     self.diagnostics.error(
-                        *op_loc,
+                        op_loc,
                         &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
                         "assign",
                     );
@@ -1633,22 +1711,22 @@ impl<'a> Compiler<'a> {
                 }
                 if let BaseType::Struct(id) = linfo.ty && self.stage.structs[id].contains_array {
                     let lstr = linfo.angle_type(&self.stage.structs);
-                    self.diagnostics.error(*op_loc, "undefined operation for structs containing arrays", "=");
+                    self.diagnostics.error(op_loc, "undefined operation for structs containing arrays", "=");
                     self.diagnostics.error(
-                        *op_loc,
+                        op_loc,
                         &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
                         "assign",
                     );
                     return None;
                 }
-                if *op == AssignOp::Assign {
+                if op == AssignOp::Assign {
                     if rval.ty != linfo.ty || rval.array_len != linfo.array_len {
                         let lstr = linfo.angle_type(&self.stage.structs);
                         if rval.ty.components() != linfo.ty.components() && !matches!(linfo.ty, BaseType::Struct(_)) {
-                            self.diagnostics.error(*op_loc, "dimension mismatch", "=");
+                            self.diagnostics.error(op_loc, "dimension mismatch", "=");
                         }
                         self.diagnostics.error(
-                            *op_loc,
+                            op_loc,
                             &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
                             "assign",
                         );
@@ -1661,7 +1739,6 @@ impl<'a> Compiler<'a> {
                     out.var = None;
                     return Some(out);
                 }
-                // Compound assignment: +=, -=, *=, /=
                 let bin_op = match op {
                     AssignOp::Add => BinaryOp::Add,
                     AssignOp::Sub => BinaryOp::Sub,
@@ -1690,52 +1767,41 @@ impl<'a> Compiler<'a> {
                 if !compatible {
                     let lstr = linfo.angle_type(&self.stage.structs);
                     if rval.ty.components() != linfo.ty.components() {
-                        self.diagnostics.error(*op_loc, "dimension mismatch", "=");
+                        self.diagnostics.error(op_loc, "dimension mismatch", "=");
                     }
                     self.diagnostics.error(
-                        *op_loc,
+                        op_loc,
                         &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
                         "assign",
                     );
                     return None;
                 }
-                let computed = self.compile_binary(bin_op, *op_loc, old_expr, rval, code)?;
+                let computed = self.compile_binary(bin_op, op_loc, old_expr, rval, code)?;
                 self.write_lvalue(&target, computed.slot, code);
                 Some(computed)
-            }
-            ExprKind::Binary { op, op_loc, lhs, rhs } => {
-                let l = self.compile_expr(lhs, code)?;
-                if matches!(op, BinaryOp::And | BinaryOp::Or) {
-                    let start = code.len();
-                    let r = self.compile_expr(rhs, code)?;
-                    let rhs_code = code.split_off(start);
-                    let (yes, no) = if *op == BinaryOp::And { (rhs_code, Vec::new()) } else { (Vec::new(), rhs_code) };
-                    code.push(Op::Branch(l.slot, yes, no));
-                    return self.compile_binary(*op, *op_loc, l, r, code);
-                }
-                let r = self.compile_expr(rhs, code)?;
-                self.compile_binary(*op, *op_loc, l, r, code)
-            }
-            ExprKind::Ternary { cond, q_loc, yes, no } => {
+    }
+
+    #[inline(never)]
+    fn compile_ternary(&mut self, cond: &'a Expr, q_loc: Loc, yes: &'a Expr, no: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
                 let c = self.compile_expr(cond, code)?;
                 if c.ty != BaseType::Bool || c.array_len.is_some() {
-                    self.diagnostics.error(*q_loc, "boolean expression expected", "");
-                    self.diagnostics.error(*q_loc, "boolean expression expected", "");
+                    self.diagnostics.error(q_loc, "boolean expression expected", "");
+                    self.diagnostics.error(q_loc, "boolean expression expected", "");
                     return None;
                 }
                 let y = self.compile_expr(yes, code)?;
                 let n = self.compile_expr(no, code)?;
                 if matches!(y.ty, BaseType::Struct(_)) || matches!(n.ty, BaseType::Struct(_)) {
-                    self.diagnostics.error(*q_loc, "ternary operator is not allowed for structures in ESSL 1.0 and webgl", "?:");
+                    self.diagnostics.error(q_loc, "ternary operator is not allowed for structures in ESSL 1.0 and webgl", "?:");
                     return None;
                 }
                 if y.ty.is_sampler() || n.ty.is_sampler() {
-                    self.diagnostics.error(*q_loc, "ternary operator is not allowed for opaque types", "?:");
+                    self.diagnostics.error(q_loc, "ternary operator is not allowed for opaque types", "?:");
                     return None;
                 }
                 if y.ty != n.ty || y.array_len != n.array_len {
                     self.diagnostics.error(
-                        *q_loc,
+                        q_loc,
                         &format!(
                             "mismatching ternary operator operand types '{} and '{}'",
                             y.angle_type(&self.stage.structs),
@@ -1753,12 +1819,14 @@ impl<'a> Compiler<'a> {
                     out.const_val = if b { y.const_val } else { n.const_val };
                 }
                 Some(out)
-            }
-            ExprKind::Index { base, bracket_loc, index } => {
+    }
+
+    #[inline(never)]
+    fn compile_index(&mut self, base: &'a Expr, bracket_loc: Loc, index: &'a Expr, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
                 let b = self.compile_expr(base, code)?;
                 let idx = self.compile_expr(index, code)?;
                 if idx.ty != BaseType::Int || idx.array_len.is_some() {
-                    self.diagnostics.error(*bracket_loc, "integer expression required", "[]");
+                    self.diagnostics.error(bracket_loc, "integer expression required", "[]");
                     return None;
                 }
                 if let Some(len) = b.array_len {
@@ -1766,12 +1834,12 @@ impl<'a> Compiler<'a> {
                     let dynamic_vs_uniform = self.vertex && b.storage == Some(Storage::Uniform);
                     if let Some(val) = idx.const_val.and_then(ConstVal::as_int) {
                         if val < 0 {
-                            self.diagnostics.error(*bracket_loc, "index expression is negative", "[]");
+                            self.diagnostics.error(bracket_loc, "index expression is negative", "[]");
                             return None;
                         }
                         let i = val as usize;
                         if i >= len {
-                            self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(bracket_loc, "array index out of range", "[]");
                             return None;
                         }
                         let offset = i.saturating_mul(elem_slots);
@@ -1825,12 +1893,12 @@ impl<'a> Compiler<'a> {
                 if let BaseType::Mat(n) = b.ty {
                     if let Some(val) = idx.const_val.and_then(ConstVal::as_int) {
                         if val < 0 {
-                            self.diagnostics.error(*bracket_loc, "index expression is negative", "[]");
+                            self.diagnostics.error(bracket_loc, "index expression is negative", "[]");
                             return None;
                         }
                         let col = val as usize;
                         if col >= n {
-                            self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(bracket_loc, "array index out of range", "[]");
                             return None;
                         }
                         let mut out = self.emit(code, BaseType::Vec(n), move |v, _| lanes(n, |i| v[b.slot][col * n + i]));
@@ -1860,12 +1928,12 @@ impl<'a> Compiler<'a> {
                     let elem_ty = b.ty.scalar_base().unwrap();
                     if let Some(val) = idx.const_val.and_then(ConstVal::as_int) {
                         if val < 0 {
-                            self.diagnostics.error(*bracket_loc, "index expression is negative", "[]");
+                            self.diagnostics.error(bracket_loc, "index expression is negative", "[]");
                             return None;
                         }
                         let i = val as usize;
                         if i >= n {
-                            self.diagnostics.error(*bracket_loc, "array index out of range", "[]");
+                            self.diagnostics.error(bracket_loc, "array index out of range", "[]");
                             return None;
                         }
                         let mut out = self.emit(code, elem_ty, move |v, _| lanes(1, |_| v[b.slot][i]));
@@ -1892,17 +1960,19 @@ impl<'a> Compiler<'a> {
                     out.non_const_var = b.non_const_var;
                     return Some(out);
                 }
-                self.diagnostics.error(*bracket_loc, "left of '[' is not of type array, matrix, or vector", "[]");
+                self.diagnostics.error(bracket_loc, "left of '[' is not of type array, matrix, or vector", "[]");
                 None
-            }
-            ExprKind::Field { base, field, field_loc } => {
+    }
+
+    #[inline(never)]
+    fn compile_field(&mut self, base: &'a Expr, field: &str, field_loc: Loc, code: &mut Vec<Op>) -> Option<ValExpr<'a>> {
                 let b = self.compile_expr(base, code)?;
                 if b.array_len.is_some() {
-                    self.diagnostics.error(*field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
+                    self.diagnostics.error(field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
                     return None;
                 }
                 if let BaseType::Struct(id) = b.ty {
-                    let (offset, f) = self.find_struct_field(id, field, *field_loc)?;
+                    let (offset, f) = self.find_struct_field(id, field, field_loc)?;
                     let sc = checked_slot_count(f.ty, f.array_len, &self.stage.structs).unwrap_or(1).max(1);
                     let slot = if b.slot + offset + sc <= self.stage.values.len() {
                         b.slot + offset
@@ -1924,10 +1994,10 @@ impl<'a> Compiler<'a> {
                     });
                 }
                 let Some(n) = b.ty.vector_len() else {
-                    self.diagnostics.error(*field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
+                    self.diagnostics.error(field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
                     return None;
                 };
-                let indices = self.parse_swizzle(field, n, *field_loc)?;
+                let indices = self.parse_swizzle(field, n, field_loc)?;
                 let scalar = b.ty.scalar_base().unwrap();
                 let res_ty = BaseType::make_vec(scalar, indices.len());
                 let idx_clone = indices.clone();
@@ -1956,11 +2026,6 @@ impl<'a> Compiler<'a> {
                     None => None,
                 };
                 Some(out)
-            }
-            ExprKind::Call { name, name_loc, args } => {
-                self.compile_call(name, *name_loc, args, code)
-            }
-        }
     }
 
     fn find_struct_field(&mut self, struct_id: usize, name: &str, loc: Loc) -> Option<(usize, StructField)> {
@@ -2564,8 +2629,10 @@ impl<'a> Compiler<'a> {
         is_prefix_incdec: bool,
         code: &mut Vec<Op>,
     ) -> Option<(LValueTarget, ValExpr<'a>)> {
-        let res = self.resolve_lvalue_inner(expr, op_loc, op_tok, is_prefix_incdec, code);
+        let mut is_loop_idx = false;
+        let res = self.resolve_lvalue_inner(expr, op_loc, op_tok, is_prefix_incdec, &mut is_loop_idx, code);
         if res.is_none()
+            && !is_loop_idx
             && let Some(fn_name) = out_fn_name
         {
             self.diagnostics.error(op_loc, "Constant value cannot be passed for 'out' or 'inout' parameters.", fn_name);
@@ -2579,10 +2646,10 @@ impl<'a> Compiler<'a> {
         op_loc: Loc,
         op_tok: &str,
         is_prefix_incdec: bool,
+        is_loop_idx: &mut bool,
         code: &mut Vec<Op>,
     ) -> Option<(LValueTarget, ValExpr<'a>)> {
         match &expr.kind {
-            ExprKind::Paren(inner) => self.resolve_lvalue_inner(inner, op_loc, op_tok, is_prefix_incdec, code),
             ExprKind::Ident(name) => {
                 let Some(var) = self.lookup_var(name).cloned() else {
                     self.diagnostics.error(expr.loc, "undeclared identifier", name);
@@ -2590,6 +2657,7 @@ impl<'a> Compiler<'a> {
                 };
                 match var.storage {
                     Storage::Index => {
+                        *is_loop_idx = true;
                         self.diagnostics.error(expr.loc, "Loop index cannot be statically assigned to within the body of the loop", name);
                         return None;
                     }
@@ -2641,7 +2709,7 @@ impl<'a> Compiler<'a> {
                 Some((LValueTarget::Static { slot, slot_count: var.slot_count }, info))
             }
             ExprKind::Field { base, field, field_loc } => {
-                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_prefix_incdec, code)?;
+                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code)?;
                 if base_info.array_len.is_some() {
                     self.diagnostics.error(*field_loc, "field selection requires structure, vector, or matrix on left hand side", field);
                     return None;
@@ -2728,7 +2796,7 @@ impl<'a> Compiler<'a> {
                 Some((target, info))
             }
             ExprKind::Index { base, bracket_loc, index } => {
-                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_prefix_incdec, code)?;
+                let (base_target, base_info) = self.resolve_lvalue_inner(base, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code)?;
                 let idx = self.compile_expr(index, code)?;
                 if idx.ty != BaseType::Int || idx.array_len.is_some() {
                     self.diagnostics.error(*bracket_loc, "integer expression required", "[]");

@@ -4,7 +4,7 @@ use super::ast::*;
 use super::types::{BaseType, Precision};
 use std::collections::HashMap;
 
-const MAX_PARSE_DEPTH: usize = 256;
+const MAX_PARSE_DEPTH: usize = 208;
 
 pub(super) struct Parser<'a> {
     rest: &'a [Token],
@@ -24,6 +24,9 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !p.rest.is_empty() {
             items.push(p.parse_top_item()?);
+        }
+        if items.is_empty() {
+            return p.syntax();
         }
         Some(items)
     }
@@ -191,7 +194,7 @@ impl<'a> Parser<'a> {
 
     fn parse_type_spec(&mut self, inside_struct: bool) -> Option<TypeSpec> {
         let prec = self.parse_precision_opt();
-        let tok = self.peek()?;
+        let Some(tok) = self.peek() else { return self.syntax(); };
         if tok.text == "struct" {
             let struct_tok = self.next_token()?;
             if inside_struct {
@@ -400,7 +403,7 @@ impl<'a> Parser<'a> {
         if depth > MAX_PARSE_DEPTH {
             return None;
         }
-        let tok = self.peek()?;
+        let Some(tok) = self.peek() else { return self.syntax(); };
         match tok.text.as_str() {
             ";" => {
                 self.next_token()?;
@@ -433,57 +436,8 @@ impl<'a> Parser<'a> {
                 self.diagnostics.error(t.loc, "Cannot be qualified as invariant.", "invariant");
                 None
             }
-            "if" => {
-                self.next_token()?;
-                self.expect("(")?;
-                let cond = self.parse_expr(0)?;
-                let close_loc = self.peek().map_or(self.eof.loc, |t| t.loc);
-                self.expect(")")?;
-                let then_branch = Box::new(self.parse_stmt(depth + 1)?);
-                let else_branch = if self.eat("else") {
-                    Some(Box::new(self.parse_stmt(depth + 1)?))
-                } else {
-                    None
-                };
-                Some(Stmt::If {
-                    cond,
-                    close_loc,
-                    then_branch,
-                    else_branch,
-                })
-            }
-            "for" => {
-                let loc = self.next_token()?.loc;
-                self.expect("(")?;
-                self.push_scope();
-                let init = if self.eat(";") {
-                    None
-                } else if self.starts_local_decl() {
-                    let decl = self.parse_local_var_decl()?;
-                    Some(Box::new(ForInit::Decl(decl)))
-                } else {
-                    let _ = self.parse_expr(0)?;
-                    self.expect(";")?;
-                    Some(Box::new(ForInit::Expr))
-                };
-                let cond = if self.eat(";") {
-                    None
-                } else {
-                    let e = self.parse_expr(0)?;
-                    self.expect(";")?;
-                    Some(e)
-                };
-                let step = if self.eat(")") {
-                    None
-                } else {
-                    let e = self.parse_expr(0)?;
-                    self.expect(")")?;
-                    Some(e)
-                };
-                let body = Box::new(self.parse_stmt(depth + 1)?);
-                self.pop_scope();
-                Some(Stmt::For { loc, init, cond, step, body })
-            }
+            "if" => self.parse_if_stmt(depth),
+            "for" => self.parse_for_stmt(depth),
             "while" => {
                 let loc = self.next_token()?.loc;
                 self.expect("(")?;
@@ -540,8 +494,64 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
+    fn parse_if_stmt(&mut self, depth: usize) -> Option<Stmt> {
+        self.next_token()?;
+        self.expect("(")?;
+        let cond = self.parse_expr(0)?;
+        let close_loc = self.peek().map_or(self.eof.loc, |t| t.loc);
+        self.expect(")")?;
+        let then_branch = Box::new(self.parse_stmt(depth + 1)?);
+        let else_branch = if self.eat("else") {
+            Some(Box::new(self.parse_stmt(depth + 1)?))
+        } else {
+            None
+        };
+        Some(Stmt::If {
+            cond,
+            close_loc,
+            then_branch,
+            else_branch,
+        })
+    }
+
+    #[inline(never)]
+    fn parse_for_stmt(&mut self, depth: usize) -> Option<Stmt> {
+        let loc = self.next_token()?.loc;
+        self.expect("(")?;
+        self.push_scope();
+        let init = if self.eat(";") {
+            None
+        } else if self.starts_local_decl() {
+            let decl = self.parse_local_var_decl()?;
+            Some(Box::new(ForInit::Decl(decl)))
+        } else {
+            let _ = self.parse_expr(0)?;
+            self.expect(";")?;
+            Some(Box::new(ForInit::Expr))
+        };
+        let cond = if self.eat(";") {
+            None
+        } else {
+            let e = self.parse_expr(0)?;
+            self.expect(";")?;
+            Some(e)
+        };
+        let step = if self.eat(")") {
+            None
+        } else {
+            let e = self.parse_expr(0)?;
+            self.expect(")")?;
+            Some(e)
+        };
+        let body = Box::new(self.parse_stmt(depth + 1)?);
+        self.pop_scope();
+        Some(Stmt::For { loc, init, cond, step, body })
+    }
+
     fn parse_local_var_decl(&mut self) -> Option<VarDecl> {
-        let qual_loc = self.peek()?.loc;
+        let Some(tok) = self.peek() else { return self.syntax(); };
+        let qual_loc = tok.loc;
         let qualifier = if self.eat("const") { Qualifier::Const } else { Qualifier::None };
         let ty = self.parse_type_spec(false)?;
         if self.eat(";") {
@@ -661,7 +671,8 @@ impl<'a> Parser<'a> {
         if depth > MAX_PARSE_DEPTH {
             return None;
         }
-        if let Some(tok) = self.peek() {
+        let mut ops = Vec::new();
+        while let Some(tok) = self.peek() {
             let op = match tok.text.as_str() {
                 "-" => Some(UnaryOp::Neg),
                 "+" => Some(UnaryOp::Pos),
@@ -670,16 +681,21 @@ impl<'a> Parser<'a> {
                 "--" => Some(UnaryOp::PreDec),
                 _ => None,
             };
-            if let Some(op) = op {
-                let op_loc = self.next_token()?.loc;
-                let expr = self.parse_unary(depth + 1)?;
-                return Some(Expr {
-                    loc: op_loc,
-                    kind: ExprKind::Unary { op, op_loc, expr: Box::new(expr) },
-                });
+            let Some(op) = op else { break };
+            if depth + ops.len() >= MAX_PARSE_DEPTH {
+                return None;
             }
+            let op_loc = self.next_token()?.loc;
+            ops.push((op, op_loc));
         }
-        self.parse_postfix(depth)
+        let mut expr = self.parse_postfix(depth)?;
+        for (op, op_loc) in ops.into_iter().rev() {
+            expr = Expr {
+                loc: op_loc,
+                kind: ExprKind::Unary { op, op_loc, expr: Box::new(expr) },
+            };
+        }
+        Some(expr)
     }
 
     fn parse_postfix(&mut self, depth: usize) -> Option<Expr> {
@@ -772,9 +788,19 @@ impl<'a> Parser<'a> {
                 Some(Expr { loc: tok.loc, kind: ExprKind::Ident(tok.text.clone()) })
             }
             _ if tok.text == "(" => {
+                let mut parens = 1usize;
+                while self.peek().is_some_and(|t| t.text == "(") {
+                    self.next_token()?;
+                    parens += 1;
+                    if depth + parens > MAX_PARSE_DEPTH {
+                        return None;
+                    }
+                }
                 let inner = self.parse_expr(depth + 1)?;
-                self.expect(")")?;
-                Some(Expr { loc: tok.loc, kind: ExprKind::Paren(Box::new(inner)) })
+                for _ in 0..parens {
+                    self.expect(")")?;
+                }
+                Some(inner)
             }
             _ => {
                 self.diagnostics.error(tok.loc, "syntax error", &tok.text);

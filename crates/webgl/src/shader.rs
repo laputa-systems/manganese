@@ -513,4 +513,80 @@ mod tests {
         assert!(!v.0);
         assert_eq!(v.1, "ERROR: 0:24: '' : preprocessor conditional token limit exceeded\n");
     }
+
+    #[test]
+    fn review_wrong_result_probes_evaluate_accurately() {
+        let cases: &[(&str, &str, [f32; 4])] = &[
+            (
+                "W-struct-field-read",
+                "precision highp float;struct S{float a;};void main(){S s=S(.5);gl_FragColor=vec4(s.a,0.,0.,1.);}",
+                [0.5, 0., 0., 1.],
+            ),
+            (
+                "W-struct-field-write",
+                "precision highp float;struct S{float a;};void main(){S s=S(.5);s.a=.25;gl_FragColor=vec4(s.a,0.,0.,1.);}",
+                [0.25, 0., 0., 1.],
+            ),
+            (
+                "W-struct-eq",
+                "precision highp float;struct S{float a;};void main(){S x=S(1.);S y=S(2.);gl_FragColor=vec4(x==y?1.:0.,0.,0.,1.);}",
+                [0., 0., 0., 1.],
+            ),
+            (
+                "W-break",
+                "precision highp float;void main(){float s=0.;for(int i=0;i<4;i++){if(i==2)break;s+=1.;}gl_FragColor=vec4(s/4.,0.,0.,1.);}",
+                [0.5, 0., 0., 1.],
+            ),
+            (
+                "W-continue",
+                "precision highp float;void main(){float s=0.;for(int i=0;i<4;i++){if(i<2)continue;s+=1.;}gl_FragColor=vec4(s/4.,0.,0.,1.);}",
+                [0.5, 0., 0., 1.],
+            ),
+            (
+                "W-out-param",
+                "precision highp float;void f(out float x){x=.5;}void main(){float a=0.;f(a);gl_FragColor=vec4(a,0.,0.,1.);}",
+                [0.5, 0., 0., 1.],
+            ),
+            (
+                "W-prototype-call",
+                "precision highp float;float f();void main(){gl_FragColor=vec4(f(),0.,0.,1.);}float f(){return .5;}",
+                [0.5, 0., 0., 1.],
+            ),
+            (
+                "W-swizzle-compound",
+                "precision highp float;void main(){vec4 v=vec4(.5);v.x+=.25;gl_FragColor=v;}",
+                [0.75, 0.5, 0.5, 0.5],
+            ),
+            (
+                "W-postinc-stmt",
+                "precision highp float;void main(){float a=0.;a++;gl_FragColor=vec4(a*.5,0.,0.,1.);}",
+                [0.5, 0., 0., 1.],
+            ),
+        ];
+        for &(name, frag, expected) in cases {
+            let mut p = Program::link(VERTEX, frag).unwrap_or_else(|| panic!("{name} failed to link"));
+            let got = p.fragment(&[None, None], [0., 0.].into_iter()).unwrap_or_else(|| panic!("{name} discarded"));
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn adversarial_sizes_and_nesting_never_panic() {
+        let fs = "precision mediump float;void main(){gl_FragColor=vec4(1.);}";
+        let cases = [
+            "struct S{mat4 a[2147483647];mat4 b[2147483647];};uniform S u[2147483647];void main(){u[0].a;gl_Position=vec4(1.);}".to_owned(),
+            "struct S{mat4 a[65536];};uniform S u[65536];void main(){u[0].a;gl_Position=vec4(1.);}".to_owned(),
+            "struct S{mat4 a[4000000000];};uniform S u[4000000000];void main(){u[0].a;gl_Position=vec4(1.);}".to_owned(),
+            "uniform vec4 u[2147483648];void main(){gl_Position=vec4(1.);}".to_owned(),
+            "varying vec4 v[70000];void main(){gl_Position=vec4(1.);}".to_owned(),
+            format!("void main(){{{}{}gl_Position=vec4(1.);}}", "{".repeat(400), "}".repeat(400)),
+            format!("void main(){{gl_Position=vec4({}1.{});}}", "(".repeat(400), ")".repeat(400)),
+            format!("void main(){{float x=1.;gl_Position=vec4({}x);}}", "- ".repeat(400)),
+            format!("void main(){{float x=1.;gl_Position=vec4({}x);}}", "--".repeat(200)),
+            format!("void main(){{{}gl_Position=vec4(1.);}}", "if(true)".repeat(300)),
+        ];
+        for vs in &cases {
+            let _ = Program::diagnostics(vs, fs);
+        }
+    }
 }
