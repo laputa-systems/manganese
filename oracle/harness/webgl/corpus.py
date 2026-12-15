@@ -1057,6 +1057,18 @@ def values(holdout: bool) -> Iterator[tuple[str, bytes]]:
          f('int s=0;for(int i=0;i!=4097;i++){s+=1;}gl_FragColor=vec4(float(s)/8192.,0.,0.,1.);'), ''),
         ('r9-loop-float-frac-019', vs,
          f('float s=0.;for(float i=0.;i<3.;i+=.019){s+=1.;}gl_FragColor=vec4(s/256.,0.,0.,1.);'), ''),
+        ('r9-uniform-i1-hex-huge', vs,
+         f('gl_FragColor=vec4(float(u)/64.,0.,0.,1.);', 'uniform int u;'), 'i1:u=0x200000000000011'),
+        ('r9-uniform-i1-dec-huge', vs,
+         f('gl_FragColor=vec4(float(u)/64.,0.,0.,1.);', 'uniform int u;'), 'i1:u=144115188075855889'),
+        ('r9-uniform-i1-hex-32', vs,
+         f('gl_FragColor=vec4(float(u)/64.,0.,0.,1.);', 'uniform int u;'), 'i1:u=0x20'),
+        ('r9-uniform-i1-octal-32', vs,
+         f('gl_FragColor=vec4(float(u)/64.,0.,0.,1.);', 'uniform int u;'), 'i1:u=0o40'),
+        ('r9-uniform-i1-exponent-32', vs,
+         f('gl_FragColor=vec4(float(u)/64.,0.,0.,1.);', 'uniform int u;'), 'i1:u=3.2e1'),
+        ('r9-uniform-i1-leading-zero-32', vs,
+         f('gl_FragColor=vec4(float(u)/64.,0.,0.,1.);', 'uniform int u;'), 'i1:u=032'),
     ]
     for name, v, frag, uni in cases:
         yield name, value_request(v, frag, uni)
