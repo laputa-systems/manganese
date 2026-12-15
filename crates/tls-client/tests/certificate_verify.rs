@@ -253,8 +253,8 @@ fn a_leaf_with_a_readable_key_and_malformed_extension_fails_as_cert_invalid() {
 fn verification_time_controls_ct_log_list_timeliness() {
     let set = parameter_set!(ML_DSA_44, "44");
     for (unix_seconds, expected) in [
-        (1_796_860_800, tls_client::CtCompliance::NotEnoughScts),
-        (1_797_255_588, tls_client::CtCompliance::BuildNotTimely),
+        (1_797_255_586, tls_client::CtCompliance::NotEnoughScts),
+        (1_797_255_587, tls_client::CtCompliance::BuildNotTimely),
     ] {
         let trust = vec![TrustEntry { kind: TrustKind::Anchor, der: set.root.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }];
         let client = BrowserTls::new(CertificatePolicy::new(trust).with_verification_time(unix_seconds));

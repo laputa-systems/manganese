@@ -338,6 +338,76 @@ fn document_security_details_match_the_negotiated_suite() {
     }
 }
 
+#[test]
+fn stale_ct_log_list_reports_unknown_compliance_over_cdp() {
+    let origin = HttpsOrigin::new(OriginScript::Respond { response: PAGE.to_vec(), closing: Closing::CloseNotify });
+    let mut relay = spawn_relay(RelayMode::Https(origin));
+    let stale_tls = || {
+        let trust = vec![tls_client::TrustEntry { kind: tls_client::TrustKind::Anchor, der: ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }];
+        tls_client::BrowserTls::new(tls_client::CertificatePolicy::new(trust).with_verification_time(1_797_255_587))
+    };
+    let service = NavigationService::start(SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), stale_tls).unwrap();
+    let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+    page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+    assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+    page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"https://verified.https.test/witness"}}"#);
+    let messages: Vec<_> = (0..4).map(|_| page.read_control_text()).collect();
+    let response = messages.iter().find(|message| message.contains("Network.responseReceived")).expect("a document response");
+    assert!(response.contains(r#""certificateTransparencyCompliance":"unknown""#), "{response}");
+    assert!(completion(&service).outcome.is_ok());
+    page.close_and_expect_shutdown();
+    drop(service);
+    relay.stop_and_join();
+}
+
+#[test]
+fn hsts_static_preload_timeliness_flips_at_the_70_day_boundary() {
+    use std::path::Path;
+    use std::time::UNIX_EPOCH;
+    use net_policy::hsts::HstsPreloads;
+
+    let build = UNIX_EPOCH + Duration::from_secs(1_793_218_802);
+    let expiration = build + Duration::from_secs(70 * 86_400);
+    let table = br#"{"entries":[{"name":"preloaded.example.com","mode":"force-https","include_subdomains":true}]}"#;
+    for (pinned, expect_hsts) in [(expiration - Duration::from_secs(1), true), (expiration, false)] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.work/tmp")
+            .join(format!("hsts-preload-boundary-{}-{expect_hsts}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let preloads = HstsPreloads::from_chromium_json(table, build).unwrap().with_pinned_time(pinned);
+        let profile = NavigationProfile { directory: root.join("profile"), disk_cache_root: None, adblock_seed: None, hsts_preloads: Some(preloads) };
+        let mut relay = spawn_relay(RelayMode::RejectConnect);
+        let service = NavigationService::start_with_profile_storage(
+            SocketAddr::from(([127, 0, 0, 1], 0)), relay.address(), Arc::clone(relay.counter()), fixture_tls, profile,
+        ).unwrap();
+        let mut page = Client::open(service.endpoint().local_addr(), &format!("/devtools/page/{}", launch::PAGE_ID));
+        page.send_text(br#"{"id":1,"method":"Network.enable"}"#);
+        assert_eq!(page.read_text(), r#"{"id":1,"result":{}}"#);
+        page.send_text(br#"{"id":2,"method":"Page.navigate","params":{"url":"http://preloaded.example.com/probe"}}"#);
+        let mut requests = Vec::new();
+        loop {
+            let text = page.read_text();
+            if text.contains(r#""method":"Network.requestWillBeSent""#) {
+                requests.push(text);
+            } else if text.contains(r#""id":2,"#) {
+                assert!(text.contains("net::ERR_SOCKS_CONNECTION_FAILED"), "{text}");
+                break;
+            }
+        }
+        if expect_hsts {
+            assert_eq!(requests.len(), 2, "{requests:?}");
+            assert!(requests[1].contains(r#""Non-Authoritative-Reason":"HSTS""#), "{requests:?}");
+        } else {
+            assert_eq!(requests.len(), 3, "{requests:?}");
+            assert!(requests[1].contains(r#""Non-Authoritative-Reason":"HttpsUpgrades""#), "{requests:?}");
+            assert!(requests[2].contains(r#""Non-Authoritative-Reason":"HttpsUpgrades""#), "{requests:?}");
+        }
+        page.close_and_expect_shutdown();
+        drop(service);
+        relay.stop_and_join();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 struct ResumptionPeer(Child);
 
 impl Drop for ResumptionPeer {

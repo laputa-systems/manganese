@@ -1229,6 +1229,7 @@ pub fn serve_with_inherited_trust_anchor(relay: SocketAddr) -> io::Result<()> {
 /// # Errors
 /// Returns an error for sandbox or socket initialization, invalid bootstrap,
 /// or a malformed control session.
+#[cfg(feature = "test-support")]
 pub fn serve_with_inherited_trust_anchor_at(relay: SocketAddr, verification_time: i64) -> io::Result<()> {
     serve_with_inherited_trust_anchor_inner(relay, Some(verification_time))
 }

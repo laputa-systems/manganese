@@ -123,3 +123,17 @@ fn the_hydrogen_loader_rejects_unpinned_preloads() {
     let data = br#"{"entries":[{"name":"example.com","mode":"force-https"}]}"#;
     assert!(matches!(HstsPreloads::from_hydrogen_snapshot(data), Err(PreloadError::SnapshotDigest)));
 }
+
+#[test]
+fn pinned_time_flips_preload_timeliness_at_the_70_day_boundary() {
+    let build = UNIX_EPOCH + Duration::from_secs(1_793_218_802);
+    let expiration = build + Duration::from_secs(70 * 86_400);
+    let input = br#"{"entries":[{"name":"github.com","mode":"force-https","include_subdomains":true}]}"#;
+    let site = url("http://github.com/hsts-probe");
+    let timely = HstsPreloads::from_chromium_json(input, build).unwrap()
+        .with_pinned_time(expiration - Duration::from_secs(1));
+    let untimely = HstsPreloads::from_chromium_json(input, build).unwrap()
+        .with_pinned_time(expiration);
+    assert_eq!(timely.upgrade(&site, expiration + Duration::from_secs(86_400)).unwrap().as_str(), "https://github.com/hsts-probe");
+    assert!(untimely.upgrade(&site, build).is_none());
+}

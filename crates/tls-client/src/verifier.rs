@@ -173,6 +173,9 @@ impl CertificatePolicy {
     }
 
     /// Pin the Unix timestamp in seconds used for certificate and CT verification.
+    ///
+    /// Test and fixture hook only; production callers must not set this and should
+    /// rely on the wall clock used by [`CertificatePolicy::new`].
     pub fn with_verification_time(mut self, unix_seconds: i64) -> Self {
         self.verification_time = Some(unix_seconds);
         self

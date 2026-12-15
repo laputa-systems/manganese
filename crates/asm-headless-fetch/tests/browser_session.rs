@@ -919,7 +919,7 @@ fn hsts_profile_rejects_unreadable_state_without_overwriting_it() {
 }
 
 #[test]
-#[ignore = "requires the pinned Chromium source table and a timely frozen Hydrogen browser"]
+#[ignore = "requires the pinned Chromium source table in MANGANESE_HSTS_PRELOAD and frozen Hydrogen in MANGANESE_FROZEN_CHROME"]
 fn hsts_static_preloads_match_frozen_navigation_and_relay_targets() {
     let source = std::env::var_os("MANGANESE_HSTS_PRELOAD").expect("fetch transport_security_state_static.json");
     let native = std::env::var_os("MANGANESE_FROZEN_CHROME").expect("locate the frozen Hydrogen browser");

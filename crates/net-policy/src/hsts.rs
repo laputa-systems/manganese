@@ -170,6 +170,7 @@ impl HstsState {
 pub struct HstsPreloads {
     entries: HashMap<String, PreloadEntry>,
     built_at: SystemTime,
+    pinned_time: Option<SystemTime>,
 }
 
 /// Failure to load an immutable HSTS preload table.
@@ -252,11 +253,21 @@ impl HstsPreloads {
                 std::collections::hash_map::Entry::Occupied(entry) => return Err(PreloadError::Duplicate(entry.key().clone())),
             }
         }
-        Ok(Self { entries, built_at })
+        Ok(Self { entries, built_at, pinned_time: None })
+    }
+
+    /// Pin the wall-clock time used for preload timeliness checks.
+    ///
+    /// Test and fixture hook only; production callers must not set this and should
+    /// rely on the wall clock passed to [`HstsPreloads::upgrade`].
+    pub fn with_pinned_time(mut self, now: SystemTime) -> Self {
+        self.pinned_time = Some(now);
+        self
     }
 
     /// Returns the HTTPS destination while the pinned preload snapshot remains timely.
     pub fn upgrade(&self, url: &Url, now: SystemTime) -> Option<Url> {
+        let now = self.pinned_time.unwrap_or(now);
         if url.scheme() != "http" || now.duration_since(self.built_at).is_ok_and(|age| age >= PRELOAD_LIFETIME) { return None; }
         let host = eligible_host(url)?;
         let mut suffix = host;

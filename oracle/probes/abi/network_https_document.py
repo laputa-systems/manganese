@@ -153,8 +153,12 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
     if keys != [hashlib.sha256(fixture.spki(cert)).digest() for cert in verified]:
         raise ValueError('native public key hashes differ from the verified path')
     handshake, ct = struct.unpack_from('<II', payload, ssl + 40)
-    if ((handshake, ct) != (2, 1) or array(ssl + 56, 8)[1] != 0
-            or observed['certificateTransparencyCompliance'] != 'not-compliant'):
+    ct_map = {
+        1: ('not-compliant', 'NotEnoughScts'),
+        3: ('unknown', 'BuildNotTimely'),
+    }
+    if (handshake != 2 or ct not in ct_map or array(ssl + 56, 8)[1] != 0
+            or observed['certificateTransparencyCompliance'] != ct_map[ct][0]):
         raise ValueError('unexpected handshake type or certificate transparency evidence')
     cert_status, group, signature, connection_status = struct.unpack_from('<IHHI', payload, ssl + 24)
     if ((cert_status, group, connection_status) != (0, 4588, 0x601302)
@@ -164,7 +168,7 @@ def check_tls(payload: bytes, observed: dict, peer: list[bytes], verified: list[
     return {'headers': raw_headers.hex(), 'length': None if length == -1 else length, 'encoded': struct.unpack_from('<q', payload, head + 64)[0],
             'alpn': alpn.decode('ascii'), 'body': body.hex(), 'peer': [cert.hex() for cert in peer],
             'verified': [cert.hex() for cert in verified], 'hashes': [key.hex() for key in keys], 'group': group,
-            'signature': signature, 'connection': connection_status, 'certStatus': cert_status, 'knownRoot': bool(payload[ssl + 36] & 1), 'handshake': 'Full', 'ct': 'NotEnoughScts'}
+            'signature': signature, 'connection': connection_status, 'certStatus': cert_status, 'knownRoot': bool(payload[ssl + 36] & 1), 'handshake': 'Full', 'ct': ct_map[ct][1]}
 
 
 def main() -> None:

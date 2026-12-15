@@ -948,7 +948,7 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
 }
 
 /// Unix timestamp (2026-12-10T00:00:00Z) inside the pinned CT log list's
-/// 70-day validity window and inside every valid fixture certificate's lifetime.
+/// 70-day validity window and inside every valid certificate in `crates/asm-headless-fetch/data`.
 pub const FIXTURE_VERIFICATION_TIME: i64 = 1_796_860_800;
 
 pub fn fixture_tls() -> BrowserTls {

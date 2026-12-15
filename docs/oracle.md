@@ -1398,6 +1398,9 @@ trigger: a failed or canceled authentication, an unsupported scheme, an empty
 there. A 407 from the origin is a network failure and returns it to HTTP.
 `authentication_after_https_upgrade_matches_frozen_navigation` compares these
 over trusted TLS, whose CA and leaf sit beside the harness.
+`certificate_transparency_compliance_matches_frozen_navigation` compares live
+CDP `certificateTransparencyCompliance` against frozen Hydrogen at the current
+wall-clock time over both transports using the same harness CA and leaf.
 
 The frozen comparison covers initial and repeated navigation after a failed
 upgrade, a stalled TLS peer, a peer that answers TLS with plain HTTP, an
@@ -1415,6 +1418,10 @@ MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
 MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
   cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
   --test browser_session automatic_https_fallback_allowance -- --ignored --test-threads=1
+MANGANESE_FROZEN_CHROME=/absolute/path/to/browser/chrome \
+  cargo test --locked --target x86_64-unknown-linux-musl -p asm-headless-fetch \
+  --test browser_session certificate_transparency_compliance_matches_frozen_navigation \
+  -- --ignored --exact --test-threads=1
 ```
 
 ### Parallel service checkpoint investigation
