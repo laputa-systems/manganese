@@ -28,6 +28,38 @@ fn configure(context: &mut Context, bytes: &[u8], constant: [u8;4]) -> Option<()
 }
 
 fn render(request: &[u8]) -> Option<Vec<u8>> {
+    if let Some((&251, source)) = request.split_first() {
+        if !source.is_ascii() { return None; }
+        let text = std::str::from_utf8(source).ok()?;
+        let parts: Vec<&str> = text.split('\0').collect();
+        if parts.len() != 2 && parts.len() != 3 { return None; }
+        let (vs, fs) = (parts[0], parts[1]);
+        let uni_spec = parts.get(2).copied().unwrap_or("");
+        let diag = Program::diagnostics(vs, fs);
+        let statuses = [u8::from(diag[0].0), u8::from(diag[1].0), u8::from(diag[2].0)];
+        if statuses == [1, 1, 1] {
+            let mut program = Program::link(vs, fs)?;
+            if !uni_spec.is_empty() {
+                for entry in uni_spec.split(';') {
+                    if entry.is_empty() { continue; }
+                    let (lhs, rhs) = entry.split_once('=')?;
+                    let (_kind, name) = lhs.split_once(':')?;
+                    let vals: Vec<f32> = rhs.split(',').map(|s| s.parse::<f32>().ok()).collect::<Option<_>>()?;
+                    let _ = program.uniform(name, &vals);
+                }
+            }
+            let mut context = Context::new(Texture::rgba8(1, 1, &[255, 128, 64, 255])?);
+            context.use_program(program);
+            context.clear([0, 0, 0, 0]);
+            context.draw_triangle([[0, 0], [16, 0], [0, 16]], [false, false])?;
+            context.draw_triangle([[16, 16], [0, 16], [16, 0]], [false, false])?;
+            let mut response = Vec::with_capacity(3 + 1024);
+            response.extend(statuses);
+            response.extend(context.read_pixels([0, 0, 16, 16])?);
+            return Some(response);
+        }
+        return Some(statuses.to_vec());
+    }
     if let Some((&mode @ (252 | 255), source)) = request.split_first() {
         if !source.is_ascii() { return None; }
         let (vs, fs) = std::str::from_utf8(source).ok()?.split_once('\0')?;

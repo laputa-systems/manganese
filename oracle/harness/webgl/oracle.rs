@@ -23,7 +23,7 @@ fn main() -> io::Result<()> {
         }
         let mut bytes = vec![0; size as usize];
         input.read_exact(&mut bytes)?;
-        let limit = if bytes.first() == Some(&252) { 65536 } else { 1025 };
+        let limit = match bytes.first() { Some(&252) => 65536, Some(&251) => 1027, _ => 1025 };
         browser.write_all(&word)?;
         browser.write_all(&bytes)?;
         browser.read_exact(&mut word)?;

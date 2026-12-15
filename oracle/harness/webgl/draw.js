@@ -55,6 +55,75 @@
     for (const wrap of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T])
         gl.texParameteri(target, wrap, gl.CLAMP_TO_EDGE);
     window.draw = data => {
+        if (data[0] === 251) {
+            if (data.slice(1).some(x => x > 127)) return [0];
+            const parts = String.fromCharCode(...data.slice(1)).split('\0');
+            if (parts.length !== 2 && parts.length !== 3) return [0];
+            const [vsSrc, fsSrc, uniSpec = ''] = parts;
+            const program = gl.createProgram();
+            const statuses = [];
+            for (const [type, src] of [[gl.VERTEX_SHADER, vsSrc], [gl.FRAGMENT_SHADER, fsSrc]]) {
+                const shader = gl.createShader(type);
+                gl.shaderSource(shader, src);
+                gl.compileShader(shader);
+                statuses.push(+gl.getShaderParameter(shader, gl.COMPILE_STATUS));
+                gl.attachShader(program, shader);
+                gl.deleteShader(shader);
+            }
+            gl.bindAttribLocation(program, 0, 'position');
+            gl.bindAttribLocation(program, 1, 'texcoord');
+            gl.linkProgram(program);
+            statuses.push(+gl.getProgramParameter(program, gl.LINK_STATUS));
+            if (statuses[0] && statuses[1] && statuses[2]) {
+                gl.disable(gl.SCISSOR_TEST);
+                gl.disable(gl.BLEND);
+                gl.disable(gl.DEPTH_TEST);
+                gl.depthRange(0, 1);
+                gl.depthMask(true);
+                gl.colorMask(true, true, true, true);
+                gl.clearColor(0, 0, 0, 0);
+                gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+                gl.activeTexture(gl.TEXTURE0);
+                gl.texImage2D(target, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 128, 64, 255]));
+                gl.useProgram(program);
+                const imgLoc = gl.getUniformLocation(program, 'image');
+                if (imgLoc) gl.uniform1i(imgLoc, 0);
+                if (uniSpec) {
+                    for (const entry of uniSpec.split(';')) {
+                        if (!entry) continue;
+                        const [lhs, rhs] = entry.split('=');
+                        const [kind, name] = lhs.split(':');
+                        const vals = rhs.split(',').map(Number);
+                        const loc = gl.getUniformLocation(program, name);
+                        if (!loc) continue;
+                        if (kind === 'f1') gl.uniform1f(loc, vals[0]);
+                        else if (kind === 'f2') gl.uniform2f(loc, vals[0], vals[1]);
+                        else if (kind === 'f3') gl.uniform3f(loc, vals[0], vals[1], vals[2]);
+                        else if (kind === 'f4') gl.uniform4f(loc, vals[0], vals[1], vals[2], vals[3]);
+                        else if (kind === 'i1') gl.uniform1i(loc, vals[0] | 0);
+                        else if (kind === 'i2') gl.uniform2i(loc, vals[0] | 0, vals[1] | 0);
+                        else if (kind === 'i3') gl.uniform3i(loc, vals[0] | 0, vals[1] | 0, vals[2] | 0);
+                        else if (kind === 'i4') gl.uniform4i(loc, vals[0] | 0, vals[1] | 0, vals[2] | 0, vals[3] | 0);
+                        else if (kind === 'm2') gl.uniformMatrix2fv(loc, false, vals);
+                    }
+                }
+                const quad = new Float32Array([
+                    -1, -1, 0, 0,  1, -1, 1, 0,  -1, 1, 0, 1,
+                     1,  1, 1, 1, -1,  1, 0, 1,   1,-1, 1, 0,
+                ]);
+                gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STREAM_DRAW);
+                gl.drawArrays(gl.TRIANGLES, 0, 6);
+                const out = new Uint8Array(16 * 16 * 4);
+                gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, out);
+                gl.deleteProgram(program);
+                const err = gl.getError();
+                if (err || gl.isContextLost()) throw Error('WebGL error ' + err);
+                return [...statuses, ...out];
+            }
+            gl.deleteProgram(program);
+            gl.getError();
+            return statuses;
+        }
         if (data[0] === 255 || data[0] === 252) {
             const exact = data[0] === 252;
             if (data.slice(1).some(x => x > 127)) return [0];

@@ -615,11 +615,22 @@ impl<'a> Parser<'a> {
         self.parse_assign(depth)
     }
 
+    fn parse_expr_tail(&mut self, lhs: Expr, depth: usize) -> Option<Expr> {
+        let lhs = self.parse_postfix_tail(lhs, depth)?;
+        let lhs = self.parse_binary_tail(lhs, 1, depth)?;
+        let lhs = self.parse_ternary_tail(lhs, depth)?;
+        self.parse_assign_tail(lhs, depth)
+    }
+
     fn parse_assign(&mut self, depth: usize) -> Option<Expr> {
         if depth >= MAX_EXPR_DEPTH {
             return self.expr_too_complex();
         }
         let lhs = self.parse_ternary(depth)?;
+        self.parse_assign_tail(lhs, depth)
+    }
+
+    fn parse_assign_tail(&mut self, lhs: Expr, depth: usize) -> Option<Expr> {
         let Some(tok) = self.peek() else { return Some(lhs) };
         let op = match tok.text.as_str() {
             "=" => AssignOp::Assign,
@@ -645,6 +656,10 @@ impl<'a> Parser<'a> {
 
     fn parse_ternary(&mut self, depth: usize) -> Option<Expr> {
         let cond = self.parse_binary(1, depth)?;
+        self.parse_ternary_tail(cond, depth)
+    }
+
+    fn parse_ternary_tail(&mut self, cond: Expr, depth: usize) -> Option<Expr> {
         if self.peek().is_some_and(|t| t.text == "?") {
             if depth + 1 >= MAX_EXPR_DEPTH {
                 return self.expr_too_complex();
@@ -670,7 +685,11 @@ impl<'a> Parser<'a> {
         if depth >= MAX_EXPR_DEPTH {
             return self.expr_too_complex();
         }
-        let mut lhs = self.parse_unary(depth)?;
+        let lhs = self.parse_unary(depth)?;
+        self.parse_binary_tail(lhs, min_prec, depth)
+    }
+
+    fn parse_binary_tail(&mut self, mut lhs: Expr, min_prec: u8, depth: usize) -> Option<Expr> {
         let mut chain = depth;
         while let Some(tok) = self.peek() {
             let (prec, op) = match tok.text.as_str() {
@@ -744,7 +763,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self, depth: usize) -> Option<Expr> {
-        let mut expr = self.parse_primary(depth)?;
+        let expr = self.parse_primary(depth)?;
+        self.parse_postfix_tail(expr, depth)
+    }
+
+    fn parse_postfix_tail(&mut self, mut expr: Expr, depth: usize) -> Option<Expr> {
         let mut chain = depth;
         loop {
             let Some(tok) = self.peek() else { break };
@@ -859,11 +882,16 @@ impl<'a> Parser<'a> {
                         return self.expr_too_complex();
                     }
                 }
-                let inner = self.parse_expr(depth + 1)?;
-                for _ in 0..parens {
+                let mut expr = self.parse_expr(depth + 1)?;
+                while parens > 0 {
                     self.expect(")")?;
+                    parens -= 1;
+                    if parens > 0 && !self.peek().is_some_and(|t| t.text == ")") {
+                        // Continue parsing postfix/binary/ternary/assign for the outer paren!
+                        expr = self.parse_expr_tail(expr, depth + 1)?;
+                    }
                 }
-                Some(inner)
+                Some(expr)
             }
             _ => {
                 self.diagnostics.error(tok.loc, "syntax error", &tok.text);
