@@ -28,7 +28,16 @@ fn main() -> io::Result<()> {
         }
         "--network-role" => match args.next().as_deref() {
             None => network_role::serve(relay, fixture_tls()),
-            Some("--bootstrap-anchor") if args.next().is_none() => network_role::serve_with_inherited_trust_anchor(relay),
+            Some("--bootstrap-anchor") => match args.next().as_deref() {
+                None => network_role::serve_with_inherited_trust_anchor(relay),
+                Some("--verify-time") => {
+                    let raw = args.next().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing verify time"))?;
+                    if args.next().is_some() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected network role argument")); }
+                    let time = raw.parse::<i64>().map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                    network_role::serve_with_inherited_trust_anchor_at(relay, time)
+                }
+                _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected network role argument")),
+            },
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unexpected network role argument")),
         },
         "--network-role-rsa" if args.next().is_none() => network_role::serve(relay, rsa_fixture_tls()),

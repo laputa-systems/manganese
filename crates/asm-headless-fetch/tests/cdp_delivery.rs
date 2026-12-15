@@ -5,7 +5,7 @@ use std::time::Duration;
 use std::process::{Child, Command, Stdio};
 
 use asm_headless_fetch::{Cdp, FetchError, NavigationProfile, NavigationService, NetLog, https_navigate_through_traced};
-use asm_headless_fetch::test_support::{Closing, Credential, HttpsOrigin, OriginScript, Presented, ROOT, RelayMode, Versions, endpoint, fixture_tls, http_get, rsa_fixture_tls, spawn_relay};
+use asm_headless_fetch::test_support::{Closing, Credential, FIXTURE_VERIFICATION_TIME, HttpsOrigin, OriginScript, Presented, ROOT, RelayMode, Versions, endpoint, fixture_tls, http_get, rsa_fixture_tls, spawn_relay};
 use asm_headless_fetch::network_role::NetworkRole;
 use devtools_endpoint::handler::Session;
 use devtools_endpoint::launch;
@@ -1969,7 +1969,8 @@ fn an_encoded_h2_document_keeps_its_verified_chain_after_restart() {
             let address = SocketAddr::from(([127, 0, 0, 1], 0));
             let service = if process {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_network-role-witness"));
-                command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor");
+                command.arg("--network-role").arg(relay.address().to_string()).arg("--bootstrap-anchor")
+                    .arg("--verify-time").arg(FIXTURE_VERIFICATION_TIME.to_string());
                 let storage = NavigationProfile { directory: profile.clone(), disk_cache_root: None, adblock_seed: None, hsts_preloads: None };
                 NavigationService::start_with_profile_and_network_role(address, storage, NetworkRole::spawn_with_trust_anchor(command, ROOT).unwrap())
             } else {

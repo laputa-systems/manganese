@@ -947,12 +947,22 @@ fn serve_h2(server: &mut Origin<'_>, origin: &HttpsOrigin, observations: &RelayO
     }
 }
 
+/// Unix timestamp (2026-12-10T00:00:00Z) inside the pinned CT log list's
+/// 70-day validity window and inside every valid fixture certificate's lifetime.
+pub const FIXTURE_VERIFICATION_TIME: i64 = 1_796_860_800;
+
 pub fn fixture_tls() -> BrowserTls {
-    BrowserTls::new(CertificatePolicy::new(vec![TrustEntry { kind: TrustKind::Anchor, der: ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }]))
+    BrowserTls::new(
+        CertificatePolicy::new(vec![TrustEntry { kind: TrustKind::Anchor, der: ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }])
+            .with_verification_time(FIXTURE_VERIFICATION_TIME),
+    )
 }
 
 pub fn rsa_fixture_tls() -> BrowserTls {
-    BrowserTls::new(CertificatePolicy::new(vec![TrustEntry { kind: TrustKind::Anchor, der: RSA_ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }]))
+    BrowserTls::new(
+        CertificatePolicy::new(vec![TrustEntry { kind: TrustKind::Anchor, der: RSA_ROOT.to_vec(), dns_names: Vec::new(), cidrs: Vec::new() }])
+            .with_verification_time(FIXTURE_VERIFICATION_TIME),
+    )
 }
 
 pub fn https_fetch(relay: &Relay, tls: &BrowserTls) -> HttpsFetch {

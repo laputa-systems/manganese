@@ -960,6 +960,12 @@ fn authentication_after_https_upgrade_matches_frozen_navigation() {
     run_trusting_policy_probe("document_https_upgrades.py", &["--authentication"], &["candidate"], TLS_FIXTURE_ROOT);
 }
 
+#[test]
+#[ignore = "requires an extracted frozen Hydrogen browser in MANGANESE_FROZEN_CHROME"]
+fn certificate_transparency_compliance_matches_frozen_navigation() {
+    run_trusting_policy_probe("document_ct_compliance.py", &[], &["candidate"], TLS_FIXTURE_ROOT);
+}
+
 /// The CA of the harness's `*.example.io` TLS origins.
 const TLS_FIXTURE_ROOT: &[u8] = include_bytes!("../../../oracle/harness/devtools-endpoint/tls-fixture-root.der");
 
