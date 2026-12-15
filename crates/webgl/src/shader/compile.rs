@@ -72,6 +72,20 @@ struct ValExpr<'a> {
 
 impl<'a> ValExpr<'a> {
     fn angle_type(&self, structs: &[StructDef]) -> String {
+        if let Some(n) = self.array_len {
+            let elem = self.ty.angle_name(structs);
+            let prec = match (self.ty, self.precision) {
+                (BaseType::Bool | BaseType::BVec(_) | BaseType::Void | BaseType::Struct(_), _) | (_, None) => String::new(),
+                (_, Some(p)) => format!("{} ", p.as_str()),
+            };
+            let base = format!("{prec}array[{n}] of {elem}");
+            return match self.storage {
+                Some(Storage::Uniform) => format!("uniform {base}"),
+                Some(Storage::Varying) => format!("varying {base}"),
+                Some(Storage::FragData) => format!("FragData {base}"),
+                _ => base,
+            };
+        }
         format_angle_type(self.ty, self.precision, self.is_const, self.storage, structs)
     }
 }
@@ -117,6 +131,7 @@ pub(super) struct CompileOutput {
 pub(super) struct Compiler<'a> {
     diagnostics: &'a mut Diagnostics,
     vertex: bool,
+    invariant_all: bool,
     scopes: Vec<Scope>,
     stage: Stage,
     functions: Vec<FuncEntry>,
@@ -138,6 +153,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn compile(
         items: &'a [TopItem],
         vertex: bool,
+        invariant_all: bool,
         diagnostics: &'a mut Diagnostics,
     ) -> Option<CompileOutput> {
         let global_scope = Scope {
@@ -150,12 +166,13 @@ impl<'a> Compiler<'a> {
         let mut c = Self {
             diagnostics,
             vertex,
+            invariant_all,
             scopes: vec![global_scope],
             stage: Stage {
                 vars: HashMap::new(),
                 structs: Vec::new(),
                 used_globals: HashSet::new(),
-                invariant_position: false,
+                invariant_position: vertex && invariant_all,
                 invariant_frag_coord: false,
                 code: Vec::new(),
                 functions: Vec::new(),
@@ -368,7 +385,13 @@ impl<'a> Compiler<'a> {
 
     fn resolve_precision(&mut self, loc: Loc, ty: BaseType, explicit: Option<Precision>) -> Option<Option<Precision>> {
         match ty {
-            BaseType::Void => Some(None),
+            BaseType::Void => {
+                if explicit.is_some() {
+                    self.diagnostics.error(loc, "illegal type for precision qualifier", "void");
+                    return None;
+                }
+                Some(None)
+            }
             BaseType::Bool | BaseType::BVec(_) => {
                 if explicit.is_some() {
                     let tok = match ty {
@@ -759,6 +782,7 @@ impl<'a> Compiler<'a> {
                 code.push(Op::Zero { dst: slot, count: slot_count });
             }
 
+            let is_invariant = decl.invariant || (self.vertex && self.invariant_all && storage == Storage::Varying);
             let order = self.next_order;
             self.next_order += 1;
             let sym = VarSym {
@@ -769,7 +793,7 @@ impl<'a> Compiler<'a> {
                 slot: Some(slot),
                 slot_count,
                 const_val,
-                invariant: decl.invariant,
+                invariant: is_invariant,
             };
             self.scopes.last_mut().unwrap().vars.insert(d.name.clone(), sym);
             if is_global && matches!(storage, Storage::Attribute | Storage::Uniform | Storage::Varying) {
@@ -781,7 +805,7 @@ impl<'a> Compiler<'a> {
                         ty,
                         precision: prec,
                         slot: Some(slot),
-                        invariant: decl.invariant,
+                        invariant: is_invariant,
                         order,
                     },
                 );
@@ -797,9 +821,29 @@ impl<'a> Compiler<'a> {
             return None;
         }
         let (ret_ty, ret_prec) = self.resolve_type_spec(&func.ret_ty)?;
+        if func.name == "main" && ret_ty != BaseType::Void {
+            let rtok = ret_ty.angle_name(&self.stage.structs);
+            self.diagnostics.error(func.ret_ty.loc, "main function cannot return a value", &rtok);
+            return None;
+        }
+        if ret_ty.is_sampler() {
+            let rtok = ret_ty.angle_name(&self.stage.structs);
+            self.diagnostics.error(func.ret_ty.loc, &format!("{rtok}s can't be function return values"), &rtok);
+            return None;
+        }
+        if let BaseType::Struct(sid) = ret_ty && self.stage.structs[sid].contains_array {
+            let rtok = ret_ty.angle_name(&self.stage.structs);
+            self.diagnostics.error(func.ret_ty.loc, "structures containing arrays can't be function return values", &rtok);
+            return None;
+        }
         let mut param_sigs = Vec::new();
         let mut param_names: Vec<Option<(String, Loc)>> = Vec::new();
         for p in &func.params {
+            if matches!(p.ty.kind, TypeSpecKind::StructDef(_)) {
+                let ptok = p.name.as_ref().map_or("", |(n, _)| n.as_str());
+                self.diagnostics.error(p.ty.loc, "Function parameter type cannot be a structure definition", ptok);
+                return None;
+            }
             let (pty, pprec) = self.resolve_type_spec(&p.ty)?;
             if pty == BaseType::Void {
                 self.diagnostics.error(p.ty.loc, "syntax error", "void");
@@ -854,7 +898,7 @@ impl<'a> Compiler<'a> {
                 self.diagnostics.error(func.name_loc, "function must have the same return type in all of its declarations", &prev_tok);
             }
             for (i, (a, b)) in prev.params.iter().zip(&param_sigs).enumerate() {
-                if a.qual != b.qual {
+                if a.qual != b.qual || a.is_const != b.is_const {
                     let qtok = match b.qual {
                         ParamQual::In => "in",
                         ParamQual::Out => "out",
@@ -1637,6 +1681,16 @@ impl<'a> Compiler<'a> {
                 self.compile_binary(*op, *op_loc, l, r, code)
             }
             ExprKind::Ternary { cond, q_loc, yes, no } => self.compile_ternary(cond, *q_loc, yes, no, code),
+            ExprKind::Comma(lhs, rhs) => {
+                let l = self.compile_expr(lhs, code)?;
+                let mut r = self.compile_expr(rhs, code)?;
+                r.is_const = false;
+                r.const_val = None;
+                r.has_call = l.has_call || r.has_call;
+                r.storage = None;
+                r.var = None;
+                Some(r)
+            }
             ExprKind::Index { base, bracket_loc, index } => self.compile_index(base, *bracket_loc, index, code),
             ExprKind::Field { base, field, field_loc } => self.compile_field(base, field, *field_loc, code),
             ExprKind::Call { name, name_loc, args } => self.compile_call(name, *name_loc, args, code),
@@ -1861,6 +1915,16 @@ impl<'a> Compiler<'a> {
                 if let BaseType::Struct(id) = linfo.ty && self.stage.structs[id].contains_array {
                     let lstr = linfo.angle_type(&self.stage.structs);
                     self.diagnostics.error(op_loc, "undefined operation for structs containing arrays", "=");
+                    self.diagnostics.error(
+                        op_loc,
+                        &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
+                        "assign",
+                    );
+                    return None;
+                }
+                if linfo.array_len.is_some() || rval.array_len.is_some() {
+                    let lstr = linfo.angle_type(&self.stage.structs);
+                    self.diagnostics.error(op_loc, "Invalid operation for arrays", op.as_str());
                     self.diagnostics.error(
                         op_loc,
                         &format!("cannot convert from '{}' to '{lstr}'", rval.angle_type(&self.stage.structs)),
@@ -3250,6 +3314,19 @@ impl<'a> Compiler<'a> {
                     return Some((target, info));
                 }
                 self.diagnostics.error(*bracket_loc, "left of '[' is not of type array, matrix, or vector", "[]");
+                None
+            }
+            ExprKind::Ternary { cond, yes, no, .. } => {
+                let c = self.compile_expr(cond, code)?;
+                if c.ty == BaseType::Bool
+                    && c.array_len.is_none()
+                    && let Some(b) = c.const_val.and_then(ConstVal::as_bool)
+                {
+                    let chosen = if b { yes } else { no };
+                    return self.resolve_lvalue_inner(chosen, op_loc, op_tok, is_prefix_incdec, is_loop_idx, code);
+                }
+                let msg = if is_prefix_incdec { "l-value required" } else { " l-value required" };
+                self.diagnostics.error(op_loc, msg, op_tok);
                 None
             }
             _ => {

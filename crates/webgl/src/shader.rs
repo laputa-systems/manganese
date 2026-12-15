@@ -227,8 +227,9 @@ fn compile_stage(source: &str, vertex: bool) -> (Option<compile::CompileOutput>,
         }
         tokens.push(token);
     };
+    let invariant_all = preprocessor.invariant_all();
     let output = parse::Parser::parse(&tokens, &eof, &mut diagnostics)
-        .and_then(|items| compile::Compiler::compile(&items, vertex, &mut diagnostics));
+        .and_then(|items| compile::Compiler::compile(&items, vertex, invariant_all, &mut diagnostics));
     if output.is_none() && !diagnostics.failed() {
         diagnostics.global_error("unsupported or invalid shader in the CPU backend");
     }

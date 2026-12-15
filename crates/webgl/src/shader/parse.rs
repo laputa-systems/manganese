@@ -261,6 +261,11 @@ impl<'a> Parser<'a> {
             });
         }
         let tok = self.next_token()?;
+        if tok.kind == Kind::Identifier && is_future_reserved(&tok.text) {
+            self.diagnostics.error(tok.loc, "Illegal use of reserved word", &tok.text);
+            self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+            return None;
+        }
         if tok.kind != Kind::Identifier || !self.is_type_name(&tok.text) {
             self.diagnostics.error(tok.loc, "syntax error", &tok.text);
             return None;
@@ -329,7 +334,7 @@ impl<'a> Parser<'a> {
             };
             let init = if self.peek().is_some_and(|t| t.text == "=") {
                 let eq_loc = self.next_token()?.loc;
-                let expr = self.parse_expr(0)?;
+                let expr = self.parse_assign(0)?;
                 Some((expr, eq_loc))
             } else {
                 None
@@ -612,14 +617,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self, depth: usize) -> Option<Expr> {
-        self.parse_assign(depth)
+        let lhs = self.parse_assign(depth)?;
+        self.parse_comma_tail(lhs, depth)
+    }
+
+    fn parse_comma_tail(&mut self, mut lhs: Expr, depth: usize) -> Option<Expr> {
+        let mut chain = depth;
+        while self.eat(",") {
+            chain += 1;
+            if chain >= MAX_EXPR_DEPTH {
+                return self.expr_too_complex();
+            }
+            let rhs = self.parse_assign(chain)?;
+            lhs = Expr {
+                loc: lhs.loc,
+                kind: ExprKind::Comma(Box::new(lhs), Box::new(rhs)),
+            };
+        }
+        Some(lhs)
     }
 
     fn parse_expr_tail(&mut self, lhs: Expr, depth: usize) -> Option<Expr> {
         let lhs = self.parse_postfix_tail(lhs, depth)?;
         let lhs = self.parse_binary_tail(lhs, 1, depth)?;
         let lhs = self.parse_ternary_tail(lhs, depth)?;
-        self.parse_assign_tail(lhs, depth)
+        let lhs = self.parse_assign_tail(lhs, depth)?;
+        self.parse_comma_tail(lhs, depth)
     }
 
     fn parse_assign(&mut self, depth: usize) -> Option<Expr> {
@@ -837,8 +860,22 @@ impl<'a> Parser<'a> {
         }
         let tok = self.next_token()?;
         match tok.kind {
-            Kind::Int => Some(Expr { loc: tok.loc, kind: ExprKind::IntLit(tok.text.clone()) }),
-            Kind::Float => Some(Expr { loc: tok.loc, kind: ExprKind::FloatLit(tok.text.clone()) }),
+            Kind::Int => {
+                if tok.text.ends_with('u') || tok.text.ends_with('U') {
+                    self.diagnostics.error(tok.loc, "Unsigned integers are unsupported prior to GLSL ES 3.00", &tok.text);
+                    self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+                    return None;
+                }
+                Some(Expr { loc: tok.loc, kind: ExprKind::IntLit(tok.text.clone()) })
+            }
+            Kind::Float => {
+                if tok.text.ends_with('f') || tok.text.ends_with('F') {
+                    self.diagnostics.error(tok.loc, "Floating-point suffix unsupported prior to GLSL ES 3.00", &tok.text);
+                    self.diagnostics.error(tok.loc, "syntax error", &tok.text);
+                    return None;
+                }
+                Some(Expr { loc: tok.loc, kind: ExprKind::FloatLit(tok.text.clone()) })
+            }
             Kind::Identifier => {
                 if is_future_reserved(&tok.text) {
                     self.diagnostics.error(tok.loc, "Illegal use of reserved word", &tok.text);
@@ -855,7 +892,7 @@ impl<'a> Parser<'a> {
                     let mut args = Vec::new();
                     if !self.eat(")") {
                         loop {
-                            args.push(self.parse_expr(depth + 1)?);
+                            args.push(self.parse_assign(depth + 1)?);
                             if self.eat(")") {
                                 break;
                             }
